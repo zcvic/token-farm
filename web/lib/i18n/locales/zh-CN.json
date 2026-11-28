@@ -498,7 +498,7 @@
     "weightSaved": "权重已保存：×{weight}",
     "weightCleared": "已恢复默认权重（1）",
     "skipTasksBadge": "不参与任务",
-    "skipTasksBadgeTitle": "该账号不参与签到、保活、旅行、活跃、开学季、夜猫等定时任务；转发不受影响（账号仍在号池里）。",
+    "skipTasksBadgeTitle": "该账号不参与签到、旅行、活跃、开学季、夜猫等定时任务；token 保活/续期照常，转发不受影响（账号仍在号池里）。",
     "skipTasksEnable": "设置为不参与定时任务（保留转发）",
     "skipTasksDisable": "恢复参与定时任务",
     "skipTasksSavedOn": "已设置该账号不参与定时任务（转发照常）",

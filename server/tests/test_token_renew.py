@@ -288,14 +288,17 @@ class RenewOnceTest(unittest.TestCase):
             pass
 
     def _write(self, uid: str, *, expires_in: int, refresh: str = 'rt',
-               disabled: bool = False) -> str:
+               disabled: bool = False, skip_tasks: bool = False) -> str:
         name = f'workbuddy-{uid}.json' + ('.disabled' if disabled else '')
-        (self.dir / name).write_text(json.dumps({
+        doc = {
             'account': {'uid': uid, 'nickname': uid, 'enterpriseId': 'e'},
             'auth': {'accessToken': 'at', 'refreshToken': refresh,
                      'expiresAt': int(time.time()) + expires_in,
                      'domain': '', 'realm': 'cn'},
-        }), encoding='utf-8')
+        }
+        if skip_tasks:
+            doc['skip_tasks'] = True
+        (self.dir / name).write_text(json.dumps(doc), encoding='utf-8')
         return name
 
     def _run(self, resp: _Resp) -> tuple[dict, list]:
@@ -331,6 +334,20 @@ class RenewOnceTest(unittest.TestCase):
         self._write('expired1', expires_in=-86400)
         stats, _ = self._run(_Resp(200, {'accessToken': 'new-at'}))
         self.assertEqual(stats['renewed'], 1)
+
+    def test_skip_tasks_still_renews_token(self) -> None:
+        """「不参与定时任务」只停成长任务，**不能停令牌保活**。
+
+        只转发的账号若连续期也停掉，AT 到期后转发就会 401（约两个月后自动废号）。
+        """
+        self._write('skiptask1', expires_in=3600, skip_tasks=True)
+        stats, calls = self._run(_Resp(200, {'accessToken': 'new-at'}))
+        self.assertEqual(stats['skipped'], 0, 'skip_tasks 账号被跳过续期了')
+        self.assertEqual(stats['renewed'], 1)
+        self.assertEqual(len(calls), 1)
+        raw = json.loads((self.dir / 'workbuddy-skiptask1.json').read_text(encoding='utf-8'))
+        self.assertEqual(raw['auth']['accessToken'], 'new-at')
+        self.assertIs(raw['skip_tasks'], True, '续期把 skip_tasks 开关弄丢了')
 
     def test_missing_refresh_token_counted_as_failure(self) -> None:
         """没有 refreshToken 要如实记失败，用户才知道这个号只能重新扫码。"""

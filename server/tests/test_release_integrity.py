@@ -12,7 +12,8 @@ GitHub Release（HTTPS），更新器下载后核对**发布页给的 sha256 摘
   1. 摘要一致 → 放行，并把结果记进状态（界面显示「已校验」）
   2. 摘要不一致 → 拒绝，且不落盘（攻击者换包的主要目标）
   3. 大小不符（下载被截断）→ 拒绝，并说清是「再点一次更新」就能解决的事
-  4. 拿不到发布页摘要（免 API 的回退路径）→ 照装，但**如实记成未比对**并打出本地摘要
+  4. 拿不到发布页摘要（免 API 的回退路径）→ **默认拒绝**；只有显式设置
+     `WB_ALLOW_UNVERIFIED_UPDATE=1` 才照装，并如实记成未比对、打出本地摘要
   5. 校验发生在**解压之前**（先确认包下全了、没被换过，再谈包里的内容）
   6. 旧的签名机制不留残渣（公钥、WB_SKIP_SIGNATURE、release-signing-key.pub）
   7. 发布侧：工作流把 sha256 印进发布说明；deploy/verify-release.sh 校的也是 sha256
@@ -26,10 +27,12 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import os
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 _ROOT = Path(__file__).resolve().parents[2]
 
@@ -108,10 +111,25 @@ class DownloadIntegrityTest(unittest.TestCase):
         self.assertIn('大小不符', msg)
         self.assertIn('再点一次更新', msg)
 
-    def test_missing_digest_installs_but_says_not_compared(self) -> None:
-        """回退路径拿不到摘要：照装（否则 API 被限流就没法更新），但如实标注。"""
+    def test_missing_digest_is_refused_by_default(self) -> None:
+        """回退路径拿不到摘要：默认拒绝（更新器以 root 运行，不能只靠 HTTPS）。"""
         rep = _Rep()
-        self.mod.verify_download(self.pkg, {'pkg_size': None, 'pkg_digest': ''}, rep)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('WB_ALLOW_UNVERIFIED_UPDATE', None)
+            with self.assertRaises(RuntimeError) as ctx:
+                self.mod.verify_download(
+                    self.pkg, {'pkg_size': None, 'pkg_digest': ''}, rep)
+        msg = str(ctx.exception)
+        self.assertIn('无法从 GitHub API 取得发布包摘要', msg)
+        self.assertIn('WB_ALLOW_UNVERIFIED_UPDATE=1', msg)
+        self.assertIsNone(rep.integrity, '拒绝时不该记成「已校验」')
+
+    def test_missing_digest_installs_with_explicit_opt_out(self) -> None:
+        """显式接受风险才照装，并如实标注未比对。"""
+        rep = _Rep()
+        with mock.patch.dict(os.environ, {'WB_ALLOW_UNVERIFIED_UPDATE': '1'}):
+            self.mod.verify_download(
+                self.pkg, {'pkg_size': None, 'pkg_digest': ''}, rep)
         self.assertEqual(rep.integrity['status'], 'none')
         self.assertTrue(rep.warned(), '没比对摘要却不当回事 —— 应该告警')
         self.assertIn('未比对发布页摘要', rep.text())

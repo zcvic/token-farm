@@ -100,6 +100,42 @@ class ServiceTest(unittest.TestCase):
         self.assertTrue(third['changed'])
         self.assertFalse(fourth['changed'])
 
+    def test_concurrent_upstream_write_is_not_lost(self) -> None:
+        """上游在「读—写」之间重写了文件：不能拿旧快照把新令牌盖回去。
+
+        模拟真实竞态：上游保活刷新成功后整份写回 auth 文件，而我们刚读完旧内容。
+        没有 mtime/size 复核时，这里会以旧快照落盘，把 `fresh-token` 冲回 `tok-…`
+        ——用户看到「续期成功但账号仍然过期」。
+        """
+        import pathlib
+        import time
+
+        real_read = pathlib.Path.read_text
+        real_write = pathlib.Path.write_text
+        fired = {'done': False}
+
+        def racing_read(p, *a, **kw):
+            text = real_read(p, *a, **kw)
+            if p == self.path and not fired['done']:
+                fired['done'] = True
+                doc = json.loads(text)
+                doc['auth']['accessToken'] = 'fresh-token'
+                doc['auth']['refreshToken'] = 'fresh-refresh'
+                time.sleep(0.01)     # 越过文件系统 mtime 的同一刻度
+                real_write(p, json.dumps(doc), encoding='utf-8')
+            return text
+
+        with mock.patch.object(pathlib.Path, 'read_text', racing_read):
+            r = wb2api.set_account_skip_tasks(self.fname, True)
+
+        self.assertTrue(fired['done'], '竞态没有被触发，用例失效')
+        self.assertTrue(r['changed'])
+        after = self._raw()
+        self.assertEqual(after['auth']['accessToken'], 'fresh-token',
+                         '旧快照覆盖了上游刚写入的新令牌')
+        self.assertEqual(after['auth']['refreshToken'], 'fresh-refresh')
+        self.assertIs(after['skip_tasks'], True)
+
     def test_uid_locates_existing_file(self) -> None:
         # 故意用非规范文件名：uid 定位必须能找到它，而不是按规范名新建副本
         odd = self.dir / 'workbuddy_new.json'

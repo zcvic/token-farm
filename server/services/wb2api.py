@@ -236,17 +236,31 @@ def set_account_skip_tasks(filename: str = '', enabled: bool = True,
     if path.is_symlink():
         raise ValueError('账号文件不能是符号链接')
     with file_lock(path):
-        raw = json.loads(path.read_text(encoding='utf-8'))
-        if not isinstance(raw, dict):
-            raise ValueError('账号文件格式异常')
-        current = raw.get('skip_tasks') is True
-        changed = current != enabled
-        if changed:
+        # 乐观并发：上游进程刷新令牌时会用它的 SaveAtomic 重写同一个文件。
+        # file_lock 只覆盖本进程，读—改—写之间仍可能被上游插进一次完整写入；
+        # 若我们拿旧快照直接覆盖，会把刚续期的新 accessToken 盖回旧值。
+        # 写前比较 mtime/size，变了就重读重试（窗口从「读整份文件」缩到
+        # 「stat → rename」的极短一段）。
+        for _ in range(3):
+            stat = path.stat()
+            raw = json.loads(path.read_text(encoding='utf-8'))
+            if not isinstance(raw, dict):
+                raise ValueError('账号文件格式异常')
+            current = raw.get('skip_tasks') is True
+            changed = current != enabled
+            if not changed:
+                break
             if enabled:
                 raw['skip_tasks'] = True
             else:
                 raw.pop('skip_tasks', None)
+            now_stat = path.stat()
+            if (now_stat.st_mtime_ns, now_stat.st_size) != (stat.st_mtime_ns, stat.st_size):
+                continue        # 别的进程刚写过：重读，别用旧快照覆盖
             _atomic_write_json(path, raw)
+            break
+        else:
+            raise ValueError('账号文件正在被频繁更新（可能正在续期），请稍后重试')
     account = raw.get('account') if isinstance(raw.get('account'), dict) else {}
     return {
         'file': path.name,

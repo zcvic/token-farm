@@ -181,18 +181,27 @@ def has_payload_frame(text: str) -> bool:
     return False
 
 
+# 首帧探测缓冲上限：正常 SSE 帧远小于它；异常上游持续发无换行大块时，
+# 超过就只保留尾部（见 `first_frame_probe` 的说明）。
+_FIRST_FRAME_BUF_MAX = 1 << 20
+
+
 def first_frame_probe(buffer: str, piece: str) -> tuple[str, bool]:
     """跨块判定首帧：返回 (新的待判缓冲, 本块是否已见到首个带负载帧)。
 
     调用方在 `first_frame_ms is None` 时逐块调用；命中后就不用再调了。
     `aiter_bytes` 不保证按行/按帧切块，`data:` 可能被 chunk 边界切开，所以
     未命中时只保留最后一行——纯保活流会一直发 `: keepalive`，不能让缓冲无限长。
+    异常上游持续发**无换行**的大块时，按行裁剪不生效；超过上限就只留尾部，
+    避免内存无限增长、也避免每块全量重扫（O(n²)）。
     """
     buffer += piece
     if has_payload_frame(buffer):
         return '', True
     if '\n' in buffer:
         buffer = buffer.rsplit('\n', 1)[1]
+    elif len(buffer) > _FIRST_FRAME_BUF_MAX:
+        buffer = buffer[-4096:]
     return buffer, False
 
 

@@ -1612,3 +1612,48 @@ ee2a75b572695e3ecae1d54fe7afa2b5263bf9f1
 071b113e152573351259f9473f56c6c736439c4f
 
 
+# ---- 2026-11-28 第三十三批：上游 manager 071b113e15 → 72b12eed33（12 个非 merge 提交） ----
+#      仓库：https://github.com/ithtelab/workbuddy-manager
+#      本批取 8 项，来自 2ebe34c390 与 bba6b3a577；其余 4 个是本仓已同步提交经上游
+#      重写历史后的新 SHA，另 4 个是 CI / 发版说明 / 版本号，不取。
+#      已取（按本仓结构重写）：
+#        · 2ebe34c390 发版前安全审查修复（只取适用本仓的部分）：
+#          - 令牌保活不再被 skip_tasks 跳过：renew.refresh_all 删掉该跳过分支，
+#            否则只转发的账号约 60 天后 AT 到期必 401；新增
+#            test_skip_tasks_still_renews_token，并同步账号页徽章文案。
+#          - 更新链 fail-closed：deploy/update.py 的回退路径拿不到发布页摘要时
+#            默认 raise，只有 WB_ALLOW_UNVERIFIED_UPDATE=1 才继续；原有
+#            「照装但标注未比对」用例改为「拒绝」+「显式接受」两条
+#            （test_release_integrity / test_update_e2e）。
+#          - skip_tasks 写入可靠性：wb2api.set_account_skip_tasks 在读—改—写前
+#            比较 mtime/size，被上游续期插写就重读重试（最多 3 次）；
+#            routers/accounts.py 用 asyncio.to_thread 承接磁盘 I/O，changed 后
+#            显式失效账号缓存。新增并发竞态用例。
+#          - 需重登优先于旧余额：accounts 页 renderCredits 在 needs_relogin 时
+#            直接显示徽章；dashboard 的 unusable/valid 计入 needsRelogin，积分
+#            失败横幅的重试同时 reload 积分线，健康快照档位补 needsRelogin。
+#          - AccountRiskWarnings 加载失败时强制展开（错误行不能藏在折叠区）。
+#          - 首帧缓冲上限：wbforward.first_frame_probe 超过 1MB 只留尾部 4096
+#            字符，防异常上游持续发无换行大块造成内存增长与 O(n²) 重扫。
+#          - 五个 locale 的 skipTasksBadgeTitle 改为「token 保活/续期照常」。
+#        · bba6b3a577 排序偏好持久化（P2）：
+#          display-prefs.ts 增加 get/setAccountsSort(Direction) 与穷举哨兵，
+#          accounts 页挂载后回填、选档/切向/清除筛选时写回；拖拽自动切「自定义
+#          顺序」不写偏好。新增 web/lib/accounts-sort.test.mjs 与
+#          server/tests/test_accounts_sort.py（含 SortKey/哨兵双向等值断言）。
+#      未取：
+#        · 2ebe34c390 中的 DB 压缩、speedhealth、maintenance、tencent 成本迁移、
+#          realm.cli_ua / /v3/config 强制 CLI UA、代理日志脱敏：本仓无对应模块，
+#          或已有等价实现（realm._ua 本就三段式，wb2api 无 ua_style 落点）。
+#        · RefreshPlanCard 的签到双开关与 schedulerKeepNote：本仓没有
+#          DailyTasksSection（签到开关在 settings 页的另一套结构），无落点。
+#        · cbc104487f / 272ecf1030 / b7949e23ad / 52d13a578f / 0df3532790 /
+#          72b12eed33：CI、发版说明、版本号与 web 测试工作流，本仓流程不同。
+#        · eb7c39cd42 / 444c98411e / 6d05b201d9 / 299d337a65：与第三十二批已取
+#          内容相同（上游重写历史后的新 SHA），不重复。
+#      锚点提交：72b12eed33c5a0426ae267c9c73d3297768d0dad（本批取到的最新提交）
+#      上一次基线：071b113e152573351259f9473f56c6c736439c4f
+2ebe34c3903b4f34c4434a5ab2dc30a5ac321bf8
+bba6b3a57750f8319b5eae9d1fd0aec19a252e69
+
+

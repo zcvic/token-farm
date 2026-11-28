@@ -284,6 +284,18 @@ class HasPayloadFrameTest(unittest.TestCase):
             self.assertFalse(hit)
         self.assertLess(len(buf), 64, '保活流不能让首帧缓冲无限增长')
 
+    def test_probe_caps_buffer_on_big_no_newline_chunk(self) -> None:
+        """异常上游持续发无换行大块：缓冲不能无限长（1MB 上限，超了留尾部）。
+
+        正常 SSE 帧远小于上限；这条防的是内存被一个坏掉的上游撑爆，以及
+        每块全量重扫导致的 O(n²)。
+        """
+        cap = wbforward._FIRST_FRAME_BUF_MAX
+        buf, hit = wbforward.first_frame_probe('', 'x' * (cap + 4096))
+        self.assertFalse(hit)
+        self.assertLessEqual(len(buf), cap, '首帧缓冲超过了上限')
+        self.assertEqual(buf, 'x' * 4096, '超限时应保留尾部（可能是被切开的帧）')
+
     def test_probe_ignores_done_only_stream(self) -> None:
         buf, hit = wbforward.first_frame_probe('', 'data: [DONE]\n\n')
         self.assertFalse(hit)
