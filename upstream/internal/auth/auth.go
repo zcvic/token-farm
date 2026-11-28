@@ -174,6 +174,21 @@ func (a *Auth) DomainValue() string {
 	return a.Domain
 }
 
+// FilePathValue 加锁读取来源文件路径。
+//
+// FilePath 原先只在 LoadDir 解析后写一次、之后只读，所以各处直接读字段；但
+// AdoptNewer 现在会在运行期把它补/换到胜出文件上（state.json 恢复的占位凭证需要
+// 拿到写回目标），热重载 goroutine 与调度器/开学季任务读取同一条目时会构成数据竞争。
+// 读侧（authLastWrite、school 的账号文件名）一律经此取值，勿直读字段。
+func (a *Auth) FilePathValue() string {
+	if a == nil {
+		return ""
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.FilePath
+}
+
 // RefreshTokenValue 加锁读取 RefreshToken（同 AccessTokenValue：RefreshToken 在锁内
 // 改写它）。调度器的「有无凭证」前置守卫（checkin/keepalive/travel 的
 // `a.RefreshToken == ""`）必须经此取值，勿直读字段。
@@ -494,6 +509,7 @@ func (a *Auth) AdoptNewer(src *Auth) bool {
 		Nickname: src.Nickname, ProxyName: src.ProxyName, DeviceToken: src.DeviceToken,
 		Weight: src.Weight, expiresAtMillis: src.expiresAtMillis,
 		SkipTasks: src.SkipTasks,
+		FilePath:  src.FilePath,
 	}
 	src.mu.Unlock()
 
@@ -518,6 +534,19 @@ func (a *Auth) AdoptNewer(src *Auth) bool {
 	}
 	if a.SkipTasks != in.SkipTasks {
 		a.SkipTasks = in.SkipTasks
+		changed = true
+	}
+	// 来源文件路径必须跟上：池启动时先用 state.json 建**占位凭证**（FilePath 为空），
+	// 随后 SyncToDir 用磁盘读出的完整凭证 AdoptNewer 进来。不补 FilePath 的话，
+	// 这类「重启后从 state.json 恢复」的账号会一直报 no FilePath set（auth.go
+	// SaveAtomic），刷新成功的新令牌落不了盘——磁盘留着旧 refresh token，上游轮换后
+	// 下次重启该号直接刷新失败。空 src（纯内存构造）不回填，避免把有效路径清掉。
+	//
+	// 覆盖而非仅补空：同一 uid 出现在多个文件时 LoadAuthFiles 按 mtime 升序、
+	// 后载入者胜出，令牌与路径必须指向同一个胜出文件；只补空会让写入落到落败的旧文件，
+	// 文件 mtime 反而前移，下一轮胜负翻转。
+	if in.FilePath != "" && a.FilePath != in.FilePath {
+		a.FilePath = in.FilePath
 		changed = true
 	}
 	if in.AccessToken == "" || in.AccessToken == a.AccessToken {

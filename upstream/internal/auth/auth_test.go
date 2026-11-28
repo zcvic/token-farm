@@ -589,4 +589,31 @@ func TestAdoptNewer(t *testing.T) {
 			t.Errorf("token=%q want k2", a.AccessToken)
 		}
 	})
+
+	// FilePath 是「刷新成功后写回哪个文件」的唯一来源。占位凭证（state.json 恢复）
+	// 没有路径，不补的话 SaveAtomic 恒报 no FilePath set（详见 pool 的恢复测试）。
+	t.Run("来源文件路径跟随磁盘", func(t *testing.T) {
+		a := &Auth{UID: "u1"} // 占位对象：无 FilePath
+		src := &Auth{UID: "u1", AccessToken: "at", FilePath: "/auths/a.json"}
+		if !a.AdoptNewer(src) {
+			t.Fatal("补上 FilePath 应报告改动")
+		}
+		if a.FilePath != "/auths/a.json" {
+			t.Errorf("FilePath=%q want /auths/a.json", a.FilePath)
+		}
+		// 同 uid 多文件时后载入者（胜出文件）必须覆盖旧路径，否则写入会落到落败文件。
+		if !a.AdoptNewer(&Auth{UID: "u1", AccessToken: "at", FilePath: "/auths/b.json"}) {
+			t.Fatal("换成胜出文件应报告改动")
+		}
+		if a.FilePath != "/auths/b.json" {
+			t.Errorf("FilePath=%q want /auths/b.json", a.FilePath)
+		}
+		// 纯内存构造（无来源文件）不得把已有路径清空。
+		if a.AdoptNewer(&Auth{UID: "u1", AccessToken: "at"}) {
+			t.Error("空 FilePath 不该报告改动")
+		}
+		if a.FilePath != "/auths/b.json" {
+			t.Errorf("FilePath 被空值清掉: %q", a.FilePath)
+		}
+	})
 }

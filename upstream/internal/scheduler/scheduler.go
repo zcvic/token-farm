@@ -1025,10 +1025,14 @@ const keepaliveUnknownExpiryGap = 24 * time.Hour
 // authLastWrite 返回账号 auth 文件的最后写入时刻（≈ 最近一次刷新时刻）。
 // FilePath 为空或 stat 失败返回 ok=false，调用方按「无法判断上次刷新」处理。
 func authLastWrite(a *auth.Auth) (time.Time, bool) {
-	if a == nil || a.FilePath == "" {
+	if a == nil {
 		return time.Time{}, false
 	}
-	fi, err := os.Stat(a.FilePath)
+	fp := a.FilePathValue() // 运行期会被热重载更新（占位凭证补路径），必须加锁读
+	if fp == "" {
+		return time.Time{}, false
+	}
+	fi, err := os.Stat(fp)
 	if err != nil {
 		return time.Time{}, false
 	}

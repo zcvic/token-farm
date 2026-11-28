@@ -124,7 +124,7 @@ func (s *Scheduler) taskAccountFiles() []string {
 		if a == nil || a.SkipTasks {
 			continue
 		}
-		name := strings.TrimSpace(a.FilePath)
+		name := strings.TrimSpace(a.FilePathValue()) // 运行期会被热重载更新，需加锁读
 		if name == "" {
 			continue
 		}
