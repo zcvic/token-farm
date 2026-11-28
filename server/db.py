@@ -386,7 +386,12 @@ CREATE TABLE IF NOT EXISTS task_logs (
   level     TEXT NOT NULL DEFAULT 'ok',
   credits   INTEGER NOT NULL DEFAULT 0,
   message   TEXT,
-  dedup_key TEXT NOT NULL UNIQUE
+  dedup_key TEXT NOT NULL UNIQUE,
+  -- 平台归属（trae / qoder …）；空串 = WorkBuddy / 上游自动任务。
+  -- 平台页的「任务」记录按它隔离：WorkBuddy 那套采集行与平台续期行不能混在一起。
+  platform  TEXT NOT NULL DEFAULT '',
+  -- 平台账号的版本口径（cn / global）；平台续期行才有，空串 = WorkBuddy。
+  realm     TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_task_logs_ts ON task_logs(ts);
 
@@ -878,6 +883,12 @@ _MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ('checkin_logs', 'platform', "TEXT NOT NULL DEFAULT ''"),
     ('checkin_logs', 'realm', "TEXT NOT NULL DEFAULT ''"),
     ('checkin_logs', 'credits', 'INTEGER NOT NULL DEFAULT 0'),
+    # 自动任务记录的平台归属。平台的令牌续期 / 任务动作由本端写入，平台页要
+    # 单独列出；空串 = WorkBuddy 上游采集行，保持旧页面的筛选口径不变。
+    ('task_logs', 'platform', "TEXT NOT NULL DEFAULT ''"),
+    # 平台续期记录的版本（cn / global）。没有它，Trae 国际版的续期记录会混进
+    # 国内版视图——账号页按版本过滤，记录页却两版混排。
+    ('task_logs', 'realm', "TEXT NOT NULL DEFAULT ''"),
     # 请求 ID（同步自 workbuddy2api-panel）：响应头 `X-Request-Id` 的值。
     # 历史行没有它（NULL），日志页按 ID 过滤时只能查到功能上线后的请求。
     ('request_logs', 'request_id', 'TEXT'),
@@ -1685,8 +1696,12 @@ def count_checkin_logs(
     return int(row['n']) if row else 0
 
 
-def clear_checkin_logs() -> None:
-    execute('DELETE FROM checkin_logs')
+def clear_checkin_logs(platform: str | None = None) -> None:
+    """清空签到记录。`platform` 给定则只删该平台的行（平台任务页用）。"""
+    if platform is None:
+        execute('DELETE FROM checkin_logs')
+        return
+    execute('DELETE FROM checkin_logs WHERE platform = ?', (platform,))
 
 
 # ── 上游自动任务日志 ─────────────────────────────────────
@@ -1707,6 +1722,8 @@ def add_task_logs(entries: list[dict]) -> int:
             int(e.get('credits') or 0),
             str(e.get('message') or '')[:500],
             str(e.get('dedup_key') or ''),
+            str(e.get('platform') or ''),
+            str(e.get('realm') or ''),
         )
         for e in entries
     ]
@@ -1714,8 +1731,9 @@ def add_task_logs(entries: list[dict]) -> int:
         conn = connect()
         before = conn.total_changes
         conn.executemany(
-            'INSERT OR IGNORE INTO task_logs(ts, uid, kind, level, credits, message, dedup_key) '
-            'VALUES(?, ?, ?, ?, ?, ?, ?)',
+            'INSERT OR IGNORE INTO task_logs('
+            'ts, uid, kind, level, credits, message, dedup_key, platform, realm'
+            ') VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)',
             rows,
         )
         conn.commit()
@@ -2230,6 +2248,8 @@ def _task_log_where(
     uid: str | None = None,
     kind: str | None = None,
     days: int | None = None,
+    platform: str | None = None,
+    realm: str | None = None,
 ) -> tuple[str, list[Any]]:
     where: list[str] = []
     args: list[Any] = []
@@ -2239,6 +2259,15 @@ def _task_log_where(
     if kind:
         where.append('kind = ?')
         args.append(kind)
+    # `platform` 为 None = 不筛（内部统计 / 旧调用）；空串是**有效值**，
+    # 表示只看 WorkBuddy 行。不能写成 `if platform:`，那会把两者混在一起。
+    if platform is not None:
+        where.append('platform = ?')
+        args.append(platform)
+    # 版本同上：None = 不筛。WorkBuddy 行 realm 为空，路由层仍走 uid 映射。
+    if realm is not None:
+        where.append('realm = ?')
+        args.append(realm)
     d = clamp_days(days)
     if d:
         where.append('ts >= ?')
@@ -2253,8 +2282,10 @@ def list_task_logs(
     *,
     offset: int = 0,
     days: int | None = None,
+    platform: str | None = None,
+    realm: str | None = None,
 ) -> list[dict]:
-    clause, args = _task_log_where(uid, kind, days)
+    clause, args = _task_log_where(uid, kind, days, platform, realm)
     rows = query(
         f'SELECT * FROM task_logs{clause} ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?',
         (*args, min(2000, max(1, limit)), max(0, int(offset))),
@@ -2268,6 +2299,8 @@ def list_task_logs(
             'level': r['level'],
             'credits': r['credits'],
             'message': r['message'],
+            'platform': r['platform'],
+            'realm': r['realm'],
         }
         for r in rows
     ]
@@ -2277,23 +2310,28 @@ def count_task_logs(
     uid: str | None = None,
     kind: str | None = None,
     days: int | None = None,
+    platform: str | None = None,
+    realm: str | None = None,
 ) -> int:
     """当前筛选下的总条数（分页用）。
 
     分页必须用筛选后的总数：此前界面徽章取的是全局统计，而列表只取前 500 条，
     会出现「徽章说 2200 条、实际只能看到 500 条」且更早记录翻不到的情况。
     """
-    clause, args = _task_log_where(uid, kind, days)
+    clause, args = _task_log_where(uid, kind, days, platform, realm)
     row = query_one(f'SELECT COUNT(*) AS n FROM task_logs{clause}', args)
     return int(row['n']) if row else 0
 
 
-def task_log_stats(days: int | None = None) -> dict:
+def task_log_stats(days: int | None = None,
+                   platform: str | None = None,
+                   realm: str | None = None) -> dict:
     """按类型汇总条数与累计积分，用于页面上方的概览。
 
     days 让概览与列表的时间范围保持一致，否则筛选后数字会对不上。
+    platform / realm 同 `_task_log_where`：None = 不筛，空串 = 只看 WorkBuddy。
     """
-    clause, args = _task_log_where(days=days)
+    clause, args = _task_log_where(days=days, platform=platform, realm=realm)
     rows = query(
         'SELECT kind, COUNT(*) AS n, COALESCE(SUM(credits), 0) AS credits '
         f'FROM task_logs{clause} GROUP BY kind',
@@ -2311,8 +2349,12 @@ def task_log_stats(days: int | None = None) -> dict:
     }
 
 
-def clear_task_logs() -> None:
-    execute('DELETE FROM task_logs')
+def clear_task_logs(platform: str | None = None) -> None:
+    """清空自动任务记录。`platform` 给定则只删该平台的行（平台任务页用）。"""
+    if platform is None:
+        execute('DELETE FROM task_logs')
+        return
+    execute('DELETE FROM task_logs WHERE platform = ?', (platform,))
 
 
 # ── 用量回填 ─────────────────────────────────────────────

@@ -1860,6 +1860,9 @@ def checkin_logs(
     # 各表都取到 start+size，保证合并后第 start..start+size 条一定在候选里
     want = start + size
 
+    # 不传 platform = WorkBuddy 口径（只看 platform=''），与 /task-logs 同一约定：
+    # 平台签到行必须显式带 platform，否则 WorkBuddy 任务页会把 Trae / Qoder 的
+    # 签到记录混进来（也会让该页的「清空」误删平台历史）。
     # 平台页：只看本平台，不合并 WorkBuddy 的 task_logs；realm 直接按列筛。
     scope = str(platform or '').strip().lower()
     if scope:
@@ -1890,13 +1893,15 @@ def checkin_logs(
     if realm_map is not None:
         want = max(want, 2000)
 
-    local = db.list_checkin_logs(limit=want, uid=uid, offset=0, days=days)
-    local_total = db.count_checkin_logs(uid=uid, days=days)
+    local = db.list_checkin_logs(limit=want, uid=uid, offset=0, days=days,
+                                 platform='')
+    local_total = db.count_checkin_logs(uid=uid, days=days, platform='')
     local_items = [{**r, 'auto': False} for r in local]
 
     # 上游自动签到（采集器落库的 kind='checkin'）
-    auto_rows = db.list_task_logs(limit=want, uid=uid, kind='checkin', offset=0, days=days)
-    auto_total = db.count_task_logs(uid=uid, kind='checkin', days=days)
+    auto_rows = db.list_task_logs(limit=want, uid=uid, kind='checkin', offset=0,
+                                  days=days, platform='')
+    auto_total = db.count_task_logs(uid=uid, kind='checkin', days=days, platform='')
     auto_items = [
         {
             # 与 checkin_logs 的 id 空间不同，加偏移前缀避免前端 key 冲突
@@ -1943,8 +1948,10 @@ def checkin_logs(
         # 分别给出，便于界面说明「本端 N 条 / 自动 M 条」。
         #
         # **这两个数故意不按版本过滤**（与上面的 `total` 不同）：界面用它说明
-        # 「清空会删掉多少条」，而清空是整表操作、不分版本——按版本过滤会让提示
-        # 少说数量。两个口径各有用途，别把它们「统一」掉。
+        # 「清空会删掉多少条」，而这里的清空按平台作用域执行、不分版本——按版本
+        # 过滤会让提示少说数量。两个口径各有用途，别把它们「统一」掉。
+        # （平台作用域：本接口的 WorkBuddy 分支只统计 platform='' 的行，与清空
+        # 的删除范围一致，平台的签到历史不会被算进来。）
         'local_total': local_total,
         'auto_total': auto_total,
         # 两个版本合计的条数（版本筛选生效时，`total` 只数当前版本）
@@ -1953,8 +1960,17 @@ def checkin_logs(
 
 
 @router.post('/checkin-logs/clear')
-def clear_checkin_logs(user: dict = Depends(security.require_session_admin)) -> dict:
-    db.clear_checkin_logs()
+def clear_checkin_logs(
+    platform: str | None = None,
+    user: dict = Depends(security.require_session_admin),
+) -> dict:
+    """清空签到记录。
+
+    `platform` 省略 = 清全部（管理脚本口径）；`platform=` 空串 = 只清 WorkBuddy
+    行（WorkBuddy 任务页的「清空」——各平台的签到历史由平台页自己管理）。
+    """
+    scope = None if platform is None else str(platform).strip().lower()
+    db.clear_checkin_logs(scope)
     return {'ok': True}
 
 
@@ -2133,6 +2149,7 @@ def task_logs(
     kind: str | None = None,
     days: int | None = None,
     realm: str | None = None,
+    platform: str | None = None,
     user: dict = Depends(security.current_user),
 ) -> dict:
     """上游自动任务留痕（猫猫旅行 / 活跃上报 / 自动签到 / 保活）。
@@ -2142,13 +2159,24 @@ def task_logs(
 
     分页返回：列表只取当前页，`total` 为**当前筛选下**的总数，
     概览 `stats` 也按同一时间范围统计，保证数字与列表一致。
+
+    `platform` 非空时只看该平台的记录（Trae / Qoder 等页面）：平台续期由本端
+    写入 `task_logs.platform`，与 WorkBuddy 上游采集行（platform=''）互不混排。
     """
     limit = max(1, min(int(limit), 500))
     offset = max(0, min(int(offset), 10_000_000))
-    logs = db.list_task_logs(limit=limit, uid=uid, kind=kind, offset=offset, days=days)
+    # 不传 platform = WorkBuddy 口径（只看 platform=''）。平台行必须显式带
+    # platform，否则 WorkBuddy 任务页会把 Trae 的续期记录混进来。
+    scope = str(platform or '').strip().lower()
+    # 平台行有 realm 列，直接按列筛；WorkBuddy 行没有，仍走下面的 uid 映射。
+    db_realm = _normalize_realm(realm) if scope else None
+    logs = db.list_task_logs(
+        limit=limit, uid=uid, kind=kind, offset=offset, days=days,
+        platform=scope, realm=db_realm,
+    )
 
-    # 按版本过滤（realm 为空则不过滤）。日志表无 realm 列，按账号表映射 uid
-    realm_map = _realm_uid_filter(realm)
+    # 按版本过滤（WorkBuddy：日志表无 realm 列，按账号表映射 uid）
+    realm_map = None if scope else _realm_uid_filter(realm)
     if realm_map is not None:
         logs = [r for r in logs
                 if _uid_matches_realm(str(r.get('uid') or ''), realm_map, realm)]
@@ -2171,12 +2199,14 @@ def task_logs(
     # 筛选栏是否渲染，点进一个没有记录的类型时它就变成 0 → **整条筛选栏消失**，
     # 用户再也切不回「全部」，只能刷新页面。
     # 也就是说：筛选栏的可见性绝不能依赖筛选结果本身。
-    stats = db.task_log_stats(days=days)
-    total = db.count_task_logs(uid=uid, kind=kind, days=days)
+    stats = db.task_log_stats(days=days, platform=scope, realm=db_realm)
+    total = db.count_task_logs(uid=uid, kind=kind, days=days,
+                               platform=scope, realm=db_realm)
     if realm_map is not None:
         # 版本过滤只能按行做（日志表没有 realm 列）。注意这里**不带 kind**：
         # 要的就是「该版本下所有类型」的分布。
-        all_rows = db.list_task_logs(limit=2000, uid=uid, kind=None, offset=0, days=days)
+        all_rows = db.list_task_logs(limit=2000, uid=uid, kind=None, offset=0,
+                                     days=days, platform=scope)
         kept = [r for r in all_rows
                 if _uid_matches_realm(str(r.get('uid') or ''), realm_map, realm)]
         by_kind: dict[str, dict] = {}
@@ -2212,8 +2242,18 @@ async def collect_task_logs(user: dict = Depends(security.require_admin)) -> dic
 
 
 @router.post('/task-logs/clear')
-def clear_task_logs(user: dict = Depends(security.require_session_admin)) -> dict:
-    db.clear_task_logs()
+def clear_task_logs(
+    platform: str | None = None,
+    user: dict = Depends(security.require_session_admin),
+) -> dict:
+    """清空自动任务记录。
+
+    `platform` 省略 = 清全部（管理脚本口径）；`platform=` 空串 = 只清 WorkBuddy
+    行（WorkBuddy 任务页的「清空」——它只展示 platform='' 的记录，不能顺手把
+    Trae 的续期历史一起删掉）。
+    """
+    scope = None if platform is None else str(platform).strip().lower()
+    db.clear_task_logs(scope)
     return {'ok': True}
 
 

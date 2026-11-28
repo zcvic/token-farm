@@ -1057,6 +1057,7 @@ access token、不能刷新，也没有 userId，导入时按 token 摘要生成
 | 商汤小浣熊 | **refreshToken** `refreshExpiredAt` | 3 天 | access token 约 3 小时且由 `_token_for` 按需轮换；refresh token 一次性、约 30 天，按 access 判会每小时轮换一遍 |
 | 华为云 CodeArts 码道 | **STS 凭据** `expiredAt` | 10 分钟（`TOKEN_SKEW_SECONDS`） | STS 临时凭据只有约 1 小时，且刷新本身就要做一次 DPoP 签名请求；按 10 分钟余量提前换新，与 `_token_for` 的判据一致，避免巡检与第一次请求各刷一遍 |
 | AutoClaw | **refreshToken** `refreshExpiredAt` | 3 天 | access token 约 5 小时且由 `_token_for` 按需轮换；refresh token 一次性，按 access 判会每小时轮换一遍 |
+| Accio | accessToken `expiredAt` | 2 小时 | upstream 只下发 access 的寿命（refresh token 没有单独的 `refreshExpiredAt`）；2 小时窗口配 1 小时巡检，足够在过期前换新 |
 
 三条共同口径：
 
@@ -1066,7 +1067,7 @@ access token、不能刷新，也没有 userId，导入时按 token 摘要生成
 - **解不出到期时间就不刷**，交给「刷新」按钮与计划任务，不按小时去猜。
 - **停用的号跳过**；「仅签到」的号照常续期（它只是不参与对话，凭证要活着）。
 
-以下五个平台**有意不在巡检里**：
+以下六个平台**有意不在巡检里**：
 
 - **Loomy**：没有 refresh token，只能密码重登。按小时对一批账号重复登录既没有
   意义，也容易触发风控；闲置号在下次请求 401 时自动重登即可（见
@@ -1083,6 +1084,8 @@ access token、不能刷新，也没有 userId，导入时按 token 摘要生成
 - **豆包**：凭证是网页 Cookie，没有 refresh token，也拿不到可靠的过期时间
   （失效只能从上游 401 得知）。巡检只能探活，而探活要打额度接口；失效同样由
   401 触发重新抓取 Cookie，不需要定时任务。
+- **灵犀**：凭证与豆包同为网页 Cookie，没有 refresh token，也没有可靠的过期
+  时间可判。失效由 401 触发重新抓取 Cookie；按小时探活只会多打上游。
 
 「令牌刷新计划」默认开启（每 5 天凌晨 3 点全量刷一遍），对 MiniMax 与 Cline
 尤其重要：设备码登录拿不到 refresh token 的寿命，`refreshExpiredAt` 为空的账号
@@ -1105,6 +1108,27 @@ Cline 是同一个问题、同一个做法：access token 约 10 分钟且由适
 `refreshExpiredAt` 缺失时一律跳过，只有「令牌刷新计划」以 `force=True` 调用时才
 真正换发。这与 MiniMax 的「解不出到期时间就不刷」是同一条口径的两种落法：
 一个是「按 refresh 寿命判」，一个是「没有寿命可判就只靠计划任务」。
+
+#### 6.2.1 平台账号页的「任务」视图
+
+每个平台账号页都有「账号 / 任务」切换，任务页对齐 WorkBuddy 的 `/tasks`：
+
+- **签到记录**（`supports_checkin`）：读 `checkin_logs`，按 `platform` + `realm`
+  过滤；清空也只删该平台的行。WorkBuddy 任务页不带 `platform`，只看
+  `platform=''` 的行，两边的「清空」互不影响。
+- **令牌续期记录**（`supports_token_refresh`）：读 `task_logs` 里本平台写入的
+  `kind='keepalive'` 行（`platform` / `realm` 由 `renew._record` 落库），并给出
+  「立即刷新全部」——`POST /api/platforms/{name}/accounts-refresh?force=true`
+  只跑该平台的 `refresh_*_all`，不会顺带刷新别的平台；没有续期能力的平台回
+  400，不伪装成「刷了 0 个」。
+- **平台专属动作**（`supports_tasks`）：邀请码 / 兑换码 / 成长任务等，仍由
+  `PlatformTasksPanel` 承担。
+
+能力位由 `/api/platforms` 返回（`supports_checkin` / `supports_token_refresh` /
+`supports_tasks`），前端据此隐藏整块卡片，**不按平台名硬编码**，也不给没有
+这套概念的平台铺空面板。`task_logs` 的 WorkBuddy 采集行固定 `platform=''`，
+与平台续期行互不混排；`/api/task-logs` 在不带 `platform` 时只返回 WorkBuddy
+行，平台页必须显式带 `platform`。
 
 ### 6.3 三个新平台的能力边界：签到 / 余额 / 续期
 

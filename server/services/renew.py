@@ -367,7 +367,21 @@ def _record_plan(stats: dict) -> None:
     )
 
 
-def _note_failure(name: str, message: str, acct: dict | None = None) -> None:
+def _realm_key(acct: dict | None, platform: str) -> str:
+    """平台账号的版本口径（cn / global）。
+
+    WorkBuddy 的日志表没有版本列（沿用 uid 映射），所以 platform 为空时返回
+    空串。平台账号的 realm 有 `intl` / `global` 两种写法，统一收窄为 `global`；
+    缺省按 `cn`（与各适配器的默认区一致），否则记录会在平台页的版本视图里消失。
+    """
+    if not platform:
+        return ''
+    realm = str((acct or {}).get('realm') or '').strip().lower()
+    return 'global' if realm in ('intl', 'global') else 'cn'
+
+
+def _note_failure(name: str, message: str, acct: dict | None = None,
+                  platform: str = '') -> None:
     """记失败：日志与任务记录都写，但**限频**避免每小时刷屏。
 
     `acct` 是巡检拿到的真实账号行。落库必须用它，而不是把文件名写进 `uid`：
@@ -381,7 +395,7 @@ def _note_failure(name: str, message: str, acct: dict | None = None) -> None:
     _last_fail_log[name] = now
     logger.warning('token 续期失败: %s（%s）', name, message)
     record_acct = acct if isinstance(acct, dict) else {'uid': '', 'nickname': name, 'file': name}
-    _record(record_acct, 0, f'token 自动续期失败：{message}')
+    _record(record_acct, 0, f'token 自动续期失败：{message}', platform=platform)
 
 
 # ── 平台账号（Trae）的 token 续期 ─────────────────────────────
@@ -470,7 +484,8 @@ async def refresh_trae_all(force: bool = False, now: int | None = None) -> dict:
         if not force and expires - now_ts > _RENEW_BEFORE_SECONDS:
             continue
         if not account.get('has_refresh_token'):
-            _note_failure(f'trae/{uid}', '缺少 refreshToken，无法自动续期（需重新登录或导入）')
+            _note_failure(f'trae/{uid}', '缺少 refreshToken，无法自动续期（需重新登录或导入）',
+                          account, platform='trae')
             stats['failed'] += 1
             continue
         stats['checked'] += 1
@@ -478,14 +493,15 @@ async def refresh_trae_all(force: bool = False, now: int | None = None) -> dict:
             # 适配器内部串行（按 uid 加锁）、失败退避、成功后原子落盘并回写客户端。
             await adapter.refresh_account(uid, force=True)
         except Exception as exc:  # noqa: BLE001
-            _note_failure(f'trae/{uid}', err_text(exc))
+            _note_failure(f'trae/{uid}', err_text(exc), account, platform='trae')
             stats['failed'] += 1
             continue
         stats['renewed'] += 1
         _last_fail_log.pop(f'trae/{uid}', None)
         logger.info('Trae token 已续期: %s', uid)
         _record({'uid': uid, 'nickname': str(account.get('nickname') or ''),
-                 'file': uid}, 1, 'token 自动续期成功（Trae）')
+                 'file': uid, 'realm': account.get('realm')}, 1,
+                'token 自动续期成功（Trae）', platform='trae')
     return stats
 
 
@@ -554,7 +570,8 @@ async def refresh_qoder_all(force: bool = False, now: int | None = None) -> dict
             continue
         if not account.get('has_refresh_token'):
             _note_failure(f'qoder/{uid}',
-                          '缺少 refreshToken，无法自动续期（需重新登录或导入 PAT）')
+                          '缺少 refreshToken，无法自动续期（需重新登录或导入 PAT）',
+                          account, platform='qoder')
             stats['failed'] += 1
             continue
         stats['checked'] += 1
@@ -563,14 +580,15 @@ async def refresh_qoder_all(force: bool = False, now: int | None = None) -> dict
             # 绕开它直接打回环 HTTP 会漏掉这两步。它还会顺带强刷一次余额快照。
             await adapter.refresh_account(uid, force=True)
         except Exception as exc:  # noqa: BLE001
-            _note_failure(f'qoder/{uid}', err_text(exc))
+            _note_failure(f'qoder/{uid}', err_text(exc), account, platform='qoder')
             stats['failed'] += 1
             continue
         stats['renewed'] += 1
         _last_fail_log.pop(f'qoder/{uid}', None)
         logger.info('Qoder token 已续期: %s', uid)
         _record({'uid': uid, 'nickname': str(account.get('nickname') or ''),
-                 'file': uid}, 1, 'token 自动续期成功（Qoder）')
+                 'file': uid, 'realm': account.get('realm')}, 1,
+                'token 自动续期成功（Qoder）', platform='qoder')
     return stats
 
 
@@ -611,7 +629,8 @@ async def refresh_minimax_all(force: bool = False, now: int | None = None) -> di
         # 记成失败而不是跳过，否则用户只看到「跳过」却不知道号迟早会掉线。
         if not account.get('has_refresh_token'):
             _note_failure(f'minimax/{uid}',
-                          '缺少 refreshToken，无法自动续期（需重新登录）')
+                          '缺少 refreshToken，无法自动续期（需重新登录）',
+                          account, platform='minimax')
             stats['failed'] += 1
             continue
         if not force:
@@ -628,14 +647,15 @@ async def refresh_minimax_all(force: bool = False, now: int | None = None) -> di
             # 直接调 client.refresh_token 会在落盘前就把旧 token 作废。
             await adapter.refresh_account(uid, force=True)
         except Exception as exc:  # noqa: BLE001
-            _note_failure(f'minimax/{uid}', err_text(exc))
+            _note_failure(f'minimax/{uid}', err_text(exc), account, platform='minimax')
             stats['failed'] += 1
             continue
         stats['renewed'] += 1
         _last_fail_log.pop(f'minimax/{uid}', None)
         logger.info('MiniMax token 已续期: %s', uid)
         _record({'uid': uid, 'nickname': str(account.get('nickname') or ''),
-                 'file': uid}, 1, 'token 自动续期成功（MiniMax Code）')
+                 'file': uid, 'realm': account.get('realm')}, 1,
+                'token 自动续期成功（MiniMax Code）', platform='minimax')
     return stats
 
 
@@ -669,7 +689,8 @@ async def refresh_cline_all(force: bool = False, now: int | None = None) -> dict
             continue
         if not account.get('has_refresh_token'):
             _note_failure(f'cline/{uid}',
-                          '缺少 refreshToken，无法自动续期（需重新登录）')
+                          '缺少 refreshToken，无法自动续期（需重新登录）',
+                          account, platform='cline')
             stats['failed'] += 1
             continue
         if not force:
@@ -689,14 +710,15 @@ async def refresh_cline_all(force: bool = False, now: int | None = None) -> dict
             # 就把旧 refresh token 作废。
             await adapter.refresh_account(uid, force=True)
         except Exception as exc:  # noqa: BLE001
-            _note_failure(f'cline/{uid}', err_text(exc))
+            _note_failure(f'cline/{uid}', err_text(exc), account, platform='cline')
             stats['failed'] += 1
             continue
         stats['renewed'] += 1
         _last_fail_log.pop(f'cline/{uid}', None)
         logger.info('Cline token 已续期: %s', uid)
         _record({'uid': uid, 'nickname': str(account.get('nickname') or ''),
-                 'file': uid}, 1, 'token 自动续期成功（Cline）')
+                 'file': uid, 'realm': account.get('realm')}, 1,
+                'token 自动续期成功（Cline）', platform='cline')
     return stats
 
 
@@ -740,14 +762,15 @@ async def refresh_raccoon_all(force: bool = False, now: int | None = None) -> di
         try:
             await adapter.refresh_account(uid, force=True)
         except Exception as exc:  # noqa: BLE001
-            _note_failure(f'raccoon/{uid}', err_text(exc))
+            _note_failure(f'raccoon/{uid}', err_text(exc), account, platform='raccoon')
             stats['failed'] += 1
             continue
         stats['renewed'] += 1
         _last_fail_log.pop(f'raccoon/{uid}', None)
         logger.info('小浣熊 token 已续期: %s', uid)
         _record({'uid': uid, 'nickname': str(account.get('nickname') or ''),
-                 'file': uid}, 1, 'token 自动续期成功（商汤小浣熊）')
+                 'file': uid, 'realm': account.get('realm')}, 1,
+                'token 自动续期成功（商汤小浣熊）', platform='raccoon')
     return stats
 
 
@@ -797,14 +820,15 @@ async def refresh_codearts_all(force: bool = False, now: int | None = None) -> d
         try:
             await adapter.refresh_account(uid, force=True)
         except Exception as exc:  # noqa: BLE001
-            _note_failure(f'codearts/{uid}', err_text(exc))
+            _note_failure(f'codearts/{uid}', err_text(exc), account, platform='codearts')
             stats['failed'] += 1
             continue
         stats['renewed'] += 1
         _last_fail_log.pop(f'codearts/{uid}', None)
         logger.info('CodeArts STS 凭据已续期: %s', uid)
         _record({'uid': uid, 'nickname': str(account.get('nickname') or ''),
-                 'file': uid}, 1, 'token 自动续期成功（华为云 CodeArts 码道）')
+                 'file': uid, 'realm': account.get('realm')}, 1,
+                'token 自动续期成功（华为云 CodeArts 码道）', platform='codearts')
     return stats
 
 
@@ -851,14 +875,15 @@ async def refresh_autoclaw_all(force: bool = False, now: int | None = None) -> d
         try:
             await adapter.refresh_account(uid, force=True)
         except Exception as exc:  # noqa: BLE001
-            _note_failure(f'autoclaw/{uid}', err_text(exc))
+            _note_failure(f'autoclaw/{uid}', err_text(exc), account, platform='autoclaw')
             stats['failed'] += 1
             continue
         stats['renewed'] += 1
         _last_fail_log.pop(f'autoclaw/{uid}', None)
         logger.info('AutoClaw token 已续期: %s', uid)
         _record({'uid': uid, 'nickname': str(account.get('nickname') or ''),
-                 'file': uid}, 1, 'token 自动续期成功（AutoClaw）')
+                 'file': uid, 'realm': account.get('realm')}, 1,
+                'token 自动续期成功（AutoClaw）', platform='autoclaw')
     return stats
 
 
@@ -900,14 +925,15 @@ async def refresh_accio_all(force: bool = False, now: int | None = None) -> dict
         try:
             await adapter.refresh_account(uid, force=True)
         except Exception as exc:  # noqa: BLE001
-            _note_failure(f'accio/{uid}', err_text(exc))
+            _note_failure(f'accio/{uid}', err_text(exc), account, platform='accio')
             stats['failed'] += 1
             continue
         stats['renewed'] += 1
         _last_fail_log.pop(f'accio/{uid}', None)
         logger.info('Accio token 已续期: %s', uid)
         _record({'uid': uid, 'nickname': str(account.get('nickname') or ''),
-                 'file': uid}, 1, 'token 自动续期成功（Accio）')
+                 'file': uid, 'realm': account.get('realm')}, 1,
+                'token 自动续期成功（Accio）', platform='accio')
     return stats
 
 
@@ -923,6 +949,26 @@ _PLATFORM_RENEWERS = (
     ('autoclaw', 'AutoClaw', refresh_autoclaw_all),
     ('accio', 'Accio', refresh_accio_all),
 )
+
+_PLATFORM_RENEWER_MAP = {name: runner for name, _label, runner in _PLATFORM_RENEWERS}
+
+
+def supports_platform(name: str) -> bool:
+    """该平台是否接入令牌续期（前端据此决定任务页是否显示续期卡片）。"""
+    return str(name or '').strip().lower() in _PLATFORM_RENEWER_MAP
+
+
+async def refresh_platform(name: str, force: bool = True,
+                           now: int | None = None) -> dict | None:
+    """只刷新一个平台的全部账号（平台任务页的「立即刷新」）。
+
+    返回统计；平台没有续期能力时返回 None，让路由层回 400——不要把「没这个
+    功能」伪装成「刷了 0 个」。
+    """
+    runner = _PLATFORM_RENEWER_MAP.get(str(name or '').strip().lower())
+    if runner is None:
+        return None
+    return await runner(force=force, now=now)
 
 
 async def refresh_all_platforms(force: bool = False, now: int | None = None) -> dict:
@@ -952,13 +998,18 @@ async def refresh_all_platforms(force: bool = False, now: int | None = None) -> 
     return merged
 
 
-def _record(acct: dict, credits: float, message: str) -> None:
+def _record(acct: dict, credits: float, message: str, platform: str = '') -> None:
     """落一条任务日志（复用「令牌保活」这一类，用户能在任务页看到）。
 
     为什么单独记一条而不是只打日志：用户排查「为什么这个号掉线了」时看的是
     任务记录页，不是容器日志（容器日志重建即丢）。续期是账号存活的关键动作，
     必须留痕。
+
+    `platform` 是平台归属：平台任务页按它取数，空串 = WorkBuddy（上游采集行
+    与 WorkBuddy 续期共用一组视图）。`realm` 同步落库，让分版本的平台能把
+    Trae 国际版 / 国内版的续期记录分开显示。
     """
+    scope = str(platform or '').strip().lower()
     try:
         uid = str(acct.get('uid') or '') or str(acct.get('file') or '')
         db.add_task_logs([{
@@ -968,8 +1019,10 @@ def _record(acct: dict, credits: float, message: str) -> None:
             'level': 'credit' if credits else 'warn',
             'credits': credits,
             'message': message,
+            'platform': scope,
+            'realm': _realm_key(acct, scope),
             # 同一账号同一秒内重复写会被去重；续期事件天然低频，加时间戳即可
-            'dedup_key': f'renew:{uid}:{int(time.time())}',
+            'dedup_key': f'renew:{scope}:{uid}:{int(time.time())}',
         }])
     except Exception as exc:  # noqa: BLE001
         logger.warning('写续期任务日志失败: %s', exc)

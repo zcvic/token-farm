@@ -200,6 +200,12 @@ class PostParamLocationAuditTest(unittest.TestCase):
         # （curl 一行就能用）；将来做平台页时必须按 query 拼，别写成 body。
         '/api/platforms/{name}/accounts/import-desktop': {'realm'},
         '/api/platforms/{name}/accounts/{account_id}/refresh': {'force'},
+        # 平台任务页（签到 / 令牌续期记录）：`platform` 是作用域，空串 = 只清
+        # WorkBuddy 行；省略 = 清全部（管理脚本口径）。前端按 query 拼。
+        '/api/checkin-logs/clear': {'platform'},
+        '/api/task-logs/clear': {'platform'},
+        # 平台任务页的「立即刷新全部」：`force` 表示不看剩余寿命逐个轮换。
+        '/api/platforms/{name}/accounts-refresh': {'force'},
     }
 
     # 覆盖的方法：**所有带 body 的写方法**，不只是 POST。

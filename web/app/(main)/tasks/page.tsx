@@ -445,7 +445,9 @@ export default function TasksPage() {
                 confirmText={t('common.clear')}
                 destructive
                 onConfirm={async () => {
-                  await accountApi.clearCheckinLogs();
+                  // 空串 = 只清 WorkBuddy 行：本页只展示 platform='' 的签到记录，
+                  // 不能把各平台的签到历史一起删掉。
+                  await accountApi.clearCheckinLogs('');
                   notify.ok(t('logs.cleared'));
                   await reload();
                 }}
@@ -657,7 +659,9 @@ export default function TasksPage() {
                 confirmText={t('common.clear')}
                 destructive
                 onConfirm={async () => {
-                  await accountApi.clearTaskLogs();
+                  // 空串 = 只清 WorkBuddy 行：本页只展示 platform='' 的记录，
+                  // 不能把各平台的令牌续期历史一起删掉。
+                  await accountApi.clearTaskLogs('');
                   notify.ok(t('logs.cleared'));
                   await reload();
                 }}

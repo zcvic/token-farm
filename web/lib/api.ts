@@ -437,12 +437,20 @@ export const accountApi = {
   checkinLogs: (limit = 20, offset = 0, uid?: string, days?: number, realm?: Realm,
                 platform?: string) =>
     get<CheckinLogPage>('/api/checkin-logs', {limit, offset, uid, days, realm, platform}),
-  clearCheckinLogs: () => post<{ok: boolean}>('/api/checkin-logs/clear'),
-  /** 自动任务记录（分页）。kind / days 为筛选条件 */
-  taskLogs: (limit = 20, offset = 0, kind?: string, uid?: string, days?: number, realm?: Realm) =>
-    get<TaskLogResponse>('/api/task-logs', {limit, offset, kind, uid, days, realm}),
+  clearCheckinLogs: (platform?: string) =>
+    // 传空串是有效值（只清 WorkBuddy 行）；只有不传才是「清全部」。
+    post<{ok: boolean}>('/api/checkin-logs/clear'
+      + (platform !== undefined ? `?platform=${encodeURIComponent(platform)}` : '')),
+  /** 自动任务记录（分页）。kind / days 为筛选条件；platform / realm 用于平台任务页 */
+  taskLogs: (limit = 20, offset = 0, kind?: string, uid?: string, days?: number,
+             realm?: Realm, platform?: string) =>
+    get<TaskLogResponse>('/api/task-logs',
+                         {limit, offset, kind, uid, days, realm, platform}),
   collectTaskLogs: () => post<{ok: boolean; parsed: number; added: number}>('/api/task-logs/collect'),
-  clearTaskLogs: () => post<{ok: boolean}>('/api/task-logs/clear'),
+  clearTaskLogs: (platform?: string) =>
+    // 传空串是有效值（只看 WorkBuddy 行）；只有不传才是「清全部」。
+    post<{ok: boolean}>('/api/task-logs/clear'
+      + (platform !== undefined ? `?platform=${encodeURIComponent(platform)}` : '')),
   upstreamLogs: (limit = 200) =>
     get<{available: boolean; lines: string[]; total: number}>('/api/upstream/logs', {limit}),
   test: (file: string, upstreamId?: number | null) =>
@@ -601,6 +609,16 @@ export const platformApi = {
     post<{platform: string; account: PlatformAccount}>(
       `${platformPath(name)}/accounts/${encodeURIComponent(uid)}/refresh`
       + (force ? '?force=true' : '')),
+  /**
+   * 把该平台全部账号刷一遍（任务页的「立即刷新令牌」）。
+   *
+   * 只对 `supports_token_refresh` 的平台可用；不支持时后端回 400，不去伪装
+   * 成「刷了 0 个」。
+   */
+  refreshAll: (name: string, force = true) =>
+    post<{platform: string; checked: number; renewed: number;
+          failed: number; skipped: number}>(
+      `${platformPath(name)}/accounts-refresh` + (force ? '?force=true' : '')),
   usage: (name: string, uid: string) =>
     get<{platform: string; usage: PlatformUsage}>(
       `${platformPath(name)}/accounts/${encodeURIComponent(uid)}/usage`),

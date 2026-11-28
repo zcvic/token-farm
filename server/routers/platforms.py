@@ -29,7 +29,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from .. import config, db, security
 from ..platforms import PlatformAdapter, PlatformError, all_adapters, get as get_platform
 from ..platforms import checkinpacing, limiter, settings as runtime_settings
-from ..services import credits as creditsvc
+from ..services import credits as creditsvc, renew
 
 logger = logging.getLogger('workbuddy.platforms')
 
@@ -144,6 +144,8 @@ def list_platforms(user: dict = Depends(security.current_user)) -> dict:
             # 是否有「平台任务」面板（签到之外的邀请码 / 兑换码等）
             'supports_tasks': type(adapter).supports_tasks
             is not PlatformAdapter.supports_tasks,
+            # 是否接入令牌自动续期（任务页据此显示「令牌续期」卡片与立即刷新）
+            'supports_token_refresh': renew.supports_platform(adapter.name),
             # 能否导出账号（含明文凭据）。虚拟平台没有自己的账号文件，为 false。
             'supports_export': type(adapter).export_accounts
             is not PlatformAdapter.export_accounts,
@@ -745,6 +747,23 @@ async def refresh_account(name: str, account_id: str,
                 'account': await adapter.refresh_account(account_id, force=force)}
     except PlatformError as exc:
         raise _fail(exc) from exc
+
+
+@router.post('/{name}/accounts-refresh')
+async def refresh_all_accounts(name: str,
+                               force: bool = Query(True),
+                               user: dict = Depends(security.require_admin)) -> dict:
+    """把该平台的全部账号刷一遍（平台任务页的「立即刷新令牌」）。
+
+    `force=True`：不看剩余寿命，逐个轮换——用户显式点了「立即刷新」，在
+    这里再按窗口筛一遍只会让人以为按钮没反应。没有续期能力的平台返回 400，
+    不做「刷了 0 个」的假动作。
+    """
+    stats = await renew.refresh_platform(name, force=force)
+    if stats is None:
+        raise HTTPException(status_code=400, detail=f'{name} 没有令牌续期能力')
+    security.audit(user, 'refresh_platform_tokens', name)
+    return {'platform': name, **stats}
 
 
 @router.get('/{name}/accounts/{account_id}/usage')

@@ -1657,7 +1657,7 @@ class LoomyTaskRoutingTest(unittest.TestCase):
         self.assertTrue(items['loomy']['supports_tasks'])
         self.assertTrue(items['dumate']['supports_tasks'])
         self.assertTrue(items['lingxi']['supports_tasks'])
-        # 其余平台没有这套概念：前端不该在它们身上出现「任务」分段。
+        # 其余平台没有这套概念：前端不该在它们身上渲染平台专属任务面板。
         for name, item in items.items():
             if name in ('loomy', 'dumate', 'lingxi'):
                 continue

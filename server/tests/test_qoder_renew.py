@@ -50,7 +50,8 @@ class QoderRenewTest(unittest.TestCase):
         self.records: list[tuple] = []
         self._patches = [
             mock.patch.object(renew, '_note_failure',
-                              lambda name, msg: self.notes.append((name, msg))),
+                              lambda name, msg, *args, **kwargs:
+                              self.notes.append((name, msg))),
             mock.patch.object(renew, '_record',
                               lambda *args, **kwargs: self.records.append(args)),
         ]

@@ -88,17 +88,22 @@ class CheckinLogsRealmViewTest(unittest.TestCase):
     """接口层：汇总行可见，且 total 与列表同一口径。"""
 
     def _call(self, *, realm: str | None, local: list[dict], auto: list[dict]) -> dict:
-        def list_checkin_logs(limit=200, uid=None, offset=0, days=None):
+        def list_checkin_logs(limit=200, uid=None, offset=0, days=None,
+                              platform=None, realm=None):
             return list(local)
 
-        def list_task_logs(limit=200, uid=None, kind=None, offset=0, days=None):
+        def list_task_logs(limit=200, uid=None, kind=None, offset=0, days=None,
+                           platform=None):
             return list(auto)
 
         with mock.patch.object(db, 'list_checkin_logs', list_checkin_logs), \
-             mock.patch.object(db, 'count_checkin_logs', lambda uid=None, days=None: len(local)), \
+             mock.patch.object(db, 'count_checkin_logs',
+                               lambda uid=None, days=None, platform=None,
+                               realm=None: len(local)), \
              mock.patch.object(db, 'list_task_logs', list_task_logs), \
              mock.patch.object(db, 'count_task_logs',
-                               lambda uid=None, kind=None, days=None: len(auto)), \
+                               lambda uid=None, kind=None, days=None,
+                               platform=None: len(auto)), \
              mock.patch.object(accounts, '_realm_uid_filter', lambda r: (REALM_MAP if r else None)), \
              mock.patch.object(accounts, '_nickname_resolver', lambda: (lambda uid: '')):
             return accounts.checkin_logs(limit=20, realm=realm, user={'role': 'admin'})
@@ -152,12 +157,15 @@ class CheckinLogsRealmViewTest(unittest.TestCase):
         """
         seen: list[int] = []
 
-        def list_checkin_logs(limit=200, uid=None, offset=0, days=None):
+        def list_checkin_logs(limit=200, uid=None, offset=0, days=None,
+                              platform=None, realm=None):
             seen.append(limit)
             return []
 
         with mock.patch.object(db, 'list_checkin_logs', list_checkin_logs), \
-             mock.patch.object(db, 'count_checkin_logs', lambda uid=None, days=None: 0), \
+             mock.patch.object(db, 'count_checkin_logs',
+                               lambda uid=None, days=None, platform=None,
+                               realm=None: 0), \
              mock.patch.object(db, 'list_task_logs', lambda **k: []), \
              mock.patch.object(db, 'count_task_logs', lambda **k: 0), \
              mock.patch.object(accounts, '_realm_uid_filter', lambda r: (REALM_MAP if r else None)), \

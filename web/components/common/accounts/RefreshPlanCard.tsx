@@ -70,7 +70,14 @@ function HourSelect({value, onChange, ariaLabel}: {
  * 每日任务里 `full`（做任务）会伪造活跃上报，上游脚本自己都标「慎用」——所以
  * 默认关闭、并在界面上带红色警告，不藏着。
  */
-export function RefreshPlanCard({onRan}: {onRan?: () => void}) {
+export function RefreshPlanCard({
+  onRan,
+  tokenOnly = false,
+}: {
+  onRan?: () => void;
+  /** 只渲染令牌刷新（平台任务页用：每日任务属于 WorkBuddy，不硬塞到平台页） */
+  tokenOnly?: boolean;
+}) {
   const t = useT();
   return (
     <section className="space-y-3 rounded-[20px] bg-muted px-3.5 py-3">
@@ -79,9 +86,11 @@ export function RefreshPlanCard({onRan}: {onRan?: () => void}) {
         <div className="text-sm font-medium">{t('tasks.planCardTitle')}</div>
       </div>
       <TokenPlanSection onRan={onRan} />
-      <div className="border-t border-border/60 pt-3">
-        <DailyTasksSection onRan={onRan} />
-      </div>
+      {!tokenOnly && (
+        <div className="border-t border-border/60 pt-3">
+          <DailyTasksSection onRan={onRan} />
+        </div>
+      )}
     </section>
   );
 }

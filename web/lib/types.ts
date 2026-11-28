@@ -1318,6 +1318,10 @@ export interface TaskLog {
   nickname?: string;
   /** 账号备注（后端按 uid/唯一前缀从本端库解析） */
   note?: string;
+  /** 平台归属（trae / qoder …）；空串 / 缺省 = WorkBuddy */
+  platform?: string;
+  /** 平台记录的版本口径（cn / global）；WorkBuddy 行为空 */
+  realm?: string;
 }
 
 export interface TaskLogResponse {
@@ -2270,9 +2274,14 @@ export interface PlatformInfo {
   supports_login_code?: boolean;
   /**
    * 是否有「平台任务」面板（Loomy：签到 / 绑定邀请码 / 兑换兑换码）。
-   * 为 true 时账号页出现「任务」标签页。
+   * 这是任务页里的**平台专属动作**；任务页本身对所有平台都出现。
    */
   supports_tasks?: boolean;
+  /**
+   * 是否接入令牌自动续期（Trae / Qoder / MiniMax …）。
+   * 为 true 时任务页显示「令牌续期」卡片、续期记录与立即刷新按钮。
+   */
+  supports_token_refresh?: boolean;
   /**
    * 能否导出账号（含明文凭据）为可再导入的 JSON。
    * 虚拟平台（组合 / WorkBuddy 成员）没有账号文件，为 false。

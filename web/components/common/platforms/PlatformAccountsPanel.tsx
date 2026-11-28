@@ -62,7 +62,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
-import {errText, accountApi, platformApi} from '@/lib/api';
+import {errText, platformApi} from '@/lib/api';
 import {useAuth} from '@/lib/auth-context';
 import {useT} from '@/lib/i18n/provider';
 import {notify} from '@/lib/toast';
@@ -96,10 +96,9 @@ import {cn} from '@/lib/utils';
 import {PlatformCoolingDialog} from './PlatformCoolingDialog';
 import {PlatformImportExportButton} from './PlatformImportExportButton';
 import {PlatformProxyDialog} from './PlatformProxyDialog';
-import {PlatformTasksPanel} from './PlatformTasksPanel';
+import {PlatformTaskPage} from './PlatformTaskPage';
 import {PlatformWeightDialog} from './PlatformWeightDialog';
 import type {
-  CheckinLogPage,
   PlatformAccount,
   PlatformCheckinResult,
   PlatformCredits,
@@ -398,31 +397,7 @@ export function PlatformAccountsPanel({
     void loadCredits();
   }, [loadCredits]);
 
-  // ── 签到记录 ──────────────────────────────────────────
-  //
-  // 平台签到原先只弹一条 toast，关掉就再也看不到。这里读本端写入的
-  // `checkin_logs`（带平台 / 版本 / 到账积分），与看板的「签到收入」同源。
-  const [history, setHistory] = useState<CheckinLogPage | null>(null);
-  const [historyLoading, setHistoryLoading] = useState(false);
-
-  const loadHistory = useCallback(async () => {
-    setHistoryLoading(true);
-    try {
-      const page = await accountApi.checkinLogs(20, 0, undefined, undefined,
-                                                realm, platform);
-      setHistory(page);
-    } catch {
-      // 记录是辅助信息：拿不到就保持空态，不打断账号列表。
-      setHistory(null);
-    } finally {
-      setHistoryLoading(false);
-    }
-  }, [platform, realm]);
-
-  useEffect(() => {
-    void loadHistory();
-  }, [loadHistory]);
-
+  // ── 冷却与积分 ────────────────────────────────────────
   // 冷却到期的判定与倒计时需要「当前时间」：60 秒足够（冷却以小时 / 天计），
   // 不必让整页每秒钟重渲染。
   const now = useNow(60000);
@@ -871,7 +846,6 @@ export function PlatformAccountsPanel({
       }
       announceCheckin(result);
       void loadCredits();
-      void loadHistory();
     } catch (e) {
       notify.dismiss(pending);
       notify.err(errText(e));
@@ -909,7 +883,6 @@ export function PlatformAccountsPanel({
           first ? `${first.uid}: ${first.message}` : undefined);
       }
       void loadCredits();
-      void loadHistory();
     } catch (e) {
       notify.dismiss(pending);
       notify.err(errText(e));
@@ -954,9 +927,6 @@ export function PlatformAccountsPanel({
   const supportsLoginCallback = info?.supports_login_callback !== false;
   // 短信验证码登录（Loomy）：验证码直接登录 + 微信未绑手机号时的补绑。
   const supportsLoginCode = !!info?.supports_login_code;
-  // 平台任务（Loomy：签到 / 绑定邀请码 / 兑换兑换码）。没有这套概念的平台
-  // 不显示分段切换，整块任务页也不渲染。
-  const supportsTasks = !!info?.supports_tasks;
   // 能否导出账号（含明文凭据）。虚拟平台没有账号文件，不给导出入口。
   const supportsExport = !!info?.supports_export;
   // 回调固定指向 `127.0.0.1:<端口>`（Trae 的授权页强校验），只有这类平台
@@ -1274,9 +1244,9 @@ export function PlatformAccountsPanel({
     </>
   );
 
-  // 视图切换：账号列表 / 平台任务。只有声明了 `supports_tasks` 的平台才出现
-  // ——其余平台没有任务概念，多一个永远空的页签只是噪音。
-  const viewSwitch = supportsTasks ? (
+  // 视图切换：账号列表 / 任务。所有平台都有任务页；里面按能力位显示
+  // 签到记录 / 令牌续期 / 平台专属动作，没有的功能不铺空面板。
+  const viewSwitch = (
     <div className="flex w-fit gap-1 rounded-full bg-muted p-1 text-[11px]">
       {([
         ['accounts', t('platforms.viewAccounts')],
@@ -1298,24 +1268,41 @@ export function PlatformAccountsPanel({
         </button>
       ))}
     </div>
+  );
+
+  // 任务视图的页头只保留与任务相关的动作（批量签到）。导入 / 登录 / 导出
+  // 属于账号管理，放在这里只会让人在「任务」页误点。
+  const taskHeaderActions = isAdmin && supportsCheckin ? (
+    <Button
+      variant="outline"
+      size="sm"
+      className="rounded-full"
+      disabled={busyAny || !accounts.length}
+      onClick={() => void checkinAll()}
+    >
+      {busy === 'all' ? <Loader2 className="animate-spin" /> : <CircleCheck />}
+      {t('platforms.checkinAll')}
+    </Button>
   ) : null;
 
   // 任务视图整页替换账号表格：两者依赖的数据不同，混在一起只会在每一行
   // 多出三个按钮和两个输入框。调度参数弹窗只服务账号行，这里不必渲染。
-  if (supportsTasks && view === 'tasks') {
+  if (view === 'tasks') {
     return (
       <div className="flex flex-col gap-4 md:gap-6">
         <PageHeader
           stacked
-          title={`${t('platforms.accountsTitle')} · ${label}`}
-          description={t('platforms.accountsDesc', {label})}
-          actions={headerActions}
+          title={`${t('platforms.viewTasks')} · ${label}`}
+          description={t('platforms.taskPageDesc', {label})}
+          actions={taskHeaderActions}
         />
         {viewSwitch}
-        <PlatformTasksPanel
+        <PlatformTaskPage
           platform={platform}
           label={label}
+          info={info}
           accounts={scopedAccounts}
+          onAccountsChanged={() => void accountsState.reload()}
         />
       </div>
     );
@@ -1856,98 +1843,6 @@ export function PlatformAccountsPanel({
             </div>
           )}
           </>
-        )}
-      </section>
-
-      {/* ── 签到记录 ──────────────────────────────────────
-          平台签到原先只弹一条 toast，关掉就再也看不到。这里读本端写入的
-          `checkin_logs`（带平台 / 版本 / 到账积分），与看板的「签到收入」同源。 */}
-      <section className="overflow-hidden rounded-[20px] bg-muted">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 px-3.5 py-3">
-          <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
-            <CalendarClock className="h-3.5 w-3.5" />
-            <h2 className="text-xs font-medium text-foreground">
-              {t('platforms.checkinHistoryTitle')}
-            </h2>
-            <span>· {label}</span>
-            {history && (
-              <Badge variant="secondary" className="rounded-md px-1.5 text-[10px] tabular-nums">
-                {history.total}
-              </Badge>
-            )}
-          </div>
-          <Button
-            variant="ghost"
-            size="sm"
-            className="h-7 rounded-full px-2 text-[11px]"
-            title={t('common.refresh')}
-            disabled={historyLoading}
-            onClick={() => void loadHistory()}
-          >
-            {historyLoading
-              ? <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              : <RefreshCw className="h-3.5 w-3.5" />}
-          </Button>
-        </div>
-        {historyLoading && !history ? (
-          <div className="space-y-2 px-3.5 py-3">
-            <SkeletonBar className="h-4 w-40" />
-            <SkeletonBar className="h-4 w-64" />
-          </div>
-        ) : history && history.items.length ? (
-          <div className="divide-y divide-border/40">
-            {history.items.map((item) => (
-              <div
-                key={item.id}
-                className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2"
-              >
-                <div className="flex min-w-0 flex-col gap-0.5">
-                  <span className="truncate text-xs font-medium">
-                    {item.nickname || item.uid || '—'}
-                  </span>
-                  <span className="text-[11px] tabular-nums text-muted-foreground">
-                    {fmtDateTime(item.ts)}
-                  </span>
-                </div>
-                <div className="flex shrink-0 items-center gap-2">
-                  {typeof item.credits === 'number' && item.credits > 0 && (
-                    <span
-                      className="text-[11px] font-medium tabular-nums text-emerald-600 dark:text-emerald-400"
-                      title={t('platforms.checkinHistoryCredits')}
-                    >
-                      +{item.credits}
-                    </span>
-                  )}
-                  <span
-                    className={cn(
-                      'max-w-[220px] truncate text-[11px]',
-                      item.success
-                        ? 'text-emerald-600 dark:text-emerald-400'
-                        : 'text-red-600 dark:text-red-400',
-                    )}
-                    title={item.message}
-                  >
-                    {item.message
-                      || (item.success
-                        ? t('platforms.checkinHistorySuccess')
-                        : t('platforms.checkinHistoryFailed'))}
-                  </span>
-                </div>
-              </div>
-            ))}
-          </div>
-        ) : (
-          <div className="px-4 py-8 text-center text-xs text-muted-foreground">
-            {t('platforms.checkinHistoryEmpty')}
-          </div>
-        )}
-        {history && history.total > history.items.length && (
-          <div className="border-t border-border/60 px-3.5 py-2 text-[11px] text-muted-foreground">
-            {t('platforms.checkinHistoryMore', {
-              shown: history.items.length,
-              total: history.total,
-            })}
-          </div>
         )}
       </section>
 
