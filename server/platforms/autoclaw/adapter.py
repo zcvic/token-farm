@@ -470,7 +470,7 @@ class AutoclawAdapter(PlatformAdapter):
 
         国际站的任务列表里固定有 `daily_signin`，重复调用幂等
         （`already_completed=true`）。国内站**可能没有**这个任务（参考实现互相
-        矛盾，见 `deploy/autoclaw-ref.txt`），所以这里先读任务列表：没有该任务
+        矛盾，见 `docs/reference/autoclaw-ref.txt`），所以这里先读任务列表：没有该任务
         就如实回「没有可签到的任务」，而不是让每天的批量签到记一串失败。
 
         任务接口本身不可用（404 / 路径不对）同样按「本区没有签到」处理；

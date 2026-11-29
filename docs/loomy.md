@@ -323,4 +323,4 @@ HTTP 接口（`server/routers/platforms.py`）：
 参考实现：[`xingluoyuankong/loomy2api`](https://github.com/xingluoyuankong/loomy2api)
 （MIT）。本仓库只重写了与 token-farm 契约相关的部分，未引入其 HTTP 服务、面板
 与账号池实现。已核对的参考提交（`eed1efa` → `cb27afd`）与取了 / 不取的能力
-记在维护者文档 `deploy/loomy-ref.txt` 里（不在本发布包内）。
+记在维护者文档 `docs/reference/loomy-ref.txt` 里（不在本发布包内）。

@@ -1,6 +1,6 @@
 """CodeArts 网页登录：本机回环回调 + ticket 轮询双通道。
 
-流程（2026-09 从官方客户端与真机抓包确认，见 `deploy/codearts-ref.txt`）：
+流程（2026-09 从官方客户端与真机抓包确认，见 `docs/reference/codearts-ref.txt`）：
 
   1. 生成 `ticket_id` / `secret`（各 16 字节 hex）、PKCE 的
      `(verifier, challenge)`、以及一把**长期复用**的 DPoP 私钥；

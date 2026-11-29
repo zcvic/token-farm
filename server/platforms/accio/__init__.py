@@ -14,7 +14,7 @@
 
 **没有签到**：Accio 的每日积分由登录触发服务端发放，没有可调用的签到端点。
 
-协议事实与待实测项见 `deploy/accio-ref.txt`，接入说明见 `docs/accio.md`。
+协议事实与待实测项见 `docs/reference/accio-ref.txt`，接入说明见 `docs/accio.md`。
 """
 from __future__ import annotations
 

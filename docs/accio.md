@@ -10,7 +10,7 @@
 > 协议事实来自 2026-11 对网页端 / 桌面端请求的核对，参考源是 `dsh-providers-hub`
 > （MIT，DSH 插件包，`0.2.1-rc.5`）。本仓库为**原生重写**，没有 vendor 目录、
 > 不合并参考源。来源与「未实测」标注见
-> [`deploy/accio-ref.txt`](../deploy/accio-ref.txt)。
+> [`docs/reference/accio-ref.txt`](reference/accio-ref.txt)。
 
 Accio 是阿里国际站的 AI 电商工作台（不是通用编程助手），走 OAuth 2.0 + PKCE
 登录，对话协议是 Gemini 风格信封。它与本仓库已有的 Trae / Qoder / MiniMax Code /

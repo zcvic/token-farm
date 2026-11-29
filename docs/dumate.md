@@ -9,7 +9,7 @@ token-farm 的 **DuMate** 平台对接百度搭子（DuMate）的两套上游：
 
 协议照 [`dumate2api`](https://github.com/wearetheone777/dumate2api)（MIT）重写为
 **原生实现**，代码在 `server/platforms/dumate/`；任务 / 抽奖 / 邀请码的细节
-直接核对网页客户端 bundle，记录在 [`deploy/dumate-ref.txt`](../deploy/dumate-ref.txt)。
+直接核对网页客户端 bundle，记录在 [`docs/reference/dumate-ref.txt`](reference/dumate-ref.txt)。
 不需要额外部署进程、容器或端口，也没有新增 Python 依赖。
 
 ```
@@ -102,7 +102,7 @@ DuMate 账号页的「任务」分段（`supports_tasks=true`）包含成长任�
 ### 4.1 成长任务
 
 任务列表 `GET /activity/growth-plan/tasks?device=web`，字段见
-`deploy/dumate-ref.txt`。完成判据与网页客户端一致：
+`docs/reference/dumate-ref.txt`。完成判据与网页客户端一致：
 `completed_count >= repeat_count`。
 
 可自动完成的类型：

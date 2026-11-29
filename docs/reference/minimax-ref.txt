@@ -7,7 +7,7 @@
 #       运行时一律不引入。
 #
 # 记录方式：一次同步写一段；未核对的版本号不要提前写进来（与
-# deploy/trae-ref.txt、deploy/qoder-ref.txt、deploy/loomy-ref.txt 同一约定）。
+# docs/reference/trae-ref.txt、docs/reference/qoder-ref.txt、docs/reference/loomy-ref.txt 同一约定）。
 #
 # 升级流程：核对新版本包的协议文件 → 在本仓库对应文件里重写 → 跑
 # server/tests/test_platform_minimax_adapter.py → 更新本文件的版本号与差异。

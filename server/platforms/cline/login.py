@@ -1,6 +1,6 @@
 """Cline 网页登录：WorkOS 设备授权码 → Cline refresh token。
 
-流程与社区实现 `luawei1/cline2api` 一致（见 `deploy/cline-ref.txt`）：
+流程与社区实现 `luawei1/cline2api` 一致（见 `docs/reference/cline-ref.txt`）：
 
   1. `POST api.workos.com/user_management/authorize/device`（`client_id` 公开）
      拿 `device_code` / `user_code` / `verification_uri_complete`；

@@ -55,23 +55,10 @@ token-farm/
 │  ├─ deploy.ps1        # 一键部署（Windows，Docker Compose）
 │  ├─ sync-upstream.sh  # 对照 Trae 协议参考源（Linux/macOS）
 │  ├─ sync-upstream.ps1 # 对照 Trae 协议参考源（Windows）
-│  ├─ trae-ref.txt      # Trae 参考源里已人工核对过的提交（--refs 的基线）
-│  ├─ qoder-ref.txt     # Qoder 源码副本的基线与本地补丁
-│  ├─ loomy-ref.txt     # Loomy 参考源的基线、取用范围与「有意不跟」
-│  ├─ dumate-ref.txt    # DuMate 参考源的端点、形状与「有意不跟」
-│  ├─ minimax-ref.txt   # MiniMax Code 参考源的 OAuth / 对话 / 签名事实
-│  ├─ discovery-ref.txt # Discovery 参考源的 Key 池 / 额度探针 / 「有意不跟」
-│  ├─ kilo-ref.txt      # Kilo 官方客户端的设备码 / 余额 / 目录事实
-│  ├─ cline-ref.txt     # Cline 参考源的 WorkOS 设备码 / 强制流式 / 伪装限流
-│  ├─ doubao-ref.txt    # 豆包参考源的 Cookie / SSE 事件 / 签到 / 额度事实
-│  ├─ lingxi-ref.txt    # 灵犀参考源的三步握手 / SSE 翻译 / 目录 / 签到事实
-│  ├─ raccoon-ref.txt   # 小浣熊参考源的 JWT 轮换 / 目录 / 对话 / 积分事实
-│  ├─ codearts-ref.txt  # CodeArts 参考源的签名 / DPoP / 目录 / 对话 / 签到事实
-│  ├─ autoclaw-ref.txt  # AutoClaw 参考源的双区域名 / 签名 / 目录 / 对话 / 签到事实
-│  ├─ accio-ref.txt     # Accio 参考源的双区登录页 / OAuth PKCE / 目录 / 积分 / 对话事实
 │  ├─ install.sh        # 上游原版：装依赖 + systemd（Linux 服务器）
 │  └─ windows-native/   # 上游原版：原生 Windows（无需 Docker）
 ├─ docs/                # 用户文档与维护者手册
+│  └─ reference/        # 各平台协议参考笔记（*-ref.txt），维护者用，不进发布包
 ├─ windows/             # 原生 Windows 启动 / 安装器工具链
 ├─ data/                # 运行时数据（**不入库**）：db、账号、平台凭据
 ├─ docker-compose.yml   # 管理端容器（上游 workbuddy2api 作为兄弟目录挂进来）
@@ -363,7 +350,7 @@ MANAGER_REPO = os.environ.get('WB_MANAGER_REPO') or 'zcvic/token-farm'
 上游 Go 源码（workbuddy2api）已经并入本仓库的 `upstream/`，日常直接在这里改，
 不再从外部仓库 fetch / merge。面板侧新能力的参考来源是
 `misakano7545/workbuddy2api-panel`，同样只挑对本项目有益的提交，记录在
-`deploy/workbuddy-panel-ref.txt`。
+`docs/reference/workbuddy-panel-ref.txt`。
 
 Qoder 的协议层也是第三方源码（`shuishuipingan/qoder2api-hub`，MIT），但它走的是
 **源码副本**：协议层原样放在 `server/platforms/qoder/_vendor/`，由内置网关在
@@ -374,7 +361,7 @@ python server/platforms/qoder/tools/vendor_qoder.py --source /path/to/qoder2api-
 python server/platforms/qoder/tools/vendor_qoder.py --check
 ```
 
-已核对的上游基线与每批取舍记录在 `deploy/qoder-ref.txt`。唯一需要重新应用的
+已核对的上游基线与每批取舍记录在 `docs/reference/qoder-ref.txt`。唯一需要重新应用的
 本地补丁是账号权重（落点见 `_vendor/README.md`），
 `server/tests/test_qoder_vendor.py` 会守住它。
 
@@ -383,13 +370,13 @@ Loomy 的协议参考是 [`xingluoyuankong/loomy2api`](https://github.com/xinglu
 都按参考实现重写在 `server/platforms/loomy/`，没有引入它的 HTTP 服务与面板，
 也不新增依赖。已核对范围是 `eed1efa`（2026-10-02）→ `cb27afd`（2026-11-14，
 40 个提交）；取了什么、哪些有意不跟、实测到的上游形状都记在
-`deploy/loomy-ref.txt`，用户向的说明见 [`docs/loomy.md`](docs/loomy.md)。
+`docs/reference/loomy-ref.txt`，用户向的说明见 [`docs/loomy.md`](docs/loomy.md)。
 
 DuMate（百度搭子）的协议参考是 [`wearetheone777/dumate2api`](https://github.com/wearetheone777/dumate2api)，
 同样是**原生重写**：网页接口换 gateway token、`dumate-svc.baidu.com` 的 OpenAI
 兼容对话、签到与积分都在 `server/platforms/dumate/` 里实现，没有引入参考仓
 的 HTTP 服务。端点、业务码与「有意不跟」（例如不引入参考仓的 playwright
-浏览器登录器、不批量注册）记在 `deploy/dumate-ref.txt`。网页登录用纯 HTTP
+浏览器登录器、不批量注册）记在 `docs/reference/dumate-ref.txt`。网页登录用纯 HTTP
 的百度 Passport 扫码（服务端取码，手机确认），与手工粘贴 Cookie 并存。
 
 MiniMax Code 的协议参考是
@@ -398,7 +385,7 @@ MiniMax Code 的协议参考是
 轮换、带 `yy` / `x-signature` 的账号接口、Anthropic Messages 对话端点与
 `minimax-cloud` 签到 / 积分。请求 / 响应 / SSE 的双向翻译在
 `server/platforms/minimax/translate.py`，不引入参考包的 OpenCode 插件形态，
-也不复制它的运行时。已核对的范围记在 `deploy/minimax-ref.txt`。
+也不复制它的运行时。已核对的范围记在 `docs/reference/minimax-ref.txt`。
 
 Discovery、Kilo、Cline 三个平台都是「OpenAI 兼容直连 + 账号池」，接入时没有
 引入任何第三方运行时，只按协议事实原生重写：
@@ -406,17 +393,17 @@ Discovery、Kilo、Cline 三个平台都是「OpenAI 兼容直连 + 账号池」
 - **Discovery**（[`ZFXing-lite/discovery2api`](https://github.com/ZFXing-lite/discovery2api)，
   MIT）：只取 Key 池的形状、`/v1/models` 额度探针与目录来源。参考仓的
   `force-model` 静默改写**不采纳**——把客户端要的模型换掉，报错完全指不回
-  适配器。已核对范围见 `deploy/discovery-ref.txt`。
+  适配器。已核对范围见 `docs/reference/discovery-ref.txt`。
 - **Kilo**：参考源是**官方客户端**
   [`Kilo-Org/kilocode`](https://github.com/Kilo-Org/kilocode) 的
   `packages/kilo-gateway`（Apache-2.0），不是第三方 2api 项目。设备码登录、
   资料、余额（美元）、OpenRouter schema 目录都按协议事实重写；
   `deanxv/kilo2api` 的 cookie 抓取方案因源码不公开**不作参考源**。已核对范围见
-  `deploy/kilo-ref.txt`。
+  `docs/reference/kilo-ref.txt`。
 - **Cline**（[`luawei1/cline2api`](https://github.com/luawei1/cline2api)，MIT）：
   取 WorkOS 设备码 → `/auth/register` 换 refresh token 的两段式登录、伪装客户端
   头、免费档强制流式与「限流伪装成 200 正常帧」的识别。Cloudflare Worker 运行时
-  与 KV 存储一律不引入。已核对范围见 `deploy/cline-ref.txt`。
+  与 KV 存储一律不引入。已核对范围见 `docs/reference/cline-ref.txt`。
 
 三者都**没有**桌面端导入：不读也不回写本机客户端，`import_from_desktop` 不存在。
 
@@ -426,7 +413,7 @@ Discovery、Kilo、Cline 三个平台都是「OpenAI 兼容直连 + 账号池」
 网页接口。上游不校验 `a_bogus`，所以纯 HTTP 即可；扫码登录需要 Passport 三层
 签名、参考实现自己也不稳，因此**只支持抓包导入 Cookie**。上游不返回 usage，
 统计按「输出字符 ÷ 1.7」估算——这是估算值，不能拿去对账。已核对范围见
-`deploy/doubao-ref.txt`。
+`docs/reference/doubao-ref.txt`。
 
 WPS 灵犀（Lingxi）没有开放平台 API，协议事实来自其**桌面客户端**自己使用的
 私有 app-server 接口，核对自
@@ -435,7 +422,7 @@ WPS 灵犀（Lingxi）没有开放平台 API，协议事实来自其**桌面客�
 [`xfyang728/dsh-router-wpslingxi`](https://github.com/xfyang728/dsh-router-wpslingxi)
 （均为 MIT），同样是**原生重写**：凭证是网页 Cookie（`wps_sid`），一次对话是
 「建会话 → 领 run → SSE」三步握手，会话 / run 按账号 + 设备 + 模型缓存 1 小时，
-签到与余额走网页任务 / 积分接口。已核对范围见 `deploy/lingxi-ref.txt`，
+签到与余额走网页任务 / 积分接口。已核对范围见 `docs/reference/lingxi-ref.txt`，
 用户向的说明见 [`docs/multi-platform.md`](docs/multi-platform.md) §15。
 
 商汤小浣熊（Raccoon）同样没有开放平台 API，协议事实来自其网页 / 桌面客户端
@@ -447,7 +434,7 @@ WPS 灵犀（Lingxi）没有开放平台 API，协议事实来自其**桌面客�
 网页 JWT）。本仓库为**原生重写**：凭证是 access JWT + **一次性**
 refresh JWT，对话是标准 OpenAI Chat Completions，目录在线拉取，签到靠读一次
 桌面端 `setting_info` 触发每日积分后核对账单。已核对范围与「有意不跟」见
-`deploy/raccoon-ref.txt`，用户向的说明见
+`docs/reference/raccoon-ref.txt`，用户向的说明见
 [`docs/multi-platform.md`](docs/multi-platform.md) §16。
 
 华为云 CodeArts 码道（CodeArts Agent）没有开放平台 API，协议事实来自官方
@@ -457,7 +444,7 @@ CodeArts Agent 插件的 `resources/app/extensions/vscode-codebot` 与真机抓�
 （每个请求再做一次 `SDK-HMAC-SHA256` 签名），登录是 OAuth2 PKCE + DPoP，
 `refresh_token` 与 DPoP 私钥绑定且一次性轮换；模型目录按账号分三路合并
 （agent-center / 内置 / 限时福利），签到走 `/v1/ops` 三步。已核对范围与
-「有意不跟」见 `deploy/codearts-ref.txt`，用户向的说明见
+「有意不跟」见 `docs/reference/codearts-ref.txt`，用户向的说明见
 [`docs/multi-platform.md`](docs/multi-platform.md) §17。
 
 AutoClaw（智谱 / Z.ai，中文名「澳龙」）同样没有开放平台 API，协议事实来自
@@ -471,7 +458,7 @@ AutoClaw（智谱 / Z.ai，中文名「澳龙」）同样没有开放平台 API�
 模型名单都不同，token 不通用），账号是 access JWT + **一次性** refresh JWT，
 国内用手机号 + 短信验证码登录，国际用 OAuth「打开授权页 + 粘回调」，模型目录
 按区域独立在线拉取，`810000` 只冷却「账号 + 模型」不冻整号。已核对范围与
-「有意不跟」见 `deploy/autoclaw-ref.txt`，用户向的说明见
+「有意不跟」见 `docs/reference/autoclaw-ref.txt`，用户向的说明见
 [`docs/multi-platform.md`](docs/multi-platform.md) §18。
 
 Accio（阿里国际站 AI 电商工作台）没有开放平台 API，协议事实来自网页端与桌面端
@@ -482,7 +469,7 @@ Accio（阿里国际站 AI 电商工作台）没有开放平台 API，协议事�
 客户端、无 secret；对话是 Gemini 风格信封，`token` 必须放在**请求体**里（放
 `Authorization` 头恒回 402），`system_instruction` 是字符串、工具 schema 字符串化，
 工具参数分片到达需要跨帧合并。积分只有每日 / 每月 / 推荐三个只读桶，**没有签到
-端点**，所以不提供签到按钮。已核对范围与「有意不跟」见 `deploy/accio-ref.txt`，
+端点**，所以不提供签到按钮。已核对范围与「有意不跟」见 `docs/reference/accio-ref.txt`，
 用户向的说明见 [`docs/multi-platform.md`](docs/multi-platform.md) §19。
 
 所有参考源都没有共享提交历史，`git merge` / `git pull` 不成立 ——
@@ -522,7 +509,7 @@ git am -3 -p1 --directory=upstream /tmp/sync/0001-*.patch
 - 多个提交按顺序 `git am`，顺序不能乱（后面的提交可能依赖前面的）。
 - **PowerShell 不能把补丁直接 `|` 管道给 `git am`**：先把补丁落成文件再传路径。
 - 同步完在提交信息里写清来源仓库与提交号，并把来源补进
-  `deploy/workbuddy-panel-ref.txt`。
+  `docs/reference/workbuddy-panel-ref.txt`。
 
 ### 3.2 trae-ref（trae2api-hub）：只看，不合并
 
@@ -537,7 +524,7 @@ bash deploy/sync-upstream.sh --refs        # Windows: deploy\sync-upstream.ps1 -
 它做三件事：
 
 1. `git fetch trae-ref`（远端不存在会自动按地址补上）；
-2. 拿 `deploy/trae-ref.txt` 里记录的**已核对基线**和远端当前 HEAD 比；
+2. 拿 `docs/reference/trae-ref.txt` 里记录的**已核对基线**和远端当前 HEAD 比；
 3. 只列出**协议事实文件**的改动：`trae_client.py`、`trae_fingerprint.py`、
    `trae_accounts.py`、`trae_sign.py`、两个 `trae_catalog_*.json`、
    `pricing/trae_pricing.json`、`CHANGELOG.md`。参考仓库里其余部分是它自己的
@@ -551,7 +538,7 @@ bash deploy/sync-upstream.sh --refs        # Windows: deploy\sync-upstream.ps1 -
 bash deploy/sync-upstream.sh --refs --mark    # Windows: -Refs -Mark
 ```
 
-`--mark` 只改 `deploy/trae-ref.txt`（一行 SHA + 注释），不碰分支、不产生合并。
+`--mark` 只改 `docs/reference/trae-ref.txt`（一行 SHA + 注释），不碰分支、不产生合并。
 
 `trae_sign.py` 是国际站 `DeviceProof` 那套签名的参考实现，第五节里的已知限制就卡在
 这里；参考源一旦补全这块，`--refs` 会直接点出来。

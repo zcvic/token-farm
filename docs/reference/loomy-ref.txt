@@ -7,7 +7,7 @@
 #       参考仓自己的 HTTP 服务、账号池与面板一律不引入。
 #
 # 记录方式：一次同步写一段；未同步的提交号不要提前写进来（与
-# deploy/trae-ref.txt、deploy/qoder-ref.txt、deploy/workbuddy-panel-ref.txt
+# docs/reference/trae-ref.txt、docs/reference/qoder-ref.txt、docs/reference/workbuddy-panel-ref.txt
 # 同一约定）。
 #
 # 升级流程：clone 参考仓（或 git remote add loomy-ref 后 fetch）→ 对照下表

@@ -16,7 +16,7 @@
 # 形态：原生重写（httpx + 标准库，不新增依赖）。落点：
 #   server/platforms/raccoon/{constants,store,client,catalog,adapter,desktop}.py
 #
-# 记录方式与 deploy/cline-ref.txt、deploy/trae-ref.txt 同一约定：一次同步写一段；
+# 记录方式与 docs/reference/cline-ref.txt、docs/reference/trae-ref.txt 同一约定：一次同步写一段；
 # 未核对的提交号不要提前写进来。
 #
 # ---- 2026-11 首次接入

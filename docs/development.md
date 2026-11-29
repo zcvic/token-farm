@@ -112,6 +112,7 @@ token-farm/
 ├─ dev/mock_upstream.py          # 本地联用的模拟上游
 ├─ deploy/                       # systemd unit + 一键部署脚本
 └─ docs/                         # 设计与实现文档 + 界面截图
+   └─ reference/                 # 各平台协议参考笔记（*-ref.txt，维护者用）
 ```
 
 ---

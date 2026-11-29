@@ -14,7 +14,7 @@
 #       一律不引入。
 #
 # 记录方式：一次同步写一段；未核对的提交号不要提前写进来（与
-# deploy/trae-ref.txt、deploy/qoder-ref.txt、deploy/loomy-ref.txt 同一约定）。
+# docs/reference/trae-ref.txt、docs/reference/qoder-ref.txt、docs/reference/loomy-ref.txt 同一约定）。
 #
 # 升级流程：clone 参考仓 → 看 docs/PROTOCOL.md 与 src/protocol 的协议段 diff
 # → 在本仓库对应文件里重写 → 跑

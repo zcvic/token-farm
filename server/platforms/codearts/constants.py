@@ -1,6 +1,6 @@
 """华为云 CodeArts 码道（CodeArts Agent）协议常量。
 
-协议事实来自官方客户端逆向与真机抓包（见 `deploy/codearts-ref.txt`）：
+协议事实来自官方客户端逆向与真机抓包（见 `docs/reference/codearts-ref.txt`）：
 
   · 登录是华为云 OAuth2（PKCE），token 端点 `sts.cn-north-4` 的
     `/v1/oauth2/tokens`，请求必须带 **DPoP** 证明；

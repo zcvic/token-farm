@@ -1173,7 +1173,7 @@ Cline 的免费档有两处硬约束，都写在 `client.py` 里：`deepseek/` /
 它以只读远端 `trae-ref` 的形式接进来，用 `bash deploy/sync-upstream.sh --refs`
 对照协议事实文件有没有变，人工决定是否跟进。
 
-每次同步到哪个提交、同步了什么、哪些有意不跟，记录在 `deploy/trae-ref.txt`。
+每次同步到哪个提交、同步了什么、哪些有意不跟，记录在 `docs/reference/trae-ref.txt`。
 
 企业版 / SaaS 租户走独立协议，个人版的 `ExchangeToken` / 设备证明刷新不了它们。
 `server/platforms/trae/enterprise.py` 在导入、网页登录收尾、刷新响应落盘与本机
@@ -1757,7 +1757,7 @@ Qoder 的协议包含 COSY 签名、设备指纹、OAuth 设备授权、模型�
 
 原生实现，包在 `server/platforms/doubao/`，不引入第三方运行时，也没有浏览器 /
 签名依赖。协议事实来自 [`yyydsz/doubao2api`](https://github.com/yyydsz/doubao2api)
-（MIT），核对范围见 `deploy/doubao-ref.txt`。
+（MIT），核对范围见 `docs/reference/doubao-ref.txt`。
 
 ### 14.1 凭据与导入
 
@@ -2036,7 +2036,7 @@ API，协议事实来自其网页 / 桌面客户端共用的私有后端，核�
 `flying-dragon-ai/pi-provider-xhx`（v1 / v2 差异、OAuth、思考档位）、
 `zhlcba/dsh-raccoon-connect`（实测头、目录、对话、刷新、识图、风控）与
 `RobbsLuo/Coding2API`（网页 JWT 交叉核对）。取用范围与「有意不跟」见
-`deploy/raccoon-ref.txt`。
+`docs/reference/raccoon-ref.txt`。
 
 ### 16.1 凭据与导入
 
@@ -2177,7 +2177,7 @@ refresh token 是**一次性轮换**的——上游换发后旧的立即作废�
 标准库），也没有 vendor 任何参考仓源码。CodeArts 码道没有开放平台 API，协议
 事实来自官方 CodeArts Agent 插件（`resources/app/extensions/vscode-codebot`）与
 真机抓包，核对自 `HITZY2002/codearts2api`（MIT，Go）。取用范围与「有意不跟」
-见 `deploy/codearts-ref.txt`。
+见 `docs/reference/codearts-ref.txt`。
 
 ### 17.1 凭据与导入
 
@@ -2382,7 +2382,7 @@ token 的寿命上游不回，无法当判据。
 标准库）。AutoClaw（中文名「澳龙」）是智谱基于 OpenClaw 封装的桌面端 AI Agent，
 积分制，模型为 GLM 系列 + DeepSeek 系列。它没有开放平台 API，协议事实来自
 社区实现与真机抓包，核对自 `VVVVVILK` / `ZFXing-lite` / `hubo1989` /
-`hj01857655` 等参考仓（取用范围与「有意不跟」见 `deploy/autoclaw-ref.txt`）。
+`hj01857655` 等参考仓（取用范围与「有意不跟」见 `docs/reference/autoclaw-ref.txt`）。
 
 **国内版与国际版是两套完全独立的账号体系**：域名、客户端版本、登录方式、
 模型名单都不同，token 不通用。国内 token 打国际域只会 401，反之亦然。
@@ -2574,7 +2574,7 @@ SWRR + LRU、会话亲和（`session_affinity`）、单账号并发闸门、`max
 原生实现，包在 `server/platforms/accio/`，只用 httpx + 标准库，不引入第三方
 运行时。Accio 是阿里国际站的 AI 电商工作台，没有开放平台 API，协议事实来自
 网页端与桌面端的真实请求，核对自 `dsh-providers-hub`（MIT，DSH 插件包）。取用
-范围与「有意不跟」见 `deploy/accio-ref.txt`。
+范围与「有意不跟」见 `docs/reference/accio-ref.txt`。
 
 **两个区域只差登录页域名**：网关、推理面、token 都是同一套，区域由服务端按
 账号下发（`userinfo.routeRegion`），因此**登录前无法自动判断区域**，发起登录时

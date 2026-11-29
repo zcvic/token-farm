@@ -150,11 +150,11 @@ trae / discovery / dumate / cline / kilo 五个协议源）。
 
 这九批都**只取对本项目有益的部分**；Trace Tap（调用抓包）整段未取，
 国际版 agenttool 搜索、上游自己的 CI / 发版提交同样未取。逐项清单与
-「未取原因」记录在 `deploy/workbuddy-panel-ref.txt` 的第二批、第四批、第五批、
+「未取原因」记录在 `docs/reference/workbuddy-panel-ref.txt` 的第二批、第四批、第五批、
 第七批、第十二批、第十四批、第十六批、第十九批、第二十二批段落里；Web 搜索的
 协议与错误语义单独写在 [web-search-passthrough.md](web-search-passthrough.md)。
 `a83d93738b` 之后的同步按**上游父链逐个提交**推进（第二十三批起，已扫到
-`93395e16f1`），每批在 `deploy/workbuddy-panel-ref.txt` 里各占一个段落：取到东西的
+`93395e16f1`），每批在 `docs/reference/workbuddy-panel-ref.txt` 里各占一个段落：取到东西的
 批次以 40 位哈希行收尾，进度以**最后一个哈希行**为准；判定不取的批次只写提交号与
 理由，不追加哈希（避免把没同步的提交记成已同步）。
 
@@ -392,7 +392,7 @@ trae / discovery / dumate / cline / kilo 五个协议源）。
 > 上游把 56 行的 `keepalive_window_test.go` 整份换成 185 行并全改调 `RunKeepaliveNow`，
 > 本仓保留原文件的两条 `NeedsRefresh` 锚点、新增 8 条闸门用例另放
 > `keepalive_due_test.go`（统一走 `runKeepalive(ctx, true)`）。
-> 逐条见 `deploy/workbuddy-panel-ref.txt` 第二十八批。
+> 逐条见 `docs/reference/workbuddy-panel-ref.txt` 第二十八批。
 
 > **成本账本口径批（2026-11-27，`ad1d9b9ac5` → `2d35cb339c`，补丁 0059）**：1 个提交
 > （issue #491）。选号的成本分层从「每千 token 单价」改成「每次请求平均扣费」：
@@ -413,10 +413,10 @@ trae / discovery / dumate / cline / kilo 五个协议源）。
 > （`TotalRequests == 0`），`costPerReq()` / `costTier()` 一律沿用旧的
 > `CostPer1k` + `Samples` 结论，**绝不把 `CostPerReq` 置 0**——否则升级瞬间全池按
 > 0 成本挤进 tier 0。恢复侧同时剔除负累计量，落盘侧写现算的 `per1k()`。
-> 逐条见 `deploy/workbuddy-panel-ref.txt` 第二十九批。
+> 逐条见 `docs/reference/workbuddy-panel-ref.txt` 第二十九批。
 
 > **尾段评估（2026-11-27，`2d35cb339c` → `93395e16f1`，8 个提交全部不取）**：
-> 这一段已逐条判完，没有可取的项，因此 `deploy/workbuddy-panel-ref.txt` 的最后一个
+> 这一段已逐条判完，没有可取的项，因此 `docs/reference/workbuddy-panel-ref.txt` 的最后一个
 > 哈希锚点仍停在 `2d35cb339c`。`79d6977d42..93395e16f1` 合计 12 个非 merge 提交，
 > 区间内取到 4 个（`aac5cff8d0` / `e846aa27b6` / `9290eeac39` / `2d35cb339c`），
 > 其余 8 个的逐条原因：
@@ -440,7 +440,7 @@ trae / discovery / dumate / cline / kilo 五个协议源）。
 
 > **manager 仓新批（2026-11-28，`93395e16f1` → `e30bb8c121`）**：14 个非 merge 提交，
 > **取 7 个、不取 7 个**。取用的提交按本仓结构重写，逐条落点见
-> `deploy/workbuddy-panel-ref.txt` 第三十批。
+> `docs/reference/workbuddy-panel-ref.txt` 第三十批。
 >
 > - **`40a694f3a8` 风控预警噪音（#405）**：`db.existing_task_log_keys()` 一次取出已知
 >   日志键，`tasklog._collect_once` 只处理新增行；`accountrisk.classify_task` 忽略
@@ -494,7 +494,7 @@ git fetch qoder-ref --no-tags
 
 已核对到 `44b6f33`（v1.9.11）→ `25d0594`（v1.9.12）→ `285d98be`（v1.9.13）→
 `88753423`（v1.9.14）→ `3cc8617e88`（v1.10.1）→ `36fa92959`（v1.10.3）。基线、
-取用范围与两处本地补丁（账号权重、明文导出）记录在 `deploy/qoder-ref.txt`。
+取用范围与两处本地补丁（账号权重、明文导出）记录在 `docs/reference/qoder-ref.txt`。
 升级方式是重跑
 `python server/platforms/qoder/tools/vendor_qoder.py --source <clone>`，
 `--check` 校验一致性；重新 vendor 后必须重新应用那两处补丁
@@ -516,7 +516,7 @@ git fetch qoder-ref --no-tags
 > `unrecognized`（显式关闭的四种写法都归 `disabled`），随 `session_trace` 落
 > usage 行的 `reasoning_intent`；`chat done` 日志补 `reasoning_tokens`。
 > 账号权重与明文导出补丁已按 `_vendor/README.md` 的落点重放；`--check` 与
-> Qoder 四套件 100 项测试通过。逐条见 `deploy/qoder-ref.txt` 第二十四批。
+> Qoder 四套件 100 项测试通过。逐条见 `docs/reference/qoder-ref.txt` 第二十四批。
 
 > **Qoder 批（2026-11-26，`3cc8617e88` → `36fa92959`，v1.10.3）**：5 个非 merge
 > 提交，整目录重 vendor。三条线：①**出站身份句守卫**（PR #168）：上游对第三方
@@ -608,7 +608,7 @@ git diff --stat cb27afd...loomy-ref/HEAD                # 只看协议文件有�
 ```
 
 已核对到 `cb27afd`（2026-11-14，范围 `eed1efa` → `cb27afd`，40 个提交）。
-基线、逐项取用 / 未取原因与实测记录在 `deploy/loomy-ref.txt`；升级时改
+基线、逐项取用 / 未取原因与实测记录在 `docs/reference/loomy-ref.txt`；升级时改
 `server/platforms/loomy/` 的对应文件，跑
 `server/tests/test_platform_loomy_adapter.py`，再把锚点提交号写回该文件。
 
@@ -667,7 +667,7 @@ git diff --stat cb27afd...loomy-ref/HEAD                # 只看协议文件有�
 > （`878ea2c3`）、两个文档提交、四个 merge 与一个发版提交，**逐项核对后无新增
 > 可取项**：413 排空方案已用三种客户端形态实测本仓不存在「RST 吞响应」问题；
 > 指纹清洗归上游 `workbuddy2api` 负责（本仓只做组合转发）；其余是参考仓的池 /
-> 面板 / 调度组件。详细理由与实测结论见 `deploy/dumate-ref.txt` 第三批。
+> 面板 / 调度组件。详细理由与实测结论见 `docs/reference/dumate-ref.txt` 第三批。
 > 核对过程中另外发现并修掉两个真实缺口（嵌套业务码解析、探测会话头族的等值
 > 关系），见该文件同段。
 >
@@ -706,7 +706,7 @@ git diff --stat cb27afd...loomy-ref/HEAD                # 只看协议文件有�
 
 **这批的「值得」7 项已于 2026-11-16 落地**：每项一个提交（`69406ee0`、`c4c44610`、
 `1e2acfe2`、`f7bf2f9e`、`527f9910`、`d771990c`、`6031f1c8`），来源号与落点逐行记在
-附录 D.3 的表里并追加进 `deploy/workbuddy-panel-ref.txt` 第六批。排期（D.4）与需确认
+附录 D.3 的表里并追加进 `docs/reference/workbuddy-panel-ref.txt` 第六批。排期（D.4）与需确认
 （D.5）两项仍未动，不要当成已同步。
 
 ### 已评估：misakano `c4b53cd..34120825`
@@ -763,12 +763,12 @@ CN 专发的 `X-Client-*` 三头、小程序口径撤头、global UA 品牌段�
   的 11103 归请求级；不取语音端点 `923dbec2`、DeepSeek 别名 `676f9da9`、
   加号出口 `6ef24501` 与 README `b902132c`。逐条见
   [upstream-sync-misakano.md](upstream-sync-misakano.md) 附录 F；落地项已登记在
-  `deploy/workbuddy-panel-ref.txt` 第十五批。
+  `docs/reference/workbuddy-panel-ref.txt` 第十五批。
 - **`937fef2..be99749d`（附录 G，7 个非 merge）**：**0 取**。全部是语音链路
   （issue #277）的修复、测试与探针，本地 Go 侧没有 `/v1/audio/*`、面板也没有
   语音入口，没有可接的落点；`be99749d` 的 crossacct 探针结论「上游前缀缓存按
   账号隔离」与本地会话粘性一致，仅作参考。逐条见附录 G，来源号同时记在
-  `deploy/workbuddy-panel-ref.txt` 第十七批。
+  `docs/reference/workbuddy-panel-ref.txt` 第十七批。
 - **`be99749d..c4052548`（附录 H，5 个非 merge）**：取 2 项、3 项语音仍不取。
   `d629a8ca` 把 11102/14401「模型 id 上游不存在」从 (账号,模型) 负缓存里拆出来，
   归请求级 `ErrModelMissing`（不罚号、不轮转、末端 400 透传原文），11158
@@ -781,7 +781,7 @@ CN 专发的 `X-Client-*` 三头、小程序口径撤头、global UA 品牌段�
   `is_model_block_reason()`（`('11102','11158')` 前缀匹配，不误伤 6004）；
   `wbforward.model_missing_body` 同时认 14401 的 `route config not found`
   （旧版本上游会把它包成 503，同样改判 404）。
-  逐条见附录 H，已同步项登记在 `deploy/workbuddy-panel-ref.txt` 第十八批。
+  逐条见附录 H，已同步项登记在 `docs/reference/workbuddy-panel-ref.txt` 第十八批。
 
 ### 已评估：misakano `d221c721fc..b1233f09`
 
@@ -813,7 +813,7 @@ CN 专发的 `X-Client-*` 三头、小程序口径撤头、global UA 品牌段�
   柱子/折线是 React + recharts（`dashboard/page.tsx` 的 `<Bar>` + `<Tooltip>`），悬停
   提示由组件按每个数据点渲染，不存在「兄弟节点 `<title>` 被当成整图说明」这个形态。
 
-逐条见 `deploy/workbuddy-panel-ref.txt` 第二十一批。
+逐条见 `docs/reference/workbuddy-panel-ref.txt` 第二十一批。
 
 ### 已评估：misakano `b1233f09..e39c2528ba`
 
@@ -840,7 +840,7 @@ CN 专发的 `X-Client-*` 三头、小程序口径撤头、global UA 品牌段�
   面板 `cool_kind` 熔断）：本仓没有 embeddings 数据面（全仓搜 `/v1/embeddings`
   零命中），整条链路不存在，没有落点。
 
-逐条见 `deploy/workbuddy-panel-ref.txt` 第二十三批。
+逐条见 `docs/reference/workbuddy-panel-ref.txt` 第二十三批。
 
 ### 已评估：misakano `e39c2528ba..2a72e8ac12`
 
@@ -926,7 +926,7 @@ CI、发版说明、版本号与 web 测试工作流提交（发版流程不同�
 `eb7c39cd42` / `444c98411e` / `6d05b201d9` / `299d337a65`（与第三十二批已取
 内容相同，是上游重写历史后的新 SHA）。
 
-逐条见 `deploy/workbuddy-panel-ref.txt` 第三十三批。
+逐条见 `docs/reference/workbuddy-panel-ref.txt` 第三十三批。
 
 ### 其他参考仓核查（2026-11-28）
 
@@ -974,7 +974,7 @@ git am -3 -p1 --directory=upstream /tmp/sync/0001-*.patch
 - 多个提交按顺序 `git am`，顺序不能乱（后面的提交可能依赖前面的）。
 - **PowerShell 不能用 `|` 直接管道**给 `git am`：先把补丁落成文件再传路径。
 - 同步完在提交信息里写清来源仓库与提交号，并把这一批的来源补进
-  `deploy/workbuddy-panel-ref.txt`。
+  `docs/reference/workbuddy-panel-ref.txt`。
 - 如果参考仓的改动依赖它自己的逆向协议或运行时（uTLS 代理、SSE 续写、媒体 /
   MCP / Embeddings 等），先判断与本项目是否兼容；不兼容就只移植其中协议无关的
   部分，不要为了「同步完整」把两套运行时耦在一起。
@@ -1003,7 +1003,7 @@ git am -3 -p1 --directory=upstream /tmp/sync/0001-*.patch
 | **D-9** | 默认任务列表 miss 时按 mp 口径再查一次；`wb_wechat_oa_subscribe_task` 做 claim-only | Python `upstream/scripts/task_runner.py` | `0a2a55fb` | ✅ `f55a8be8` |
 
 > **一档第一批（2026-11-18，4 项已落地）**：M-P1-10 / M-P1-13 / B-4 / B-16，
-> 每项一个提交，来源号追加进 `deploy/workbuddy-panel-ref.txt` 第十批。四项都
+> 每项一个提交，来源号追加进 `docs/reference/workbuddy-panel-ref.txt` 第十批。四项都
 > 不改流量分布、不动 transport，回归面只有各自的单测。
 >
 > B-16 本次只落 **prep/do 分段耗时**；同一提交里的「请求档位 / 实际生效档位」
@@ -1011,7 +1011,7 @@ git am -3 -p1 --directory=upstream /tmp/sync/0001-*.patch
 > 降级结果，要加返回值或旁路），留到 B-15 档位策略层一起做，不在本批硬塞。
 
 > **一档第二批（2026-11-18，剩余 5 项已落地）**：M-P1-9 / B-2 / B-11 / M-P2-13 / D-9，
-> 来源号追加进 `deploy/workbuddy-panel-ref.txt` 第十一批。落点与本地取舍：
+> 来源号追加进 `docs/reference/workbuddy-panel-ref.txt` 第十一批。落点与本地取舍：
 >
 > - M-P1-9 在 **Python**（本地 `/v1/messages` 只有 Python 实现）：`_ThinkTagSplitter`
 >   只在 content **以** `<think:` 开头时启用；未开 thinking 时这些块按 CoT 丢弃，

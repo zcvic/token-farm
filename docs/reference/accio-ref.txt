@@ -25,7 +25,7 @@
 #       顺序，不必改策略层。
 #
 # 记录方式：一次同步写一段；未核对的版本号不要提前写进来（与
-# deploy/trae-ref.txt、deploy/qoder-ref.txt、deploy/loomy-ref.txt 同一约定）。
+# docs/reference/trae-ref.txt、docs/reference/qoder-ref.txt、docs/reference/loomy-ref.txt 同一约定）。
 #
 # ---- 2026-11 首次核对（只读源码 + 抓包笔记，未用本仓库账号复测）----
 #

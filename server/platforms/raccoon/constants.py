@@ -1,6 +1,6 @@
 """商汤小浣熊（Raccoon / xiaohuanxiong.com）协议常量。
 
-协议事实来自社区实现与真机抓包（见 `deploy/raccoon-ref.txt`）：
+协议事实来自社区实现与真机抓包（见 `docs/reference/raccoon-ref.txt`）：
 
   · 网页 / 桌面客户端共用同一套后端：`https://xiaohuanxiong.com`；
   · 鉴权是 JWT：`access_token` 约 3 小时、`refresh_token` 约 30 天，

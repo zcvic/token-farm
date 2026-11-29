@@ -38,11 +38,21 @@ next-env.d.ts
 dev/.verify-*
 # 图标探针 / 截图脚本的输出
 dev/.icon-*
-dev/.shot-*
+# 验收脚本的截图目录统一是 .shots-*（此前误写成 .shot-*，等于没兜住）
+dev/.shots-*
+# 下面三个是随 PR 提交的验收证据，不受上面那条通配规则影响
+!dev/.shots-account-groups/
+!dev/.shots-account-proxy/
+!dev/.shots-pg-form/
 dev/.ui-*
 dev/.variants-*
 dev/.pick-*
 dev/.ab-*
+# 首页 / 状态诚实性验收脚本（verify_dashboard_*_ui.py、verify_state_honesty_ui.py）
+# 运行时生成的假账号与截图，跑脚本会重建，不要入库
+dev/.dash-groups
+dev/.dash-states
+dev/.state-honesty
 # 复现脚本（repro_pool_mismatch.py）的临时数据目录
 dev/.repro
 # 积分到期界面验收脚本（verify_credit_expiry_ui.py）的临时数据与截图

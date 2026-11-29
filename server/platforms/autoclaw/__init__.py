@@ -9,7 +9,7 @@
   · `login.py` —— 国内短信验证码、国际 OAuth「打开授权页 + 粘回调」；
   · `adapter.py` —— 选号、刷新、冷却、缓存与对话出口。
 
-协议事实与待实测项见 `deploy/autoclaw-ref.txt`，接入说明见 `docs/autoclaw.md`。
+协议事实与待实测项见 `docs/reference/autoclaw-ref.txt`，接入说明见 `docs/autoclaw.md`。
 """
 from __future__ import annotations
 

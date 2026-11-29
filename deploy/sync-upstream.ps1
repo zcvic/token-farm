@@ -54,7 +54,7 @@ if ($LASTEXITCODE -ne 0) { Stop-WithError "$root 不是 git 仓库" }
 $traeRefRemote = if ($env:TF_TRAE_REF_REMOTE) { $env:TF_TRAE_REF_REMOTE } else { 'trae-ref' }
 $traeRefRepo = if ($env:TF_TRAE_REF_REPO) { $env:TF_TRAE_REF_REPO } else { 'https://github.com/shuishuipingan/trae2api-hub.git' }
 $traeRefBranch = if ($env:TF_TRAE_REF_BRANCH) { $env:TF_TRAE_REF_BRANCH } else { 'main' }
-$traeRefLock = Join-Path $root 'deploy\trae-ref.txt'
+$traeRefLock = Join-Path $root 'docs\reference\trae-ref.txt'
 # 只关心这几类文件：协议事实（端点 / 请求头 / 签名 / 设备指纹）、模型目录、
 # 定价、变更日志。参考仓库其余部分是它自己的看板与任务编排，与本仓库无关。
 $traeRefPaths = @(
@@ -122,7 +122,7 @@ if ($Mark) {
 }
 
 if (-not $baseSha) {
-    Write-Warn '还没有基线（deploy\trae-ref.txt 缺失或只有注释）'
+    Write-Warn '还没有基线（docs\reference\trae-ref.txt 缺失或只有注释）'
     Write-Info '参考仓库最近 15 条提交：'
     Invoke-Git log --oneline -15 $traeRef | ForEach-Object { Write-Host $_ }
     Write-Host ''

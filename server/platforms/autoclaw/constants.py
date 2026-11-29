@@ -1,7 +1,7 @@
 """AutoClaw（智谱 / Z.ai）协议的常量。
 
 协议事实来自 2026-11 的社区实现，逐项来源与「未实测」标注见
-`deploy/autoclaw-ref.txt`。这里只放**稳定值**：地址、路径、客户端指纹与业务码；
+`docs/reference/autoclaw-ref.txt`。这里只放**稳定值**：地址、路径、客户端指纹与业务码；
 签名 / URL 拼接 / 模型目录归一 / 错误分级在 `protocol.py`、`catalog.py`。
 
 两个区域是两套互相独立的账号体系：
@@ -11,7 +11,7 @@
   · `global` —— Google / z.ai OAuth；两件事都在 `autoglm-api.autoglm.ai`。
 
 凭证不通用：国内 token 打国际域 401，反之亦然。国内为什么拆两个域名，见
-`deploy/autoclaw-ref.txt` 第 1、2 节。
+`docs/reference/autoclaw-ref.txt` 第 1、2 节。
 
 **国内账号面用哪个域名，参考实现互相矛盾**：VVVVVILK / ZFXing-lite 的全套
 基址都是 `autoglm-acceleration-api`；hubo1989 的 CN_HOST 是 `autoglm-api`；

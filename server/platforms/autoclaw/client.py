@@ -175,7 +175,7 @@ def _headers(realm: object, *, access: str = '', extra: dict | None = None,
     鉴权头两个都发（`Authorization` 与 `X-Authorization`）：国内 2.x 有「只认
     `X-Authorization`」的说法，国际 1.x 两个都收；多带一个标准头不会让国际版
     报错，少带则可能直接 401。最终收敛成哪种由联调结论决定，见
-    `deploy/autoclaw-ref.txt`。
+    `docs/reference/autoclaw-ref.txt`。
     """
     out = P.signed_headers(realm=realm)
     out['Accept'] = accept

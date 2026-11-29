@@ -4,7 +4,7 @@
 
     → {"success": true, "data": [{"modelList": [...]}, ...]}
 
-条目字段（参考实现口径，逐项见 `deploy/accio-ref.txt`）：
+条目字段（参考实现口径，逐项见 `docs/reference/accio-ref.txt`）：
 
   · `modelCode`         —— 上游真正认的模型名（形如 `1Drift-N8kP2Q7wR5mX`，
                            **不是**人类可读的展示名）；

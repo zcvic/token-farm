@@ -9,7 +9,7 @@
 
 结论按优先级分三档，每项都写清「能力 / 来源 / 本地现状 / 建议动作 / 成本与风险」。
 清单本身不产生代码改动；真正移植时，一次同步对应一个提交，并在
-`deploy/workbuddy-panel-ref.txt` 追加该提交号。
+`docs/reference/workbuddy-panel-ref.txt` 追加该提交号。
 
 > **编号前缀**：本文的条目在正文里写成 `M-P0-1` 形式（M = misakano）；
 > [upstream-sync-baseline-gaps.md](upstream-sync-baseline-gaps.md) 那份写成
@@ -25,7 +25,7 @@
 
 | 项 | 值 |
 |---|---|
-| 本地已核对到的参考提交 | `49fad282`（记录在 `deploy/workbuddy-panel-ref.txt`） |
+| 本地已核对到的参考提交 | `49fad282`（记录在 `docs/reference/workbuddy-panel-ref.txt`） |
 | 本次分析的参考 HEAD | `7a48d72e`（2026-11-13） |
 | 基线之后的非 merge 提交 | 76 个（2026-11-07 → 2026-11-13） |
 | 其中应跳过 | 面板 / testdata / 依赖 / chore / proxypool 类，逐条见文末「提交索引」 |
@@ -1789,7 +1789,7 @@ transport（`upstream/transport.go`），Python 侧有
 ### A.1.1 落地状态（2026-11 成长任务批）
 
 A-1～A-8 与 B-8/B-9 **八项已同步**，来源提交见
-`deploy/workbuddy-panel-ref.txt` 的「2026-11 成长任务批」段（逐项对照是在参考仓
+`docs/reference/workbuddy-panel-ref.txt` 的「2026-11 成长任务批」段（逐项对照是在参考仓
 `10d01b48` 上复核的，那个 HEAD 本身没有移植）。与参考仓的差异
 逐条如下——**有意偏离的地方不要当成遗漏**。
 
@@ -2211,7 +2211,7 @@ B-1～B-24 同样是按旧基线整理的。`7a48d72e` 之后又筛出 18 项协
 
 > 下表只列**基线之后**的提交（`49fad282` → `7a48d72e`）。附录 A/B 里引用的多数
 > 提交早于 `49fad282`，属于「基线之前一直没移植」的能力，未在本表重复；真正移植
-> 时同样要在 `deploy/workbuddy-panel-ref.txt` 追加提交号并注明「部分同步」。
+> 时同样要在 `docs/reference/workbuddy-panel-ref.txt` 追加提交号并注明「部分同步」。
 >
 > 表中「处置」列的 `M-` 编号指向本文正文条目。跳过项集中列在表末，原因写在同一行。
 
@@ -2311,14 +2311,14 @@ B-1～B-24 同样是按旧基线整理的。`7a48d72e` 之后又筛出 18 项协
 > 这张表只覆盖基线之后的 76 个非 merge 提交。第一批实际动到的另外 7 个提交
 > （`4356a346`、`1e7a693b`、`16f83d75`、`025cc107`、`764293b8`、`b7297e5c`、
 > `5ce1a2f4`）都**早于** `49fad282`，属于「基线之前」的缺口，已在
-> `deploy/workbuddy-panel-ref.txt` 与
+> `docs/reference/workbuddy-panel-ref.txt` 与
 > [upstream-sync-baseline-gaps.md](upstream-sync-baseline-gaps.md) 的同步状态表里
 > 记录。反过来说，上表里 `b494426a` / `c6f953a7` 虽然在这里，能力却归
 > baseline-gaps 的 G-P0-2——判定依据是「本地缺不缺」，不是「提交早不早」。
 
 ## 维护方式
 
-1. 真正移植某一项后，在 `deploy/workbuddy-panel-ref.txt` 追加对应提交号，
+1. 真正移植某一项后，在 `docs/reference/workbuddy-panel-ref.txt` 追加对应提交号，
    并在提交信息里写清「来源仓库 + 提交号 + 只取了哪部分」；
 2. 如果只移植了一个提交里的一部分（例如 `b494426a` 只取连坐保护），
    在 ref 文件里注明「部分同步」，避免下次误以为整提交已合入；
@@ -2333,7 +2333,7 @@ B-1～B-24 同样是按旧基线整理的。`7a48d72e` 之后又筛出 18 项协
    Go 侧 hidden 过滤**已于 2026-11 第一批落地**，状态见那份文档的「同步状态」表。
 5. **2026-11 低风险批**：本文「一页摘要」里前 9 项已按本地风格**全部**逐项重写
    落地（M-P1-12 也提前并入，依赖的 `failKeepBinding` 已就绪）。这批都不改流量
-   分布、不引入依赖、不动 transport，`deploy/workbuddy-panel-ref.txt` 里单独成段。
+   分布、不引入依赖、不动 transport，`docs/reference/workbuddy-panel-ref.txt` 里单独成段。
    下一批（`reserve_credits` → `model_fallback` → 6020/6021 →
    `account_priority`/`account_share` → `balance_window`）会改流量分布，必须灰度，
    与这批不是同一批。
@@ -2516,7 +2516,7 @@ HEAD，并对着本地代码**逐项**判过一遍——下面 54 行每一行�
 ### D.3 值得做（7 项，已落地）
 
 2026-11-16 已按下面的顺序全部落地：每项一个本地提交，来源提交号追加进
-`deploy/workbuddy-panel-ref.txt` 第六批。
+`docs/reference/workbuddy-panel-ref.txt` 第六批。
 
 | 顺序 | 来源 | 本地提交 | 落点 |
 |---|---|---|---|
@@ -3107,7 +3107,7 @@ reorderEarly → repack → cleanup；Python 在 `convertInputItems` 收尾处�
 同一轮还评估了 qoder 参考仓的 `44b6f33..25d0594`（v1.9.12）。两项互不相干：
 misakano 这批全在 Go 出站管线与 README，qoder 那批全在 `_vendor/` 的协议层。
 两边都按「整目录 / 单点重写」各自落地，记录分别写在
-`deploy/workbuddy-panel-ref.txt` 第十五批与 `deploy/qoder-ref.txt` 第三批。
+`docs/reference/workbuddy-panel-ref.txt` 第十五批与 `docs/reference/qoder-ref.txt` 第三批。
 
 ## 附录 G：`937fef2..be99749d` 增量评估（2026-11-20 扫）
 
@@ -3147,7 +3147,7 @@ misakano 这批全在 Go 出站管线与 README，qoder 那批全在 `_vendor/` 
 这批的门槛不是「代码复不复杂」，而是**本地要不要提供语音数据面**。要接时应先
 在面板侧补入口与开关，再用真号对 TTS→ASR 抓包核对容器格式、PCM 参数与错误码，
 最后才把 `08cb9351` 的入口限额与请求级分类一起移植；单独抄这几个补丁只会得到
-一条没有调用方的死路由。记录同步写进 `deploy/workbuddy-panel-ref.txt` 第十七批。
+一条没有调用方的死路由。记录同步写进 `docs/reference/workbuddy-panel-ref.txt` 第十七批。
 
 ## 附录 H：`be99749d..c4052548` 增量评估（2026-11-21 扫）
 
@@ -3275,7 +3275,7 @@ assistant。推理仍按既有口径累积拼接（进度前的 `inspect` 与调
 | `server/services/wb2api.py` · `modelrecovery.py` · `tencent.py` · `wbforward.py` | `is_model_block_reason` 收口双前缀；11158 纳入在线清除与自动复查；探测分类补 14401 / 11158；`model_missing_body` 认 14401 |
 | 测试 | `client_test.go` / `hint_test.go` / `fallback_model_missing_test.go` / 新增 `model_missing_test.go`；`test_responses_replay.py` 的 `SameTurnReplayTest`；`test_clear_cooling_non_docker.py` / `test_model_recovery_scheduler.py` / `test_probe_models.py` |
 
-记录同步写进 `deploy/workbuddy-panel-ref.txt` 第十八批。
+记录同步写进 `docs/reference/workbuddy-panel-ref.txt` 第十八批。
 
 ## 附录 I：`c4052548..d221c721fc` 增量评估（2026-11-24 扫）
 
@@ -3406,7 +3406,7 @@ CI 的 binaries 就是这么挂的。改法是取 `now + 28 天`。
 | `server/platforms/cline/adapter.py` | 目录兜底判据 `is None` → `not models`（两个接口都失败时退回内置免费档） |
 | 测试 | 新增 `server/tests/test_models_listing_promo_names.py`（10 项）、`server/tests/test_expires_at_millis.py`（20 项）；`upstream/internal/auth/auth_test.go` 新增 3 项；`test_platform_cline_adapter.py` 修 1 项、新增 1 项 |
 
-记录同步写进 `deploy/workbuddy-panel-ref.txt` 第二十批。
+记录同步写进 `docs/reference/workbuddy-panel-ref.txt` 第二十批。
 
 
 ## 附录 J：`d221c721fc..b1233f09` 增量评估（2026-11-25 扫）
@@ -3489,7 +3489,7 @@ CI 的 binaries 就是这么挂的。改法是取 `now + 28 天`。
 | `upstream/internal/upstream/client.go` | `FetchModels` 两处降级 WARN 改用 `degradedWarnOnce` |
 | `upstream/internal/upstream/degraded_warn_test.go` | 新增：同 key 只报一次 / 不同 key 各报一次 |
 
-记录同步写进 `deploy/workbuddy-panel-ref.txt` 第二十一批。
+记录同步写进 `docs/reference/workbuddy-panel-ref.txt` 第二十一批。
 
 ## 附录 K：`b1233f09..e39c2528ba` 增量评估（2026-11-26 扫）
 
@@ -3563,4 +3563,4 @@ HTTP 400 code `11-128`。逐条二分：单独 `TraeCode` / `in Trae IDE` / `in 
 | `upstream/internal/upstream/payload.go` | 管线加「合并相邻调用批」一步 |
 | `upstream/internal/upstream/tool_pairing_hub26_test.go` | 新增 hub #26 三修回归用例 |
 
-记录同步写进 `deploy/workbuddy-panel-ref.txt` 第二十三批。
+记录同步写进 `docs/reference/workbuddy-panel-ref.txt` 第二十三批。

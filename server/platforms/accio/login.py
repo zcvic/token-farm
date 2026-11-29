@@ -1,6 +1,6 @@
 """Accio 网页登录：OAuth 2.0 + PKCE（S256）+ 本机回环回调。
 
-流程（2026-11 从官方客户端与真机抓包确认，见 `deploy/accio-ref.txt`）：
+流程（2026-11 从官方客户端与真机抓包确认，见 `docs/reference/accio-ref.txt`）：
 
   1. 生成 PKCE `(verifier, challenge)`、`state`（32 字节 hex）、`ttid`；
   2. 在本机 `127.0.0.1:<随机端口>` 起一个临时 HTTP 服务，回调路径

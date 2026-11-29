@@ -61,7 +61,7 @@ git rev-parse --git-dir >/dev/null 2>&1 || die "$ROOT 不是 git 仓库"
 TRAE_REF_REMOTE="${TF_TRAE_REF_REMOTE:-trae-ref}"
 TRAE_REF_REPO="${TF_TRAE_REF_REPO:-https://github.com/shuishuipingan/trae2api-hub.git}"
 TRAE_REF_BRANCH="${TF_TRAE_REF_BRANCH:-main}"
-TRAE_REF_LOCK="${ROOT}/deploy/trae-ref.txt"
+TRAE_REF_LOCK="${ROOT}/docs/reference/trae-ref.txt"
 # 只关心这几类文件：协议事实（端点 / 请求头 / 签名 / 设备指纹）、模型目录、
 # 定价、变更日志。参考仓库其余部分是它自己的看板与任务编排，改多少都与本仓库无关。
 TRAE_REF_PATHS=(
@@ -113,7 +113,7 @@ refs_report() {
   fi
 
   if [ -z "$base_sha" ]; then
-    warn "还没有基线（deploy/trae-ref.txt 缺失或只有注释）。"
+    warn "还没有基线（docs/reference/trae-ref.txt 缺失或只有注释）。"
     info "参考仓库最近 15 条提交："
     git --no-pager log --oneline -15 "$ref" || true
     echo

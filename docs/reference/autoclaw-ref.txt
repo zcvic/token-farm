@@ -36,7 +36,7 @@
 #       用本仓库的真实账号复测，双域名 / chat 路径都按「首选 + 回退」实现。
 #
 # 记录方式：一次同步写一段；未核对的提交号不要提前写进来（与
-# deploy/trae-ref.txt、deploy/qoder-ref.txt、deploy/loomy-ref.txt 同一约定）。
+# docs/reference/trae-ref.txt、docs/reference/qoder-ref.txt、docs/reference/loomy-ref.txt 同一约定）。
 #
 # ---- 2026-11 首次调研（只读源码与 README，未联网实测）
 #

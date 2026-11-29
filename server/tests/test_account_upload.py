@@ -16,7 +16,14 @@ from server import config, security
 from server.routers import accounts
 
 
-class AccountUploadTest(unittest.TestCase):
+class _UploadCase(unittest.TestCase):
+    """导入/导出共用的临时账号目录与 FastAPI 客户端装置。
+
+    单独抽出来是为了让审计与加固两组用例**只跑自己新增的断言**：直接把
+    `AccountUploadTest` 当基类时，它的 15 条导入/导出用例会被每个子类各跑一遍
+    （3 个类共 45 次，其中 30 次是重复执行）。
+    """
+
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -43,6 +50,8 @@ class AccountUploadTest(unittest.TestCase):
             'username': 'test', 'role': 'admin'}
         self.client = TestClient(app)
 
+
+class AccountUploadTest(_UploadCase):
     def test_imports_canonical_and_flat_exports(self) -> None:
         canonical = {
             'account': {'uid': 'canonical-1', 'nickname': 'Canonical'},
@@ -265,7 +274,7 @@ class AccountUploadTest(unittest.TestCase):
         self.assertEqual(saved['auth']['accessToken'], 'first')
 
 
-class ImportExportAuditTest(AccountUploadTest):
+class ImportExportAuditTest(_UploadCase):
     """导入/导出都必须**留痕**，导出还必须禁止缓存（维护者复核补）。
 
     两边都是「把账号凭据搬来搬去」：不审计的话，事后看不出谁在什么时候拷走了
@@ -325,7 +334,7 @@ class ImportExportAuditTest(AccountUploadTest):
         self.assertIn('accounts.import', str(rows[0][0]))
 
 
-class AccountImportHardeningTest(AccountUploadTest):
+class AccountImportHardeningTest(_UploadCase):
     """三处收口：非 JSON 的提示、覆盖导入的线路保留、导出包不重复条目。
 
     前两条都来自现场：用户传 PDF / SVG / 导出包 ZIP 得到一句「文件内容无效」，

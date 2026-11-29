@@ -10,7 +10,7 @@
 > **本文中标注「待实测」的端点仍没有用本仓库的真实账号跑过**——实现按
 > 「主地址 + 回退」与「首选路径 + 回退路径」写，联调后只需调整
 > `constants.SITES` / `protocol.chat_paths()` 的顺序，不必改策略层。
-> 协议事实与来源见 [`deploy/autoclaw-ref.txt`](../deploy/autoclaw-ref.txt)。
+> 协议事实与来源见 [`docs/reference/autoclaw-ref.txt`](reference/autoclaw-ref.txt)。
 
 AutoClaw（中文名「澳龙」）是智谱推出的桌面端 AI Agent，基于 OpenClaw 封装，
 积分制，模型为 GLM 系列 + DeepSeek 系列。官方站：国内
@@ -213,7 +213,7 @@ input[]（含 image 才算多模态）/ creditConsumptionLevel
 `server/platforms/autoclaw/` 里的常量、签名、路径、目录归一与错误分级做成
 不联网的纯函数（`constants.py` / `protocol.py` / `catalog.py`），并加了离线
 单测；阶段 3 用真实账号逐条确认后，先把结论回写
-[`deploy/autoclaw-ref.txt`](../deploy/autoclaw-ref.txt)，再改实现。
+[`docs/reference/autoclaw-ref.txt`](reference/autoclaw-ref.txt)，再改实现。
 
 **接入完成后的现状**（第一版）：第 1 条按「首选路径 + 回退路径」处理
 （`protocol.chat_paths()`），第 2 条按「先读任务列表、没有就如实返回没有」处理，
@@ -227,7 +227,7 @@ input[]（含 image 才算多模态）/ creditConsumptionLevel
 
 | 阶段 | 状态 | 内容 | 验收 |
 | --- | --- | --- | --- |
-| 1 | 已完成 | `deploy/autoclaw-ref.txt` + 本文 | 事实有来源、分歧有标注 |
+| 1 | 已完成 | `docs/reference/autoclaw-ref.txt` + 本文 | 事实有来源、分歧有标注 |
 | 2 | 已完成 | 常量 / 签名 / 目录解析 / 错误分级（纯函数） | 离线单测通过 |
 | 3 | 已完成 | 国内短信登录 + 账号存储 + 刷新 | 离线单测通过；真实国内号待联调 |
 | 4 | 已完成 | 适配器注册、前缀路由、模型页、`/v1/models` | 网关三条入口都能走 `autoclawcn/` |

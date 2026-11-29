@@ -1,7 +1,7 @@
 """Cline（cline.bot）协议常量。
 
 协议事实来自社区实现 `luawei1/cline2api` 的 Cloudflare Worker 版（2026-11
-核对，见 `deploy/cline-ref.txt`）与上游实测：
+核对，见 `docs/reference/cline-ref.txt`）与上游实测：
 
   · 官方 API：`https://api.cline.bot/api/v1`，OpenAI 兼容；
   · **必须伪装 Cline 客户端头**（`User-Agent: Cline/…`、`X-CLIENT-TYPE`、

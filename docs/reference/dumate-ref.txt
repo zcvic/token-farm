@@ -9,7 +9,7 @@
 #       百度搭子（DuMate）这一条**；其余通道与本地签名实现都不复制。
 #
 # 记录方式：一次同步写一段；未核对的提交号不要提前写进来（与
-# deploy/trae-ref.txt、deploy/qoder-ref.txt、deploy/loomy-ref.txt 同一约定）。
+# docs/reference/trae-ref.txt、docs/reference/qoder-ref.txt、docs/reference/loomy-ref.txt 同一约定）。
 #
 # 升级流程：clone 参考仓 → 看 protocol / client 相关文件的 diff → 在本仓库
 # 对应文件里重写 → 跑 server/tests/test_platform_dumate_adapter.py →

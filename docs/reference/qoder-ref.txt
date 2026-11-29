@@ -11,7 +11,7 @@
 # 重新 vendor 后必须重新应用，server/tests/test_qoder_vendor.py 守着它们。
 #
 # 记录方式：一次同步写一段；未同步的提交号不要提前写进来（与
-# deploy/trae-ref.txt、deploy/workbuddy-panel-ref.txt 同一约定）。
+# docs/reference/trae-ref.txt、docs/reference/workbuddy-panel-ref.txt 同一约定）。
 
 # ---- 2026-11 第一批：1.7.12 (a59f89e) → 1.9.9 (d0f4837)，43 个非 merge 提交
 #      基线是上次 vendor 的版本（1.7.12，2026-11-01）；本次整目录升级到

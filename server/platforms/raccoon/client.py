@@ -3,7 +3,7 @@
 边界与其它平台一致：本模块只做「协议翻译」，不含选号、冷却、会话粘性；
 那些策略在 `adapter.py`。
 
-关键事实（见 `deploy/raccoon-ref.txt`）：
+关键事实（见 `docs/reference/raccoon-ref.txt`）：
 
   · refresh token **单次使用**：刷新会同时换发 access 与 refresh，调用方必须
     先落盘再使用；

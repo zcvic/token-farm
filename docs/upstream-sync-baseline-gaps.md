@@ -12,7 +12,7 @@
 
 结论同样分 P0/P1/P2 三档，每项写清「能力 / 来源提交 / 本地现状 / 建议动作 /
 成本与风险」。清单本身不产生代码改动；真正移植时一次同步对应一个提交，并在
-`deploy/workbuddy-panel-ref.txt` 追加该提交号。
+`docs/reference/workbuddy-panel-ref.txt` 追加该提交号。
 
 > **编号前缀**：本文的条目在正文里写成 `G-P0-1` 形式（G = gaps）；
 > [upstream-sync-misakano.md](upstream-sync-misakano.md) 那份写成 `M-P0-1`
@@ -167,7 +167,7 @@ G-M2-7 的四处**有意偏离**参考仓（都是「自启时不该静默失效
 | 项 | 值 |
 |---|---|
 | 本地 HEAD（本文分析基准） | `24d4014b`（v1.1.0） |
-| 本地已核对到的参考提交 | `49fad282`（记录在 `deploy/workbuddy-panel-ref.txt`） |
+| 本地已核对到的参考提交 | `49fad282`（记录在 `docs/reference/workbuddy-panel-ref.txt`） |
 | 参考仓 HEAD | `7a48d72e`（2026-11-13；上一版按 `29e4701f` / 2026-11-07） |
 | 参考仓规模 | 447 个 `.go` / 290 个测试文件；去掉 `internal/panel/**` 与非测试后 140 个（**上一版基线时的计数**，本次未重数） |
 | 本地 `upstream/` 规模 | 274 个 `.go` / 193 个测试文件；非测试 16,156 行 |
@@ -1589,7 +1589,7 @@ M-P2-14 → M-P2-15 → M-P1-11 → M-P1-6 → M-P1-8 → M-P1-14 → M-P1-12（
 
 ## 维护方式
 
-1. 真正移植某一项后，在 `deploy/workbuddy-panel-ref.txt` 追加对应提交号，并在
+1. 真正移植某一项后，在 `docs/reference/workbuddy-panel-ref.txt` 追加对应提交号，并在
    提交信息里写清「来源仓库 + 提交号 + 只取了哪部分」；
 2. 如果只移植了一个提交里的一部分，在 ref 文件里注明「部分同步」，避免下次
    误以为整提交已合入；

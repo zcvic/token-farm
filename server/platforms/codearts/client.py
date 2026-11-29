@@ -3,7 +3,7 @@
 边界与其它平台一致：本模块只做「协议翻译」，不含选号、冷却、会话粘性；
 那些策略在 `adapter.py`。
 
-关键事实（见 `deploy/codearts-ref.txt`）：
+关键事实（见 `docs/reference/codearts-ref.txt`）：
 
   · token 端点要求 `DPoP` 证明，且 refresh_token 与 **client_id + DPoP 公钥**
     三者绑定；refresh_token 一次性轮换；
