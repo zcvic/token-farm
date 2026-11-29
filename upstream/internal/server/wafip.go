@@ -12,7 +12,7 @@
 //
 // 归属层评估：放 server（Handler 局部）而非 pool——IP 级状态唯一消费者是
 // chatCompletions 轮转循环（是否继续轮转），pool 是账号级记账层，跨 UID 语义
-// 不属于任何账号；server 已有进程级状态先例 degradeGate（mu+until 同风格）。
+// 不属于任何账号；server 已有进程级状态先例（rescueMemory / 各冷却门限，mu+状态同风格）。
 // 账号级软冷却照常记账（applyErrorPolicy 不变），IP 级状态只改变「是否继续
 // 轮转」——协同不叠加。进程内状态、重启清零（窗口 60s，重建成本极低）。
 package server

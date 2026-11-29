@@ -1657,3 +1657,68 @@ ee2a75b572695e3ecae1d54fe7afa2b5263bf9f1
 bba6b3a57750f8319b5eae9d1fd0aec19a252e69
 
 
+# ---- 2026-11-29 第三十四批：面板仓 2a72e8ac12 → b8c466db49（5 个非 merge 提交，3 个 merge）----
+#      仓库：https://github.com/misakano7545/workbuddy2api-panel
+#      本批取 2 项（同一能力：按请求形态记忆的内容抢救），其余 3 项不取。
+#      已取（按本仓结构重写）：
+#        · c478bc7896 把成功的内容抢救步骤按请求形态记忆，替代全局降级（#270）：
+#          新增 upstream/internal/server/rescue.go：
+#          - rescueMemory：30 分钟 TTL、1024 条上限（按最久未用淘汰）、
+#            lookup / remember / forget / empty；
+#          - rescueKey：(realm, model, promptMode, promptText, system/developer 内容,
+#            tools) 的 SHA-256；剥掉 x-anthropic-billing-* 这类随请求变化的账务行，
+#            否则每次哈希都不同、记忆永远命不中；custom 模式返回空串——system 已被
+#            自有提示词替换，不存在「客户端 system 指纹」这条路径；
+#          - applyRescueStep：1=拆句留 system，2=搬进首条 user，3=换 Degraded。
+#          handler.chatCompletions 删掉 Handler 级 degradeGate，改 rescue rescueMemory：
+#          出站前记忆表非空时先按已确认序列重放；400 内容拦截改走 rescueBlocked()——
+#          重放后被拦先 forget（记忆失效）再逐级试探，每级只试一次、预算 3 次且不占
+#          账号轮转名额（i-- 抵消本轮 i++）；流式 / 非流式都只在**真成功**时 learnRescue
+#          （空流、截断、上游 error 帧都不记），非流式聚合失败 forget。
+#          为什么：此前一次误报会把**整实例**切到中性提示词直到次日 00:00 CST，
+#          一个客户端的误报会污染所有客户端（#270）；且救成功过的形态每轮仍要从
+#          第 1 级重试一遍。现在记忆到期（30 分钟、命中不续期）就重试原文，上游
+#          规则放宽后能恢复原始角色语义。
+#          新增 prompt.SplitSystemMessages / splitSentences（c478bc7896 依赖，本地
+#          基线前一直没移植）：只拆**最长的那一条** system/developer（content 为
+#          字符串时），按 `. ! ?` 后的空白断句并保留标点，拼回与原文逐字一致；
+#          单句 / content parts / 无 messages 保守返回 false。只拆一条——把多条都
+#          拆开会把一句指令切成两半（上游实测人格句拆开就失效）。
+#          未照搬上游 prompt.go 的 MoveSystemToUser(body, neutral) 与 EnsureSystemFirst：
+#          本地版本已支持 content parts 且合并多条 system/developer（第三十二批 0065），
+#          且不要求首条为 system，抢救阶段 2 直接复用本地单参版本。
+#          logging.chatStatsReader 增加 errorFrame / SawErrorFrame，parseSSELine 在
+#          usage 判空**之前**识别 error 字段——200 + 首帧 error 对客户端是失败，
+#          不能拿它当「抢救有效」的证据。
+#          删除 internal/server/degrade.go 与 degrade_test.go；nextMidnightCST 的唯一
+#          消费者就是这个状态机，cst_midnight.go / cst_day_test.go 一并删除
+#          （internal/cst 包本身仍被 pool 等使用）。
+#          测试：internal/prompt/split_test.go（拆分后仍在 system、拼回原文一致、
+#          版本号/域名不切、保守 false）；internal/server/rescue_test.go（形态隔离 /
+#          TTL 命中不续期 / LRU 容量 / 并发、billing 行不入哈希、端到端「首遇三级
+#          重放 → 记记忆 → 同形态 one-shot 重放 → 失效 forget」、3 次抢救预算与
+#          MaxRotate 分开）。handler_test.go 里依赖 h.degrade.Active() 的降级用例
+#          全部改写为抢救语义（首遇逐级重试、成功后同形态重放、失败 forget）。
+#        · b8c466db49 记忆表为空时跳过整段解码：rescueKeyOf 惰性求值，只有表非空
+#          （h.rescue.empty()）才为当前请求算 key。绝大多数请求从未撞墙，普通路径
+#          不再为算哈希多解一遍 JSON。随主提交一起取。
+#      未取：
+#        · afc6a9c0bb 只动 internal/server/videos.go 与 mcp.go：本地没有 /v1/videos
+#          数据面，也没有那套 MCP 端点。
+#        · 1badf02b21 模型降级链 + Go 内嵌面板（约 6183 行）：本地 Python 面板已有
+#          模型级 6004 冷却、请求内不换模型，面板是 Next.js，整条能力无落点；它依赖
+#          的降级矩阵正是本轮移除的「全局状态机」思路。
+#        · 33718a1e7b 入站 IP 黑名单：本地 server/ 已有全局 IP 白/黑名单
+#          （server/routers/security.py、iputil.evaluate）与「仅直连对端为回环/私网
+#          才采信 XFF」的可信代理解析；数据面各入口（gateway._global_ip_blocked、
+#          anthropic、/v1/models、/v1/usage）都已判定，黑名单审计日志也是既有能力，
+#          「入口中间件化」无新增收益。
+#        · 84c2f94e48 / 1caac2a1c6 / 62aeaa9209 三个 merge：只承载上面已核对的
+#          非 merge 内容（或本地没有的视频/限流数据面），不单独取。
+#      锚点提交：b8c466db49578ccb98030212aac96d27cb9ed52d（本轮核对到的面板仓 HEAD）
+#      上一次基线：2a72e8ac12732580e00cd068d7b2329bc95953fd
+c478bc7896b1c0b183bb38eed45348b4f764db4b
+b8c466db49578ccb98030212aac96d27cb9ed52d
+
+
+

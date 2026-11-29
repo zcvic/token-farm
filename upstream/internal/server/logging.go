@@ -89,6 +89,9 @@ type chatStatsReader struct {
 	cacheMiss int     // 末帧 usage.prompt_cache_miss_tokens
 	cacheWr   int     // 末帧 usage.prompt_cache_write_tokens
 	pend      []byte  // 已读未返回的行缓存
+	// errorFrame 本次流是否透传过上游 error 帧。内容抢救记忆只在「真成功」时
+	// 学习：200 + 首帧 error 对客户端是失败，不能拿它当抢救有效的证据。
+	errorFrame bool
 }
 
 // newChatStatsReaderSince 以 since 为 TTFB 计时起点（通常是请求进入 handler 的时刻）。
@@ -118,6 +121,10 @@ func (s *chatStatsReader) CacheTokens() (hit, miss, write int) {
 	return s.cacheHit, s.cacheMiss, s.cacheWr
 }
 
+// SawErrorFrame 本次流是否向客户端透传过上游 SSE error 帧。
+// 内容抢救记忆只认「无 error 帧的正常收尾」为成功（见 learnRescue）。
+func (s *chatStatsReader) SawErrorFrame() bool { return s.errorFrame }
+
 // parseSSELine 解析一行 "data: {...}"：首帧记 TTFB，含 usage 时采信精确 completion_tokens。
 func (s *chatStatsReader) parseSSELine(line string) {
 	line = strings.TrimRight(line, "\r\n")
@@ -133,6 +140,7 @@ func (s *chatStatsReader) parseSSELine(line string) {
 		s.ttfb = time.Since(s.start)
 	}
 	var chunk struct {
+		Error json.RawMessage `json:"error"`
 		Usage *struct {
 			CompletionTokens int      `json:"completion_tokens"`
 			PromptTokens     int      `json:"prompt_tokens"`
@@ -143,7 +151,13 @@ func (s *chatStatsReader) parseSSELine(line string) {
 			PromptCacheWriteTokens int `json:"prompt_cache_write_tokens"`
 		} `json:"usage"`
 	}
-	if json.Unmarshal([]byte(payload), &chunk) != nil || chunk.Usage == nil {
+	if json.Unmarshal([]byte(payload), &chunk) != nil {
+		return
+	}
+	if len(chunk.Error) > 0 && string(chunk.Error) != "null" {
+		s.errorFrame = true
+	}
+	if chunk.Usage == nil {
 		return
 	}
 	s.hasUsage = true

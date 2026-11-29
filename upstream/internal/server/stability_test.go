@@ -19,7 +19,7 @@ import (
 )
 
 // rewriteChain server 侧出站 body 重写链（与 handler.chatCompletions 一致）：
-//   - prompt.Rewrite：custom 提示词替换 system/developer（passthrough 降级期同理只换提示词文本）
+//   - prompt.Rewrite：custom 提示词替换 system/developer（passthrough 抢救末级同理只换提示词文本）
 //   - rewriteModel：realm 前缀剥除（bare != 原 model 时改写）
 //   - PrepareBodyOptWithEfforts：脱敏等（出站统一在 upstream.ChatStream 内执行；efforts 传 nil
 //     与空缓存等价——透传不降级，见 payload.go normalizeReasoningEffort）

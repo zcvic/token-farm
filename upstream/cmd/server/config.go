@@ -168,7 +168,8 @@ type Config struct {
 	} `json:"features"`
 
 	Prompt struct {
-		// Mode passthrough（默认）= 透传客户端原始 system（降级重试仍会切到 Degraded）；
+		// Mode passthrough（默认）= 透传客户端原始 system（撞 11-128 时由内容抢救
+		// 逐级处理，最后一层才换 Degraded）；
 		// custom = 网关用自有系统提示词替换客户端 system/developer（显式配置仍可覆盖回替换）；
 		// append = 两者并用：开头连续 system/developer 块后插网关 system，既有消息逐字不动（issue #129）。
 		Mode string `json:"mode"` // "custom" / "append" / "passthrough"
@@ -662,7 +663,7 @@ func parseServerDur(key, raw string, def time.Duration) (time.Duration, error) {
 // mode 非法（非 custom/append/passthrough）启动报错，避免静默回落到某一分支；
 // custom/append 模式下 file 非空但不可读 → 报错（fail fast）；file 空 → 回落到
 // prompt.Degraded 中性兜底（issue #498：不再有随二进制分发的人设文本）。
-// passthrough 模式不加载文本（透传客户端原始 system，文本在降级时用 prompt.Degraded）。
+// passthrough 模式不加载文本（透传客户端原始 system；内容抢救的最后一层用 prompt.Degraded）。
 func (c *Config) normalizePrompt() error {
 	switch m := strings.ToLower(strings.TrimSpace(c.Prompt.Mode)); m {
 	case "", "passthrough":

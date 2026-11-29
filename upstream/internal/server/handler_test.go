@@ -1996,7 +1996,8 @@ func TestStatusRequiresAuth(t *testing.T) {
 }
 
 // TestContentBlockedTriggersDegradedRetry passthrough 模式下首请求 400（11128 文案）
-// → 降级重试（Degraded）→ 200，客户端无感。验证第二次出站 body 为 Degraded。
+// → 请求级抢救（system 文本搬进首条 user，system 换中性提示词）→ 200。
+// 关键：客户端原文一个字符都不能丢，只换承载通道。
 func TestContentBlockedTriggersDegradedRetry(t *testing.T) {
 	// 记录每次出站请求体，断言第二次为 Degraded 文本。
 	var bodies [][]byte
@@ -2033,16 +2034,17 @@ func TestContentBlockedTriggersDegradedRetry(t *testing.T) {
 	if len(bodies) != 2 {
 		t.Fatalf("want 2 upstream calls (first 400 + retry), got %d", len(bodies))
 	}
-	// 第二次出站 body 的 messages 头部 system 内容应为 Degraded 文本。
+	// 第二次出站 body：system 换成 Degraded，原始文本搬进 user（不丢内容）。
 	if !strings.Contains(string(bodies[1]), prompt.Degraded) {
 		t.Errorf("second body should contain Degraded prompt: %s", bodies[1])
 	}
-	if strings.Contains(string(bodies[1]), "原始指纹") {
-		t.Errorf("second body should not contain original system: %s", bodies[1])
+	if !strings.Contains(string(bodies[1]), "原始指纹") {
+		t.Errorf("second body must keep original system text (moved into user): %s", bodies[1])
 	}
 }
 
-// TestContentBlockedStickyDegraded 降级后新请求直达 Degraded（不再先撞 400）。
+// TestContentBlockedStickyDegraded 抢救成功后同形态新请求直接重放已确认的救法
+// （不再先撞 400）。
 func TestContentBlockedStickyDegraded(t *testing.T) {
 	var firstCall bool
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
@@ -2062,11 +2064,10 @@ func TestContentBlockedStickyDegraded(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("first req code=%d", rec.Code)
 	}
-	// 降级粘性：新请求 Active()=true，body 已被 Rewrite(Degraded)，上游首字节即 200。
-	// 但 fake 上游只对 firstCall 返回 400，之后都 200，无法区分"直达"与"重试"。
-	// 用 degrade.Active() 直接断言粘性生效。
-	if !h.degrade.Active() {
-		t.Fatal("degrade should be active after trigger")
+	// 抢救成功后记忆表里应有该形态的步骤，下一轮可直接重放（重放语义见
+	// rescue_test.go 的端到端用例）。
+	if h.rescue.empty() {
+		t.Fatal("successful rescue should be remembered")
 	}
 }
 
@@ -2093,9 +2094,6 @@ func TestContentBlockedCustomModeDoesNotDegrade(t *testing.T) {
 	// error-passthrough：message 透传上游 body 原文（code/msg/requestId 原样），非网关固定文案。
 	if !strings.Contains(body, "blocked by security policy") || !strings.Contains(body, "11128") {
 		t.Errorf("want upstream raw body passthrough in message: %s", body)
-	}
-	if h.degrade.Active() {
-		t.Error("degrade should NOT be active in custom mode")
 	}
 }
 
@@ -2154,12 +2152,13 @@ func TestContentBlockedSecondHitReturns400(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
 		strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"system","content":"原始指纹"},{"role":"user","content":"hi"}]}`)))
 
-	// passthrough 首遇（body 含原始 system）→ 降级重试一次；第二次仍拦 → 立即 400，不轮转。
+	// passthrough 首遇（body 含原始 system）→ 三级抢救逐级重试：stage 2 搬家、
+	// stage 3 中性替换各一次；全部仍拦 → 立即 400，不轮转。
 	if rec.Code != 400 {
 		t.Fatalf("code=%d want 400 body=%s", rec.Code, rec.Body)
 	}
-	if calls != 2 {
-		t.Errorf("want exactly 2 upstream calls (first 400 + one degraded retry, then stop), got %d", calls)
+	if calls != 3 {
+		t.Errorf("want exactly 3 upstream calls (first 400 + two rescue retries, then stop), got %d", calls)
 	}
 	body := rec.Body.String()
 	if !assertJSONErrorCode(t, body, "content_blocked") {
@@ -2468,58 +2467,6 @@ func TestNewHandlerPromptDefaultPassthrough(t *testing.T) {
 	}
 }
 
-// TestContentBlockedCustomIgnoresActiveDegrade 显式 custom 模式在降级期仍走自有提示词、
-// 不参与降级：先人为触发 degrade.Active()（模拟 passthrough 首遇后进入降级期），
-// 再发 custom 请求 → 出站 body 为自有提示词而非 Degraded，且仍不经降级重试。
-//
-// 相交矩阵关键格：degrade gate 是 Handler 级全局状态（handler.go:69），passthrough
-// 请求可能在不经意间把整实例带入降级期。守卫在 handler.go:450-455 的 if/elseif 结构：
-// custom 分支恒优先，Active() 只在 passthrough 分支才被求值 → custom 请求永远
-// 命不中降级分支。此测试把该行为锁死，防未来重构把两分支合并后 custom 被降级期带偏。
-func TestContentBlockedCustomIgnoresActiveDegrade(t *testing.T) {
-	var sentBodies [][]byte
-	up := &upstream.Client{
-		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			raw, _ := io.ReadAll(r.Body)
-			sentBodies = append(sentBodies, raw)
-			// 全部返回 200：本测试只论「custom 请求在降级期内的出站体」，不涉及重试。
-			return &http.Response{
-				StatusCode: 200,
-				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
-				Body:       io.NopCloser(strings.NewReader(sseOK)),
-			}, nil
-		})},
-		ChatBaseCN: "https://fake.example",
-	}
-	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
-	const customSys = "我是网关自有提示词"
-	h := NewHandler(Config{Pool: p, Upstream: up, PromptMode: "custom", PromptText: customSys})
-
-	// 人为把降级门拨到激活态（模拟 passthrough 首遇 400 后进入降级期）。
-	h.degrade.Trigger()
-	if !h.degrade.Active() {
-		t.Fatal("precondition: degrade gate should be active after Trigger")
-	}
-
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
-		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[{"role":"user","content":"hi"}]}`)))
-	if rec.Code != 200 {
-		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
-	}
-	if len(sentBodies) != 1 {
-		t.Fatalf("want exactly 1 upstream call (custom does not degrade/retry), got %d", len(sentBodies))
-	}
-	out := string(sentBodies[0])
-	// custom 请求在降级期仍注入自有提示词，而非降级中性提示词。
-	if !strings.Contains(out, customSys) {
-		t.Errorf("custom request should rewrite to custom prompt even in degrade period: %s", out)
-	}
-	if strings.Contains(out, prompt.Degraded) {
-		t.Errorf("custom request must NOT use Degraded prompt even in degrade period: %s", out)
-	}
-}
-
 // TestStaleSnapshotBoundedByPickGate 粘性快照陈旧被 Pick 闸兜底的契约锚
 // （pr134-watchlist-analysis.md #10）：
 // session.ResolveForModel 在取任何锁之前拿 pool 可用性快照——若快照后、Pick 前
@@ -2646,42 +2593,8 @@ func TestHandlerAppendEndToEnd(t *testing.T) {
 	}
 }
 
-// TestHandlerAppendDegradedActiveReplaces C2：降级期 append 退化为 replace(Degraded)——
-// 原始 system 不在场、Degraded 在场（降级矩阵第三行）。
-func TestHandlerAppendDegradedActiveReplaces(t *testing.T) {
-	var bodies [][]byte
-	up := newBodyCaptureUpstream(t, &bodies, func(call int, body string) (int, string, bool) {
-		return 200, sseOK, true
-	})
-	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
-	h := NewHandler(Config{Pool: p, Upstream: up, PromptMode: "append", PromptText: "网关人格"})
-	h.degrade.Trigger() // 预置降级期（模拟 append 首遇后进入降级窗口）
-
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
-		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[
-			{"role":"system","content":"原始指纹"},
-			{"role":"user","content":"hi"}]}`)))
-	if rec.Code != 200 {
-		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
-	}
-	if len(bodies) != 1 {
-		t.Fatalf("want 1 upstream call (direct to Degraded), got %d", len(bodies))
-	}
-	out := string(bodies[0])
-	if !strings.Contains(out, prompt.Degraded) {
-		t.Errorf("body should contain Degraded: %s", out)
-	}
-	if strings.Contains(out, "原始指纹") {
-		t.Errorf("original system must be REMOVED in degraded append (replace fallback): %s", out)
-	}
-	if strings.Contains(out, "网关人格") {
-		t.Errorf("append PromptText should NOT be used in degraded window: %s", out)
-	}
-}
-
 // TestHandlerAppendContentBlockedTriggersDegrade C3：首遇 400 content-blocked
-// → Trigger + 同请求以 Degraded-replace 重试成功；degradeGate.Active()。
+// → 请求级抢救（system 文本搬进首条 user、system 换中性提示词）→ 200，并记住救法。
 func TestHandlerAppendContentBlockedTriggersDegrade(t *testing.T) {
 	var bodies [][]byte
 	up := newBodyCaptureUpstream(t, &bodies, func(call int, body string) (int, string, bool) {
@@ -2708,15 +2621,31 @@ func TestHandlerAppendContentBlockedTriggersDegrade(t *testing.T) {
 	if !strings.Contains(string(bodies[0]), "原始指纹") || !strings.Contains(string(bodies[0]), "网关人格") {
 		t.Errorf("first body should be append semantics: %s", bodies[0])
 	}
-	// 重试出站是 replace(Degraded)（原始 system 移除）。
-	if !strings.Contains(string(bodies[1]), prompt.Degraded) {
-		t.Errorf("retry body should contain Degraded: %s", bodies[1])
+	// 重试出站：system 换成 Degraded，原始文本搬进 user（内容不丢，换通道）。
+	var out struct {
+		Messages []struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"messages"`
 	}
-	if strings.Contains(string(bodies[1]), "原始指纹") {
-		t.Errorf("retry body should not contain original system: %s", bodies[1])
+	if err := json.Unmarshal(bodies[1], &out); err != nil {
+		t.Fatalf("retry body not json: %v", err)
 	}
-	if !h.degrade.Active() {
-		t.Error("degrade should be active after content-blocked trigger in append mode")
+	if len(out.Messages) < 2 || out.Messages[0].Role != "system" || out.Messages[0].Content != prompt.Degraded {
+		t.Fatalf("retry head should be neutral system: %+v", out.Messages)
+	}
+	var moved string
+	for _, m := range out.Messages[1:] {
+		if m.Role == "user" {
+			moved = m.Content
+			break
+		}
+	}
+	if !strings.Contains(moved, "原始指纹") || !strings.Contains(moved, "网关人格") {
+		t.Errorf("original system texts must be moved into user, got %q", moved)
+	}
+	if h.rescue.empty() {
+		t.Error("successful rescue should be remembered")
 	}
 }
 
@@ -2746,8 +2675,8 @@ func TestHandlerAppendContentBlockedSecondFailPassthrough(t *testing.T) {
 	if !strings.Contains(body, "blocked by security policy") || !strings.Contains(body, "11128") {
 		t.Errorf("want upstream raw body passthrough: %s", body)
 	}
-	if len(bodies) != 2 {
-		t.Errorf("want 2 upstream calls (first + one degraded retry), got %d", len(bodies))
+	if len(bodies) != 3 {
+		t.Errorf("want 3 upstream calls (first + two rescue retries, then stop), got %d", len(bodies))
 	}
 }
 

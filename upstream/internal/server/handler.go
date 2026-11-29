@@ -146,9 +146,9 @@ const dumpReqMinBytes = 4 << 20
 
 // Handler 主路由。
 type Handler struct {
-	cfg     Config
-	mux     *http.ServeMux
-	degrade degradeGate
+	cfg    Config
+	mux    *http.ServeMux
+	rescue rescueMemory
 	// wafIP WAF IP 级拦截状态机（fail-fast，wafip.go）：短窗多号 WAF 403 →
 	// 激活期轮转遇 WAF 403 直接终止（不放大请求量）。进程内状态、重启清零。
 	wafIP wafIPGate
@@ -830,21 +830,75 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	//   - custom：用自有提示词替换客户端 system/developer（从源头消灭 system 指纹误报）。
 	//   - append：开头连续 system/developer 块后插自有提示词，既有消息逐字不动
 	//     （客户端项目规范/工具约定与网关提示词并用，issue #129）。
-	//   - passthrough + 降级期：换 Degraded 中性提示词直达，不再先撞 400。
-	//   - passthrough / append 非降级期：透传客户端原始 system（append 则再插一条网关 system）。
-	// 降级裁决：append 在降级期退化为 replace（Rewrite(Degraded)）——append 带
-	// 指纹原文重试是确定性再撞墙，replace 是一次性最小抢救（issue #129 设计 §4）。
-	degradedApplied := false
-	// 11128 请求级抢救：把 system 文本搬进首条 user 只做一次（搬两次没有意义，
+	//   - passthrough / append 非 custom：透传客户端原始 system（append 再插一条
+	//     网关 system），撞 11-128 时走下面的请求级内容抢救。
+	// 内容抢救三级（passthrough/append 才参与，custom 已无客户端 system）：
+	// 拆句留 system → system 文本搬进首条 user → 换 Degraded 中性提示词；每级
+	// 只试一次，成功后把步骤记进 rescueMemory，同形态请求下一轮先重放。
+	// 内容抢救记忆（c478bc7896）：同一个客户端形态一旦救成功过，30 分钟内先
+	// 重放已确认的步骤再出站，省掉每轮先撞一次 400。key 落在改写前的原文上，
+	// 所以先保存 origBody；表空时连 key 都不算（b8c466db49）。
+	origBody := body
+	rescueKeyValue := ""
+	rescueKeyOf := func() string {
+		if rescueKeyValue == "" {
+			rescueKeyValue = rescueKey(origBody, realm, bareModel, h.cfg.PromptMode, h.cfg.PromptText)
+		}
+		return rescueKeyValue
+	}
+	var rescueSteps []int
+	rescueStage, rescueAttempts := 0, 0
+	rescueRemembered, rescueInvalidated := false, false
+	// 11-128 请求级抢救：把 system 文本搬进首条 user 只做一次（搬两次没有意义，
 	// 第二次仍被拦说明触发词在 user 侧或请求其它部分）。
 	systemMoved := false
 	if h.cfg.PromptMode == "custom" && h.cfg.PromptText != "" {
 		body = prompt.Rewrite(body, h.cfg.PromptText)
-	} else if h.cfg.PromptMode == "append" && h.cfg.PromptText != "" && !h.degrade.Active() {
+	} else if h.cfg.PromptMode == "append" && h.cfg.PromptText != "" {
 		body = prompt.Append(body, h.cfg.PromptText)
-	} else if (h.cfg.PromptMode == "passthrough" || h.cfg.PromptMode == "append") && h.degrade.Active() {
-		body = prompt.Rewrite(body, prompt.Degraded)
-		degradedApplied = true
+	}
+	if !h.rescue.empty() {
+		for _, step := range h.rescue.lookup(rescueKeyOf(), time.Now()) {
+			if transformed, ok := applyRescueStep(body, step); ok {
+				body = transformed
+				rescueSteps = append(rescueSteps, step)
+				rescueStage = step
+			}
+		}
+	}
+	if len(rescueSteps) > 0 {
+		rescueAttempts = 1
+		rescueRemembered = true
+		log.Printf("[server] content rescue: replaying confirmed stage=%d", rescueStage)
+	}
+	// learnRescue 只在本次请求真正成功收尾时调用：把走过的步骤记下来供同形态
+	// 请求复用。重放后又被拦（rescueInvalidated）或没走任何步骤则不记。
+	learnRescue := func() {
+		if !rescueInvalidated && len(rescueSteps) > 0 {
+			h.rescue.remember(rescueKeyOf(), rescueSteps, time.Now())
+		}
+	}
+	// rescueBlocked 在内容拦截后推进下一级抢救；返回 true 表示已换好 body、
+	// 应立刻用同一请求重试。预算 3 次（三级各一次），与账号轮转名额分开。
+	rescueBlocked := func() bool {
+		if rescueRemembered {
+			h.rescue.forget(rescueKeyOf())
+			rescueInvalidated = true
+		}
+		if rescueKeyOf() == "" || rescueAttempts >= 3 {
+			return false
+		}
+		for rescueStage < 3 {
+			rescueStage++
+			if transformed, ok := applyRescueStep(body, rescueStage); ok {
+				body = transformed
+				rescueSteps = append(rescueSteps, rescueStage)
+				rescueAttempts++
+				log.Printf("[server] content rescue: retry stage=%d attempt=%d", rescueStage, rescueAttempts)
+				return true
+			}
+		}
+		return false
 	}
 
 	// outbound model 名重写为 bareModel（D6）：realm 前缀是网关侧路由协议，
@@ -1101,18 +1155,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					"upstream channel verification rejected this request; account availability is unchanged")
 				return
 			}
-			// 内容拦截误报（passthrough/append 模式首遇）：判定为 system 指纹误报，
-			// 触发降级到次日 00:00 CST，换 Degraded 中性提示词同请求内重试（append
-			// 降级重试同样退化为 replace——原文在场只会确定性再撞 400）。
-			// 第二次仍被拦（用户内容本身触发审核）→ 回内容防火墙错误（见下分支）。
+			// 内容拦截：先走请求级抢救（拆句 → 搬家 → 中性替换，最多三级），
+			// 每级都在同一请求内重试；成功则记住步骤供同形态请求复用。
+			// 三级都试完仍被拦（用户内容本身触发审核）→ 回内容防火墙错误。
 			// 内容问题非账号问题：applyErrorPolicy 不罚账号（见 ErrContentBlocked 分支）。
-			if kind == upstream.ErrContentBlocked && (h.cfg.PromptMode == "passthrough" || h.cfg.PromptMode == "append") && !degradedApplied {
-				h.degrade.Trigger()
-				body = prompt.Rewrite(body, prompt.Degraded)
-				degradedApplied = true
-				delete(tried, acct.UID) // 单账号池也能拿到重试机会（降级重试占一次名额）
+			// 抢救有自己的 3 次预算，不消耗账号轮转名额（i-- 抵消本轮的 i++）。
+			if kind == upstream.ErrContentBlocked && rescueBlocked() {
+				delete(tried, acct.UID)
 				releaseHeld()
-				log.Printf("WARN: [server] content-blocked (likely fingerprint false positive) -> degraded prompt retry")
+				i--
 				continue
 			}
 			if kind == upstream.ErrContentBlocked {
@@ -1313,6 +1364,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				st.status = http.StatusBadGateway
 				log.Printf("WARN: [server] stream acct=%s model=%s: upstream truncated (no finish_reason/[DONE])", logfmt.Label(acct.UID, acct.Nickname), bareModel)
 			}
+			// 只有真正成功的流才学习抢救步骤：空流 / 截断 / 上游 error 帧都不算。
+			if sErr == nil && !stats.SawErrorFrame() {
+				learnRescue()
+			}
 			st.ttfb = stats.TTFB()
 			// usage 缺失时保留 chatStat.toks 的 -1 哨兵（观测缺失 → 显示 "-"），
 			// 不写入零值——否则「没观测到 usage」被伪造成「测得 0 token」，
@@ -1345,11 +1400,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		resp, err := upstream.Aggregate(rc)
 		rc.Close()
 		if err != nil {
+			// 聚合解析失败不是「记忆里的形态有效」的证据：忘掉记忆，下一轮重新试探。
+			h.rescue.forget(rescueKeyOf())
 			// 上游流解析失败：客户端还没看到任何输出，回 502 并告知原因。
 			writeOpenAIError(w, http.StatusBadGateway, "upstream_parse", err.Error())
 			st.status = http.StatusBadGateway
 			return
 		}
+		learnRescue()
 		writeJSON(w, http.StatusOK, resp)
 		st.status = http.StatusOK
 		st.toks = completionTokens(resp)
