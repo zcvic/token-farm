@@ -1,7 +1,7 @@
 'use client';
 
 import {useMemo, useRef, useState} from 'react';
-import {Check, ChevronsUpDown, Search, X} from 'lucide-react';
+import {Check, ChevronDown, ChevronsUpDown, Search, X} from 'lucide-react';
 import {accountApi, modelApi, platformApi, upstreamsApi} from '@/lib/api';
 import type {CatalogModel} from '@/lib/types';
 import {isFreeModel} from '@/lib/model-free';
@@ -11,6 +11,14 @@ import {Button} from '@/components/ui/button';
 import {Input} from '@/components/ui/input';
 import {Popover, PopoverContent, PopoverTrigger} from '@/components/ui/popover';
 import {cn} from '@/lib/utils';
+
+/** 超过这个数量的分组默认折叠：Kilo / Cline 动辄几百个模型，展开会把下面
+ *  的平台全推走。小分组仍默认展开，保持「打开就能挑」的直觉。 */
+const LARGE_GROUP_SIZE = 30;
+
+/** 范围筛选里的「全部」。分组 key 由 `cn` / `global` / `platform:<name>` 组成，
+ *  不会和这个值撞车。 */
+const SCOPE_ALL = 'all';
 
 /**
  * 模型白名单输入（issue #141）：把「手打模型名」换成「从清单里勾」。
@@ -31,6 +39,11 @@ import {cn} from '@/lib/utils';
  *
  * 平台分组是**后取的**：先出 WorkBuddy 两组，平台目录回来一组补一组，某个平台
  * 取不到只在它那一组下面说明，不挡住手输、也不影响其他分组。
+ *
+ * 分组一多，平铺会变成一条很长的列表：Kilo / Cline 各有几百个模型，它们后面的
+ * 平台要滚很久才能到。所以搜索框下面加了一条**范围筛选**（全部 / 各分组），
+ * 大分组默认折叠、搜索时自动展开；范围只决定「看哪一组」，不影响搜索命中和
+ * 已选计数。
  *
  * 校验仍由父组件在输入框失焦时触发（与本组件引入前一致）；勾选进来的名字来自清单，
  * 本身不可能写错，因此不必再查一次。
@@ -63,12 +76,18 @@ export function ModelWhitelistInput({
 }) {
   const t = useT();
   const names = useMemo(() => splitNames(value), [value]);
+  /** `names` 的集合版：分组头和勾选状态要按名字查很多次，避免反复 O(n) */
+  const nameSet = useMemo(() => new Set(names), [names]);
   const [draft, setDraft] = useState('');
   const [open, setOpen] = useState(false);
   /** 弹窗内使用时，浮层要挂进弹窗子树（issue #438） */
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const [portalContainer, setPortalContainer] = useState<HTMLElement | null>(null);
   const [query, setQuery] = useState('');
+  /** 当前看哪个分组；`all` = 跨组浏览。分组多时这是避免「翻几百行」的主入口。 */
+  const [scope, setScope] = useState<string>(SCOPE_ALL);
+  /** 「全部」视图里用户手动展开/收起的覆盖值（只记显式操作，默认值仍在渲染时算） */
+  const [groupOpen, setGroupOpen] = useState<Record<string, boolean>>({});
   const [catalog, setCatalog] = useState<{cn: CatalogModel[]; global: CatalogModel[]; realms: Set<Realm> | null} | null>(null);
   /** 平台模型分组：按平台名逐个补齐（某个平台取不到时带 `error`） */
   const [platformGroups, setPlatformGroups] = useState<PlatformGroup[] | null>(null);
@@ -215,14 +234,49 @@ export function ModelWhitelistInput({
     });
   }
   const needle = query.trim().toLowerCase();
-  const filtered = sections
-    .map((s) => ({
-      ...s,
-      items: s.items.filter((it) =>
-        (!needle || it.value.toLowerCase().includes(needle))
-        && (!freeOnly || it.free)),
-    }))
-    .filter((s) => s.items.length > 0 || (s.note && !needle && !freeOnly));
+
+  // 先在**所有**分组里做搜索 / 免费过滤，再按范围收窄：范围只决定「看哪一组」，
+  // 不影响 chips 上的命中数，用户能一眼看到别的分组有没有结果。
+  const matchedSections = sections.map((s) => ({
+    ...s,
+    items: s.items.filter((it) =>
+      (!needle || it.value.toLowerCase().includes(needle))
+      && (!freeOnly || it.free)),
+  }));
+  const matchCounts = new Map(matchedSections.map((s) => [s.key, s.items.length]));
+  const totalMatched = matchedSections.reduce((n, s) => n + s.items.length, 0);
+  const scopedSections = scope === SCOPE_ALL
+    ? matchedSections
+    : matchedSections.filter((s) => s.key === scope);
+  const filtered = scopedSections.filter(
+    (s) => s.items.length > 0 || (s.note && !needle && !freeOnly));
+
+  // 已选数按**原始分组**算（不受搜索 / 免费筛选影响），折叠后也能在标题上看到。
+  const selectedCounts = new Map(sections.map((s) => [
+    s.key,
+    s.items.reduce((n, it) => n + (nameSet.has(it.value) ? 1 : 0), 0),
+  ]));
+
+  /**
+   * 「全部」视图下的默认展开规则：
+   *   · 当前限定版本组、小分组默认展开；
+   *   · Kilo / Cline 这类大分组默认折叠，避免一打开就穿过几百行；
+   *   · 已经有勾选的分组展开，方便回看。
+   * 搜索时全部命中组强制展开，否则用户搜到了却看不见。
+   */
+  function defaultGroupOpen(group: PickSection): boolean {
+    const preferredRealm = realm || 'cn';
+    return group.key === preferredRealm
+      || group.items.length <= LARGE_GROUP_SIZE
+      || (selectedCounts.get(group.key) ?? 0) > 0;
+  }
+
+  function isGroupOpen(group: PickSection): boolean {
+    if (scope !== SCOPE_ALL) return true;   // 已经只看这一组，不必再收
+    if (needle) return true;                // 搜索命中必须展开
+    return groupOpen[group.key] ?? defaultGroupOpen(group);
+  }
+
   const loadingPlatforms = platformsBusy || platformGroups === null;
   // 三种「列表里什么都没有」的原因分开说，别混成一句：WorkBuddy 目录读失败、
   // 还在读、读到了但确实没有匹配项。平台分组还在补时也不说「没有匹配」——
@@ -342,6 +396,65 @@ export function ModelWhitelistInput({
                 className="w-full bg-transparent text-xs outline-none"
               />
             </div>
+            {/* 范围筛选：分组多时先把「看哪一组」定下来，Kilo / Cline 的
+                几百个模型就不会再把后面的平台推到几十屏之外。横向不滚动，
+                用换行让所有分组都能直接点到；搜索时数字变成命中数。 */}
+            <div className={cn('mb-2 flex flex-wrap gap-1', sections.length === 0 && 'hidden')}>
+              <button
+                type="button"
+                aria-pressed={scope === SCOPE_ALL}
+                onClick={() => setScope(SCOPE_ALL)}
+                className={cn(
+                  'inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] transition-colors',
+                  scope === SCOPE_ALL
+                    ? 'bg-primary text-primary-foreground'
+                    : 'bg-muted text-muted-foreground hover:text-foreground',
+                )}
+              >
+                <span>{t('keys.modelPickScopeAll')}</span>
+                <span className={cn('tabular-nums', scope === SCOPE_ALL ? 'opacity-80' : 'opacity-60')}>
+                  {totalMatched}
+                </span>
+              </button>
+              {sections.map((group) => {
+                const active = scope === group.key;
+                const count = matchCounts.get(group.key) ?? 0;
+                const selected = selectedCounts.get(group.key) ?? 0;
+                return (
+                  <button
+                    key={group.key}
+                    type="button"
+                    aria-pressed={active}
+                    title={group.label}
+                    onClick={() => setScope(group.key)}
+                    className={cn(
+                      'inline-flex max-w-full items-center gap-1 rounded-full px-2 py-0.5 text-[11px] transition-colors',
+                      active
+                        ? 'bg-primary text-primary-foreground'
+                        : 'bg-muted text-muted-foreground hover:text-foreground',
+                    )}
+                  >
+                    <span className="truncate">{group.label}</span>
+                    <span className={cn('tabular-nums', active ? 'opacity-80' : 'opacity-60')}>
+                      {count}
+                    </span>
+                    {selected > 0 && (
+                      <span
+                        title={t('keys.modelPickSelectedCount', {count: selected})}
+                        className={cn(
+                          'rounded-full px-1 text-[10px] tabular-nums',
+                          active
+                            ? 'bg-primary-foreground/20'
+                            : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300',
+                        )}
+                      >
+                        {selected}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
             <div className="mb-2 flex items-center gap-1.5">
               <button
                 type="button"
@@ -378,57 +491,97 @@ export function ModelWhitelistInput({
                 </p>
               )}
               {showEmpty && (
-                <p className="px-2 py-6 text-center text-xs text-muted-foreground">
-                  {t('keys.modelPickEmpty')}
-                </p>
-              )}
-              {filtered.map((group) => (
-                <div key={group.key} className="mb-1">
-                  <div className="px-2 py-1 text-[11px] text-muted-foreground">{group.label}</div>
-                  {group.note && (
-                    <p className="px-2 py-1 text-[11px] leading-4 text-amber-600 dark:text-amber-400">
-                      {group.note}
-                    </p>
+                <div className="px-2 py-6 text-center">
+                  <p className="text-xs text-muted-foreground">{t('keys.modelPickEmpty')}</p>
+                  {scope !== SCOPE_ALL && needle && (
+                    <button
+                      type="button"
+                      onClick={() => setScope(SCOPE_ALL)}
+                      className="mt-2 rounded-full bg-muted px-2.5 py-1 text-[11px] text-muted-foreground hover:text-foreground"
+                    >
+                      {t('keys.modelPickSearchAll')}
+                    </button>
                   )}
-                  {group.items.map((item) => {
-                    const picked = names.includes(item.value);
-                    return (
+                </div>
+              )}
+              {filtered.map((group) => {
+                const open = isGroupOpen(group);
+                const selected = selectedCounts.get(group.key) ?? 0;
+                const selectedBadge = selected > 0 && (
+                  <span className="shrink-0 rounded-full bg-emerald-500/15 px-1.5 text-[10px] text-emerald-700 dark:text-emerald-300">
+                    {t('keys.modelPickSelectedCount', {count: selected})}
+                  </span>
+                );
+                return (
+                  <div key={group.key} className="mb-1">
+                    {scope === SCOPE_ALL ? (
                       <button
-                        key={item.value}
                         type="button"
-                        role="checkbox"
-                        aria-checked={picked}
-                        onClick={() => (picked ? remove(item.value) : add(item.value))}
-                        className={cn(
-                          'flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs',
-                          'hover:bg-muted',
-                          picked && 'bg-muted/70',
-                        )}
+                        aria-expanded={open}
+                        onClick={() => setGroupOpen((prev) => ({
+                          ...prev, [group.key]: !open,
+                        }))}
+                        className="sticky top-0 z-10 flex w-full items-center gap-1.5 rounded-md bg-popover/95 px-2 py-1 text-left text-[11px] text-muted-foreground backdrop-blur hover:text-foreground"
                       >
-                        <span
+                        <ChevronDown
+                          className={cn('h-3 w-3 shrink-0 transition-transform', !open && '-rotate-90')}
+                        />
+                        <span className="min-w-0 flex-1 truncate">{group.label}</span>
+                        <span className="shrink-0 tabular-nums">{group.items.length}</span>
+                        {selectedBadge}
+                      </button>
+                    ) : (
+                      <div className="flex items-center gap-1.5 px-2 py-1 text-[11px] text-muted-foreground">
+                        <span className="min-w-0 flex-1 truncate">{group.label}</span>
+                        <span className="shrink-0 tabular-nums">{group.items.length}</span>
+                        {selectedBadge}
+                      </div>
+                    )}
+                    {open && group.note && (
+                      <p className="px-2 py-1 text-[11px] leading-4 text-amber-600 dark:text-amber-400">
+                        {group.note}
+                      </p>
+                    )}
+                    {open && group.items.map((item) => {
+                      const picked = nameSet.has(item.value);
+                      return (
+                        <button
+                          key={item.value}
+                          type="button"
+                          role="checkbox"
+                          aria-checked={picked}
+                          onClick={() => (picked ? remove(item.value) : add(item.value))}
                           className={cn(
-                            'flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border',
-                            picked ? 'border-primary bg-primary text-primary-foreground' : 'border-border',
+                            'flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs',
+                            'hover:bg-muted',
+                            picked && 'bg-muted/70',
                           )}
                         >
-                          {picked && <Check className="h-2.5 w-2.5" />}
-                        </span>
-                        <span className="min-w-0 flex-1 truncate font-mono">{item.value}</span>
-                        {item.free && (
-                          <span className="shrink-0 rounded-full bg-emerald-500/15 px-1.5 text-[10px] text-emerald-700 dark:text-emerald-300">
-                            {t('keys.freeBadge')}
+                          <span
+                            className={cn(
+                              'flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border',
+                              picked ? 'border-primary bg-primary text-primary-foreground' : 'border-border',
+                            )}
+                          >
+                            {picked && <Check className="h-2.5 w-2.5" />}
                           </span>
-                        )}
-                        {typeof item.context === 'number' && item.context > 0 && (
-                          <span className="shrink-0 text-[11px] text-muted-foreground">
-                            {Math.round(item.context / 1000)}k
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              ))}
+                          <span className="min-w-0 flex-1 truncate font-mono">{item.value}</span>
+                          {item.free && (
+                            <span className="shrink-0 rounded-full bg-emerald-500/15 px-1.5 text-[10px] text-emerald-700 dark:text-emerald-300">
+                              {t('keys.freeBadge')}
+                            </span>
+                          )}
+                          {typeof item.context === 'number' && item.context > 0 && (
+                            <span className="shrink-0 text-[11px] text-muted-foreground">
+                              {Math.round(item.context / 1000)}k
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                );
+              })}
               {loadingPlatforms && (
                 <p className="px-2 py-2 text-center text-[11px] text-muted-foreground">
                   {t('keys.modelPickPlatformLoading')}
