@@ -8,7 +8,7 @@ import {keyApi, logApi} from '@/lib/api';
 import {useAsyncAll} from '@/lib/use-async-data';
 import {useDebounced} from '@/lib/use-debounce';
 import type {ApiKey, RequestLog} from '@/lib/types';
-import {fmtCredit, fmtDateTime, fmtDateTimeMarked, fmtLatency, fmtMoney, fmtNumber} from '@/lib/format';
+import {cacheHitPct, fmtCredit, fmtDateTime, fmtDateTimeMarked, fmtLatency, fmtMoney, fmtNumber} from '@/lib/format';
 import {PageHeader} from '@/components/common/layout/PageHeader';
 import {EmptyState} from '@/components/common/layout/EmptyState';
 import {ConfirmDialog} from '@/components/common/layout/ConfirmDialog';
@@ -66,22 +66,6 @@ const EMPTY_LOGS: RequestLog[] = [];
 const EMPTY_KEYS: ApiKey[] = [];
 
 /**
- * 本次请求的缓存命中率（issue #69）。
- *
- * 口径取 **hit / (hit + miss)** —— 与上游自己 `/v1/stats` 的 cache_hit_rate 一致
- * （两者同源：腾讯在末帧 usage 里给的三个字段）。不拿 `prompt_tokens` 当分母：
- * 它含工具定义等不一定参与缓存的部分，算出来的比例会比实际低，用户会以为缓存没生效。
- *
- * 分母为 0（只有 hit 没有 miss，或两者都 0）时返回 100% —— 命中数大于 0 才调这里。
- */
-function cachePct(l: RequestLog): string {
-  const hit = l.cache_hit_tokens ?? 0;
-  const miss = l.cache_miss_tokens ?? 0;
-  if (hit + miss <= 0) return '100';
-  return String(Math.round((hit / (hit + miss)) * 100));
-}
-
-/**
  * 账号列（issue #69）：上游日志里的形状是 `昵称(uid8)`。
  *
  * 拆开显示是为了两件事都好办：昵称给人看（「这几次都落在张叔叔那个号上」），
@@ -101,6 +85,19 @@ function AccountCell({account}: {account: string | null}) {
       )}
     </>
   );
+}
+
+/**
+ * 模型名去掉 `<平台>/` 前缀后的裸模型。
+ *
+ * `mapped_model` 记的是内部规范名（`trae/x`），客户端请求的 `model` 可能带区域
+ * 前缀（`traecn/x`）。两者的裸模型相同就是同一个模型，不是「模型映射」——
+ * 版本信息在 `realm` 列里，列表不该把它画成箭头。
+ */
+function bareModelName(name: string | null | undefined): string {
+  const text = String(name || '');
+  const slash = text.indexOf('/');
+  return slash >= 0 ? text.slice(slash + 1) : text;
 }
 
 export default function LogsPage() {
@@ -483,7 +480,13 @@ export default function LogsPage() {
                 </TableCell>
                 <TableCell className="text-xs">
                   {l.model || '—'}
-                  {l.mapped_model && l.mapped_model !== l.model && (
+                  {/* 组合的「映射」只是它挑中的成员（`combo/x` → 成员裸名），
+                      列表里再跟一个箭头只会把模型列撑长；要看具体成员去组合卡片
+                      的请求日志或本行详情。模型别名映射（issue #47）仍然显示。
+                      只换区域前缀（`traecn/x` → `trae/x`）属于同一种模型，也不画。 */}
+                  {l.mapped_model && l.mapped_model !== l.model
+                    && !l.model?.startsWith('combo/')
+                    && bareModelName(l.mapped_model) !== bareModelName(l.model) && (
                     <span className="ml-1 text-[11px] text-muted-foreground">→{l.mapped_model}</span>
                   )}
                 </TableCell>
@@ -566,7 +569,7 @@ export default function LogsPage() {
                       })}
                     >
                       {l.cache_hit_tokens > 0
-                        ? t('logs.cacheShort', {pct: cachePct(l)})
+                        ? t('logs.cacheShort', {pct: cacheHitPct(l.cache_hit_tokens, l.cache_miss_tokens)})
                         : t('logs.cacheMissShort')}
                     </span>
                   ) : null}

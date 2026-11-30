@@ -2918,6 +2918,8 @@
     "logSuccessRate": "成功率",
     "logAvgLatency": "平均耗時",
     "logTokens": "Token",
+    "logColTokensInOut": "Token（輸入/輸出）",
+    "logTokenSplitTitle": "輸入 {prompt} / 輸出 {completion} token",
     "logTruncated": "僅顯示最近 {shown} 條（共 {total} 條）；彙總仍依全部記錄計算。",
     "logExport": "匯出 CSV",
     "logExportDone": "已匯出 {rows} 筆記錄",

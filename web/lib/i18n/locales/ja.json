@@ -2918,6 +2918,8 @@
     "logSuccessRate": "成功率",
     "logAvgLatency": "平均レイテンシ",
     "logTokens": "トークン",
+    "logColTokensInOut": "トークン（入力/出力）",
+    "logTokenSplitTitle": "入力 {prompt} / 出力 {completion} トークン",
     "logTruncated": "最新 {shown} 件のみ表示しています（全 {total} 件）。集計は全件が対象です。",
     "logExport": "CSV をエクスポート",
     "logExportDone": "{rows} 件をエクスポートしました",

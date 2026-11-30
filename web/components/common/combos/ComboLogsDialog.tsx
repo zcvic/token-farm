@@ -7,11 +7,14 @@
  * `mapped_model` 是这次实际落到的成员。用户在组合页最常问的就是「这个组合
  * 到底把请求分给了谁、有没有一直失败」，而日志页的模型筛选是模糊匹配
  * （`combo/fast` 会连带 `combo/fast2`），也没法给出「整个时间范围」的汇总。
- * 所以这里走后端专门的等值查询，并展示成功率 / 平均耗时。
+ * 所以这里走后端专门的等值查询，并展示成功率 / 平均耗时。列表一行给出
+ * 时间、成员、密钥、账号、渠道、状态、首帧 / 首字 / 总耗时、输入输出 Token、
+ * 积分与费用；点开一行还能看到 IP、请求 ID、UA 与缓存三段——这几项排查时才
+ * 需要，常驻会把表格撑得没法看。
  */
 
-import {useCallback, useEffect, useState} from 'react';
-import {Download, RefreshCw, ScrollText} from 'lucide-react';
+import {Fragment, useCallback, useEffect, useState} from 'react';
+import {ChevronRight, Download, RefreshCw, ScrollText} from 'lucide-react';
 
 import {
   Dialog,
@@ -42,7 +45,14 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import {errText, logApi} from '@/lib/api';
-import {fmtCredit, fmtDateTimeMarked, fmtLatency, fmtNumber} from '@/lib/format';
+import {
+  cacheHitPct,
+  fmtCredit,
+  fmtDateTimeMarked,
+  fmtLatency,
+  fmtMoney,
+  fmtNumber,
+} from '@/lib/format';
 import {useT} from '@/lib/i18n/provider';
 import {notify} from '@/lib/toast';
 import type {ComboLogsResponse, RequestLog} from '@/lib/types';
@@ -126,7 +136,7 @@ export function ComboLogsDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-[960px]" showCloseButton>
+      <DialogContent className="max-w-[1180px]" showCloseButton>
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <ScrollText className="h-4 w-4 text-muted-foreground" />
@@ -223,14 +233,39 @@ export function ComboLogsDialog({
                       <TableHead className="text-[11px] text-muted-foreground">
                         {t('combos.logColMember')}
                       </TableHead>
+                      {/* 密钥 / 账号：组合把多个平台的账号混在一个入口后面，
+                          排查「谁在用、实际落在哪个号」比单独看模型重要得多。 */}
+                      <TableHead className="text-[11px] text-muted-foreground">
+                        {t('logs.filterKey')}
+                      </TableHead>
+                      <TableHead className="text-[11px] text-muted-foreground">
+                        {t('logs.colAccount')}
+                      </TableHead>
+                      <TableHead className="text-[11px] text-muted-foreground">
+                        {t('logs.colChannel')}
+                      </TableHead>
                       <TableHead className="text-[11px] text-muted-foreground">
                         {t('combos.logColStatus')}
                       </TableHead>
+                      {/* 首帧 / 首字分开：组合变慢时先判断是「建连排队」还是
+                          「上游迟迟不出正文」，只看总耗时分不出来。 */}
                       <TableHead className="text-[11px] text-muted-foreground">
-                        {t('combos.logTokens')}
+                        {t('logs.colFirstFrame')}
+                      </TableHead>
+                      <TableHead className="text-[11px] text-muted-foreground">
+                        {t('logs.colFirstToken')}
                       </TableHead>
                       <TableHead className="text-[11px] text-muted-foreground">
                         {t('combos.logColLatency')}
+                      </TableHead>
+                      <TableHead className="whitespace-nowrap text-[11px] text-muted-foreground">
+                        {t('combos.logColTokensInOut')}
+                      </TableHead>
+                      <TableHead className="whitespace-nowrap text-[11px] text-muted-foreground">
+                        {t('metric.paid')}
+                      </TableHead>
+                      <TableHead className="whitespace-nowrap text-[11px] text-muted-foreground">
+                        {t('logs.colCost')}
                       </TableHead>
                       <TableHead className="pr-3 text-[11px] text-muted-foreground">
                         {t('combos.logColError')}
@@ -295,54 +330,234 @@ function Stat({
 
 function Row({log, comboId}: {log: RequestLog; comboId: string}) {
   const t = useT();
+  const [open, setOpen] = useState(false);
   // 成员全失败时 `mapped_model` 仍是组合名本身——那不是「实际成员」。
   const member = log.mapped_model && log.mapped_model !== comboId
     ? log.mapped_model
     : '';
   const realm = log.realm === 'cn' || log.realm === 'global' ? log.realm : '';
   const tokens = log.prompt_tokens + log.completion_tokens;
+  const ok = log.status >= 200 && log.status < 300;
 
   return (
-    <TableRow className="border-b border-border/40">
-      <TableCell className="whitespace-nowrap pl-3 text-xs text-muted-foreground">
-        {fmtDateTimeMarked(log.ts)}
-      </TableCell>
-      <TableCell className="text-xs">
-        <span className="inline-flex flex-wrap items-center gap-1">
-          <span className="font-mono">{member || '—'}</span>
-          {member && realm ? (
-            <span className="rounded-full border border-border/70 px-1.5 py-0.5 text-[10px] text-muted-foreground">
-              {t(`realm.${realm}`)}
+    <Fragment>
+      <TableRow
+        className="cursor-pointer border-b border-border/40"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <TableCell className="whitespace-nowrap pl-3 text-xs text-muted-foreground">
+          <span className="inline-flex items-center gap-1">
+            <ChevronRight
+              className={'h-3 w-3 shrink-0 transition-transform ' + (open ? 'rotate-90' : '')}
+            />
+            {fmtDateTimeMarked(log.ts)}
+          </span>
+        </TableCell>
+        <TableCell className="text-xs">
+          <span className="inline-flex flex-wrap items-center gap-1">
+            <span className="font-mono">{member || '—'}</span>
+            {member && realm ? (
+              <span className="rounded-full border border-border/70 px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                {t(`realm.${realm}`)}
+              </span>
+            ) : null}
+          </span>
+        </TableCell>
+        {/* 本次用的密钥：组合被多个客户端共用时，先分清「谁在打」再谈优化。 */}
+        <TableCell className="max-w-[140px] text-xs">
+          <span className="line-clamp-1 break-all" title={log.key_name || undefined}>
+            {log.key_name || <span className="text-muted-foreground/50">—</span>}
+          </span>
+        </TableCell>
+        <TableCell className="max-w-[160px] text-xs">
+          <AccountCell account={log.account} />
+        </TableCell>
+        {/* 客户端渠道：按 UA 归类，用来定位「哪类客户端在把账号打进 429」。 */}
+        <TableCell
+          className="font-mono text-[11px] text-muted-foreground"
+          title={log.channel ? `User-Agent: ${log.ua || ''}` : undefined}
+        >
+          {log.channel || '—'}
+        </TableCell>
+        <TableCell>
+          {ok ? (
+            <Badge variant="secondary" className="rounded-full text-emerald-600 dark:text-emerald-400">
+              {log.status}
+            </Badge>
+          ) : log.status >= 400 && log.status < 500 ? (
+            <Badge variant="secondary" className="rounded-full bg-amber-500/12 text-amber-600 dark:text-amber-400">
+              {log.status || 'ERR'}
+            </Badge>
+          ) : (
+            <Badge variant="destructive" className="rounded-full">{log.status || 'ERR'}</Badge>
+          )}
+        </TableCell>
+        {/* 首帧：上游第一个带负载的 data 帧；判断「建连 / 排队」快慢看这一列。 */}
+        <TableCell className="whitespace-nowrap text-xs tabular-nums text-muted-foreground">
+          {log.first_frame_ms != null ? (
+            fmtLatency(log.first_frame_ms)
+          ) : (
+            <span className="text-muted-foreground/50">—</span>
+          )}
+        </TableCell>
+        {/* 首字：上游多久开始回话；超过 3s 标黄，与日志页同一阈值。 */}
+        <TableCell
+          className={
+            'whitespace-nowrap text-xs tabular-nums ' +
+            (log.first_token_ms != null && log.first_token_ms >= 3000
+              ? 'font-medium text-amber-600 dark:text-amber-400'
+              : 'text-muted-foreground')
+          }
+        >
+          {log.first_token_ms != null ? (
+            fmtLatency(log.first_token_ms)
+          ) : (
+            <span className="text-muted-foreground/50">—</span>
+          )}
+        </TableCell>
+        <TableCell className="whitespace-nowrap text-xs tabular-nums text-muted-foreground">
+          {fmtLatency(log.latency_ms)}
+        </TableCell>
+        {/* Token 拆成输入 / 输出：组合里同一个入口可能落到上下文完全不同的成员，
+            只看合计会以为「花了同样多的 token」，实际输入输出比例差别很大。 */}
+        <TableCell className="whitespace-nowrap text-xs tabular-nums">
+          <div className="flex flex-col gap-0.5">
+            <span>
+              {tokens > 0 ? (
+                <span
+                  title={t('combos.logTokenSplitTitle', {
+                    prompt: fmtNumber(log.prompt_tokens),
+                    completion: fmtNumber(log.completion_tokens),
+                  })}
+                >
+                  {fmtNumber(log.prompt_tokens)}
+                  <span className="mx-0.5 text-muted-foreground/50">/</span>
+                  {fmtNumber(log.completion_tokens)}
+                </span>
+              ) : (
+                <span className="text-muted-foreground/60">—</span>
+              )}
+              {log.stream && (
+                <span className="ml-1 text-[10px] text-muted-foreground">
+                  {t('logs.streamShort')}
+                </span>
+              )}
             </span>
-          ) : null}
-        </span>
-      </TableCell>
-      <TableCell>
-        {log.status >= 200 && log.status < 300 ? (
-          <Badge variant="secondary" className="rounded-full text-emerald-600 dark:text-emerald-400">
-            {log.status}
-          </Badge>
-        ) : log.status >= 400 && log.status < 500 ? (
-          <Badge variant="secondary" className="rounded-full bg-amber-500/12 text-amber-600 dark:text-amber-400">
-            {log.status || 'ERR'}
-          </Badge>
-        ) : (
-          <Badge variant="destructive" className="rounded-full">{log.status || 'ERR'}</Badge>
-        )}
-      </TableCell>
-      <TableCell className="text-xs tabular-nums">
-        {tokens > 0 ? fmtNumber(tokens) : <span className="text-muted-foreground/60">—</span>}
-      </TableCell>
-      <TableCell className="whitespace-nowrap text-xs tabular-nums text-muted-foreground">
-        {fmtLatency(log.latency_ms)}
-      </TableCell>
-      <TableCell className="max-w-[280px] pr-3 text-xs text-muted-foreground">
-        {log.error ? (
-          <span className="line-clamp-2 break-all" title={log.error}>{log.error}</span>
-        ) : (
-          <span className="text-muted-foreground/50">—</span>
-        )}
-      </TableCell>
-    </TableRow>
+            {/* 提示词缓存按账号存：组合换成员就会换缓存前缀，这一行与「账号」
+                列对着看才能解释「为什么换了成员之后命中率掉了」。 */}
+            {typeof log.cache_hit_tokens === 'number' && (
+              <span
+                className={
+                  'text-[10px] ' +
+                  (log.cache_hit_tokens > 0
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-amber-600 dark:text-amber-400')
+                }
+                title={t('logs.cacheTitle', {
+                  hit: fmtNumber(log.cache_hit_tokens),
+                  miss: fmtNumber(log.cache_miss_tokens ?? 0),
+                })}
+              >
+                {log.cache_hit_tokens > 0
+                  ? t('logs.cacheShort', {pct: cacheHitPct(log.cache_hit_tokens, log.cache_miss_tokens)})
+                  : t('logs.cacheMissShort')}
+              </span>
+            )}
+          </div>
+        </TableCell>
+        <TableCell className="whitespace-nowrap text-xs tabular-nums">
+          {typeof log.credit === 'number' ? (
+            <span className={log.credit > 0 ? 'text-amber-600 dark:text-amber-400' : ''}>
+              {fmtCredit(log.credit)}
+            </span>
+          ) : (
+            <span className="text-muted-foreground/60" title={t('logs.noCreditTitle')}>—</span>
+          )}
+        </TableCell>
+        {/* 费用：null = 该模型没收录价目，显示「—」而不是 ¥0。 */}
+        <TableCell className="whitespace-nowrap text-xs tabular-nums">
+          {log.cost != null ? (
+            fmtMoney(log.cost)
+          ) : (
+            <span className="text-muted-foreground/60">—</span>
+          )}
+        </TableCell>
+        <TableCell className="max-w-[260px] pr-3 text-xs text-muted-foreground">
+          {log.error ? (
+            <span className="line-clamp-2 break-all" title={log.error}>{log.error}</span>
+          ) : (
+            <span className="text-muted-foreground/50">—</span>
+          )}
+        </TableCell>
+      </TableRow>
+      {open && (
+        <TableRow className="border-b border-border/40 bg-muted/30 hover:bg-muted/30">
+          <TableCell colSpan={13} className="px-3 py-2">
+            <div className="grid gap-x-6 gap-y-1 text-[11px] md:grid-cols-2 xl:grid-cols-3">
+              <Detail label={t('logs.rowIp')} value={log.ip || '—'} mono />
+              <Detail label={t('logs.rowRequestId')} value={log.request_id || '—'} mono />
+              <Detail label="User-Agent" value={log.ua || '—'} mono />
+              <Detail label={t('logs.colEffort')} value={log.effort || '—'} mono />
+              <Detail
+                label={t('logs.rowStream')}
+                value={log.stream ? t('common.yes') : t('common.no')}
+              />
+              <Detail
+                label={t('logs.rowCacheHit')}
+                value={log.cache_hit_tokens != null
+                  ? fmtNumber(log.cache_hit_tokens)
+                  : t('logs.notCollected')}
+              />
+              <Detail
+                label={t('logs.rowCacheMiss')}
+                value={log.cache_miss_tokens != null
+                  ? fmtNumber(log.cache_miss_tokens)
+                  : t('logs.notCollected')}
+              />
+              <Detail
+                label={t('logs.rowCacheWrite')}
+                value={log.cache_write_tokens != null
+                  ? fmtNumber(log.cache_write_tokens)
+                  : t('logs.notCollected')}
+              />
+            </div>
+          </TableCell>
+        </TableRow>
+      )}
+    </Fragment>
+  );
+}
+
+/** 展开行里的一对「标签 + 值」；值用等宽字体并允许换行（UA / 请求 ID 都很长）。 */
+function Detail({label, value, mono}: {label: string; value: string; mono?: boolean}) {
+  return (
+    <span className="inline-flex min-w-0 items-baseline gap-1.5">
+      <span className="shrink-0 text-muted-foreground">{label}</span>
+      <span className={'min-w-0 break-all text-foreground' + (mono ? ' font-mono' : '')}>
+        {value}
+      </span>
+    </span>
+  );
+}
+
+/**
+ * 账号列（issue #69）：上游日志里的形状是 `昵称(uid8)`。
+ *
+ * 与日志页同一拆法：昵称给人看，uid 用于和账号页 / 上游日志对齐
+ * （重名的账号靠它区分）。对不上这个形状时原样显示，不丢信息。
+ */
+function AccountCell({account}: {account: string | null}) {
+  if (!account) {
+    return <span className="text-muted-foreground/50">—</span>;
+  }
+  const m = account.match(/^(.*?)\(([^()]*)\)$/);
+  return (
+    <>
+      <span>{m ? m[1] : account}</span>
+      {m && m[2] && (
+        <span className="ml-1 font-mono text-[11px] text-muted-foreground">{m[2]}</span>
+      )}
+    </>
   );
 }

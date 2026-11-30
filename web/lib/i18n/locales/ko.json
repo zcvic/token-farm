@@ -2918,6 +2918,8 @@
     "logSuccessRate": "성공률",
     "logAvgLatency": "평균 지연",
     "logTokens": "토큰",
+    "logColTokensInOut": "토큰(입력/출력)",
+    "logTokenSplitTitle": "입력 {prompt} / 출력 {completion} 토큰",
     "logTruncated": "최근 {shown}건만 표시합니다(전체 {total}건). 요약은 전체 기록 기준입니다.",
     "logExport": "CSV 내보내기",
     "logExportDone": "{rows}건을 내보냈습니다",

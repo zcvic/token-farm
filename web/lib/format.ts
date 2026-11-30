@@ -103,6 +103,26 @@ export function fmtLatency(ms: number): string {
   return `${(ms / 1000).toFixed(2)}s`;
 }
 
+/**
+ * 请求日志的提示词缓存命中率（issue #69）。
+ *
+ * 口径取 **hit / (hit + miss)** —— 与上游自己 `/v1/stats` 的 cache_hit_rate 一致，
+ * 不拿 `prompt_tokens` 当分母：它含工具定义等不一定参与缓存的部分，算出来的
+ * 比例会比实际低，用户会以为缓存没生效。
+ *
+ * 分母为 0 时返回 `'100'`：调用方只在命中数大于 0 时展示它，「只有命中、没有
+ * 未命中」确实是 100%。
+ */
+export function cacheHitPct(
+  hit: number | null | undefined,
+  miss: number | null | undefined,
+): string {
+  const h = hit ?? 0;
+  const m = miss ?? 0;
+  if (h + m <= 0) return '100';
+  return String(Math.round((h / (h + m)) * 100));
+}
+
 /** Token 有效期的语义分档，账号列表与仪表盘共用同一套规则 */
 export type ExpiryTier = 'expired' | 'urgent' | 'soon' | 'healthy';
 

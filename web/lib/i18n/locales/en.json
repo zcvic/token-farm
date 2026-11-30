@@ -2945,6 +2945,8 @@
     "logSuccessRate": "Success rate",
     "logAvgLatency": "Avg latency",
     "logTokens": "Tokens",
+    "logColTokensInOut": "Tokens (in/out)",
+    "logTokenSplitTitle": "Input {prompt} / output {completion} tokens",
     "logTruncated": "Showing the latest {shown} of {total} records; the summary still covers all of them.",
     "logExport": "Export CSV",
     "logExportDone": "Exported {rows} records",
