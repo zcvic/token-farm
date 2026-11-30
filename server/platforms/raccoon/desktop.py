@@ -1,18 +1,29 @@
 """从本机小浣熊客户端导入已登录的会话（**只读**）。
 
-桌面客户端把登录态明文写在用户目录：
+桌面客户端（v1.2.x，`@raccoonoffice-desktop`）把登录态明文写在用户目录：
+
+    %USERPROFILE%\\.office-raccoon\\agent\\config\\auth.json
+
+旧版 / 独立运行时写在：
 
     %USERPROFILE%\\.box-agent\\config\\auth.json
 
-`BOX_AGENT_CONFIG_DIR` 可覆盖这个目录（便携版安装、测试与自定义数据目录）。
-文件里的有用字段：
+`RACCOON_DESKTOP_CONFIG_DIR`（新）与 `BOX_AGENT_CONFIG_DIR`（旧）都可以覆盖
+配置目录（便携版安装、测试与自定义数据目录）。文件里的有用字段：
 
     access_token / refresh_token / office_identity / office_org_name
     / office_org_role
 
 也兼容 `token` / `auth_token` 作为 access 别名——不同版本客户端的写法不完全
-一致。这里**只读不写**：客户端自己维护这份文件，我们借它的登录态用一次，
-再落到本平台的账号目录；写回反而可能把它正在用的 refresh token 顶掉。
+一致。安装版 `auth.json` 只有 `access_token`（JWT 约 30 天），没有
+`refresh_token`，因此导入后按「仅 access」账号工作。
+
+设备号单独记在 `%APPDATA%\\office-raccoon\\desktop-device-identity.json`
+（字段 `clientDeviceId`）。桌面端接口会校验 `X-Client-Device-ID`，导入时一并
+带出来，避免每个请求都像一台新设备。
+
+这里**只读不写**：客户端自己维护这些文件，我们借它的登录态用一次，再落到本
+平台的账号目录；写回反而可能把它正在用的 refresh token 顶掉。
 """
 from __future__ import annotations
 
@@ -23,44 +34,126 @@ from pathlib import Path
 
 logger = logging.getLogger('workbuddy.platforms.raccoon.desktop')
 
-#: 客户端配置目录名（用户主目录下）
-CONFIG_DIR = '.box-agent'
-CONFIG_SUBDIR = 'config'
+#: 客户端配置目录（相对用户主目录），按优先级排列。
+#: 安装版在前，旧运行时在后；同一个文件只会被导入一次。
+CONFIG_DIRS: tuple[tuple[str, ...], ...] = (
+    ('.office-raccoon', 'agent', 'config'),
+    ('.office-raccoon', 'config'),
+    ('.box-agent', 'config'),
+)
 CONFIG_FILE = 'auth.json'
+
+#: 设备身份文件（相对 `%APPDATA%` / 用户主目录）。
+DEVICE_IDENTITY_DIRS: tuple[tuple[str, ...], ...] = (
+    ('office-raccoon',),
+    ('.office-raccoon',),
+)
+DEVICE_IDENTITY_FILE = 'desktop-device-identity.json'
+
+#: 环境变量覆盖（新名优先）。
+CONFIG_DIR_ENV = ('RACCOON_DESKTOP_CONFIG_DIR', 'BOX_AGENT_CONFIG_DIR')
+
+
+def _env_dir(name: str) -> Path | None:
+    value = str(os.environ.get(name) or '').strip()
+    if not value:
+        return None
+    return Path(value).expanduser()
+
+
+def client_roots() -> list[Path]:
+    """所有候选配置目录（去重，保持优先级）。
+
+    环境变量一旦设置就只认覆盖目录，不再扫用户主目录——否则测试 / 便携版会
+    把本机真实登录态一起导入。
+    """
+    roots: list[Path] = []
+    for name in CONFIG_DIR_ENV:
+        root = _env_dir(name)
+        if root is not None:
+            roots.append(root)
+    if not roots:
+        home = Path.home()
+        for parts in CONFIG_DIRS:
+            roots.append(home.joinpath(*parts))
+    out: list[Path] = []
+    seen: set[str] = set()
+    for root in roots:
+        key = os.path.normcase(str(root))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(root)
+    return out
 
 
 def client_root() -> Path:
-    """客户端配置根目录；`BOX_AGENT_CONFIG_DIR` 可覆盖。"""
-    override = str(os.environ.get('BOX_AGENT_CONFIG_DIR') or '').strip()
-    if override:
-        return Path(override).expanduser()
-    return Path.home() / CONFIG_DIR / CONFIG_SUBDIR
+    """首选配置目录（安装版）；保留给旧调用方。"""
+    roots = client_roots()
+    return roots[0] if roots else Path.home() / CONFIG_DIRS[0][0]
 
 
 def storage_paths() -> list[dict]:
-    """本机存在的登录态文件：`[{path, user}]`。"""
-    root = client_root()
-    path = root / CONFIG_FILE
-    if not path.is_file():
-        # 部分版本把 auth.json 直接放在 `.box-agent/` 下。
-        alt = root.parent / CONFIG_FILE
-        if alt.is_file():
-            path = alt
-        else:
-            return []
+    """本机存在的登录态文件：`[{path, user}]`（按优先级、去重）。"""
     try:
         user = Path.home().name or os.environ.get('USERNAME') or ''
     except OSError:  # pragma: no cover —— 极少数无主目录环境
         user = ''
-    return [{'path': path, 'user': user}]
+    out: list[dict] = []
+    seen: set[str] = set()
+    for root in client_roots():
+        # 配置目录下，或（部分版本）直接放在上一级。
+        for path in (root / CONFIG_FILE, root.parent / CONFIG_FILE):
+            if not path.is_file():
+                continue
+            key = os.path.normcase(str(path.resolve()))
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({'path': path, 'user': user})
+    return out
+
+
+def device_identity_paths() -> list[Path]:
+    """设备身份文件的候选路径（按优先级）。"""
+    roots: list[Path] = []
+    roaming = str(os.environ.get('APPDATA') or '').strip()
+    if roaming:
+        roots.append(Path(roaming))
+    roots.append(Path.home())
+    out: list[Path] = []
+    for base in roots:
+        for parts in DEVICE_IDENTITY_DIRS:
+            path = base.joinpath(*parts) / DEVICE_IDENTITY_FILE
+            if path not in out:
+                out.append(path)
+    return out
+
+
+def read_device_id() -> str:
+    """读出本机客户端的 `clientDeviceId`（没有则空串）。"""
+    for path in device_identity_paths():
+        data = _read_json(path)
+        if not isinstance(data, dict):
+            continue
+        value = str(data.get('clientDeviceId') or data.get('client_device_id')
+                    or data.get('deviceId') or '').strip()
+        if value:
+            return value[:64]
+    return ''
+
+
+def _read_json(path: Path) -> object:
+    try:
+        return json.loads(path.read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError) as exc:
+        if path.is_file():
+            logger.warning('读取小浣熊客户端文件失败（%s）：%s', path, exc)
+        return None
 
 
 def _read_auth(path: Path) -> dict | None:
-    try:
-        data = json.loads(path.read_text(encoding='utf-8-sig'))
-    except (OSError, ValueError) as exc:
-        logger.warning('读取小浣熊客户端登录态失败（%s）：%s', path, exc)
-        return None
+    data = _read_json(path)
     if not isinstance(data, dict):
         return None
     # 有些版本把凭据包在 `auth` / `tokens` 里。
@@ -83,6 +176,7 @@ def read_accounts() -> list[dict]:
     """读出本机已登录的小浣熊账号（含明文 token，仅供导入流程）。"""
     accounts: list[dict] = []
     seen: set[str] = set()
+    device_id = read_device_id()
     for entry in storage_paths():
         data = _read_auth(entry['path'])
         if data is None:
@@ -99,6 +193,7 @@ def read_accounts() -> list[dict]:
         accounts.append({
             'access_token': access,
             'refresh_token': refresh,
+            'deviceId': device_id,
             'orgCode': _pick(data, 'org_code', 'orgCode', 'X-Org-Code'),
             'office_identity': _pick(data, 'office_identity', 'officeIdentity'),
             'office_org_name': _pick(data, 'office_org_name', 'officeOrgName'),
@@ -111,4 +206,5 @@ def read_accounts() -> list[dict]:
     return accounts
 
 
-__all__ = ['client_root', 'storage_paths', 'read_accounts']
+__all__ = ['client_root', 'client_roots', 'storage_paths',
+           'device_identity_paths', 'read_device_id', 'read_accounts']

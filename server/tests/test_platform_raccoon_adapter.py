@@ -22,6 +22,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
+import httpx
+
 from server import config, db
 from server.platforms.base import PlatformError
 from server.platforms.raccoon import catalog, client, constants as C, store
@@ -128,6 +130,8 @@ class RaccoonCatalogTest(unittest.TestCase):
         self.assertTrue(models)
         self.assertTrue(all(m['id'] for m in models))
         self.assertTrue(any(m['free'] for m in models))
+        # 安装版客户端 `config.yaml` 的默认模型必须能离线调用。
+        self.assertIn('raccoon-090dd3', {m['id'] for m in models})
 
     def test_measured_vision_overrides_unreliable_tag(self) -> None:
         models = client.parse_catalog({'categories': [{'models': [
@@ -223,6 +227,100 @@ class RaccoonProtocolTest(unittest.TestCase):
         ]
         self.assertEqual(client.daily_reward(items, now), 350)
 
+    def test_expire_packs_consumes_oldest_first(self) -> None:
+        now = datetime(2026, 9, 1, 12, 0, tzinfo=_BEIJING).timestamp()
+
+        def at(days: int) -> str:
+            return datetime.fromtimestamp(
+                now + days * 86400, tz=_BEIJING).isoformat()
+
+        items = [
+            {'points': 300, 'biz_type': 'daily_grant',
+             'event_name': '每日积分发放', 'expire_at': at(1)},
+            {'points': 300, 'biz_type': 'daily_grant',
+             'event_name': '每日积分发放', 'expire_at': at(2)},
+            {'points': 300, 'biz_type': 'daily_grant',
+             'event_name': '每日积分发放', 'expire_at': at(3)},
+            # 奖励分没有 expire_at，不过期，不进明细。
+            {'points': 3000, 'biz_type': 'reward_grant',
+             'event_name': '桌面端登录奖励'},
+            # 消耗记录是负数；已到期的包也要丢掉。
+            {'points': -2, 'biz_type': 'desktop'},
+            {'points': 100, 'expire_at': at(-1)},
+        ]
+        packs = client.expire_packs(items, remaining=898, now=now)
+        self.assertEqual([pack['amount'] for pack in packs], [298, 300, 300])
+        self.assertEqual(packs[0]['expire_at'], int(now + 86400))
+        self.assertEqual(packs[0]['label'], '每日积分发放')
+
+        # 拿不到余额时不做 FIFO 扣减，原样返回未到期的发放。
+        raw = client.expire_packs(items, now=now)
+        self.assertEqual([pack['amount'] for pack in raw], [300, 300, 300])
+        # 余额为 0（已用完）时没有可展示的到期包。
+        self.assertEqual(client.expire_packs(items, remaining=0, now=now), [])
+
+    def test_claim_daily_grant_uses_installed_desktop_endpoint(self) -> None:
+        seen: dict = {}
+
+        async def fake_request(method, url, **kwargs):
+            seen.update(method=method, url=url,
+                        headers=kwargs.get('headers') or {})
+            return httpx.Response(200, json={
+                'code': 0,
+                'data': {'granted': True,
+                         'popup': {'points': 300, 'toast': '到账 300'}},
+            })
+
+        with mock.patch.object(client, '_request', new=fake_request):
+            out = asyncio.run(client.claim_daily_grant(
+                {'uid': 'rc_1', 'deviceId': 'dev-1'}, 'tok'))
+        self.assertTrue(out['granted'])
+        self.assertEqual(out['popups'],
+                         [{'points': 300, 'toast': '到账 300'}])
+        self.assertEqual(out['source'], 'desktop/grant')
+        self.assertEqual(seen['method'], 'POST')
+        self.assertTrue(seen['url'].endswith(
+            '/api/web/desktop/v1/login/points/grant'))
+        self.assertEqual(seen['headers']['X-Client-Device-ID'], 'dev-1')
+        self.assertEqual(seen['headers']['X-Client-Version'],
+                         C.CLIENT_VERSION)
+
+    def test_claim_daily_grant_falls_back_to_setting_info(self) -> None:
+        urls: list[str] = []
+
+        async def fake_request(method, url, **kwargs):
+            urls.append(url)
+            if url.endswith('/login/points/grant'):
+                return httpx.Response(404, json={'code': 404,
+                                                 'message': 'not found'})
+            return httpx.Response(200, json={
+                'code': 0,
+                'data': {'point_grant_popups': [{'points': 300}],
+                         'point_grant_toast': '到账'},
+            })
+
+        with mock.patch.object(client, '_request', new=fake_request):
+            out = asyncio.run(client.claim_daily_grant({}, 'tok'))
+        self.assertTrue(out['granted'])
+        self.assertEqual(out['source'], 'office/setting_info')
+        self.assertTrue(any(url.endswith('/office/v3/setting_info')
+                            for url in urls))
+
+    def test_bills_passes_income_filter(self) -> None:
+        seen: dict = {}
+
+        async def fake_request(method, url, **kwargs):
+            seen['url'] = url
+            return httpx.Response(200, json={
+                'code': 0, 'data': {'items': [{'points': 300}]}})
+
+        with mock.patch.object(client, '_request', new=fake_request):
+            items = asyncio.run(client.bills('tok', limit=100,
+                                             kind='income'))
+        self.assertEqual(items, [{'points': 300}])
+        self.assertIn('type=income', seen['url'])
+        self.assertIn('paging.limit=100', seen['url'])
+
     def test_bill_grace_before_0130_uses_previous_day(self) -> None:
         now = datetime(2026, 9, 2, 1, 0, tzinfo=_BEIJING).timestamp()
         bill = {'points': 300, 'created_at': _bill_time('2026-09-01')}
@@ -314,6 +412,40 @@ class RaccoonAdapterTest(unittest.TestCase):
         self.assertEqual(raw['office_org_name'], '测试组织')
         # 只读客户端，不回写它的文件。
         self.assertTrue((config_dir / 'auth.json').is_file())
+
+    def test_import_from_desktop_reads_installed_office_raccoon(self) -> None:
+        """安装版 1.2.x：`.office-raccoon/agent/config` + 独立设备号，且无 refresh。"""
+        root = Path(self.tmp.name)
+        config_dir = root / '.office-raccoon' / 'agent' / 'config'
+        config_dir.mkdir(parents=True)
+        access = _jwt(user_id='u-installed')
+        (config_dir / 'auth.json').write_text(json.dumps({
+            'access_token': access,
+            'office_identity': 'personal',
+        }), encoding='utf-8')
+        roaming = root / 'roaming'
+        identity_dir = roaming / 'office-raccoon'
+        identity_dir.mkdir(parents=True)
+        (identity_dir / 'desktop-device-identity.json').write_text(json.dumps({
+            'clientDeviceId': 'df126613-8837-475a-a11e-a66125970f03',
+        }), encoding='utf-8')
+
+        with mock.patch.dict(os.environ, {
+                'RACCOON_DESKTOP_CONFIG_DIR': str(config_dir),
+                'BOX_AGENT_CONFIG_DIR': '',
+                'APPDATA': str(roaming)}):
+            out = self.adapter.import_from_desktop()
+
+        self.assertEqual(len(out['imported']), 1)
+        self.assertTrue(out['sources'][0].endswith('auth.json'))
+        raw = store.read_account(out['imported'][0]['uid'])
+        self.assertEqual(raw['token'], access)
+        self.assertEqual(raw['refreshToken'], '')
+        self.assertEqual(raw['deviceId'],
+                         'df126613-8837-475a-a11e-a66125970f03')
+        # 桌面端接口的 X-Client-Device-ID 用客户端自己的号，而不是派生值。
+        self.assertEqual(store.device_id_for(raw),
+                         'df126613-8837-475a-a11e-a66125970f03')
 
     def test_import_from_desktop_skips_bad_entries(self) -> None:
         from server.platforms.raccoon import desktop  # noqa: PLC0415
@@ -417,6 +549,28 @@ class RaccoonAdapterTest(unittest.TestCase):
         self.assertEqual(models[0]['id'], 'raccoon/sn-x')
         self.assertTrue(models[0]['attachment'])
         self.assertTrue(self.adapter._cached_models())
+
+    def test_cold_catalog_refreshes_before_rejecting(self) -> None:
+        """冷启动缓存为空时，真实模型不能被内置兜底判死。"""
+        self._seed()
+
+        async def live(**kwargs):
+            return [{'id': 'sn-qwen4-max', 'name': 'Qwen4-Max'}]
+
+        with mock.patch.object(self.adapter, '_live_models', new=live):
+            asyncio.run(self.adapter._ensure_known_model('sn-qwen4-max'))
+        self.assertIn('raccoon/sn-qwen4-max',
+                      self.adapter.cached_model_ids())
+
+    def test_unknown_model_still_rejected_after_empty_refresh(self) -> None:
+        self._seed()
+
+        async def empty(**kwargs):
+            return []
+
+        with mock.patch.object(self.adapter, '_live_models', new=empty):
+            with self.assertRaises(PlatformError):
+                asyncio.run(self.adapter._ensure_known_model('no-such-model'))
 
     # ── 对话 ──────────────────────────────────────────────
     def test_stream_relay_forwards_chunks_and_usage(self) -> None:
@@ -636,6 +790,51 @@ class RaccoonAdapterTest(unittest.TestCase):
         self.assertEqual(len(calls), 1, '60 秒缓存内不该重复打上游')
         self.assertEqual(store.read_account('rc_1')['balance']['remaining'],
                          1200)
+
+    def test_credits_builds_expiry_packs_from_income_bills(self) -> None:
+        self._seed()
+        now = time.time()
+        day = 86400
+
+        def stamp(seconds: float) -> str:
+            return datetime.fromtimestamp(
+                now + seconds, tz=_BEIJING).isoformat()
+
+        async def fake_balance(access, **kwargs):
+            return {'available_points': 898, 'daily_points': 898,
+                    'monthly_points': 0, 'reward_points': 6000,
+                    'topup_points': 0, 'raw': {}}
+
+        calls: list[dict] = []
+
+        async def fake_bills(access, **kwargs):
+            calls.append(kwargs)
+            return [
+                # 每日发放：300 分 7 天有效。三笔共 900，已花 2 分。
+                {'points': 300, 'biz_type': 'daily_grant',
+                 'event_name': '每日积分发放', 'expire_at': stamp(1 * day)},
+                {'points': 300, 'biz_type': 'daily_grant',
+                 'event_name': '每日积分发放', 'expire_at': stamp(2 * day)},
+                {'points': 300, 'biz_type': 'daily_grant',
+                 'event_name': '每日积分发放', 'expire_at': stamp(3 * day)},
+                # 奖励分不过期：没有 expire_at，不进到期明细。
+                {'points': 3000, 'biz_type': 'reward_grant',
+                 'event_name': '桌面端登录奖励'},
+            ]
+
+        with mock.patch.object(self.adapter, '_token_for',
+                               new=self._fake_token), \
+                mock.patch.object(client, 'balance', new=fake_balance), \
+                mock.patch.object(client, 'bills', new=fake_bills):
+            out = asyncio.run(self.adapter.credits('rc_1'))
+
+        self.assertEqual(out['credits'], 898)
+        self.assertEqual([pack['amount'] for pack in out['expires']],
+                         [298, 300, 300])
+        self.assertEqual(out['next_expire_at'],
+                         int(now + 1 * day))
+        self.assertEqual(out['source'], 'points/v1/balance+bills')
+        self.assertEqual(calls[0].get('kind'), 'income')
 
     # ── 冷却 ──────────────────────────────────────────────
     def test_risk_control_cools_for_25_minutes_and_drops_from_selection(

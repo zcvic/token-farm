@@ -2040,9 +2040,10 @@ API，协议事实来自其网页 / 桌面客户端共用的私有后端，核�
 
 ### 16.1 凭据与导入
 
-凭证是**两个 JWT**：access token（约 3 小时）与 refresh token（约 30 天）。
-refresh token 是**一次性轮换**的——上游换发后旧的立即作废，所以刷新成功必须
-**先原子落盘再使用**（§16.2）。
+凭证（网页版）是**两个 JWT**：access token（约 3 小时）与 refresh token（约
+30 天）。安装版桌面客户端反过来**只有 access token**（约 30 天，没有 refresh），
+按「仅 access」账号使用。refresh token 是**一次性轮换**的——上游换发后旧的
+立即作废，所以刷新成功必须**先原子落盘再使用**（§16.2）。
 
 - uid 派生优先读 JWT 里的 `user_id` / `userId` / `uid` / `userID` / `sub`，
   前缀 `rc_`；拿不到才退回凭证哈希。**不能用 refresh token 哈希**：它每次
@@ -2050,10 +2051,15 @@ refresh token 是**一次性轮换**的——上游换发后旧的立即作废�
 - 面板「手工导入」接受裸 JWT、`Bearer` 前缀、整段 Cookie（里面的 `xhx_token`
   / `access_token` 会被抽出来），也支持 `{account: {...}}` 与扁平对象两种形状。
   导入阶段**不联网**，首次刷新 / 探活发生在 `refresh_account` 或第一次对话时。
-- **本机客户端一键导入**：只读 `%USERPROFILE%\.box-agent\config\auth.json`
-  （`BOX_AGENT_CONFIG_DIR` 可覆盖），兼容嵌套 `auth` / `tokens` 与 `token` /
-  `auth_token` 作为 access 别名；不回写客户端。`import_from_desktop` 因此
-  存在，「从本机导入」入口会出现。
+- **本机客户端一键导入**：优先只读
+  `%USERPROFILE%\.office-raccoon\agent\config\auth.json`（安装版 1.2.x），
+  兼容旧版 `%USERPROFILE%\.box-agent\config\auth.json`；
+  `RACCOON_DESKTOP_CONFIG_DIR` / `BOX_AGENT_CONFIG_DIR` 可覆盖。兼容嵌套
+  `auth` / `tokens` 与 `token` / `auth_token` 作为 access 别名；不回写客户端。
+  安装版只有 `access_token`（JWT 约 30 天）、没有 refresh，按「仅 access」
+  账号使用。设备号从 `%APPDATA%\office-raccoon\desktop-device-identity.json`
+  的 `clientDeviceId` 带出，桌面端请求的 `X-Client-Device-ID` 用它。
+  `import_from_desktop` 因此存在，「从本机导入」入口会出现。
 - 凭据明文只落盘（`data/platforms/raccoon/accounts/<uid>.json`，文件锁 +
   原子替换 + 0600），接口只回摘要与 `has_token` / `has_refresh_token`。
 - 请求头默认只带 `Content-Type` / `Accept` / `User-Agent`（Chrome 131
@@ -2098,8 +2104,9 @@ refresh token 是**一次性轮换**的——上游换发后旧的立即作废�
   只是正文一次性到达。
 - 非流式请求：先 v2、失败再 v1，不合成。
 - **未知模型**：上游会**静默回落默认模型并返回 200**。所以本地先按目录校验
-  （`_assert_known_model`），并在首帧比对上游回显的 `model`：不一致判
-  `model_fallback`（502），绝不把「默认模型的回答」当成用户请求的模型。
+  （`_ensure_known_model`：缓存为空 / 过期时先补拉一次在线目录，见 §16.4），
+  并在首帧比对上游回显的 `model`：不一致判 `model_fallback`（502），绝不把
+  「默认模型的回答」当成用户请求的模型。
 - 请求体归一（`chat_body`）：`reasoning_effort` 只做半套校验（垃圾值也可能
   200），默认剥离；控制思考用 `raccoon_thinking`；`verbose: true` 是官方
   客户端会带的字段；`max_tokens` 缺省补 16384（太小会得到「只有思考没有
@@ -2128,8 +2135,15 @@ refresh token 是**一次性轮换**的——上游换发后旧的立即作废�
   `constants.MEASURED_VISION` 为准，未测过才回退标签；只作展示参考，不用它
   决定是否接受图片。
 
-读不到目录时回退 `constants.DEFAULT_MODELS`（逐字段抄自一次真实响应）。
-目录缓存与刷退避走 `catalog_ttl` / `catalog_retry_ttl` / `catalog_timeout`。
+读不到目录时回退 `constants.DEFAULT_MODELS`（逐字段抄自一次真实响应，并包含
+安装版客户端的默认模型 `raccoon-090dd3`）。目录缓存与刷退避走 `catalog_ttl`
+/ `catalog_retry_ttl` / `catalog_timeout`。
+
+**冷启动模型校验**：本地校验按目录拒绝未知模型，但缓存为空时兜底目录只有
+少数固定模型。发送对话前若模型不在已知清单里，先按 `catalog_retry_ttl` 冷却
+地拉一次在线目录再判——否则客户端默认名（`raccoon-090dd3`）和目录里的新模型
+会被本地误判成「小浣熊没有模型」。拉不到目录才按缓存结论拒绝，不盲目放行
+未知模型（上游会静默回落默认模型）。
 
 ### 16.5 签到与积分
 
@@ -2140,14 +2154,22 @@ refresh token 是**一次性轮换**的——上游换发后旧的立即作废�
   `data.{available_points,daily_points,monthly_points,reward_points,topup_points}`
   （数字或字符串，统一转数值）。`credits()` 返回 `credits` / `remain` /
   `daily_points` / `monthly_points` 等，默认 60 秒缓存。
-- 明细 = `GET /api/web/points/v1/bills?paging.limit=&paging.offset=0`，列表在
-  `data.items[]`，字段 `bill_id/client_type/event_name/biz_type/points/created_at`。
-- **签到没有独立领取接口**：桌面客户端打开时读一次
-  `GET /api/web/office/v3/setting_info`，服务端就会把当天积分发下来；响应
-  `data.point_grant_popups` / `data.point_grant_toast` 是领取提示。所以
-  `checkin` 先触发发放、再查 `bills`，只汇总 `points > 0` 且 `created_at`
-  属于**北京时间当天**（01:30 前按前一天宽限）的条目。触发了提示才算「本次
-  发放」，积分早已在账上时按 `already` 处理，而不是失败。
+- 明细 = `GET /api/web/points/v1/bills?paging.limit=&paging.offset=0`（v2 是
+  `.../points/v2/bills`，字段相同），列表在 `data.items[]`，字段
+  `bill_id/client_type/event_name/biz_type/points/created_at`，发放条目另有
+  `grant_at` / `expire_at`；`type=income` 只看发放。签到与到期明细都用它。
+- **到期明细**：每日 `daily_grant` 300 分带 `expire_at`（`grant_at` + 168h
+  - 1s，即北京时间第 7 天 23:59:59）；登录奖励 / 新人礼包等 `reward_grant`
+  没有 `expire_at`，不过期。`daily_points` 是会过期那一池的剩余数，与发放总额的差值就是已消耗
+  部分；按最早到期先扣（FIFO）后得到每个到期时刻真正还能花的金额，写进
+  `credits()` 的 `expires` / `next_expire_at`。
+- **每日积分入口**：安装版 1.2.x 用
+  `POST /api/web/desktop/v1/login/points/grant`（响应 `data.{granted,popup}`）；
+  老版本没有该接口时自动退回 `GET /api/web/office/v3/setting_info`（响应
+  `data.point_grant_popups` / `data.point_grant_toast` 是提示）。`checkin` 先
+  领取、再查 `bills(type=income)`，只汇总 `points > 0` 且 `created_at`
+  属于**北京时间当天**（01:30 前按前一天宽限）的条目。领取提示 / `granted`
+  才算「本次发放」，积分早已在账上时按 `already` 处理，而不是失败。
 
 ### 16.6 账号调度
 

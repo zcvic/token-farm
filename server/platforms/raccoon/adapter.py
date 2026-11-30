@@ -324,6 +324,8 @@ class RaccoonAdapter(PlatformAdapter):
         account = {
             **old,
             'uid': uid,
+            'deviceId': _pick(raw, 'deviceId', 'device_id', 'clientDeviceId')
+            or str(old.get('deviceId') or ''),
             'token': access,
             'refreshToken': refresh,
             'expiredAt': store.iso_from_epoch(access_exp),
@@ -431,11 +433,11 @@ class RaccoonAdapter(PlatformAdapter):
 
     # ── 签到 / 余额 ───────────────────────────────────────
     async def checkin(self, account_id: str) -> dict:
-        """每日积分：触发桌面端发放，再按账单核对今天到账的正向积分。
+        """每日积分：领取桌面端发放，再按账单核对今天到账的正向积分。
 
-        上游**没有**独立领取接口：客户端打开时读一次
-        `GET /api/web/office/v3/setting_info`，服务端就会把当天积分发下来。
-        所以这里先触发、再查 `bills`，只汇总 `points > 0` 且属于今天
+        安装版客户端用 `POST /api/web/desktop/v1/login/points/grant` 领取；
+        老版本读 `GET /api/web/office/v3/setting_info` 触发（`client` 已做
+        降级）。领取后查 `bills(type=income)`，只汇总 `points > 0` 且属于今天
         （北京时间，01:30 宽限）的条目。
         """
         account = self._require(account_id)
@@ -447,12 +449,13 @@ class RaccoonAdapter(PlatformAdapter):
         grant = await client.claim_daily_grant(
             account, access, proxy=proxy, timeout=timeout)
         items = await client.bills(
-            access, limit=20, proxy=proxy, timeout=timeout)
+            access, limit=50, kind='income', proxy=proxy, timeout=timeout)
         reward = client.daily_reward(items)
-        granted = bool(grant.get('popups') or grant.get('toast'))
+        granted = bool(grant.get('granted') or grant.get('popups')
+                       or grant.get('toast'))
         ok = reward > 0
         # 上游在 00:00 会主动发放；用户点「签到」时积分可能已经在账上，
-        # 只有这次触发真的弹了领取提示才算「本次发放」。
+        # 只有本次领取接口回 `granted` / 弹了提示才算「本次发放」。
         already = ok and not granted
         message = (str(grant.get('toast') or '')
                    or ('今日已签到' if already else
@@ -522,7 +525,13 @@ class RaccoonAdapter(PlatformAdapter):
         return out
 
     async def credits(self, account_id: str) -> dict:
-        """积分余额快照（默认 60 秒缓存，`platforms.raccoon.credits_ttl`）。"""
+        """积分余额 + 到期明细快照（默认 60 秒缓存）。
+
+        余额来自 `points/v1/balance`；到期明细来自 `points/v1/bills?type=income`
+        的发放条目（`expire_at`）。`daily_points` 是会过期那一池的剩余数，
+        与账单发放总额的差值就是已消耗部分，按最早到期先扣（FIFO）后才是
+        每个到期时刻真正还能花的金额。
+        """
         account = self._require(account_id)
         uid = str(account.get('uid') or '')
         cached = self._credits.get(uid)
@@ -534,6 +543,16 @@ class RaccoonAdapter(PlatformAdapter):
         data = await client.balance(
             access, proxy=proxy,
             timeout=self._timeout('credits_timeout', C.BALANCE_TIMEOUT))
+        expiries: list[dict] = []
+        try:
+            items = await client.bills(
+                access, limit=100, kind='income', proxy=proxy,
+                timeout=self._timeout('credits_timeout', C.BILLS_TIMEOUT))
+            expiries = client.expire_packs(
+                items, remaining=data.get('daily_points'))
+        except PlatformError:
+            # 余额已经拿到；账单只是「有效期明细」，失败不能把整次查询打挂。
+            expiries = []
         out = {
             'uid': uid,
             'realm': store.REALM,
@@ -546,9 +565,9 @@ class RaccoonAdapter(PlatformAdapter):
             'monthly_points': data.get('monthly_points'),
             'reward_points': data.get('reward_points'),
             'topup_points': data.get('topup_points'),
-            'expires': [],
-            'next_expire_at': None,
-            'source': 'points/v1/balance',
+            'expires': expiries,
+            'next_expire_at': expiries[0]['expire_at'] if expiries else None,
+            'source': 'points/v1/balance+bills',
         }
         self._credits[uid] = (
             time.time() + runtime_settings.credits_ttl(self.name), out)
@@ -842,6 +861,29 @@ class RaccoonAdapter(PlatformAdapter):
             raise PlatformError(f'小浣熊没有模型 {text}', status=400,
                                 code='model_not_found')
 
+    async def _ensure_known_model(self, model: str) -> None:
+        """校验模型；目录还没拉过 / 已过期时先补拉一次。
+
+        `_assert_known_model` 只看本地缓存与内置兜底。冷启动时缓存为空，兜底
+        里只有几个固定模型，用户按客户端默认名（`raccoon-090dd3`）或目录里的
+        新模型调用会被本地判死——上游其实完全可用。这里在拒绝之前按
+        `catalog_retry_ttl` 冷却地拉一次在线目录，拉到了再判；拉不到才按原
+        逻辑报错（不盲目放过未知模型，避免上游静默回落）。
+        """
+        try:
+            self._assert_known_model(model)
+            return
+        except PlatformError:
+            pass
+        if not self._implicit_live_allowed():
+            self._assert_known_model(model)
+            return
+        try:
+            await self.list_models()
+        except Exception:  # noqa: BLE001 —— 目录失败时仍按缓存结论报错
+            pass
+        self._assert_known_model(model)
+
     async def _chat_accounts(self, model: str, body: dict) -> PlatformChat:
         wrapper_model = f'{self.model_prefix}{model}'
         runtime = runtime_settings.load(self.name)
@@ -849,7 +891,7 @@ class RaccoonAdapter(PlatformAdapter):
         if affinity:
             self._affinity.set_ttl(runtime['session_affinity_ttl'])
 
-        self._assert_known_model(model)
+        await self._ensure_known_model(model)
         candidates = self._candidates(affinity)
         if not candidates:
             raise PlatformError(

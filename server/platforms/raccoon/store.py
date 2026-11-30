@@ -152,8 +152,16 @@ def device_id_for(account: dict) -> str:
     """稳定派生客户端设备号（≤64 字符）。
 
     上游部分桌面接口会校验 `X-Client-Device-ID`。同一账号必须稳定，否则每次
-    请求都像一台新设备，容易触发设备风控。
+    请求都像一台新设备，容易触发设备风控。从本机客户端导入时优先用客户端
+    自己的 `clientDeviceId`（`desktop-device-identity.json`），其它情况按账号
+    稳定派生。
     """
+    stored = str(account.get('deviceId') or account.get('device_id')
+                 or '').strip()
+    if stored:
+        cleaned = re.sub(r'[^0-9A-Za-z._:-]', '', stored)[:64]
+        if cleaned:
+            return cleaned
     seed = str(account.get('uid') or account.get('token')
                or account.get('refreshToken') or 'raccoon')
     return 'rc-' + hashlib.sha256(seed.encode('utf-8')).hexdigest()[:48]

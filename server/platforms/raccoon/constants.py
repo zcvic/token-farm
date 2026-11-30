@@ -7,9 +7,10 @@
     刷新接口**同时轮换**两者，且 refresh 是**单次使用**的；
   · LLM 网关 `GET /api/web/llm/v2/model_catalog` 与
     `POST /api/web/llm/v2/chat/completions`，OpenAI Chat Completions 形状；
-  · 积分接口 `GET /api/web/points/v1/balance`，账单 `GET .../bills`；
-  · 每日积分没有独立领取接口，桌面端读一次
-    `GET /api/web/office/v3/setting_info` 就会触发发放。
+  · 积分接口 `GET /api/web/points/v1/balance`，账单 `GET .../bills`
+    （`type=income` 只看发放；发放条目带 `expire_at`，每日 300 分 7 天有效）；
+  · 每日积分由桌面端 `POST /api/web/desktop/v1/login/points/grant` 领取，
+    旧版读 `GET /api/web/office/v3/setting_info` 也会触发发放。
 
 这里只放地址、稳定常量与离线兜底；协议解析在 `client.py`，账号存储策略在
 `store.py`，选号 / 冷却在 `adapter.py`。
@@ -22,7 +23,9 @@ LLM_V2 = f'{ORIGIN}/api/web/llm/v2'
 LLM_V1 = f'{ORIGIN}/api/web/llm/v1'
 AUTH_BASE = f'{ORIGIN}/api/web/auth/v1'
 POINTS_BASE = f'{ORIGIN}/api/web/points/v1'
+POINTS_V2_BASE = f'{ORIGIN}/api/web/points/v2'
 OFFICE_BASE = f'{ORIGIN}/api/web/office/v3'
+DESKTOP_BASE = f'{ORIGIN}/api/web/desktop/v1'
 
 CATALOG_PATH = '/model_catalog'
 CHAT_PATH = '/chat/completions'
@@ -31,6 +34,8 @@ ENTITLEMENT_PATH = '/entitlement_info'
 BALANCE_PATH = '/balance'
 BILLS_PATH = '/bills'
 SETTING_INFO_PATH = '/setting_info'
+#: 桌面端登录时领取每日积分（1.2.x 客户端的真实入口）。
+GRANT_PATH = '/login/points/grant'
 
 # 浏览器的 UA 是上游风控的判据之一：非浏览器 / 非官方客户端更容易被
 # 200108 拦。这里用 Windows Chrome 的常见值，与参考实现一致。
@@ -38,9 +43,13 @@ USER_AGENT = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
               'AppleWebKit/537.36 (KHTML, like Gecko) '
               'Chrome/131.0.0.0 Safari/537.36')
 
-# 桌面端接口（每日积分触发等）会校验客户端头。
+# 桌面端接口（每日积分触发等）会校验客户端头。安装版 1.2.6 的领取接口按
+# UA 归一出 `desktop-windows`，版本号直接透传 `v1.2.6`；`X-Client-Device-ID`
+# 优先用客户端自己的 `clientDeviceId`（见 desktop.read_device_id）。
 CLIENT_PLATFORM = 'desktop-windows'
-CLIENT_VERSION = 'v1.0.0'
+CLIENT_VERSION = 'v1.2.6'
+# 日志 / host_client_info 里的完整平台标识，仅作记录。
+CLIENT_HOST_PLATFORM = 'desktop-windows-x64'
 RACCOON_LANGUAGE = 'zh'
 
 # ── 令牌寿命（上游不给到期时间时兜底）──────────────────────
@@ -78,6 +87,13 @@ RISK_CONTROL_COOLDOWN = 25 * 60
 # ── 模型目录（离线兜底）────────────────────────────────────
 # 2026-09 真机可见模型；新部署在第一次成功拉目录后会被线上目录覆盖。
 DEFAULT_MODELS: list[dict] = [
+    # 安装版客户端 `config.yaml` 里的默认模型（Raccoon-Work）。目录接口不可用时
+    # 至少要能按客户端默认名调用，不能一上来就判「没有模型」。
+    {'id': 'raccoon-090dd3', 'name': 'Raccoon-Work',
+     'context_length': 1000000, 'max_tokens': 100000,
+     'tags': ['general', 'office', 'code', 'vision', 'debug', 'analysis',
+              'html', 'reasoning', 'auto'],
+     'visible': True, 'reasoning': True, 'free': False},
     {'id': 'sn-sensenova-6-8-flash-lite',
      'name': 'SenseNova-6.8-Flash-Lite', 'context_length': 256000,
      'max_tokens': 63999, 'tags': ['general', 'chat', 'vision'],

@@ -24,8 +24,10 @@
 #
 #      上游与鉴权：
 #        · 目标站点 https://xiaohuanxiong.com（网页 / 桌面客户端共用后端）。
-#        · 鉴权头 `Authorization: Bearer <access_token>`；access 是 JWT，
+#        · 鉴权头 `Authorization: Bearer <access_token>`；网页 access 是 JWT，
 #          约 3 小时；refresh 也是 JWT，约 30 天。
+#        · 安装版桌面客户端（1.2.x）`auth.json` 里的 access token 实测 **30 天**
+#          且**没有 refresh token**：按「仅 access」账号使用，到期后重新导入。
 #        · 常用头：Content-Type、Accept、User-Agent（Chrome 131 Windows）、
 #          X-Org-Code（个人版空串）、X-Raccoon-Language: zh。
 #          桌面端接口（每日积分触发）另要 X-Client-Platform /
@@ -98,28 +100,46 @@
 #        · 余额：GET /api/web/points/v1/balance
 #            data.{available_points,daily_points,monthly_points,
 #                  reward_points,topup_points}（数字或字符串）。
+#            `daily_points` 是「会过期那一池」的剩余数。
 #          → client.balance、adapter.credits
 #        · 账单：GET /api/web/points/v1/bills?paging.limit=&paging.offset=0
+#            （v2 是 .../points/v2/bills，两者字段相同）
 #            列表在 data.items[]；字段 bill_id/client_type/event_name/
-#            biz_type/points/created_at。
-#          → client.bills
-#        · 每日积分没有独立领取接口：桌面端打开时读一次
+#            biz_type/points/created_at，发放条目另有 grant_at / expire_at。
+#            `type=income` 只返回发放、`expense` 只返回消耗。
+#          → client.bills(kind=...)
+#        · 到期：`daily_grant`（每日 300 分）带 expire_at，为 grant_at +
+#            168h - 1s（北京时间第 7 天 23:59:59，grant_at 为当天 00:00:00）；
+#            `reward_grant`（登录奖励 / 新人礼包）没有
+#            expire_at，不过期。`daily_points` 与发放总额的差值就是已消耗部分，
+#            按最早到期先扣（FIFO）后得到每个到期时刻真正还能花的金额。
+#          → client.expire_packs、adapter.credits 的 expires / next_expire_at
+#        · 每日积分入口（安装版 1.2.x）：
+#            POST /api/web/desktop/v1/login/points/grant
+#          响应 data.{granted,popup}。老版本没有该接口（400/404）时退回
 #            GET /api/web/office/v3/setting_info
-#          服务端就会发放；响应 data.point_grant_popups /
+#          服务端同样会发放，响应 data.point_grant_popups /
 #          data.point_grant_toast 是提示。
-#          → client.claim_daily_grant
-#        · 签到判定：先触发发放，再查 bills；只汇总 points > 0 且
+#          → client.claim_daily_grant（自动降级）
+#        · 签到判定：先领取，再查 bills(type=income)；只汇总 points > 0 且
 #          created_at 属于北京时间当天（01:30 前按前一天宽限）的条目。
 #          → client.bill_is_today / daily_reward、adapter.checkin
 #        · 计费口径：每笔请求扣 1 积分（与 token 无关）；每日 00:00 发 300 分
 #          （7 天有效）。
 #
 #      账号导入：
-#        · 桌面客户端登录态：%USERPROFILE%\.box-agent\config\auth.json
-#          （BOX_AGENT_CONFIG_DIR 可覆盖），字段 access_token / refresh_token /
-#          office_identity / office_org_name / office_org_role；也兼容
-#          token / auth_token 作为 access 别名。
-#          → desktop.read_accounts、adapter.import_from_desktop
+#        · 桌面客户端登录态（安装版 1.2.x）：
+#            %USERPROFILE%\.office-raccoon\agent\config\auth.json
+#          旧版 / 独立运行时：
+#            %USERPROFILE%\.box-agent\config\auth.json
+#          `RACCOON_DESKTOP_CONFIG_DIR`（新）/ `BOX_AGENT_CONFIG_DIR`（旧）可
+#          覆盖；字段 access_token / refresh_token / office_identity /
+#          office_org_name / office_org_role；也兼容 token / auth_token 作为
+#          access 别名。安装版只有 access_token，没有 refresh_token。
+#        · 设备号：%APPDATA%\office-raccoon\desktop-device-identity.json
+#          的 `clientDeviceId`；导入时一并带出，桌面端接口的
+#          `X-Client-Device-ID` 用它，而不是派生值。
+#          → desktop.read_accounts / read_device_id、store.device_id_for
 #        · 手工导入支持裸 JWT、Bearer 前缀、整段 Cookie 里的 xhx_token /
 #          access_token。导入不联网，首次刷新 / 探活在 refresh_account 或第一次
 #          对话时发生。
@@ -150,6 +170,37 @@
 #        · 不做设备绑定自愈：重复 bind 会永久锁死，风险高于收益；需要时由用户
 #          在网页重新登录。
 #        · 不按目录的 vision 标签决定是否接受图片（标签实测两个方向都错过）。
+#
+# ---- 2026-11 真机核对（桌面客户端 1.2.6，@raccoonoffice-desktop）
+#      安装包：D:\Program Files\@raccoonoffice-desktop（Electron，app.asar）。
+#      用户目录：%USERPROFILE%\.office-raccoon\（agent/config、logs、workspace）。
+#
+#      客户端指纹：
+#        · host_client_info: name=@raccoon/office-desktop、
+#          platform=desktop-windows-x64、version=v1.2.6、channel=official；
+#          clientInfo.version=1.2.6。
+#        · 领取接口按 UA 归一 `X-Client-Platform=desktop-windows`，版本头
+#          `X-Client-Version=v1.2.6`；普通对话不需要客户端头。
+#          → constants.CLIENT_PLATFORM / CLIENT_VERSION
+#
+#      模型：
+#        · 客户端 config.yaml：api_base=https://xiaohuanxiong.com/api/web/llm/v2，
+#          model=raccoon-090dd3，context=1,000,000，max output=100,000。
+#        · 目录默认模型 raccoon-090dd3（Raccoon-Work，visible=false）、
+#          raccoon-19b265 / 405a1c 等；`visible=false` 仍可调用。
+#        · **冷启动缓存为空时不能把真实模型判死**：raccoon-090dd3 与
+#          sn-qwen4-max 都实测可调用（非流式/流式均 200）。校验前若本地目录
+#          为空或过期，先按 catalog_retry_ttl 冷却地拉一次在线目录再判。
+#          → adapter._ensure_known_model、constants.DEFAULT_MODELS
+#
+#      积分真机样本（2026-11-30）：
+#        · balance: available_points=6900、daily_points=900、
+#          reward_points=6000、monthly/topup=0。
+#        · bills: daily_grant +300 grant_at=当天 00:00:00+08:00，expire_at =
+#          grant_at + 168h - 1s（第 7 天 23:59:59+08:00）；
+#          reward_grant +3000（登录奖励/新人礼包）无 expire_at；
+#          desktop -1（每请求扣 1 分）。
+#        · `type=income` 在 v1 / v2 都生效；v2 另有 has_more / next_cursor。
 #
 # ---- 同类实现（阅读用，不引入代码）----
 #   · 官方网页 / 桌面客户端的 /api/web/llm/v2 与 /api/web/points/v1 是协议

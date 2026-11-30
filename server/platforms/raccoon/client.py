@@ -31,8 +31,8 @@ __all__ = [
     'refresh', 'probe', 'parse_catalog', 'fetch_catalog',
     'chat_body', 'chat', 'open_chat', 'iter_chunks', 'synthesize_stream',
     'sse_to_completion', 'balance', 'entitlement', 'bills',
-    'claim_daily_grant', 'daily_reward', 'bill_is_today', 'beijing_date',
-    'is_risk_control', 'is_stream_unavailable',
+    'claim_daily_grant', 'daily_reward', 'expire_packs', 'bill_is_today',
+    'beijing_date', 'is_risk_control', 'is_stream_unavailable',
 ]
 
 _BEIJING = timezone(timedelta(hours=8))
@@ -789,11 +789,55 @@ async def entitlement(token: str, *, proxy: str | None = None,
 async def claim_daily_grant(account: dict, token: str, *,
                             proxy: str | None = None,
                             timeout: float = C.BALANCE_TIMEOUT) -> dict:
-    """读一次桌面端 `setting_info`，触发每日积分发放。
+    """领取每日积分（桌面端）。
 
-    上游没有独立的「领取」接口：桌面客户端打开时读这个接口，服务端就会把
-    当天的积分发下来。返回 `popups` / `toast` 原样，供界面提示。
+    安装版 1.2.x 用 `POST /api/web/desktop/v1/login/points/grant`，响应
+    `data.{granted,popup}`；老版本 / 其它渠道没有这个接口时，退回读一次
+    `GET /api/web/office/v3/setting_info` 触发发放（响应
+    `data.point_grant_popups` / `data.point_grant_toast`）。
+
+    返回统一形状 `{ok, granted, popups, toast, source}`：`granted` 表示**本次
+    调用**真的发了分（已发过是 false），`popups` 只作界面提示。
     """
+    try:
+        response = await _request(
+            'POST', C.DESKTOP_BASE + C.GRANT_PATH, token=token,
+            headers=_headers(account, token, desktop=True),
+            proxy=proxy, timeout=timeout)
+    except httpx.HTTPError as exc:
+        raise _network_error(exc) from exc
+    payload = _json(response)
+    error = classify(response.status_code, payload, '领取小浣熊每日积分失败')
+    if error is not None:
+        # 鉴权 / 限流 / 上游故障必须如实上报；只有「接口不存在 / 参数不认」
+        # 这类老版本差异才值得退回 setting_info。
+        if error.status >= 500 or error.status in (401, 402, 403, 429):
+            raise error
+        return await _grant_via_setting_info(
+            account, token, proxy=proxy, timeout=timeout)
+    body = payload if isinstance(payload, dict) else {}
+    data = body.get('data') if isinstance(body.get('data'), dict) else {}
+    popup = data.get('popup')
+    if isinstance(popup, dict):
+        popups = [popup] if popup else []
+    elif isinstance(popup, list):
+        popups = [item for item in popup if isinstance(item, dict)]
+    else:
+        popups = []
+    return {
+        'ok': True,
+        'granted': bool(data.get('granted')),
+        'popups': popups,
+        'toast': data.get('point_grant_toast') or (
+            popup.get('toast') if isinstance(popup, dict) else None),
+        'source': 'desktop/grant',
+    }
+
+
+async def _grant_via_setting_info(account: dict, token: str, *,
+                                  proxy: str | None = None,
+                                  timeout: float = C.BALANCE_TIMEOUT) -> dict:
+    """旧版入口：读 `setting_info` 让服务端发放当天积分。"""
     try:
         response = await _request(
             'GET', C.OFFICE_BASE + C.SETTING_INFO_PATH, token=token,
@@ -807,19 +851,33 @@ async def claim_daily_grant(account: dict, token: str, *,
         raise error
     body = payload if isinstance(payload, dict) else {}
     data = body.get('data') if isinstance(body.get('data'), dict) else {}
+    popups = data.get('point_grant_popups')
+    popups = [item for item in popups if isinstance(item, dict)] \
+        if isinstance(popups, list) else []
+    toast = data.get('point_grant_toast')
     return {
         'ok': True,
-        'popups': data.get('point_grant_popups') or [],
-        'toast': data.get('point_grant_toast'),
+        'granted': bool(popups or toast),
+        'popups': popups,
+        'toast': toast,
+        'source': 'office/setting_info',
     }
 
 
-async def bills(token: str, *, limit: int = 20, proxy: str | None = None,
+async def bills(token: str, *, limit: int = 20, kind: str = 'all',
+                proxy: str | None = None,
                 timeout: float = C.BILLS_TIMEOUT) -> list[dict]:
-    """积分账单列表（`data.items[]`）。"""
+    """积分账单列表（`data.items[]`）。
+
+    `kind` 对应上游 `type`：`all` / `income`（只看发放） / `expense`。签到与
+    到期明细只看发放，用 `income` 可以避免大量消耗记录把发放条目挤出第一页。
+    """
     limit = max(1, min(100, int(limit or 20)))
+    kind = str(kind or 'all').strip()
+    if kind not in ('all', 'income', 'expense'):
+        kind = 'all'
     url = (f'{C.POINTS_BASE}{C.BILLS_PATH}'
-           f'?paging.limit={limit}&paging.offset=0')
+           f'?paging.limit={limit}&paging.offset=0&type={kind}')
     try:
         response = await _request(
             'GET', url, token=token, headers=_headers({}, token),
@@ -897,3 +955,62 @@ def daily_reward(items: list[dict], now: float | None = None) -> int:
     """当天正向积分之和（只算 `points > 0` 的条目）。"""
     return sum(_point(item.get('points')) for item in items
                if bill_is_today(item, now) and _point(item.get('points')) > 0)
+
+
+def expire_packs(items: list[dict], *, remaining: object = None,
+                 now: float | None = None) -> list[dict]:
+    """把发放账单折算成「还能花、且有到期日」的积分包（FIFO 消耗）。
+
+    上游口径（真机核对）：每日 `daily_grant` 300 分，`expire_at` 为发放后第
+    7 天 23:59:59（北京时间）；登录奖励 / 新人礼包等 `reward_grant` 没有
+    `expire_at`，不过期。余额接口的 `daily_points` 才是「会过期那一池」的
+    剩余数，账单里的 `points` 是发放总额，两者之差就是已经消耗掉的部分。
+
+    消费按最早到期先扣（FIFO）：把差值从最旧的包开始减掉，剩下的才是每个
+    到期时刻真正还能花的金额。`remaining` 缺省（拿不到余额）时不做扣减，
+    原样返回发放条目——宁可少扣，也不要把不存在的包编出来。
+
+    返回 `[{amount, expire_at, label}]`，按 `expire_at` 升序；已到期 / 零额
+    的包直接丢弃（前端也只画未到期且有余额的包）。
+    """
+    current = time.time() if now is None else float(now)
+    packs: list[dict] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        amount = _point(item.get('points'))
+        if amount <= 0:
+            continue
+        expire_at = parse_bill_time(item.get('expire_at'))
+        if expire_at <= current:
+            continue
+        packs.append({
+            'amount': amount,
+            'expire_at': int(expire_at),
+            'label': str(item.get('event_name') or item.get('biz_type')
+                         or '积分')[:120],
+        })
+    packs.sort(key=lambda pack: pack['expire_at'])
+
+    try:
+        pool = (None if remaining in (None, '')
+                else int(float(remaining)))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        pool = None
+    if pool is not None and pool <= 0:
+        return []
+    total = sum(pack['amount'] for pack in packs)
+    if pool is None or total <= pool:
+        return packs
+
+    consume = total - pool
+    out: list[dict] = []
+    for pack in packs:
+        if consume <= 0:
+            out.append(pack)
+        elif consume >= pack['amount']:
+            consume -= pack['amount']
+        else:
+            out.append({**pack, 'amount': pack['amount'] - consume})
+            consume = 0
+    return out
