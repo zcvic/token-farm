@@ -811,7 +811,21 @@ export interface ComboLogsResponse {
   total: number;
   /** 最近 N 条，按时间倒序 */
   items: RequestLog[];
+  /** 筛选下拉的候选成员：这个组合在时间范围内落过的成员（不受其余筛选影响） */
+  members: string[];
   summary: ComboLogSummary;
+}
+
+/** 组合日志的查询参数；列表、导出与「成员下拉」共用同一套口径。 */
+export interface ComboLogQuery {
+  days?: number;
+  limit?: number;
+  /** 实际成员（`mapped_model`）精确匹配；'all' / 空 = 全部 */
+  member?: string;
+  /** 'ok' | 'error'；'all' / 空 = 全部 */
+  status?: string;
+  /** 密钥 id；'all' / 空 = 全部 */
+  key_id?: string;
 }
 
 export interface UsagePoint {

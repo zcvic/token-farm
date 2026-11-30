@@ -11,10 +11,13 @@
  * 时间、成员、密钥、账号、渠道、状态、首帧 / 首字 / 总耗时、输入输出 Token、
  * 积分与费用；点开一行还能看到 IP、请求 ID、UA 与缓存三段——这几项排查时才
  * 需要，常驻会把表格撑得没法看。
+ *
+ * 筛选（成员 / 状态 / 密钥）全部走后端，且与汇总、CSV 导出共用同一组条件：
+ * 只在屏幕上过滤会让「成功率」和导出的数据与看到的列表对不上。
  */
 
-import {Fragment, useCallback, useEffect, useState} from 'react';
-import {ChevronRight, Download, RefreshCw, ScrollText} from 'lucide-react';
+import {Fragment, useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {ChevronRight, Download, RefreshCw, RotateCcw, ScrollText} from 'lucide-react';
 
 import {
   Dialog,
@@ -44,7 +47,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
-import {errText, logApi} from '@/lib/api';
+import {errText, keyApi, logApi} from '@/lib/api';
 import {
   cacheHitPct,
   fmtCredit,
@@ -55,10 +58,13 @@ import {
 } from '@/lib/format';
 import {useT} from '@/lib/i18n/provider';
 import {notify} from '@/lib/toast';
-import type {ComboLogsResponse, RequestLog} from '@/lib/types';
+import type {ApiKey, ComboLogQuery, ComboLogsResponse, RequestLog} from '@/lib/types';
 
 /** 一次最多展示多少条。汇总由后端按整段时间算，不受这个上限影响。 */
 const LOG_LIMIT = 100;
+
+/** 默认时间范围（天）。「重置筛选」要把天数改回这个值。 */
+const DEFAULT_DAYS = '7';
 
 export function ComboLogsDialog({
   name,
@@ -70,11 +76,39 @@ export function ComboLogsDialog({
   onOpenChange: (open: boolean) => void;
 }) {
   const t = useT();
-  const [days, setDays] = useState('7');
+  const [days, setDays] = useState(DEFAULT_DAYS);
+  const [member, setMember] = useState('all');
+  const [status, setStatus] = useState('all');
+  const [keyId, setKeyId] = useState('all');
+  /** 成员下拉的候选：后端的 `members`，与当前筛选无关，切筛选时不会消失。 */
+  const [members, setMembers] = useState<string[]>([]);
+  const [keys, setKeys] = useState<ApiKey[]>([]);
   const [data, setData] = useState<ComboLogsResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [error, setError] = useState('');
+
+  // 换一个组合就把筛选清掉：成员 / 密钥都是「这个组合的」，带过去只会查到空表。
+  // 用渲染期纠正（与日志页切版本同一写法），避免先按旧筛选打一次请求。
+  const lastCombo = useRef(name);
+  if (lastCombo.current !== name) {
+    lastCombo.current = name;
+    if (member !== 'all') setMember('all');
+    if (status !== 'all') setStatus('all');
+    if (keyId !== 'all') setKeyId('all');
+    if (members.length) setMembers([]);
+  }
+
+  /**
+   * 组合日志的查询参数。列表、导出、刷新共用这一份：三处各拼一次迟早会漂移
+   * （例如导出漏掉成员筛选，用户以为导的是屏幕上的那些）。
+   */
+  const query = useMemo<ComboLogQuery>(() => ({
+    days: Number(days) || 7,
+    member: member === 'all' ? undefined : member,
+    status: status === 'all' ? undefined : status,
+    key_id: keyId === 'all' ? undefined : keyId,
+  }), [days, member, status, keyId]);
 
   const load = useCallback(async () => {
     if (!name) return;
@@ -84,7 +118,10 @@ export function ComboLogsDialog({
     // 汇总却还是上一次的，短暂显示一组不属于当前组合的数字。
     setData(null);
     try {
-      setData(await logApi.comboLogs(name, {days: Number(days) || 7, limit: LOG_LIMIT}));
+      const out = await logApi.comboLogs(name, {...query, limit: LOG_LIMIT});
+      setData(out);
+      // 成员下拉始终按「这个组合 + 时间范围」给，不随成员 / 状态 / 密钥筛选收窄。
+      setMembers(out.members ?? []);
     } catch (e) {
       // 读失败就清空：对着上一次的旧数据看「成功率」比空着更误导。
       setData(null);
@@ -92,12 +129,33 @@ export function ComboLogsDialog({
     } finally {
       setLoading(false);
     }
-  }, [name, days]);
+  }, [name, query]);
+
+  // 密钥下拉只喂筛选，跟翻页 / 时间范围无关：开关弹窗时取一次即可。
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    keyApi.list()
+      .then((list) => { if (!cancelled) setKeys(list); })
+      .catch(() => { /* 取不到就只剩「全部密钥」，不影响日志本身 */ });
+    return () => { cancelled = true; };
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
     void load();
   }, [open, load]);
+
+  /** 有没有筛选项不是默认值（决定「重置」按钮能不能点）。 */
+  const isFiltered = days !== DEFAULT_DAYS
+    || member !== 'all' || status !== 'all' || keyId !== 'all';
+
+  function resetFilters() {
+    setDays(DEFAULT_DAYS);
+    setMember('all');
+    setStatus('all');
+    setKeyId('all');
+  }
 
   /**
    * 导出当前时间范围的**全部**记录（不受列表 100 条限制）。
@@ -109,7 +167,7 @@ export function ComboLogsDialog({
     if (!name || exporting) return;
     setExporting(true);
     try {
-      const out = await logApi.comboLogsExport(name, {days: Number(days) || 7});
+      const out = await logApi.comboLogsExport(name, query);
       const url = URL.createObjectURL(out.blob);
       const link = document.createElement('a');
       link.href = url;
@@ -128,11 +186,16 @@ export function ComboLogsDialog({
     } finally {
       setExporting(false);
     }
-  }, [name, days, exporting, t]);
+  }, [name, query, exporting, t]);
 
   const comboId = `combo/${name}`;
   const items = data?.items ?? [];
   const summary = data?.summary;
+  // 选中的成员如果在新时间范围里已经没出现，仍保留在选项里让下拉显示得出来。
+  const memberOptions = member === 'all' || members.includes(member)
+    ? members
+    : [member, ...members];
+  const hasQueryFilter = member !== 'all' || status !== 'all' || keyId !== 'all';
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -149,12 +212,12 @@ export function ComboLogsDialog({
 
         <DialogBody className="max-h-[min(680px,calc(100dvh-12rem))]">
           <div className="space-y-3 px-6 pb-4">
-            <div className="flex flex-wrap items-end justify-between gap-2">
-              <div className="flex items-end gap-2">
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-end gap-2">
                 <Select value={days} onValueChange={setDays}>
                   <SelectTrigger
                     size="sm"
-                    className="w-[150px] bg-background"
+                    className="w-[130px] bg-background"
                     aria-label={t('logs.filterRange')}
                   >
                     <SelectValue />
@@ -165,26 +228,83 @@ export function ComboLogsDialog({
                     <SelectItem value="30">{t('stats.last30')}</SelectItem>
                   </SelectContent>
                 </Select>
+                {/* 成员筛选：组合最常见的排查就是「这几个失败都落在谁身上」。 */}
+                <Select value={member} onValueChange={setMember}>
+                  <SelectTrigger
+                    size="sm"
+                    className="w-[170px] bg-background"
+                    aria-label={t('combos.logColMember')}
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">{t('combos.logAllMembers')}</SelectItem>
+                    {memberOptions.map((m) => (
+                      <SelectItem key={m} value={m}>{m}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <Select value={status} onValueChange={setStatus}>
+                  <SelectTrigger
+                    size="sm"
+                    className="w-[120px] bg-background"
+                    aria-label={t('accounts.colStatus')}
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">{t('common.all')}</SelectItem>
+                    <SelectItem value="ok">{t('common.success')}</SelectItem>
+                    <SelectItem value="error">{t('common.failure')}</SelectItem>
+                  </SelectContent>
+                </Select>
+                <Select value={keyId} onValueChange={setKeyId}>
+                  <SelectTrigger
+                    size="sm"
+                    className="w-[160px] bg-background"
+                    aria-label={t('logs.filterKey')}
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">{t('logs.allKeys')}</SelectItem>
+                    {keys.map((k) => (
+                      <SelectItem key={k.id} value={String(k.id)}>{k.name}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
                 <Button
-                  variant="outline"
+                  variant="ghost"
                   size="sm"
                   className="rounded-full"
-                  disabled={loading}
-                  onClick={() => void load()}
+                  disabled={!isFiltered}
+                  onClick={resetFilters}
                 >
-                  <RefreshCw className={loading ? 'animate-spin' : undefined} />
-                  {t('common.refresh')}
+                  <RotateCcw />
+                  {t('logs.reset')}
                 </Button>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="rounded-full"
-                  disabled={loading || exporting || !summary || summary.total <= 0}
-                  onClick={() => void exportLogs()}
-                >
-                  <Download className={exporting ? 'animate-pulse' : undefined} />
-                  {t('combos.logExport')}
-                </Button>
+                <div className="ml-auto flex items-end gap-2">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="rounded-full"
+                    disabled={loading}
+                    onClick={() => void load()}
+                  >
+                    <RefreshCw className={loading ? 'animate-spin' : undefined} />
+                    {t('common.refresh')}
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="rounded-full"
+                    disabled={loading || exporting || !summary || summary.total <= 0}
+                    onClick={() => void exportLogs()}
+                  >
+                    <Download className={exporting ? 'animate-pulse' : undefined} />
+                    {t('combos.logExport')}
+                  </Button>
+                </div>
               </div>
               {summary && (
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-muted-foreground">
@@ -281,7 +401,9 @@ export function ComboLogsDialog({
                 {!items.length && (
                   <EmptyState
                     icon={ScrollText}
-                    title={t('combos.logEmpty')}
+                    title={hasQueryFilter
+                      ? t('combos.logEmptyFiltered')
+                      : t('combos.logEmpty')}
                     className="flex flex-col items-center justify-center px-4 py-10 text-center"
                   />
                 )}

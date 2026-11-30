@@ -35,12 +35,23 @@ def _combo_model(name: object) -> str:
     return f'combo/{str(name or "").strip()}'
 
 
-def _combo_where(name: object, days: int | None) -> tuple[str, list[object]]:
-    """组合日志的 WHERE 子句（入口名等值 + 可选时间范围）。
+def _combo_where(
+    name: object,
+    days: int | None,
+    member: str | None = None,
+    status: str | None = None,
+    key_id: str | None = None,
+) -> tuple[str, list[object]]:
+    """组合日志的 WHERE 子句（入口名等值 + 可选时间范围 / 成员 / 状态 / 密钥）。
 
     日志页的 `model` 筛选用的是 LIKE（`combo/fast` 会连带 `combo/fast2`），
     而组合卡片要看的永远是「这一个组合」，所以这里必须是等值查询。抽成函数
     是为了 JSON 列表与 CSV 导出不会各写一份、慢慢漂移。
+
+    成员筛选同样是**等值**：`mapped_model` 是这次实际落到的 `platform/model`，
+    模糊匹配会把 `trae/x` 与 `trae/x2` 混在一起，用户按成员排查就没了意义。
+    成员全失败的行 `mapped_model` 会回填成组合入口名本身，不属于任何成员，
+    所以不会被成员筛选带出来——要看这类请求用「状态 = 失败」。
     """
     where = ['l.model = ?']
     args: list[object] = [_combo_model(name)]
@@ -49,7 +60,41 @@ def _combo_where(name: object, days: int | None) -> tuple[str, list[object]]:
         d = min(3650, max(1, int(days)))
         where.append('l.ts >= ?')
         args.append(int(time.time()) - d * 86400)
+    m = str(member or '').strip()
+    if m and m != 'all':
+        where.append('l.mapped_model = ?')
+        args.append(m[:200])
+    if status == 'ok':
+        where.append('l.status >= 200 AND l.status < 300')
+    elif status == 'error':
+        where.append('(l.status < 200 OR l.status >= 300)')
+    if key_id and str(key_id) != 'all':
+        # 与日志页同一处理：非数字会 int() 抛错 → 500，这里显式拦成 400。
+        try:
+            kid = int(key_id)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail='key_id 必须是数字或 all') from None
+        where.append('l.key_id = ?')
+        args.append(kid)
     return 'WHERE ' + ' AND '.join(where), args
+
+
+def _combo_members(name: object, days: int | None) -> list[str]:
+    """这个组合在时间范围内实际落过的成员（按调用次数从多到少）。
+
+    只用于筛选下拉。它**不加成员 / 状态 / 密钥筛选**：否则选完「失败」之后，
+    下拉里只剩失败过的成员，用户没法直接切回别的成员看。成员全失败的行
+    `mapped_model` 是组合名本身，不是成员，这里排除。
+    """
+    clause, args = _combo_where(name, days)
+    rows = db.query(
+        f'SELECT l.mapped_model AS member, COUNT(*) AS calls '
+        f'FROM request_logs l {clause} '
+        f'AND l.mapped_model IS NOT NULL AND l.mapped_model <> ? '
+        f'GROUP BY l.mapped_model ORDER BY calls DESC, member ASC',
+        (*args, _combo_model(name)),
+    )
+    return [r['member'] for r in rows]
 
 
 def _csv_cell(value: object) -> object:
@@ -234,6 +279,9 @@ def combo_logs(
     name: str,
     days: int = 7,
     limit: int = 50,
+    member: str | None = None,
+    status: str | None = None,
+    key_id: str | None = None,
     user: dict = Depends(security.current_user),
 ) -> dict:
     """某个组合的请求日志（按 `combo/<name>` **精确匹配**）。
@@ -241,14 +289,15 @@ def combo_logs(
     日志页的 `model` 筛选用的是 LIKE（会连带 `combo/foo2`），而组合卡片要看的
     是「这一个组合实际把请求发给了谁」，所以这里用等值查询。
 
-    汇总（成功率 / 平均耗时 / token）按**整个时间范围**算，不是只算返回的那
-    一屏：只算前 N 条的话，刷新或换个数就会变，用户没法用它判断这个组合稳不稳。
+    汇总（成功率 / 平均耗时 / token）按**筛选后的整个时间范围**算，不是只算返回
+    的那一屏：只算前 N 条的话，刷新或换个数就会变，用户没法用它判断这个组合稳不稳。
+    筛选条件与列表一致，否则「状态 = 失败」时右边还写着 90% 成功率，两边对不上。
     平均耗时只取成功请求——429 / 上游 5xx 往往几毫秒就返回，混进去会把均值
     拉低，看起来比实际更快。
     """
     combination = _combo_model(name)
     limit = max(1, min(int(limit), 200))
-    clause, args = _combo_where(name, days)
+    clause, args = _combo_where(name, days, member, status, key_id)
 
     stats = db.query_one(
         f'SELECT COUNT(*) AS total, '
@@ -273,6 +322,8 @@ def combo_logs(
         'model': combination,
         'total': total,
         'items': [_log_item(r) for r in rows],
+        # 成员下拉的选项：按这个组合的时间范围给，不受其它筛选项影响。
+        'members': _combo_members(name, days),
         'summary': {
             'total': total,
             'success': success,
@@ -290,6 +341,9 @@ def combo_logs(
 def export_combo_logs(
     name: str,
     days: int = 7,
+    member: str | None = None,
+    status: str | None = None,
+    key_id: str | None = None,
     user: dict = Depends(security.current_user),
 ) -> Response:
     """把某个组合的请求日志导出成 CSV（Excel / 表格工具可直接打开）。
@@ -301,12 +355,15 @@ def export_combo_logs(
       · **带上生成耗时与输出速率**：同一套公式（`latency − first_token`）与
         统计页一致，排查「组合为什么比直连慢」时可以直接按成员 / 时间透视。
 
+    筛选条件（成员 / 状态 / 密钥）与列表完全一致：屏幕上是「某个成员的失败
+    请求」，导出的也应该只有这些，否则用户会拿一份口径不同的数据去统计。
+
     行数仍有上限（`COMBO_EXPORT_MAX_ROWS`），超出时只给**最近**的一段，并用
     响应头 `X-Export-Truncated` / `X-Export-Rows` / `X-Export-Total` 如实告知，
     前端据此提示用户缩小时间范围——不静默截断。
     """
     combination = _combo_model(name)
-    clause, args = _combo_where(name, days)
+    clause, args = _combo_where(name, days, member, status, key_id)
     total = int(db.query_one(
         f'SELECT COUNT(*) AS c FROM request_logs l {clause}', args)['c'])
     # 多取一行只为判断「是否被截断」，返回前再切掉。

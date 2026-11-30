@@ -71,6 +71,7 @@ import type {
   PlatformUsage,
   Combo,
   ComboLogsResponse,
+  ComboLogQuery,
   PlaygroundModels,
   ProbeModelsResponse,
   RedPacket,
@@ -1038,15 +1039,18 @@ export const logApi = {
    * 组合卡片看的是「这个组合实际把请求发给了谁」，日志页的模型模糊筛选
    * 会把 `combo/fast` 与 `combo/fast2` 混在一起。
    */
-  comboLogs: (name: string, params?: {days?: number; limit?: number}) =>
-    get<ComboLogsResponse>(`/api/logs/combo/${encodeURIComponent(name)}`, params),
+  comboLogs: (name: string, params?: ComboLogQuery) =>
+    get<ComboLogsResponse>(
+      `/api/logs/combo/${encodeURIComponent(name)}`,
+      params as Record<string, unknown> | undefined,
+    ),
   /**
    * 组合日志导出（CSV）。不受弹窗列表条数限制，按所选时间范围导出。
    *
    * 后端有行数上限，超出时只给最近的一段；`truncated` / `rows` / `total`
    * 直接取自响应头，前端据此**如实**提示用户缩小范围，而不是假装导全了。
    */
-  comboLogsExport: async (name: string, params?: {days?: number}) => {
+  comboLogsExport: async (name: string, params?: ComboLogQuery) => {
     const response = await http.get<Blob>(
       `/api/logs/combo/${encodeURIComponent(name)}/export`,
       {params, responseType: 'blob'},

@@ -48,10 +48,11 @@ class ComboLogsTest(unittest.TestCase):
              prompt: int = 0, completion: int = 0, realm: str = 'cn',
              error: str | None = None, ts: int | None = None,
              credit: float | None = None,
-             first_token: int | None = None) -> None:
+             first_token: int | None = None,
+             key_id: int | None = None) -> None:
         db.add_request_log(
             ts=self.now if ts is None else ts,
-            key_id=None, ip='127.0.0.1', model=model, mapped_model=mapped,
+            key_id=key_id, ip='127.0.0.1', model=model, mapped_model=mapped,
             status=status, prompt_tokens=prompt, completion_tokens=completion,
             latency_ms=latency, first_token_ms=first_token, ua='UA', error=error,
             stream=1, credit=credit, realm=realm, platform='',
@@ -76,9 +77,10 @@ class ComboLogsTest(unittest.TestCase):
                   prompt=100, completion=100,
                   ts=self.now - 10 * 86400)
 
-    def _call(self, name: str = 'fast', days: int = 7, limit: int = 50) -> dict:
+    def _call(self, name: str = 'fast', days: int = 7, limit: int = 50,
+              **filters: object) -> dict:
         return logs_router.combo_logs(
-            name, days=days, limit=limit, user={'username': 'admin'})
+            name, days=days, limit=limit, user={'username': 'admin'}, **filters)
 
     def test_exact_match_excludes_similar_names_and_direct_calls(self) -> None:
         self._seed()
@@ -133,14 +135,54 @@ class ComboLogsTest(unittest.TestCase):
                       'error', 'credit', 'cost', 'platform'):
             self.assertIn(field, item)
 
-    # ── CSV 导出 ────────────────────────────────────────────
-    def _export(self, name: str = 'fast', days: int = 7):
-        return logs_router.export_combo_logs(
-            name, days=days, user={'username': 'admin'})
+    # ── 列表筛选 ────────────────────────────────────────────
+    def test_member_filter_is_exact_and_drives_summary(self) -> None:
+        """成员筛选必须等值：`trae/x` 不能把 `trae/x2` 一起带进来。"""
+        self._seed()
+        self._add(model='combo/fast', mapped='trae/x2', status=200, latency=70)
+        out = self._call(member='trae/x')
+        self.assertEqual(out['total'], 1)
+        self.assertEqual([i['mapped_model'] for i in out['items']], ['trae/x'])
+        self.assertEqual(out['summary']['total'], 1,
+                         '汇总要和列表用同一组筛选条件')
 
-    def _export_rows(self, name: str = 'fast', days: int = 7) -> list[list[str]]:
+    def test_status_filter(self) -> None:
+        self._seed()
+        errors = self._call(status='error')
+        self.assertEqual(errors['total'], 1)
+        self.assertEqual(errors['summary']['success_rate'], 0)
+        self.assertEqual([i['status'] for i in errors['items']], [503])
+        self.assertEqual(self._call(status='ok')['total'], 2)
+
+    def test_key_filter_and_invalid_key_id(self) -> None:
+        self._add(model='combo/fast', mapped='trae/x', status=200,
+                  latency=100, key_id=7)
+        self._add(model='combo/fast', mapped='trae/x', status=200,
+                  latency=100, key_id=8)
+        self.assertEqual(self._call(key_id='7')['total'], 1)
+        with self.assertRaises(Exception) as ctx:
+            self._call(key_id='not-a-number')
+        self.assertEqual(getattr(ctx.exception, 'status_code', None), 400,
+                         '非法 key_id 应是 400，而不是让 int() 抛 500')
+
+    def test_members_list_excludes_combo_self_and_filters(self) -> None:
+        """成员下拉按时间范围给，且不随成员 / 状态筛选收窄。"""
+        self._seed()
+        out = self._call()
+        self.assertEqual(sorted(out['members']), ['minimax/y', 'trae/x'])
+        # 选了失败之后，下拉仍要能切回别的成员
+        failed = self._call(status='error')
+        self.assertEqual(sorted(failed['members']), ['minimax/y', 'trae/x'])
+
+    # ── CSV 导出 ────────────────────────────────────────────
+    def _export(self, name: str = 'fast', days: int = 7, **filters: object):
+        return logs_router.export_combo_logs(
+            name, days=days, user={'username': 'admin'}, **filters)
+
+    def _export_rows(self, name: str = 'fast', days: int = 7,
+                     **filters: object) -> list[list[str]]:
         """跳过 BOM 后按 CSV 解析，返回数据行（不含表头）。"""
-        text = self._export(name, days).body.decode('utf-8-sig')
+        text = self._export(name, days, **filters).body.decode('utf-8-sig')
         return list(csv.reader(io.StringIO(text)))[1:]
 
     def test_export_is_csv_with_bom_and_exact_match(self) -> None:
@@ -168,6 +210,16 @@ class ComboLogsTest(unittest.TestCase):
         self.assertEqual(resp.headers['x-export-rows'], '3')
         self.assertEqual(resp.headers['x-export-truncated'], '0')
         self.assertEqual(resp.headers['x-export-total'], '3')
+
+    def test_export_honors_list_filters(self) -> None:
+        """导出口径必须与屏幕一致：成员 / 状态筛选后只导这些行。"""
+        self._seed()
+        rows = self._export_rows(member='trae/x')
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][1], 'trae/x')
+        errors = self._export_rows(status='error')
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0][3], '503')
 
     def test_export_computes_generation_speed(self) -> None:
         """生成耗时 / tok/s 必须与统计页同一公式（latency − first_token）。"""
