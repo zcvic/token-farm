@@ -421,11 +421,29 @@ def _optional_float(value: object) -> float | None:
         return None
 
 
+# 不能自动完成的任务，按「卡在哪一步」分类，供界面给出可操作的提示，
+# 而不是一律显示「需在客户端完成」——邀请、开通会员、下载客户端是三件
+# 完全不同的事，混成一句话会让人以为换个端就能做完。
+_TASK_MANUAL_REASONS = {
+    'INVITATION': 'invite',
+    'INVITED': 'invite',
+    'FIRST_PRO_AUTO_RENEW': 'subscription',
+    'PRO_AUTO_RENEW': 'subscription',
+    'PC_PUSH': 'client',
+    'MOBILE_PUSH': 'client',
+    'DOWNLOAD_MOBILE_CHAT': 'client',
+    'DOWNLOAD_PC_CHAT': 'client',
+    'DUAL_LOGIN': 'client',
+    'COFFEE2026': 'client',
+}
+
+
 def _normalize_task(task: dict, group: dict) -> dict:
     """上游任务字段 → 面板统一形状；完成口径是 completed_count >= repeat_count。"""
     repeat = max(1, _int(task.get('repeat_count'), 1))
     completed = max(0, _int(task.get('completed_count')))
     task_type = str(task.get('task_type') or '')
+    auto = task_type in C.AUTO_TASK_TYPES
     return {
         'task_id': str(task.get('task_id') or ''),
         'task_type': task_type,
@@ -439,7 +457,10 @@ def _normalize_task(task: dict, group: dict) -> dict:
         'repeat_count': repeat,
         'completed_count': completed,
         'done': completed >= repeat,
-        'auto': task_type in C.AUTO_TASK_TYPES,
+        'auto': auto,
+        # 机器可读原因（invite / subscription / client），文案由前端按语言渲染。
+        'manual_reason': '' if auto else _TASK_MANUAL_REASONS.get(
+            task_type, 'client'),
         'display_terminal': (task.get('display_terminal')
                              if isinstance(task.get('display_terminal'), list)
                              else []),

@@ -753,12 +753,20 @@ class DumateAdapter(PlatformAdapter):
         return await self._task_snapshot(self._require(account_id))
 
     async def run_task(self, account_id: str, action: str, **params: Any) -> dict:
-        """执行任务动作：`checkin` / `complete_task` / `draw` / `bind_invite` / `claim_prize`。"""
+        """执行任务动作：`sync` / `checkin` / `complete_task` / `draw` /
+        `bind_invite` / `claim_prize`。"""
         action = str(action or '').strip().lower()
         # 同一账号的写操作串行：连点「抽奖」「完成任务」不该把上游打两次
         # （抽奖尤其——`request_id` 每次不同，上游不会替我们幂等）。
         async with self._task_lock(str(account_id)):
-            if action in ('checkin', 'sync'):
+            # `sync` 只读：刷新面板不该顺手签到（写操作必须由 `checkin`
+            # 显式触发，否则用户点「刷新」也会被记一次签到行为）。
+            if action == 'sync':
+                snapshot = await self._task_snapshot(self._require(account_id))
+                snapshot['ok'] = True
+                snapshot['action'] = 'sync'
+                return snapshot
+            if action == 'checkin':
                 return await self._task_checkin(account_id)
             if action in ('complete_task', 'complete', 'task_complete'):
                 return await self._complete_tasks(
@@ -807,13 +815,24 @@ class DumateAdapter(PlatformAdapter):
 
     async def _send_task_query(self, account: dict, task: dict, *,
                                proxy: str | None) -> None:
-        """QUERY_INPUT 任务：先用该账号发一条内容匹配的消息，再上报完成。"""
+        """QUERY_INPUT 任务：先用该账号发一条内容匹配的消息，再上报完成。
+
+        上游的完成判定依赖「真的发过这条 query」：客户端侧会先把消息与任务
+        自带的 `query` 做匹配，匹配通过才上报 `task/complete`。所以这里优先
+        发 `query` 原文；个别任务没下发（或为空）时才退回标题，避免整条任务
+        直接失败。消息内容**不要**改写/加前缀——改写会破坏匹配。
+        """
         query = str(task.get('query') or '').strip() \
-            or str(task.get('title') or '').strip() or '你好'
+            or str(task.get('title') or '').strip()
+        if not query:
+            raise PlatformError('任务没有可发送的内容（query 为空）', status=400,
+                                code='task_no_query')
         body = {
             'model': 'model-text',
             'messages': [{'role': 'user', 'content': query}],
-            'max_tokens': 64,
+            # 任务只要求「发出去」，不需要长回答；给足 128 token 是为了避免
+            # 上游因 max_tokens 过小直接 400（64 曾在小部分模型上触发）。
+            'max_tokens': 128,
         }
         token = await self._token_for(account, proxy=proxy)
         try:
@@ -836,6 +855,32 @@ class DumateAdapter(PlatformAdapter):
         except (TypeError, ValueError):
             code = 0
         return code == C.TASK_ALREADY_GRANTED_CODE or '已发放' in exc.message
+
+    @staticmethod
+    def _task_retryable(exc: PlatformError) -> bool:
+        """只有限流 / 上游 5xx 值得重试；401、业务拒绝重试也不会变。"""
+        # 业务失败也被协议层包成 502（code=web_biz_failed），它带上游业务码，
+        # 重试只会把同一个拒绝再打一遍。
+        payload = exc.payload if isinstance(exc.payload, dict) else {}
+        if exc.code == 'web_biz_failed' or payload.get('code') not in (None, 0, '0'):
+            return False
+        return exc.status == 429 or (exc.status or 0) >= 500
+
+    async def _task_write(self, call):
+        """执行一次任务写请求；限流 / 5xx 时按 `Retry-After` 重试一次。
+
+        一键完成会连续发多条消息 + 多次上报，上游对任务接口有频控。整批
+        中断会让后面的任务全部丢掉，所以这里做**单条级**重试：只重试当前
+        任务的上报，不重跑已经发过的消息。
+        """
+        try:
+            return await call()
+        except PlatformError as exc:
+            if not self._task_retryable(exc):
+                raise
+            delay = exc.retry_after if exc.retry_after else 1
+            await asyncio.sleep(min(max(float(delay), 0.5), 5.0))
+            return await call()
 
     async def _complete_tasks(self, account_id: str, task_id: str = '') -> dict:
         """完成任务；`task_id` 为空时把当前所有可自动完成的任务跑一遍。"""
@@ -861,34 +906,45 @@ class DumateAdapter(PlatformAdapter):
         for task in targets:
             tid = str(task.get('task_id') or '')
             title = str(task.get('title') or '')
+            base = {
+                'task_id': tid,
+                'task_type': str(task.get('task_type') or ''),
+                'title': title,
+                'repeat_count': task.get('repeat_count'),
+                'completed_count': task.get('completed_count'),
+                'reward_count': task.get('reward_count'),
+                'reward_points': task.get('reward_points'),
+                'auto': bool(task.get('auto')),
+            }
             if task.get('done'):
-                results.append({'task_id': tid, 'title': title, 'ok': True,
-                                'already': True})
+                results.append({**base, 'ok': True, 'already': True})
                 continue
             if not task.get('auto'):
+                reason = str(task.get('manual_reason') or 'client')
                 results.append({
-                    'task_id': tid, 'title': title, 'ok': False, 'skipped': True,
-                    'error': f"{task.get('task_type') or ''} 需在客户端完成",
+                    **base, 'ok': False, 'skipped': True,
+                    'manual_reason': reason,
+                    'error': C.TASK_MANUAL_HINTS.get(reason, '需在客户端完成'),
                 })
                 continue
             try:
                 if task.get('task_type') == 'QUERY_INPUT':
                     await self._send_task_query(account, task, proxy=proxy)
-                payload = await client.complete_task(
-                    cookie, tid, proxy=proxy, timeout=timeout)
+                payload = await self._task_write(
+                    lambda: client.complete_task(
+                        cookie, tid, proxy=proxy, timeout=timeout))
                 reward = payload.get('result') if isinstance(
                     payload.get('result'), dict) else {}
                 results.append({
-                    'task_id': tid, 'title': title, 'ok': True,
+                    **base, 'ok': True,
                     'reward_count': reward.get('reward_count'),
                     'reward_points': reward.get('reward_points'),
                 })
             except PlatformError as exc:
                 if self._task_already_granted(exc):
-                    results.append({'task_id': tid, 'title': title, 'ok': True,
-                                    'already': True})
+                    results.append({**base, 'ok': True, 'already': True})
                 else:
-                    results.append({'task_id': tid, 'title': title, 'ok': False,
+                    results.append({**base, 'ok': False,
                                     'error': exc.message, 'code': exc.code})
 
         refreshed, refresh_error = await self._safe_read(
@@ -898,7 +954,23 @@ class DumateAdapter(PlatformAdapter):
             uid, tasks=tasks_data.get('tasks') or [],
             taskGroups=tasks_data.get('groups') or [])
 
-        done = sum(1 for item in results if item.get('ok'))
+        all_tasks = [t for t in tasks_data.get('tasks') or []
+                     if isinstance(t, dict)]
+        done_count = sum(1 for item in results if item.get('ok'))
+        already_count = sum(1 for item in results if item.get('already'))
+        new_count = sum(1 for item in results
+                        if item.get('ok') and not item.get('already'))
+        skipped_count = sum(1 for item in results if item.get('skipped'))
+        fail_count = sum(1 for item in results
+                         if not item.get('ok') and not item.get('skipped'))
+        if not targets:
+            message = '没有可自动完成的任务'
+        elif fail_count:
+            message = f'本次完成 {new_count} 项，{fail_count} 项失败'
+        elif skipped_count:
+            message = f'本次完成 {new_count} 项，{skipped_count} 项需手动完成'
+        else:
+            message = f'本次完成 {new_count} 项'
         return {
             'uid': uid,
             'nickname': str(account.get('nickname') or ''),
@@ -907,9 +979,16 @@ class DumateAdapter(PlatformAdapter):
             'action': 'complete_task',
             'task_id': task_id,
             'results': results,
-            'done_count': done,
-            'already_count': sum(1 for item in results if item.get('already')),
-            'fail_count': sum(1 for item in results if not item.get('ok')),
+            'done_count': done_count,
+            'new_count': new_count,
+            'already_count': already_count,
+            'skipped_count': skipped_count,
+            'fail_count': fail_count,
+            'task_total': len(all_tasks),
+            'task_done': sum(1 for t in all_tasks if t.get('done')),
+            'auto_pending': sum(1 for t in all_tasks
+                                if t.get('auto') and not t.get('done')),
+            'message': message,
             'tasks': _without_raw(tasks_data.get('tasks') or []),
             'task_groups': _without_raw(tasks_data.get('groups') or []),
             'synced_at': int(time.time()),

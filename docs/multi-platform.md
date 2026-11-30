@@ -670,12 +670,26 @@ DuMate（百度搭子）复用同一组契约，但动作集合不同：任务�
 | `bind_invite` | `POST /invitation_code/redeem` | 填写别人的邀请码，一次性；不能填自己的 |
 
 `QUERY_INPUT` 会先用该账号发一条匹配 `query` 的消息（`model-text`，
-`max_tokens=64`）再上报完成。`completed_count >= repeat_count` 即已完成；
-上游业务码 `410121`（次数已发放）按已完成处理，不算失败。抽奖响应里的奖品
-字段在**顶层**（`prize_name` / `prize_type`），不是嵌套的 `prize`。
+`max_tokens=128`）再上报完成。`completed_count >= repeat_count` 即已完成；
+上游业务码 `410121`（次数已发放）按已完成处理，不算失败。不能自动完成的
+任务按原因归类（`invite` / `subscription` / `client`），面板据此给本地化
+提示，而不是一律「去客户端」。抽奖响应里的奖品字段在**顶层**
+（`prize_name` / `prize_type`），不是嵌套的 `prize`。
+
+完成任务返回逐项 `results` 与 `new_count` / `already_count` / `skipped_count` /
+`fail_count` 计数，界面据此渲染「最近一次结果」，无需自行统计。单条上报遇
+`429` / `5xx` 按 `Retry-After` 重试一次；业务拒绝不重试。
 
 任务写操作按账号串行，但用的是独立的 `_task_locks`，不能复用 token 锁：
 完成任务途中 `_token_for` 会拿 token 锁，同一把锁不可重入会死锁。
+
+抽奖另有**每日自动**入口：适配器实现 `auto_draw_all()`，由
+`services/platformdraw.py` 按平台设置 `auto_draw` / `auto_draw_hour`（默认开、
+10 点）每天巡检一次。巡检只对实现了该方法的适配器生效，先读
+`draw_status.remaining_draws`，有次数才请求抽奖，抽到用完为止；停用 / 冷却中
+的账号跳过，单个账号失败不影响其它账号。同一平台同一小时只跑一次（先记
+`last_run` 再执行），失败也不会在本小时反复触发。这是平台设置，不是
+`dailyplan` 的全局任务；两者互不影响。
 
 DuMate 的每日签到奖励由服务端 00:00 自动发放，手动签到时 `hasIssued` 往往已是
 `true`、余额差为 0。适配器因此从 `quota_overview.packages` 里认当天那笔

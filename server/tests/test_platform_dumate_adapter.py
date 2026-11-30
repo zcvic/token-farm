@@ -1004,6 +1004,151 @@ class DumateAdapterTest(unittest.TestCase):
         self.assertTrue(by_id['t2']['already'])
         self.assertNotIn('t3', by_id, '需要客户端的任务不发起完成请求')
 
+    def test_sync_action_is_read_only(self) -> None:
+        """「刷新」不能顺手签到：sync 只读面板，不产生写请求。"""
+        self._seed()
+        reads: list[str] = []
+
+        async def fake_tasks(cookie, **kwargs):
+            reads.append('tasks')
+            return {'tasks': [], 'groups': []}
+
+        async def fake_draw(cookie, **kwargs):
+            reads.append('draw')
+            return {'remaining_draws': None, 'prizes': [], 'my_prizes': [],
+                    'winning_records': []}
+
+        async def fake_invite(cookie, **kwargs):
+            reads.append('invite')
+            return {'invitation_code': '', 'type': '', 'created_at': 0,
+                    'invite_message': ''}
+
+        async def fake_count(cookie, **kwargs):
+            reads.append('count')
+            return {'invited_count': 0, 'total_points': 0}
+
+        async def forbidden(*args, **kwargs):
+            raise AssertionError('sync 不应触发签到')
+
+        with mock.patch.object(client, 'tasks', new=fake_tasks), \
+                mock.patch.object(client, 'draw_status', new=fake_draw), \
+                mock.patch.object(client, 'invitation_code', new=fake_invite), \
+                mock.patch.object(client, 'invited_count', new=fake_count), \
+                mock.patch.object(self.adapter, 'checkin', new=forbidden):
+            out = asyncio.run(self.adapter.run_task('dm_1', 'sync'))
+
+        self.assertTrue(out['ok'])
+        self.assertEqual(out['action'], 'sync')
+        self.assertEqual(sorted(reads), ['count', 'draw', 'invite', 'tasks'])
+
+    def test_complete_tasks_without_auto_returns_message(self) -> None:
+        self._seed()
+
+        async def fake_tasks(cookie, **kwargs):
+            return {'tasks': [
+                {'task_id': 'i1', 'task_type': 'INVITATION', 'title': '邀请好友',
+                 'auto': False, 'done': False, 'repeat_count': 20,
+                 'completed_count': 2, 'manual_reason': 'invite'},
+            ], 'groups': []}
+
+        with mock.patch.object(client, 'tasks', new=fake_tasks):
+            out = asyncio.run(self.adapter.run_task('dm_1', 'complete_task'))
+
+        self.assertEqual(out['results'], [])
+        self.assertEqual(out['new_count'], 0)
+        self.assertEqual(out['auto_pending'], 0)
+        self.assertEqual(out['task_total'], 1)
+        self.assertIn('没有可自动完成', out['message'])
+
+    def test_complete_task_explicit_manual_reports_reason(self) -> None:
+        self._seed()
+
+        async def fake_tasks(cookie, **kwargs):
+            return {'tasks': [
+                {'task_id': 'i1', 'task_type': 'INVITATION', 'title': '邀请好友',
+                 'auto': False, 'done': False, 'repeat_count': 20,
+                 'completed_count': 2, 'manual_reason': 'invite'},
+            ], 'groups': []}
+
+        async def fail_complete(*args, **kwargs):
+            raise AssertionError('手动任务不该上报完成')
+
+        with mock.patch.object(client, 'tasks', new=fake_tasks), \
+                mock.patch.object(client, 'complete_task', new=fail_complete):
+            out = asyncio.run(self.adapter.run_task(
+                'dm_1', 'complete_task', task_id='i1'))
+
+        item = out['results'][0]
+        self.assertTrue(item['skipped'])
+        self.assertEqual(item['manual_reason'], 'invite')
+        self.assertIn('邀请好友', item['error'])
+        self.assertEqual(out['skipped_count'], 1)
+        self.assertEqual(out['new_count'], 0)
+
+    def test_complete_task_retries_rate_limit_once(self) -> None:
+        """一键完成是连续写请求；单条 429 应重试该条，而不是整批中断。"""
+        self._seed()
+        attempts: list[int] = []
+
+        async def fake_tasks(cookie, **kwargs):
+            return {'tasks': [
+                {'task_id': 't1', 'task_type': 'QUERY_INPUT', 'title': '提问',
+                 'auto': True, 'done': False, 'repeat_count': 1,
+                 'completed_count': 0},
+            ], 'groups': []}
+
+        async def fake_complete(cookie, task_id, **kwargs):
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise PlatformError('请求过于频繁', status=429,
+                                    code='rate_limited', retry_after=0)
+            return {'result': {'reward_count': 1, 'reward_points': 100}}
+
+        async def fake_query(account, task, **kwargs):
+            return None
+
+        with mock.patch.object(client, 'tasks', new=fake_tasks), \
+                mock.patch.object(client, 'complete_task', new=fake_complete), \
+                mock.patch.object(self.adapter, '_send_task_query', new=fake_query), \
+                mock.patch('server.platforms.dumate.adapter.asyncio.sleep',
+                           new=mock.AsyncMock()):
+            out = asyncio.run(self.adapter.run_task('dm_1', 'complete_task'))
+
+        self.assertEqual(len(attempts), 2, '429 后只重试当前任务一次')
+        self.assertEqual(out['new_count'], 1)
+        self.assertEqual(out['results'][0]['reward_points'], 100)
+
+    def test_complete_task_does_not_retry_business_rejection(self) -> None:
+        """410121 是业务结果（次数已发），不能当成 5xx 再打一次。"""
+        self._seed()
+        attempts: list[int] = []
+
+        async def fake_tasks(cookie, **kwargs):
+            return {'tasks': [
+                {'task_id': 't1', 'task_type': 'QUERY_INPUT', 'title': '提问',
+                 'auto': True, 'done': False, 'repeat_count': 1,
+                 'completed_count': 0},
+            ], 'groups': []}
+
+        async def fake_complete(cookie, task_id, **kwargs):
+            attempts.append(1)
+            raise PlatformError('该任务次数已发放', status=502,
+                                code='web_biz_failed',
+                                payload={'code': C.TASK_ALREADY_GRANTED_CODE})
+
+        async def fake_query(account, task, **kwargs):
+            return None
+
+        with mock.patch.object(client, 'tasks', new=fake_tasks), \
+                mock.patch.object(client, 'complete_task', new=fake_complete), \
+                mock.patch.object(self.adapter, '_send_task_query', new=fake_query):
+            out = asyncio.run(self.adapter.run_task('dm_1', 'complete_task'))
+
+        self.assertEqual(len(attempts), 1)
+        self.assertTrue(out['results'][0]['already'])
+        self.assertEqual(out['already_count'], 1)
+        self.assertEqual(out['new_count'], 0, 'already 不算本次新完成')
+
     def test_complete_tasks_rejects_unknown_task_id(self) -> None:
         self._seed()
 
@@ -1097,6 +1242,16 @@ class DumateAdapterTest(unittest.TestCase):
         self.assertEqual(pending['repeat_count'], 1, 'repeat_count 缺省按 1')
         self.assertFalse(pending['done'])
         self.assertFalse(pending['auto'], '需要客户端的任务不代跑')
+        self.assertEqual(pending['manual_reason'], 'client')
+
+        invite = client._normalize_task(
+            {'task_id': 't3', 'task_type': 'INVITATION'}, {})
+        self.assertEqual(invite['manual_reason'], 'invite',
+                         '邀请类任务不能被提示成「去客户端完成」')
+        renew = client._normalize_task(
+            {'task_id': 't4', 'task_type': 'FIRST_PRO_AUTO_RENEW'}, {})
+        self.assertEqual(renew['manual_reason'], 'subscription')
+        self.assertEqual(done['manual_reason'], '', '可自动任务不需要手动原因')
 
     def test_draw_allows_when_remaining_is_unknown(self) -> None:
         """上游没回次数不等于 0 次：不能因此把抽奖按钮锁死。"""

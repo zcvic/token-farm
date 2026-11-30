@@ -2859,6 +2859,8 @@ export interface PlatformTaskItem {
   done?: boolean;
   /** QUERY_INPUT / USE_SKILL：后端可以自动完成 */
   auto?: boolean;
+  /** 不能自动完成的原因（invite / subscription / client），供界面提示 */
+  manual_reason?: string;
   display_terminal?: string[];
   group_code?: string;
   group_name?: string;
@@ -2912,6 +2914,7 @@ export interface PlatformInviteStatus {
 export interface PlatformTaskResult extends Partial<PlatformTaskStatus> {
   ok?: boolean;
   desc?: string;
+  message?: string;
   invite_code?: string;
   account?: string;
   data?: Record<string, unknown>;
@@ -2925,8 +2928,13 @@ export interface PlatformTaskResult extends Partial<PlatformTaskStatus> {
   /** DuMate：一批任务的逐项结果 */
   results?: PlatformTaskItem[];
   done_count?: number;
+  new_count?: number;
   already_count?: number;
+  skipped_count?: number;
   fail_count?: number;
+  task_total?: number;
+  task_done?: number;
+  auto_pending?: number;
 }
 
 /** 批量签到里每个账号的结局。 */

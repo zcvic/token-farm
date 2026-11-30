@@ -16,6 +16,7 @@ import {
   Ticket,
   Trophy,
   UserPlus,
+  X,
 } from 'lucide-react';
 
 import {Badge} from '@/components/ui/badge';
@@ -96,6 +97,8 @@ export function PlatformTasksPanel({
   /** DuMate 抽奖：最近一次结果 + 实物奖收货信息。 */
   const [drawResult, setDrawResult] = useState<PlatformTaskResult | null>(null);
   const [contact, setContact] = useState('');
+  /** DuMate 一键完成的逐项结果：toast 会消失，面板里留一份可回看。 */
+  const [lastRun, setLastRun] = useState<PlatformTaskResult | null>(null);
 
   const load = useCallback(async (target: string) => {
     if (!target) {
@@ -122,6 +125,7 @@ export function PlatformTasksPanel({
     setRedeem('');
     setDrawResult(null);
     setContact('');
+    setLastRun(null);
     void load(uid);
   }, [uid, load]);
 
@@ -159,18 +163,37 @@ export function PlatformTasksPanel({
         notify.ok(t('platforms.tasks.redeemDone'), task.desc || undefined);
         setRedeem('');
       } else if (action === 'complete_task') {
-        const done = task.done_count ?? 0;
+        // `new_count` 只算本次真正点亮的；`done_count` 还包含「此前已完成」
+        // 和 410121（次数已发放），拿它报「完成 N 项」会把旧账算进这一轮。
+        const done = task.new_count ?? task.done_count ?? 0;
         const failed = task.fail_count ?? 0;
+        const skipped = task.skipped_count ?? 0;
+        setLastRun(task);
         if (failed > 0) {
           notify.warn(
             t('platforms.tasks.growthResult', {done, failed}),
-            task.results?.find((r) => !r.ok)?.error || undefined,
+            task.results?.find((r) => !r.ok && !r.skipped)?.error
+              || task.message
+              || undefined,
           );
+        } else if (done === 0 && skipped > 0) {
+          notify.info(t('platforms.tasks.growthNoAuto'), task.message || undefined);
         } else {
-          notify.ok(t('platforms.tasks.growthResult', {done, failed: 0}));
+          notify.ok(
+            t('platforms.tasks.growthResult', {done, failed: 0}),
+            skipped > 0
+              ? t('platforms.tasks.growthSkippedCount', {n: skipped})
+              : task.message || undefined,
+          );
         }
       } else if (action === 'draw') {
         setDrawResult(task);
+        if (typeof task.remaining_draws === 'number') {
+          // 抽完立刻把剩余次数用返回值更新，不等下一次整页刷新。
+          setStatus((prev) => (prev
+            ? {...prev, draw: {...(prev.draw || {}), remaining_draws: task.remaining_draws}}
+            : prev));
+        }
         if (task.prize_name) {
           notify.ok(
             t('platforms.tasks.drawPrize', {name: task.prize_name}),
@@ -204,6 +227,17 @@ export function PlatformTasksPanel({
       // DuMate / 灵犀的写接口只回动作结果（不含整页快照），统一重读一次；
       // Loomy 的动作返回里带着最新状态，直接合并省一次往返。
       if (structured) {
+        // 完成任务的返回里已经带了刷新后的任务列表：先落屏，再后台重读
+        // 抽奖/邀请（完成任务会奖励抽奖次数，那一半不在这个响应里）。
+        if (action === 'complete_task') {
+          setStatus((prev) => ({
+            ...(prev || {uid, realm: 'cn', synced_at: task.synced_at ?? 0}),
+            uid,
+            tasks: task.tasks ?? prev?.tasks,
+            task_groups: task.task_groups ?? prev?.task_groups,
+            synced_at: task.synced_at ?? prev?.synced_at ?? 0,
+          } as PlatformTaskStatus));
+        }
         void load(uid);
       } else if (task.uid) {
         setStatus((prev) => ({...(prev || {uid}), ...task} as PlatformTaskStatus));
@@ -257,7 +291,10 @@ export function PlatformTasksPanel({
   }
   const taskTotal = allTasks.length;
   const taskDone = allTasks.filter((item) => item.done).length;
-  const autoPending = allTasks.some((item) => item.auto && !item.done);
+  const autoPendingCount = allTasks.filter(
+    (item) => item.auto && !item.done,
+  ).length;
+  const autoPending = autoPendingCount > 0;
   const inviteInfo = status?.invite;
   const draw = status?.draw;
   const endpointErrors = status?.errors ?? [];
@@ -728,9 +765,80 @@ export function PlatformTasksPanel({
                     ? <Loader2 className="animate-spin" />
                     : <ListChecks />}
                   {t('platforms.tasks.growthRunAuto')}
+                  {autoPendingCount > 0 ? ` · ${autoPendingCount}` : ''}
                 </Button>
               ) : null}
             </div>
+            {lastRun ? (
+              <div className="border-b border-border/40 bg-background/40 px-3.5 py-2">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-[10px] font-medium text-muted-foreground">
+                    {t('platforms.tasks.growthRunResultTitle')}
+                  </p>
+                  <button
+                    type="button"
+                    className="rounded-full p-0.5 text-muted-foreground hover:text-foreground"
+                    title={t('common.close')}
+                    onClick={() => setLastRun(null)}
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+                <ul className="mt-1 space-y-1">
+                  {(lastRun.results ?? []).map((item) => {
+                    const reason = item.manual_reason || 'client';
+                    const manual = reason === 'invite'
+                      ? t('platforms.tasks.growthNeedInvite')
+                      : reason === 'subscription'
+                        ? t('platforms.tasks.growthNeedSubscription')
+                        : t('platforms.tasks.growthNeedClient');
+                    return (
+                      <li
+                        key={item.task_id}
+                        className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[11px]"
+                      >
+                        <span className="min-w-0 truncate">
+                          {item.title || item.task_id}
+                        </span>
+                        <span
+                          className={cn(
+                            'shrink-0 text-[10px]',
+                            item.ok && !item.already
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : item.ok
+                                ? 'text-muted-foreground'
+                                : item.skipped
+                                  ? 'text-muted-foreground'
+                                  : 'text-amber-700 dark:text-amber-400',
+                          )}
+                        >
+                          {item.ok
+                            ? item.already
+                              ? t('platforms.tasks.growthAlreadyResult')
+                              : t('platforms.tasks.growthSuccess')
+                            : item.skipped
+                              ? manual
+                              : item.error || t('platforms.tasks.growthFailedResult')}
+                        </span>
+                      </li>
+                    );
+                  })}
+                </ul>
+                <p className="mt-1 text-[10px] text-muted-foreground">
+                  {lastRun.results && lastRun.results.length > 0
+                    ? t('platforms.tasks.growthResult', {
+                        done: lastRun.new_count ?? lastRun.done_count ?? 0,
+                        failed: lastRun.fail_count ?? 0,
+                      })
+                    : lastRun.message || t('platforms.tasks.growthNoAuto')}
+                  {lastRun.results && lastRun.skipped_count
+                    ? ` · ${t('platforms.tasks.growthSkippedCount', {
+                        n: lastRun.skipped_count,
+                      })}`
+                    : ''}
+                </p>
+              </div>
+            ) : null}
             {taskGroups.length ? (
               <div className="divide-y divide-border/40">
                 {taskGroups.map((group) => (
@@ -779,6 +887,19 @@ export function PlatformTasksPanel({
                             {task.sub_title ? (
                               <p className="mt-0.5 truncate text-[10px] text-muted-foreground">
                                 {task.sub_title}
+                              </p>
+                            ) : null}
+                            {task.auto && task.query ? (
+                              /* 展示要发送的原文：完成判定依赖这条消息与任务
+                                 query 匹配，提前让人看到「会发什么」 */
+                              <p
+                                className="mt-0.5 line-clamp-2 break-all text-[10px] leading-4 text-muted-foreground/80"
+                                title={task.query}
+                              >
+                                <span className="text-muted-foreground">
+                                  {t('platforms.tasks.growthQueryPrefix')}：
+                                </span>
+                                {task.query}
                               </p>
                             ) : null}
                             <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[10px] text-muted-foreground">
@@ -837,7 +958,11 @@ export function PlatformTasksPanel({
                             ) : (
                               <>
                                 <span className="text-[10px] text-muted-foreground">
-                                  {t('platforms.tasks.growthNeedClient')}
+                                  {task.manual_reason === 'invite'
+                                    ? t('platforms.tasks.growthNeedInvite')
+                                    : task.manual_reason === 'subscription'
+                                      ? t('platforms.tasks.growthNeedSubscription')
+                                      : t('platforms.tasks.growthNeedClient')}
                                 </span>
                                 {link ? (
                                   <a

@@ -65,6 +65,19 @@ INVITATION_TIMEZONE = 'Asia/Shanghai'
 TASK_ALREADY_GRANTED_CODE = 410121
 # 客户端里能自动完成的任务类型（见参考实现 task-runner.js）。
 AUTO_TASK_TYPES = ('QUERY_INPUT', 'USE_SKILL')
+# 不能自动完成的任务按原因归类；这里的文案只用于后端结果里的一句话说明，
+# 界面会用同一套机器可读 reason 渲染本地化提示。
+TASK_MANUAL_HINTS = {
+    'invite': '需邀请好友注册',
+    'subscription': '需开通 / 续费会员',
+    'client': '需在客户端完成',
+}
+# 自动抽奖：单账号最多抽多少次（防止上游返回异常大的 remaining_draws
+# 把一次巡检拖死），以及抽奖 / 账号之间的礼貌间隔。每天只跑一次，间隔不必
+# 太密；频控严格时上游会回 429，`_draw` 本身不做重试，留给下一轮巡检。
+AUTO_DRAW_MAX_PER_ACCOUNT = 20
+AUTO_DRAW_INTERVAL_SECONDS = 0.8
+AUTO_DRAW_ACCOUNT_INTERVAL_SECONDS = 1.2
 
 # 积分概览要带 clientType/timezone，否则上游按网页默认口径回（时区不同，
 # 「今日」边界会漂）。

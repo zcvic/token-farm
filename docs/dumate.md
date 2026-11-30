@@ -96,10 +96,11 @@ token 约 1 小时，进程内缓存并在提前 5 分钟刷新；解析失败�
 
 DuMate 账号页的「任务」分段（`supports_tasks=true`）包含成长任务、抽奖与
 邀请码。与 `checkin` 的分工：`checkin` 是每日固定动作，调度器会自己跑；
-任务由用户**显式**触发。
+任务由用户**显式**触发；抽奖另有每日自动入口（见 4.3）。
 
 | 动作 | 上游 | 说明 |
 | --- | --- | --- |
+| `sync` | 四路只读接口 | 只刷新面板，**不签到**（签到必须显式走 `checkin`） |
 | `checkin` | `loginBonusInfo` + `loginBonus` | 签到后刷新任务面板 |
 | `complete_task` | `POST /activity/growth-plan/task/complete` | 传 `task_id` 只做一条；不传时只跑可自动任务 |
 | `draw` | `POST /activity/growth-plan/draw` | 后端每次生成新 UUID；没有次数时直接 409 |
@@ -109,16 +110,29 @@ DuMate 账号页的「任务」分段（`supports_tasks=true`）包含成长任�
 ### 4.1 成长任务
 
 任务列表 `GET /activity/growth-plan/tasks?device=web`，字段见
-`docs/reference/dumate-ref.txt`。完成判据与网页客户端一致：
+`docs/reference/dumate-ref.txt`。安装版客户端核实了同一套接口
+（`POST /activity/growth-plan/tasks`，body `{device:'web', riskContext}`），
+本端仍用 `GET`，两者返回同一份 `groups` / `tasks`。完成判据与客户端一致：
 `completed_count >= repeat_count`。
 
 可自动完成的类型：
 
 | 类型 | 处理 |
 | --- | --- |
-| `QUERY_INPUT` | 先用该账号发一条匹配 `query` 的消息（`model-text`，`max_tokens=64`），再上报完成 |
+| `QUERY_INPUT` | 先用该账号发一条匹配 `query` 的消息（`model-text`，`max_tokens=128`），再上报完成 |
 | `USE_SKILL` | 直接上报完成 |
-| 其它（`PC_PUSH` / `INVITATION` / `INVITED` / `SUITE` …） | 面板只展示「需在客户端完成」，不代跑 |
+| `INVITATION` / `INVITED` | 标 `manual_reason=invite`，提示「需邀请好友注册」 |
+| `FIRST_PRO_AUTO_RENEW` 等订阅类 | 标 `manual_reason=subscription`，提示「需开通 / 续费会员」 |
+| 其它（`PC_PUSH` / `SUITE` …） | 标 `manual_reason=client`，提示「需在客户端完成」 |
+
+`complete_task` 的返回除逐项 `results` 外还带计数：`new_count`（本次真正点亮）、
+`already_count`（此前已完成 / `410121`）、`skipped_count`（需手动）、
+`fail_count`，以及快照里的 `task_total` / `task_done` / `auto_pending`。
+界面用这些数字直接更新面板，不用再猜「完成数」是否含旧账。
+
+一键完成会连续发消息 + 多次上报，上游有频控：单条任务遇到 `429` 或 `5xx`
+会按 `Retry-After` 重试**一次**（只重试该任务的上报，不重跑已发出的消息）；
+业务拒绝（如 `410121`，协议层同样包成 502）不重试。
 
 上游业务码 `410121` 表示「该任务次数已发放」，并发 / 重复提交时常见，按已
 完成处理，不算失败。任务**非每日重置**。
@@ -179,6 +193,11 @@ token 锁，同一把锁不可重入会死锁。所有写接口由路由记审�
 `server/tests/test_platform_dumate_adapter.py` 全部离线（假客户端），覆盖
 Cookie 归一与脱敏、目录降级、选号、token 缓存与 401 重试、`max_tokens`
 钳制、SSE 扫描、签到与积分、成长任务（字段归一 / 自动完成 / 410121 /
-一键完成的跳过口径）、抽奖（请求体双幂等键、每次新 UUID、空池）、邀请码
-（拒绝自己的码 / 大小写只 strip）、任务缓存的按路回落，以及百度扫码登录
-的事件 / 兑换解析与会话状态机。
+一键完成的跳过口径 / 限流重试 / 手动原因）、抽奖（请求体双幂等键、每次新
+UUID、空池）、邀请码（拒绝自己的码 / 大小写只 strip）、任务缓存的按路回落、
+本机客户端导入（AES-256-GCM 解密 / 多账号 / 设备号），以及百度扫码登录的
+事件 / 兑换解析与会话状态机。
+
+`server/tests/test_platform_auto_draw.py` 覆盖每日自动抽奖的调度口径：
+到点、开关、同一小时只跑一次、失败不阻塞其它平台；抽奖循环本身（无次数不
+发请求、抽到用完、单号失败隔离、单号上限）在 DuMate 适配器测试里。
