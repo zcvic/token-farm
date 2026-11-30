@@ -433,8 +433,9 @@ class CodeArtsAdapter(PlatformAdapter):
 
     # ── 签到 / 积分 ───────────────────────────────────────
     async def checkin(self, account_id: str) -> dict:
-        """领取每日签到（活动 1）与新用户（活动 4）积分。
+        """领取每日签到（`USER_LOGIN`，2026-11 是活动 34，每天 50 积分）。
 
+        新用户注册等活动若是 `AUTO_GRANT`，上游自动入账，不 claim/confirm。
         同一账号的领取必须串行：`/v1/ops/claim` 的幂等键按毫秒生成，两个并发
         请求会各自领一次。活动故障只记签到结果，不计入推理错误、不冷却、不停用。
         """

@@ -456,9 +456,13 @@ async def fetch_agent_models(cred: Credential, *, proxy: str | None = None,
     再退化首个。
     """
     list_url = (f'{C.SNAP_HOST}{C.EP_AGENT_LIST}'
-                '?offset=0&limit=100&is_primary_agent=true')
+                '?offset=0&limit=100&status=1&is_primary_agent=true'
+                '&is_system=0'
+                f'&agent_tag={_form_escape(C.AGENT_TAG)}'
+                '&is_codearts=true')
     headers = {'Content-Type': 'application/json',
                'X-Language': C.LANGUAGE,
+               'plugin-version': C.PLUGIN_VERSION,
                'Agent-Type': C.AGENT_TYPE_AGENT_CENTER}
     data = await _get_json(list_url, cred, headers, proxy=proxy,
                            timeout=timeout, fallback='拉取 CodeArts agent 列表失败')
@@ -1231,9 +1235,14 @@ async def _credit_request(method: str, path: str, payload: object,
     url = C.SNAP_HOST + path
     body = (json.dumps(payload, ensure_ascii=False).encode('utf-8')
             if payload is not None else b'')
+    # 26.11 客户端给 /v1/ops/* 也带上 plugin-name / plugin-version 与
+    # `x-snap-traceid`（32 位 hex），与对话请求保持一套客户端标识。
     headers = _signed(cred, method, url,
                       {'Content-Type': 'application/json',
                        'X-Language': C.LANGUAGE,
+                       'x-snap-traceid': uuid.uuid4().hex,
+                       'plugin-name': C.PLUGIN_NAME,
+                       'plugin-version': C.PLUGIN_VERSION,
                        'Agent-Type': C.AGENT_TYPE_PROMPT_CENTER}, body)
     try:
         response = await _request(method, url, headers=headers, body=body,
@@ -1267,12 +1276,18 @@ async def fetch_campaigns(cred: Credential, *, proxy: str | None = None,
 
 
 async def _claim(cred: Credential, campaign_id: int, *, proxy: str | None,
-                 timeout: float) -> None:
-    await _credit_request('POST', C.EP_CREDIT_CLAIM, {
+                 timeout: float, benefit_id: str = '') -> None:
+    # 幂等键格式与客户端一致：claim_<campaignId>_<benefitId|all>_<毫秒>。
+    payload = {
         'campaignId': campaign_id,
         'channel': C.CREDIT_CHANNEL,
-        'idempotentKey': f'claim_{campaign_id}_{int(time.time() * 1000)}',
-    }, cred, proxy=proxy, timeout=timeout)
+        'idempotentKey': (f'claim_{campaign_id}_{benefit_id or "all"}_'
+                          f'{int(time.time() * 1000)}'),
+    }
+    if benefit_id:
+        payload['benefitId'] = benefit_id
+    await _credit_request('POST', C.EP_CREDIT_CLAIM, payload, cred,
+                          proxy=proxy, timeout=timeout)
 
 
 async def _confirm(cred: Credential, campaign_id: int, *, proxy: str | None,
@@ -1289,12 +1304,34 @@ def _parse_time(value: object) -> float:
     return store.epoch_from_iso(text)
 
 
+def _campaign_kind(campaign: dict) -> str:
+    return str(campaign.get('type') or '').strip().upper()
+
+
+def _campaign_selected(campaign: dict, campaign_id: int) -> bool:
+    """只领每日签到 / 新用户。
+
+    活动 ID 会变（2026-11 是 34 / 62，旧版是 1 / 4），所以优先按 `type`
+    判定；响应里缺 `type` 时才退回 ID 白名单。学生认证（STUDENT_CERTIFIED）
+    要人工认证，绝不自动领。
+    """
+    kind = _campaign_kind(campaign)
+    if kind:
+        return kind in C.CREDIT_CAMPAIGN_TYPES
+    return campaign_id in C.CREDIT_CAMPAIGNS
+
+
 async def checkin(cred: Credential, *, proxy: str | None = None,
                   timeout: float = C.CREDITS_TIMEOUT) -> dict:
-    """领取每日签到（1）与新用户（4）积分。
+    """领取每日签到（`USER_LOGIN`）与新用户（`NEW_USER_REGISTER`）积分。
 
-    上游决定资格与每日刷新：`ELIGIBLE` 且 `claimable` 才 claim，`CLAIMED`
-    只补 confirm（不得重复领取）。同一账号的领取必须由调用方串行化。
+    2026-11 实测：每日签到是 campaignId 34「每日签到领50积分」（`ELIGIBLE`
+    且 `claimable` 才 claim，`pendingTotalAmount` 就是当天 50）；新用户是 62
+    「新用户注册送 300 积分」，`triggerMode=AUTO_GRANT`，上游自动入账，不需要
+    claim/confirm。学生认证等要人工认证的活动一律跳过。
+
+    `CLAIMED` 只补 confirm（崩溃恢复，不再记一次积分）。同一账号的领取必须
+    由调用方串行化。
     """
     campaigns = await fetch_campaigns(cred, proxy=proxy, timeout=timeout)
     now = time.time()
@@ -1306,7 +1343,7 @@ async def checkin(cred: Credential, *, proxy: str | None = None,
             campaign_id = int(campaign.get('campaignId'))
         except (TypeError, ValueError):
             continue
-        if campaign_id not in C.CREDIT_CAMPAIGNS:
+        if not _campaign_selected(campaign, campaign_id):
             continue
         unit = str(campaign.get('benefitUnit') or '')
         if unit and unit != 'CREDIT':
@@ -1315,6 +1352,9 @@ async def checkin(cred: Credential, *, proxy: str | None = None,
                                                     dict) else {}
         title = str(campaign.get('title') or f'积分活动 {campaign_id}')
         status = str(campaign.get('status') or '').strip().upper()
+        trigger_mode = str(extra.get('triggerMode') or '').strip().upper()
+        benefit_id = str(campaign.get('benefitId')
+                         or campaign.get('benefit_id') or '').strip()
         result = {'campaign_id': campaign_id, 'title': title, 'ok': True,
                   'status': status, 'credits': 0.0, 'message': ''}
         end = _parse_time(extra.get('endTime'))
@@ -1331,6 +1371,15 @@ async def checkin(cred: Credential, *, proxy: str | None = None,
             result['message'] = '已领取'
             results.append(result)
             continue
+        if trigger_mode == 'AUTO_GRANT':
+            # 新用户注册等自动发放活动：上游直接入账，没有 claim/confirm。
+            result['message'] = {
+                'CLAIMED': '已自动发放',
+                'CONFIRMED': '已到账',
+                'CONSUMED': '已到账',
+            }.get(status, '自动发放，无需领取')
+            results.append(result)
+            continue
         if status == 'ELIGIBLE':
             if not campaign.get('claimable'):
                 result['ok'] = False
@@ -1339,7 +1388,8 @@ async def checkin(cred: Credential, *, proxy: str | None = None,
                 results.append(result)
                 continue
             try:
-                await _claim(cred, campaign_id, proxy=proxy, timeout=timeout)
+                await _claim(cred, campaign_id, benefit_id=benefit_id,
+                             proxy=proxy, timeout=timeout)
             except PlatformError as exc:
                 result['ok'] = False
                 result['message'] = exc.message

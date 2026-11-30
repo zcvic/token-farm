@@ -95,7 +95,12 @@ def _expire(login_id: str) -> None:
 
 # ── 授权 URL ────────────────────────────────────────────────
 def build_authorize_url(ticket_id: str, challenge: str, port: int) -> str:
-    """`{PortalHost}/authorize?...`；`code_challenge_method` 只认 "SHA-256"。"""
+    """`{PortalHost}/authorize?...`；`code_challenge_method` 只认 "SHA-256"。
+
+    26.11 客户端还要求 `auth_callback_url`：portal 在第一次回调时用它做校验 /
+    兜底跳转，值与本机 `redirect_uri` 相同。
+    """
+    callback = f'http://127.0.0.1:{int(port)}{C.REDIRECT_PATH}'
     query = {
         'theme': '2',
         'locale': 'zh-cn',
@@ -105,6 +110,7 @@ def build_authorize_url(ticket_id: str, challenge: str, port: int) -> str:
         'code_challenge': challenge,
         'code_challenge_method': C.CODE_CHALLENGE_METHOD,
         'ticket_id': ticket_id,
+        'auth_callback_url': callback,
         'plugin-name': C.PLUGIN_NAME,
         'plugin-version': C.PLUGIN_VERSION,
     }

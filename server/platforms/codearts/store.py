@@ -11,7 +11,7 @@
     **绑定**：换一把私钥去刷新会被 STS 拒（`InvalidDPoPHeader`），所以它必须
     与 refresh_token 一起持久化、长期复用；
   · `codeVerifier` —— 登录时用的 PKCE verifier，刷新时上游也要求带上；
-  · `clientId` —— 签发 refresh_token 的 OAuth client（默认 `codearts-agent`）。
+  · `clientId` —— 签发 refresh_token 的 OAuth client（默认 `codearts-snap`）。
     换一个 client_id 刷新同样会被拒（`invalid client id`）。
 
 刷新成功必须**先原子落盘再使用**（同 Cline / MiniMax）：上游已经作废旧

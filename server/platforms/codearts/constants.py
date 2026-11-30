@@ -45,11 +45,13 @@ TOKEN_URL = STS_HOST + EP_OAUTH_TOKENS
 
 # 官方 CodeArts Agent 插件的 uri_scheme。refresh_token 与它绑定：换一个
 # client_id 刷新会被 STS 拒（`invalid client id`）。
-CLIENT_ID = 'codearts-agent'
+# 26.11 安装版：插件 package.json 的 name = codearts-snap（旧版 codearts-agent）。
+CLIENT_ID = 'codearts-snap'
 # 授权页要求这两个头 / 参数，且 `code_challenge_method` 只认 "SHA-256"
 # （不是标准写法 `S256`）。
-PLUGIN_NAME = 'snap_AIIDE'
-PLUGIN_VERSION = '5.2.0'
+# 商业版 Ff() 返回 "snap" → plugin-name = snap_vscode（旧版 snap_AIIDE）。
+PLUGIN_NAME = 'snap_vscode'
+PLUGIN_VERSION = '26.11.300'
 REDIRECT_PATH = '/oauth/callback'
 CODE_CHALLENGE_METHOD = 'SHA-256'
 
@@ -58,12 +60,20 @@ APP_ID = 'CodeAgent3.0'
 LANGUAGE = 'zh-cn'
 AGENT_TYPE_PROMPT_CENTER = 'PromptCenter'
 AGENT_TYPE_AGENT_CENTER = 'AgentCenter'
+# agent-center 列表的默认筛选（26.11 内核实测）。不带 agent_tag 时返回的是
+# 另一套 OMO / 团队智能体，`gpts.models` 不是用户可见的内置模型。
+AGENT_TAG = 'CodeArts Doer for coding'
 HEADER_MAAS_TYPE = 'maas_type'
 MAAS_BENEFIT = 'benefit'
 # 积分活动只走 IDE 渠道。
 CREDIT_CHANNEL = 'IDE'
-# 只处理这两个活动：1 = 每日签到，4 = 新用户。
-CREDIT_CAMPAIGNS = (1, 4)
+# 只处理「每日签到」与「新用户注册」两类活动，按 type 识别（ID 会变）：
+#   2026-11 实测：34 =「每日签到领50积分」(USER_LOGIN, MANUAL_CLAIM)，
+#                  62 =「新用户注册送 300 积分」(NEW_USER_REGISTER, AUTO_GRANT)；
+#   旧版是 1 / 4。学生认证（STUDENT_CERTIFIED）需要人工认证，绝不自动领。
+CREDIT_CAMPAIGN_TYPES = ('USER_LOGIN', 'NEW_USER_REGISTER')
+# type 缺失时的 ID 兜底（含旧版 1 / 4）。
+CREDIT_CAMPAIGNS = (1, 4, 34, 62)
 
 # ── 令牌寿命（上游不给到期时间时兜底）──────────────────────
 # STS 临时凭证约 1 小时；refresh token 的寿命上游不回，按 30 天保守估算
@@ -88,39 +98,44 @@ CATALOG_TTL_SECONDS = 3600
 # 某一路来源连续失败后的退避窗口。
 CATALOG_SOURCE_BACKOFF = 5 * 60
 
-# 冷启动种子：首次发现前也要能给出模型列表；福利种子决定首次对话是否带
-# `maas_type: benefit`（少带一次就是一次 `model is not registered`）。
+# 冷启动种子：首次发现前也要能给出模型列表。名单取自 26.11.302 安装版
+# `/v1/model/builtin` 的实测结果（9 个 admin 模型，channel_source=codearts）。
+# 26.10 起「限时体验」模型（glm-5.3 / glm-5.3-flash / deepseek-v4.1-flash-1017 /
+# kimi-k3 / kimi-k3.1-pro）已注册进内置模型表，客户端不再给它们带
+# `maas_type: benefit`；福利网关仍单独存在，发现到才标福利。
 SEED_MODELS: tuple[str, ...] = (
     'GLM-5.2',
-    'GLM-5.2-ArkTS-SPARK',
-    'GLM-5.1',
-    'GLM-4.7',
-    'OpenPangu-2.0-Pro',
-    'OpenPangu-2.0-Flash',
-    'Qwen3-VL-235B',
-    'Qwen3.5-397B-A17B-VL',
-    'Qwen3.6-27B-VL',
-)
-SEED_BENEFIT_MODELS: tuple[str, ...] = (
-    'deepseek-v4-flash-0731',
-    'deepseek-v4-pro-0813',
+    'glm-5.3',
     'glm-5.3-flash',
+    'glm-5.2-sft-harmony',
+    'deepseek-v4.1-flash-1017',
+    'kimi-k3',
+    'kimi-k3.1-pro',
+    'openpangu-2.1-pro',
+    'speed',
 )
+SEED_BENEFIT_MODELS: tuple[str, ...] = ()
 # 旧版小写别名 → 上游注册名。上游按注册名**精确匹配（区分大小写）**，
-# 而客户端习惯写小写。
+# 而客户端习惯写小写。只保留 26.11 仍可用的模型；旧模型（GLM-5.1 / GLM-4.7 /
+# Qwen3-VL 等）不再映射到已下线 ID，交给上游报 `not registered`。
 STATIC_ALIASES: dict[str, str] = {
     'snap-chat': 'GLM-5.2',
     'glm-5.2': 'GLM-5.2',
-    'glm-5.1': 'GLM-5.1',
-    'glm-4.7': 'GLM-4.7',
-    'qwen3-vl-235b': 'Qwen3-VL-235B',
-    'qwen3.5-397b-a17b-vl': 'Qwen3.5-397B-A17B-VL',
-    'qwen3.6-27b-vl': 'Qwen3.6-27B-VL',
+    'glm-5.3': 'glm-5.3',
+    'glm-5.3-flash': 'glm-5.3-flash',
+    'glm-5.2-sft-harmony': 'glm-5.2-sft-harmony',
+    'glm-5.2-arkts-spark': 'glm-5.2-sft-harmony',
+    'deepseek-v4.1-flash-1017': 'deepseek-v4.1-flash-1017',
+    'deepseek-v4.1-flash': 'deepseek-v4.1-flash-1017',
+    'kimi-k3': 'kimi-k3',
+    'kimi-k3.1-pro': 'kimi-k3.1-pro',
+    'openpangu-2.1-pro': 'openpangu-2.1-pro',
+    'speed': 'speed',
 }
 # 目录里没有模型时的兜底默认（与种子第一项一致）。
 DEFAULT_MODEL = 'GLM-5.2'
-DEFAULT_CONTEXT_WINDOW = 128_000
-DEFAULT_MAX_TOKENS = 32_768
+DEFAULT_CONTEXT_WINDOW = 202_752
+DEFAULT_MAX_TOKENS = 65_536
 
 # ── 错误码 ─────────────────────────────────────────────────
 # 账号级并发 / 限流。

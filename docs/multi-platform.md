@@ -754,8 +754,8 @@ DuMate 的每日签到奖励由服务端 00:00 自动发放，手动签到时 `h
   落到内置默认模型，未收录的名字在本地就拒绝（上游会对未知模型静默回落默认
   模型并返回 200）。
 - `codearts/<model>` 走华为云 CodeArts 码道（单区域，STS 临时凭据池）。目录
-  里的 id 就是上游注册名（区分大小写：`GLM-5.2` / `Qwen3-VL-235B` /
-  `deepseek-v4-flash-0731` …）；请求名先做大小写归一与静态别名（`snap-chat` /
+  里的 id 就是上游注册名（区分大小写：`GLM-5.2` / `glm-5.3-flash` /
+  `deepseek-v4.1-flash-1017` …）；请求名先做大小写归一与静态别名（`snap-chat` /
   `glm-5.2` → `GLM-5.2`），`default` 落到 `GLM-5.2`。
 - `autoclawcn/<model>` / `autoclawcom/<model>` 走 AutoClaw（双区域，JWT 账号
   池）。两区模型名单不同，缓存也分开；`autoclawcn/` 只在 `realm=cn` 的账号里
@@ -2236,7 +2236,7 @@ API，协议事实来自其网页 / 桌面客户端共用的私有后端，核�
 | `refreshToken` | **一次性轮换**，每次刷新上游换发新的，旧的立即作废 |
 | `dpopJwk` | DPoP 私钥（P-256，`{kty,crv,x,y,d}`）；refresh_token 与它**绑定** |
 | `codeVerifier` | 登录时的 PKCE verifier，刷新时上游也要求带上 |
-| `clientId` | 签发 refresh_token 的 OAuth client，默认 `codearts-agent` |
+| `clientId` | 签发 refresh_token 的 OAuth client，默认 `codearts-snap` |
 
 - refresh_token 与 **client_id + DPoP 私钥**三者绑定：换一个 client_id 刷新回
   `invalid client id`，换一把私钥回 `InvalidDPoPHeader`，都是终态失效，只能
@@ -2255,13 +2255,15 @@ API，协议事实来自其网页 / 桌面客户端共用的私有后端，核�
 
 ### 17.2 网页登录（OAuth2 PKCE + DPoP）
 
-与官方插件一致：`client_id` = `codearts-agent`（= `uri_scheme`），
+与官方插件一致（26.11.302 安装版 / 插件 26.11.300）：`client_id` =
+`codearts-snap`（= `uri_scheme`，取自插件 `package.json` 的 `name`），
+`plugin-name` = `snap_vscode`，`plugin-version` = `26.11.300`，
 `code_challenge_method` 只认字符串 `SHA-256`（**不是**标准写法 `S256`）。
 
 1. 生成 `ticket_id` / `secret`（各 16 字节 hex）、PKCE
-   `(verifier, challenge)`、以及一把新的 DPoP 私钥；
+   `(verifier, challenge)`（verifier 为 128 位 hex）、以及一把新的 DPoP 私钥；
 2. 在 `127.0.0.1:<随机端口>` 起临时 HTTP 服务，回调路径 `/oauth/callback`
-   （与 `redirect_uri` 严格一致）；
+   （与 `redirect_uri`、授权页的 `auth_callback_url` 严格一致）；
 3. 让用户打开 `{PortalHost}/authorize?...`；
 4. Portal **两次**回调本机：第一次带 `secret` + `redirect`、不带 `code`（按 307
    跳去登录页）；第二次**只带 `code`**（实测 2026-09-16：
@@ -2365,7 +2367,7 @@ token 的寿命上游不回，无法当判据。
 
 | 来源 | 端点 | 说明 |
 | --- | --- | --- |
-| agent-center | `GET /v1/agent-center/agents/useragents?offset=0&limit=100&is_primary_agent=true` → `detail?agent_id=` | 取 `gpts.models`；默认 agent 口径与官方客户端一致（`agent_name=="CodeAgent"` 且 `alias.alias_zh_cn=="智能体"` 且 `show_in_ide`），退化 `is_primary_agent`，再退化首个 |
+| agent-center | `GET /v1/agent-center/agents/useragents?offset=0&limit=100&status=1&is_primary_agent=true&is_system=0&agent_tag=CodeArts%20Doer%20for%20coding&is_codearts=true`（头带 `plugin-version`）→ `detail?agent_id=` | 取 `gpts.models`；默认 agent 口径与官方客户端一致（`agent_name=="CodeAgent"` 且 `alias.alias_zh_cn=="智能体"` 且 `show_in_ide`），退化 `is_primary_agent`，再退化首个 |
 | 内置模型 | `GET /v1/model/builtin`（`Agent-Type: PromptCenter`） | `{builtinModels:[{model_id, model_name, model_desc, context_window, max_tokens}]}` |
 | 限时福利 | `GET {BENEFIT_HOST}/api/v1/gateway/config` | `{error_code:"0000", result:{base_url, models:[...]}}`；返回的模型全部标 `benefit=True` |
 
@@ -2377,31 +2379,40 @@ token 的寿命上游不回，无法当判据。
   替换**而非增补。
 - **模型目录不自动领取福利**（参考实现的 `claimAuto` 默认 true）：领取是写
   操作，只允许在显式 `checkin` / 平台任务时执行。
-- 读不到目录时回退 `constants.SEED_MODELS`（9 个常用模型）与
-  `SEED_BENEFIT_MODELS`（3 个福利模型）；福利种子决定首次对话是否带
-  `maas_type`，少带一次就是一次 `model is not registered`。
+- 读不到目录时回退 `constants.SEED_MODELS`（26.11 安装版 `/v1/model/builtin`
+  实测的 9 个模型）；福利种子已清空：26.10 起「限时体验」模型已进内置模型表，
+  客户端冷启动不再给它们带 `maas_type`。发现到福利网关的模型才标福利，
+  来源失败时继续沿用上一轮标记。
 
 ### 17.7 签到与积分
 
 三步走，都在 snap 根路径（不是 `/snap-manager`），头
-`Content-Type` / `Agent-Type: PromptCenter` / `X-Language: zh-cn`，并做 AK/SK
-签名：
+`Content-Type` / `Agent-Type: PromptCenter` / `X-Language: zh-cn` /
+`plugin-name` / `plugin-version` / `x-snap-traceid`，并做 AK/SK 签名：
 
 1. `GET /v1/ops/delivery?channel=IDE` 查活动列表（只读）；
 2. `POST /v1/ops/claim` `{campaignId, channel:"IDE",
-   idempotentKey:"claim_<ID>_<毫秒>"}`；
+   idempotentKey:"claim_<campaignId>_<benefitId|all>_<毫秒>"}`；
 3. `POST /v1/ops/confirm` `{campaignId}`。
 
-- 只处理 `campaignId` 1（每日签到）与 4（新用户）；`benefitUnit` 非空且非
-  `CREDIT` 跳过；按 `extra.startTime` / `endTime`（RFC3339Nano）判未开始 /
-  已结束。
-- 状态 `ELIGIBLE` 且 `claimable` 才 claim；`CLAIMED` **只补 confirm**（不得
-  重复领取）；`CONFIRMED` / `CONSUMED` 直接按「已领取」。
+- 只领两类：`USER_LOGIN`（每日签到）与 `NEW_USER_REGISTER`（新用户），
+  **按 `type` 识别、不写死活动 ID**（ID 会变：2026-11 每日签到是 34，
+  新用户是 62；旧版是 1 / 4）。学生认证 `STUDENT_CERTIFIED` 需要人工认证，
+  一律跳过。
+- 2026-11 实测每日签到是活动 34「每日签到领50积分」：`benefitAmount` /
+  `pendingTotalAmount` 都是 50，`status=ELIGIBLE` 且 `claimable=true` 才
+  claim，claim 成功后立刻 confirm。`CONFIRMED` / `CONSUMED` 按「今日已领」
+  处理，不再 claim。
+- `triggerMode=AUTO_GRANT` 的活动（新用户注册 300 积分）由上游自动入账，
+  不 claim、不 confirm；只回报「已自动发放」。
+- `benefitUnit` 非空且非 `CREDIT` 跳过；按 `extra.startTime` / `endTime`
+  （RFC3339Nano）判未开始 / 已结束。
+- 状态 `CLAIMED` **只补 confirm**（崩溃恢复，不得重复领取、不再记一次积分）。
 - 只有 `code == 0` 才算成功。**同一账号领取必须串行**：幂等键按毫秒生成，两个
   并发请求会各领一次。
 - 积分只能来自 claim 结果（`pendingTotalAmount` 优先，否则
-  `benefitAmount`）。**上游没有积分余额接口**，所以 `credits()` 返回的是累计
-  签到领取量，`remain` 为 `None`、`source` 为 `checkin`；一次都没领过时给
+  `benefitAmount`）。**插件协议没有积分余额接口**，所以 `credits()` 返回的是
+  累计签到领取量，`remain` 为 `None`、`source` 为 `checkin`；一次都没领过时给
   `credits_unsupported` 错误，而不是画一个假余额。
 - 签到失败只记签到结果，不计入推理错误、不冷却、不停用账号。
 

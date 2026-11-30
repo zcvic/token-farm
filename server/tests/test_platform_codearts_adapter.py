@@ -146,7 +146,8 @@ class DpopTest(unittest.TestCase):
 
     def test_pkce_pair_shape(self) -> None:
         verifier, challenge = dpop.pkce_pair()
-        self.assertEqual(len(verifier), 86)
+        self.assertEqual(len(verifier), 128)
+        self.assertTrue(all(ch in '0123456789abcdef' for ch in verifier))
         self.assertEqual(len(challenge), 43)
         import hashlib
         self.assertEqual(
@@ -238,19 +239,20 @@ class CatalogTest(_DbCase):
         # 目录里没有、也不是别名：原样返回，交给上游判。
         self.assertEqual(client.canonical_model('X-Custom', {}), 'X-Custom')
 
-    def test_benefit_falls_back_to_seed_when_catalog_missing(self) -> None:
-        self.assertTrue(catalog.is_benefit('ca_1', 'deepseek-v4-flash-0731'))
+    def test_benefit_is_false_before_first_discovery(self) -> None:
+        # 26.10 起「限时体验」模型已进内置模型表，客户端冷启动也不再猜 benefit。
+        self.assertFalse(catalog.is_benefit('ca_1', 'glm-5.3-flash'))
         self.assertFalse(catalog.is_benefit('ca_1', 'GLM-5.2'))
 
     def test_benefit_prefers_account_catalog(self) -> None:
         catalog.cache_put('ca_1', [
             {'id': 'GLM-5.2', 'benefit': True},
-            {'id': 'deepseek-v4-flash-0731', 'benefit': False}])
+            {'id': 'glm-5.3-flash', 'benefit': False}])
         self.assertTrue(catalog.is_benefit('ca_1', 'glm-5.2'))
         # 目录里明确标了「不是福利」：不能回退种子，否则会多带一次头。
-        self.assertFalse(catalog.is_benefit('ca_1', 'deepseek-v4-flash-0731'))
-        # 别的账号不受影响。
-        self.assertTrue(catalog.is_benefit('ca_2', 'deepseek-v4-flash-0731'))
+        self.assertFalse(catalog.is_benefit('ca_1', 'glm-5.3-flash'))
+        # 别的账号没有目录：福利种子已清空，冷启动不猜。
+        self.assertFalse(catalog.is_benefit('ca_2', 'glm-5.3-flash'))
 
     def test_source_backoff_blocks_until_reset(self) -> None:
         self.assertFalse(catalog.src_blocked('ca_1', 'benefit'))
@@ -296,8 +298,139 @@ class CatalogTest(_DbCase):
         models = catalog.seed_models()
         ids = {m['id'] for m in models}
         self.assertIn('GLM-5.2', ids)
-        self.assertIn('deepseek-v4-flash-0731', ids)
+        self.assertIn('deepseek-v4.1-flash-1017', ids)
+        self.assertIn('kimi-k3.1-pro', ids)
+        self.assertNotIn('deepseek-v4-flash-0731', ids)
         self.assertFalse(catalog.has_live_catalog())
+
+    def test_agent_list_uses_2611_filters(self) -> None:
+        seen: list[tuple[str, dict]] = []
+
+        async def fake_get(url, cred, headers, **kwargs):
+            seen.append((url, headers))
+            if 'useragents' in url:
+                return {'agents': [{'agent_id': 'a1',
+                                    'is_primary_agent': True}]}
+            return {'gpts': {'models': []}}
+
+        with mock.patch.object(client, '_get_json', new=fake_get):
+            asyncio.run(client.fetch_agent_models(
+                client.Credential('AK', 'SK', 'ST')))
+        list_url, headers = seen[0]
+        self.assertIn('status=1', list_url)
+        self.assertIn('is_system=0', list_url)
+        self.assertIn('agent_tag=CodeArts+Doer+for+coding', list_url)
+        self.assertIn('is_codearts=true', list_url)
+        self.assertEqual(headers['plugin-version'], C.PLUGIN_VERSION)
+
+
+# ── 签到 / 积分 ─────────────────────────────────────────────
+class CheckinTest(unittest.TestCase):
+    @staticmethod
+    def _campaign(campaign_id: int, kind: str, status: str, *,
+                  amount: float = 0, pending: float = 0,
+                  claimable: bool = False,
+                  trigger_mode: str = 'MANUAL_CLAIM') -> dict:
+        return {
+            'campaignId': campaign_id, 'type': kind, 'status': status,
+            'benefitAmount': amount, 'pendingTotalAmount': pending,
+            'benefitUnit': 'CREDIT', 'claimable': claimable,
+            'extra': {'triggerMode': trigger_mode,
+                      'startTime': '2026-10-26T16:00:00Z',
+                      'endTime': '2099-12-31T15:59:59Z'},
+        }
+
+    def test_claims_daily_50_and_skips_student_and_auto_grant(self) -> None:
+        campaigns = [
+            # 新用户 300：AUTO_GRANT，上游自动入账，不该 claim/confirm。
+            self._campaign(62, 'NEW_USER_REGISTER', 'CLAIMED', amount=300,
+                           trigger_mode='AUTO_GRANT'),
+            # 学生认证：要人工认证，绝不自动领。
+            self._campaign(39, 'STUDENT_CERTIFIED', None, amount=5000),
+            # 每日签到：2026-11 是活动 34，一天 50。
+            self._campaign(34, 'USER_LOGIN', 'ELIGIBLE', amount=50,
+                           pending=50, claimable=True),
+        ]
+        claimed: list[tuple[int, str]] = []
+        confirmed: list[int] = []
+
+        async def fake_campaigns(cred, **kwargs):
+            return campaigns
+
+        async def fake_claim(cred, campaign_id, **kwargs):
+            claimed.append((campaign_id, kwargs.get('benefit_id', '')))
+
+        async def fake_confirm(cred, campaign_id, **kwargs):
+            confirmed.append(campaign_id)
+
+        with mock.patch.object(client, 'fetch_campaigns', new=fake_campaigns), \
+                mock.patch.object(client, '_claim', new=fake_claim), \
+                mock.patch.object(client, '_confirm', new=fake_confirm):
+            out = asyncio.run(
+                client.checkin(client.Credential('AK', 'SK', 'ST')))
+        self.assertTrue(out['ok'])
+        self.assertEqual(out['credits'], 50.0)
+        self.assertEqual(claimed, [(34, '')])
+        self.assertEqual(confirmed, [34])
+        by_id = {c['campaign_id']: c for c in out['campaigns']}
+        self.assertNotIn(39, by_id, '学生认证活动不得自动领取')
+        self.assertEqual(by_id[62]['message'], '已自动发放')
+        self.assertIn('领取成功 +50 积分', out['message'])
+
+    def test_campaign_is_matched_by_type_when_id_changes(self) -> None:
+        campaigns = [self._campaign(999, 'USER_LOGIN', 'ELIGIBLE',
+                                    amount=50, pending=50, claimable=True)]
+        claimed: list[int] = []
+
+        async def fake_claim(cred, campaign_id, **kwargs):
+            claimed.append(campaign_id)
+
+        async def fake_confirm(cred, campaign_id, **kwargs):
+            pass
+
+        with mock.patch.object(client, 'fetch_campaigns',
+                               new=mock.AsyncMock(return_value=campaigns)), \
+                mock.patch.object(client, '_claim', new=fake_claim), \
+                mock.patch.object(client, '_confirm', new=fake_confirm):
+            out = asyncio.run(
+                client.checkin(client.Credential('AK', 'SK', 'ST')))
+        self.assertEqual(claimed, [999])
+        self.assertEqual(out['credits'], 50.0)
+
+    def test_already_confirmed_daily_is_not_claimed_again(self) -> None:
+        campaigns = [self._campaign(34, 'USER_LOGIN', 'CONFIRMED', amount=50)]
+
+        async def fail(*args, **kwargs):
+            raise AssertionError('已领取的签到不应再 claim/confirm')
+
+        with mock.patch.object(client, 'fetch_campaigns',
+                               new=mock.AsyncMock(return_value=campaigns)), \
+                mock.patch.object(client, '_claim', new=fail), \
+                mock.patch.object(client, '_confirm', new=fail):
+            out = asyncio.run(
+                client.checkin(client.Credential('AK', 'SK', 'ST')))
+        self.assertTrue(out['ok'])
+        self.assertEqual(out['credits'], 0.0)
+        self.assertEqual(out['campaigns'][0]['message'], '已领取')
+
+    def test_credit_requests_carry_plugin_headers(self) -> None:
+        seen: dict[str, dict] = {}
+
+        class FakeResponse:
+            status_code = 200
+            text = '{"code": 0, "data": {"items": []}}'
+
+        async def fake_request(method, url, **kwargs):
+            seen['headers'] = kwargs['headers']
+            return FakeResponse()
+
+        with mock.patch.object(client, '_request', new=fake_request):
+            campaigns = asyncio.run(client.fetch_campaigns(
+                client.Credential('AK', 'SK', 'ST')))
+        self.assertEqual(campaigns, [])
+        self.assertEqual(seen['headers']['plugin-name'], C.PLUGIN_NAME)
+        self.assertEqual(seen['headers']['plugin-version'], C.PLUGIN_VERSION)
+        self.assertEqual(len(seen['headers']['x-snap-traceid']), 32)
 
 
 # ── 对话协议 ────────────────────────────────────────────────
@@ -553,10 +686,12 @@ class CodeArtsAdapterTest(_DbCase):
         models = asyncio.run(self.adapter.list_models())
         ids = {m['id'] for m in models}
         self.assertIn('codearts/GLM-5.2', ids)
+        self.assertIn('codearts/glm-5.3-flash', ids)
         self.assertTrue(all(m['realm'] == 'cn' for m in models))
+        # 26.10 起限时体验模型已进内置表，冷启动不再猜 benefit。
         free = [m for m in models if m['id'] == 'codearts/glm-5.3-flash'][0]
-        self.assertTrue(free['free'])
-        self.assertEqual(free['badge'], '限免')
+        self.assertFalse(free['free'])
+        self.assertEqual(free['badge'], '')
 
     def test_list_models_saves_per_account_catalog(self) -> None:
         self._seed()
@@ -650,6 +785,8 @@ class CodeArtsAdapterTest(_DbCase):
 
     def test_benefit_model_sends_maas_type(self) -> None:
         self._seed()
+        # 只有目录里明确标了 benefit 的模型才带 maas_type（种子不再猜福利）。
+        catalog.cache_put('ca_1', [{'id': 'glm-5.3-flash', 'benefit': True}])
         _, opener = self._fake_stream(['data: {"text": "ok"}',
                                        'data: {"text": "[DONE]"}'])
         seen: dict = {}
@@ -826,8 +963,13 @@ class LoginTest(_DbCase):
     def test_authorize_url_uses_sha256_method_name(self) -> None:
         url = login.build_authorize_url('tid', 'chal', 12345)
         self.assertIn('code_challenge_method=SHA-256', url)
-        self.assertIn('client_id=codearts-agent', url)
-        self.assertIn('plugin-name=snap_AIIDE', url)
+        self.assertIn('client_id=codearts-snap', url)
+        self.assertIn('uri_scheme=codearts-snap', url)
+        self.assertIn('plugin-name=snap_vscode', url)
+        self.assertIn('plugin-version=26.11.300', url)
+        self.assertIn(
+            'auth_callback_url=http%3A%2F%2F127.0.0.1%3A12345%2Foauth%2Fcallback',
+            url)
         self.assertIn('port=12345', url)
         self.assertIn('ticket_id=tid', url)
 

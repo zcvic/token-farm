@@ -151,9 +151,13 @@ def verify_proof(token: str, *, expected_htu: str = '') -> dict[str, Any]:
 
 
 def pkce_pair() -> tuple[str, str]:
-    """PKCE：verifier 是 64 随机字节的 base64url，challenge 是它的 SHA-256。"""
+    """PKCE：verifier 是 64 随机字节的 **128 位 hex**，challenge 是它的 SHA-256。
+
+    与官方插件 `VERIFIER_LENGTH = 128` + `WordArray.random(64).toString(Hex)`
+    完全一致；challenge 用 base64url（无填充）。
+    """
     import hashlib
 
-    verifier = _b64url(os.urandom(64))
+    verifier = os.urandom(64).hex()
     challenge = _b64url(hashlib.sha256(verifier.encode('ascii')).digest())
     return verifier, challenge
