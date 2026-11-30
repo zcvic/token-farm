@@ -1721,4 +1721,33 @@ c478bc7896b1c0b183bb38eed45348b4f764db4b
 b8c466db49578ccb98030212aac96d27cb9ed52d
 
 
-
+# ---- 2026-11-30 第三十五批：上游 manager 72b12eed33 → 51352ad4d4，2 个非 merge 提交 ----
+#      仓库：https://github.com/ithtelab/workbuddy-manager
+#      本批取 1 项（折线图单轴）；另 1 项本仓已有等价实现（只补回归测试）；
+#      发版提交不取。
+#      已取（按本仓结构重写）：
+#        · e2fd82b825 积分收支折线图改回单 Y 轴（issue #500）：
+#          web/app/(main)/dashboard/page.tsx 的 LineChart 删掉 inc / exp 两根轴与
+#          两条 Line 的 yAxisId，收支共用一根刻度。
+#          为什么：收入与支出是同一个单位（积分），双轴各自缩放会把几十倍的量级差
+#          抹成「两条线差不多高」（上游实测收入 642 / 支出 21636），读者会得出
+#          相反的结论；支出小时贴着 0 是真实比例。柱状图本来就是 flowTop 统一
+#          上限的单轴，不受影响。新增 server/tests/test_dashboard_credits_flow_axis.py
+#          钉住「折线图恰好一根 YAxis、没有 yAxisId」，并反向验证守卫有分辨力。
+#      等价实现（只补测试，不改代码）：
+#        · e2fd82b825（0071）global 模型目录探测的 /v3/config 主路强制三段式
+#          CLI UA：本仓 CommonHeaders → rpcUAFor 对所有 RPC 路径默认就发三段式
+#          CLI UA（显式配置 UserAgent 时尊重覆盖，与补丁的「UserAgent 为空才
+#          覆写」条件一致），不存在「默认桌面单段 UA 被 400 code 12403 拒」的路径；
+#          upstream/internal/upstream/global_models_test.go 新增
+#          TestGlobalModelsV3UsesCLIUA 锁住这条门禁。
+#          与上游的一处既有差异：企业端点（/v2、/console）本仓也发 CLI UA，
+#          上游只在 v3 覆写、企业端点保留桌面单段；两边都能解析，不跟。
+#      未取：
+#        · 51352ad4d4 release v2.12.1：版本号 / CHANGELOG，本仓版本线与发版
+#          流程不同。
+#        · e2fd82b825 里的上游 CHANGELOG 与 dev/upstream-patches/0071 补丁文件：
+#          本仓是源码树，没有补丁目录；说明已落到上面的等价实现与测试。
+#      锚点提交：51352ad4d4bff64aa76bec5ab3535bafde0601be（本轮核对到的 HEAD）
+#      上一次基线：72b12eed33c5a0426ae267c9c73d3297768d0dad
+e2fd82b82583e89cfe438cf089954c90e7e1adfb

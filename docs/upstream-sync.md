@@ -958,6 +958,60 @@ CI、发版说明、版本号与 web 测试工作流提交（发版流程不同�
   `InvalidTokenError`）。本仓 kilo 适配层已把 401/403 归为
   `invalid_account` 并换号，属于同一语义，不取。
 
+### 已评估：上游 manager `72b12eed33..51352ad4d4`
+
+2026-11-29 的 2 个非 merge 提交，**取 1 项；另 1 项本仓已有等价实现（只补回归测试）**：
+
+- **取 `e2fd82b825` 的折线图部分**：积分收支折线改回单 Y 轴（issue #500）。
+  收入与支出是同一个单位（积分），双轴各自缩放会把几十倍的量级差抹成
+  「两条线差不多高」（上游实测收入 642 / 支出 21636），读者会得出相反的结论。
+  `web/app/(main)/dashboard/page.tsx` 删除 `inc` / `exp` 两根轴与两条 `<Line>`
+  的 `yAxisId`，收支共用一根刻度；柱状图本来就是 `flowTop` 统一上限的单轴，
+  不受影响。新增 `server/tests/test_dashboard_credits_flow_axis.py` 钉住
+  「折线图恰好一根 YAxis、没有 yAxisId」，并用一份故意写错的双轴源码反向验证
+  守卫本身有分辨力。
+- **`e2fd82b825` 的 0071（global `/v1/models` 走 CLI UA，issue #502）本仓已等价**：
+  本仓 `CommonHeaders` 对所有 RPC 路径都用 `rpcUAFor`，默认就是三段式 CLI UA
+  （显式配置 `UserAgent` 时尊重覆盖，与补丁「UserAgent 为空才覆写」的条件一致），
+  不存在「默认桌面单段 UA 被 400 code 12403 拒」的路径。补
+  `TestGlobalModelsV3UsesCLIUA` 锁住这条门禁。与上游的一处既有差异：企业端点
+  （`/v2`、`/console`）本仓也发 CLI UA，上游只在 v3 覆写、企业端点保留桌面单段；
+  两边都能解析，不跟。
+
+**不取**：`51352ad4d4`（release v2.12.1，仅版本号 / CHANGELOG）；
+`e2fd82b825` 里的上游 CHANGELOG 与 `dev/upstream-patches/0071` 补丁文件
+（本仓是源码树，没有补丁目录）。
+
+逐条见 `docs/reference/workbuddy-panel-ref.txt` 第三十五批。
+
+### 其他参考仓核查（2026-11-30）
+
+同一轮把所有 `deploy/*-ref.txt` 记录的上游/参考仓都核对了一遍：
+
+| 参考仓 | 记录锚点 | 当前 HEAD | 结论 |
+| --- | --- | --- | --- |
+| `misakano7545/workbuddy2api-panel` | `b8c466db49` | 同锚点 | 无新提交 |
+| `ZFXing-lite/discovery2api` | `763ed2f5` | 同锚点 | 无新提交 |
+| `shuishuipingan/qoder2api-hub` | `2b0981c9` (v1.10.4) | 同锚点 | 无新提交 |
+| `shuishuipingan/trae2api-hub` | `f7b75787` | 同锚点 | 无新提交 |
+| `HITZY2002/codearts2api` | `ee754d88` | 同锚点 | 无新提交 |
+| `xingluoyuankong/loomy2api` | `cb27afdc` | 同锚点 | 无新提交 |
+| `luawei1/cline2api` | `f459f003` | `68751e7e` | 与上次核对同 HEAD，无新提交 |
+| AutoClaw 6 个参考仓 | 2026-11-27 各锚点 | 全部同锚点 | 无新提交 |
+| `wearetheone777/dumate2api` | `db5c4348` | `72ae8149` | 较上次 `b2e79f8e` +26，DuMate 通道零改动，不取 |
+| `Kilo-Org/kilocode` | `bfdec549` | `557a2fb0` | 较上次 `e7ab222e` +35，`packages/kilo-gateway` 零改动，不取 |
+
+> 最后一列里的「上次」指上一轮核对到的 HEAD（cline `68751e7e`、dumate
+> `b2e79f8e`、kilo `e7ab222e`）**不是** ref 文件里的锚点：只有实际取到内容的
+> 批次才推进锚点，未取的新提交保持原锚点。
+
+- **dumate2api**：26 个新提交全部落在参考仓自己的 qoder / workbuddy / 管理端
+  （`src/qoder/*`、`src/workbuddy/*`、`src/admin/*`、`web/*` 与对应测试），
+  `src/dumate-*.js` 与 `src/qianfan-raw.js` 一行未动。本仓只取 DuMate 通道，
+  没有对等落点。
+- **kilocode**：35 个新提交里没有 `packages/kilo-gateway` 的改动，集中在 CI /
+  docs-sync / secrets 导出与其它包；本仓 kilo 适配层无对应面，不取。
+
 ```bash
 # 1) 在参考仓的临时 clone 里，把目标提交导出成补丁（一次一个提交）
 git format-patch -1 <commit> -o /tmp/sync
