@@ -58,12 +58,22 @@ DEFAULT_DESKTOP_SYNC = True
 DEFAULT_MIN_CREDITS = 5000
 # DuMate 对话消耗回补窗口：入账/展示时回溯同步最近多少天。
 DEFAULT_USAGE_SYNC_DAYS = 7
+# DuMate 自动抽奖：每天到点把有次数的账号抽完。抽奖次数不抽就过期，
+# 所以默认开启；时刻放在签到（默认 9 点）之后，避免刚好把当天新发的次数
+# 漏在签到前。
+DEFAULT_AUTO_DRAW = True
+DEFAULT_AUTO_DRAW_HOUR = 10
+# 积分倍率：本平台原生积分 → 面板统一积分。签到发放量与单次调用的扣费在不同
+# 平台量级差很多（例如 A 平台签到 1000 分、B 平台签到 100 分），密钥的积分
+# 限额只能按同一口径判定。默认 1 = 不换算，升级后行为不变。
+DEFAULT_CREDIT_SCALE = 1.0
 
 REQUEST_TIMEOUT_MIN, REQUEST_TIMEOUT_MAX = 10, 900
 IDLE_TIMEOUT_MIN, IDLE_TIMEOUT_MAX = 10, 600
 MAX_ACCOUNTS_TRY_MIN, MAX_ACCOUNTS_TRY_MAX = 1, 10
 SESSION_AFFINITY_TTL_MIN, SESSION_AFFINITY_TTL_MAX = 60, 12 * 3600
 MIN_CREDITS_MIN, MIN_CREDITS_MAX = 0, 10_000_000
+CREDIT_SCALE_MIN, CREDIT_SCALE_MAX = 0.01, 1000.0
 
 # name -> (默认值 / 默认值工厂, 下限, 上限, 界面文案用的中文名)
 # 工厂只用于「默认值来自环境变量」的项（`solo_max_tokens` 的 TF_TRAE_*）：每次
@@ -92,6 +102,10 @@ _INT_FIELDS: dict[str, tuple[_IntDefault, int, int, str]] = {
     # 首次补账越完整，但上游请求也越多；默认 7 天与用量弹窗的展示窗口一致。
     'usage_sync_days': (
         DEFAULT_USAGE_SYNC_DAYS, 1, 90, '消耗记录回补'),
+    # ── DuMate：自动抽奖时刻（0-23 整点）──
+    # 由 `services/platformdraw.py` 每分钟巡检一次；同一平台同一小时只跑一次。
+    'auto_draw_hour': (
+        DEFAULT_AUTO_DRAW_HOUR, 0, 23, '自动抽奖时刻'),
     # ── Trae：模型目录缓存与刷新退避 ──
     # 默认值就是原先 `adapter.py` 里的那几个常量。目录刷新失败时的指数退避
     # 起点与封顶也一起放出，避免「等半小时才重试」只能改代码。
@@ -121,6 +135,9 @@ _BOOL_FIELDS: dict[str, tuple[bool, str]] = {
     # DuMate 的对话扣费只在上游会话记录里，网关的 usage 没有积分字段。打开后
     # 会把记录同步进积分收支的支出账本；默认关闭 = 维持旧行为（只在弹窗展示）。
     'usage_ledger': (False, '对话消耗入账'),
+    # DuMate 自动抽奖：每天到点检查所有账号的抽奖次数，有就抽完。抽奖次数
+    # 过期作废，所以默认开启；用户可在「设置 → 上游配置」关闭或改时刻。
+    'auto_draw': (DEFAULT_AUTO_DRAW, '自动抽奖'),
 }
 
 # Trae 协议兼容开关：name -> (config 属性, 中文名)。
@@ -207,7 +224,7 @@ _LOOMY = frozenset({
 # （`catalog.read_desktop_models()`），本进程根本不发目录请求，放出来就是一个
 # 改了也不会生效的字段。
 _DUMATE = (_LOOMY - {'min_credits', 'catalog_timeout'}) \
-    | {'usage_ledger', 'usage_sync_days'}
+    | {'usage_ledger', 'usage_sync_days', 'auto_draw', 'auto_draw_hour'}
 # MiniMax Code 同为原生选号 / 目录缓存 / 冷却，且目录是**真的**在线拉取
 # （`_live_models` 带 `catalog_timeout`），所以保留 Loomy 的整组字段。
 # 额外支持网页设备码登录（路由不按能力表过滤登录，这里只是保持与适配器声明
@@ -465,6 +482,16 @@ def idle_timeout(platform: str) -> int:
 
 def max_accounts_try(platform: str) -> int:
     return _read_int(platform, 'max_accounts_try')
+
+
+def auto_draw(platform: str) -> bool:
+    """是否开启自动抽奖（仅 DuMate 有该设置）。"""
+    return _read_bool(platform, 'auto_draw')
+
+
+def auto_draw_hour(platform: str) -> int:
+    """自动抽奖的整点（0-23）。"""
+    return _read_int(platform, 'auto_draw_hour')
 
 
 def min_credits(platform: str) -> int:

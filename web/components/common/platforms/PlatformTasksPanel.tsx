@@ -1162,6 +1162,9 @@ export function PlatformTasksPanel({
               </Button>
             </div>
             <div className="space-y-2 px-3.5 py-3">
+              <p className="text-[11px] leading-5 text-muted-foreground">
+                {t('platforms.tasks.drawAutoHint')}
+              </p>
               {drawResult ? (
                 <div className="rounded-xl bg-background/60 px-3 py-2">
                   <div className="flex items-center gap-1.5 text-xs">

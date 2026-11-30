@@ -26,8 +26,8 @@ from .routers import (
 )
 from .services import (
     accountlog, accountrisk, autoupdate, cooling, dailyplan, gatewaycors,
-    modelpolicy, modelrecovery, pgsync, qoderaccountlog, renew, requestctx,
-    tasklog, taskrun, watchdog,
+    modelpolicy, modelrecovery, pgsync, platformdraw, qoderaccountlog, renew,
+    requestctx, tasklog, taskrun, watchdog,
 )
 
 # 最早时刻把标准输出/错误钉成 UTF-8：Windows 中文区域默认按 cp936 编码，日志里
@@ -100,6 +100,9 @@ def _start_services() -> None:
     # 每日任务计划（签到 / 领奖 / 做任务）：管理端自己的调度器，把「一键」动作
     # 做成每天到点自动跑。默认全部关闭，由用户在账号页显式开启（full 有风控风险）。
     dailyplan.start_scheduler()
+    # 平台账号的每日自动抽奖（当前是 DuMate）：按平台设置的时间，
+    # 检查哪些号还有抽奖次数，有就自动用完。默认开启（次数过期作废）。
+    platformdraw.start_scheduler()
     # 修正历史用量：Trae 平台的版本由账号决定，而旧代码只按模型名前缀判，
     # 国际版调用被记成了国内版（一次性，幂等）。
     try:
@@ -135,6 +138,7 @@ async def _stop_services() -> None:
     cooling.stop_scheduler()
     modelrecovery.stop_scheduler()
     dailyplan.stop_scheduler()
+    platformdraw.stop_scheduler()
     accountlog.stop_collector()
     qoderaccountlog.stop_collector()
     pgsync.stop_scheduler()

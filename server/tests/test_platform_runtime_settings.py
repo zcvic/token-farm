@@ -69,6 +69,11 @@ class DefaultsTest(_DbCase):
         self.assertEqual(dumate['usage_sync_days'], 7)
         self.assertEqual(dumate['runtime_limits']['usage_sync_days'],
                          {'min': 1, 'max': 90})
+        # 抽奖次数过期作废：自动抽奖默认开启，默认放在签到之后的 10 点。
+        self.assertTrue(dumate['auto_draw'])
+        self.assertEqual(dumate['auto_draw_hour'], 10)
+        self.assertEqual(dumate['runtime_limits']['auto_draw_hour'],
+                         {'min': 0, 'max': 23})
 
     def test_trae_cache_and_cooldown_defaults_match_the_old_constants(self) -> None:
         """缓存 TTL / 退避 / 积分查询的默认值就是原先 adapter.py 的常量。"""
@@ -121,9 +126,14 @@ class DefaultsTest(_DbCase):
         dumate = runtime_settings.capabilities('dumate')
         self.assertTrue(dumate['usage_ledger'])
         self.assertTrue(dumate['usage_sync_days'])
+        # 自动抽奖同样只在 DuMate 实现（`auto_draw_all`），别给别的平台露假开关。
+        self.assertTrue(dumate['auto_draw'])
+        self.assertTrue(dumate['auto_draw_hour'])
         for name in ('trae', 'qoder', 'loomy', 'minimax', 'discovery', 'kilo'):
             self.assertFalse(runtime_settings.capabilities(name)['usage_ledger'])
             self.assertFalse(runtime_settings.capabilities(name)['usage_sync_days'])
+            self.assertFalse(runtime_settings.capabilities(name)['auto_draw'])
+            self.assertFalse(runtime_settings.capabilities(name)['auto_draw_hour'])
         # Discovery / Kilo / Cline 共用 `_NATIVE_POOL`：与 Loomy 同一组选号 /
         # 缓存 / 冷却，但都**没有**保底积分（余额口径不是积分），目录则都是
         # 真在线拉取（Discovery 的目录拉取同时是额度探针），所以留 timeout。
@@ -266,6 +276,22 @@ class SaveTest(_DbCase):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     runtime_settings.save('dumate', bad)
+
+    def test_dumate_auto_draw_round_trips(self) -> None:
+        runtime_settings.save('dumate', {'auto_draw': False,
+                                         'auto_draw_hour': 23})
+        self.assertFalse(runtime_settings.auto_draw('dumate'))
+        self.assertEqual(runtime_settings.auto_draw_hour('dumate'), 23)
+        for bad in ({'auto_draw_hour': -1}, {'auto_draw_hour': 24},
+                    {'auto_draw': 'yes'}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    runtime_settings.save('dumate', bad)
+        # 其它平台没有这个能力：保存时必须明确报错，而不是静默写进库。
+        with self.assertRaises(ValueError):
+            runtime_settings.save('loomy', {'auto_draw': False})
+        with self.assertRaises(ValueError):
+            runtime_settings.save('trae', {'auto_draw_hour': 8})
 
     def test_panel_override_wins_over_environment(self) -> None:
         """显式保存过的值优先；没保存的字段仍跟随 TF_TRAE_*。"""

@@ -4,6 +4,8 @@ import {useCallback, useEffect, useMemo, useState} from 'react';
 import {
   Activity,
   CalendarClock,
+  Coins,
+  Dices,
   Gauge,
   Loader2,
   Network,
@@ -80,15 +82,15 @@ const GATEWAY_DEFAULT = '__gateway_default__';
 const NUMERIC_KEYS: readonly NumericKey[] = [
   'max_in_flight', 'checkin_concurrency', 'checkin_delay_min', 'checkin_delay_max',
   'request_timeout', 'idle_timeout', 'max_accounts_try', 'min_credits',
-  'session_affinity_ttl', 'usage_sync_days',
+  'session_affinity_ttl', 'usage_sync_days', 'auto_draw_hour',
   'catalog_ttl', 'catalog_retry_ttl', 'catalog_timeout',
   'catalog_backoff_base', 'catalog_backoff_max',
   'credits_ttl', 'credits_timeout', 'cooldown_429', 'cooldown_5xx',
-  'solo_max_tokens',
+  'solo_max_tokens', 'credit_scale',
 ];
 
 const SWITCH_KEYS: readonly PlatformSwitchField[] = [
-  'session_affinity', 'desktop_sync', 'web_tools', 'usage_ledger',
+  'session_affinity', 'desktop_sync', 'web_tools', 'usage_ledger', 'auto_draw',
   'native_tools', 'text_tool_rescue', 'text_tool_tags', 'tool_protocol_hint',
   'degenerate_call_error', 'rescue_tail_strict',
   'reasoning_effort', 'reasoning_as_content',
@@ -108,6 +110,7 @@ const NUMERIC_LABEL: Record<PlatformNumericField, string> = {
   min_credits: 'configMinCredits',
   session_affinity_ttl: 'configAffinityTtl',
   usage_sync_days: 'configUsageSyncDays',
+  auto_draw_hour: 'configAutoDrawHour',
   catalog_ttl: 'configCatalogTtl',
   catalog_retry_ttl: 'configCatalogRetryTtl',
   catalog_timeout: 'configCatalogTimeout',
@@ -633,6 +636,33 @@ export function PlatformConfigPanel({
               'usage_sync_days',
               t('platforms.configUsageSyncDays'),
               t('platforms.configUsageSyncDaysHint'))}
+          </div>
+        </section>
+      )}
+
+      {/* ── DuMate：自动抽奖 ──
+          抽奖次数不抽就过期，但任务页的抽奖要一个个号点。这里按平台设置一个
+          整点，巡检器到点扫描所有有次数的账号并自动用完；默认开启。 */}
+      {(caps?.auto_draw || caps?.auto_draw_hour) && (
+        <section className="rounded-[20px] bg-muted p-4">
+          <div className="mb-3 flex items-center gap-2">
+            <Dices className="h-3.5 w-3.5 text-muted-foreground" />
+            <span className="text-sm font-medium">
+              {t('platforms.configSectionAutoDraw')}
+            </span>
+          </div>
+          <p className="mb-2.5 text-[11px] leading-4 text-muted-foreground">
+            {t('platforms.configAutoDrawIntro')}
+          </p>
+          <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-2">
+            {caps?.auto_draw && switchRow(
+              'auto_draw',
+              t('platforms.configAutoDraw'),
+              t('platforms.configAutoDrawHint'))}
+            {caps?.auto_draw_hour && numField(
+              'auto_draw_hour',
+              t('platforms.configAutoDrawHour'),
+              t('platforms.configAutoDrawHourHint'))}
           </div>
         </section>
       )}

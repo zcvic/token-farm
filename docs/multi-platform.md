@@ -429,6 +429,8 @@ registry.register(FooAdapter())
 - **DuMate / MiniMax Code 的设置集**：直接复用 Loomy 那一组选号 / 缓存 / 冷却
   参数（见 `server/platforms/settings.py` 的 `_DUMATE`、`_MINIMAX`）。两边都支持
   网页登录：MiniMax Code 走 OAuth 设备码，DuMate 走百度 Passport 扫码（见下节）。
+  DuMate 另有 `usage_ledger` / `usage_sync_days`（对话扣费入账）与
+  `auto_draw` / `auto_draw_hour`（每日自动抽奖，默认开、10 点）。
   DuMate 的凭证仍是网页 Cookie，手工导入后**不联网**校验，首次刷新或对话时才
   向上游换 token。
 - **Discovery / Kilo / Cline 的设置集**：同一组选号 / 缓存 / 冷却参数，集中在
@@ -1510,6 +1512,8 @@ Trae 事件 → OpenAI chunk：
   成长任务（字段归一 / 自动完成 / 410121 / 一键完成的跳过口径）、抽奖（请求体
   双幂等键、每次新 UUID、空池）、邀请码（拒绝自己的码 / 大小写只 strip）、
   任务缓存的按路回落，以及百度扫码登录的事件 / 兑换解析与会话状态机。
+- `server/tests/test_platform_auto_draw.py`：每日自动抽奖巡检的到点 / 开关 /
+  同一小时只跑一次 / 单平台失败隔离；抽奖循环在 DuMate 适配器测试里覆盖。
 - `server/tests/test_platform_minimax_adapter.py`：MiniMax Code 的账号脱敏、目录解析、
   双区选号、refresh token 轮换落盘（含换发后清掉旧 refresh 到期时间）、401 重试、
   签到 / 积分、OpenAI ↔ Anthropic 请求 / 响应 / 流式翻译。

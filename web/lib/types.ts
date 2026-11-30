@@ -2466,6 +2466,8 @@ export type PlatformNumericField =
   | 'min_credits'
   // DuMate：对话消耗入账的回补窗口（天）
   | 'usage_sync_days'
+  // DuMate：每日自动抽奖的整点（0-23）
+  | 'auto_draw_hour'
   // Trae：模型目录缓存 / 刷新退避
   | 'catalog_ttl' | 'catalog_retry_ttl' | 'catalog_timeout'
   | 'catalog_backoff_base' | 'catalog_backoff_max'
@@ -2474,13 +2476,17 @@ export type PlatformNumericField =
   // Trae：429 / 5xx 冷却（0 = 旧行为：直接上抛）
   | 'cooldown_429' | 'cooldown_5xx'
   // Trae：SOLO 通道的默认输出预算
-  | 'solo_max_tokens';
+  | 'solo_max_tokens'
+  // 积分倍率：本平台原生积分 → 面板统一积分（小数，默认 1）
+  | 'credit_scale';
 
 /** 布尔开关：会话 / 回写 / 本地 Web 工具 + Trae 的协议兼容开关。 */
 export type PlatformSwitchField =
   | 'session_affinity' | 'desktop_sync' | 'web_tools'
   // DuMate：把对话扣费计入积分收支（默认关闭）
   | 'usage_ledger'
+  // DuMate：每天到点把有次数的账号抽完（默认开启，次数过期作废）
+  | 'auto_draw'
   | 'native_tools' | 'text_tool_rescue' | 'text_tool_tags'
   | 'tool_protocol_hint' | 'degenerate_call_error' | 'rescue_tail_strict'
   | 'reasoning_effort' | 'reasoning_as_content'
@@ -2554,6 +2560,10 @@ export interface PlatformSettings {
   usage_sync_days: number;
   /** DuMate：是否把对话扣费计入积分收支（默认关闭 = 只在用量弹窗展示） */
   usage_ledger: boolean;
+  /** DuMate：是否每天到点自动抽奖（默认开启） */
+  auto_draw: boolean;
+  /** DuMate：自动抽奖的整点（0–23，默认 10 点） */
+  auto_draw_hour: number;
   /** 同一会话是否固定到同一账号（仅 Trae，默认开启） */
   session_affinity: boolean;
   /** 会话亲和的滑动 TTL（秒，默认 30 分钟） */

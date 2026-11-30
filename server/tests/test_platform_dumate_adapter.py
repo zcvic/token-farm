@@ -1203,6 +1203,106 @@ class DumateAdapterTest(unittest.TestCase):
                 asyncio.run(self.adapter.run_task('dm_1', 'draw'))
         self.assertEqual(ctx.exception.code, 'no_draws')
 
+    def test_auto_draw_uses_all_draws_and_skips_empty_accounts(self) -> None:
+        self._seed(uid='dm_1', cookie='BDUSS=one; BAIDUID=x')
+        self._seed(uid='dm_2', cookie='BDUSS=two; BAIDUID=y')
+        posts: list[str] = []
+
+        async def fake_status(cookie, **kwargs):
+            return {'remaining_draws': 2 if 'one' in cookie else 0,
+                    'prizes': [], 'my_prizes': [], 'winning_records': []}
+
+        async def fake_draw(cookie, request_id, **kwargs):
+            posts.append(cookie)
+            return {'draw_record_id': f'dr-{len(posts)}',
+                    'remaining_draws': 1, 'prize_name': '积分',
+                    'prize_type': 'VIRTUAL', 'prize': {}, 'raw': {}}
+
+        with mock.patch.object(C, 'AUTO_DRAW_INTERVAL_SECONDS', 0), \
+                mock.patch.object(C, 'AUTO_DRAW_ACCOUNT_INTERVAL_SECONDS', 0), \
+                mock.patch.object(client, 'draw_status', new=fake_status), \
+                mock.patch.object(client, 'draw', new=fake_draw):
+            out = asyncio.run(self.adapter.auto_draw_all())
+
+        self.assertTrue(out['ok'])
+        self.assertEqual(out['accounts'], 2)
+        self.assertEqual(out['drawn'], 2)
+        self.assertEqual(out['skipped'], 1)
+        self.assertEqual(out['failed'], 0)
+        self.assertEqual(len(posts), 2)
+        self.assertTrue(all('one' in cookie for cookie in posts),
+                        '没有次数的账号不该请求抽奖接口')
+        self.assertEqual(len(out['prizes']), 2)
+        by_uid = {row['uid']: row for row in out['results']}
+        self.assertEqual(by_uid['dm_1']['drawn'], 2)
+        self.assertTrue(by_uid['dm_2']['skipped'])
+
+    def test_auto_draw_isolates_account_failures(self) -> None:
+        self._seed(uid='dm_1', cookie='BDUSS=bad; BAIDUID=x')
+        self._seed(uid='dm_2', cookie='BDUSS=ok; BAIDUID=y')
+
+        async def fake_status(cookie, **kwargs):
+            if 'bad' in cookie:
+                raise PlatformError('上游挂了', status=502, code='upstream')
+            return {'remaining_draws': 1, 'prizes': [], 'my_prizes': [],
+                    'winning_records': []}
+
+        async def fake_draw(cookie, request_id, **kwargs):
+            return {'draw_record_id': 'dr-1', 'remaining_draws': 0,
+                    'prize_name': '积分', 'prize_type': 'VIRTUAL',
+                    'prize': {}, 'raw': {}}
+
+        with mock.patch.object(C, 'AUTO_DRAW_INTERVAL_SECONDS', 0), \
+                mock.patch.object(C, 'AUTO_DRAW_ACCOUNT_INTERVAL_SECONDS', 0), \
+                mock.patch.object(client, 'draw_status', new=fake_status), \
+                mock.patch.object(client, 'draw', new=fake_draw):
+            out = asyncio.run(self.adapter.auto_draw_all())
+
+        self.assertFalse(out['ok'])
+        self.assertEqual(out['failed'], 1)
+        self.assertEqual(out['drawn'], 1, '一个号失败不能拖垮其它号')
+        by_uid = {row['uid']: row for row in out['results']}
+        self.assertFalse(by_uid['dm_1']['ok'])
+        self.assertEqual(by_uid['dm_1']['code'], 'upstream')
+        self.assertTrue(by_uid['dm_2']['ok'])
+
+    def test_auto_draw_caps_runaway_remaining_count(self) -> None:
+        self._seed()
+        posts: list[str] = []
+
+        async def fake_status(cookie, **kwargs):
+            return {'remaining_draws': 99, 'prizes': [], 'my_prizes': [],
+                    'winning_records': []}
+
+        async def fake_draw(cookie, request_id, **kwargs):
+            posts.append(request_id)
+            return {'draw_record_id': f'dr-{len(posts)}',
+                    'remaining_draws': 99, 'prize_name': '积分',
+                    'prize_type': 'VIRTUAL', 'prize': {}, 'raw': {}}
+
+        with mock.patch.object(C, 'AUTO_DRAW_MAX_PER_ACCOUNT', 5), \
+                mock.patch.object(C, 'AUTO_DRAW_INTERVAL_SECONDS', 0), \
+                mock.patch.object(client, 'draw_status', new=fake_status), \
+                mock.patch.object(client, 'draw', new=fake_draw):
+            out = asyncio.run(self.adapter.auto_draw_all())
+
+        self.assertEqual(out['drawn'], 5)
+        self.assertEqual(len(posts), 5, '上游返回异常大的次数时要按上限收住')
+
+    def test_auto_draw_skips_disabled_and_cooling_accounts(self) -> None:
+        self._seed(uid='dm_1', disabled=True)
+        self._seed(uid='dm_2', coolingUntil=time.time() + 3600)
+
+        async def fail_status(*args, **kwargs):
+            raise AssertionError('停用 / 冷却账号不该被扫描')
+
+        with mock.patch.object(client, 'draw_status', new=fail_status):
+            out = asyncio.run(self.adapter.auto_draw_all())
+
+        self.assertEqual(out['accounts'], 0)
+        self.assertEqual(out['drawn'], 0)
+        self.assertEqual(out['skipped'], 0)
+
     def test_draw_body_carries_uuid_in_both_keys(self) -> None:
         """网页 bundle 用 `x-bce-request-id`，参考实现用 `request_id`；两个都带。"""
         seen: dict = {}

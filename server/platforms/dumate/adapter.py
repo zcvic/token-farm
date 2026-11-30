@@ -1037,6 +1037,120 @@ class DumateAdapter(PlatformAdapter):
             'data': result.get('raw') or {},
         }
 
+    async def auto_draw_all(self) -> dict:
+        """每日自动抽奖：把每个可用账号的剩余次数抽完。
+
+        供 `services/platformdraw.py` 调用。先读一次 `draw_status` 判断有没有
+        次数，有就连续抽到用完；没有次数、或抽到一半上游说没了，都按「无次数」
+        收尾，不算失败。单个账号失败不影响后面的账号——每日任务不能因为一个
+        号 502 就整批中断。
+
+        跳过停用与冷却中的账号：这两个状态表示「现在不要动它」。
+        """
+        accounts = [
+            account for account in store.list_accounts()
+            if not store.is_disabled(account)
+            and not store.is_cooling(account)
+            and str(account.get('cookie') or '').strip()
+        ]
+        results: list[dict] = []
+        prizes: list[dict] = []
+        drawn = skipped = failed = needs_claim = 0
+
+        for index, account in enumerate(accounts):
+            uid = str(account.get('uid') or '')
+            nickname = str(account.get('nickname') or '')
+            if not uid:
+                continue
+            row: dict[str, Any] = {
+                'uid': uid, 'nickname': nickname, 'ok': True,
+                'drawn': 0, 'skipped': False,
+            }
+            try:
+                async with self._task_lock(uid):
+                    proxy = self._proxy_for(account)
+                    timeout = self._session_timeout()
+                    status = await client.draw_status(
+                        str(account.get('cookie') or ''), proxy=proxy,
+                        timeout=timeout)
+                    remaining = status.get('remaining_draws')
+                    if isinstance(remaining, int) and remaining <= 0:
+                        row.update(skipped=True, remaining_draws=0)
+                        skipped += 1
+                        results.append(row)
+                        continue
+                    # 上游没给剩余次数时只试一次：抽不到就按无次数收尾，
+                    # 不要把「未知」当成「有很多」循环打上游。
+                    budget = C.AUTO_DRAW_MAX_PER_ACCOUNT
+                    if isinstance(remaining, int):
+                        budget = min(remaining, budget)
+                    else:
+                        budget = 1
+                    for attempt in range(budget):
+                        if attempt:
+                            await asyncio.sleep(C.AUTO_DRAW_INTERVAL_SECONDS)
+                        try:
+                            item = await self._draw(uid)
+                        except PlatformError as exc:
+                            # 次数刚好被别的入口用掉：正常收尾。
+                            if exc.status == 409 or exc.code == 'no_draws':
+                                break
+                            raise
+                        drawn += 1
+                        row['drawn'] = row['drawn'] + 1
+                        row['remaining_draws'] = item.get('remaining_draws')
+                        if item.get('needs_claim'):
+                            needs_claim += 1
+                        record = {
+                            'uid': uid,
+                            'nickname': nickname,
+                            'prize_name': item.get('prize_name') or '',
+                            'prize_type': item.get('prize_type') or '',
+                            'draw_record_id': item.get('draw_record_id'),
+                            'needs_claim': bool(item.get('needs_claim')),
+                        }
+                        prizes.append(record)
+                        row.setdefault('prizes', []).append(record)
+                    if not row['drawn']:
+                        row['skipped'] = True
+                        skipped += 1
+                    results.append(row)
+            except PlatformError as exc:
+                failed += 1
+                row.update(ok=False, error=exc.message, code=exc.code)
+                results.append(row)
+            except Exception as exc:  # noqa: BLE001 —— 单号异常不拖垮整批
+                failed += 1
+                row.update(ok=False, error=str(exc) or '抽奖失败')
+                results.append(row)
+            # 账号之间留一点间隔，避免同一出口 IP 连续请求触发频控。
+            if index < len(accounts) - 1:
+                await asyncio.sleep(C.AUTO_DRAW_ACCOUNT_INTERVAL_SECONDS)
+
+        if not accounts:
+            message = '没有可自动抽奖的账号'
+        else:
+            parts = [f'{len(accounts)} 个账号共抽 {drawn} 次']
+            if skipped:
+                parts.append(f'{skipped} 个无次数')
+            if failed:
+                parts.append(f'{failed} 个失败')
+            if needs_claim:
+                parts.append(f'{needs_claim} 个实物奖待领取')
+            message = '，'.join(parts)
+        return {
+            'ok': failed == 0,
+            'action': 'auto_draw',
+            'accounts': len(accounts),
+            'drawn': drawn,
+            'skipped': skipped,
+            'failed': failed,
+            'needs_claim': needs_claim,
+            'prizes': prizes,
+            'results': results,
+            'message': message,
+        }
+
     async def _claim_prize(self, account_id: str, draw_record_id: str,
                            contact: str = '') -> dict:
         """领取实物奖品（积分 / 会员类奖品抽到即到账，不要调这个）。"""
