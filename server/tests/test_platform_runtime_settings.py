@@ -765,5 +765,43 @@ class TraeProtocolWiringTest(_DbCase):
         self.assertFalse(kwargs['strict_tail'])
 
 
+class CreditScaleTest(_DbCase):
+    """积分倍率：平台原生积分 × 倍率 = 面板统一积分。"""
+
+    def test_default_is_one_and_visible_to_the_panel(self) -> None:
+        values = runtime_settings.load('trae')
+        self.assertEqual(values['credit_scale'], 1.0)
+        self.assertEqual(values['runtime_limits']['credit_scale'],
+                         {'min': 0.01, 'max': 1000.0})
+        self.assertTrue(values['capabilities']['credit_scale'])
+        self.assertEqual(runtime_settings.scale_credit('trae', 120.5), 120.5)
+        self.assertIsNone(runtime_settings.scale_credit('trae', None))
+
+    def test_capabilities_only_for_real_platforms(self) -> None:
+        for name in ('trae', 'qoder', 'loomy', 'dumate', 'lingxi', 'accio'):
+            self.assertTrue(runtime_settings.capabilities(name)['credit_scale'],
+                            name)
+        # WorkBuddy 走默认上游口径；组合是虚拟平台，请求最终落到成员平台。
+        self.assertFalse(runtime_settings.capabilities('combo')['credit_scale'])
+        self.assertFalse(runtime_settings.capabilities('')['credit_scale'])
+        self.assertFalse(runtime_settings.capabilities('fake')['credit_scale'])
+
+    def test_save_is_per_platform_and_applies_the_multiplier(self) -> None:
+        runtime_settings.save('trae', {'credit_scale': 2.5})
+        self.assertEqual(runtime_settings.credit_scale('trae'), 2.5)
+        # 其他平台不受影响。
+        self.assertEqual(runtime_settings.credit_scale('qoder'), 1.0)
+        self.assertEqual(runtime_settings.scale_credit('trae', 40), 100.0)
+        self.assertEqual(runtime_settings.scale_credit('qoder', 40), 40.0)
+
+    def test_invalid_values_are_rejected(self) -> None:
+        for bad in (0, -1, 'abc', True, float('inf'), float('nan'), 10001):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                runtime_settings.save('trae', {'credit_scale': bad})
+        # 不支持该字段的平台提交了要明确报错，不能静默写入。
+        with self.assertRaises(ValueError):
+            runtime_settings.save('combo', {'credit_scale': 2})
+
+
 if __name__ == '__main__':
     unittest.main()

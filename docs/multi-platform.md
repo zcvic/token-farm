@@ -336,7 +336,7 @@ registry.register(FooAdapter())
 | GET | `/api/platforms/{name}/accounts/{id}/usage` | 额度快照 |
 | POST | `/api/platforms/{name}/accounts/{id}/checkin` | 单个签到 |
 | POST | `/api/platforms/{name}/checkin-all` | 批量签到（并发与账号间隔按平台设置，默认并发 2、间隔 2–5 秒；单条失败不中断；跳过已冻结账号） |
-| GET | `/api/platforms/{name}/settings` | 平台设置：单账号在途上限（总吞吐按可用账号数折算）+ 批量签到节奏 + 请求超时 / 换号次数 / 平台专属开关（会话亲和、桌面端回写），以及设置页顶部的本地「平台概况」（账号池状态 + 已登记积分，不发上游请求） |
+| GET | `/api/platforms/{name}/settings` | 平台设置：单账号在途上限（总吞吐按可用账号数折算）+ 批量签到节奏 + 请求超时 / 换号次数 / 平台专属开关（会话亲和、桌面端回写）+ 积分倍率（本平台原生积分 → 面板统一积分，默认 1），以及设置页顶部的本地「平台概况」（账号池状态 + 已登记积分，不发上游请求） |
 | PUT | `/api/platforms/{name}/settings` | 改上述设置（可只提交要改的字段；不支持的字段会 400） |
 | PATCH | `/api/platforms/{name}/accounts/{id}` | 账号调度参数（`weight` / `disabled` / `checkin_only` / `proxy`） |
 | POST | `/api/platforms/{name}/accounts/{id}/cooling` | 强制冷却（定时 / 永久） |
@@ -932,6 +932,13 @@ Discovery 的目录是 OpenAI schema，`/v1/models` 同时承担**额度探针**
   `platform` / `realm`），`/api/stats/credits` 同时返回 `income_partial=true`——
   平台没有 WorkBuddy 那样的活跃 / 旅行流水。**支出**（`usage.credit`）与 token
   用量照常按平台统计。
+- **积分倍率**（`platforms.<name>.credit_scale`，默认 1）：不同平台的原生积分不在
+  一个量级，密钥的积分额度只能按统一口径判定。网关在 `_record` 里把上游原生扣费
+  × 倍率后再写 `request_logs.credit`、`usage_daily` / `usage_hourly.credit` 与
+  `api_keys.used_credit`，`keysvc.touch` 收到的已是统一积分；灵犀的延迟补记在
+  `settle._write` 换算一次再调 `apply_deferred_credit`。`/api/stats/credits` 的
+  签到收入与 DuMate 对话支出在**读取时**按同一倍率折算。`checkin_logs.credits`
+  与账号余额快照仍存**原生积分**（签到页 / 账号页显示的就是上游实际发放 / 剩余）。
 - 每次平台余额查询成功都会登记一份快照（存在 `credits_snapshot_platforms`，
   与 WorkBuddy 的 `credits_snapshot` 分开），余额之外**同时记下到期明细**
   （`expires` / `next_expire_at`）；可用 `GET /api/platforms/{name}/credits-snapshot`

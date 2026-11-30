@@ -121,6 +121,7 @@ const NUMERIC_LABEL: Record<PlatformNumericField, string> = {
   cooldown_429: 'configCooldown429',
   cooldown_5xx: 'configCooldown5xx',
   solo_max_tokens: 'configSoloMaxTokens',
+  credit_scale: 'configCreditScale',
 };
 
 /** Trae 的协议开关：这些原先只能靠 `TF_TRAE_*` 环境变量改。 */
@@ -150,6 +151,14 @@ function asInt(raw: string): number | null {
   if (!text) return null;
   const value = Number(text);
   return Number.isInteger(value) ? value : null;
+}
+
+/** 积分倍率是小数（0.5 / 1.5 / 100 …）；空串、非有限值一律视为非法。 */
+function asFloat(raw: string): number | null {
+  const text = raw.trim();
+  if (!text) return null;
+  const value = Number(text);
+  return Number.isFinite(value) ? value : null;
 }
 
 export function PlatformConfigPanel({
@@ -250,7 +259,9 @@ export function PlatformConfigPanel({
         if (!caps?.[key]) continue;
         // 会话亲和关掉时它的 TTL 不显示、也不提交：否则会把用户看不到的值写回库。
         if (key === 'session_affinity_ttl' && !draft.session_affinity) continue;
-        const value = asInt(draft[key]);
+        const value = key === 'credit_scale'
+          ? asFloat(draft[key])
+          : asInt(draft[key]);
         const range = limits[key];
         if (value === null || value < range.min || value > range.max) {
           errors.push(t('platforms.configRange', {
@@ -320,7 +331,7 @@ export function PlatformConfigPanel({
         <Input
           value={draft[key]}
           onChange={(e) => set(key, e.target.value)}
-          inputMode="numeric"
+          inputMode={key === 'credit_scale' ? 'decimal' : 'numeric'}
           disabled={!isAdmin || saving}
           aria-label={aria}
           className="h-8 w-24 bg-background text-right text-xs tabular-nums"
@@ -493,6 +504,25 @@ export function PlatformConfigPanel({
                 </p>
               </div>
             </div>
+          </div>
+        </section>
+      )}
+
+      {/* ── 积分倍率：平台原生积分 → 面板统一积分 ──
+          不同平台签到发多少分、一次对话扣多少分完全不在一个量级；密钥的积分
+          限额只能按统一口径判定。倍率默认 1，存进 `platforms.<name>.credit_scale`，
+          网关记账在写入前、积分收支在读取时按同一份值换算。 */}
+      {caps?.credit_scale && limits?.credit_scale && (
+        <section className="rounded-[20px] bg-muted p-4">
+          <div className="mb-3 flex items-center gap-2">
+            <Coins className="h-3.5 w-3.5 text-muted-foreground" />
+            <span className="text-sm font-medium">
+              {t('platforms.configSectionCreditScale')}
+            </span>
+          </div>
+          <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-2">
+            {numField('credit_scale', t('platforms.configCreditScale'),
+                      t('platforms.configCreditScaleHint'))}
           </div>
         </section>
       )}

@@ -2588,6 +2588,12 @@ export interface PlatformSettings {
   /** SOLO 通道的默认输出预算（token；客户端显式传 max_tokens 时以客户端为准） */
   solo_max_tokens: number;
   /**
+   * 积分倍率（默认 1）：面板统一积分 = 本平台积分 × 倍率。
+   * 网关记账、积分收支与密钥的积分限额都按统一积分计算；平台自己的
+   * 签到 / 任务记录仍显示上游原生积分。
+   */
+  credit_scale: number;
+  /**
    * 实扣积分口径：空串 = 不计量，`delta` = 前后累计求差，`detail` = 按会话明细。
    * 未保存过时跟随 `TF_TRAE_CREDIT_METER`。
    */

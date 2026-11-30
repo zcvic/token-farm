@@ -22,6 +22,7 @@ import logging
 from typing import Awaitable, Callable
 
 from ... import db
+from .. import settings as platform_settings
 
 logger = logging.getLogger('workbuddy.platforms.lingxi')
 
@@ -126,11 +127,14 @@ async def _run(dedupe: str, request_id: str, probe: Probe) -> None:
 def _write(request_id: str, credit: float) -> bool | None:
     """补记一次；返回 True 成功 / False 不该再补 / None 还得再等。"""
     try:
-        state = db.apply_deferred_credit(request_id, credit)
+        # 与网关首笔记账同一口径：上游流水是灵犀原生积分，先换算成面板统一
+        # 积分再补记一次（日志、统计与密钥额度三处同时补齐）。
+        value = float(credit) * platform_settings.credit_scale('lingxi')
+        state = db.apply_deferred_credit(request_id, value)
     except Exception:  # noqa: BLE001 —— 写库抖动也留给下一轮
         logger.debug('lingxi: 实扣积分补记写库失败', exc_info=True)
         return None
     if state is True:
         logger.debug('lingxi: 实扣积分已补记 request=%s credit=%s',
-                     request_id, credit)
+                     request_id, value)
     return state

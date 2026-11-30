@@ -14,6 +14,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import config, db, iputil, keysvc, platforms, upstreamsvc
+from ..platforms import settings as platform_settings
 from ..services import metrics, modelcatalog, modelmap, modelpolicy, requestctx, wbforward
 from ..config import _env_int
 from ..routers.security import get_config as get_security_config
@@ -637,6 +638,25 @@ def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt:
     # 与峰谷档计价，两处各取一次 time.time() 会在整点边界上算出两个价。
     log_ts = int(time.time())
 
+    # 入库文本的清洗只做一次：平台归属与倍率也按同一份清洗后的名字判定，
+    # 避免「日志按清洗前 / 另一处按清洗后」在极端输入下走出两个平台。
+    model_clean = db._clean(model, 128)
+    mapped_clean = db._clean(mapped, 128)
+
+    # 积分倍率：上游扣费是本平台的**原生积分**，先换算成面板统一积分，再写
+    # 日志 / 统计 / 密钥额度。这样一把密钥同时调用多个平台时，积分限额仍是
+    # 同一口径。默认倍率 1，未设置过的平台行为不变。
+    # 平台归属按**实际发往上游**的模型名判定（与下面的日志归属同一判据）。
+    platform_route = platforms.route_model(mapped_clean or model_clean)
+    platform_name = platform_route[0] if platform_route else ''
+    if platform_name:
+        # 读库失败不能影响用户请求：这一笔按原始扣费记（倍率当 1），
+        # 宁可账目少换算一次，也不能让一次成功调用变成 500。
+        try:
+            credit = platform_settings.scale_credit(platform_name, credit)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning('读取积分倍率失败（按 1 记账）: %s', exc)
+
     # 指标是旁路：即使下面写日志失败，这次调用也应该出现在 Prometheus 里
     # （否则「日志表坏了」会表现成「监控显示没流量」）。空模型（/v1/models、
     # /v1/usage 等管理端点）不计入请求指标，避免把客户端轮询当成真实调用。
@@ -666,8 +686,7 @@ def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt:
         #   * `ua` / `error` 同样来自外部（error 还含上游响应原文），带换行就能
         #     在日志页伪造出额外行，污染排查。
         # 清洗只影响入库文本，**不影响转发给上游的内容**（body 早已发走）。
-        model_clean = db._clean(model, 128)
-        mapped_clean = db._clean(mapped, 128)
+        # （model_clean / mapped_clean 已在上面算好：平台归属要用同一份。）
         # 适配器知道实际用了哪个账号，那个版本优先；WorkBuddy / 组合成员不传，
         # 仍按模型名前缀判。
         used_realm = (realm if realm in ('cn', 'global')
@@ -675,8 +694,7 @@ def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt:
         # 平台归属同样按**实际发往上游**的模型名判定：平台调用在上游侧是
         # `<platform>/<model>`，与 `_chat` 的分流判据完全一致。没有平台前缀
         # 就是 WorkBuddy，写空串（而不是 NULL）以便统计按 '' 过滤。
-        platform_route = platforms.route_model(mapped_clean or model_clean)
-        platform_name = platform_route[0] if platform_route else ''
+        # （platform_name 已在上面按倍率换算前算好，这里直接复用。）
         db.add_request_log(
             ts=log_ts,
             key_id=key['id'] if key else None,

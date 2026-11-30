@@ -693,10 +693,13 @@ def _platform_income_by_hour(day: str, realm: str | None,
         args.append(realm)
     sql += ' GROUP BY bucket'
     out: dict[int, float] = {}
+    # 签到记录存的是**平台原生积分**；「积分收支」与密钥限额都按统一积分，
+    # 所以这里按同一倍率换算后再聚合。
+    scale = platform_settings.credit_scale(platform)
     for r in db.query(sql, tuple(args)):
         bucket = str(r['bucket'] or '')
         if len(bucket) >= 13:
-            out[int(bucket[11:13])] = float(r['income'] or 0)
+            out[int(bucket[11:13])] = float(r['income'] or 0) * scale
     return out
 
 
@@ -747,8 +750,10 @@ def _credits_hourly(day: str, realm: str | None,
     if _dumate_ledger_applies(scope, realm):
         # DuMate 在 usage_hourly 里没有扣费（网关拿不到积分），补充上游会话
         # 记录里的逐条消耗。只加在「全部 / DuMate」视图，避免和别的平台混账。
+        # 记录里是原生积分，按 DuMate 的倍率折成统一积分。
+        scale = platform_settings.credit_scale('dumate')
         for h, value in db.dumate_expense_by_hour(day).items():
-            expense[h] = expense.get(h, 0.0) + value
+            expense[h] = expense.get(h, 0.0) + value * scale
     if scope and scope != 'workbuddy':
         income = _platform_income_by_hour(day, realm, scope)
     else:
@@ -776,7 +781,10 @@ def _platform_income_by_day(since: str, realm: str | None,
         args.append(realm)
     sql += ' GROUP BY day'
     rows = db.query(sql, tuple(args))
-    return {str(r['day']): float(r['income'] or 0) for r in rows if r['day']}
+    # 同按小时口径：签到记录是平台原生积分，折成统一积分后再进折线。
+    scale = platform_settings.credit_scale(platform)
+    return {str(r['day']): float(r['income'] or 0) * scale
+            for r in rows if r['day']}
 
 
 def _credit_income_by_day(since: str, realm: str | None,
@@ -852,8 +860,10 @@ def credits_flow(days: int = 30, realm: str | None = None,
         # DuMate 的对话扣费不在 usage_daily 里（上游对话题 usage 没有积分字段），
         # 打开「对话消耗入账」后由 adapter 同步到 dumate_usage_records，这里并入
         # 当前视图的支出。关闭时什么都不加，保持升级前的口径。
+        # 与小时视图同一口径：原生积分 × 倍率 = 统一积分。
+        scale = platform_settings.credit_scale('dumate')
         for day, value in db.dumate_expense_by_day(lo, hi).items():
-            expense[day] = expense.get(day, 0.0) + value
+            expense[day] = expense.get(day, 0.0) + value * scale
     if scope and scope != 'workbuddy':
         income = _platform_income_by_day(since, realm, scope, until=hi)
     else:

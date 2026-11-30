@@ -12,8 +12,8 @@
 
 ## 三类默认值
 
-  · **常量默认**（`_INT_FIELDS` / `_BOOL_FIELDS`）：以前就是模块里的硬编码常量，
-    这里只是把它挪到可配置层，默认值与旧行为逐位相同；
+  · **常量默认**（`_INT_FIELDS` / `_FLOAT_FIELDS` / `_BOOL_FIELDS`）：以前就是模块里的
+    硬编码常量，这里只是把它挪到可配置层，默认值与旧行为逐位相同；
   · **环境变量默认**（`solo_max_tokens` / `credit_meter` / `_PROTOCOL_BOOLS`）：
     Trae 协议层的 `TF_TRAE_*` / `config.TRAE_*` 先于本模块存在，运维仍在用。
     默认值**实时**读 `config`，只有用户显式保存过才用库里的值——这样
@@ -42,6 +42,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any, Callable
 
 from .. import config, db
@@ -125,6 +126,14 @@ _INT_FIELDS: dict[str, tuple[_IntDefault, int, int, str]] = {
     # 思考 token 与正文共享这个上限；客户端显式传 max_tokens 时仍以客户端为准。
     'solo_max_tokens': (lambda: config.TRAE_SOLO_MAX_TOKENS, 1024, 2_000_000,
                         'SOLO 输出上限'),
+}
+
+# name -> (默认值, 下限, 上限, 界面文案用的中文名)
+# 积分倍率是小数（0.5 / 1.5 / 100 …），不能塞进 `_INT_FIELDS`：那边的校验与
+# 存储都是整数，把 0.5 截成 0 会让「扣费不计入」变成静默失效。
+_FLOAT_FIELDS: dict[str, tuple[float, float, float, str]] = {
+    'credit_scale': (
+        DEFAULT_CREDIT_SCALE, CREDIT_SCALE_MIN, CREDIT_SCALE_MAX, '积分倍率'),
 }
 
 # name -> (默认值, 中文名)
@@ -294,10 +303,18 @@ _BY_PLATFORM: dict[str, frozenset[str]] = {
 def capabilities(platform: str) -> dict[str, bool]:
     """该平台支持哪些字段。前端据此决定显示哪几组，而不是用平台名硬编码。"""
     supported = _BY_PLATFORM.get(platform, _GENERIC)
-    return {
+    # 积分倍率只对**真实平台**有意义：它们才有自己的积分池与模型前缀。
+    # WorkBuddy 走默认上游的积分口径（倍率恒为 1），组合（combo）是虚拟平台，
+    # 请求最终落到成员平台各自的倍率上，本身没有可换算的积分。
+    has_own_credits = platform in _BY_PLATFORM and platform != 'combo'
+    out = {
         name: name in supported
         for name in (*_INT_FIELDS, *_BOOL_NAMES, *_ENUM_FIELDS)
     }
+    out.update({
+        name: has_own_credits for name in _FLOAT_FIELDS
+    })
+    return out
 
 
 def _key(platform: str, field: str) -> str:
@@ -325,6 +342,18 @@ def _read_int(platform: str, field: str) -> int:
     except (TypeError, ValueError):
         return default
     return value if low <= value <= high else default
+
+
+def _read_float(platform: str, field: str) -> float:
+    default, low, high, _ = _FLOAT_FIELDS[field]
+    raw = db.get_setting(_key(platform, field), default)
+    if isinstance(raw, bool):
+        return default
+    try:
+        value = float(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    return value if math.isfinite(value) and low <= value <= high else default
 
 
 def _bool_default(field: str) -> bool:
@@ -384,6 +413,9 @@ def load(platform: str) -> dict[str, Any]:
     values: dict[str, Any] = {
         field: _read_int(platform, field) for field in _INT_FIELDS
     }
+    values.update({
+        field: _read_float(platform, field) for field in _FLOAT_FIELDS
+    })
     values.update({field: _read_bool(platform, field) for field in _BOOL_NAMES})
     values.update({field: _read_enum(platform, field) for field in _ENUM_FIELDS})
     caps = capabilities(platform)
@@ -391,8 +423,14 @@ def load(platform: str) -> dict[str, Any]:
         **values,
         'capabilities': caps,
         'runtime_limits': {
-            field: {'min': low, 'max': high}
-            for field, (_, low, high, _) in _INT_FIELDS.items()
+            **{
+                field: {'min': low, 'max': high}
+                for field, (_, low, high, _) in _INT_FIELDS.items()
+            },
+            **{
+                field: {'min': low, 'max': high}
+                for field, (_, low, high, _) in _FLOAT_FIELDS.items()
+            },
         },
         # 枚举字段的可选值（含空串 =「跟随网关默认」）。只下发本平台支持的，
         # 前端据此画下拉框，不用在界面里再抄一份取值表。
@@ -425,6 +463,21 @@ def _coerce_bool(field: str, raw: object) -> bool:
     return raw
 
 
+def _coerce_float(field: str, raw: object) -> float:
+    _, low, high, label = _FLOAT_FIELDS[field]
+    if isinstance(raw, bool):
+        raise ValueError(f'{label}必须是数字')
+    try:
+        value = float(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f'{label}必须是数字') from exc
+    if not math.isfinite(value):
+        raise ValueError(f'{label}必须是有限数字')
+    if not low <= value <= high:
+        raise ValueError(f'{label}需在 {low:g} 与 {high:g} 之间')
+    return value
+
+
 def _coerce_enum(field: str, raw: object) -> str:
     _, choices, label = _ENUM_FIELDS[field]
     if not isinstance(raw, str):
@@ -452,6 +505,12 @@ def save(platform: str, payload: dict) -> dict[str, Any]:
         if not caps[field]:
             raise ValueError(f'{platform} 不支持「{_INT_FIELDS[field][3]}」设置')
         updates[field] = _coerce_int(field, payload[field])
+    for field in _FLOAT_FIELDS:
+        if field not in payload or payload[field] is None:
+            continue
+        if not caps[field]:
+            raise ValueError(f'{platform} 不支持「{_FLOAT_FIELDS[field][3]}」设置')
+        updates[field] = _coerce_float(field, payload[field])
     for field in _BOOL_NAMES:
         if field not in payload or payload[field] is None:
             continue
@@ -497,6 +556,26 @@ def auto_draw_hour(platform: str) -> int:
 def min_credits(platform: str) -> int:
     """保底积分（0 = 关闭）；仅 Loomy 的选号会读。"""
     return _read_int(platform, 'min_credits')
+
+
+def credit_scale(platform: str) -> float:
+    """本平台原生积分 → 面板统一积分的倍率（默认 1 = 不换算）。
+
+    密钥的积分限额、网关记账与「积分收支」都按统一积分算；平台自己的签到页 /
+    任务记录仍然显示原生积分（那才是上游实际发放的量）。
+    """
+    return _read_float(platform, 'credit_scale')
+
+
+def scale_credit(platform: str, credit: float | None) -> float | None:
+    """把一次上游扣费换算成统一积分。
+
+    None 原样返回：上游没返回扣费（「不知道扣了多少」）不能因为乘倍率变成 0，
+    否则日志与密钥额度会把一次真实调用当成免费。
+    """
+    if credit is None:
+        return None
+    return float(credit) * credit_scale(platform)
 
 
 def usage_sync_days(platform: str) -> int:
