@@ -1856,8 +1856,8 @@ Qoder 的协议包含 COSY 签名、设备指纹、OAuth 设备授权、模型�
 - 额度：`POST /alice/commerce/sale/subscription/quota/summary/`，body `{}`。
   递归找所有 `window_limits[]` 累加 `total_amount` / `used_amount`，
   `total_amount` 可能是带千分位 / `¥` / `$` 的字符串，统一清洗；每个窗口的
-  `end_time` 作为到期明细。`credits()` 返回剩余额度（`unit='credits'`），并写
-  `quota` 快照供账号页展示。
+  `end_time`（**毫秒**时间戳，先换算成秒）作为到期明细。`credits()` 返回剩余额度
+  （`unit='credits'`），并写 `quota` 快照供账号页展示。
 - 探活：豆包没有「查我是不是登录了」的只读接口，`client.probe` 借额度接口，
   200 且不是登录类文案 → `ok`。只在「刷新」按钮 / `refresh_account` 里调用，
   **不**进巡检（见 §6.2）。

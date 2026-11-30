@@ -467,6 +467,20 @@ def _int_or_none(value: object) -> int | None:
     return int(number) if number is not None else None
 
 
+def _epoch_seconds(value: object) -> int:
+    """把时间戳归一成**秒**。
+
+    豆包额度窗口的 `end_time` 是毫秒时间戳（参考实现按 `/1000` 转日期），
+    而平台内部约定 `expire_at` 一律用秒。直接拿毫秒当秒用会让倒计时显示成
+    「两千万天后到期」，所以这里按量级判断：秒级时间戳要到公元 33658 年才会
+    到 1e12，不会误判。
+    """
+    stamp = _int_or_none(value)
+    if stamp is None or stamp <= 0:
+        return 0
+    return int(stamp // 1000) if stamp >= 1_000_000_000_000 else stamp
+
+
 def _collect_quota(node: object, out: dict) -> None:
     """递归找所有 `window_limits[]`，累加总额 / 已用（与参考实现同口径）。"""
     if isinstance(node, dict):
@@ -487,7 +501,7 @@ def _collect_quota(node: object, out: dict) -> None:
                     'total': total,
                     'used': used,
                     'percent': _num(item.get('used_percent')) or 0.0,
-                    'end_time': _int_or_none(item.get('end_time')) or 0,
+                    'end_time': _epoch_seconds(item.get('end_time')),
                 })
         for child in node.values():
             _collect_quota(child, out)

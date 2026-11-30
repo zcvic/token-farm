@@ -148,7 +148,33 @@ class RecordPlatformBalanceTest(_DbCase):
         ])
         self.assertEqual(entry['next_expire_at'], future)
 
-    def test_old_snapshot_without_expiry_still_reads(self) -> None:
+    def test_millisecond_timestamps_are_normalized(self) -> None:
+        """毫秒时间戳（豆包额度窗口）要按秒存，旧快照读出时也要自动纠正。"""
+        future = int(time.time()) + 7 * 86400
+        creditsvc.record_platform_balances('doubao', {'u1': {
+            'uid': 'u1', 'credits': 400,
+            'expires': [{'amount': 400, 'expire_at': future * 1000,
+                         'label': '活动额度'}],
+            'next_expire_at': future * 1000,
+        }})
+        entry = creditsvc.platform_snapshot_entry('doubao', 'u1')
+        self.assertEqual(entry['expires'], [
+            {'amount': 400, 'expire_at': future, 'label': '活动额度'},
+        ])
+        self.assertEqual(entry['next_expire_at'], future)
+
+        # 升级前写坏的旧快照：读出时同样要转换，不必等下一次成功查询。
+        snapshot = {'doubao': {'u1': {
+            'credits': 400, 'at': future,
+            'expires': [{'amount': 400, 'expire_at': future * 1000,
+                         'label': '活动额度'}],
+            'next_expire_at': future * 1000,
+        }}}
+        with mock.patch.object(creditsvc, '_load_platform_snapshot',
+                               lambda: snapshot):
+            old = creditsvc.platform_snapshot_entry('doubao', 'u1')
+        self.assertEqual(old['expires'][0]['expire_at'], future)
+        self.assertEqual(old['next_expire_at'], future)
         """升级前的条目只有 {'credits','at'}，不能因此读不出余额。"""
         snapshot = {'trae': {'u1': {'credits': 7, 'at': 1700000000}}}
         with mock.patch.object(creditsvc, '_load_platform_snapshot',

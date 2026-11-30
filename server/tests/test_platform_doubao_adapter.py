@@ -431,6 +431,26 @@ class DoubaoClientTest(unittest.TestCase):
         self.assertEqual(len(out['groups']), 2)
         self.assertEqual(out['groups'][0]['name'], '活动额度')
 
+    def test_quota_normalizes_millisecond_end_time(self) -> None:
+        """上游 `end_time` 是毫秒；组里必须换成秒，否则倒计时会显示两千万天。"""
+        end_ms = 1800000000000
+        payload = {'code': 0, 'data': {
+            'feature_group_name': '活动额度',
+            'window_limits': [{'total_amount': '1,000', 'used_amount': '250',
+                               'used_percent': 25, 'end_time': end_ms}],
+        }}
+
+        def reply(request):
+            return httpx.Response(200, json=payload)
+
+        async def run():
+            with mock.patch.object(config, 'http_client',
+                                   lambda *a, **k: _client(reply)):
+                return await client.quota(self._account())
+
+        out = asyncio.run(run())
+        self.assertEqual(out['groups'][0]['end_time'], end_ms // 1000)
+
     def test_quota_empty_payload_is_zeroed(self) -> None:
         def reply(request):
             return httpx.Response(200, json={'code': 0, 'data': {}})

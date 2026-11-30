@@ -78,6 +78,8 @@
 #          quota/summary/，body `{}` → 递归找 `window_limits[]`，累加
 #          `total_amount` / `used_amount`。`total_amount` 是**带千分位的
 #          字符串**（如 `"1,000"`），还要能清掉 `¥` / `$` / 空格。
+#          `window_limits[].end_time` 是**毫秒**时间戳（参考实现按 /1000 转
+#          日期），本仓内部要求秒，`_collect_quota` 负责换算。
 #          → client.quota / _collect_quota
 #        · 上游**不返回 usage**：参考实现按「输出字符 ÷ 1.7」估算。本仓沿用
 #          同一口径（`constants.CHARS_PER_TOKEN`），并在代码 / 文档里标明

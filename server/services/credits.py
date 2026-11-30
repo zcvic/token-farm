@@ -503,6 +503,24 @@ def _platform_unit(raw: object) -> str:
 
 # 快照里愿意保留的到期包字段：余额是**数字**，到期是**明细**，两者一起存才能
 # 在查询失败回退旧值时把「哪一笔、还有几天到期」一起交代清楚。
+def _epoch_seconds(value: object) -> int | None:
+    """时间戳统一成秒：兼容个别平台误传的毫秒值。
+
+    `expire_at` / `next_expire_at` 全项目约定是 epoch 秒。豆包曾把上游的毫秒
+    `end_time` 原样塞进来，界面上就成了「两千多万天后到期」。快照读写都走这里，
+    修复后旧快照也会在读出时自动纠正，不必等下一次成功查询。
+    """
+    try:
+        stamp = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    if stamp <= 0:
+        return None
+    return stamp // 1000 if stamp >= 1_000_000_000_000 else stamp
+
+
+# 快照里愿意保留的到期包字段：余额是**数字**，到期是**明细**，两者一起存才能
+# 在查询失败回退旧值时把「哪一笔、还有几天到期」一起交代清楚。
 def _platform_expiries(raw: object) -> list[dict]:
     """从适配器的积分结果 / 快照条目里取可展示的到期包。
 
@@ -521,11 +539,8 @@ def _platform_expiries(raw: object) -> list[dict]:
         if not isinstance(pack, dict):
             continue
         amount = _platform_value(pack.get('amount'))
-        try:
-            expire_at = int(pack.get('expire_at'))  # type: ignore[arg-type]
-        except (TypeError, ValueError):
-            continue
-        if amount is None or amount <= 0 or expire_at <= 0:
+        expire_at = _epoch_seconds(pack.get('expire_at'))
+        if amount is None or amount <= 0 or not expire_at:
             continue
         out.append({'amount': amount, 'expire_at': expire_at,
                     'label': str(pack.get('label') or '')[:120]})
@@ -536,11 +551,8 @@ def _platform_expiries(raw: object) -> list[dict]:
 def _platform_next_expire(expiries: list[dict], raw: object) -> int | None:
     """最早到期时刻：优先用适配器算好的 `next_expire_at`，否则从明细里取最小。"""
     if isinstance(raw, dict):
-        try:
-            value = int(raw.get('next_expire_at'))  # type: ignore[arg-type]
-        except (TypeError, ValueError):
-            value = 0
-        if value > 0:
+        value = _epoch_seconds(raw.get('next_expire_at'))
+        if value:
             return value
     return min((item['expire_at'] for item in expiries), default=None)
 
