@@ -71,7 +71,13 @@ export function PlatformTasksPanel({
   const isDumate = platform === 'dumate';
   /** 灵犀同样是「签到 + 任务 + 邀请」结构，但没有抽奖，另有兑换码。 */
   const isLingxi = platform === 'lingxi';
-  const structured = isDumate || isLingxi;
+  /**
+   * AutoClaw 只有「签到卡 + 邀请码绑定 + 兑换码」三块，**没有**成长任务。
+   * 它的「我的邀请码」也读不到：上游只给一条带本人凭证的「打开我的邀请页」
+   * 入口，所以邀请分段单独画。
+   */
+  const isAutoclaw = platform === 'autoclaw';
+  const structured = isDumate || isLingxi || isAutoclaw;
 
   /** 有凭据的账号才能跑任务；冻结账号也允许（用户可能就是想签完再解冻）。 */
   const candidates = useMemo(
@@ -225,8 +231,8 @@ export function PlatformTasksPanel({
         }
       }
       // DuMate / 灵犀的写接口只回动作结果（不含整页快照），统一重读一次；
-      // Loomy 的动作返回里带着最新状态，直接合并省一次往返。
-      if (structured) {
+      // Loomy / AutoClaw 的动作返回里带着最新状态，直接合并省一次往返。
+      if (structured && !isAutoclaw) {
         // 完成任务的返回里已经带了刷新后的任务列表：先落屏，再后台重读
         // 抽奖/邀请（完成任务会奖励抽奖次数，那一半不在这个响应里）。
         if (action === 'complete_task') {
@@ -296,6 +302,8 @@ export function PlatformTasksPanel({
   ).length;
   const autoPending = autoPendingCount > 0;
   const inviteInfo = status?.invite;
+  /** AutoClaw：上游只给「打开我的邀请页」入口，没有可读的「我的邀请码」。 */
+  const inviteEntry = status?.invite_entry;
   const draw = status?.draw;
   const endpointErrors = status?.errors ?? [];
 
@@ -655,11 +663,18 @@ export function PlatformTasksPanel({
             <div className="space-y-2 px-3.5 py-3">
               {checkin ? (
                 <>
-                  {isLingxi ? (
+                  {isLingxi || isAutoclaw ? (
                     <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-[11px] sm:grid-cols-3">
                       <Metric
                         label={t('platforms.tasks.checkinStreak')}
                         value={checkin.continuous_days}
+                        hint={
+                          isAutoclaw && checkin.target_days
+                            ? t('platforms.tasks.checkinTarget', {
+                                n: checkin.target_days,
+                              })
+                            : undefined
+                        }
                       />
                       <Metric
                         label={t('platforms.tasks.checkinEarnedLabel')}
@@ -725,7 +740,8 @@ export function PlatformTasksPanel({
             </div>
           </section>
 
-          {/* ── 成长任务 ─────────────────────────────────── */}
+          {/* ── 成长任务（AutoClaw 没有成长任务体系）────────── */}
+          {isAutoclaw ? null : (
           <section className="overflow-hidden rounded-[20px] bg-muted">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 px-3.5 py-3">
               <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
@@ -991,6 +1007,7 @@ export function PlatformTasksPanel({
               </div>
             )}
           </section>
+          )}
 
           {/* ── 邀请码 ───────────────────────────────────── */}
           <section className="overflow-hidden rounded-[20px] bg-muted">
@@ -1002,42 +1019,116 @@ export function PlatformTasksPanel({
             </div>
             <div className="space-y-2 px-3.5 py-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex min-w-0 items-center gap-2">
-                  <span className="text-[11px] text-muted-foreground">
-                    {t('platforms.tasks.inviteMine')}：
-                  </span>
-                  <span className="font-mono text-xs font-medium">
-                    {inviteInfo?.invitation_code || '—'}
-                  </span>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="h-6 rounded-full px-1.5 text-[10px]"
-                    disabled={!inviteInfo?.invitation_code}
-                    title={t('platforms.tasks.copyCode')}
-                    onClick={() => void copyCode(inviteInfo?.invitation_code || '')}
-                  >
-                    {copied === inviteInfo?.invitation_code
-                      ? <Check className="h-3 w-3 text-emerald-600" />
-                      : <Copy className="h-3 w-3" />}
-                  </Button>
-                </div>
-                <div className="flex items-center gap-3 text-[11px] text-muted-foreground">
-                  <span className="tabular-nums">
-                    {t('platforms.tasks.inviteCount', {
-                      n: inviteInfo?.invited_count ?? 0,
-                    })}
-                  </span>
-                  <span className="tabular-nums">
-                    {t('platforms.tasks.invitePoints', {
-                      n: inviteInfo?.total_points ?? 0,
-                    })}
-                  </span>
-                </div>
+                {isAutoclaw ? (
+                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                    <span className="shrink-0 text-[11px] text-muted-foreground">
+                      {t('platforms.tasks.inviteLink')}：
+                    </span>
+                    <span className="min-w-0 truncate font-mono text-[11px]">
+                      {inviteEntry?.url || '—'}
+                    </span>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-6 shrink-0 rounded-full px-1.5 text-[10px]"
+                      disabled={!inviteEntry?.url}
+                      title={t('platforms.tasks.copyLink')}
+                      onClick={() => void copyCode(inviteEntry?.url || '')}
+                    >
+                      {copied === inviteEntry?.url
+                        ? <Check className="h-3 w-3 text-emerald-600" />
+                        : <Copy className="h-3 w-3" />}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-6 shrink-0 rounded-full px-1.5 text-[10px]"
+                      disabled={!inviteEntry?.url}
+                      title={t('platforms.tasks.inviteOpen')}
+                      onClick={() => {
+                        if (!inviteEntry?.url) return;
+                        window.open(inviteEntry.url, '_blank', 'noopener');
+                      }}
+                    >
+                      <ArrowUpRight className="h-3 w-3" />
+                    </Button>
+                  </div>
+                ) : (
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span className="text-[11px] text-muted-foreground">
+                      {t('platforms.tasks.inviteMine')}：
+                    </span>
+                    <span className="font-mono text-xs font-medium">
+                      {inviteInfo?.invitation_code || '—'}
+                    </span>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-6 rounded-full px-1.5 text-[10px]"
+                      disabled={!inviteInfo?.invitation_code}
+                      title={t('platforms.tasks.copyCode')}
+                      onClick={() => void copyCode(inviteInfo?.invitation_code || '')}
+                    >
+                      {copied === inviteInfo?.invitation_code
+                        ? <Check className="h-3 w-3 text-emerald-600" />
+                        : <Copy className="h-3 w-3" />}
+                    </Button>
+                  </div>
+                )}
+                {isAutoclaw ? (
+                  activation?.activity ? (
+                    <div className="flex items-center gap-3 text-[11px] text-muted-foreground">
+                      {typeof activation.activity.inviter_reward === 'number' &&
+                      activation.activity.inviter_reward > 0 ? (
+                        <span className="tabular-nums">
+                          {t('platforms.tasks.inviteReward', {
+                            n: activation.activity.inviter_reward,
+                          })}
+                        </span>
+                      ) : null}
+                      {typeof activation.activity.inviter_limit === 'number' &&
+                      activation.activity.inviter_limit > 0 ? (
+                        <span className="tabular-nums">
+                          {t('platforms.tasks.inviteLimit', {
+                            n: activation.activity.inviter_limit,
+                          })}
+                        </span>
+                      ) : null}
+                    </div>
+                  ) : null
+                ) : (
+                  <div className="flex items-center gap-3 text-[11px] text-muted-foreground">
+                    <span className="tabular-nums">
+                      {t('platforms.tasks.inviteCount', {
+                        n: inviteInfo?.invited_count ?? 0,
+                      })}
+                    </span>
+                    <span className="tabular-nums">
+                      {t('platforms.tasks.invitePoints', {
+                        n: inviteInfo?.total_points ?? 0,
+                      })}
+                    </span>
+                  </div>
+                )}
               </div>
-              {inviteInfo?.invite_message ? (
+              {isAutoclaw && inviteEntry?.text ? (
+                <p className="break-all text-[10px] text-muted-foreground">
+                  {inviteEntry.text}
+                </p>
+              ) : null}
+              {isAutoclaw && inviteEntry?.url ? (
+                <p className="text-[10px] leading-4 text-muted-foreground">
+                  {t('platforms.tasks.inviteSelfHint')}
+                </p>
+              ) : null}
+              {!isAutoclaw && inviteInfo?.invite_message ? (
                 <p className="break-all text-[10px] text-muted-foreground">
                   {inviteInfo.invite_message}
+                </p>
+              ) : null}
+              {isAutoclaw && activation && !activation.has_activity ? (
+                <p className="text-[11px] text-amber-700 dark:text-amber-400">
+                  {activation.error || t('platforms.tasks.inviteNoActivity')}
                 </p>
               ) : null}
               <form
@@ -1051,7 +1142,7 @@ export function PlatformTasksPanel({
                 <Input
                   value={invite}
                   onChange={(e) => setInvite(e.target.value)}
-                  placeholder={isLingxi
+                  placeholder={isLingxi || isAutoclaw
                     ? t('platforms.tasks.invitePlaceholderLingxi')
                     : t('platforms.tasks.inviteRedeemPlaceholder')}
                   className="h-8 min-w-[180px] flex-1 rounded-xl text-xs"
@@ -1073,7 +1164,7 @@ export function PlatformTasksPanel({
               </form>
               <p className="text-[11px] leading-5 text-muted-foreground">
                 {isAdmin
-                  ? isLingxi
+                  ? isLingxi || isAutoclaw
                     ? t('platforms.tasks.inviteRedeemHintLingxi')
                     : t('platforms.tasks.inviteRedeemHint')
                   : t('platforms.tasks.adminOnly')}
@@ -1081,8 +1172,8 @@ export function PlatformTasksPanel({
             </div>
           </section>
 
-          {/* ── 兑换码（灵犀任务中心的「兑换权益」）────────── */}
-          {isLingxi ? (
+          {/* ── 兑换码（灵犀「兑换权益」/ AutoClaw `autoglm-codes/redeem`）── */}
+          {isLingxi || isAutoclaw ? (
             <section className="overflow-hidden rounded-[20px] bg-muted">
               <div className="flex items-center gap-2 border-b border-border/60 px-3.5 py-3 text-[11px] text-muted-foreground">
                 <Coins className="h-3.5 w-3.5" />

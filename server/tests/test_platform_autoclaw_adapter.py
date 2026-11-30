@@ -7,8 +7,7 @@
 
   · 国内账号面与推理面是两个域名，且两边都保留回退——不能按「一个区域
     只有一个域名」写死；
-  · 国内 2.x 的 chat 路径与 `/v1` 的关系尚未实测，`chat_paths()` 必须同时
-    保留两种写法；
+  · 国内 2.x 的 chat 路径官方**不带 `/v1`**，但两种写法都要保留；
   · `810000` 是**单模型额度耗尽**，只能冷却「账号 + 模型」，不能冻整号；
     `403` 是风控 / 指纹错误，也不能当会话失效。
 """
@@ -21,6 +20,7 @@ import json
 import tempfile
 import time
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 
@@ -54,11 +54,13 @@ class AutoclawRealmTest(unittest.TestCase):
         self.assertEqual(P.normalize_realm('nope'), C.DEFAULT_REALM)
 
     def test_cn_has_two_domains_with_fallbacks(self) -> None:
+        # 主地址是 acceleration（实测 `agent-send-code` 只在这里成功）；
+        # `autoglm-api` 保留成回退。
         self.assertEqual(P.account_hosts('cn')[0],
-                         'https://autoglm-api.zhipuai.cn')
+                         'https://autoglm-acceleration-api.zhipuai.cn')
         self.assertEqual(P.inference_hosts('cn')[0],
                          'https://autoglm-acceleration-api.zhipuai.cn')
-        self.assertIn('https://autoglm-acceleration-api.zhipuai.cn',
+        self.assertIn('https://autoglm-api.zhipuai.cn',
                       P.account_hosts('cn'))
         self.assertIn('https://autoglm-api.zhipuai.cn',
                       P.inference_hosts('cn'))
@@ -79,8 +81,97 @@ class AutoclawRealmTest(unittest.TestCase):
     def test_site_has_version_matrix(self) -> None:
         self.assertEqual(C.SITES['cn']['contract'], 'v2')
         self.assertEqual(C.SITES['global']['contract'], 'v1')
-        self.assertEqual(C.SITES['cn']['channel'], 'AutoClaw26')
-        self.assertEqual(C.SITES['global']['channel'], 'AutoClaw4')
+        # 官方 2.6.0 统一用 `official` 渠道标识（旧值 AutoClaw26 / AutoClaw4）。
+        self.assertEqual(C.SITES['cn']['channel'], 'official')
+        self.assertEqual(C.SITES['global']['channel'], 'official')
+        self.assertEqual(C.SITES['cn']['version'], '2.6.0')
+
+    def test_login_path_has_no_trailing_slash(self) -> None:
+        # 带尾斜杠会被网关 307 重定向，响应体为空 → 「上游返回不是 JSON」。
+        self.assertFalse(C.LOGIN_PATH.endswith('/'))
+        self.assertEqual(C.LOGIN_PATH, '/userapi/v1/agent-login')
+        self.assertEqual(C.SEND_CODE_PATH, '/userapi/v1/agent-send-code')
+
+
+class AutoclawLoginRequestTest(unittest.TestCase):
+    """登录 / 发码的请求体细节：实测这几项错一个就回 `400001`。"""
+
+    def _capture(self, response_body: dict, *, call):
+        seen: list[dict] = []
+
+        async def fake_request(method, url, **kwargs):
+            seen.append({'method': method, 'url': url, **kwargs})
+            return _FakeResponse(200, response_body)
+
+        with mock.patch.object(client, '_request', new=fake_request):
+            out = asyncio.run(call())
+        return seen, out
+
+    def test_send_code_sends_non_empty_device_id(self) -> None:
+        """`device_id` 为空时上游回 400001（不是「手机号有问题」）。"""
+        seen, out = self._capture(
+            {'code': 0, 'data': {'result': True, 'code': 'trace-1'}},
+            call=lambda: client.send_code('cn', '13800000000', timeout=5))
+        body = seen[0]['body']
+        self.assertTrue(body['device_id'])
+        self.assertEqual(body['phone'], '13800000000')
+        self.assertEqual(body['source_id'], 'autoclaw')
+        self.assertTrue(out['device_id'])
+
+    def test_send_code_keeps_caller_device_id(self) -> None:
+        seen, _ = self._capture(
+            {'code': 0, 'data': {'result': True}},
+            call=lambda: client.send_code('cn', '13800000000',
+                                          device_id='dev-keep', timeout=5))
+        self.assertEqual(seen[0]['body']['device_id'], 'dev-keep')
+
+    def test_login_sends_code_as_number(self) -> None:
+        """`code` 必须是 JSON 数字：传字符串上游回 400001。"""
+        seen, _ = self._capture(
+            {'code': 0, 'data': {'user_id': 'u1', 'access_token': 'a',
+                                 'refresh_token': 'r'}},
+            call=lambda: client.login('cn', '13800000000', '123456',
+                                      device_id='dev-1', timeout=5))
+        body = seen[0]['body']
+        self.assertIsInstance(body['code'], int)
+        self.assertEqual(body['code'], 123456)
+        self.assertNotIn('platform', body)
+
+    def test_login_fills_device_id_when_missing(self) -> None:
+        """没带设备号时也要发一个非空值，否则上游 400001。"""
+        seen, out = self._capture(
+            {'code': 0, 'data': {'user_id': 'u1', 'access_token': 'a',
+                                 'refresh_token': 'r'}},
+            call=lambda: client.login('cn', '13800000000', '123456', timeout=5))
+        self.assertTrue(seen[0]['body']['device_id'])
+        self.assertTrue(out['device_id'])
+
+    def test_login_rejects_bad_code_shape_before_request(self) -> None:
+        seen: list[dict] = []
+
+        async def fake_request(*args, **kwargs):
+            seen.append(kwargs)
+            return _FakeResponse(200, {})
+
+        with mock.patch.object(client, '_request', new=fake_request):
+            with self.assertRaises(PlatformError) as ctx:
+                asyncio.run(client.login('cn', '13800000000', '12345',
+                                         timeout=5))
+        self.assertEqual(ctx.exception.code, 'invalid_code')
+        self.assertEqual(seen, [])
+
+
+class _FakeResponse:
+    """只实现 `client._json` 需要的两个属性。"""
+
+    def __init__(self, status_code: int, payload: object) -> None:
+        self.status_code = status_code
+        self.headers: dict[str, str] = {}
+        self._payload = payload
+
+    @property
+    def text(self) -> str:
+        return json.dumps(self._payload)
 
 
 class AutoclawUrlTest(unittest.TestCase):
@@ -125,39 +216,36 @@ class AutoclawSignatureTest(unittest.TestCase):
         self.assertEqual(P.sign(self.TS), expected)
 
     def test_headers_are_region_aware(self) -> None:
-        headers = P.signed_headers(realm='cn', timestamp=self.TS,
-                                   trace_id='0123456789abcdef')
+        headers = P.signed_headers(realm='cn', timestamp=self.TS)
         self.assertEqual(headers['X-Auth-Appid'], C.APP_ID)
         self.assertEqual(headers['X-Auth-TimeStamp'], str(self.TS))
         self.assertEqual(headers['X-Auth-Sign'], P.sign(self.TS))
-        self.assertEqual(headers['X-Version'], '2.1.0')
-        self.assertEqual(headers['X-Channel'], 'AutoClaw26')
+        self.assertEqual(headers['X-Version'], '2.6.0')
+        self.assertEqual(headers['X-Channel'], 'official')
         self.assertEqual(headers['X-Product'], 'autoclaw')
-        self.assertEqual(headers['X-Client-Type'], 'pc')
         self.assertEqual(headers['X-Tm'], 'win')
-        self.assertEqual(headers['X-Trace-Id'], '0123456789abcdef')
-        self.assertEqual(headers['User-Agent'], 'AutoClaw/2.1.0')
+        self.assertEqual(headers['User-Agent'], 'AutoClaw/2.6.0')
+        # 官方身份网关不发这两个头。
+        self.assertNotIn('X-Client-Type', headers)
+        self.assertNotIn('X-Trace-Id', headers)
 
-        global_headers = P.signed_headers(
-            realm='global', timestamp=self.TS, trace_id='0123456789abcdef')
+        global_headers = P.signed_headers(realm='global', timestamp=self.TS)
         self.assertEqual(global_headers['X-Version'], '1.18.1')
-        self.assertEqual(global_headers['X-Channel'], 'AutoClaw4')
+        self.assertEqual(global_headers['X-Channel'], 'official')
 
     def test_headers_allow_overrides(self) -> None:
         headers = P.signed_headers(
             realm='cn', timestamp=self.TS, version='1.18.5',
-            channel='official', platform='linux-x64', lang='en-US',
-            trace_id='abc')
+            channel='AutoClaw26', platform='linux-x64', lang='en-US',
+            client_type='pc', trace_id='abc')
         self.assertEqual(headers['X-Version'], '1.18.5')
-        self.assertEqual(headers['X-Channel'], 'official')
+        self.assertEqual(headers['X-Channel'], 'AutoClaw26')
         self.assertEqual(headers['X-Tm'], 'linux')
         self.assertEqual(headers['X-Lang'], 'en-US')
         self.assertEqual(headers['User-Agent'], 'AutoClaw/1.18.5')
-
-    def test_trace_id_defaults_to_16_hex(self) -> None:
-        trace = P.signed_headers(timestamp=self.TS)['X-Trace-Id']
-        self.assertEqual(len(trace), 16)
-        int(trace, 16)
+        # 显式传入才发。
+        self.assertEqual(headers['X-Client-Type'], 'pc')
+        self.assertEqual(headers['X-Trace-Id'], 'abc')
 
     def test_client_tm_aliases(self) -> None:
         self.assertEqual(P.client_tm('darwin'), 'mac')
@@ -368,6 +456,28 @@ class AutoclawErrorTest(unittest.TestCase):
         self.assertTrue(P.is_dangerous_activity(
             {'message': 'dangerous_activity_blocked'}))
         self.assertFalse(P.is_dangerous_activity({'message': 'ok'}))
+
+    def test_login_biz_code_gets_human_message(self) -> None:
+        """上游登录失败只回 `{code:630202}`（没有 `msg`），不能只显示数字。"""
+        with self.assertRaises(PlatformError) as ctx:
+            client._check_envelope({'code': 630202}, '登录失败')
+        self.assertIn('验证码不正确', ctx.exception.message)
+        self.assertEqual(ctx.exception.status, 400)
+
+        with self.assertRaises(PlatformError) as ctx:
+            client._check_envelope({'code': 630201}, '登录失败')
+        self.assertIn('验证码已过期', ctx.exception.message)
+
+    def test_unknown_biz_code_still_shows_the_number(self) -> None:
+        with self.assertRaises(PlatformError) as ctx:
+            client._check_envelope({'code': 699999}, '登录失败')
+        self.assertIn('699999', ctx.exception.message)
+
+    def test_upstream_msg_wins_over_local_hint(self) -> None:
+        with self.assertRaises(PlatformError) as ctx:
+            client._check_envelope({'code': 630202, 'msg': '自定义文案'},
+                                   '登录失败')
+        self.assertIn('自定义文案', ctx.exception.message)
 
 
 class AutoclawAdapterTest(unittest.TestCase):
@@ -621,17 +731,116 @@ class AutoclawAdapterTest(unittest.TestCase):
     def test_checkin_without_daily_task_is_not_a_failure(self) -> None:
         self._seed(uid='ac_cn_1', realm='cn')
 
+        async def no_card(*args, **kwargs):
+            return {'known': False, 'visible': False}
+
         async def fake_tasks(*args, **kwargs):
             return [{'task_id': 'daily_inspiration_center', 'completed': False}]
 
-        with mock.patch.object(client, 'task_list', new=fake_tasks):
+        with mock.patch.object(client, 'checkin_card', new=no_card), \
+                mock.patch.object(client, 'task_list', new=fake_tasks):
             out = asyncio.run(self.adapter.checkin('ac_cn_1'))
         self.assertTrue(out['ok'])
         self.assertFalse(out['checked_in'])
         self.assertIn('没有每日签到', out['message'])
 
+    def test_checkin_uses_card_when_available(self) -> None:
+        self._seed(uid='ac_cn_1', realm='cn')
+
+        async def fake_card(*args, **kwargs):
+            return {'known': True, 'visible': True, 'already': False,
+                    'checked_in': False, 'claim_status': 'unclaimed',
+                    'continuous_days': 3}
+
+        async def fake_claim(*args, **kwargs):
+            return {'ok': True, 'already': False, 'claimed': True,
+                    'claimed_amount': 50.0, 'message': '签到成功'}
+
+        async def fake_wallets(*args, **kwargs):
+            return {'total': 500.0}
+
+        with mock.patch.object(client, 'checkin_card', new=fake_card), \
+                mock.patch.object(client, 'checkin_claim', new=fake_claim), \
+                mock.patch.object(client, 'wallets', new=fake_wallets):
+            out = asyncio.run(self.adapter.checkin('ac_cn_1'))
+        self.assertTrue(out['checked_in'])
+        self.assertEqual(out['earned_credit'], 50.0)
+        self.assertEqual(out['credits'], 500.0)
+        self.assertEqual(out['continuous_days'], 3)
+        raw = store.read_account('ac_cn_1')
+        self.assertEqual(raw['checkin']['last_result'], 'ok')
+        self.assertEqual(raw['checkin']['continuous_days'], 3)
+
+    def test_checkin_card_processing_skips_claim(self) -> None:
+        """官方在 `claim_status=processing` 时不再提交领取，避免重复入账。"""
+        self._seed(uid='ac_cn_1', realm='cn')
+
+        async def fake_card(*args, **kwargs):
+            return {'known': True, 'visible': True, 'already': False,
+                    'checked_in': True, 'claim_status': 'processing',
+                    'continuous_days': 4}
+
+        async def boom(*args, **kwargs):
+            raise AssertionError('处理中不该再打领取接口')
+
+        async def fake_wallets(*args, **kwargs):
+            return {'total': 10.0}
+
+        with mock.patch.object(client, 'checkin_card', new=fake_card), \
+                mock.patch.object(client, 'checkin_claim', new=boom), \
+                mock.patch.object(client, 'wallets', new=fake_wallets):
+            out = asyncio.run(self.adapter.checkin('ac_cn_1'))
+        self.assertTrue(out['ok'])
+        self.assertFalse(out['already'])
+        self.assertIn('处理', out['message'])
+
+    def test_checkin_unconfirmed_claim_is_not_recorded(self) -> None:
+        """`result` 认不出时既不记成功也不记失败，避免把没到账记成已签。"""
+        self._seed(uid='ac_cn_1', realm='cn')
+
+        async def fake_card(*args, **kwargs):
+            return {'known': True, 'visible': True, 'already': False,
+                    'checked_in': False, 'claim_status': 'unclaimed',
+                    'continuous_days': 1}
+
+        async def fake_claim(*args, **kwargs):
+            return {'ok': False, 'already': False, 'claimed': False,
+                    'claimed_amount': 0.0, 'message': '签到结果未确认'}
+
+        with mock.patch.object(client, 'checkin_card', new=fake_card), \
+                mock.patch.object(client, 'checkin_claim', new=fake_claim):
+            out = asyncio.run(self.adapter.checkin('ac_cn_1'))
+        self.assertTrue(out['ok'])
+        self.assertFalse(out['checked_in'])
+        self.assertEqual(out['earned_credit'], 0)
+        raw = store.read_account('ac_cn_1')
+        self.assertNotEqual((raw.get('checkin') or {}).get('last_result'), 'ok')
+
+    def test_checkin_card_already_claimed_skips_claim(self) -> None:
+        self._seed(uid='ac_cn_1', realm='cn')
+
+        async def fake_card(*args, **kwargs):
+            return {'known': True, 'visible': True, 'already': True,
+                    'checked_in': True, 'claim_status': 'claimed'}
+
+        async def boom(*args, **kwargs):
+            raise AssertionError('已领过不该再打领取接口')
+
+        async def fake_wallets(*args, **kwargs):
+            return {'total': 100.0}
+
+        with mock.patch.object(client, 'checkin_card', new=fake_card), \
+                mock.patch.object(client, 'checkin_claim', new=boom), \
+                mock.patch.object(client, 'wallets', new=fake_wallets):
+            out = asyncio.run(self.adapter.checkin('ac_cn_1'))
+        self.assertTrue(out['already'])
+        self.assertEqual(out['earned_credit'], 0)
+
     def test_checkin_completes_daily_task(self) -> None:
         self._seed(uid='ac_gl_1', realm='global')
+
+        async def no_card(*args, **kwargs):
+            return {'known': False, 'visible': False}
 
         async def fake_tasks(*args, **kwargs):
             return [{'task_id': 'daily_signin', 'completed': False}]
@@ -643,7 +852,8 @@ class AutoclawAdapterTest(unittest.TestCase):
         async def fake_wallets(*args, **kwargs):
             return {'total': 120.0}
 
-        with mock.patch.object(client, 'task_list', new=fake_tasks), \
+        with mock.patch.object(client, 'checkin_card', new=no_card), \
+                mock.patch.object(client, 'task_list', new=fake_tasks), \
                 mock.patch.object(client, 'checkin_task', new=fake_complete), \
                 mock.patch.object(client, 'wallets', new=fake_wallets):
             out = asyncio.run(self.adapter.checkin('ac_gl_1'))
@@ -656,6 +866,9 @@ class AutoclawAdapterTest(unittest.TestCase):
     def test_checkin_twice_is_idempotent(self) -> None:
         self._seed(uid='ac_gl_1', realm='global')
 
+        async def no_card(*args, **kwargs):
+            return {'known': False, 'visible': False}
+
         async def fake_tasks(*args, **kwargs):
             return [{'task_id': 'daily_signin', 'completed': True}]
 
@@ -665,7 +878,8 @@ class AutoclawAdapterTest(unittest.TestCase):
         async def fake_wallets(*args, **kwargs):
             return {'total': 100.0}
 
-        with mock.patch.object(client, 'task_list', new=fake_tasks), \
+        with mock.patch.object(client, 'checkin_card', new=no_card), \
+                mock.patch.object(client, 'task_list', new=fake_tasks), \
                 mock.patch.object(client, 'checkin_task', new=boom), \
                 mock.patch.object(client, 'wallets', new=fake_wallets):
             out = asyncio.run(self.adapter.checkin('ac_gl_1'))
@@ -817,6 +1031,7 @@ class AutoclawAdapterTest(unittest.TestCase):
         self.assertTrue(adapter.realm_aware)
         self.assertTrue(adapter.supports_web_login)
         self.assertTrue(adapter.supports_checkin)
+        self.assertTrue(adapter.supports_tasks())
         self.assertFalse(adapter.supports_cookie_import)
         self.assertFalse(hasattr(adapter, 'import_from_desktop'))
         # 路由按 `hasattr` 判断两条登录路径：短信 + 粘回调都必须有。
@@ -827,6 +1042,350 @@ class AutoclawAdapterTest(unittest.TestCase):
         caps = runtime_settings.capabilities('autoclaw')
         self.assertTrue(caps['max_accounts_try'])
         self.assertFalse(caps['min_credits'])
+
+    # ── 任务面板：邀请码 / 兑换码 ─────────────────────────
+    def test_task_status_reads_card_activity_and_entry(self) -> None:
+        self._seed(uid='ac_cn_1', realm='cn')
+
+        async def fake_card(*args, **kwargs):
+            return {'known': True, 'visible': True, 'already': False,
+                    'checked_in': False, 'claim_status': 'unclaimed',
+                    'claimable_amount': 30, 'daily_amount': 10,
+                    'continuous_days': 2, 'biz_date': '2026-11-30'}
+
+        async def fake_activities(*args, **kwargs):
+            return [{'activity_id': 'autoclaw_fission', 'active': True,
+                     'placements': ['point_detail_page']}]
+
+        async def fake_entry(*args, **kwargs):
+            return {'activity_id': 'autoclaw_fission',
+                    'url_template': 'https://x/invite?act={{activity_id}}',
+                    'url': 'https://x/invite?act=autoclaw_fission',
+                    'text': '邀请好友'}
+
+        with mock.patch.object(client, 'checkin_card', new=fake_card), \
+                mock.patch.object(client, 'fission_activities',
+                                  new=fake_activities), \
+                mock.patch.object(client, 'invite_entry', new=fake_entry):
+            out = asyncio.run(self.adapter.task_status('ac_cn_1'))
+        self.assertEqual(out['uid'], 'ac_cn_1')
+        self.assertTrue(out['activation']['has_activity'])
+        self.assertEqual(out['activation']['activity']['activity_id'],
+                         'autoclaw_fission')
+        self.assertEqual(out['invite_entry']['activity_id'],
+                         'autoclaw_fission')
+        self.assertFalse(out['checkin']['already'])
+        self.assertEqual(out['checkin']['continuous_days'], 2)
+        self.assertEqual(out['errors'], [])
+
+    def test_task_status_tolerates_endpoint_failures(self) -> None:
+        self._seed(uid='ac_cn_1', realm='cn')
+
+        async def broken(*args, **kwargs):
+            raise PlatformError('读不到', status=502, code='upstream_error')
+
+        async def fake_activities(*args, **kwargs):
+            return [{'activity_id': 'autoclaw_fission', 'active': False}]
+
+        with mock.patch.object(client, 'checkin_card', new=broken), \
+                mock.patch.object(client, 'fission_activities',
+                                  new=fake_activities), \
+                mock.patch.object(client, 'invite_entry', new=broken):
+            out = asyncio.run(self.adapter.task_status('ac_cn_1'))
+        endpoints = {e['endpoint'] for e in out['errors']}
+        self.assertIn('checkin/card', endpoints)
+        self.assertIn('invite/entry', endpoints)
+        # 活动本身读到了，仍然展示。
+        self.assertFalse(out['activation']['has_activity'])
+
+    def test_task_status_feeds_uid_and_activities_to_entry(self) -> None:
+        """邀请入口要拿活动 id 和 userId 填模板，且不能把活动接口打两次。"""
+        self._seed(uid='ac_cn_1', realm='cn', userId='u-777')
+        seen: dict = {}
+        activity_calls = []
+
+        async def fake_card(*args, **kwargs):
+            return {'known': False, 'visible': False}
+
+        async def fake_activities(*args, **kwargs):
+            activity_calls.append(1)
+            return [{'activity_id': 'autoclaw_fission', 'active': True,
+                     'placements': ['point_detail_page']}]
+
+        async def fake_entry(realm, access='', **kwargs):
+            seen.update(kwargs)
+            return {}
+
+        with mock.patch.object(client, 'checkin_card', new=fake_card), \
+                mock.patch.object(client, 'fission_activities',
+                                  new=fake_activities), \
+                mock.patch.object(client, 'invite_entry', new=fake_entry):
+            asyncio.run(self.adapter.task_status('ac_cn_1'))
+        self.assertEqual(seen.get('uid'), 'u-777')
+        self.assertEqual([a['activity_id'] for a in seen.get('activities') or []],
+                         ['autoclaw_fission'])
+        self.assertEqual(len(activity_calls), 1)
+
+    def test_bind_invite_posts_fixed_activity(self) -> None:
+        self._seed(uid='ac_cn_1', realm='cn')
+        calls: list[dict] = []
+
+        async def fake_bind(realm, access, code, **kwargs):
+            calls.append({'realm': realm, 'code': code, **kwargs})
+            return {'bound': True, 'invite_code': code,
+                    'message': '邀请关系已绑定'}
+
+        async def fake_card(*args, **kwargs):
+            return {'known': False, 'visible': False}
+
+        async def fake_activities(*args, **kwargs):
+            return []
+
+        async def fake_entry(*args, **kwargs):
+            return {}
+
+        with mock.patch.object(client, 'bind_invite_code', new=fake_bind), \
+                mock.patch.object(client, 'checkin_card', new=fake_card), \
+                mock.patch.object(client, 'fission_activities',
+                                  new=fake_activities), \
+                mock.patch.object(client, 'invite_entry', new=fake_entry):
+            out = asyncio.run(self.adapter.run_task(
+                'ac_cn_1', 'bind_invite', invite_code='  ABC123 '))
+        self.assertTrue(out['ok'])
+        self.assertEqual(out['action'], 'bind_invite')
+        self.assertEqual(out['invite_code'], 'ABC123')
+        self.assertEqual(calls[0]['code'], 'ABC123')
+        self.assertTrue(calls[0]['device_id'])
+
+    def test_bind_invite_rejection_is_a_client_error(self) -> None:
+        self._seed(uid='ac_cn_1', realm='cn')
+
+        async def fake_bind(*args, **kwargs):
+            exc = PlatformError('邀请码无效', status=400, code='biz_error')
+            exc.failure = P.Failure(P.KIND_CLIENT, 400, 'biz_error',
+                                    '邀请码无效', biz_code='630301')
+            raise exc
+
+        with mock.patch.object(client, 'bind_invite_code', new=fake_bind):
+            with self.assertRaises(PlatformError) as ctx:
+                asyncio.run(self.adapter.run_task(
+                    'ac_cn_1', 'bind_invite', invite_code='BAD'))
+        self.assertEqual(ctx.exception.status, 400)
+        self.assertEqual(ctx.exception.code, 'invite_rejected')
+
+    def test_bind_invite_requires_code(self) -> None:
+        self._seed(uid='ac_cn_1', realm='cn')
+        with self.assertRaises(PlatformError):
+            asyncio.run(self.adapter.run_task('ac_cn_1', 'bind_invite'))
+
+    def test_run_task_rejects_unknown_action(self) -> None:
+        self._seed(uid='ac_cn_1', realm='cn')
+        with self.assertRaises(PlatformError):
+            asyncio.run(self.adapter.run_task('ac_cn_1', 'nope'))
+
+    def test_redeem_calls_upstream_and_refreshes(self) -> None:
+        self._seed(uid='ac_cn_1', realm='cn')
+
+        async def fake_redeem(realm, access, code, **kwargs):
+            return {'ok': True, 'amount': 100, 'message': '兑换成功'}
+
+        async def fake_card(*args, **kwargs):
+            return {'known': False, 'visible': False}
+
+        async def fake_activities(*args, **kwargs):
+            return []
+
+        async def fake_entry(*args, **kwargs):
+            return {}
+
+        with mock.patch.object(client, 'redeem_code', new=fake_redeem), \
+                mock.patch.object(client, 'checkin_card', new=fake_card), \
+                mock.patch.object(client, 'fission_activities',
+                                  new=fake_activities), \
+                mock.patch.object(client, 'invite_entry', new=fake_entry):
+            out = asyncio.run(self.adapter.run_task(
+                'ac_cn_1', 'redeem', code='GIFT-1'))
+        self.assertTrue(out['ok'])
+        self.assertEqual(out['action'], 'redeem')
+        self.assertTrue(out['desc'])
+
+
+class AutoclawClientConfigTest(unittest.TestCase):
+    """`conf-get` 是邀请入口的唯一来源，`promotion-config` 不是。
+
+    上游 `data.value` 是一段 **JSON 字符串**，解析后才拿得到
+    `settings_page.value.credits.invite_fission.url`。这两点都容易写错，
+    所以单独钉住。
+    """
+
+    def _conf_payload(self, url: str = '') -> dict:
+        value = {
+            'settings_page': {
+                'desc': '设置页相关配置',
+                'value': {'credits': {
+                    'source_desc': {'paid': '会员'},
+                    'invite_fission': {'url': url},
+                }},
+            },
+        }
+        return {'code': 0, 'msg': 'SUCCESS',
+                'data': {'key': C.CONF_GET_KEY,
+                         'value': json.dumps(value, ensure_ascii=False)}}
+
+    def test_client_config_parses_json_string_value(self) -> None:
+        seen: list[dict] = []
+
+        async def fake_request(method, realm, path, access, **kwargs):
+            seen.append({'method': method, 'path': path, 'access': access,
+                         **kwargs})
+            return self._conf_payload('https://x/i?a={{activity_id}}')
+
+        with mock.patch.object(client, '_account_request', new=fake_request):
+            config = asyncio.run(client.client_config(
+                'cn', device_id='dev-1', timeout=5))
+        self.assertEqual(seen[0]['path'], C.CONF_GET_PATH)
+        self.assertEqual(seen[0]['access'], '')
+        self.assertEqual(seen[0]['body']['key'], C.CONF_GET_KEY)
+        self.assertEqual(seen[0]['body']['app'], C.CONF_GET_APP)
+        self.assertIn('settings_page', config)
+
+    def test_invite_entry_renders_all_official_placeholders(self) -> None:
+        template = ('https://autoglm.zhipuai.cn/misc/autoclaw-invite'
+                    '?activity_id={{activity_id}}&channel=fission'
+                    '&target_app={{name}}&target_app_version={{version}}'
+                    '&os={{os}}&autoglm_user_id={{userId}}'
+                    '&autoglm_token={{token}}&unknown={{unknown}}')
+
+        async def fake_request(method, realm, path, access, **kwargs):
+            return self._conf_payload(template)
+
+        async def fake_activities(*args, **kwargs):
+            return [{'activity_id': 'autoclaw_fission',
+                     'placements': ['point_detail_page']}]
+
+        with mock.patch.object(client, '_account_request', new=fake_request), \
+                mock.patch.object(client, 'fission_activities',
+                                  new=fake_activities):
+            entry = asyncio.run(client.invite_entry(
+                'cn', 'tok-1', device_id='dev-1', timeout=5,
+                uid='u-42'))
+        self.assertEqual(entry['activity_id'], 'autoclaw_fission')
+        url = entry['url']
+        self.assertIn('activity_id=autoclaw_fission', url)
+        # 官方 renderUrlTemplate 会把已知占位符全部渲染（含本人 token）。
+        self.assertIn('target_app=autoclaw', url)
+        self.assertIn('target_app_version=2.6.0', url)
+        self.assertIn('autoglm_user_id=u-42', url)
+        self.assertIn('autoglm_token=tok-1', url)
+        # 不认识的占位符原样保留（官方同样不认）。
+        self.assertIn('unknown={{unknown}}', url)
+        self.assertEqual(entry['url_template'], template)
+
+    def test_invite_entry_without_activity_leaves_url_empty(self) -> None:
+        async def fake_request(method, realm, path, access, **kwargs):
+            return self._conf_payload('https://x/i?a={{activity_id}}')
+
+        async def fake_activities(*args, **kwargs):
+            return [{'activity_id': 'other', 'placements': ['elsewhere']}]
+
+        with mock.patch.object(client, '_account_request', new=fake_request), \
+                mock.patch.object(client, 'fission_activities',
+                                  new=fake_activities):
+            entry = asyncio.run(client.invite_entry('cn', timeout=5))
+        self.assertEqual(entry['activity_id'], '')
+        self.assertEqual(entry['url'], '')
+        self.assertEqual(entry['url_template'],
+                         'https://x/i?a={{activity_id}}')
+
+    def test_invite_entry_tolerates_missing_config(self) -> None:
+        async def fake_request(*args, **kwargs):
+            return {'code': 0, 'data': {}}
+
+        with mock.patch.object(client, '_account_request', new=fake_request):
+            entry = asyncio.run(client.invite_entry('cn', timeout=5))
+        self.assertEqual(entry, {})
+
+    def test_invite_entry_requires_user_id(self) -> None:
+        """`{{userId}}` 是已知占位符，取不到就整条链接不可用（官方同语义）。"""
+
+        async def fake_request(method, realm, path, access, **kwargs):
+            return self._conf_payload(
+                'https://x/i?a={{activity_id}}&u={{userId}}')
+
+        async def fake_activities(*args, **kwargs):
+            return [{'activity_id': 'autoclaw_fission',
+                     'placements': ['point_detail_page']}]
+
+        with mock.patch.object(client, '_account_request', new=fake_request), \
+                mock.patch.object(client, 'fission_activities',
+                                  new=fake_activities):
+            entry = asyncio.run(client.invite_entry(
+                'cn', 'tok-1', timeout=5, uid=''))
+        self.assertEqual(entry['url'], '')
+        self.assertTrue(entry['url_template'])
+
+    def test_checkin_card_reads_streak_tiers(self) -> None:
+        async def fake_request(method, realm, path, access, **kwargs):
+            return {'code': 0, 'data': {
+                'biz_date': '2026-11-30', 'card_visible': True,
+                'claim_status': 'unclaimed',
+                'total_claimable_amount': 30, 'claimed_amount': 10,
+                'daily': {'title': '每日签到', 'amount': 10,
+                          'streak': {
+                              'current_streak_days': 2,
+                              'projected_current_streak_days': 3,
+                              'projected_max_streak_days': 7,
+                              'tiers': [{'target_days': 3, 'amount': 50},
+                                        {'target_days': 7, 'amount': 200}]}},
+            }}
+
+        with mock.patch.object(client, '_account_request', new=fake_request):
+            card = asyncio.run(client.checkin_card(
+                'cn', 'token', device_id='dev-1', timeout=5))
+        self.assertTrue(card['visible'])
+        self.assertFalse(card['already'])
+        self.assertEqual(card['continuous_days'], 3)
+        self.assertEqual(card['max_days'], 7)
+        self.assertEqual(card['target_days'], 7)
+
+    def test_checkin_card_clamps_streak_to_one_week(self) -> None:
+        """官方 `lYi()` 把连签天数夹在 0~7，越界值不能原样展示。"""
+
+        async def fake_request(method, realm, path, access, **kwargs):
+            return {'code': 0, 'data': {
+                'biz_date': '2026-11-30', 'card_visible': True,
+                'claim_status': 'unclaimed',
+                'daily': {'streak': {
+                    'projected_current_streak_days': 12,
+                    'projected_max_streak_days': 30}},
+            }}
+
+        with mock.patch.object(client, '_account_request', new=fake_request):
+            card = asyncio.run(client.checkin_card(
+                'cn', 'token', device_id='dev-1', timeout=5))
+        self.assertEqual(card['continuous_days'], 7)
+        self.assertEqual(card['max_days'], 7)
+
+    def test_checkin_claim_uses_hyphenated_uuid(self) -> None:
+        """幂等键必须是标准 UUID（官方 `f.string().uuid()`），不是裸 hex。"""
+        seen: list[dict] = []
+
+        async def fake_request(method, realm, path, access, **kwargs):
+            seen.append({'path': path, **kwargs})
+            return {'code': 0, 'data': {'result': 'success',
+                                        'claimed_amount': 10}}
+
+        with mock.patch.object(client, '_account_request', new=fake_request):
+            out = asyncio.run(client.checkin_claim(
+                'cn', 'token', device_id='dev-1', timeout=5))
+        self.assertTrue(out['ok'])
+        request_id = seen[0]['body']['client_request_id']
+        parsed = uuid.UUID(request_id)
+        self.assertEqual(str(parsed), request_id)
+        self.assertEqual(len(request_id), 36)
+        # 头里的 X-Request-ID 同样是标准 UUID。
+        header = seen[0]['extra']['X-Request-ID']
+        self.assertEqual(str(uuid.UUID(header)), header)
 
 
 if __name__ == '__main__':

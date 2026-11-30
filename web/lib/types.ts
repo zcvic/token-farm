@@ -2799,11 +2799,55 @@ export interface PlatformActivation {
   activated?: boolean;
   /** 已绑定的邀请码 */
   applied_invitation_code?: string;
+  /** AutoClaw：主活动（优先取进行中的那个） */
+  activity?: PlatformFissionActivity | null;
+  /** AutoClaw：上游返回的全部活动 */
+  activities?: PlatformFissionActivity[];
+  /** AutoClaw：是否存在进行中的活动 */
+  has_activity?: boolean;
   /** 上游原始 data（排障用） */
   raw?: Record<string, unknown>;
   /** 查询失败时的原因 */
   error?: string;
   code?: string;
+}
+
+/** 裂变活动（AutoClaw `fission-v2/online-activity-info`）。 */
+export interface PlatformFissionActivity {
+  activity_id?: string;
+  business?: string;
+  enabled?: boolean;
+  /** 是否在进行中（按 `starts_at`/`ends_at` 与当前时间算） */
+  active?: boolean;
+  status?: string;
+  /** 开始 / 结束时刻（epoch 秒） */
+  starts_at?: number;
+  ends_at?: number;
+  /** 邀请人可得积分 */
+  inviter_reward?: number;
+  /** 被邀请人可得积分 */
+  invitee_reward?: number;
+  /** 邀请人奖励上限（次数） */
+  inviter_limit?: number;
+  placements?: string[];
+}
+
+/**
+ * 邀请入口（AutoClaw `conf-get` 的 `settings_page.credits.invite_fission`）。
+ *
+ * 官方 `renderUrlTemplate` 会把 `{{token}}` 等占位符填成本人凭证后
+ * `window.open`，所以这条链接是「打开我的邀请页」的入口，**不是**可直接转发
+ * 给别人的分享链接。AutoClaw 也没有「查看自己邀请码」的读接口。
+ */
+export interface PlatformInviteEntry {
+  /** 模板里 `{{activity_id}}` 被替换成的活动 id */
+  activity_id?: string;
+  /** 上游原始模板（含占位符） */
+  url_template?: string;
+  /** 已按官方语义渲染好的链接；取不到活动或账号信息时为空串 */
+  url?: string;
+  /** 上游给的入口文案（一般 ≤32 字） */
+  text?: string;
 }
 
 /** 任务面板里缓存的签到明细。 */
@@ -2832,6 +2876,20 @@ export interface PlatformTaskCheckin {
   sign_in_days?: unknown[];
   /** 灵犀：连签天数（上游 `extra.consecutive_days`） */
   continuous_days?: number | null;
+  /** AutoClaw：签到卡是否对当前账号可见 */
+  visible?: boolean | null;
+  /** AutoClaw：`claim_status`（`unclaimed` / `claimed` / `processing`） */
+  claim_status?: string;
+  /** AutoClaw：本周期可领总额 */
+  claimable_amount?: number | null;
+  /** AutoClaw：今日单日额度 */
+  daily_amount?: number | null;
+  /** AutoClaw：目标连续天数 */
+  target_days?: number | null;
+  /** AutoClaw：连签上限（`projected_max_streak_days`） */
+  max_days?: number | null;
+  /** AutoClaw：签到卡业务日期（`YYYY-MM-DD`） */
+  biz_date?: string;
 }
 
 /** `GET /api/platforms/{name}/accounts/{uid}/tasks`：任务面板状态。 */
@@ -2844,6 +2902,8 @@ export interface PlatformTaskStatus {
   /** 上次同步到的签到结果（null = 还没同步过） */
   checkin?: PlatformTaskCheckin | null;
   invite_codes?: PlatformInviteCode[];
+  /** AutoClaw：「打开我的邀请页」入口（已渲染的链接 + 文案） */
+  invite_entry?: PlatformInviteEntry | null;
   /** 上次同步时刻（epoch 秒） */
   synced_at: number;
   /** DuMate：成长任务（扁平列表，便于统计进度） */

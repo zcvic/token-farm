@@ -26,14 +26,15 @@ AutoClaw（中文名「澳龙」）是智谱推出的桌面端 AI Agent，基于
 | | 国内版 | 国际版 |
 | --- | --- | --- |
 | 登录 | +86 手机号 + 短信验证码 | Google / z.ai 网页 OAuth |
-| 账号面（登录 / 刷新 / 签到 / 钱包 / 模型目录） | `https://autoglm-api.zhipuai.cn` | `https://autoglm-api.autoglm.ai` |
+| 账号面（登录 / 刷新 / 签到 / 钱包 / 邀请码 / 模型目录） | `https://autoglm-acceleration-api.zhipuai.cn` | `https://autoglm-api.autoglm.ai` |
 | 推理面 | `https://autoglm-acceleration-api.zhipuai.cn` | `https://autoglm-api.autoglm.ai` |
-| 客户端版本（参考） | 2.1.0（2.x） | 1.18.x（1.x） |
+| 客户端版本（官方 2.6.0） | 2.6.0（2.x，`X-Channel: official`） | 1.18.x（1.x，`X-Channel: official`） |
 | 模型目录（参考） | 4 个：`zai_auto` / `zai_auto-fast` / `zaicoding_glm-5.3` / `zai_glm-5.3-flash` | 另含 `zai_glm-5-turbo`、`tdpsk_deepseek-*` |
-| 签到 | **待实测**（有实现说无，有实现说有） | 有 `daily_signin` |
+| 签到 | 签到卡 `/asset-operation/api/v1/checkin/*` | 同左；老账号回退 `daily_signin` |
 
-国内版为什么要拆两个域名：账号 / 积分 / 任务仍在 `autoglm-api`，而模型推理
-被迁到加速域 `autoglm-acceleration-api`。国内 token 打国际 chat 域会 401，
+国内版两个域名已实测收敛：**账号面也在 acceleration**。`agent-send-code` 在
+`autoglm-acceleration-api` 返回 `code:0`，在 `autoglm-api` 返回 `630101`（频控）。
+`autoglm-api` 只作回退（老账号 / 旧链路）。国内 token 打国际 chat 域会 401，
 国际 token 打国内同理——适配器必须按 token 的 JWT `source_id`
 （`agent` 开头 = 国内短信号）或账号记录的 realm 选域，不能按模型名猜。
 
@@ -93,8 +94,25 @@ client ──autoclawcn/<model>──┐
 
 1. `POST {CN_ACCOUNT}/userapi/v1/agent-send-code`
    `{phone, source_id:"autoclaw", device_id}` → 记住 `device_id`；
-2. `POST {CN_ACCOUNT}/userapi/v1/agent-login/`（末尾斜杠必须保留）
-   `{phone, code:<数字>, platform:"web", source_id, device_id}` → tokens。
+2. `POST {CN_ACCOUNT}/userapi/v1/agent-login`（**末尾不能带斜杠**）
+   `{phone, code:<数字>, source_id, device_id}` → tokens。
+
+**尾斜杠是个真实的坑**：`/userapi/v1/agent-login/` 会被网关 307 重定向到无
+尾斜杠版本，重定向响应体是空的。httpx 默认不跟随重定向，读到的就是空 body，
+表现为「上游返回不是 JSON 对象」——用户完全看不出真正原因。官方客户端用的是
+无尾斜杠路径；同时 `client._request` 现在也显式 `follow_redirects=True` 兜底。
+
+另外两个同样实测过的请求体约束（错一个都回 `400001 请求数据有问题`，与验证码
+对错无关，很容易误判成「上游坏了」）：
+
+- `device_id` **不能为空**，发码与登录两步必须用同一个非空值；为空时
+  `client.send_code` / `client.login` 会现造一个 `uuid4().hex` 兜底。
+- `code` 必须是 **JSON 数字**（`123456`，不是 `"123456"`）；字符串会被判参数
+  错误。手机号只收 11 位大陆号，带 `+86` 会回 `630006 手机号码不合法`。
+
+登录失败时上游经常只回 `{"code":630201}` 这类裸业务码、不带 `msg`，所以
+`constants.BIZ_MESSAGES` 按官方 `k6e()` 的分级表补了人话（验证码错误 / 已过期 /
+频控 / 企业相关码），`msg` 存在时仍以上游文案为准。
 
 契约映射与 Loomy 的短信登录相同：`login_start` 返回 `pending`，
 `login_send_code` / `login_submit_code` 完成，前端就地收手机号与验证码。
@@ -154,7 +172,7 @@ input[]（含 image 才算多模态）/ creditConsumptionLevel
 | 额外头 | `X-Request-Model` | `X-Session-Id` / `X-Agent-Id` |
 | 鉴权头 | `Authorization` / `X-Authorization` | 只认 `X-Authorization` |
 
-第一版应固定一个版本矩阵（建议：国际 1.18.x、国内 2.1.0），不要把两个参考源的
+第一版应固定一个版本矩阵（国际 1.18.x、国内 2.6.0），不要把两个参考源的
 常量混在一起。请求体归一放在「选号之前」，与用哪个账号无关。
 
 和本仓库其他平台一样，适配器只做协议翻译：**不改写 system / messages**
@@ -171,15 +189,44 @@ input[]（含 image 才算多模态）/ creditConsumptionLevel
 | 分类余额 | `GET /agent-assetmgr/api/v1/wallet-instances?wallet_type=all&wallet_scope=all` | daily / reward / subscription … |
 | 逐条账单 | `GET /agent-assetmgr/api/v1/ledgers_std` | 可按模型 + token + 时间窗回填单请求实扣 |
 | 临期积分 | `GET /agent-assetmgr/api/v1/points/expiring` | 展示用 |
-| 签到 | `POST /autoclaw-proxy/proxy/autoclaw-task-complete` `{"task_id":"daily_signin"}`（hubo 另带 `source_id`，是否必填待实测） | 幂等，`already_completed=true` |
-| 任务列表 | `GET /autoclaw-proxy/proxy/autoclaw-task-list` | 判断今日是否已签 |
+| 签到卡 | `GET /asset-operation/api/v1/checkin/card`（带 `X-Request-ID`） | `card_visible` / `claim_status` / `daily` / `streak` |
+| 领取签到 | `POST /asset-operation/api/v1/checkin/claim` `{"client_request_id": uuid}` | 幂等；`650304` 已领 / `650302` 处理中 |
+| 老版签到 | `POST /autoclaw-proxy/proxy/autoclaw-task-complete` `{"task_id":"daily_signin"}` | 仅卡片读不到时回退 |
+| 任务列表 | `GET /autoclaw-proxy/proxy/autoclaw-task-list` | 判断今日是否已签（回退路径） |
+| 兑换码 | `POST /agent-assetmgr/api/v1/autoglm-codes/redeem` `{biz_app_id, code}` | 一次性 |
+| 邀请活动 | `GET /agent-assetmgr/api/v1/fission-v2/online-activity-info?business=autoclaw` | **不需要登录** |
+| 绑定邀请码 | `POST /agent-assetmgr/api/v1/fission-v2/bind` | `activity_id=autoclaw_fission` |
+| 邀请入口 | `POST /agentdr/v1/assistant/conf-get` | `settings_page.credits.invite_fission` |
 | 登录奖励 | `POST /userapi/v1/user-info` | 客户端启动那次登录会触发入账 |
-| 新人 / 活动 | `/autoclaw-proxy/proxy/autoclaw-newbie-guide/token`、`/autoclaw-promotion-reward` | 只做明确可领的，不代领邀请类 |
 
-**签到是否国内也有，目前没有定论**：三份实现说两区同路径同形状，两份实测说
-国内没有签到 / 灵感中心 / 新人任务（404），积分靠活动发放。倾向「国际有、
-国内没有」，但必须先用真实国内账号确认，再决定
-`supports_checkin` 怎么按区域暴露。第一版可以按区域开关，国内默认关闭。
+**签到已经实测收敛**：官方 2.6.0 用 `/asset-operation/api/v1/checkin/*` 签到卡
+（`card_visible` / `claim_status` / `total_claimable_amount` / `daily` / `streak`），
+`daily_signin` 只是老账号的回退路径。业务码 `650301` 无可领、`650302` 处理中、
+`650303` 身份不可用、`650304` 今日已领——后两个按成功语义处理，不记失败。
+领取的 `client_request_id` 与 `X-Request-ID` 都用**带连字符的 UUID**：官方 schema
+是 `f.string().uuid()`，32 位裸 hex 不是合法 UUID；`data.result` 只认 `success` /
+`partial_success`，认不出时不写本地签到记录（避免把没到账记成已签）。
+
+**邀请码绑定**（任务页用）：活动 id 固定 `autoclaw_fission`、`business` 固定
+`autoclaw`；`code===0` 才算绑定成功，其余业务码（码无效 / 已绑定 / 活动结束）
+都是拒绝，不能当网络错误重试。上游**没有**「查看自己邀请码」的读接口，能给的
+只有 `conf-get` 里那条「打开我的邀请页」的模板链接（见下）。
+
+**邀请入口在 `conf-get`，不在 `promotion-config`**：`POST /agentdr/v1/assistant/conf-get`
+body `{source_id:"autoclaw", device_id, key:"client_common_config", app:"zwork"}`，
+`data.value` 是一段 **JSON 字符串**，解析后取
+`settings_page.value.credits.invite_fission.url`。它**不需要登录**（签名头即可，
+实测 `code:0`）。而 `GET /autoclaw-proxy/proxy/autoclaw-promotion-config` 是另一个
+接口，需要真 token（无 token 401 `Invalid token`），且**不含** `invite_fission`
+——早先的实现把两者混了，是错的。
+
+**这条链接是「打开我的邀请页」，不是可直接转发的分享链接**：官方
+`renderUrlTemplate` 会替换 `{{name}}` / `{{channel}}` / `{{version}}` / `{{os}}` /
+`{{userId}}` / `{{token}}` / `{{tokenType}}` / `{{lang}}` 后再 `window.open`，
+`{{token}}` 是**本人 access token**。所以我们照官方语义渲染（已知占位符全填、
+不认识的保留），前端只提供「复制 / 打开」并提示这条链接只能自己打开；好友的
+邀请码填在下面的绑定框里。`{{userId}}` 取上游 `user-info` 的 `user_id`（落盘为
+账号的 `userId`），取不到就整条链接按不可用处理，不瞎填。
 
 积分消耗以账单为准，不在请求结束时就估算；延迟归账的补齐逻辑可与 Loomy /
 灵犀的 deferred credit 共用同一套后台探针。
@@ -202,24 +249,28 @@ input[]（含 image 才算多模态）/ creditConsumptionLevel
 
 ## 8. 接入前必须确认的 5 件事
 
-1. **国内 chat 路径带不带 `/v1`**，以及国内是否必须用 2.x 请求体。
-2. **国内有没有 `daily_signin`**（决定 `supports_checkin`）。
-3. **模型名放 header 还是 body**，两处都写会不会 400。
-4. **鉴权头**：`Authorization` 与 `X-Authorization` 是否都需要。
+1. **国内 chat 路径带不带 `/v1`** —— 已确认：官方 2.6.0 **不带**
+   （`/autoclaw-proxy/proxy/autoclaw/chat/completions`），带 `/v1` 只作回退。
+2. **国内有没有 `daily_signin`** —— 已确认：官方改用签到卡
+   `/asset-operation/api/v1/checkin/*`，`daily_signin` 只给老账号回退。
+3. **模型名放 header 还是 body** —— 两处都写不会 400，实现里只放 body，
+   header 不重复写。
+4. **鉴权头**：`Authorization` 与 `X-Authorization` 都支持（按版本）。
 5. **国际 OAuth 的端口池**与滑块引导页能否在服务器 + 远程浏览器场景下工作；
    如果不行，第一版只做「粘回调」。
 
-这五件事没有实测结论之前，不建议直接写适配器主体。阶段 2 已经先把
-`server/platforms/autoclaw/` 里的常量、签名、路径、目录归一与错误分级做成
-不联网的纯函数（`constants.py` / `protocol.py` / `catalog.py`），并加了离线
-单测；阶段 3 用真实账号逐条确认后，先把结论回写
-[`docs/reference/autoclaw-ref.txt`](reference/autoclaw-ref.txt)，再改实现。
+第 1、2 条已按官方 2.6.0 客户端（`main.cjs`）收敛，并在真实上游复验了登录
+（`agent-send-code` 在 acceleration 域 `code:0`，`agent-login` 无尾斜杠返回业务
+信封）。第 3~5 条维持「不赌一个答案」的实现：两种写法都保留，联调后只需收敛
+顺序，不需要改策略层。
+
+阶段 2 已经把常量、签名、路径、目录归一与错误分级做成不联网的纯函数
+（`constants.py` / `protocol.py` / `catalog.py`），并加了离线单测；协议结论回写
+[`docs/reference/autoclaw-ref.txt`](reference/autoclaw-ref.txt)。
 
 **接入完成后的现状**（第一版）：第 1 条按「首选路径 + 回退路径」处理
-（`protocol.chat_paths()`），第 2 条按「先读任务列表、没有就如实返回没有」处理，
-第 3 条模型名放 body（与参考实现一致，header 不重复写），第 4 条两种鉴权头都
-支持，第 5 条只做「打开授权页 + 粘回调」。以上四条都不是赌一个答案，联调后只
-需要收敛顺序，不需要改策略层。
+（`protocol.chat_paths()`），第 2 条按「先读签到卡、读不到再看任务列表」处理，
+第 5 条只做「打开授权页 + 粘回调」。
 
 ---
 
@@ -233,6 +284,7 @@ input[]（含 image 才算多模态）/ creditConsumptionLevel
 | 4 | 已完成 | 适配器注册、前缀路由、模型页、`/v1/models` | 网关三条入口都能走 `autoclawcn/` |
 | 5 | 已完成（粘回调） | 国际 OAuth（先粘回调，后内嵌滑块） | 离线单测通过；真实国际号待联调 |
 | 6 | 已完成 | 积分 / 签到 / 任务面板 | 钱包与签到幂等（离线单测） |
+| 7 | 已完成 | 对齐官方 2.6.0：登录路径 / 版本 / 签到卡 / 邀请码 / 兑换码 | 真实上游登录信封 + 离线单测 |
 
 阶段 2~6 的代码：
 

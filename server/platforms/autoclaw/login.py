@@ -170,6 +170,9 @@ def _finish(login_id: str, token: dict, *, source: str) -> dict:
     with _lock:
         session = dict(_sessions.get(login_id) or {})
     realm = store.normalize_realm(session.get('realm'))
+    # 官方登录响应 `data` 里就有 `user_id`（= 邀请链接 `{{userId}}` 用的
+    # accountId）。顺手带进导入路径，省掉一次 `user-info` 才拿得到。
+    raw = token.get('raw') if isinstance(token.get('raw'), dict) else {}
     try:
         # 复用导入路径：uid 推导、脱敏、调度字段清理都在那一处。
         account = adapter.import_account({
@@ -181,6 +184,9 @@ def _finish(login_id: str, token: dict, *, source: str) -> dict:
             'device_id': str(token.get('device_id')
                              or session.get('device_id') or ''),
             'phone': str(session.get('phone') or ''),
+            'user_id': str(raw.get('user_id') or raw.get('userId') or ''),
+            'name': str(raw.get('user_name') or raw.get('userName') or ''),
+            'nickname': str(raw.get('user_name') or raw.get('userName') or ''),
             'source': source,
         })
     except PlatformError as exc:
@@ -209,6 +215,8 @@ def _finish(login_id: str, token: dict, *, source: str) -> dict:
                 patch['email'] = info['email']
             if info.get('phone'):
                 patch['phone'] = info['phone']
+            if info.get('user_id'):
+                patch['userId'] = info['user_id']
             if patch:
                 account = store.public_account(store.patch_account(
                     str(account.get('uid') or ''), patch))

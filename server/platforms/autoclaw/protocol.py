@@ -13,7 +13,6 @@ import base64
 import binascii
 import hashlib
 import json
-import secrets
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -147,31 +146,41 @@ def client_tm(platform: object = None) -> str:
 def signed_headers(*, realm: object = C.DEFAULT_REALM,
                    timestamp: object = None, version: object = None,
                    channel: object = None, platform: object = None,
-                   client_type: object = None, trace_id: object = None,
+                   client_type: object | None = '', trace_id: object = None,
                    lang: object = None) -> dict[str, str]:
     """构造账号面 / 对话共用的客户端签名头。
 
     `timestamp` / `trace_id` 可注入，测试才能断言确定值；运行时不传即用当前
     秒与 16 位随机 hex。`version` / `channel` 默认取区域常量，但允许调用方
     覆盖——1.18.x 与 2.x 的请求体契约不同，版本必须与请求体成对出现。
+
+    与官方 2.6.0 对齐的两处：
+
+      · `X-Channel` 用 `official`（旧客户端的 `AutoClaw26` / `AutoClaw4`
+        上游也收，但新版本以 official 为准）；
+      · 身份网关**不发** `X-Client-Type` / `X-Trace-Id`（客户端只在模型网关
+        发这两个头）。默认都不发，需要时由调用方显式传值。
     """
     cfg = site(realm)
     ts = str(int(timestamp)) if timestamp is not None else str(int(time.time()))
     ver = str(version or cfg['version']).strip()
-    trace = str(trace_id or secrets.token_hex(8)).strip()
-    return {
+    headers = {
         'X-Auth-Appid': C.APP_ID,
         'X-Auth-TimeStamp': ts,
         'X-Auth-Sign': sign(ts),
         'X-Product': C.PRODUCT,
-        'X-Client-Type': str(client_type or C.CLIENT_TYPE).strip(),
         'X-Version': ver,
         'X-Tm': client_tm(platform),
-        'X-Channel': str(channel or cfg['channel']).strip(),
-        'X-Trace-Id': trace,
+        'X-Channel': str(channel or cfg.get('channel') or C.DEFAULT_CHANNEL).strip(),
         'X-Lang': str(lang or C.DEFAULT_LANG).strip(),
         'User-Agent': f'AutoClaw/{ver}',
     }
+    # 显式传了才发：官方身份网关不带这两个头。
+    if client_type not in (None, ''):
+        headers['X-Client-Type'] = str(client_type).strip()
+    if trace_id not in (None, ''):
+        headers['X-Trace-Id'] = str(trace_id).strip()
+    return headers
 
 
 def bearer_headers(token: object, *, standard: bool = True) -> dict[str, str]:

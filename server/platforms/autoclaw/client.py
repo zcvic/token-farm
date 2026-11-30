@@ -22,8 +22,11 @@
 from __future__ import annotations
 
 import json
+import re
+import sys
 import time
 import urllib.parse
+import uuid
 from typing import Any, AsyncIterator
 
 import httpx
@@ -35,8 +38,10 @@ from . import catalog, constants as C, protocol as P
 __all__ = [
     'send_code', 'login', 'refresh', 'user_info',
     'fetch_catalog', 'prepare_chat_body', 'chat', 'open_chat', 'iter_chunks',
-    'wallets', 'wallet_instances', 'ledgers', 'points_expiring',
+    'wallets', 'wallet_instances', 'ledgers', 'points_expiring', 'redeem_code',
     'task_list', 'task_complete', 'checkin_task',
+    'fission_activities', 'bind_invite_code', 'invite_entry', 'client_config',
+    'checkin_card', 'checkin_claim',
     'oauth_captcha_config', 'oauth_url', 'oauth_login',
     'failure_of', 'is_path_miss',
 ]
@@ -114,6 +119,15 @@ def _error(status: int, payload: object, what: str,
     if failure is None:
         return None
     message = failure.message
+    # 上游只回业务码、不带 `msg` 时（登录失败常见），用业务码字典补一句人话。
+    hint = C.BIZ_MESSAGES.get(failure.biz_code or '') if failure.biz_code else ''
+    if hint and (not message or message.startswith('上游 HTTP')):
+        message = hint
+        failure = P.Failure(failure.kind, failure.status, failure.code, message,
+                            retry_after=failure.retry_after,
+                            model_scoped=failure.model_scoped,
+                            disable_account=failure.disable_account,
+                            biz_code=failure.biz_code)
     exc = PlatformError(f'{what}：{message}' if what else message,
                         status=failure.status, code=failure.code,
                         retry_after=failure.retry_after, payload=payload)
@@ -128,14 +142,20 @@ def _check_envelope(payload: object, what: str) -> dict:
     成功响应继续解析，那只会得到「缺少字段」这种指不到上游的报错。
     """
     if not isinstance(payload, dict):
-        raise PlatformError(f'{what}：上游返回不是 JSON 对象', status=502,
-                            code='bad_response', payload=payload)
+        # 空 body / 非 JSON：最常见的原因是网关重定向或 WAF 拦截。把「上游到底
+        # 回了什么」说清楚，别只留一句「不是 JSON 对象」让用户无从下手。
+        raise PlatformError(
+            f'{what}：上游返回的不是 JSON（响应体为空或被网关拦截，'
+            '通常是登录路径 / 版本号与上游不匹配）',
+            status=502, code='bad_response', payload=payload)
     code = P.biz_code_of(payload)
     if code and code != '0':
         exc = _error(200, payload, what)
         if exc is not None:
             raise exc
-        message = P.message_of(payload, f'业务码 {code}')
+        message = (P.message_of(payload)
+                   or C.BIZ_MESSAGES.get(code, '')
+                   or f'业务码 {code}')
         failure = P.Failure(P.KIND_CLIENT, 400, 'biz_error', message,
                             biz_code=code)
         raise _with_failure(
@@ -202,7 +222,12 @@ async def _request(method: str, url: str, *, realm: object, access: str = '',
         async with client_ctx as client:
             request = client.build_request(method, url, headers=headers,
                                            content=content)
-            return await client.send(request, stream=stream)
+            # **必须跟随重定向**：上游网关会把某些路径（历史上是
+            # `/userapi/v1/agent-login/`）307 到无尾斜杠版本，且重定向响应体
+            # 为空。不跟随就只能读到空 body，表现为「上游返回不是 JSON 对象」，
+            # 用户完全看不出真正原因。
+            return await client.send(request, stream=stream,
+                                     follow_redirects=True)
     except httpx.HTTPError as exc:
         raise _network_error(exc) from exc
 
@@ -265,12 +290,16 @@ def _token_payload(payload: object) -> dict:
 async def send_code(realm: object, phone: object, *, device_id: object = '',
                     proxy: str | None = None,
                     timeout: float = C.ACCOUNT_TIMEOUT) -> dict:
-    """国内短信发码。返回 `{device_id, message}`；设备号必须与下一步复用。"""
+    """国内短信发码。返回 `{device_id, message}`；设备号必须与下一步复用。
+
+    `device_id` 为空时上游回 `400001 请求数据有问题`（不是「手机号不对」），
+    所以这里没给就现造一个 32 位 hex；登录那一步要用同一个值。
+    """
     region = P.normalize_realm(realm)
     if region != 'cn':
         raise PlatformError('AutoClaw 国际版用 OAuth 登录，没有短信验证码',
                             status=400, code='sms_unsupported')
-    device = str(device_id or '').strip()
+    device = str(device_id or '').strip() or uuid.uuid4().hex
     last: PlatformError | None = None
     for host in P.account_hosts(region):
         try:
@@ -306,8 +335,13 @@ async def login(realm: object, phone: object, code: object, *,
                 timeout: float = C.ACCOUNT_TIMEOUT) -> dict:
     """国内短信登录 → token 结构。
 
-    两个易错点：`agent-login/` 的**末尾斜杠必须保留**（少了就是另一个路由）；
-    `code` 必须以 **JSON 数字**提交（字符串会被判参数错误）。
+    两个易错点：`agent-login` 的**末尾不能带斜杠**（带斜杠会被网关 307 重定向，
+    响应体为空）；`code` 必须以 **JSON 数字**提交（字符串会被判参数错误）。
+    第三个：`device_id` **不能为空**（空值同样回 `400001 请求数据有问题`），
+    正常路径由 `send_code` 的返回值带进来。
+
+    请求体与官方 2.6.0 一致：`{phone, code, source_id, device_id}`。旧实现多带
+    的 `platform: 'web'` 上游并不认，已去掉。
     """
     region = P.normalize_realm(realm)
     if region != 'cn':
@@ -317,6 +351,9 @@ async def login(realm: object, phone: object, code: object, *,
     if not (len(text) == 6 and text.isdigit()):
         raise PlatformError('验证码必须是 6 位数字', status=400,
                             code='invalid_code')
+    # 上游对空 `device_id` 直接回 `400001 请求数据有问题`（与验证码对错无关），
+    # 所以这里必须给一个非空值；正常路径由 `send_code` 的返回值带进来。
+    device = str(device_id or '').strip() or uuid.uuid4().hex
     last: PlatformError | None = None
     for host in P.account_hosts(region):
         try:
@@ -325,9 +362,8 @@ async def login(realm: object, phone: object, code: object, *,
                 realm=region, body={
                     'phone': str(phone or '').strip(),
                     'code': int(text),
-                    'platform': 'web',
                     'source_id': 'autoclaw',
-                    'device_id': str(device_id or '').strip(),
+                    'device_id': device,
                 }, proxy=proxy, timeout=timeout)
         except PlatformError as exc:
             last = exc
@@ -341,8 +377,7 @@ async def login(realm: object, phone: object, code: object, *,
             raise exc
         root = _check_envelope(payload, '登录失败')
         out = _token_payload(root)
-        out['device_id'] = (out.get('device_id')
-                            or str(device_id or '').strip())
+        out['device_id'] = (out.get('device_id') or device)
         return out
     raise last or PlatformError('登录失败', status=502, code='upstream_error')
 
@@ -688,17 +723,31 @@ async def iter_chunks(response: httpx.Response) -> AsyncIterator[dict]:
 async def _account_get(realm: object, path: str, access: str, *,
                        device_id: object, proxy: str | None,
                        timeout: float, what: str) -> dict:
+    return await _account_request('GET', realm, path, access,
+                                  device_id=device_id, proxy=proxy,
+                                  timeout=timeout, what=what)
+
+
+async def _account_request(method: str, realm: object, path: str, access: str,
+                           *, device_id: object, proxy: str | None,
+                           timeout: float, what: str,
+                           body: object = None,
+                           extra: dict | None = None) -> dict:
+    """账号面 GET / POST 的公共骨架（按 host 回退，`404/405` 才换域名）。"""
     region = P.normalize_realm(realm)
     last: PlatformError | None = None
-    extra = {}
+    headers: dict = {}
     device = str(device_id or '').strip()
     if device:
-        extra['X-Device-Id'] = device
+        headers['X-Device-Id'] = device
+    if extra:
+        headers.update(extra)
     for host in P.account_hosts(region):
         try:
             response = await _request(
-                'GET', P.join(host, path), realm=region, access=access,
-                extra=extra, proxy=proxy, timeout=timeout)
+                method, P.join(host, path), realm=region, access=access,
+                body=body, extra=headers or None, proxy=proxy,
+                timeout=timeout)
         except PlatformError as exc:
             last = exc
             continue
@@ -781,6 +830,378 @@ async def points_expiring(realm: object, access: str, *,
     items = data.get('items') or data.get('points') or root.get('items')
     return [item for item in items if isinstance(item, dict)] \
         if isinstance(items, list) else []
+
+
+async def redeem_code(realm: object, access: str, code: object, *,
+                      device_id: object = '', proxy: str | None = None,
+                      timeout: float = C.ACCOUNT_TIMEOUT) -> dict:
+    """兑换码：`POST /agent-assetmgr/api/v1/autoglm-codes/redeem`。"""
+    value = str(code or '').strip()
+    if not value:
+        raise PlatformError('请填写兑换码', status=400,
+                            code='missing_redeem_code')
+    root = await _account_request(
+        'POST', realm, C.REDEEM_PATH, access, device_id=device_id,
+        proxy=proxy, timeout=timeout, what='兑换失败',
+        # 官方 2.6.0 的 body 只有 `biz_app_id` + `code`（不带 `source_id`）。
+        body={'biz_app_id': C.FISSION_BUSINESS, 'code': value})
+    data = _data(root)
+    return {
+        'ok': True,
+        'amount': _num(data.get('amount') or data.get('points')),
+        'message': P.message_of(root, '兑换成功'),
+        'raw': data or root,
+    }
+
+
+# ── 邀请码 / 裂变 ──────────────────────────────────────────
+def _activity_view(raw: object) -> dict:
+    """活动条目归一：秒级时间戳保留，另给 `active` 布尔值方便前端判断。"""
+    item = raw if isinstance(raw, dict) else {}
+    starts = _int(item.get('starts_at') or item.get('startsAt'))
+    ends = _int(item.get('ends_at') or item.get('endsAt'))
+    now = int(time.time())
+    enabled = item.get('enabled')
+    active = (enabled is not False and starts > 0 and ends > 0
+              and starts <= now <= ends)
+    placements = item.get('placements')
+    return {
+        'activity_id': _pick(item, 'activity_id', 'activityId'),
+        'business': _pick(item, 'business'),
+        'invite_business': _pick(item, 'invite_business', 'inviteBusiness'),
+        'enabled': enabled is not False,
+        'starts_at': starts,
+        'ends_at': ends,
+        'status': _pick(item, 'status'),
+        'active': active,
+        'placements': [str(x) for x in placements
+                       if isinstance(placements, list)] if isinstance(
+                           placements, list) else [],
+        'inviter_reward': _num(item.get('bind_inviter_reward_amount')),
+        'invitee_reward': _num(item.get('bind_invitee_reward_amount')),
+        'inviter_limit': _int(item.get('bind_inviter_reward_limit')),
+    }
+
+
+async def fission_activities(realm: object, *, proxy: str | None = None,
+                             timeout: float = C.ACCOUNT_TIMEOUT) -> list[dict]:
+    """邀请码活动列表：`GET /agent-assetmgr/api/v1/fission-v2/online-activity-info`。
+
+    **不需要登录**（未带 token 也返回 `code:0`），所以任务面板可以在读不到
+    账号状态时仍然展示「活动是否在跑」。`code` 为 `400000/410000` 表示被拒。
+    """
+    path = (f'{C.FISSION_ACTIVITY_PATH}'
+            f'?business={urllib.parse.quote(C.FISSION_BUSINESS)}')
+    root = await _account_get(realm, path, '', device_id='', proxy=proxy,
+                              timeout=timeout, what='读取邀请活动失败')
+    data = _data(root)
+    items = data.get('activities') or root.get('activities')
+    return [_activity_view(item) for item in items
+            if isinstance(item, dict)] if isinstance(items, list) else []
+
+
+async def bind_invite_code(realm: object, access: str, invite_code: object, *,
+                           device_id: object = '', proxy: str | None = None,
+                           timeout: float = C.ACCOUNT_TIMEOUT) -> dict:
+    """绑定邀请码：`POST /agent-assetmgr/api/v1/fission-v2/bind`。
+
+    `activity_id` 固定为 `autoclaw_fission`；`code === 0` 才算成功，其余业务码
+    都是拒绝（邀请码无效 / 已绑定 / 活动结束），不能当网络错误重试。
+    """
+    value = str(invite_code or '').strip()
+    if not value:
+        raise PlatformError('请填写邀请码', status=400,
+                            code='missing_invite_code')
+    root = await _account_request(
+        'POST', realm, C.FISSION_BIND_PATH, access, device_id=device_id,
+        proxy=proxy, timeout=timeout, what='绑定邀请码失败',
+        body={
+            'activity_id': C.FISSION_ACTIVITY_ID,
+            'business': C.FISSION_BUSINESS,
+            'invite_code': value,
+            'source_id': 'autoclaw',
+            'device_id': str(device_id or '').strip(),
+        })
+    return {
+        'bound': True,
+        'invite_code': value,
+        'message': P.message_of(root, '邀请关系已绑定'),
+        'raw': _data(root) or root,
+    }
+
+
+def _conf_value(node: object, key: str) -> object:
+    """`conf-get` 的配置项形如 `{desc, value}`；`value` 不存在时返回节点本身。"""
+    if not isinstance(node, dict):
+        return None
+    inner = node.get(key)
+    if isinstance(inner, dict) and 'value' in inner:
+        return inner.get('value')
+    return inner
+
+
+async def client_config(realm: object, *, device_id: object = '',
+                        proxy: str | None = None,
+                        timeout: float = C.ACCOUNT_TIMEOUT) -> dict:
+    """读客户端通用配置：`POST /agentdr/v1/assistant/conf-get`。
+
+    **不需要登录**（带签名头即可，实测 `code:0`），所以任务面板在账号还没刷新
+    token 时也能读到邀请入口。响应 `data.value` 是一段 **JSON 字符串**，解析后
+    才是真正的配置树。
+    """
+    root = await _account_request(
+        'POST', realm, C.CONF_GET_PATH, '', device_id=device_id,
+        proxy=proxy, timeout=timeout, what='读取客户端配置失败',
+        body={'source_id': 'autoclaw',
+              'device_id': str(device_id or '').strip(),
+              'key': C.CONF_GET_KEY, 'app': C.CONF_GET_APP})
+    data = _data(root)
+    value = data.get('value') if isinstance(data, dict) else None
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            value = None
+    return value if isinstance(value, dict) else {}
+
+
+async def invite_entry(realm: object, access: str = '', *,
+                       device_id: object = '', proxy: str | None = None,
+                       timeout: float = C.ACCOUNT_TIMEOUT,
+                       activities: list[dict] | None = None,
+                       uid: object = '') -> dict:
+    """邀请入口：`conf-get` 的 `settings_page.credits.invite_fission`。
+
+    返回 `{activity_id, url_template, url, text}`。`url` 是把模板里**所有**
+    官方占位符都填好的链接（取不到活动或账号信息时为空串）。
+
+    官方 2.6.0 的 `renderUrlTemplate` 会替换 `{{name}}` / `{{channel}}` /
+    `{{version}}` / `{{os}}` / `{{userId}}` / `{{token}}` / `{{tokenType}}` /
+    `{{lang}}`，再用 `window.open` 打开——也就是说这条链接是「打开我的邀请页」
+    的入口，**不是**可直接转发给别人的分享链接（`{{token}}` 是本人凭证）。
+    这里照官方语义渲染；前端只展示、不冒充分享链接。
+
+    `activities` 可由调用方传入已读到的活动列表，避免同一轮面板刷新把
+    `fission-v2/online-activity-info` 打两次。
+    """
+    config = await client_config(realm, device_id=device_id, proxy=proxy,
+                                 timeout=timeout)
+    node: object = config
+    for key in ('settings_page', 'credits', 'invite_fission'):
+        node = _conf_value(node, key)
+    if not isinstance(node, dict):
+        return {}
+    template = _pick(node, 'url', 'url_template', 'urlTemplate')
+    text = _pick(node, 'text')
+    activity_id = ''
+    try:
+        items = activities if activities is not None else \
+            await fission_activities(realm, proxy=proxy, timeout=timeout)
+        for item in items:
+            if C.FISSION_PLACEMENT in (item.get('placements') or []):
+                activity_id = str(item.get('activity_id') or '')
+                break
+    except PlatformError:
+        activity_id = ''
+    url = ''
+    if template and activity_id:
+        url = _render_template(template, {
+            'activity_id': activity_id,
+            'name': C.PRODUCT,
+            'channel': str(P.site(realm).get('channel')
+                           or C.DEFAULT_CHANNEL).strip(),
+            'version': str(P.site(realm).get('version') or '').strip(),
+            'os': 'win' if sys.platform.startswith('win') else (
+                'mac' if sys.platform == 'darwin' else 'linux'),
+            'userId': str(uid or '').strip(),
+            'token': str(access or '').strip(),
+            'tokenType': 'autoglm',
+            'lang': C.DEFAULT_LANG,
+        }, known=C.FISSION_URL_VARS)
+    return {
+        'activity_id': activity_id,
+        'url_template': template,
+        'url': url or '',
+        'text': text,
+    }
+
+
+_TEMPLATE_VAR = re.compile(r'\{\{(\w+)\}\}')
+
+
+def _render_template(template: str, values: dict,
+                     known: tuple[str, ...] = ()) -> str:
+    """替换官方那套 `{{var}}` 占位符；任一**已知**占位符取不到值就整体放弃。
+
+    与官方 `hpf()` 一致：**不认识的**占位符原样保留，**认识的**但值为空
+    则返回空串（官方返回 `null`，前端按「链接不可用」处理）。
+    """
+    failed = False
+    names = set(known) | set(values)
+
+    def sub(match: 're.Match[str]') -> str:
+        nonlocal failed
+        key = match.group(1)
+        if key not in names:
+            return match.group(0)
+        value = str(values.get(key) or '').strip()
+        if not value:
+            failed = True
+            return match.group(0)
+        # 对齐官方 `encodeURIComponent`：保留 `-_.!~*'()`。
+        return urllib.parse.quote(value, safe="-_.!~*'()")
+
+    rendered = _TEMPLATE_VAR.sub(sub, template)
+    if failed:
+        return ''
+    # 官方同样只放行 http(s) 且不带账号密码的链接，长度上限 2048。
+    if len(rendered) > 2048:
+        return ''
+    try:
+        parts = urllib.parse.urlsplit(rendered)
+    except ValueError:
+        return ''
+    if parts.scheme not in ('http', 'https') or parts.username \
+            or parts.password:
+        return ''
+    return rendered
+
+
+# ── 签到卡（官方 2.6.0）────────────────────────────────────
+def _checkin_card_view(data: object) -> dict:
+    """`/checkin/card` 的 `data` → 面板可用的签到卡结构。
+
+    上游字段：`biz_date` / `card_visible` / `claim_status` /
+    `total_claimable_amount` / `claimed_amount` / `daily.{title,amount,streak}` /
+    `events[]` / `claimed_items[]`。这里只取展示必需的字段，原始结构放 `raw`。
+    """
+    node = data if isinstance(data, dict) else {}
+    daily = node.get('daily') if isinstance(node.get('daily'), dict) else {}
+    streak = daily.get('streak') if isinstance(
+        daily.get('streak'), dict) else {}
+    status = _pick(node, 'claim_status')
+    claimed = status == 'claimed'
+    processing = status == 'processing'
+    events = node.get('events')
+    # 官方口径：连签天数优先取 `projected_current_streak_days`（含今天），
+    # 目标天数取连续奖励的最后一个档位（tiers[].target_days），
+    # 上限取 `projected_max_streak_days`。
+    tiers = streak.get('tiers')
+    targets = sorted(_int(item.get('target_days'))
+                     for item in (tiers if isinstance(tiers, list) else [])
+                     if isinstance(item, dict) and _int(item.get('target_days')))
+    # 官方 `lYi()` 把连签天数夹在 0~7（一周一循环），越界值一律截断。
+    def streak_days(*keys: str) -> int:
+        for key in keys:
+            value = _int(streak.get(key))
+            if value:
+                return max(0, min(7, value))
+        return 0
+
+    return {
+        'known': True,
+        'visible': node.get('card_visible') is True,
+        'biz_date': _pick(node, 'biz_date'),
+        'claim_status': status,
+        'checked_in': claimed or processing,
+        'already': claimed,
+        'claimable_amount': _num(node.get('total_claimable_amount')),
+        'claimed_amount': _num(node.get('claimed_amount')),
+        'title': _pick(daily, 'title'),
+        'amount': _num(daily.get('amount')),
+        'continuous_days': streak_days('projected_current_streak_days',
+                                      'current_streak_days'),
+        'max_days': streak_days('projected_max_streak_days',
+                                'max_streak_days'),
+        'target_days': targets[-1] if targets else 7,
+        'events': [item for item in events if isinstance(item, dict)]
+        if isinstance(events, list) else [],
+        'raw': node,
+    }
+
+
+async def checkin_card(realm: object, access: str, *,
+                       device_id: object = '', proxy: str | None = None,
+                       timeout: float = C.ACCOUNT_TIMEOUT) -> dict:
+    """读今日签到卡：`GET /asset-operation/api/v1/checkin/card`。
+
+    官方客户端每次都会带 `X-Request-ID`（UUID）；上游用它做链路追踪，缺失时
+    部分环境会直接拒。返回 `{known: False}` 表示卡片不可用（`card_visible`
+    为假或结构不认识），**不是**错误。
+    """
+    root = await _account_request(
+        'GET', realm, C.CHECKIN_CARD_PATH, access, device_id=device_id,
+        proxy=proxy, timeout=timeout, what='读取签到状态失败',
+        extra={'X-Request-ID': str(uuid.uuid4())})
+    data = _data(root)
+    if not data:
+        return {'known': False, 'visible': False, 'checked_in': None}
+    return _checkin_card_view(data)
+
+
+async def checkin_claim(realm: object, access: str, *,
+                        client_request_id: str = '',
+                        device_id: object = '', proxy: str | None = None,
+                        timeout: float = C.ACCOUNT_TIMEOUT) -> dict:
+    """领取今日签到：`POST /asset-operation/api/v1/checkin/claim`。
+
+    `client_request_id` 是幂等键：重复提交同一个 id 上游会回放上次结果而不是
+    重复发放。业务码 `650304`（已领过）与 `650302`（处理中）都按成功语义返回。
+
+    幂等键用**带连字符的 UUID**：官方 schema 是 `f.string().uuid()`，
+    `uuid4().hex` 那种 32 位裸 hex 不是合法 UUID，部分环境会拒。
+    """
+    request_id = str(client_request_id or '').strip() or str(uuid.uuid4())
+    try:
+        root = await _account_request(
+            'POST', realm, C.CHECKIN_CLAIM_PATH, access,
+            device_id=device_id, proxy=proxy, timeout=timeout,
+            what='签到失败',
+            body={'client_request_id': request_id},
+            extra={'X-Request-ID': str(uuid.uuid4())})
+    except PlatformError as exc:
+        failure = failure_of(exc)
+        biz = failure.biz_code if failure is not None else ''
+        if biz == C.BIZ_ALREADY_CLAIMED:
+            return {'ok': True, 'already': True, 'claimed': True,
+                    'message': '今日已签到', 'claimed_amount': 0,
+                    'request_id': request_id, 'raw': {}}
+        if biz == C.BIZ_CHECKIN_PROCESSING:
+            return {'ok': True, 'already': False, 'claimed': True,
+                    'message': '签到正在处理，稍后到账', 'claimed_amount': 0,
+                    'request_id': request_id, 'raw': {}}
+        if biz == C.BIZ_NOT_ELIGIBLE:
+            return {'ok': True, 'already': False, 'claimed': False,
+                    'message': '当前没有可领取的签到奖励', 'claimed_amount': 0,
+                    'request_id': request_id, 'raw': {}}
+        if biz == C.BIZ_IDENTITY_UNAVAILABLE:
+            # 企业号 / 身份不可用：不是「签到坏了」，别让批量签到记失败。
+            return {'ok': True, 'already': False, 'claimed': False,
+                    'message': '当前账号不支持签到', 'claimed_amount': 0,
+                    'request_id': request_id, 'raw': {}}
+        raise
+    data = _data(root)
+    items = data.get('items')
+    replayed = bool(items) and all(
+        isinstance(item, dict) and item.get('replayed') is True
+        for item in items)
+    outcome = _pick(data, 'result')
+    # 官方 `_mn()` 只认 `success` / `partial_success`；空或未知 outcome 是
+    # 「响应格式不认识」，不能当成功（否则会把没到账的签到记成已签）。
+    succeeded = outcome in ('success', 'partial_success')
+    return {
+        'ok': succeeded,
+        'already': replayed,
+        'claimed': succeeded,
+        'outcome': outcome,
+        'claimed_amount': _num(data.get('claimed_amount')) or 0.0,
+        'biz_date': _pick(data, 'biz_date'),
+        'retryable': data.get('retryable') is True,
+        'request_id': request_id,
+        'message': '今日已签到' if replayed else (
+            '签到成功' if succeeded else '签到结果未确认，请稍后刷新'),
+        'raw': data or root,
+    }
 
 
 # ── 任务 / 签到 ────────────────────────────────────────────

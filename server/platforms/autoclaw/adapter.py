@@ -5,7 +5,8 @@
   · 双区选号（权重 SWRR + LRU + 会话粘性）与单账号并发闸门；
   · 一次性 refresh token 的轮换与**先落盘再使用**；
   · 模型目录按区域独立缓存（没有离线快照）；
-  · 签到 / 积分 / 任务；
+  · 签到（官方 2.6.0 签到卡，老账号回退 `daily_signin`）；
+  · 任务面板：邀请活动 / 绑定邀请码 / 兑换码（`supports_tasks`）；
   · 流式（OpenAI chunk）/ 非流式两条出口的最后一步。
 
 `realm_aware=True`：国内站（`autoclawcn/`）与国际站（`autoclawcom/`）是两套
@@ -88,6 +89,11 @@ def _noop() -> None:
     """未占位时的空释放动作。"""
 
 
+async def _skip() -> None:
+    """没有可用凭据时的占位协程（让 `gather` 的键位保持一致）。"""
+    return None
+
+
 def _lease_releaser(limiter: AccountLimiter, lease) -> Callable[[], None]:
     released = False
 
@@ -104,8 +110,8 @@ def _lease_releaser(limiter: AccountLimiter, lease) -> Callable[[], None]:
 class AutoclawAdapter(PlatformAdapter):
     name = 'autoclaw'
     label = 'AutoClaw（智谱 / Z.ai）'
-    # 签到：国际站有 `daily_signin` 任务；国内站按任务列表判断（没有该任务时
-    # 如实返回「没有可签到的任务」，不报错，见 `checkin`）。
+    # 签到：官方 2.6.0 的签到卡（`/asset-operation/api/v1/checkin/*`）；老账号
+    # 读不到卡片时回退到任务列表里的 `daily_signin`，见 `checkin`。
     supports_checkin = True
     # 网页登录：国内短信验证码 / 国际 OAuth「打开授权页 + 粘回调」。
     supports_web_login = True
@@ -114,8 +120,14 @@ class AutoclawAdapter(PlatformAdapter):
     # 国内 / 国际两套账号体系。
     realm_aware = True
 
+    def supports_tasks(self) -> bool:
+        """客户端里有签到卡与邀请码绑定（任务页据此显示这一块）。"""
+        return True
+
     def __init__(self) -> None:
         self._locks: dict[str, asyncio.Lock] = {}
+        # 同一账号的任务写操作串行（签到 / 绑邀请码 / 兑换），避免连点重复提交。
+        self._task_locks: dict[str, asyncio.Lock] = {}
         self._last_used: dict[str, float] = {}
         # uid -> (access token 到期时刻, access token)。refresh token 永远以
         # 磁盘为准：它是一次性的，内存副本轮换后立刻过期。
@@ -134,6 +146,12 @@ class AutoclawAdapter(PlatformAdapter):
         lock = self._locks.get(account_id)
         if lock is None:
             lock = self._locks[account_id] = asyncio.Lock()
+        return lock
+
+    def _task_lock(self, account_id: str) -> asyncio.Lock:
+        lock = self._task_locks.get(account_id)
+        if lock is None:
+            lock = self._task_locks[account_id] = asyncio.Lock()
         return lock
 
     def _require(self, account_id: object) -> dict:
@@ -364,6 +382,11 @@ class AutoclawAdapter(PlatformAdapter):
             'refreshExpiredAt': store.iso_from_epoch(refresh_exp)
             if refresh_exp else '',
             'deviceId': device,
+            # 上游邀请链接的 `{{userId}}` 用的是账号 id（不是我们派生的 `ac_*`）。
+            # 优先取上游返回的字段，其次 JWT claim——两处都没有就留空，链接
+            # 按「不可用」处理，不要瞎填。
+            'userId': _pick(raw, 'user_id', 'userId')
+            or store.jwt_uid(access) or str(old.get('userId') or ''),
             'name': _pick(raw, 'name') or str(old.get('name') or ''),
             'nickname': _pick(raw, 'nickname', 'displayName')
             or str(old.get('nickname') or ''),
@@ -428,6 +451,8 @@ class AutoclawAdapter(PlatformAdapter):
             patch['email'] = info['email']
         if info.get('phone'):
             patch['phone'] = info['phone']
+        if info.get('user_id'):
+            patch['userId'] = info['user_id']
         self._credits.pop(uid, None)
         return store.public_account(store.patch_account(uid, patch))
 
@@ -466,12 +491,13 @@ class AutoclawAdapter(PlatformAdapter):
 
     # ── 签到 / 任务 ───────────────────────────────────────
     async def checkin(self, account_id: str) -> dict:
-        """每日签到：按任务列表判断本区有没有 `daily_signin`。
+        """每日签到：优先走官方 2.6.0 的签到卡，老账号回退到任务列表。
 
-        国际站的任务列表里固定有 `daily_signin`，重复调用幂等
-        （`already_completed=true`）。国内站**可能没有**这个任务（参考实现互相
-        矛盾，见 `docs/reference/autoclaw-ref.txt`），所以这里先读任务列表：没有该任务
-        就如实回「没有可签到的任务」，而不是让每天的批量签到记一串失败。
+        1. `GET /asset-operation/api/v1/checkin/card` —— 官方客户端的签到面板。
+           卡片可见且今日未领时调 `POST /checkin/claim`（幂等键是 uuid）。
+        2. 卡片读不到（老账号 / 该区没投放 / 路径不存在）时回退到任务列表里的
+           `daily_signin`；连任务都没有就如实回「本区没有每日签到」，而不是让
+           每天的批量签到记一串失败。
 
         任务接口本身不可用（404 / 路径不对）同样按「本区没有签到」处理；
         只有鉴权 / 额度类错误才上抛。
@@ -483,6 +509,55 @@ class AutoclawAdapter(PlatformAdapter):
         timeout = self._timeout('credits_timeout', C.ACCOUNT_TIMEOUT)
         access = await self._token_for(account, proxy=proxy)
 
+        card = await self._checkin_card_or_none(
+            realm, access, device=self._device_of(account), proxy=proxy,
+            timeout=timeout)
+        if card is not None and card.get('visible'):
+            if card.get('already'):
+                return await self._checkin_result(
+                    uid, realm, ok=True, already=True, reward=0.0,
+                    message='今日已签到', access=access, proxy=proxy,
+                    timeout=timeout, card=card)
+            if card.get('claim_status') == 'processing':
+                # 官方在 `processing` 时也不再提交 claim（避免重复领取）。
+                return await self._checkin_result(
+                    uid, realm, ok=True, already=False, reward=0.0,
+                    message='签到正在处理，稍后到账', access=access,
+                    proxy=proxy, timeout=timeout, card=card)
+            try:
+                claim = await client.checkin_claim(
+                    realm, access, device_id=self._device_of(account),
+                    proxy=proxy, timeout=timeout)
+            except PlatformError as exc:
+                if exc.status == 401:
+                    raise
+                # 领不到不是「签到坏了」：把上游原因如实带出去，账号不动。
+                return await self._checkin_result(
+                    uid, realm, ok=False, already=False, reward=0.0,
+                    message=str(exc.message or '签到失败'), access=access,
+                    proxy=proxy, timeout=timeout, card=card)
+            if not claim.get('claimed'):
+                # 上游回了个认不出的 `result`：不写本地签到记录（既不记成功也
+                # 不记失败），把原因原样带出去，等下一轮刷新再确认。
+                return {
+                    'ok': True,
+                    'checked_in': False,
+                    'already': False,
+                    'credits': 0,
+                    'earned_credit': 0,
+                    'message': str(claim.get('message') or '签到结果未确认'),
+                    'uid': uid,
+                    'realm': realm,
+                    'reward': 0,
+                    'continuous_days': (card or {}).get('continuous_days'),
+                }
+            return await self._checkin_result(
+                uid, realm, ok=True, already=bool(claim.get('already')),
+                reward=float(_num(claim.get('claimed_amount')) or 0.0),
+                message=str(claim.get('message') or '签到成功'),
+                access=access, proxy=proxy, timeout=timeout, card=card)
+
+        # 回退：任务列表里的 `daily_signin`（老版本账号）。
         try:
             tasks = await client.task_list(
                 realm, access, device_id=self._device_of(account),
@@ -523,6 +598,22 @@ class AutoclawAdapter(PlatformAdapter):
                         ('今日已签到' if already else '签到成功')),
             access=access, proxy=proxy, timeout=timeout)
 
+    async def _checkin_card_or_none(self, realm: str, access: str, *,
+                                    device: str, proxy: str | None,
+                                    timeout: float) -> dict | None:
+        """读签到卡；接口不存在 / 结构不认识时返回 None（不是错误）。"""
+        try:
+            card = await client.checkin_card(
+                realm, access, device_id=device, proxy=proxy,
+                timeout=timeout)
+        except PlatformError as exc:
+            if exc.status == 401:
+                raise
+            if client.is_path_miss(exc) or exc.status in (400, 404, 405):
+                return None
+            raise
+        return card if card.get('known') else None
+
     def _no_checkin(self, uid: str, realm: str, message: str) -> dict:
         return {
             'ok': True,
@@ -540,20 +631,22 @@ class AutoclawAdapter(PlatformAdapter):
     async def _checkin_result(self, uid: str, realm: str, *, ok: bool,
                               already: bool, reward: float, message: str,
                               access: str, proxy: str | None,
-                              timeout: float) -> dict:
+                              timeout: float,
+                              card: dict | None = None) -> dict:
         total: float | None = None
         try:
             total = await self._wallet_total(realm, access, proxy=proxy,
                                              timeout=timeout)
         except PlatformError:
             total = None
+        continuous = (card or {}).get('continuous_days')
         try:
             store.patch_account(uid, {
                 'checkin': {
                     'last_at': int(time.time()),
                     'last_result': 'already' if already else (
                         'ok' if ok else 'error'),
-                    'continuous_days': None,
+                    'continuous_days': continuous,
                     'reward': reward,
                 },
                 'loginState': '正常',
@@ -571,13 +664,237 @@ class AutoclawAdapter(PlatformAdapter):
             'uid': uid,
             'realm': realm,
             'reward': reward,
-            'continuous_days': None,
+            'continuous_days': continuous,
         }
 
     async def _wallet_total(self, realm: str, access: str, *,
                             proxy: str | None, timeout: float) -> float:
         out = await client.wallets(realm, access, proxy=proxy, timeout=timeout)
         return float(_num(out.get('total')) or 0.0)
+
+    # ── 平台任务面板（签到 / 邀请码 / 兑换码）──────────────
+    async def task_status(self, account_id: str) -> dict:
+        """任务面板只读状态：签到卡 + 邀请活动 + 邀请入口。
+
+        三路各自容错：签到卡读不到不影响邀请活动（后者甚至不需要登录），
+        失败原因放进 `errors`，面板照常显示其它分段。**不做任何写操作**——
+        签到与绑定邀请码都由 `run_task` 显式触发。
+        """
+        account = self._require(account_id)
+        uid = str(account.get('uid') or '')
+        realm = self._realm_of(account)
+        proxy = self._proxy_for(account)
+        timeout = self._timeout('credits_timeout', C.ACCOUNT_TIMEOUT)
+        errors: list[dict[str, Any]] = []
+
+        async def read(endpoint: str, coro) -> Any:
+            try:
+                return await coro
+            except PlatformError as exc:
+                errors.append({'endpoint': endpoint, 'code': exc.code,
+                               'message': exc.message})
+                return None
+
+        access = ''
+        token_error: PlatformError | None = None
+        try:
+            access = await self._token_for(account, proxy=proxy)
+        except PlatformError as exc:
+            token_error = exc
+            errors.append({'endpoint': 'token', 'code': exc.code,
+                           'message': exc.message})
+
+        device = self._device_of(account)
+        card, activities = await asyncio.gather(
+            read('checkin/card', client.checkin_card(
+                realm, access, device_id=device, proxy=proxy,
+                timeout=timeout) if access else _skip()),
+            read('fission/activities', client.fission_activities(
+                realm, proxy=proxy, timeout=timeout)),
+        )
+        activities = activities if isinstance(activities, list) else []
+        # 邀请入口要拿活动 id 去填模板，所以放在活动读完之后；把已读到的活动
+        # 传进去，避免同一个接口在一轮刷新里打两次。
+        entry = await read('invite/entry', client.invite_entry(
+            realm, access, device_id=device, proxy=proxy, timeout=timeout,
+            activities=activities,
+            # 上游邀请链接的 `{{userId}}` 是上游用户 id，不是我们派生的 `ac_*`；
+            # 账号记录里没有就退回刚刷新出来的 access token 的 claim。
+            uid=str(account.get('userId') or '') or store.jwt_uid(access)))
+        primary = next((a for a in activities if a.get('active')), None) \
+            or (activities[0] if activities else None)
+        entry = entry if isinstance(entry, dict) else {}
+
+        activation: dict[str, Any] = {
+            'activity': primary,
+            'activities': activities,
+            'has_activity': bool(primary and primary.get('active')),
+        }
+        if token_error is not None:
+            activation['error'] = token_error.message
+            activation['code'] = token_error.code
+        # 上游没有「我绑了谁」的读接口：绑定状态只能由用户自己回忆，或绑一次
+        # 由上游回 `already bound`。这里**不猜** activated，交给绑定结果说话。
+        if primary and not primary.get('active'):
+            activation['error'] = activation.get('error') or '当前没有进行中的邀请活动'
+
+        checkin = self._checkin_view(account, card)
+        return {
+            'uid': uid,
+            'nickname': str(account.get('nickname') or account.get('name') or ''),
+            'realm': realm,
+            'activation': activation,
+            'checkin': checkin,
+            # AutoClaw 没有「查看自己邀请码」的接口，自己的邀请入口是
+            # conf-get 给的那条模板链接（含活动 id）。
+            'invite_codes': [],
+            'invite_entry': entry or None,
+            'tasks': [],
+            'task_groups': [],
+            'synced_at': int(time.time()),
+            'errors': errors,
+        }
+
+    @staticmethod
+    def _checkin_view(account: dict, card: dict | None) -> dict:
+        """签到卡 + 本地缓存合成前端签到卡片。"""
+        stored = account.get('checkin') if isinstance(
+            account.get('checkin'), dict) else {}
+        last_at = int(_num(stored.get('last_at')) or 0)
+        card = card if isinstance(card, dict) else {}
+        checked_in = card.get('checked_in')
+        if checked_in is None:
+            result = str(stored.get('last_result') or '')
+            checked_in = result in ('ok', 'already')
+            already = result == 'already'
+            message = '今日已签到' if already else (
+                '签到成功' if result == 'ok' else '')
+        else:
+            already = bool(card.get('already'))
+            message = '今日已签到' if already else ''
+        reward = _num(card.get('claimed_amount'))
+        if reward is None:
+            reward = _num(stored.get('reward'))
+        continuous = card.get('continuous_days')
+        if continuous is None:
+            continuous = stored.get('continuous_days')
+        balance = account.get('balance') if isinstance(
+            account.get('balance'), dict) else {}
+        remaining = _num(balance.get('remaining'))
+        view: dict[str, Any] = {
+            'ok': True,
+            'already': already,
+            'message': message or ('今日已签到' if already else ''),
+            'earned_credit': 0 if already else int(round(reward or 0)),
+            'earned_at': last_at or None,
+            'continuous_days': continuous,
+            'checked_in': checked_in,
+            'visible': card.get('visible'),
+            'claim_status': card.get('claim_status') or '',
+            'claimable_amount': card.get('claimable_amount'),
+            'daily_amount': card.get('amount'),
+            'target_days': card.get('target_days'),
+            'max_days': card.get('max_days'),
+            'biz_date': card.get('biz_date') or '',
+        }
+        if remaining is not None:
+            view['balance'] = remaining
+        return view
+
+    async def run_task(self, account_id: str, action: str, **params: Any) -> dict:
+        """任务动作：`checkin` / `bind_invite` / `redeem`。"""
+        action = str(action or '').strip().lower()
+        async with self._task_lock(str(account_id)):
+            if action in ('checkin', 'sync'):
+                return await self._task_checkin(account_id)
+            if action in ('bind_invite', 'invite', 'redeem_invite'):
+                return await self._bind_invite(
+                    account_id,
+                    str(params.get('invite_code') or params.get('code') or ''))
+            if action in ('redeem', 'redeem_code'):
+                return await self._redeem(
+                    account_id, str(params.get('code')
+                                    or params.get('redeem_code') or ''))
+        raise PlatformError(f'不支持的任务动作 {action!r}', status=400,
+                            code='task_unsupported')
+
+    async def _task_checkin(self, account_id: str) -> dict:
+        result = await self.checkin(account_id)
+        snapshot = await self.task_status(account_id)
+        earned = int(_num(result.get('earned_credit')) or 0)
+        checkin = dict(snapshot.get('checkin') or {})
+        checkin.update({
+            'ok': bool(result.get('ok')),
+            'already': bool(result.get('already')),
+            'message': str(result.get('message') or ''),
+            'earned_credit': earned,
+            'earned_this_run': earned,
+            'continuous_days': result.get('continuous_days'),
+        })
+        snapshot.update({'ok': bool(result.get('ok')), 'action': 'checkin',
+                         'checkin': checkin})
+        return snapshot
+
+    async def _bind_invite(self, account_id: str, invite_code: str) -> dict:
+        invite = str(invite_code or '').strip()
+        if not invite:
+            raise PlatformError('请填写邀请码', status=400,
+                                code='missing_invite_code')
+        if len(invite) > 255:
+            raise PlatformError('邀请码过长', status=400,
+                                code='invalid_invite_code')
+        account = self._require(account_id)
+        proxy = self._proxy_for(account)
+        realm = self._realm_of(account)
+        timeout = self._timeout('credits_timeout', C.ACCOUNT_TIMEOUT)
+        access = await self._token_for(account, proxy=proxy)
+        try:
+            data = await client.bind_invite_code(
+                realm, access, invite, device_id=self._device_of(account),
+                proxy=proxy, timeout=timeout)
+        except PlatformError as exc:
+            failure = client.failure_of(exc)
+            biz = failure.biz_code if failure is not None else ''
+            if biz in (C.BIZ_ACCESS_REJECTED, C.BIZ_NOT_LOGGED_IN):
+                raise
+            if exc.status == 401:
+                raise
+            # 其余业务码都是「上游拒绝这次绑定」：码无效 / 已绑定 / 活动结束。
+            raise PlatformError(
+                str(exc.message or '绑定邀请码失败'), status=400,
+                code='invite_rejected', payload=exc.payload) from exc
+        self._credits.pop(str(account.get('uid') or ''), None)
+        snapshot = await self.task_status(account_id)
+        snapshot.update({
+            'ok': True,
+            'action': 'bind_invite',
+            'invite_code': invite,
+            'desc': str(data.get('message') or '邀请关系已绑定'),
+        })
+        return snapshot
+
+    async def _redeem(self, account_id: str, code: str) -> dict:
+        value = str(code or '').strip()
+        if not value:
+            raise PlatformError('请填写兑换码', status=400,
+                                code='missing_redeem_code')
+        account = self._require(account_id)
+        proxy = self._proxy_for(account)
+        access = await self._token_for(account, proxy=proxy)
+        out = await client.redeem_code(
+            self._realm_of(account), access, value,
+            device_id=self._device_of(account), proxy=proxy,
+            timeout=self._timeout('credits_timeout', C.ACCOUNT_TIMEOUT))
+        self._credits.pop(str(account.get('uid') or ''), None)
+        snapshot = await self.task_status(account_id)
+        amount = _num(out.get('amount'))
+        snapshot.update({
+            'ok': True,
+            'action': 'redeem',
+            'desc': str(out.get('message') or (
+                f'已兑换 {int(amount)} 积分' if amount else '兑换成功')),
+        })
+        return snapshot
 
     async def usage(self, account_id: str) -> dict:
         """额度 / 用量快照（积分钱包）。"""
