@@ -105,7 +105,10 @@ class DumateCatalogTest(unittest.TestCase):
     def test_import_models_rejects_wrong_shape(self) -> None:
         self.assertEqual(catalog.import_models({}), [])
         self.assertEqual(catalog.import_models({'provider': {}}), [])
-        self.assertEqual(catalog.read_desktop_models(), [])
+        # 本机可能装了桌面端，`read_desktop_models()` 会真的读到文件；
+        # 口径测试只关心「找不到配置时返回空」，所以显式屏蔽路径。
+        with mock.patch.object(catalog, 'source_path', return_value=None):
+            self.assertEqual(catalog.read_desktop_models(), [])
 
     def test_default_catalog_has_model_text(self) -> None:
         models = catalog.default_models()
@@ -113,6 +116,17 @@ class DumateCatalogTest(unittest.TestCase):
         self.assertIn('model-text', ids)
         self.assertIn('glm-53', ids)
         self.assertTrue(all(m['type'] == 'chat' for m in models))
+
+    def test_default_catalog_tracks_installed_app_models(self) -> None:
+        """内置快照按安装版 1.0.99.581 / 线上 /models 刷新过的五个新模型。"""
+        ids = {m['id'] for m in catalog.default_models()}
+        for model_id in ('doubao-seed-2-1-lite', 'ernie-v55-flash-preview',
+                         'glm-5', 'glm-54', 'qwen4-max'):
+            with self.subTest(model=model_id):
+                self.assertIn(model_id, ids)
+        self.assertNotIn('tmp1-model-text', ids,
+                         '临时重复条目不应进内置目录')
+        self.assertEqual(C.CATALOG_AS_OF, '2026-11-30')
 
     def test_source_path_uses_env_override(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

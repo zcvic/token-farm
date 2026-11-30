@@ -174,4 +174,4 @@ def _load_catalog() -> list[dict]:
 
 
 CATALOG = _load_catalog()
-CATALOG_AS_OF = '2026-11-13'
+CATALOG_AS_OF = '2026-11-30'

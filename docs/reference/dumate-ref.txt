@@ -271,4 +271,59 @@
 #      鉴权与错误：全部走网页 Cookie（`BDUSS` 为核心），复用 client._web_json
 #      的 401 / 业务码 / 错误文案处理。读接口失败不拖垮整页：task_status
 #      按路回落上次缓存，并把 `{endpoint, code, message}` 放进 errors。
-
+#
+# ── 安装版客户端核对（DumateApp 1.0.99.581） ──────────────────────────
+#
+# 来源：`resources/app.asar` 解包 + `%APPDATA%\qianfan-desktop-app\log\
+# desktop-main\*.log` + 运行中的
+# `qianfan_desk_xdg/<account>/config/opencode/opencode.json`。
+#
+#  ① 任务列表
+#    客户端实际发 POST /api/dumate/activity/growth-plan/tasks
+#    body `{device:'web', riskContext}`；返回与 GET 同一份
+#    `{groups:[{group_code, group_name, tasks:[...]}]}`。本仓用 GET + query
+#    参数（`?device=web`）同样有效，返回字段一致。
+#
+#  ② 任务完成
+#    客户端在 `setActiveTask` 里存
+#    `{activationId, taskId, taskType, query, suiteName}`，用户发消息后用
+#    `task.query` 做匹配（QUERY_INPUT / CODE_MODE），匹配通过才调用
+#    `POST /activity/growth-plan/task/complete`，body `{task_id, source:'web'}`。
+#    即：完成判定依赖「真的发过内容匹配的消息」，不能只上报 task_id。
+#    SUITE 类任务在真实使用套件后上报；INVITATION / 订阅 / 客户端推送类没有
+#    可自动路径。
+#
+#  ③ 已完成判据
+#    `completed_count >= repeat_count`；`repeat_count` 缺省按 1。任务不每日重置。
+#
+#  ④ 业务码
+#    `410121` = 「该任务次数已发放」，并发 / 重复提交的常态，按已完成处理。
+#    注意协议层可能把业务失败包成 HTTP 502（code=`web_biz_failed`），
+#    重试逻辑要先看 payload 里的业务码，业务拒绝不重试。
+#
+#  ⑤ 网关请求头（桌面端实际使用）
+#    Authorization / X-Dumate-Account-Id / X-Appbuilder-Dumate-Account-Id /
+#    X-Dumate-Device-Id / X-Dumate-Prd-Source: personal + 桌面 UA。
+#    Account-Id 取 auth.json `accountProfiles[].bceAccountId`，Device-Id 取
+#    `qianfan_desk_xdg\data\sts\device_id.json`（形如
+#    `1|windows.<sha256>`）。本仓网页链路仍用
+#    `X-Dumate-Client-Type: web` + `X-Dumate-Account-Id: global`；桌面头的
+#    bceAccountId / deviceId 只随账号落盘作来源记录，暂不参与出网。
+#
+#  ⑥ token
+#    `GET /api/dumate/app/token/get` → `{result:{token, expired_at}}`；
+#    实测有效期约 1 小时（例：签发后 `2026-12-01T01:00:50Z`），无 refresh
+#    token。进程内缓存并提前 5 分钟刷新，解析失败按 50 分钟兜底。
+#
+#  ⑦ 模型目录
+#    桌面端 opencode.json 的 `provider.QianfanPersonalQuota.models` 与线上
+#    `/models` 一致（本次 48 条，全部 thinking.mode=never）。`tmp1-model-text`
+#    是 `model-text` 的临时重复项，导入时去重；新增的聊天模型：
+#    doubao-seed-2-1-lite / ernie-v55-flash-preview / glm-5 / glm-54 /
+#    qwen4-max。
+#
+#  ⑧ 桌面凭据文件
+#    `%APPDATA%\qianfan-desktop-app\auth.json` 的 `cookies` 与历史
+#    `accountProfiles[].encryptedCookies` 都是
+#    `base64(iv(12) || authTag(16) || ciphertext)`，AES-256-GCM，无 AAD；
+#    密钥是同目录 `.cookie-key`（32 字节）。导入只读，不写回。
