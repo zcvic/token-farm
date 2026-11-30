@@ -51,10 +51,17 @@ token 约 1 小时，进程内缓存并在提前 5 分钟刷新；解析失败�
 - **扫码**：服务端走百度 Passport 取码 + 长轮询；连不上时退化成「打开登录页 +
   粘回调」。
 - **手工导入**：直接粘贴整段 Cookie（或 `Cookie:` 头）。
+- **从本机客户端导入**：读取安装版 DuMate 的
+  `%APPDATA%\qianfan-desktop-app\auth.json`，用同目录 `.cookie-key` 做
+  AES-256-GCM 解密（`base64(iv(12) | tag(16) | ciphertext)`），同时带出
+  `accountProfiles[].bceAccountId` 与 `qianfan_desk_xdg\data\sts\device_id.json`
+  的 `device_id`。**只读**，不写回客户端文件；`DUMATE_USER_DATA_DIR` 可覆盖
+  用户目录（便携版 / 测试）。历史账号会各解一份，重复 uid 自动去重。
 
 登录成功后凭据与设备信息一起落盘；探活失败会带「待验证 + 原因」导入，不会把
 "能登录"误判成"已失效"。这些与其他网页登录平台共用
-[`docs/multi-platform.md`](multi-platform.md) §3 的规则。
+[`docs/multi-platform.md`](multi-platform.md) §3 的规则。桌面端带的
+`bceAccountId` / `deviceId` 目前只作来源记录，网关请求仍按网页 Cookie 出网。
 
 ---
 

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import tempfile
@@ -19,7 +20,7 @@ import httpx
 from server import config, db
 from server.platforms.base import PlatformError
 from server.platforms import settings as runtime_settings
-from server.platforms.dumate import catalog, client, constants as C, login, store
+from server.platforms.dumate import catalog, client, constants as C, desktop, login, store
 from server.platforms.dumate.adapter import DumateAdapter, _scan_sse
 
 _COOKIE = 'BDUSS=abc123efg; BAIDUID=deadbeef; STOKEN=xyz'
@@ -125,6 +126,149 @@ class DumateCatalogTest(unittest.TestCase):
                                  {'DUMATE_OPENCODE_CONFIG': str(path)}):
                 self.assertEqual(catalog.source_path(), path)
                 self.assertEqual(len(catalog.read_desktop_models()), 1)
+
+
+class DumateDesktopTest(unittest.TestCase):
+    """本机客户端导入：解密、Cookie 选择与凭据落盘，全部离线。"""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.key = bytes(range(32))
+        (self.base / '.cookie-key').write_bytes(self.key)
+        device = self.base / 'qianfan_desk_xdg' / 'data' / 'sts' / 'device_id.json'
+        device.parent.mkdir(parents=True)
+        device.write_text(json.dumps({'device_id': '1|windows.test'}),
+                          encoding='utf-8')
+        self.env = mock.patch.dict(
+            os.environ, {'DUMATE_USER_DATA_DIR': str(self.base)})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def _blob(self, cookies: list[dict], nonce: int = 1) -> str:
+        plain = json.dumps(cookies, ensure_ascii=False).encode('utf-8')
+        raw_nonce = bytes([nonce]) * 12
+        cipher, tag = desktop.encrypt_gcm(self.key, raw_nonce, plain)
+        return base64.b64encode(raw_nonce + tag + cipher).decode('ascii')
+
+    def test_encrypt_decrypt_roundtrip_and_tag_check(self) -> None:
+        nonce = b'0123456789ab'
+        cipher, tag = desktop.encrypt_gcm(self.key, nonce, b'hello')
+        self.assertEqual(
+            desktop.decrypt_gcm(self.key, nonce, cipher, tag), b'hello')
+        with self.assertRaises(ValueError):
+            desktop.decrypt_gcm(self.key, nonce, cipher, b'\x00' * 16)
+
+    def test_aes_gcm_matches_nist_vectors(self) -> None:
+        """用 NIST 向量固定 AES-256-GCM：自写实现自洽不等于与客户端兼容。
+
+        只做 encrypt/decrypt 往返的话，AES 轮函数或 GHASH 写错也能互相抵消。
+        这里直接比对标准密文与认证标签。
+        """
+        # Test Case 14：全零 key / nonce，单块明文。
+        key = bytes(32)
+        nonce = bytes(12)
+        cipher, tag = desktop.encrypt_gcm(key, nonce, bytes(16))
+        self.assertEqual(cipher.hex(),
+                         'cea7403d4d606b6e074ec5d3baf39d18')
+        self.assertEqual(tag.hex(), 'd0d1c8a799996bf0265b98b5d48ab919')
+        self.assertEqual(
+            desktop.decrypt_gcm(key, nonce, cipher, tag), bytes(16))
+
+        # Test Case 15：64 字节明文，覆盖多块 CTR 与 GHASH 长度域。
+        key = bytes.fromhex(
+            'feffe9928665731c6d6a8f9467308308'
+            'feffe9928665731c6d6a8f9467308308')
+        nonce = bytes.fromhex('cafebabefacedbaddecaf888')
+        plain = bytes.fromhex(
+            'd9313225f88406e5a55909c5aff5269a'
+            '86a7a9531534f7da2e4c303d8a318a72'
+            '1c3c0c95956809532fcf0e2449a6b525'
+            'b16aedf5aa0de657ba637b391aafd255')
+        cipher, tag = desktop.encrypt_gcm(key, nonce, plain)
+        self.assertEqual(cipher.hex(),
+                         '522dc1f099567d07f47f37a32a84427d'
+                         '643a8cdcbfe5c0c97598a2bd2555d1aa'
+                         '8cb08e48590dbb3da7b08b1056828838'
+                         'c5f61e6393ba7a0abcc9f662898015ad')
+        self.assertEqual(tag.hex(), 'b094dac5d93471bdec1a502270e3cc6c')
+        self.assertEqual(desktop.decrypt_gcm(key, nonce, cipher, tag), plain)
+
+    def test_cookie_header_prefers_specific_domain_and_filters(self) -> None:
+        header = desktop.cookie_header([
+            {'name': 'BDUSS', 'value': 'broad', 'domain': '.baidu.com'},
+            {'name': 'BDUSS', 'value': 'specific',
+             'domain': '.console.bce.baidu.com'},
+            {'name': 'EVIL', 'value': 'x', 'domain': '.evil.com'},
+            {'name': 'empty', 'value': '', 'domain': '.baidu.com'},
+        ])
+        self.assertIn('BDUSS=specific', header)
+        self.assertNotIn('BDUSS=broad', header)
+        self.assertNotIn('EVIL', header)
+        self.assertNotIn('empty', header)
+
+    def test_read_accounts_decrypts_active_and_history(self) -> None:
+        active = self._blob([
+            {'name': 'BDUSS', 'value': 'current', 'domain': '.baidu.com'},
+            {'name': 'STOKEN', 'value': 'st', 'domain': '.baidu.com'},
+        ], nonce=1)
+        history = self._blob([
+            {'name': 'BDUSS', 'value': 'old', 'domain': '.baidu.com'},
+        ], nonce=2)
+        (self.base / 'auth.json').write_text(json.dumps({
+            'activeProfileId': 'p1',
+            'cookies': active,
+            'accountProfiles': [
+                {'profileId': 'p1', 'displayName': '主号',
+                 'bceAccountId': 'acct-1', 'encryptedCookies': active},
+                {'profileId': 'p2', 'displayName': '旧号',
+                 'bceAccountId': 'acct-2', 'encryptedCookies': history},
+            ],
+        }, ensure_ascii=False), encoding='utf-8')
+
+        accounts = desktop.read_accounts()
+        self.assertEqual(len(accounts), 2)
+        self.assertEqual(accounts[0]['cookie'], 'BDUSS=current; STOKEN=st')
+        self.assertEqual(accounts[0]['nickname'], '主号')
+        self.assertEqual(accounts[0]['bceAccountId'], 'acct-1')
+        self.assertEqual(accounts[0]['deviceId'], '1|windows.test')
+        self.assertTrue(accounts[0]['desktopPath'].endswith('auth.json'))
+        self.assertEqual(accounts[0]['uid'], store.derive_uid(
+            accounts[0]['cookie']))
+        self.assertIn('BDUSS=old', accounts[1]['cookie'])
+
+    def test_import_from_desktop_persists_provenance(self) -> None:
+        blob = self._blob([
+            {'name': 'BDUSS', 'value': 'desktop-bduss', 'domain': '.baidu.com'},
+        ])
+        (self.base / 'auth.json').write_text(json.dumps({
+            'cookies': blob,
+            'accountProfiles': [{
+                'profileId': 'p1', 'displayName': '桌面号',
+                'bceAccountId': 'acct-desktop', 'encryptedCookies': blob,
+            }],
+            'activeProfileId': 'p1',
+        }), encoding='utf-8')
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        patch = mock.patch.object(config, 'DATA_DIR', Path(tmp.name))
+        patch.start()
+        self.addCleanup(patch.stop)
+        adapter = DumateAdapter()
+
+        out = adapter.import_from_desktop()
+
+        self.assertEqual(out['platform'], 'dumate')
+        self.assertEqual(len(out['imported']), 1, out)
+        uid = out['imported'][0]['uid']
+        saved = store.read_account(uid)
+        self.assertEqual(saved['cookie'], 'BDUSS=desktop-bduss')
+        self.assertEqual(saved['source'], 'desktop')
+        self.assertEqual(saved['bceAccountId'], 'acct-desktop')
+        self.assertEqual(saved['deviceId'], '1|windows.test')
+        self.assertEqual(out['failed'], [])
 
 
 class DumateAdapterTest(unittest.TestCase):

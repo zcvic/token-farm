@@ -363,6 +363,14 @@ class DumateAdapter(PlatformAdapter):
             'proxy_session': _pick(raw, 'proxy_session', 'proxySession')
             or str(old.get('proxy_session') or ''),
             'source': _pick(raw, 'source') or str(old.get('source') or 'manual'),
+            # 本机客户端导入带出来的身份字段（桌面网关会用到设备号；当前
+            # token-farm 仍按网页 Cookie 出网，字段先落盘备查，不参与签名）。
+            'bceAccountId': _pick(raw, 'bceAccountId', 'bceUserId', 'accountId')
+            or str(old.get('bceAccountId') or ''),
+            'deviceId': _pick(raw, 'deviceId', 'device_id')
+            or str(old.get('deviceId') or ''),
+            'desktopPath': _pick(raw, 'desktopPath')
+            or str(old.get('desktopPath') or ''),
             # 扫码登录可能只拿到 cookie、探活遇到 5xx：这时落盘但标「待验证」，
             # 让账号页能看出这份凭证还没真正换到 token。手工粘贴不带这两个字段，
             # 相当于一次新的凭证，旧状态要清掉。
@@ -372,6 +380,37 @@ class DumateAdapter(PlatformAdapter):
         self._credits.pop(uid, None)
         self._drop_token(uid)
         return store.public_account(store.save_account(account))
+
+    def import_from_desktop(self, *, realm: str | None = None) -> dict:
+        """一键导入本机 DuMate 客户端里已登录的账号。
+
+        安装版把网页 Cookie 以 AES-256-GCM 加密写在
+        `%APPDATA%\\qianfan-desktop-app\\auth.json`，密钥在旁边的
+        `.cookie-key`；设备号在 `qianfan_desk_xdg\\data\\sts\\device_id.json`。
+        历史账号（`accountProfiles[].encryptedCookies`）也会各解一份。
+
+        `realm` 只为符合统一路由签名：DuMate 是单区域平台，忽略。
+        单个账号解密 / 导入失败不影响其它账号，失败原因按 uid 返回。
+        """
+        from . import desktop  # noqa: PLC0415 —— desktop 只被这条路径使用
+
+        imported: list[dict] = []
+        failed: list[dict] = []
+        for account in desktop.read_accounts():
+            account['source'] = 'desktop'
+            try:
+                imported.append(self.import_account(account))
+            except (PlatformError, ValueError) as exc:
+                failed.append({
+                    'uid': str(account.get('uid') or ''),
+                    'error': getattr(exc, 'message', str(exc)),
+                })
+        return {
+            'platform': self.name,
+            'sources': [str(item['path']) for item in desktop.storage_paths()],
+            'imported': imported,
+            'failed': failed,
+        }
 
     def delete_account(self, account_id: str) -> bool:
         self._credits.pop(str(account_id or ''), None)
