@@ -183,6 +183,27 @@ class DoubaoBuildBodyTest(unittest.TestCase):
                          'headless 场景必须关沙箱，否则上游要求本地沙箱')
         self.assertEqual(option['ext']['use_deep_think'], '10001')
 
+    def test_work_mode_request_uses_the_package_first_round_shape(self) -> None:
+        body = self._body()
+        client_option = body['option']['general_task_param']['client_option']
+        self.assertTrue(client_option['sandbox_id'].startswith('deferred-sandbox-'),
+                        'sandbox_id 前缀与真实客户端不一致')
+        for key in ('workspace', 'sandbox_env_id'):
+            self.assertIn(key, client_option)
+
+        top = body['ext']
+        self.assertEqual(top['agent_mode'], '1')
+        self.assertEqual(top['sub_conv_firstmet_type'], '1')
+        self.assertEqual(top['collection_id'], '')
+        # ext 内的值必须是字符串，否则上游报 710020202 common invalid param。
+        for key, value in top.items():
+            self.assertIsInstance(value, str, key)
+        task = json.loads(top['general_task_param'])
+        self.assertTrue(task['server_do_compare'])
+        task_input = json.loads(task['task_input_json'])
+        self.assertEqual(task_input['pwsh_version'], C.PWSH_VERSION)
+        self.assertEqual(task_input['localConnectors'], [])
+
 
 # ── SSE 翻译 ────────────────────────────────────────────────
 class DoubaoTranslatorTest(unittest.TestCase):

@@ -52,6 +52,15 @@
 #   · 历史压平：豆包没有多轮消息数组，历史按「用户：/ 助手：/ 系统：」拼成一段放在
 #     最后一条 user 之前（参考实现 `flatten_history`）。
 #     → chat.flatten_messages
+#   · 首轮请求体（参考仓 `4d625b1b45` 的最终形态）：工作模式下
+#     `option.general_task_param` 保留旧结构，**再叠加**顶层 `ext.general_task_param`
+#     （带 `server_do_compare` 与 `task_input_json.pwsh_version`）；顶层 `ext` 的值
+#     一律是字符串（bool/int 会被上游判 710020202 common invalid param），
+#     `conversation_init_option.project_id` 与 `sub_conv_firstmet_type` 只在首轮带。
+#     `client_option` 的 `sandbox_id` 用 `deferred-sandbox-` 前缀，并补 `workspace` /
+#     `sandbox_env_id`。option 里另有 27 个客户端默认字段（`queue_client_state` /
+#     `recovery_option` 等）：缺了不影响纯文本，本仓不实现 agent 工具循环，不下发。
+#     → chat.build_body、constants.PWSH_VERSION
 #   · 签到：POST https://www.doubao.com/alice/ug/campaign/landing/checkin
 #     body `{"scene": "pc_incentive_task_mvp_v3"}` →
 #     `{data: {checked_in, continuous_days, idempotent, reward_amount}}`。
@@ -87,6 +96,11 @@
 #     用户。
 #   · **SSE 心跳**：参考实现按 `heartbeat_seconds` 补 `: ping` 防中间层判超时。本仓
 #     的流式出口由网关统一管理，豆包上游本身有心跳事件，暂不额外补帧。
+#   · **agent 工具链**：MCP server（`72c8ffe82b`）、`local.workspace.apply` 真实落盘
+#     （`cd2d68bb0a`）、cmd_call 轮询与本地工具声明（`98c2967cad`）、tool_calls 桥接
+#     （`2a6b0aa4dc` / `34ba860e0e`）。本仓是纯文本转发，工具调用由下游客户端执行；
+#     在网关里执行本地命令既违背单向转发边界，也没有可信的工作目录与权限模型。
+#   · **扫码登录 `aid=497858`**（`660fbc4aa3`）：本仓只支持抓包导入 Cookie，见上。
 #   · 不引入参考仓的 HTTP 服务、面板、密钥分发与按密钥用量统计（本仓的密钥 /
 #     白名单 / 统计是同一套）。
 #   · 不做批量注册、验证码绕过、风控规避；仅限本人及亲属授权账号。

@@ -75,6 +75,9 @@ REASONING_EFFORT = '4'
 MEMORY_PROFILE = '300k_230'
 TOTAL_WINDOW_SIZE = '300000'
 ENABLE_SANDBOX = False
+# 首轮 task_input_json.pwsh_version：真实桌面客户端抓包值。缺省不影响纯文本，
+# 但 agent 循环要求它存在（参考仓 cdfce2f44d）。
+PWSH_VERSION = '7.6.4'
 
 # 签到活动场景（实测：桌面端「每日签到」）。
 CHECKIN_SCENE = 'pc_incentive_task_mvp_v3'

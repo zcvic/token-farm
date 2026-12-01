@@ -221,8 +221,12 @@ def build_body(messages: object, model_key: str, entry: dict, *,
                 'local_skill_paths': [],
             },
             'client_env_id': _uuid(),
-            'sandbox_id': 'sandbox-' + _uuid(),
+            # 真实客户端在「客户端自己起沙箱」之外用 deferred-sandbox- 前缀；
+            # 写成 sandbox- 会被上游当成另一套沙箱形态（见参考仓 90a7bf6556）。
+            'sandbox_id': 'deferred-sandbox-' + _uuid(),
+            'workspace': '',
             'sandbox_auth_type': 1,
+            'sandbox_env_id': _uuid(),
         }
         general_task = {
             'action': 0,
@@ -252,6 +256,37 @@ def build_body(messages: object, model_key: str, entry: dict, *,
             'is_finish': '1',
             'conversation_init_option': '{"need_ack_conversation":true}',
             'commerce_credit_config_enable': '0',
+        }
+        # 顶层 ext 是**叠加**而不是替换 option.ext：真实客户端两处都带。ext 内的
+        # 值必须是字符串（bool/int 会被上游判 710020202 common invalid param）；
+        # 首轮还多 conversation_init_option.project_id 与 sub_conv_firstmet_type。
+        # 依据参考仓 90a7bf6556 / cdfce2f44d 的抓包对照（普通对话实测正常）。
+        top_task = {
+            'action': 0,
+            'thread_local_message_id': [message_id],
+            'client_option': client_option,
+            'runtime_type': 2,
+            'agent_task_param': task_param,
+            'server_do_compare': True,
+            'task_input_json': json.dumps({
+                'agents_md': {'files': [], 'state': 2},
+                'schema_version': 1,
+                'home_dir': '',
+                'project_context': {},
+                'pwsh_version': C.PWSH_VERSION,
+                'localConnectors': [],
+            }, ensure_ascii=False),
+        }
+        body['ext'] = {
+            'general_task_param': json.dumps(top_task, ensure_ascii=False),
+            'use_deep_think': '10001',
+            'agent_mode': '1',
+            'collection_id': '',
+            'is_finish': '1',
+            'commerce_credit_config_enable': '0',
+            'conversation_init_option':
+                '{"project_id":"","need_ack_conversation":true}',
+            'sub_conv_firstmet_type': '1',
         }
 
     body['option'] = option
