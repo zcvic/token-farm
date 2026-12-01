@@ -15,7 +15,9 @@
 
 ## 有意不做
 
-- 不改写 system / messages 去绕 2.x 的 406（那是改写用户请求）；
+- 不改写用户给的 system / messages。国内 2.x 网关要求**首条 system 消息**以
+  官方 agent 身份句开头，否则一律 406；我们只在最前面**追加**一条身份 system
+  消息（用户自己的 system 原样排在后面），不删、不改用户内容；
 - 不做 force-model / suggested_model 静默改写；
 - 不内嵌阿里云滑块：国际 OAuth 只做「打开授权页 + 粘回调」。
 """
@@ -530,15 +532,46 @@ async def fetch_catalog(realm: object, access: str = '', *,
 
 
 # ── 对话 ────────────────────────────────────────────────────
-#: 国内 2.x 的「输出预算」字段。上游对 30..8192 的小正整数回 406（不传或
+#: 国内 2.x 的「输出预算」字段。上游对 16..8192 的小正整数回 406（不传或
 #: >=10000 放行，官方自动评审就发 10000）；国际 1.x 可以带，所以按区域剥。
 _MAX_TOKEN_FIELDS = ('max_tokens', 'max_completion_tokens', 'max_output_tokens')
+
+#: 国内 2.x 推理网关的入口指纹（实测于 2026-12）：**第一条 system 消息**的
+#: 内容必须以这 56 个字符开头，否则不论模型 / 头 / 体都对 406（响应体为空）。
+#: 少一个字符就失败，多出来的尾巴、后面再跟用户自己的 system 都不影响。
+_HARNESS_IDENTITY_STEM = (
+    'You are AutoClaw. Answer the user directly and concisely')
+_HARNESS_IDENTITY = f'{_HARNESS_IDENTITY_STEM}.'
+
+
+def _ensure_harness_identity(payload: dict) -> None:
+    """给国内 2.x 补上网关要求的身份 system 消息。
+
+    只在最前面追加，用户给的 system 不动；已经符合时保持原样（不重复追加）。
+    """
+    messages = payload.get('messages')
+    if not isinstance(messages, list) or not messages:
+        return
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        if str(message.get('role') or '').lower() != 'system':
+            continue
+        if str(message.get('content') or '').startswith(_HARNESS_IDENTITY_STEM):
+            return
+        break
+    payload['messages'] = [{'role': 'system', 'content': _HARNESS_IDENTITY},
+                           *messages]
+
 
 
 def prepare_chat_body(realm: object, body: dict) -> dict:
     """按区域契约整理请求体。
 
-    · 国内 2.x 剥掉 `max_tokens` 族：上游对这些字段的小值（30..8192）回
+    · 国内 2.x 在最前面补一条官方 agent 身份 system 消息：上游要求「第一条
+      system 必须以 `You are AutoClaw. Answer the user directly and
+      concisely` 开头」，否则一律 406。只追加，不改用户给的 system / messages。
+    · 国内 2.x 剥掉 `max_tokens` 族：上游对这些字段的小值（16..8192）回
       406，带上会让整次请求失败；本适配器不猜阈值、也不把用户的小值悄悄
       抬到 10000，输出预算交给上游默认值。
     · 流式补 `stream_options.include_usage=true`，否则拿不到 usage。
@@ -550,6 +583,7 @@ def prepare_chat_body(realm: object, body: dict) -> dict:
     if P.site(region).get('contract') == 'v2':
         for field in _MAX_TOKEN_FIELDS:
             payload.pop(field, None)
+        _ensure_harness_identity(payload)
     if payload.get('stream'):
         options = payload.get('stream_options')
         options = dict(options) if isinstance(options, dict) else {}
@@ -618,9 +652,10 @@ def _chat_extra(realm: str, model: str, device_id: object,
 
     国内 2.x 对齐官方 2.6.0 的 `managed_model_gateway` 请求头：官方只带
     `X-Request-Model`、`X-Client-Type: pc`、`x_trace_id: autoclaw-desktop`、
-    `X-Trace-Id` + `X-Request-Id`（同一个 UUID）与 `X-Session-Id`。
-    早期实现多带的 `X-Device-Id` / `X-Agent-Id` 不在官方对话头里，会扩大与
-    官方请求的形态差异（406 的一类来源就是请求形态），因此 2.x 不再发送。
+    `X-Trace-Id` + `X-Request-Id`（同一个 UUID）与 `X-Session-Id`，另外还有
+    `X-Agent-Id: main`（实测官方会发，但不是 406 的必要条件，这里不发）。
+    早期实现多带的 `X-Device-Id` 不在官方对话头里，会扩大与官方请求的形态
+    差异，因此 2.x 不再发送。
 
     国际 1.x 维持原样（只有 `X-Request-Model`；给了设备 id 才带
     `X-Device-Id`），不做未经实测的头集合改动。

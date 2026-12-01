@@ -28,7 +28,9 @@ realm_hint` 只能认出「国内短信号」，认不出时按记录走）。�
 ## 有意不做
 
 - 不写死离线模型目录：某区没有可用账号时目录就是空表，**不**借另一区的；
-- 不改写 system / messages 去过 2.x 的 406，也不做 force-model 静默改写；
+- 不改写用户给的 system / messages；国内 2.x 网关要求首条 system 以官方 agent
+  身份句开头，`client.prepare_chat_body` 只在最前面追加这一条身份消息；
+- 不做 force-model 静默改写；
 - 不内嵌阿里云滑块：国际 OAuth 只做「打开授权页 + 粘回调」。
 """
 from __future__ import annotations

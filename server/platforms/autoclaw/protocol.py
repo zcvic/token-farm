@@ -356,11 +356,12 @@ def is_dangerous_activity(value: object) -> bool:
 _NOT_ACCEPTABLE_HINT = (
     '上游拒收请求（HTTP 406）——网关没给原因，一般不是模型 id 不存在。'
     '实测过的触发条件：'
-    '① 请求体里的 max_tokens 取 30..8192 的小值会被预校验拦截'
+    '① 请求体里的 max_tokens 取 16..8192 的小值会被预校验拦截'
     '（本适配器已按国内 2.x 契约不发这类字段）；'
-    '② system 首句命中上游的 agent 身份指纹（Claude Code / Codex / ZCode / '
-    'DeepSeek Harness 之类的自我介绍句）——本仓库不改写用户的 system 提示词，'
-    '请改用官方客户端默认提示词，或换已知可用的账号复验；'
+    '② 首条 system 消息没有以官方 agent 身份句 '
+    '`You are AutoClaw. Answer the user directly and concisely` 开头'
+    '（本适配器会在最前面补一条；如果客户端自带的首条 system 顶到最前面，'
+    '就会再次触发），用户自己的 system 原样保留在后面；'
     '③ 其它请求头 / 请求形态被风控拦截。'
 )
 

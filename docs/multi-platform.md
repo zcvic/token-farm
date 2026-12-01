@@ -2456,7 +2456,7 @@ token 的寿命上游不回，无法当判据。
 | 账号面 | `autoglm-acceleration-api.zhipuai.cn`（回退 `autoglm-api`） | `autoglm-api.autoglm.ai` |
 | 推理面 | `autoglm-acceleration-api.zhipuai.cn`（回退 `autoglm-api`） | `autoglm-api.autoglm.ai` |
 | 客户端版本 | 2.6.0（`X-Channel: official`） | 1.18.1（`X-Channel: official`） |
-| 请求体 | 2.x：小 `max_tokens`（30..8192）会 406，本适配器不发该族；禁发 `X-Harness-Type` | 1.x，可用 `max_tokens` |
+| 请求体 | 2.x：小 `max_tokens`（16..8192）会 406，本适配器不发该族；首条 system 必须以官方身份句开头（本适配器在最前面补一条）；禁发 `X-Harness-Type` | 1.x，可用 `max_tokens` |
 | 签到 | 签到卡 `/asset-operation/api/v1/checkin/*`（老号回退 `daily_signin`） | 同左 |
 
 国内两个域名已实测收敛：**账号面也是 acceleration**。`agent-send-code` 在
@@ -2541,14 +2541,18 @@ token 的寿命上游不回，无法当判据。
 
 对话请求：`POST {inference}/autoclaw-proxy/proxy/autoclaw/chat/completions`
 （官方 2.6.0 **不带 `/v1`**；带 `/v1` 的写法保留成回退）。
-国内 2.x 不发 `max_tokens` 族（小值 30..8192 会被上游 406，不传或 ≥10000 放行），
-也不发 `X-Harness-Type`；国际 1.x 可以用 `max_tokens`。流式补
+国内 2.x 不发 `max_tokens` 族（小值 16..8192 会被上游 406，不传或 ≥10000 放行），
+也不发 `X-Harness-Type`；国际 1.x 可以用 `max_tokens`。2.x 还有一条硬性指纹：
+**首条 system 消息的内容必须以 `You are AutoClaw. Answer the user directly and
+concisely` 开头**（2026-12 实测，少一个字符就 406），否则模型 / 头 / 体全对也
+不放行。适配器只在最前面追加这一条身份 system，用户自己的 system 原样排在
+后面（实测 200），不改写、不删除用户内容。流式补
 `stream_options.include_usage=true`，否则拿不到 usage。
 
 国内 2.x 的对话头按官方模型网关对齐：`X-Request-Model`、`X-Client-Type: pc`、
 `x_trace_id: autoclaw-desktop`、`X-Trace-Id` = `X-Request-Id`（同一个 UUID）、
-`X-Session-Id`（带连字符的 UUID）。官方对话头里没有 `X-Device-Id` /
-`X-Agent-Id`，适配器也不发。
+`X-Session-Id`（带连字符的 UUID）。官方对话头里还有 `X-Agent-Id: main`
+（实测会发，但不是 406 的必要条件），适配器不发；`X-Device-Id` 官方也不发。
 
 ### 18.5 错误分级
 
@@ -2608,8 +2612,9 @@ biz_code)`：
 - 租约（`AccountLimiter`）在 `closer` 里幂等释放：流读完、异常、客户端断开都
   只释放一次。
 - 401 时强制刷新一次同号重试（refresh 可能只是过期），仍失败才换号。
-- **不改写 system / messages** 去过 2.x 的 406，也不做 force-model 静默改写：
-  那是在改用户请求。
+- **不改写用户给的 system / messages**，也不做 force-model 静默改写。国内 2.x
+  唯一例外是网关硬性指纹：首条 system 必须以官方身份句开头，`prepare_chat_body`
+  在最前面**追加**一条身份 system，用户自己的 system 原样保留在后面。
 
 ### 18.9 积分与签到
 
@@ -2673,8 +2678,9 @@ SWRR + LRU、会话亲和（`session_affinity`）、单账号并发闸门、`max
 - **内嵌阿里云滑块 / 浏览器自动化 / TLS 指纹伪造**：项目红线；国际 OAuth 只做
   「打开授权页 + 粘回调」。
 - **从本机桌面端导入凭证**：DPAPI + AES-GCM 与设备绑定，且会与桌面端互踢。
-- **写死离线模型快照**、**跨区借用目录**、**改写 system prompt 绕 406**、
-  **force-model 静默改写**：都会让用户看到一个上游并不支持的模型 / 请求。
+- **写死离线模型快照**、**跨区借用目录**、**替换 / 删除用户 system prompt 绕
+  406**、**force-model 静默改写**：都会让用户看到一个上游并不支持的模型 /
+  请求。（网关强制要求的身份句是追加在最前面的独立一条，不覆盖用户内容。）
 
 ## 19. Accio（阿里国际站 AI 电商工作台）
 

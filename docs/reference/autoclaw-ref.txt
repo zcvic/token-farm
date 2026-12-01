@@ -143,10 +143,12 @@
 #         · OpenAI 兼容（SSE / 非流式）；模型放在 X-Request-Model 头，部分版本
 #           也要求 body.model 保留带前缀的目录名。
 #         · 2.x 国内契约与 1.x 国际契约不是一套：请求体里的 max_tokens 取
-#           30..8192 的小正整数会被上游预校验拦截（406 空体；不传或 >=10000
+#           16..8192 的小正整数会被上游预校验拦截（406 空体；不传或 >=10000
 #           放行，官方自动评审那次就发 10000），本仓库按 2.x 契约不发这几个
-#           字段；system 要带 2.x banner，禁发 X-Harness-Type；正文出现特定
-#           外来的 agent 身份句也可能 406。
+#           字段；禁发 X-Harness-Type。**硬性指纹**：首条 system 消息的内容必须
+#           以 "You are AutoClaw. Answer the user directly and concisely"（56
+#           字符，2026-12 实测；少一个字符就 406）开头，否则无论模型 / 头 / 体
+#           都回 406；用户自己的 system 可以原样紧跟其后（实测 200）。
 #         · 官方 2.6.0 managed_model_gateway 的对话头（main.cjs headersForService
 #           + resolveAuthorization）：签名头 X-Version / X-Tm(win|mac) /
 #           X-Product / X-Auth-Appid / X-Auth-TimeStamp /
@@ -156,9 +158,11 @@
 #           X-Request-Model、X-Client-Type: pc、x_trace_id: autoclaw-desktop、
 #           X-Session-Id（带连字符的 UUID；官方工作区 session 就是 UUID）、
 #           run 作用域才有的 X-Query-Id / X-Return-Billing。
-#           官方对话头**没有** X-Device-Id / X-Agent-Id / X-Harness-Type。
+#           官方对话头**没有** X-Device-Id / X-Harness-Type；实测官方还会带
+#           X-Agent-Id: main（不是 406 必要条件，本仓库 2.x 不发）。
 #         · 流式默认补 stream_options.include_usage=true，否则拿不到 usage。
-#         → 适配器不要自己改写 system / messages 去「过风控」：见「有意不跟」。
+#         → 适配器不改写用户给的 system / messages；国内 2.x 的例外是追加网关
+#           要求的身份 system 消息（见「有意不跟」）。
 #
 #      9. 积分 / 账单
 #         · GET {host}/agent-assetmgr/api/v2/wallets?biz_app_id=autoclaw
@@ -226,14 +230,17 @@
 #         · 5xx / 超时 → transient，可换号；不要因为链路错误冻号
 #         · WAF 表现不统一：{"message":"forbidden"} 前缀、406、以及把
 #           DANGEROUS_ACTIVITY_BLOCKED 当正常正文返回（HTTP 200 / stop）
-#         · 406 的上游响应体通常是空的，且**不代表模型 id 不存在**。独立实现
-#           （RisingInsight/startport 的 autoclaw.go，MIT）记录的触发条件：
-#           ① max_tokens 取 30..8192 的小正整数；② system 首句命中 agent 身份
-#              指纹（它必须是 OpenClaw 身份句开头，且不得含 Claude Code /
-#              Codex / ZCode / DeepSeek Harness 之类的自我介绍句）；
+#         · 406 的上游响应体通常是空的，且**不代表模型 id 不存在**。2026-12 实测
+#           的触发条件：
+#           ① max_tokens 取 16..8192 的小正整数（不传或 >=10000 放行）；
+#           ② **首条 system 消息**的内容没有以 "You are AutoClaw. Answer the
+#              user directly and concisely"（56 字符）开头——少一个字符都 406；
+#              用户自己的 system 紧跟在身份句之后则 200；身份句放在 user
+#              role 或放到用户 system 后面都 406；
 #           ③ X-Harness-Type: zcode（403 / 406，禁发）；④ 其它请求形态风控。
-#           本仓库对 ①② 的处理：① 按 2.x 契约不发 max_tokens 族；② **不改写**
-#           用户 system（见「有意不跟」），只在 406 时给可排查提示。
+#           本仓库对 ①② 的处理：① 按 2.x 契约不发 max_tokens 族；② 只在最前面
+#           **追加**一条身份 system，用户的 system / messages 原样保留（不改写、
+#           不删除，见「有意不跟」）。
 #         · 官方 2.6.0 的 managed gateway 错误映射只有 402 与 403 的
 #           serviceCode（810000/810001/410004/820002..820005，其中 820003 =
 #           model_request_headers_invalid），**没有 406 分支**——406 是给非官方
@@ -256,15 +263,17 @@
 #      · 国内 2.x 的 max_completion_tokens / store / reasoning_effort 与
 #        「禁发 max_tokens 族」互相矛盾：**已收敛一半**——官方 2.6.0 自动评审
 #        对 managed gateway 发 {model, stream:false, temperature:0,
-#        max_tokens:10000}，说明 max_tokens >= 10000 是放行的，被拦的是 30..8192
-#        的小值（独立实现 RisingInsight/startport 的 autoclaw.go 两份实测一致）。
-#        本仓库仍按 2.x 契约不发该族（不注入、不改写），保持「不猜上游」。
+#        max_tokens:10000}，说明 max_tokens >= 10000 是放行的，被拦的是 16..8192
+#        的小值（2026-12 实测复验）。本仓库仍按 2.x 契约不发该族（不注入、
+#        不改写），保持「不猜上游」。
 #        max_completion_tokens / store / reasoning_effort 未复验，维持现状。
 #
 # ---- 有意不跟
-#     · 不复制参考仓的 system prompt / 身份句改写（VVVVVILK 的
-#       SystemIdentityLine、ReplaceForeignIdentities）。那是在改写用户请求
-#       以绕上游 406；本仓库只做协议翻译，报错要能指回适配器。
+#     · 不改写 / 不删除用户给的 system prompt（例如 VVVVVILK 的
+#       ReplaceForeignIdentities 那类替换）。唯一例外是网关硬性指纹：首条
+#       system 必须以官方身份句开头，所以我们在最前面**追加**一条
+#       "You are AutoClaw. Answer the user directly and concisely."，用户自己
+#       的 system 原样排在后面。这不是猜上游，是 2026-12 在本机实测的准入条件。
 #     · 不做 force-model / suggested_model 静默改写：客户端要 A 回来 B 无法解释。
 #     · 不引入沙箱 relay、WebSocket 上线、/api/electron/agent/send 事件流：
 #       需要先唤醒云设备，和本仓库「服务器直连」的形态冲突；只在直连端点

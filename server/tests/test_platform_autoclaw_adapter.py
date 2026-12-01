@@ -309,6 +309,50 @@ class AutoclawChatHeadersTest(unittest.TestCase):
         self.assertNotEqual(value, _stable_uuid('realm|account|other'))
 
 
+class AutoclawChatBodyTest(unittest.TestCase):
+    """国内 2.x 的 system 身份指纹 + max_tokens 剥离。"""
+
+    def test_cn_prepends_harness_identity_before_user_messages(self) -> None:
+        body = {'messages': [
+            {'role': 'system', 'content': 'Reply in French only.'},
+            {'role': 'user', 'content': 'hi'},
+        ]}
+        payload = client.prepare_chat_body('cn', body)
+        self.assertEqual(payload['messages'][0]['role'], 'system')
+        self.assertTrue(payload['messages'][0]['content'].startswith(
+            'You are AutoClaw. Answer the user directly and concisely'))
+        # 用户自己的消息原样保留在后面，内容不变。
+        self.assertEqual(payload['messages'][1:], body['messages'])
+        # 入参不被改写。
+        self.assertEqual(len(body['messages']), 2)
+
+    def test_cn_does_not_duplicate_identity(self) -> None:
+        body = {'messages': [
+            {'role': 'system', 'content': 'You are AutoClaw. Answer the user '
+                                         'directly and concisely.'},
+            {'role': 'user', 'content': 'hi'},
+        ]}
+        payload = client.prepare_chat_body('cn', body)
+        self.assertEqual(payload['messages'], body['messages'])
+
+    def test_cn_strips_max_tokens_family(self) -> None:
+        payload = client.prepare_chat_body('cn', {
+            'messages': [{'role': 'user', 'content': 'hi'}],
+            'max_tokens': 128,
+            'max_completion_tokens': 256,
+            'max_output_tokens': 512,
+        })
+        for field in ('max_tokens', 'max_completion_tokens', 'max_output_tokens'):
+            self.assertNotIn(field, payload)
+
+    def test_global_keeps_body_and_max_tokens(self) -> None:
+        body = {'messages': [{'role': 'user', 'content': 'hi'}],
+                'max_tokens': 128}
+        payload = client.prepare_chat_body('global', body)
+        self.assertEqual(payload['messages'], body['messages'])
+        self.assertEqual(payload['max_tokens'], 128)
+
+
 class AutoclawJwtTest(unittest.TestCase):
     def test_claims_expiry_and_realm_hint(self) -> None:
         token = _jwt({'exp': 1700003600, 'source_id': 'agent-cn-1',

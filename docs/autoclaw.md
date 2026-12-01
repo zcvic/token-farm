@@ -166,8 +166,8 @@ input[]（含 image 才算多模态）/ creditConsumptionLevel
 
 | | 国际 1.x | 国内 2.x（参考） |
 | --- | --- | --- |
-| `max_tokens` 族 | 可用 | 小值（30..8192）上游 406；本适配器不发 |
-| system | 常规 | 官方带 OpenClaw banner；本适配器不改写 |
+| `max_tokens` 族 | 可用 | 小值（16..8192）上游 406；本适配器不发 |
+| system | 常规 | **首条 system 必须以 `You are AutoClaw. Answer the user directly and concisely` 开头**，否则 406；本适配器在最前面补这一条，用户自己的 system 原样保留在后面 |
 | `X-Harness-Type` | 账号面需要 | 对话禁发（403 / 406） |
 | 额外头 | `X-Request-Model` | `X-Request-Model` / `X-Client-Type` / `x_trace_id` / `X-Trace-Id` + `X-Request-Id` / `X-Session-Id` |
 | 鉴权头 | `Authorization` / `X-Authorization` | 只认 `X-Authorization` |
@@ -178,16 +178,20 @@ input[]（含 image 才算多模态）/ creditConsumptionLevel
 `X-Request-Model`、`X-Client-Type: pc`、`x_trace_id: autoclaw-desktop`、
 `X-Trace-Id` 与 `X-Request-Id`（**同一个 UUID**，官方一个
 `physicalRequestId` 写两处）、`X-Session-Id`（**带连字符的 UUID**，不是
-`ses_...`）。官方对话头里**没有** `X-Device-Id` / `X-Agent-Id`，早期实现多带
-这两个头，已在国内 2.x 上去掉——多出来的头只会扩大与官方请求的形态差异。
+`ses_...`）。官方对话头里还有 `X-Agent-Id: main`（实测会发，但不是 406 的
+必要条件）；`X-Device-Id` 则不在官方对话头里，早期实现多带过，已在国内 2.x
+上去掉——多出来的头只会扩大与官方请求的形态差异。
 
 第一版应固定一个版本矩阵（国际 1.18.x、国内 2.6.0），不要把两个参考源的
 常量混在一起。请求体归一放在「选号之前」，与用哪个账号无关。
 
-和本仓库其他平台一样，适配器只做协议翻译：**不改写 system / messages**
-去绕上游风控，也不做 `force-model` 静默改写。上游 406 或 WAF 拦截要原样
-暴露成可解释的错误。406 的上游响应体通常是空的，所以 `classify_error` 会给
-一句可排查的提示（见 §7）。
+和本仓库其他平台一样，适配器只做协议翻译：**不改写用户给的 system /
+messages**，也不做 `force-model` 静默改写。国内 2.x 的唯一例外是网关硬性
+要求：首条 system 必须以官方 agent 身份句开头，所以 `prepare_chat_body` 会在
+最前面**追加**一条身份 system，用户自己的 system 原样排在后面。
+
+上游 406 或 WAF 拦截要原样暴露成可解释的错误。406 的上游响应体通常是空的，
+所以 `classify_error` 会给一句可排查的提示（见 §7）。
 
 ---
 
@@ -255,13 +259,13 @@ body `{source_id:"autoclaw", device_id, key:"client_common_config", app:"zwork"}
   `DANGEROUS_ACTIVITY_BLOCKED` 当正常正文返回（HTTP 200 / finish_reason=stop）。
   最后一种不是协议错误，也不能靠换号绕过；按上游内容判定处理，不自动重试。
 - **406 不等于「模型 id 不存在」**：上游通常只回空体。`classify_error` 会给一句
-  可排查的提示，已实测的三类触发是：① `max_tokens` 取 30..8192 的小值会被
-  预校验拦截（本适配器按国内 2.x 契约不发这类字段）；② system 首句命中上游的
-  agent 身份指纹（Claude Code / Codex / ZCode / DeepSeek Harness 的自我介绍
-  句）；③ 其它请求头 / 请求形态被风控拦截。第 ② 类只能靠改写用户请求绕过，
-  本仓库**不做**，只提示调用方改用官方客户端默认提示词或换号复验。406 不冷却
-  账号、也不自动换号重试。模型名是否在上游目录里是另一回事：缓存过目录时
-  适配器会在发请求前用 400 拒绝未知模型，不会走到 406。
+  可排查的提示，已实测的三类触发是：① `max_tokens` 取 16..8192 的小值会被
+  预校验拦截（本适配器按国内 2.x 契约不发这类字段）；② **首条 system 没有以
+  官方 agent 身份句 `You are AutoClaw. Answer the user directly and concisely`
+  开头**（本适配器会在最前面补一条，用户自己的 system 原样保留在后面）；
+  ③ 其它请求头 / 请求形态被风控拦截。406 不冷却账号、也不自动换号重试。
+  模型名是否在上游目录里是另一回事：缓存过目录时适配器会在发请求前用 400
+  拒绝未知模型，不会走到 406。
 
 ---
 
