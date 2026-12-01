@@ -47,7 +47,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import config, keysvc, platforms, upstreamsvc
-from ..services import platformcall, wbforward
+from ..services import platformcall, upstreamtimeout, wbforward
 from . import gateway
 
 logger = logging.getLogger('workbuddy.responses')
@@ -2267,7 +2267,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
 
     if not stream:
         try:
-            async with config.http_client(config.UPSTREAM_TIMEOUT, connect=5) as client:
+            async with config.http_client(upstreamtimeout.read_timeout_seconds(), connect=5) as client:
                 resp = await client.post(url, json=payload,
                                          headers=gateway._upstream_headers(upstream))
             latency = int((time.time() - started) * 1000)
@@ -2315,7 +2315,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
             return _failed(f'上游不可用：{exc}', 502)
 
     # ── 流式 ──
-    client = config.http_client(config.UPSTREAM_TIMEOUT, connect=5)
+    client = config.http_client(upstreamtimeout.read_timeout_seconds(), connect=5)
     try:
         req = client.build_request('POST', url, json=payload,
                                    headers=gateway._upstream_headers(upstream))

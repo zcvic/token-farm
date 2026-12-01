@@ -32,7 +32,7 @@ from typing import AsyncIterator
 from urllib.parse import urlsplit
 
 from .. import config, upstreamsvc
-from . import proxyroutes, requestctx
+from . import proxyroutes, requestctx, upstreamtimeout
 
 # ── 上游响应里那些「必须翻译」的细节 ──────────────────────
 _RETRY_AT_RE = re.compile(
@@ -312,7 +312,7 @@ async def forward(*, upstream: dict, upstream_path: str, body: dict, stream: boo
     headers = upstream_headers(upstream)
 
     if not stream:
-        async with config.http_client(config.UPSTREAM_TIMEOUT, connect=5) as client:
+        async with config.http_client(upstreamtimeout.read_timeout_seconds(), connect=5) as client:
             resp = await client.post(url, json=body, headers=headers)
         usage: dict = {}
         try:
@@ -341,7 +341,7 @@ async def forward(*, upstream: dict, upstream_path: str, body: dict, stream: boo
             error_text=error,
         )
 
-    client = config.http_client(config.UPSTREAM_TIMEOUT, connect=5)
+    client = config.http_client(upstreamtimeout.read_timeout_seconds(), connect=5)
     try:
         req = client.build_request('POST', url, json=body, headers=headers)
         resp = await client.send(req, stream=True)

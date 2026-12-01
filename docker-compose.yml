@@ -103,6 +103,10 @@ services:
       # 上游开着保活时，逐字节读超时会被保活帧不断重置，正文不产出的请求能挂到
       # 十几分钟；这里按「距上一个正文帧」计时，超时主动断开（issue #485）。
       WB_STREAM_IDLE_TIMEOUT: ${WB_STREAM_IDLE_TIMEOUT:-}
+      # 等待上游首帧的兜底上限（秒，留空 = 默认 120）。日常请用面板
+      # 「设置 → 上游配置 → 首帧等待上限」调整：网关会按该值加 30 秒等待，
+      # 这里只在该配置项不存在/不可读时兜底，同时作为下限。
+      WB_UPSTREAM_TIMEOUT: ${WB_UPSTREAM_TIMEOUT:-}
       # 生产环境不暴露 /docs 与 /openapi.json
       WB_ENABLE_DOCS: "0"
       # 出口代理（可选）：写在与本文件同目录的 .env 里即可，compose 用 ${} 取过来。

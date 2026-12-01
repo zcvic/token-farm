@@ -15,7 +15,8 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import config, db, iputil, keysvc, platforms, upstreamsvc
 from ..platforms import settings as platform_settings
-from ..services import metrics, modelcatalog, modelmap, modelpolicy, requestctx, wbforward
+from ..services import (metrics, modelcatalog, modelmap, modelpolicy, requestctx,
+                        upstreamtimeout, wbforward)
 from ..config import _env_int
 from ..routers.security import get_config as get_security_config
 
@@ -1882,7 +1883,7 @@ async def tools_search(request: Request):
     up_headers = _upstream_headers(upstream)
     started = time.time()
     try:
-        async with config.http_client(config.UPSTREAM_TIMEOUT, connect=5) as client:
+        async with config.http_client(upstreamtimeout.read_timeout_seconds(), connect=5) as client:
             resp = await client.post(url, json=body, headers=up_headers)
         latency = int((time.time() - started) * 1000)
         try:

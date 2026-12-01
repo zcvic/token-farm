@@ -1972,6 +1972,10 @@ _INT_RANGES: dict[str, tuple[int, int, str]] = {
     'degrade_threshold': (1, 100, '次'),
     'idle_weight_max': (0, 1000, ''),
     'max_body_mb': (1, 256, 'MB'),
+    # 上游首帧等待上限（issue #505）：聊天 SSE 从发出到拿到腾讯响应头的最长时间。
+    # 上游默认 120 秒；长上下文首帧常在 110–130 秒，卡在 120 会随机 502。
+    # 区间与前端输入框保持一致（30–600）。
+    'header_timeout_seconds': (30, 600, '秒'),
     # 大请求策略（上游补丁 0044/0045）：0 = 关闭；上限 16 MiB，足够覆盖超大上下文，
     # 又不至于让误填的 10 位数把比较逻辑带偏。与前端 POOL_FIELDS 的 max 保持一致。
     'large_request_bytes': (0, 16777216, '字节'),
