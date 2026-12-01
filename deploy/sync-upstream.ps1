@@ -54,7 +54,7 @@ if ($LASTEXITCODE -ne 0) { Stop-WithError "$root 不是 git 仓库" }
 $traeRefRemote = if ($env:TF_TRAE_REF_REMOTE) { $env:TF_TRAE_REF_REMOTE } else { 'trae-ref' }
 $traeRefRepo = if ($env:TF_TRAE_REF_REPO) { $env:TF_TRAE_REF_REPO } else { 'https://github.com/shuishuipingan/trae2api-hub.git' }
 $traeRefBranch = if ($env:TF_TRAE_REF_BRANCH) { $env:TF_TRAE_REF_BRANCH } else { 'main' }
-$traeRefLock = Join-Path $root 'docs\reference\trae-ref.txt'
+$refsJson = Join-Path $root 'docs\reference\refs.json'
 # 只关心这几类文件：协议事实（端点 / 请求头 / 签名 / 设备指纹）、模型目录、
 # 定价、变更日志。参考仓库其余部分是它自己的看板与任务编排，与本仓库无关。
 $traeRefPaths = @(
@@ -102,27 +102,26 @@ $headSha = ((Invoke-Git rev-parse $traeRef) -join '').Trim()
 $headShort = $headSha.Substring(0, [Math]::Min(12, $headSha.Length))
 
 $baseSha = ''
-if (Test-Path $traeRefLock) {
-    $line = Get-Content $traeRefLock -Encoding utf8 |
-    Where-Object { $_ -notmatch '^\s*(#|$)' } | Select-Object -First 1
-    if ($line) { $baseSha = $line.Trim() }
+if (Test-Path $refsJson) {
+    $refs = Get-Content $refsJson -Raw -Encoding utf8 | ConvertFrom-Json
+    $traeSource = $refs.sources.PSObject.Properties['trae']
+    if ($traeSource -and $traeSource.Value.checked) { $baseSha = [string]$traeSource.Value.checked }
 }
 $baseShort = if ($baseSha) { $baseSha.Substring(0, [Math]::Min(12, $baseSha.Length)) } else { '' }
 
 if ($Mark) {
-    $content = @(
-        '# 已人工核对过的 trae2api-hub 提交 —— 本仓库 Trae 适配层的协议事实来源。'
-        '# 推进时机：跑过 -Refs 看过 diff，确认本仓库不受影响（或已跟着改完）之后。'
-        '# 记录方式：sync-upstream 的 --refs --mark（Windows 用 -Refs -Mark）'
-        $headSha
-    ) -join "`n"
-    [System.IO.File]::WriteAllText($traeRefLock, $content + "`n", (New-Object System.Text.UTF8Encoding($false)))
-    Write-Ok "基线已记为 $headShort"
+    if (-not (Test-Path $refsJson)) { Stop-WithError '找不到 docs\reference\refs.json' }
+    # 只推进 checked：anchor 只在真正取到内容时由 dev\refs_status.py 推进。
+    $raw = [System.IO.File]::ReadAllText($refsJson)
+    $pattern = '("trae"\s*:\s*\{[\s\S]*?"checked"\s*:\s*")[^"]*(")'
+    $newRaw = $raw -replace $pattern, ('${1}' + $headSha + '${2}')
+    [System.IO.File]::WriteAllText($refsJson, $newRaw, (New-Object System.Text.UTF8Encoding($false)))
+    Write-Ok "基线已记为 $headShort（refs.json 的 sources.trae.checked）"
     exit 0
 }
 
 if (-not $baseSha) {
-    Write-Warn '还没有基线（docs\reference\trae-ref.txt 缺失或只有注释）'
+    Write-Warn '还没有基线（docs\reference\refs.json 缺失或 sources.trae.checked 为空）'
     Write-Info '参考仓库最近 15 条提交：'
     Invoke-Git log --oneline -15 $traeRef | ForEach-Object { Write-Host $_ }
     Write-Host ''

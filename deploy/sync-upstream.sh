@@ -61,7 +61,7 @@ git rev-parse --git-dir >/dev/null 2>&1 || die "$ROOT 不是 git 仓库"
 TRAE_REF_REMOTE="${TF_TRAE_REF_REMOTE:-trae-ref}"
 TRAE_REF_REPO="${TF_TRAE_REF_REPO:-https://github.com/shuishuipingan/trae2api-hub.git}"
 TRAE_REF_BRANCH="${TF_TRAE_REF_BRANCH:-main}"
-TRAE_REF_LOCK="${ROOT}/docs/reference/trae-ref.txt"
+REFS_JSON="${ROOT}/docs/reference/refs.json"
 # 只关心这几类文件：协议事实（端点 / 请求头 / 签名 / 设备指纹）、模型目录、
 # 定价、变更日志。参考仓库其余部分是它自己的看板与任务编排，改多少都与本仓库无关。
 TRAE_REF_PATHS=(
@@ -96,24 +96,32 @@ refs_report() {
   head_short="$(printf '%s' "$head_sha" | cut -c1-12)"
 
   base_sha=""
-  if [ -f "$TRAE_REF_LOCK" ]; then
-    base_sha="$(grep -vE '^[[:space:]]*(#|$)' "$TRAE_REF_LOCK" | head -1 | tr -d '[:space:]')"
+  if [ -f "$REFS_JSON" ]; then
+    # 基线 = refs.json 里 sources.trae.checked（最后一次核对过的 HEAD）。
+    base_sha="$(awk '
+      /"trae"[[:space:]]*:[[:space:]]*\{/ { inblock=1 }
+      inblock && /"checked"[[:space:]]*:/ {
+        sub(/.*"checked"[[:space:]]*:[[:space:]]*"/, ""); sub(/".*/, ""); print; exit
+      }' "$REFS_JSON")"
   fi
   base_short="$(printf '%s' "$base_sha" | cut -c1-12)"
 
   if [ "$MARK_REF" -eq 1 ]; then
-    {
-      printf '# 已人工核对过的 trae2api-hub 提交 —— 本仓库 Trae 适配层的协议事实来源。\n'
-      printf '# 推进时机：跑过 --refs 看过 diff，确认本仓库不受影响（或已跟着改完）之后。\n'
-      printf '# 记录方式：sync-upstream 的 --refs --mark（Windows 用 -Refs -Mark）\n'
-      printf '%s\n' "$head_sha"
-    } > "$TRAE_REF_LOCK"
-    ok "基线已记为 ${head_short}"
+    [ -f "$REFS_JSON" ] || die "找不到 docs/reference/refs.json"
+    # 只推进 checked：anchor 只在真正取到内容时由 dev/refs_status.py 推进。
+    awk -v new="$head_sha" '
+      /"trae"[[:space:]]*:[[:space:]]*\{/ { inblock=1 }
+      inblock && /"checked"[[:space:]]*:/ && !done {
+        sub(/"checked"[[:space:]]*:[[:space:]]*"[^"]*"/, "\"checked\": \"" new "\"")
+        done=1
+      }
+      { print }' "$REFS_JSON" > "$REFS_JSON.tmp" && mv "$REFS_JSON.tmp" "$REFS_JSON"
+    ok "基线已记为 ${head_short}（refs.json 的 sources.trae.checked）"
     return 0
   fi
 
   if [ -z "$base_sha" ]; then
-    warn "还没有基线（docs/reference/trae-ref.txt 缺失或只有注释）。"
+    warn "还没有基线（docs/reference/refs.json 缺失或 sources.trae.checked 为空）。"
     info "参考仓库最近 15 条提交："
     git --no-pager log --oneline -15 "$ref" || true
     echo

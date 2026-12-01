@@ -1,125 +1,99 @@
-# 已人工核对过的 MiniMax Code 协议事实 —— 本仓库 MiniMax 适配层的参考
+# MiniMax Code 协议事实 —— 本仓库 MiniMax 适配层的参考
 #
-# 参考包：@magpie-community/opencode-minimax-auth@0.2.9 （MIT）
-#         2026-12-01 已核对到 0.2.11（0.2.10 刷新结果保留、0.2.11 按账号保留
-#         模型列表；差异见文末同步段）。
-# 形态：不是 fork，也没有共享历史；**不是源码副本**，仓库里没有 vendor 目录。
-#       OAuth / 签名 / 对话形状都在 server/platforms/minimax/ 里按参考实现
+# 形态：OAuth / 签名 / 对话形状都在 server/platforms/minimax/ 里按参考实现
 #       重写（httpx + 标准库，不新增依赖）；参考包的 OpenCode 插件形态与
 #       运行时一律不引入。
-#
-# 记录方式：一次同步写一段；未核对的版本号不要提前写进来（与
-# docs/reference/trae-ref.txt、docs/reference/qoder-ref.txt、docs/reference/loomy-ref.txt 同一约定）。
-#
-# 升级流程：核对新版本包的协议文件 → 在本仓库对应文件里重写 → 跑
-# server/tests/test_platform_minimax_adapter.py → 更新本文件的版本号与差异。
-#
-# ---- 2026-11 首次接入（0.2.9）
-#
-#      已取（按能力，不是逐行移植）：
-#        · OAuth 设备码：
-#          POST {account}/oauth2/device/code
-#            client_id=mcode-public、scope=agent.default、
-#            audience=agent-backend、PKCE S256；
-#          POST {account}/oauth2/token
-#            grant_type=urn:ietf:params:oauth:grant-type:device_code；
-#          刷新 grant_type=refresh_token。refresh token 是**一次性**的：
-#          换发后旧的立即作废，必须**先落盘再使用**。
-#          → server/platforms/minimax/client.py + store.py + adapter._token_for
-#        · 双区站点：cn = account.minimax.cn / agent.minimax.cn /
-#          agent.minimaxi.com（fallback agent.minimax.cn）/ www.minimaxi.com；
-#          global = account.minimax.io / agent.minimax.io / platform.minimax.io。
-#          → constants.SITES
-#        · 对话：POST {llm}/mavis/api/v1/llm/v1/messages，Anthropic Messages
-#          形状；头 Authorization: Bearer、x-api-key: sk-xxx、
-#          User-Agent: MiniMaxAgent、X-Mavis-Agent-Id: main、
-#          X-Mavis-Timezone-Offset、X-Mavis-Session-Id、
-#          anthropic-version: 2023-06-01、accept-encoding: identity。
-#          必须要求不压缩，否则上游按 gzip 成员缓冲，首字等到结束。
-#          → client.chat_headers / open_chat；请求 / 响应 / SSE 双向翻译在
-#            translate.py。
-#        · 模型目录：GET {llm}/mavis/api/v1/models?region=cn&buildEnv=prod
-#          → providers[providerId=minimax].config.models（可带 / 不带 Bearer）。
-#          → catalog.parse_models
-#        · 账号接口签名：yy + x-signature，SIGN_SECRET 见 constants。
-#          yy = md5(encodeURIComponent(path+query) + "_" + bodyJson(或 "{}")
-#                   + md5(str(now_ms)) + "ooui")；
-#          x-signature = md5(ts + secret + body)，GET 不含 body。
-#          query 固定带 device_platform=mcode、biz_id=3、app_id=3001、
-#          version_code=22201、unix、timezone_offset、sys_language、lang、
-#          device_id=0、os_name、browser_name=mcode、user_id、client=mcode。
-#          → client.signed_request
-#        · 身份 / 会员：GET {agent}/v1/api/user/info；
-#          POST /matrix/api/v1/user/get_user_extra_info、
-#          POST /matrix/api/v1/commerce/get_membership_info。
-#        · 签到：GET /minimax-cloud/api/v1/signin/status、
-#          POST /minimax-cloud/api/v1/signin/claim，
-#          query device_platform=web、is_desktop=1、desktop_version=0.6.12。
-#        · 积分明细：GET /minimax-cloud/api/v1/credit/details
-#          （page_number / page_size / include_expired）。
-#          条目：credit_type（1 / 2 为积分池，其余忽略）、granted_amount /
-#          remaining_amount（**带千分位的字符串**）、expire_at_ms（毫秒）。
-#          → adapter._ledger 归一成 {'amount', 'expire_at', 'label'}，
-#          amount 是剩余、expire_at 是 epoch 秒（与前端契约一致）。
-#          内部契约写错不会报错，只会让界面「积分有效期」整列静默变空。
-#        · 套餐窗口：GET {platform}/backend/account/token_plan/remains_percent，
-#          回退 GET {platform}/v1/api/openplatform/coding_plan/remains，
-#          需要 X-Group-Id。→ client.plan_quota / parse_plan
-#        · 模型快照：MiniMax-M3.1-Flash-Preview、MiniMax-M3
-#          （1048576 / 524288，text/image/video）、MiniMax-M2.7、
-#          MiniMax-M2.7-highspeed（200000 / 128000，text）。
-#
-#      有意不跟：
-#        · 不引入 OpenCode 插件、它的本地文件布局与自动更新逻辑。
-#        · 不接管 MiniMax 官方 CLI 的本地登录态（没有「从本机导入」）。
-#        · 不把参考包的嵌套重试 / 状态机搬过来；选号、冷却、重试在
-#          adapter.py，按 token-farm 的口径实现。
-#
-# ---- 2026-11-20 国际站补两处漏项（0.2.9 里已有，本仓库此前没落）----
-#   · 国际站跨站 307：agent.minimax.io 在 Akamai 后面，中国大陆出口的请求
-#     会被 307 到 agent.minimaxi.com（X-From: ak），国内站拒绝国际站 token。
+# 来源 / 锚点 / 测试见 docs/reference/refs.json 的 `sources.minimax`。
+
+# 协议事实（已落地）
+#   · OAuth 设备码：
+#     POST {account}/oauth2/device/code
+#       client_id=mcode-public、scope=agent.default、audience=agent-backend、
+#       PKCE S256；
+#     POST {account}/oauth2/token
+#       grant_type=urn:ietf:params:oauth:grant-type:device_code；
+#     刷新 grant_type=refresh_token。refresh token 是**一次性**的：换发后旧的立即
+#     作废，必须**先落盘再使用**。
+#     → server/platforms/minimax/client.py + store.py + adapter._token_for
+#   · 双区站点：cn = account.minimax.cn / agent.minimax.cn / agent.minimaxi.com
+#     （fallback agent.minimax.cn）/ www.minimaxi.com；
+#     global = account.minimax.io / agent.minimax.io / platform.minimax.io。
+#     → constants.SITES
+#   · 对话：POST {llm}/mavis/api/v1/llm/v1/messages，Anthropic Messages 形状；
+#     头 Authorization: Bearer、x-api-key: sk-xxx、User-Agent: MiniMaxAgent、
+#     X-Mavis-Agent-Id: main、X-Mavis-Timezone-Offset、X-Mavis-Session-Id、
+#     anthropic-version: 2023-06-01、accept-encoding: identity。必须要求不压缩，
+#     否则上游按 gzip 成员缓冲，首字等到结束。
+#     → client.chat_headers / open_chat；请求 / 响应 / SSE 双向翻译在 translate.py。
+#   · 模型目录：GET {llm}/mavis/api/v1/models?region=cn&buildEnv=prod
+#     → providers[providerId=minimax].config.models（可带 / 不带 Bearer）。
+#     → catalog.parse_models
+#   · 账号接口签名：yy + x-signature，SIGN_SECRET 见 constants。
+#     yy = md5(encodeURIComponent(path+query) + "_" + bodyJson(或 "{}")
+#              + md5(str(now_ms)) + "ooui")；
+#     x-signature = md5(ts + secret + body)，GET 不含 body。
+#     query 固定带 device_platform=mcode、biz_id=3、app_id=3001、
+#     version_code=22201、unix、timezone_offset、sys_language、lang、
+#     device_id=0、os_name、browser_name=mcode、user_id、client=mcode。
+#     → client.signed_request
+#   · 身份 / 会员：GET {agent}/v1/api/user/info；
+#     POST /matrix/api/v1/user/get_user_extra_info、
+#     POST /matrix/api/v1/commerce/get_membership_info。
+#   · 签到：GET /minimax-cloud/api/v1/signin/status、
+#     POST /minimax-cloud/api/v1/signin/claim，
+#     query device_platform=web、is_desktop=1、desktop_version=0.6.12。
+#   · 积分明细：GET /minimax-cloud/api/v1/credit/details
+#     （page_number / page_size / include_expired）。
+#     条目：credit_type（1 / 2 为积分池，其余忽略）、granted_amount /
+#     remaining_amount（**带千分位的字符串**）、expire_at_ms（毫秒）。
+#     → adapter._ledger 归一成 {'amount', 'expire_at', 'label'}，amount 是剩余、
+#     expire_at 是 epoch 秒（与前端契约一致）。内部契约写错不会报错，只会让界面
+#     「积分有效期」整列静默变空。
+#   · 套餐窗口：GET {platform}/backend/account/token_plan/remains_percent，
+#     回退 GET {platform}/v1/api/openplatform/coding_plan/remains，
+#     需要 X-Group-Id。→ client.plan_quota / parse_plan
+#   · 模型快照：MiniMax-M3.1-Flash-Preview、MiniMax-M3
+#     （1048576 / 524288，text/image/video）、MiniMax-M2.7、
+#     MiniMax-M2.7-highspeed（200000 / 128000，text）。
+#   · 国际站跨站 307：agent.minimax.io 在 Akamai 后面，中国大陆出口的请求会被
+#     307 到 agent.minimaxi.com（X-From: ak），国内站拒绝国际站 token。
 #     httpx 默认不跟重定向，表现为 HTTP 307 / 400；跟了会把国内站的
-#     "invalid access token" 误判成登录失效。现在 client._guard_redirect
-#     认出跨站 Location，报 cross_site_redirect，并提示给账号绑境外代理；
-#     不消耗 refresh token。OAuth / 账号 / 模型 / 对话 / 套餐 / 签到同一口径。
+#     "invalid access token" 误判成登录失效。现在 client._guard_redirect 认出
+#     跨站 Location，报 cross_site_redirect，并提示给账号绑境外代理；不消耗 refresh
+#     token。OAuth / 账号 / 模型 / 对话 / 套餐 / 签到同一口径。
 #   · 国际站会员接口 404：/matrix/api/v1/user/get_user_extra_info 与
 #     /matrix/api/v1/commerce/get_membership_info 都回 404（上游 #666）。
-#     此时套餐是「未知」，不是 Free：fetch_membership 返回 {}，
-#     用量页把 entitlement 留空，不记 membership 错误。
-#
-# ---- 2026-12-01 同步（0.2.9 → 0.2.11）----
-#      基线：@magpie-community/opencode-minimax-auth@0.2.11（2026-11-28）。
-#      0.2.10（2026-11-26）与 0.2.11（2026-11-28）逐文件 diff 后：
-#
-#      取用（0.2.10）：一次性 refresh token 的「落盘失败」路径
-#        · 旧实现：刷新成功后 `await save()`，把返回值当「存好了」；`KEEP_RENEWED_MS`
-#          只有 60s。若落盘失败（Windows 上文件被别的进程占住），60 秒后不再记
-#          这次换发结果，下一次续期又拿**磁盘上那个已被上游作废的 refresh** 去换，
-#          MiniMax 回 invalid_grant 把账号登出。
-#        · 新实现：换发结果按「花掉的那个 refresh」保留 30 天，`save()` 失败也
-#          照样保留（`forgetOld()` 只按时间清理）；`latest()` 顺着链取最新一组。
-#        · 本仓等价落点：`adapter._token_for` 在调 `store.patch_account` 之前先把
-#          新 token 放进 `self._refreshed[uid]`，落盘成功才清；落盘失败**不再**
-#          抛 `store_error` 把账号判负，而是保留内存副本继续用，并把
-#          `lastRefreshError` 写成「保存失败」提示。`_drop_token` 同步清这份副本。
-#          → server/platforms/minimax/adapter.py（`_token_for` / `_drop_token` /
-#            `__init__._refreshed`）
-#          → 回归：test_platform_minimax_adapter.py
-#            `test_store_failure_keeps_rotated_token_in_memory`
-#
-#      不取（0.2.11）：按账号保留模型列表
-#        · 0.2.11 只改 `opencode2.mjs`：某账号目录读取失败（工作区配置回 503）时，
-#          保留**该账号**上次读到的列表，而不是回退到内置列表（plugins#1642）。
-#          这是 OpenCode 插件侧的目录回退策略；本仓目录是服务端按 realm 缓存 +
-#          在线/快照，没有「插件内置列表」这一层，无对等落点。
-#
-#      结论：0.2.10 的落盘失败语义已取（本仓此前用 `store_error` 直接判负，是
-#      真实缺口）；0.2.11 不取。锚点推进到 0.2.11。
-#
-# ---- 同类实现（阅读用，不引入代码）----
+#     此时套餐是「未知」，不是 Free：fetch_membership 返回 {}，用量页把 entitlement
+#     留空，不记 membership 错误。
+#   · 一次性 refresh token 的「落盘失败」路径：旧实现刷新成功后 `await save()`，
+#     把返回值当「存好了」；`KEEP_RENEWED_MS` 只有 60s。若落盘失败（Windows 上文件
+#     被别的进程占住），60 秒后不再记这次换发结果，下一次续期又拿**磁盘上那个已被
+#     上游作废的 refresh** 去换，MiniMax 回 invalid_grant 把账号登出。
+#     新实现：换发结果按「花掉的那个 refresh」保留 30 天，`save()` 失败也照样保留
+#     （`forgetOld()` 只按时间清理）；`latest()` 顺着链取最新一组。
+#     本仓等价落点：`adapter._token_for` 在调 `store.patch_account` 之前先把新 token
+#     放进 `self._refreshed[uid]`，落盘成功才清；落盘失败**不再**抛 `store_error`
+#     把账号判负，而是保留内存副本继续用，并把 `lastRefreshError` 写成「保存失败」
+#     提示。`_drop_token` 同步清这份副本。
+#     → server/platforms/minimax/adapter.py（`_token_for` / `_drop_token` /
+#       `__init__._refreshed`）
+#     → 回归：test_platform_minimax_adapter.py
+#       `test_store_failure_keeps_rotated_token_in_memory`
+
+# 有意偏离
+#   · 不引入 OpenCode 插件、它的本地文件布局与自动更新逻辑。
+#   · 不接管 MiniMax 官方 CLI 的本地登录态（没有「从本机导入」）。
+#   · 不把参考包的嵌套重试 / 状态机搬过来；选号、冷却、重试在 adapter.py，
+#     按 token-farm 的口径实现。
+#   · 按账号保留模型列表（0.2.11 只改 `opencode2.mjs`）：某账号目录读取失败
+#     （工作区配置回 503）时保留**该账号**上次读到的列表，而不是回退到内置列表。
+#     这是 OpenCode 插件侧的目录回退策略；本仓目录是服务端按 realm 缓存 +
+#     在线/快照，没有「插件内置列表」这一层，无对等落点。
+
+# 同类实现（阅读用，不引入代码）
 #   · MiniMax-AI/minimax-code（MIT，官方 CLI）：`mcode login --region global`；
 #     登录态在 ~/.minimax/auth/{buildEnv}/{region}/{clientId}/auth.json。
-#   · magpie-community/plugins packages/minimax：本仓库的主参考源（0.2.9）。
+#   · magpie-community/plugins packages/minimax：本仓库的主参考源。
 #   · yetone/magpie internal/provider/minimax_checkin.go：Go 版签到，
 #     timezone_id=Asia/Shanghai + x-signature。
 #   · borncode-app/dsh-borncode（原 dsh-minimax-kit）：读 ~/.minimax/auth、

@@ -1,102 +1,76 @@
-# 已人工核对过的 Kilo 协议事实 —— 本仓库 Kilo 适配层的参考
+# Kilo 协议事实 —— 本仓库 Kilo 适配层的参考
 #
-# 仓库：https://github.com/Kilo-Org/kilocode （Apache-2.0）
-#       参考范围：`packages/kilo-gateway` 的 `api/constants.ts`、`auth/device.ts`、
+# 参考范围：`packages/kilo-gateway` 的 `api/constants.ts`、`auth/device.ts`、
 #       `api/profile.ts`、`api/balance.ts`、`headers.ts`。
-# 形态：**官方客户端**，不是第三方 2api 项目；本仓库不 fork、不共享历史，
-#       也不复制运行时。设备码登录 / 资料 / 余额 / 模型目录 / 对话都在
+# 形态：**官方客户端**，不是第三方 2api 项目；本仓库不复制运行时。
+#       设备码登录 / 资料 / 余额 / 模型目录 / 对话都在
 #       server/platforms/kilo/ 里按协议事实重写（httpx + 标准库，不新增依赖）；
 #       官方客户端的 VS Code / CLI 形态、遥测与自动更新一律不引入。
-#
-# 记录方式：一次同步写一段；未核对的提交号不要提前写进来（与
-# docs/reference/trae-ref.txt、docs/reference/qoder-ref.txt、docs/reference/loomy-ref.txt 同一约定）。
-#
-# 升级流程：看官方仓 packages/kilo-gateway 的 diff → 在本仓库对应文件里重写 →
-# 跑 server/tests/test_platform_kilo_adapter.py → 更新本文件的锚点与差异说明。
-#
-# ---- 2026-11 首次接入
-#      基线：首次接入时官方仓 HEAD（具体提交号待补）。
-#
-#      已取（按能力，不是逐行移植）：
-#        · 两套域名，职责不同：
-#            - `api.kilo.ai` —— 账号侧：设备授权码、资料、余额、默认模型；
-#            - `ai-gateway.kilo.ai/api/v1` —— 模型侧：对话 + 目录，OpenRouter
-#              schema 的 OpenAI 兼容层。
-#          → constants.API_BASE / GATEWAY_BASE
-#        · 设备授权码：
-#            POST {api}/api/device-auth/codes  → {code, user_code,
-#                 verificationUrl, expiresIn}
-#            GET  {api}/api/device-auth/codes/{code}
-#                 202 = 等待、403 = 拒绝、410 = 过期、200 = 通过 + {token}
-#          ⚠️ 轮询用响应里的 **`code`**，不是 `device_code`：实测拿 `device_code`
-#          去轮询会直接 410。两个字段都在响应里，别拿错。
-#          → client.start_device(_sync) / poll_device(_sync)、login.py
-#        · 凭证是设备码换来的**一年期 API token**（`TOKEN_EXPIRATION_MS`），
-#          没有 refresh token：过期只能重新登录。`refresh_account` 因此是
-#          「读一次资料 + 余额」，不是续期；401 只标失效，不尝试换 token。
-#          → adapter.refresh_account / store.expiredAt 按一年期推算
-#        · 对话头：`Authorization: Bearer <token>`，外加两个客户端标记
-#          `User-Agent: opencode-kilo-provider` 与
-#          `X-KILOCODE-EDITORNAME: Kilo CLI`——上游按它们识别「官方客户端」。
-#          → client._headers
-#        · 余额：GET {api}/api/profile/balance → `{balance: number}`，单位是
-#          **美元**（不是积分）。可选 `x-kilocode-organizationid`。
-#          拿不到余额返回 None（不抛），用量页只记一条 errors。
-#          → client.parse_balance / fetch_balance、adapter.credits(unit='usd')
-#        · 资料：GET {api}/api/profile → user{email,name} + organizations /
-#          selectedOrganizationId / hasPersonalAccount。选中的组织不在列表里
-#          时不认（避免把请求打到无权访问的组织）。
-#          → client.parse_profile / fetch_profile
-#        · 模型目录：GET {gateway}/models 免鉴权可读（OpenRouter schema，
-#          `pricing` 是按 token 的字符串价，只用来判断免费与否）。
-#          → client.parse_models + catalog
-#        · 离线兜底只放 `kilo-auto/free` / `balanced` / `efficient`：付费模型
-#          的可用性取决于账号余额，不在兜底里猜。
-#
-#      有意不跟：
-#        · 不采用 `deanxv/kilo2api` 的 cookie 抓取方案（其源码不公开，已不作
-#          参考源）；只走官方 device-auth。
-#        · 不引入官方客户端的遥测、自动更新与 VS Code 扩展宿主。
-#        · 不实现签到：上游没有签到入口（`supports_checkin=False`）。
-#
-# ---- 2026-11 第二批（基线 bfdec5496 → 取 2 项）
-#      只看 `packages/kilo-gateway`；官方仓其余目录（VS Code 扩展、CLI、遥测）
-#      一律不看。
-#      已取：
-#        · d7496501c6 网关地址可覆盖（落点 server/platforms/kilo/constants.py
-#          的 resolve_gateway_base / DEFAULT_GATEWAY_BASE）：`KILO_AI_GATEWAY_URL`
-#          优先，只配了 legacy 的 `KILO_API_URL` 时走
-#          `${KILO_API_URL}/api/gateway/v1`（该 API 会改写到 AI 网关的
-#          `/api/v1`），都没配才是官方默认 `https://ai-gateway.kilo.ai/api/v1`。
-#          末尾斜杠统一剥掉。自建 / 代理网关因此不用改代码。
-#        · cf41438e82 推理档位（落点 catalog.reasoning_efforts + client.parse_models
-#          的 `efforts` + adapter._public_model 透出 + 测试台下拉）：上游用
-#          `opencode.reasoning_options` 描述档位。`[]`（推理常开）→ 单档
-#          `high`；只有 toggle → `none` / `high`；有 effort 档位 → 去重后的
-#          档位列表，带 toggle 且没有 `none` 时补一档。认不出的条目（如
-#          `budget_tokens`）**逐条丢弃**，不让整份清单失效。档位取值限定在上游
-#          schema 的 `none/minimal/low/medium/high/xhigh/max`。
-#      有意不跟：
-#        · cf41438e82 的 legacy `variants`：它的语义是「变体名 → 参数覆盖」
-#          （如 `thinking` 变体塞 `reasoning: {effort}`），与「档位列表」不是
-#          一回事；本仓只需要给客户端一个可选档位集合，不引入变体机制。
-#        · cf41438e82 的 Anthropic 额外 `verbosity`、`toggle → instant/thinking`
-#          命名与 `legacyVariants` 的整表展开：本仓对外用 OpenAI 的档位名，
-#          客户端（OpenCode 系）认的是 `reasoning_effort` 字符串。
-#        · 官方仓的 auto-routing worker、计费与遥测：本仓无池级调度与计费面。
-#      锚点提交：bfdec54969
-#      上一次基线：首次接入（具体号待补）
-#
-# ---- 实测记录（2026-11）
+# 来源 / 锚点 / 测试见 docs/reference/refs.json 的 `sources.kilo`。
+
+# 协议事实（已落地）
+#   · 两套域名，职责不同：
+#       - `api.kilo.ai` —— 账号侧：设备授权码、资料、余额、默认模型；
+#       - `ai-gateway.kilo.ai/api/v1` —— 模型侧：对话 + 目录，OpenRouter schema
+#         的 OpenAI 兼容层。
+#     → constants.API_BASE / GATEWAY_BASE
+#   · 设备授权码：
+#       POST {api}/api/device-auth/codes  → {code, user_code, verificationUrl,
+#            expiresIn}
+#       GET  {api}/api/device-auth/codes/{code}
+#            202 = 等待、403 = 拒绝、410 = 过期、200 = 通过 + {token}
+#     ⚠️ 轮询用响应里的 **`code`**，不是 `device_code`：实测拿 `device_code` 去轮询
+#     会直接 410。两个字段都在响应里，别拿错。
+#     → client.start_device(_sync) / poll_device(_sync)、login.py
+#   · 凭证是设备码换来的**一年期 API token**（`TOKEN_EXPIRATION_MS`），没有 refresh
+#     token：过期只能重新登录。`refresh_account` 因此是「读一次资料 + 余额」，不是
+#     续期；401 只标失效，不尝试换 token。
+#     → adapter.refresh_account / store.expiredAt 按一年期推算
+#   · 对话头：`Authorization: Bearer <token>`，外加两个客户端标记
+#     `User-Agent: opencode-kilo-provider` 与
+#     `X-KILOCODE-EDITORNAME: Kilo CLI`——上游按它们识别「官方客户端」。
+#     → client._headers
+#   · 余额：GET {api}/api/profile/balance → `{balance: number}`，单位是**美元**
+#     （不是积分）。可选 `x-kilocode-organizationid`。拿不到余额返回 None（不抛），
+#     用量页只记一条 errors。
+#     → client.parse_balance / fetch_balance、adapter.credits(unit='usd')
+#   · 资料：GET {api}/api/profile → user{email,name} + organizations /
+#     selectedOrganizationId / hasPersonalAccount。选中的组织不在列表里时不认
+#     （避免把请求打到无权访问的组织）。
+#     → client.parse_profile / fetch_profile
+#   · 模型目录：GET {gateway}/models 免鉴权可读（OpenRouter schema，`pricing` 是按
+#     token 的字符串价，只用来判断免费与否）。
+#     → client.parse_models + catalog
+#   · 离线兜底只放 `kilo-auto/free` / `balanced` / `efficient`：付费模型的可用性
+#     取决于账号余额，不在兜底里猜。
+#   · 网关地址可覆盖（落点 server/platforms/kilo/constants.py 的
+#     resolve_gateway_base / DEFAULT_GATEWAY_BASE）：`KILO_AI_GATEWAY_URL` 优先，只配了
+#     legacy 的 `KILO_API_URL` 时走 `${KILO_API_URL}/api/gateway/v1`（该 API 会改写到
+#     AI 网关的 `/api/v1`），都没配才是官方默认 `https://ai-gateway.kilo.ai/api/v1`。
+#     末尾斜杠统一剥掉。自建 / 代理网关因此不用改代码。
+#   · 推理档位（落点 catalog.reasoning_efforts + client.parse_models 的 `efforts` +
+#     adapter._public_model 透出 + 测试台下拉）：上游用
+#     `opencode.reasoning_options` 描述档位。`[]`（推理常开）→ 单档 `high`；只有
+#     toggle → `none` / `high`；有 effort 档位 → 去重后的档位列表，带 toggle 且没有
+#     `none` 时补一档。认不出的条目（如 `budget_tokens`）**逐条丢弃**，不让整份
+#     清单失效。档位取值限定在上游 schema 的
+#     `none/minimal/low/medium/high/xhigh/max`。
+
+# 有意偏离
+#   · 不采用 `deanxv/kilo2api` 的 cookie 抓取方案（其源码不公开，已不作参考源）；
+#     只走官方 device-auth。
+#   · 不引入官方客户端的遥测、自动更新与 VS Code 扩展宿主。
+#   · 不实现签到：上游没有签到入口（`supports_checkin=False`）。
+#   · legacy `variants`：它的语义是「变体名 → 参数覆盖」（如 `thinking` 变体塞
+#     `reasoning: {effort}`），与「档位列表」不是一回事；本仓只需要给客户端一个可选
+#     档位集合，不引入变体机制。
+#   · Anthropic 额外 `verbosity`、`toggle → instant/thinking` 命名与 `legacyVariants`
+#     的整表展开：本仓对外用 OpenAI 的档位名，客户端（OpenCode 系）认的是
+#     `reasoning_effort` 字符串。
+#   · 官方仓的 auto-routing worker、计费与遥测：本仓无池级调度与计费面。
+
+# 实测记录（2026-11）
 #   · GET  https://ai-gateway.kilo.ai/api/v1/models      → 200（OpenRouter schema）
 #   · GET  https://api.kilo.ai/api/profile（无效 token） → 401
 #   · POST https://api.kilo.ai/api/device-auth/codes     → 200
 #         {code, user_code, device_code, verificationUrl, expiresIn: 599}
-#
-# ---- 2026-12-01 同步（0 取）----
-#      当前 HEAD 286c1cc596（2026-11-30）较锚点 bfdec54969 有新增提交，但
-#      `packages/kilo-gateway` 零改动，新增集中在 JetBrains 模型选择器、CI /
-#      docs 与其它包；本仓 kilo 适配层无对应面，0 取。
-#      另核对上一轮 `e7ab222e` 起的 gateway 改动：只有 release 版本号，与
-#      401/403 的 `InvalidTokenError` 区分——本仓已把 401/403 归为
-#      `invalid_account` 并换号，语义等价。锚点不动。

@@ -1,318 +1,257 @@
 # AutoClaw（智谱 / Z.ai）协议事实 —— 本仓库 AutoClaw 适配层的参考
 #
-# 仓库：https://github.com/VVVVVILK/AutoClawProxyAPI （MIT）
-#       锚点 87bd0995b473f48438da365e74ff59ddb27f9c98（2026-11-27 核对）
-#       核对范围：README、internal/protocol/constants.go（双区基址 / 签名 /
-#       客户端常量 / 业务码）、auth.go（国内短信 + 国际 OAuth）、models.go
-#       （模型目录）、account_ops.go（刷新 / 钱包 / 签到 / 登录活跃）、
-#       chat.go（对话与 SSE 入口）、errors.go（错误分级）。
-# 仓库：https://github.com/hubo1989/opencode-autoclaw-auth （MIT）
-#       锚点 db2ad8984c7628d714be7ee10d6ef85c598482a4（2026-11-27 核对）
-#       核对范围：README、index.mjs 的登录 / 刷新 / 签到 / 任务 / 钱包 / 模型段。
-# 仓库：https://github.com/hj01857655/AutoClaw2api （**无 LICENSE**，只读事实）
-#       锚点 dba59b0dd34c623904908f3a68c17d4d41a9434a（2026-11-27 核对）
-#       核对范围：README、docs/dual-domain-protocol.md（国内 2.x / 国际 1.x
-#       的方言差异、chat 路径与请求体约束、双域路由）。
-# 仓库：https://github.com/ZFXing-lite/autoclaw2api （**无 LICENSE**，只读事实）
-#       锚点 15802ecd08b81197688452caed2f6a43a38c6a95（2026-11-27 核对）
-#       核对范围：README、internal/upstream/headers.go（签名头 / 沙箱 relay /
-#       基址）、internal/upstream/client.go（短信 / 刷新 / 积分 / 沙箱）。
-# 仓库：https://github.com/JustCnc/autoclaw2api （**无 LICENSE**，只读事实）
-#       锚点 8c4458332a1fbedb15b75a00822f633f3cf2f30c（2026-11-27 核对）
-#       核对范围：README（2.x 桌面端接管 / 账单回填 / 登录奖励 / 每日任务）。
-# 仓库：https://github.com/apmengzi/autoclaw-switch （MIT）
-#       锚点 1980f6e29474add6b870e9576c36fed705bf7cda（2026-11-27 核对）
-#       核对范围：README 的 2.x 契约、国内 / 国际双线与「国内没有签到」的实测结论。
+# 参考仓（都只作**协议事实来源**，本仓库没有 vendor 任何源码，也没有共享历史）：
+#
+#   · VVVVVILK/AutoClawProxyAPI （MIT；**仓库已 404**，
+#     协议事实以官方桌面端 v2.6.0 为准）
+#   · hubo1989/opencode-autoclaw-auth （MIT；登录 / 刷新 /
+#     签到 / 任务 / 钱包 / 模型段）
+#   · hj01857655/AutoClaw2api （**无 LICENSE**，只读事实；双域
+#     路由与请求体约束）
+#   · ZFXing-lite/autoclaw2api （**无 LICENSE**，只读事实；签名头 /
+#     沙箱 relay / 基址）
+#   · JustCnc/autoclaw2api （**无 LICENSE**，只读事实；2.x 桌面端
+#     接管 / 账单回填 / 登录奖励 / 每日任务）
+#   · apmengzi/autoclaw-switch （MIT；国内 / 国际双线与「国内没有
+#     签到」的实测结论）
 #
 # **首要事实源：官方桌面端 AutoClaw v2.6.0**
-#       D:\Users\1222\AppData\Local\Programs\AutoClaw2\resources\app\dist\main.cjs
-#       2026-11-30 逐段提取 + 真实上游复验。以下结论以它为准，与上面社区仓冲突时
-#       以官方为准（冲突处已在正文标注「已收敛」）：
-#         · 国内账号面 / 推理面同为 autoglm-acceleration-api.zhipuai.cn；
-#         · 登录路径 /userapi/v1/agent-login（**无尾斜杠**），带斜杠会被 307；
-#           body 里 device_id 不能为空、code 必须是 JSON 数字（否则 400001）；
-#         · X-Version 2.6.0、X-Channel official；
-#         · 身份网关不发 X-Client-Type / X-Trace-Id；
-#         · chat 路径不带 /v1；
-#         · 签到改为 /asset-operation/api/v1/checkin/{card,claim}；
-#         · 邀请码 / 裂变 / 兑换码端点（见第 10、10b 节）。
+#   D:\Users\1222\AppData\Local\Programs\AutoClaw2\resources\app\dist\main.cjs
+#   2026-11-30 逐段提取 + 真实上游复验。以下结论以它为准，与社区仓冲突时以官方为准。
 #
-# 形态：不是 fork，也没有共享历史；**不是源码副本**，仓库里没有 vendor 目录。
-#       账号 / 登录 / 目录 / 积分 / 签到 / 对话都准备在
-#       server/platforms/autoclaw/ 里按协议事实重写（httpx + 标准库，不新增
-#       依赖）；参考仓的 HTTP 服务、沙箱 relay、WebSocket、代理池与面板一律不引入。
-#
-# 状态：**已接入（第一版）**。`server/platforms/autoclaw/` 已有
-#       `constants.py` / `protocol.py` / `catalog.py` / `store.py` / `client.py` /
-#       `login.py` / `adapter.py`，并已注册到网关（`autoclawcn/` / `autoclawcom/`，
-#       旧式 `autoclaw/` 兼容）。本文件记录事实、分歧与取舍。2026-11-30 已用官方
-#       2.6.0 客户端对齐登录路径 / 域名 / 版本 / 渠道 / 签到卡 / 邀请码，并在真实
-#       上游复验了 `agent-send-code`（`code:0`）与 `agent-login`（返回业务信封）。
-#
-# 记录方式：一次同步写一段；未核对的提交号不要提前写进来（与
-# docs/reference/trae-ref.txt、docs/reference/qoder-ref.txt、docs/reference/loomy-ref.txt 同一约定）。
-#
-# ---- 2026-11 首次调研（只读源码与 README，未联网实测）
-#
-#      1. 双区是两套互相独立的账号宇宙
-#         · 国内：+86 手机号 + 短信验证码；国际：Google / z.ai 网页 OAuth。
-#         · 凭证不通用：国内 token 打国际 chat 域 401，反之亦然；按 token 的
-#           JWT `source_id`（`agent` 开头 = 国内短信号）或账号记录的 realm 选域。
-#         · 国内又分「账号面」和「推理面」两个域名，不能混用。
-#
-#      2. 基址（已按官方 2.6.0 桌面端 main.cjs + 真实上游复验收敛）
-#         · CN 账号面 / 登录 / 刷新 / 任务 / 钱包 / 签到 / 邀请码 / 模型目录：
-#             https://autoglm-acceleration-api.zhipuai.cn   ← 实测唯一可用主域
-#         · CN 推理面（managed gateway）：
-#             https://autoglm-acceleration-api.zhipuai.cn
-#         · CN 回退：https://autoglm-api.zhipuai.cn（老账号 / 旧链路；实测
-#             `agent-send-code` 在这里回 630101 频控，不是主域）
-#         · 国际（账号面与推理面同一域名）：
-#             https://autoglm-api.autoglm.ai
-#         → 三个值都要能在平台设置里覆盖；不要按「国内只有一个域名」写死。
-#
-#      3. 客户端签名（账号面与对话共用）
-#         · X-Auth-Appid: 100003
-#         · X-Auth-TimeStamp: 秒级 Unix 时间戳
-#         · X-Auth-Sign: md5("100003&<ts>&38d2391985e2369a5fb8227d8e6cd5e5")
-#         · X-Product: autoclaw
-#         · X-Version / UA：1.18.x（国际 1.x）或 2.6.0（国内 2.x，官方现行）
-#         · X-Tm: mac / win / linux；写成 "linux" 而不是 "linux-x64" 可能 403
-#         · X-Channel: official（官方 2.6.0；旧值 AutoClaw26 / AutoClaw4 上游仍收）
-#         · X-Lang: zh-CN
-#         · X-Client-Type / X-Trace-Id: 官方**只**在模型网关发；身份网关不发。
-#         · Origin / Referer: http://localhost:18432（OAuth 回环白名单端口）
-#         → 签名算法已多源一致；除签名外的头属于「客户端指纹」，随版本变。
-#
-#      4. 国内短信登录
-#         · POST {CN_ACCOUNT}/userapi/v1/agent-send-code
-#             body {phone, source_id:"autoclaw", device_id}
-#             → 返回的 device_id 必须与下一步复用
-#         · POST {CN_ACCOUNT}/userapi/v1/agent-login    ← 末尾**不能**带斜杠
-#             body {phone, code:<JSON 数字>, source_id, device_id}
-#             → data.access_token / refresh_token / expires_in
-#         · **带尾斜杠会被网关 307 重定向到无尾斜杠版本，响应体为空**；httpx
-#           默认不跟随重定向，读到的就是空 body → 「上游返回不是 JSON 对象」。
-#           这是本项目登录失败的根因（2026-11 实测复现）。
-#         · 手机号只认中国大陆 11 位；验证码必须是 6 位纯数字（上游要求数字类型）。
-#         → 适配器契约对应 login_start / login_send_code / login_submit_code。
-#
-#      5. 国际 OAuth（z.ai / Google）
-#         · POST {GLOBAL}/userapi/overseasv1/oauth-captcha-config
-#             → 阿里云滑块配置（enabled / region / prefix / scene_id）
-#         · POST {GLOBAL}/userapi/overseasv1/{zai|google}-oauth-url
-#             body {source_id, device_id, navigate_uri, ali_captcha_verify_param}
-#             → data.oauth_url（兼容 url / login_url / auth_url / verify_url）
-#         · 回调固定为 http://localhost:<官方白名单端口>/auth/callback-<vendor>
-#             端口池：18432 / 19654 / 19723 / 53699（部分实现另有 46952）
-#         · POST {GLOBAL}/userapi/overseasv1/{zai|google}-oauth-login
-#             body {source_id, device_id, code, state, navigate_uri}
-#             → tokens
-#         → 滑块是纯服务端做不了的部分：参考实现都在本机起临时 HTTP 服务内嵌
-#           AliyunCaptcha SDK，或降级成「打开授权页 + 粘回调 URL」。
-#
-#      6. 刷新
-#         · POST {host}/userapi/v1/refresh
-#             body {source_id, device_id, refresh_token}
-#         · 业务码 400002 时回落 POST {host}/userapi/v1/agent-refresh
-#         · 400000 时 hubo 会换下一个 host 再试，全部 host 都 400000 才判失效；
-#           刷新流程不要直接套用对话的「400000 = 会话死」分级。
-#         · refresh token 一次一换：必须先落盘新的再发请求；旧值再用会被判失效。
-#         · host 顺序：国内号 [CN_ACCOUNT, GLOBAL]，国际号 [GLOBAL, CN_ACCOUNT]。
-#         · 与 AutoClaw 桌面端共用 refresh token 会互踢，适配器不要回写桌面端。
-#         → 账号记录必须持久化 device_id；JWT 里也带 device_id claim，可兜底。
-#
-#      7. 模型目录
-#         · GET {host}/autoclaw-proxy/proxy/autoclaw-model-config
-#         · 响应兼容顶层 models 与 data.models；字段：
-#             id / name / tooltip / contextWindow / maxTokens / reasoning /
-#             input[]（含 image 才算多模态）/ creditConsumptionLevel
-#         · 每个区域用自己的账号与 host 拉；没有账号时目录应为空，不要回退成
-#           「另一个区域的目录」——那会让用户以为模型可用。
-#         · 国内 2.x 的实时目录（官方 2.6.0 远端快照，2026-11-30 刷新）：
-#           zai_auto / zai_auto-fast / zai_glm-x-preview（GLM-5.4）/
-#           zaicoding_glm-5.3 / zai_glm-5.3-flash / zai_glm-5.3-flashx-legal；
-#           国际另有 glm-5-turbo 与 tdpsk_deepseek-*。模型上下线以实时目录为
-#           准，不写死；`zai_glm-5.3-flash` 现在是目录里的正常条目（也是官方
-#           自动评审用的内置模型），遇到 406 不要先怀疑模型名。
-#
-#      8. 对话
-#         · 国际：POST {GLOBAL}/autoclaw-proxy/proxy/autoclaw/v1/chat/completions
-#         · 国内：POST {CN_INFERENCE}/autoclaw-proxy/proxy/autoclaw[/v1]/chat/completions
-#             （`/v1/` 两版都出现过；国内 2.x 默认不带）
-#         · OpenAI 兼容（SSE / 非流式）；模型放在 X-Request-Model 头，部分版本
-#           也要求 body.model 保留带前缀的目录名。
-#         · 2.x 国内契约与 1.x 国际契约不是一套：请求体里的 max_tokens 取
-#           16..8192 的小正整数会被上游预校验拦截（406 空体；不传或 >=10000
-#           放行，官方自动评审那次就发 10000），本仓库按 2.x 契约不发这几个
-#           字段；禁发 X-Harness-Type。**硬性指纹**：首条 system 消息的内容必须
-#           以 "You are AutoClaw. Answer the user directly and concisely"（56
-#           字符，2026-12 实测；少一个字符就 406）开头，否则无论模型 / 头 / 体
-#           都回 406；用户自己的 system 可以原样紧跟其后（实测 200）。
-#         · 官方 2.6.0 managed_model_gateway 的对话头（main.cjs headersForService
-#           + resolveAuthorization）：签名头 X-Version / X-Tm(win|mac) /
-#           X-Product / X-Auth-Appid / X-Auth-TimeStamp /
-#           X-Auth-Sign=md5("<appid>&<ts>&<key>") / X-Lang / X-Channel，然后
-#           **删掉** Authorization / x-authorization，只放 X-Authorization；
-#           再补 X-Trace-Id = X-Request-Id = physicalRequestId（同一个 UUID）、
-#           X-Request-Model、X-Client-Type: pc、x_trace_id: autoclaw-desktop、
-#           X-Session-Id（带连字符的 UUID；官方工作区 session 就是 UUID）、
-#           run 作用域才有的 X-Query-Id / X-Return-Billing。
-#           官方对话头**没有** X-Device-Id / X-Harness-Type；实测官方还会带
-#           X-Agent-Id: main（不是 406 必要条件，本仓库 2.x 不发）。
-#         · 流式默认补 stream_options.include_usage=true，否则拿不到 usage。
-#         → 适配器不改写用户给的 system / messages；国内 2.x 的例外是追加网关
-#           要求的身份 system 消息（见「有意不跟」）。
-#
-#      9. 积分 / 账单
-#         · GET {host}/agent-assetmgr/api/v2/wallets?biz_app_id=autoclaw
-#             → data.total_balance（兼容 wallets[] 分钱包）
-#         · GET {host}/agent-assetmgr/api/v1/wallet-instances?wallet_type=all&wallet_scope=all
-#             → 按用途分类的余额（daily / reward / subscription / …）
-#         · GET {host}/agent-assetmgr/api/v1/ledgers_std
-#             → 逐条账单，可按模型 + token + 时间窗匹配单请求实扣
-#         · GET {host}/agent-assetmgr/api/v1/points/expiring
-#             → 临期积分
-#         → 积分是纯积分制，没有「总额度上限」；对话消耗以账单为准，不要估算。
-#
-#     10. 签到 / 任务 / 奖励（官方 2.6.0 已改签到卡）
-#         · GET  {host}/asset-operation/api/v1/checkin/card
-#             → 今日签到卡；data.{biz_date, card_visible, claim_status,
-#               total_claimable_amount, claimed_amount, daily{title,amount,streak},
-#               events[], claimed_items[]}；请求带 X-Request-ID（uuid）
-#         · POST {host}/asset-operation/api/v1/checkin/claim
-#             body {"client_request_id": uuid}；带 X-Request-ID
-#             → 幂等键：同 id 重放上次结果；data.{result, claimed_amount, items[]}
-#             uuid 必须是**带连字符**的标准形式（官方 schema f.string().uuid()），
-#             32 位裸 hex 不是合法 UUID。result 只认 success / partial_success。
-#             业务码：650301 无可领 / 650302 处理中 / 650303 身份不可用 /
-#                     650304 今日已领。后两个按成功语义处理。
-#         · 【老版本回退】POST {host}/autoclaw-proxy/proxy/autoclaw-task-complete
-#             body {"task_id":"daily_signin"}；服务端幂等，already_completed=true
-#         · 【老版本回退】GET  {host}/autoclaw-proxy/proxy/autoclaw-task-list
-#         · POST {host}/userapi/v1/user-info
-#             → 客户端启动那次「登录」会触发登录奖励入账（JustCnc 实测，如 +4000）
-#         · 兑换码：POST {host}/agent-assetmgr/api/v1/autoglm-codes/redeem
-#             body {biz_app_id:"autoclaw", code}（官方不带 source_id）
-#         → 官方 2.6.0 用签到卡；daily_signin 只给老账号回退。
-#
-#     10b. 邀请码 / 裂变（官方 2.6.0，已实测）
-#         · GET  {host}/agent-assetmgr/api/v1/fission-v2/online-activity-info
-#             ?business=autoclaw
-#             → {code:0, data:{activities:[{activity_id:"autoclaw_fission",
-#               enabled, starts_at, ends_at, status, placements:[...],
-#               bind_inviter_reward_amount, bind_invitee_reward_amount,
-#               bind_inviter_reward_limit}]}}；**不需要登录**
-#         · POST {host}/agent-assetmgr/api/v1/fission-v2/bind
-#             body {activity_id:"autoclaw_fission", business:"autoclaw",
-#                   invite_code, source_id:"autoclaw", device_id}
-#             → code===0 才算绑定成功；其余业务码是拒绝（码无效 / 已绑 / 结束）
-#         · GET  {host}/autoclaw-proxy/proxy/autoclaw-promotion-config
-#             → **不是**邀请入口。需要真 token（无 token 401 Invalid token），
-#               且不含 invite_fission。别混用。
-#         · POST {host}/agentdr/v1/assistant/conf-get        ← 邀请入口在这里
-#             body {source_id:"autoclaw", device_id, key:"client_common_config",
-#                   app:"zwork"}；**不需要登录**（签名头即可，实测 code:0）
-#             → data.value 是 **JSON 字符串**，解析后取
-#               settings_page.value.credits.invite_fission.url（模板）
-#         · 模板占位符（官方 renderUrlTemplate 全替换后再 window.open）：
-#             {{activity_id}} {{name}} {{channel}} {{version}} {{os}}
-#             {{userId}} {{token}} {{tokenType}} {{lang}}
-#           **{{token}} 是本人 access token** → 这条链接是「打开我的邀请页」，
-#           不是可转发的分享链接。取不到 {{userId}} 时官方返回 null（不可用）。
-#         · 上游**没有**「查看自己邀请码」的读接口，能分享的只有上面这条链接。
-#
-#     11. 错误分级
-#         · 410000 未登录、400000 登录过期 → 401，账号禁用 / 需重登
-#         · 402 或 810000（单模型免费额度耗尽）→ 402；810000 应只冷却
-#           「账号 + 模型」，不要冻整号
-#         · 429 → 短冷却，按 Retry-After
-#         · 5xx / 超时 → transient，可换号；不要因为链路错误冻号
-#         · WAF 表现不统一：{"message":"forbidden"} 前缀、406、以及把
-#           DANGEROUS_ACTIVITY_BLOCKED 当正常正文返回（HTTP 200 / stop）
-#         · 406 的上游响应体通常是空的，且**不代表模型 id 不存在**。2026-12 实测
-#           的触发条件：
-#           ① max_tokens 取 16..8192 的小正整数（不传或 >=10000 放行）；
-#           ② **首条 system 消息**的内容没有以 "You are AutoClaw. Answer the
-#              user directly and concisely"（56 字符）开头——少一个字符都 406；
-#              用户自己的 system 紧跟在身份句之后则 200；身份句放在 user
-#              role 或放到用户 system 后面都 406；
-#           ③ X-Harness-Type: zcode（403 / 406，禁发）；④ 其它请求形态风控。
-#           本仓库对 ①② 的处理：① 按 2.x 契约不发 max_tokens 族；② 只在最前面
-#           **追加**一条身份 system，用户的 system / messages 原样保留（不改写、
-#           不删除，见「有意不跟」）。
-#         · 官方 2.6.0 的 managed gateway 错误映射只有 402 与 403 的
-#           serviceCode（810000/810001/410004/820002..820005，其中 820003 =
-#           model_request_headers_invalid），**没有 406 分支**——406 是给非官方
-#           客户端形态的预校验拒绝。
-#         · 406 当前分级：client / 406 / bad_request，不冷却账号、不自动换号。
-#
-# ---- 必须先实测的分歧（未验证，不要写死进代码）
-#      · CN chat 路径带不带 /v1：**已收敛** —— 官方 2.6.0 不带
-#        （/autoclaw-proxy/proxy/autoclaw/chat/completions），带 /v1 只作回退。
-#      · CN 是否还有签到：**已收敛** —— 官方改用
-#        /asset-operation/api/v1/checkin/{card,claim} 签到卡；
-#        daily_signin 只给老账号回退，两处都读不到才回「本区没有签到」。
-#      · 模型名放 X-Request-Model 还是 body.model：**已收敛** —— 官方 2.6.0
-#        两处都写（同是目录 id），实测不会因多余字段报错；适配器也两处都写。
-#      · 鉴权头：VVVVVILK 同时发 Authorization 与 X-Authorization；
-#        hj / apmengzi 说 2.x 只认 X-Authorization（标准头 401）。
-#      · 客户端版本：1.18.x 与 2.x 的请求体、头、凭证加密都不是一套。
-#        第一版应固定一个版本矩阵，不要混用两个参考源的常量。
-#        （国内固定 2.6.0、渠道 official；国际 1.18.1。）
-#      · 国内 2.x 的 max_completion_tokens / store / reasoning_effort 与
-#        「禁发 max_tokens 族」互相矛盾：**已收敛一半**——官方 2.6.0 自动评审
-#        对 managed gateway 发 {model, stream:false, temperature:0,
-#        max_tokens:10000}，说明 max_tokens >= 10000 是放行的，被拦的是 16..8192
-#        的小值（2026-12 实测复验）。本仓库仍按 2.x 契约不发该族（不注入、
-#        不改写），保持「不猜上游」。
-#        max_completion_tokens / store / reasoning_effort 未复验，维持现状。
-#
-# ---- 有意不跟
-#     · 不改写 / 不删除用户给的 system prompt（例如 VVVVVILK 的
-#       ReplaceForeignIdentities 那类替换）。唯一例外是网关硬性指纹：首条
-#       system 必须以官方身份句开头，所以我们在最前面**追加**一条
-#       "You are AutoClaw. Answer the user directly and concisely."，用户自己
-#       的 system 原样排在后面。这不是猜上游，是 2026-12 在本机实测的准入条件。
-#     · 不做 force-model / suggested_model 静默改写：客户端要 A 回来 B 无法解释。
-#     · 不引入沙箱 relay、WebSocket 上线、/api/electron/agent/send 事件流：
-#       需要先唤醒云设备，和本仓库「服务器直连」的形态冲突；只在直连端点
-#       全部不可用时再评估。
-#     · 不解密 / 不回写桌面端凭证（2.x 是 DPAPI + AES-GCM）；不做「从本机导入」，
-#       也不和桌面端共用 refresh token。
-#     · 不做自动注册、批量注册、隐蔽浏览器、接码、绕过滑块或风控。
-#     · 不引入参考仓的代理池 / mihomo / 面板 / SQLite 状态机；选号与冷却走
-#       本仓库统一的 SWRR + 会话亲和 + 平台设置。
-#
-# ---- 同类实现（阅读用，不引入代码）
-#     · aimod-cc/Agent2API（AGPL-3.0）：支持的平台多、面板完整，但许可证与
-#       体量都不适合作为源码参考，只用于行为对照。
-#     · zhuweiyou/codearts2api（无 LICENSE）：经 dsh-providers-hub 装载
-#       AutoClaw 渠道，可用于对照渠道前缀与模型目录。
-#     · hirotomasato/autoclawpi（自定义 masantoid 许可）：国际单区、
-#       OAuth + 签到 + 100M 领取，可对照端点命名。
-#     · Zhengyuuuui/autoclaw2api（无 LICENSE）：双区模型清单与 cn/global
-#       前缀可参考，但模型统一走 CN 沙箱 relay，不适合服务器直连。
-#     · eequaled/GLMproxy（MIT）：只有模型目录与 Anthropic 别名映射，
-#       没有账号池 / 登录，可用于对照模型 id 与 credit 档位。
-#     · RisingInsight/startport（MIT）internal/provider/autoclaw.go：Go 原生
-#       适配器，记录上游 2026-09 起的几道闸（X-Harness-Type 禁发、system 身份
-#       白名单、max_tokens 小值 406、X-Tm 不发 linux）。它的 system 规范化是
-#       「改写用户请求」，本仓库不跟（见上）；但 406 的成因清单与它一致。
-#
-# ---- 升级流程
-#     clone 参考仓 → 看 internal/protocol（VVVVVILK）或 index.mjs（hubo）的
-#     diff → 先更新本文件的「必须先实测」结论 → 再改
-#     server/platforms/autoclaw/ → 跑
-#     server/tests/test_platform_autoclaw_adapter.py → 回写锚点与差异说明。
-#
-# ---- 2026-12-01 同步（0 取）----
-#      逐仓核对，六个仓全部无新提交：
-#        · VVVVVILK/AutoClawProxyAPI：仓库已 **404**（删除或转私有）。
-#          协议事实以本文件记录的官方桌面端 v2.6.0 为准，不回退依赖该仓。
-#        · hubo1989/opencode-autoclaw-auth   db2ad8984c = 锚点
-#        · hj01857655/AutoClaw2api           dba59b0dd3 = 锚点
-#        · ZFXing-lite/autoclaw2api          15802ecd08 = 锚点
-#        · JustCnc/autoclaw2api              8c4458332a = 锚点
-#        · apmengzi/autoclaw-switch          1980f6e294 = 锚点
-#      结论：0 取，锚点全部不动。
+# 形态：账号 / 登录 / 目录 / 积分 / 签到 / 对话都在 server/platforms/autoclaw/ 里按
+#       协议事实重写（httpx + 标准库，不新增依赖）；参考仓的 HTTP 服务、沙箱 relay、
+#       WebSocket、代理池与面板一律不引入。
+# 来源 / 锚点 / 测试见 docs/reference/refs.json 的 `sources["autoclaw/*"]`。
+
+# 1. 双区是两套互相独立的账号宇宙
+#   · 国内：+86 手机号 + 短信验证码；国际：Google / z.ai 网页 OAuth。
+#   · 凭证不通用：国内 token 打国际 chat 域 401，反之亦然；按 token 的 JWT
+#     `source_id`（`agent` 开头 = 国内短信号）或账号记录的 realm 选域。
+#   · 国内又分「账号面」和「推理面」两个域名，不能混用。
+
+# 2. 基址（按官方 2.6.0 桌面端 main.cjs + 真实上游复验收敛）
+#   · CN 账号面 / 登录 / 刷新 / 任务 / 钱包 / 签到 / 邀请码 / 模型目录：
+#       https://autoglm-acceleration-api.zhipuai.cn   ← 实测唯一可用主域
+#   · CN 推理面（managed gateway）：
+#       https://autoglm-acceleration-api.zhipuai.cn
+#   · CN 回退：https://autoglm-api.zhipuai.cn（老账号 / 旧链路；实测
+#     `agent-send-code` 在这里回 630101 频控，不是主域）
+#   · 国际（账号面与推理面同一域名）：
+#       https://autoglm-api.autoglm.ai
+#   · 三个值都要能在平台设置里覆盖；不要按「国内只有一个域名」写死。
+
+# 3. 客户端签名（账号面与对话共用）
+#   · X-Auth-Appid: 100003
+#   · X-Auth-TimeStamp: 秒级 Unix 时间戳
+#   · X-Auth-Sign: md5("100003&<ts>&38d2391985e2369a5fb8227d8e6cd5e5")
+#   · X-Product: autoclaw
+#   · X-Version / UA：1.18.x（国际 1.x）或 2.6.0（国内 2.x，官方现行）
+#   · X-Tm: mac / win / linux；写成 "linux" 而不是 "linux-x64" 可能 403
+#   · X-Channel: official（官方 2.6.0；旧值 AutoClaw26 / AutoClaw4 上游仍收）
+#   · X-Lang: zh-CN
+#   · X-Client-Type / X-Trace-Id: 官方**只**在模型网关发；身份网关不发。
+#   · Origin / Referer: http://localhost:18432（OAuth 回环白名单端口）
+#   · 签名算法已多源一致；除签名外的头属于「客户端指纹」，随版本变。
+
+# 4. 国内短信登录
+#   · POST {CN_ACCOUNT}/userapi/v1/agent-send-code
+#     body {phone, source_id:"autoclaw", device_id}
+#     → 返回的 device_id 必须与下一步复用
+#   · POST {CN_ACCOUNT}/userapi/v1/agent-login    ← 末尾**不能**带斜杠
+#     body {phone, code:<JSON 数字>, source_id, device_id}
+#     → data.access_token / refresh_token / expires_in
+#   · **带尾斜杠会被网关 307 重定向到无尾斜杠版本，响应体为空**；httpx 默认不跟随
+#     重定向，读到的就是空 body → 「上游返回不是 JSON 对象」。这是本项目登录失败的
+#     根因（2026-11 实测复现）。
+#   · 手机号只认中国大陆 11 位；验证码必须是 6 位纯数字（上游要求数字类型）。
+#     → 适配器契约对应 login_start / login_send_code / login_submit_code。
+
+# 5. 国际 OAuth（z.ai / Google）
+#   · POST {GLOBAL}/userapi/overseasv1/oauth-captcha-config
+#     → 阿里云滑块配置（enabled / region / prefix / scene_id）
+#   · POST {GLOBAL}/userapi/overseasv1/{zai|google}-oauth-url
+#     body {source_id, device_id, navigate_uri, ali_captcha_verify_param}
+#     → data.oauth_url（兼容 url / login_url / auth_url / verify_url）
+#   · 回调固定为 http://localhost:<官方白名单端口>/auth/callback-<vendor>
+#     端口池：18432 / 19654 / 19723 / 53699（部分实现另有 46952）
+#   · POST {GLOBAL}/userapi/overseasv1/{zai|google}-oauth-login
+#     body {source_id, device_id, code, state, navigate_uri}
+#     → tokens
+#   · 滑块是纯服务端做不了的部分：参考实现都在本机起临时 HTTP 服务内嵌 AliyunCaptcha
+#     SDK，或降级成「打开授权页 + 粘回调 URL」。
+
+# 6. 刷新
+#   · POST {host}/userapi/v1/refresh
+#     body {source_id, device_id, refresh_token}
+#   · 业务码 400002 时回落 POST {host}/userapi/v1/agent-refresh
+#   · 400000 时 hubo 会换下一个 host 再试，全部 host 都 400000 才判失效；刷新流程不要
+#     直接套用对话的「400000 = 会话死」分级。
+#   · refresh token 一次一换：必须先落盘新的再发请求；旧值再用会被判失效。
+#   · host 顺序：国内号 [CN_ACCOUNT, GLOBAL]，国际号 [GLOBAL, CN_ACCOUNT]。
+#   · 与 AutoClaw 桌面端共用 refresh token 会互踢，适配器不要回写桌面端。
+#     → 账号记录必须持久化 device_id；JWT 里也带 device_id claim，可兜底。
+
+# 7. 模型目录
+#   · GET {host}/autoclaw-proxy/proxy/autoclaw-model-config
+#   · 响应兼容顶层 models 与 data.models；字段：
+#       id / name / tooltip / contextWindow / maxTokens / reasoning /
+#       input[]（含 image 才算多模态）/ creditConsumptionLevel
+#   · 每个区域用自己的账号与 host 拉；没有账号时目录应为空，不要回退成「另一个区域的
+#     目录」——那会让用户以为模型可用。
+#   · 国内 2.x 的实时目录（官方 2.6.0 远端快照，2026-11-30 刷新）：
+#       zai_auto / zai_auto-fast / zai_glm-x-preview（GLM-5.4）/ zaicoding_glm-5.3 /
+#       zai_glm-5.3-flash / zai_glm-5.3-flashx-legal；
+#     国际另有 glm-5-turbo 与 tdpsk_deepseek-*。模型上下线以实时目录为准，不写死；
+#     `zai_glm-5.3-flash` 现在是目录里的正常条目（也是官方自动评审用的内置模型），遇到
+#     406 不要先怀疑模型名。
+
+# 8. 对话
+#   · 国际：POST {GLOBAL}/autoclaw-proxy/proxy/autoclaw/v1/chat/completions
+#   · 国内：POST {CN_INFERENCE}/autoclaw-proxy/proxy/autoclaw[/v1]/chat/completions
+#     （`/v1/` 两版都出现过；国内 2.x 默认不带，官方 2.6.0 不带，带 /v1 只作回退）
+#   · OpenAI 兼容（SSE / 非流式）；模型放在 X-Request-Model 头，部分版本也要求
+#     body.model 保留带前缀的目录名。
+#   · 2.x 国内契约与 1.x 国际契约不是一套：请求体里的 max_tokens 取 16..8192 的小正
+#     整数会被上游预校验拦截（406 空体；不传或 >=10000 放行，官方自动评审那次就发
+#     10000），本仓库按 2.x 契约不发这几个字段；禁发 X-Harness-Type。
+#     **硬性指纹**：首条 system 消息的内容必须以
+#     "You are AutoClaw. Answer the user directly and concisely"（56 字符，2026-12
+#     实测；少一个字符就 406）开头，否则无论模型 / 头 / 体都回 406；用户自己的 system
+#     可以原样紧跟其后（实测 200）。
+#   · 官方 2.6.0 managed_model_gateway 的对话头（main.cjs headersForService +
+#     resolveAuthorization）：签名头 X-Version / X-Tm(win|mac) / X-Product /
+#     X-Auth-Appid / X-Auth-TimeStamp / X-Auth-Sign=md5("<appid>&<ts>&<key>") /
+#     X-Lang / X-Channel，然后**删掉** Authorization / x-authorization，只放
+#     X-Authorization；再补 X-Trace-Id = X-Request-Id = physicalRequestId（同一个
+#     UUID）、X-Request-Model、X-Client-Type: pc、x_trace_id: autoclaw-desktop、
+#     X-Session-Id（带连字符的 UUID；官方工作区 session 就是 UUID）、run 作用域才有的
+#     X-Query-Id / X-Return-Billing。官方对话头**没有** X-Device-Id /
+#     X-Harness-Type；实测官方还会带 X-Agent-Id: main（不是 406 必要条件，本仓库
+#     2.x 不发）。
+#   · 流式默认补 stream_options.include_usage=true，否则拿不到 usage。
+#   · 模型名放 X-Request-Model 还是 body.model：官方 2.6.0 两处都写（同是目录 id），
+#     实测不会因多余字段报错；适配器也两处都写。
+#   · 鉴权头：VVVVVILK 同时发 Authorization 与 X-Authorization；hj / apmengzi 说 2.x
+#     只认 X-Authorization（标准头 401）。本仓两处都发。
+#   · 客户端版本：1.18.x 与 2.x 的请求体、头、凭证加密都不是一套。本仓固定一个版本
+#     矩阵，不混用两个参考源的常量（国内固定 2.6.0、渠道 official；国际 1.18.1）。
+#   · 国内 2.x 的 max_completion_tokens / store / reasoning_effort 与「禁发 max_tokens
+#     族」互相矛盾：官方 2.6.0 自动评审对 managed gateway 发
+#     {model, stream:false, temperature:0, max_tokens:10000}，说明 max_tokens >= 10000
+#     是放行的，被拦的是 16..8192 的小值（2026-12 实测复验）。本仓仍按 2.x 契约不发
+#     该族（不注入、不改写），保持「不猜上游」。max_completion_tokens / store /
+#     reasoning_effort 未复验，维持现状。
+#     → 适配器不改写用户给的 system / messages；国内 2.x 的例外是追加网关要求的身份
+#       system 消息（见「有意不跟」）。
+
+# 9. 积分 / 账单
+#   · GET {host}/agent-assetmgr/api/v2/wallets?biz_app_id=autoclaw
+#     → data.total_balance（兼容 wallets[] 分钱包）
+#   · GET {host}/agent-assetmgr/api/v1/wallet-instances?wallet_type=all&wallet_scope=all
+#     → 按用途分类的余额（daily / reward / subscription / …）
+#   · GET {host}/agent-assetmgr/api/v1/ledgers_std
+#     → 逐条账单，可按模型 + token + 时间窗匹配单请求实扣
+#   · GET {host}/agent-assetmgr/api/v1/points/expiring
+#     → 临期积分
+#   · 积分是纯积分制，没有「总额度上限」；对话消耗以账单为准，不要估算。
+
+# 10. 签到 / 任务 / 奖励（官方 2.6.0 已改签到卡）
+#   · GET  {host}/asset-operation/api/v1/checkin/card
+#     → 今日签到卡；data.{biz_date, card_visible, claim_status,
+#       total_claimable_amount, claimed_amount, daily{title,amount,streak},
+#       events[], claimed_items[]}；请求带 X-Request-ID（uuid）
+#   · POST {host}/asset-operation/api/v1/checkin/claim
+#     body {"client_request_id": uuid}；带 X-Request-ID
+#     → 幂等键：同 id 重放上次结果；data.{result, claimed_amount, items[]}
+#     uuid 必须是**带连字符**的标准形式（官方 schema f.string().uuid()），32 位裸 hex
+#     不是合法 UUID。result 只认 success / partial_success。
+#     业务码：650301 无可领 / 650302 处理中 / 650303 身份不可用 / 650304 今日已领。
+#     后两个按成功语义处理。
+#   · 【老版本回退】POST {host}/autoclaw-proxy/proxy/autoclaw-task-complete
+#     body {"task_id":"daily_signin"}；服务端幂等，already_completed=true
+#   · 【老版本回退】GET  {host}/autoclaw-proxy/proxy/autoclaw-task-list
+#   · POST {host}/userapi/v1/user-info
+#     → 客户端启动那次「登录」会触发登录奖励入账（JustCnc 实测，如 +4000）
+#   · 兑换码：POST {host}/agent-assetmgr/api/v1/autoglm-codes/redeem
+#     body {biz_app_id:"autoclaw", code}（官方不带 source_id）
+#   · 官方 2.6.0 用签到卡；daily_signin 只给老账号回退。
+
+# 10b. 邀请码 / 裂变（官方 2.6.0，已实测）
+#   · GET  {host}/agent-assetmgr/api/v1/fission-v2/online-activity-info
+#     ?business=autoclaw
+#     → {code:0, data:{activities:[{activity_id:"autoclaw_fission", enabled, starts_at,
+#       ends_at, status, placements:[...], bind_inviter_reward_amount,
+#       bind_invitee_reward_amount, bind_inviter_reward_limit}]}}；**不需要登录**
+#   · POST {host}/agent-assetmgr/api/v1/fission-v2/bind
+#     body {activity_id:"autoclaw_fission", business:"autoclaw", invite_code,
+#           source_id:"autoclaw", device_id}
+#     → code===0 才算绑定成功；其余业务码是拒绝（码无效 / 已绑 / 结束）
+#   · GET  {host}/autoclaw-proxy/proxy/autoclaw-promotion-config
+#     → **不是**邀请入口。需要真 token（无 token 401 Invalid token），且不含
+#       invite_fission。别混用。
+#   · POST {host}/agentdr/v1/assistant/conf-get        ← 邀请入口在这里
+#     body {source_id:"autoclaw", device_id, key:"client_common_config", app:"zwork"}；
+#     **不需要登录**（签名头即可，实测 code:0）
+#     → data.value 是 **JSON 字符串**，解析后取
+#       settings_page.value.credits.invite_fission.url（模板）
+#   · 模板占位符（官方 renderUrlTemplate 全替换后再 window.open）：
+#       {{activity_id}} {{name}} {{channel}} {{version}} {{os}} {{userId}} {{token}}
+#       {{tokenType}} {{lang}}
+#     **{{token}} 是本人 access token** → 这条链接是「打开我的邀请页」，不是可转发的
+#     分享链接。取不到 {{userId}} 时官方返回 null（不可用）。
+#   · 上游**没有**「查看自己邀请码」的读接口，能分享的只有上面这条链接。
+
+# 11. 错误分级
+#   · 410000 未登录、400000 登录过期 → 401，账号禁用 / 需重登
+#   · 402 或 810000（单模型免费额度耗尽）→ 402；810000 应只冷却「账号 + 模型」，不要冻
+#     整号
+#   · 429 → 短冷却，按 Retry-After
+#   · 5xx / 超时 → transient，可换号；不要因为链路错误冻号
+#   · WAF 表现不统一：{"message":"forbidden"} 前缀、406、以及把 DANGEROUS_ACTIVITY_BLOCKED
+#     当正常正文返回（HTTP 200 / stop）
+#   · 406 的上游响应体通常是空的，且**不代表模型 id 不存在**。2026-12 实测的触发条件：
+#       ① max_tokens 取 16..8192 的小正整数（不传或 >=10000 放行）；
+#       ② **首条 system 消息**的内容没有以
+#          "You are AutoClaw. Answer the user directly and concisely"（56 字符）开头
+#          ——少一个字符都 406；用户自己的 system 紧跟在身份句之后则 200；身份句放在
+#          user role 或放到用户 system 后面都 406；
+#       ③ X-Harness-Type: zcode（403 / 406，禁发）；④ 其它请求形态风控。
+#     本仓对 ①② 的处理：① 按 2.x 契约不发 max_tokens 族；② 只在最前面**追加**一条身份
+#     system，用户的 system / messages 原样保留（不改写、不删除，见「有意不跟」）。
+#   · 官方 2.6.0 的 managed gateway 错误映射只有 402 与 403 的 serviceCode
+#     （810000/810001/410004/820002..820005，其中 820003 =
+#     model_request_headers_invalid），**没有 406 分支**——406 是给非官方客户端形态的
+#     预校验拒绝。
+#   · 406 当前分级：client / 406 / bad_request，不冷却账号、不自动换号。
+
+# 有意不跟
+#   · 不改写 / 不删除用户给的 system prompt（例如 VVVVVILK 的 ReplaceForeignIdentities
+#     那类替换）。唯一例外是网关硬性指纹：首条 system 必须以官方身份句开头，所以我们在
+#     最前面**追加**一条
+#     "You are AutoClaw. Answer the user directly and concisely."，用户自己的 system
+#     原样排在后面。这不是猜上游，是 2026-12 在本机实测的准入条件。
+#   · 不做 force-model / suggested_model 静默改写：客户端要 A 回来 B 无法解释。
+#   · 不引入沙箱 relay、WebSocket 上线、/api/electron/agent/send 事件流：需要先唤醒云
+#     设备，和本仓库「服务器直连」的形态冲突；只在直连端点全部不可用时再评估。
+#   · 不解密 / 不回写桌面端凭证（2.x 是 DPAPI + AES-GCM）；不做「从本机导入」，也不和
+#     桌面端共用 refresh token。
+#   · 不做自动注册、批量注册、隐蔽浏览器、接码、绕过滑块或风控。
+#   · 不引入参考仓的代理池 / mihomo / 面板 / SQLite 状态机；选号与冷却走本仓库统一的
+#     SWRR + 会话亲和 + 平台设置。
+
+# 同类实现（阅读用，不引入代码）
+#   · aimod-cc/Agent2API（AGPL-3.0）：支持的平台多、面板完整，但许可证与体量都不适合
+#     作为源码参考，只用于行为对照。
+#   · zhuweiyou/codearts2api（无 LICENSE）：经 dsh-providers-hub 装载 AutoClaw 渠道，
+#     可用于对照渠道前缀与模型目录。
+#   · hirotomasato/autoclawpi（自定义 masantoid 许可）：国际单区、OAuth + 签到 + 100M
+#     领取，可对照端点命名。
+#   · Zhengyuuuui/autoclaw2api（无 LICENSE）：双区模型清单与 cn/global 前缀可参考，但模型
+#     统一走 CN 沙箱 relay，不适合服务器直连。
+#   · eequaled/GLMproxy（MIT）：只有模型目录与 Anthropic 别名映射，没有账号池 / 登录，
+#     可用于对照模型 id 与 credit 档位。
+#   · RisingInsight/startport（MIT）internal/provider/autoclaw.go：Go 原生适配器，记录
+#     上游 2026-09 起的几道闸（X-Harness-Type 禁发、system 身份白名单、max_tokens 小值
+#     406、X-Tm 不发 linux）。它的 system 规范化是「改写用户请求」，本仓不跟（见上）；
+#     但 406 的成因清单与它一致。

@@ -1203,7 +1203,8 @@ Cline 的免费档有两处硬约束，都写在 `client.py` 里：`deepseek/` /
 它以只读远端 `trae-ref` 的形式接进来，用 `bash deploy/sync-upstream.sh --refs`
 对照协议事实文件有没有变，人工决定是否跟进。
 
-每次同步到哪个提交、同步了什么、哪些有意不跟，记录在 `docs/reference/trae-ref.txt`。
+每次同步到哪个提交、同步了什么、哪些有意不跟，记录在 `docs/reference/refs.json`
+（`sources.trae`）与 `docs/reference/trae-ref.txt`。
 
 企业版 / SaaS 租户走独立协议，个人版的 `ExchangeToken` / 设备证明刷新不了它们。
 `server/platforms/trae/enterprise.py` 在导入、网页登录收尾、刷新响应落盘与本机

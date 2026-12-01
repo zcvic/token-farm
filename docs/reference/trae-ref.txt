@@ -1,54 +1,31 @@
-# 已人工核对过的 trae2api-hub 提交 —— 本仓库 Trae 适配层的协议事实来源。
-# 推进时机：跑过 -Refs 看过 diff，确认本仓库不受影响（或已跟着改完）之后。
-# 记录方式：sync-upstream 的 --refs --mark（Windows 用 -Refs -Mark）
-#
-# ---- 2026-11 第一批（基线 5ed619f3 → 95c97fab，3 个提交）
-# 只有 trae_client.py / trae_accounts.py 两个协议事实文件有改动；CHANGELOG 是
-# 参考仓自己的发布说明。看板 / 调度 / 记账 / 上下文预算等改动在别的文件里，
-# 属于参考仓自己的运行时，按 docs/upstream-sync.md 不整段移植。
-# 已同步：
-#   · 95c97fab 数据面设备头跟随登录设备：网页登录 / OAuth 落盘的 deviceId、
-#     machineId 优先于按 uid 派生的默认值（server/platforms/trae/client.py）。
-#   · 95c97fab 回调页 Cache-Control: no-store / Referrer-Policy: no-referrer，
-#     并校验 Host / Origin 只来自本机回环、限制同时挂起的登录会话数
+# trae2api-hub —— 本仓库 Trae 适配层的协议事实来源。
+# 参考范围：`trae_client.py` / `trae_accounts.py` 等协议事实文件；看板 / 调度 /
+# 记账 / 上下文预算属于参考仓自己的运行时，不整段移植。
+# 来源 / 锚点 / 测试见 docs/reference/refs.json 的 `sources.trae`。
+
+# 协议事实（已落地）
+#   · 数据面设备头跟随登录设备：网页登录 / OAuth 落盘的 deviceId、machineId
+#     优先于按 uid 派生的默认值（server/platforms/trae/client.py）。
+#   · 回调页 Cache-Control: no-store / Referrer-Policy: no-referrer，并校验
+#     Host / Origin 只来自本机回环、限制同时挂起的登录会话数
 #     （server/platforms/trae/login.py）。
-#   · bad2c318 本机导入的 CLI 临时 token 兜底：读 ~/.trae-cn/trae-jwt-token 与
+#   · 本机导入的 CLI 临时 token 兜底：读 ~/.trae-cn/trae-jwt-token 与
 #     ~/.trae/trae-jwt-token，没有 userId 时按 token 摘要派生合成 uid；同一区域
 #     已有桌面登录态时不使用临时 token（server/platforms/trae/desktop.py）。
 #     桌面 storage.json 的跨平台路径（Windows / macOS / XDG）本地此前已有。
-# 有意不跟：
-#   · bad2c318 的显式 path 导入与扫描页候选行：那是参考仓看板的导入入口，本地用
-#     TRAE_DESKTOP_DIRS / TRAE_USER_HOME 覆盖，暂不加 API 参数与扫描页。
-#   · bad2c318 / 67eefc97 的上下文预算、用量记账、保守调度与看板重构：属于
-#     参考仓自己的单文件看板 / 调度实现，本地运行时不同，不移植。
-#   · 95c97fab 的 login_trace_id 强制回显：本地对未带 trace 的回调保持宽松
-#     （部分抓包显示 CN 可能不回传），带 trace 时仍严格比对。
-#   · 95c97fab 的面板会话 owner 绑定：本地登录接口已限定管理员会话，不再加一层。
-#   · 每号默认并发 8 → 2：本地并发是平台设置里的单账号上限（默认不限），语义不同。
-
-# ---- 2026-11 第二批（基线 95c97fab → 3d2e23e，5 个非 merge 提交）
-# 已同步：
-#   · c724a65（v1.6.1）企业版 / SaaS 账号护栏：企业租户走独立协议，拿个人版
-#     ExchangeToken / 设备证明去刷新只会得到含混的 401/20405。本地按原生风格
-#     重写为 server/platforms/trae/enterprise.py，在四个入口挡下：
+#   · 企业版 / SaaS 账号护栏：企业租户走独立协议，拿个人版 ExchangeToken /
+#     设备证明去刷新只会得到含混的 401/20405。本地按原生风格重写为
+#     server/platforms/trae/enterprise.py，在四个入口挡下：
 #     adapter.import_account（落盘前）、login._finish（用户信息返回后）、
 #     client._token_result（刷新响应写入前）、desktop._account_from_body（本机
 #     导入）；桌面扫描遇到企业登录态只跳过该份，不影响同机个人版账号。
 #     判据只认显式租户元数据（realm=enterprise|saas、scope/loginScope=saas、
 #     非空 saasBootConfig、非空 TenantInfoBase），不根据裸 token 猜、
 #     不递归扫描用户正文。测试：server/tests/test_platform_trae_enterprise.py。
-# 有意不跟：
-#   · a35ab48 / 0873662 / 3d2e23e 的 Qoder CN 第三通道及其网关策略：那是参考仓
-#     把 Qoder 接成另一种上游，与本仓 qoder 平台适配器是两套运行时，不合并。
-#   · 1535821 的 fork 维护同步脚本：本仓已有 deploy/sync-upstream.sh 与
-#     各 ref 文件，重复工具只增加维护面。
-
-# ---- 2026-11 第三批（基线 3d2e23e → e7eef187，6 个非 merge 提交）
-# 已同步（按本仓模块化风格重写，不是 cherry-pick）：
-#   · 683a3385 风控 4015/4019 命中即停轮转：旧实现在风控 403 上无条件
-#     continue，会走完整池并给每个号记 note_error()；4019 映射 BREAKER_RISK
-#     （1800s），一次请求就能把池子冷却 30 分钟。风控是设备 / 出口维度，
-#     换号只会拿到同一个答复。本地落点：
+#   · 风控 4015/4019 命中即停轮转：旧实现在风控 403 上无条件 continue，
+#     会走完整池并给每个号记 note_error()；4019 映射 BREAKER_RISK（1800s），
+#     一次请求就能把池子冷却 30 分钟。风控是设备 / 出口维度，换号只会拿到同一个
+#     答复。本地落点：
 #       - adapter.py 新增 _is_risk_control / _is_quota_terminal 与
 #         RISK_COOLDOWN_SECONDS=1800；轮转循环命中风控即只冷却命中号并停
 #         （不再 continue 全池），非风控 401/403（token 刷新、会话失效）照旧轮转。
@@ -59,11 +36,11 @@
 #     **不做裸子串匹配**——错误体带 requestId / 时间戳，裸匹配 "4015" 会把正常
 #     响应误判成风控，代价是停整池 + 冷却 30 分钟。测试：
 #     test_platform_trae_quota_error.py（403 风控断言 + 裸子串不误判）。
-#   · 32961736 / 93d24a14 SOLO 按模型分组选 function：上游 llm_utils_chat 的
-#     solo_work_remote 与 solo_agent_remote 两组模型集合**不通用**，
-#     Doubao-Seed-Code 与 qwen3.8-flash 只在 agent 组。旧实现统一发
-#     solo_work_lite，这两个模型固定被上游拒 4001「the param is invalid」
-#     （很容易误判成 max_tokens / messages 问题）。本地落点：
+#   · SOLO 按模型分组选 function：上游 llm_utils_chat 的 solo_work_remote 与
+#     solo_agent_remote 两组模型集合**不通用**，Doubao-Seed-Code 与
+#     qwen3.8-flash 只在 agent 组。旧实现统一发 solo_work_lite，这两个模型固定
+#     被上游拒 4001「the param is invalid」（很容易误判成 max_tokens / messages
+#     问题）。本地落点：
 #       - constants.py 新增 SOLO_AGENT_FUNCTION='solo_agent_remote' 与
 #         SOLO_AGENT_ONLY={Doubao-Seed-Code, qwen3.8-flash}。
 #       - catalog.py 新增 resolve（按 id 或显示名找条目，大小写不敏感、忽略
@@ -73,26 +50,17 @@
 #       测试：test_platform_trae_catalog.py 的 SoloFunctionTest、
 #       test_platform_trae_client.py（分组 + 别名解析）、
 #       test_platform_trae_adapter.py（AliasRoutingTest）。
-#   · e7eef187 上游额度用尽（4008）是终态：命中后不冷却、不换号，直接把错误
-#     交回客户端。本地落点：adapter.py 的 _is_quota_terminal + 轮转循环里在
-#     解绑 / 冷却之前直接 raise（顺序很关键：先 raise 才能保证 4008 不被
-#     cooldown_429 顺手冻结）。测试 test_platform_trae_adapter.py 的
-#     ChatRotationStopTest（风控 / 额度各一条 + 401 仍换号的对照组）。
-#   · b2243de2 显式风控 code 在任何重试之前判定：与 683a3385 同源，本地已由
+#   · 上游额度用尽（4008）是终态：命中后不冷却、不换号，直接把错误交回客户端。
+#     本地落点：adapter.py 的 _is_quota_terminal + 轮转循环里在解绑 / 冷却之前
+#     直接 raise（顺序很关键：先 raise 才能保证 4008 不被 cooldown_429 顺手
+#     冻结）。测试 test_platform_trae_adapter.py 的 ChatRotationStopTest
+#     （风控 / 额度各一条 + 401 仍换号的对照组）。
+#   · 显式风控 code 在任何重试之前判定：与风控 4015/4019 同源，本地已由
 #     「_http_error 先判风控再判轮转」+ is_risk_error 的结构化判定覆盖。
-#   · a6b712da 管理侧风控处理与响应关闭的测试：语义已被上面几个本地用例
-#     （风控 403 / 裸子串不误判 / 额度终态 / 别名路由）覆盖，不另立一份。
-# 有意不跟：
-#   · 09de3039 / a8341425 两个 merge 提交（子提交已逐条判定，单独看无增量）。
-#   · e7eef187 里的版本号与 CHANGELOG 部分（发布提交内容）。
-e7eef187800e45ac0e9a32bb18d7bd6e7fbaa4f9
-
-# ---- 2026-11 第四批（基线 e7eef187 → f7b75787，5 个非 merge 提交，取 1 项）
-# 已同步：
-#   · 355503e6 SOLO 内联图片的边界校验（server/platforms/trae/client.py）：
-#     SOLO 通道的图片是 base64 内联进 body 的，超限会被上游整轮 4001 拒掉，
-#     错误信息还看不出是图片的问题。本地按「单张 5 MiB、单请求合计 10 MiB
-#     （decoded 字节）」在**发请求之前**拦下，并按 OpenAI 的 data URL 形态
+#   · SOLO 内联图片的边界校验（server/platforms/trae/client.py）：SOLO 通道的
+#     图片是 base64 内联进 body 的，超限会被上游整轮 4001 拒掉，错误信息还看不
+#     出是图片的问题。本地按「单张 5 MiB、单请求合计 10 MiB（decoded 字节）」
+#     在**发请求之前**拦下，并按 OpenAI 的 data URL 形态
 #     （`data:image/png;base64,…`）严格解码——非法 base64、非 data URL 的远程
 #     http(s) 图片都直接报可读错误，不再让上游回一个含糊的 4001。
 #     只对 user 角色的图片生效（assistant 回放里的图片是上游给的，不设限）。
@@ -100,17 +68,25 @@ e7eef187800e45ac0e9a32bb18d7bd6e7fbaa4f9
 #     各 4 MiB 的图逐条都判成「没超单张上限」。
 #     测试：test_platform_trae_client.py 新增 7 例（超单张 / 超合计 / 非法
 #     base64 / 远程 URL / 非 user 角色 / 正常通过 / 跨消息累计）。
-# 有意不跟：
-#   · 1773f8b0 SOLO 流式补 usage 帧：本仓 chat.py 的收尾帧已带 usage，
-#     重复补会多出一帧空的 usage。
-#   · 5190977f 图片透传（非 SOLO 通道）：本仓 client.normalize_content() 已
-#     原样透传非文本 part，gateway.normalize_chat_images() 也已归一
-#     `input_image` 与 Anthropic 的 `source` 形态。
-#   · 0722c9d2 测试整理、f7b75787 发版：前者是本仓已有等价覆盖，后者是参考仓
-#     自己的发布提交。
-# 锚点提交：f7b7578768
-# 上一次基线：e7eef187800e45ac0e9a32bb18d7bd6e7fbaa4f9
-#
-# ---- 2026-12-01 同步（0 取）----
-#      当前 HEAD 仍是 f7b7578768（v1.7.2 SOLO usage / 内联图片），与锚点
-#      相同，无新提交。锚点不动。
+
+# 有意偏离
+#   · 显式 path 导入与扫描页候选行：那是参考仓看板的导入入口，本地用
+#     TRAE_DESKTOP_DIRS / TRAE_USER_HOME 覆盖，不加 API 参数与扫描页。
+#   · 上下文预算、用量记账、保守调度与看板重构：属于参考仓自己的单文件看板 /
+#     调度实现，本地运行时不同，不移植。
+#   · login_trace_id 强制回显：本地对未带 trace 的回调保持宽松（部分抓包显示
+#     CN 可能不回传），带 trace 时仍严格比对。
+#   · 面板会话 owner 绑定：本地登录接口已限定管理员会话，不再加一层。
+#   · 每号默认并发 8 → 2：本地并发是平台设置里的单账号上限（默认不限），语义不同。
+#   · Qoder CN 第三通道及其网关策略：那是参考仓把 Qoder 接成另一种上游，与本仓
+#     qoder 平台适配器是两套运行时，不合并。
+#   · fork 维护同步脚本：本仓已有 deploy/sync-upstream.sh 与各 ref 文件，
+#     重复工具只增加维护面。
+#   · 管理侧风控处理与响应关闭的测试：语义已被本地用例（风控 403 / 裸子串不误判
+#     / 额度终态 / 别名路由）覆盖，不另立一份。
+#   · SOLO 流式补 usage 帧：本仓 chat.py 的收尾帧已带 usage，重复补会多出一帧
+#     空的 usage。
+#   · 图片透传（非 SOLO 通道）：本仓 client.normalize_content() 已原样透传非文本
+#     part，gateway.normalize_chat_images() 也已归一 `input_image` 与 Anthropic
+#     的 `source` 形态。
+#   · 版本号与 CHANGELOG 部分：参考仓自己的发布提交。

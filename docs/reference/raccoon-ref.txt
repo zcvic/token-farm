@@ -1,278 +1,229 @@
-# 已人工核对过的小浣熊（Raccoon / 商汤）协议事实 —— 本仓库 raccoon 适配层的参考
+# 小浣熊（Raccoon / 商汤）协议事实 —— 本仓库 raccoon 适配层的参考
 #
 # 参考仓（都只作**协议事实来源**，本仓库没有 vendor 任何源码，也没有共享历史）：
 #
-#   · https://github.com/haoxinyu1/xiaohuanxiong2api （协议主体：Go）
+#   · haoxinyu1/xiaohuanxiong2api （协议主体：Go）
 #       client.go / refresh.go / balance.go / catalog.go / checkin.go /
 #       chat.go / oauth.go / jwt.go
-#   · https://github.com/flying-dragon-ai/pi-provider-xhx
+#   · flying-dragon-ai/pi-provider-xhx
 #       stream.ts / constants.ts（v1/v2 差异、OAuth、思考档位）
-#   · https://github.com/zhlcba/dsh-raccoon-connect
+#   · zhlcba/dsh-raccoon-connect
 #       upstream-protocol.md（实测头、目录、对话、刷新、识图、风控）
-#   · https://github.com/RobbsLuo/Coding2API （网页 JWT 交叉核对）
-#   · https://github.com/xxhhlk/raccoon2api
+#   · RobbsLuo/Coding2API （网页 JWT 交叉核对）
+#   · xxhhlk/raccoon2api
 #       仓库只有 README.md / LICENSE，没有源码；只作协议摘要参考。
 #
 # 形态：原生重写（httpx + 标准库，不新增依赖）。落点：
 #   server/platforms/raccoon/{constants,store,client,catalog,adapter,desktop}.py
-#
-# 记录方式与 docs/reference/cline-ref.txt、docs/reference/trae-ref.txt 同一约定：一次同步写一段；
-# 未核对的提交号不要提前写进来。
-#
-# ---- 2026-11 首次接入
-#      基线：各参考仓首次接入时的 HEAD（具体提交号待补）。
-#
-#      上游与鉴权：
-#        · 目标站点 https://xiaohuanxiong.com（网页 / 桌面客户端共用后端）。
-#        · 鉴权头 `Authorization: Bearer <access_token>`；网页 access 是 JWT，
-#          约 3 小时；refresh 也是 JWT，约 30 天。
-#        · 安装版桌面客户端（1.2.x）`auth.json` 里的 access token 实测 **30 天**
-#          且**没有 refresh token**：按「仅 access」账号使用，到期后重新导入。
-#        · 常用头：Content-Type、Accept、User-Agent（Chrome 131 Windows）、
-#          X-Org-Code（个人版空串）、X-Raccoon-Language: zh。
-#          桌面端接口（每日积分触发）另要 X-Client-Platform /
-#          X-Client-Version / X-Client-Device-ID。普通对话最初以为不带更好，
-#          2026-12-01 已推翻并改为**聊天也带**（见文末「2026-12-01 同步」）。
-#          → constants、client._headers
-#        · 鉴权失败：401 {"code":200003,"message":"authorization_verify_error"}；
-#          refresh 旧 token 重放：400 {"code":200822,"message":"refresh_conflict"}；
-#          授权码失效：业务码 200035。
-#          → client.classify、constants.AUTH_CODES / LOGIN_EXPIRED_CODES
-#
-#      刷新（一次性轮换）：
-#        · POST /api/web/auth/v1/refresh
-#            body 只有 {"refresh_token":"<jwt>"}，不带 Authorization；
-#            参数名写错回 100002 params_invalid_error。
-#          → 200 {code:0,data:{access_token,refresh_token}}。
-#        · access 与 refresh **一起轮换**，旧 refresh 单次使用；上游也可能
-#          不回 refresh_token（此时沿用旧值）。
-#        · 刷新成功必须**先原子落盘再使用**；同一账号的刷新用账号级锁串行。
-#          → adapter._token_for、store.patch_account
-#
-#      模型目录：
-#        · GET /api/web/llm/v2/model_catalog
-#          根上有 data 就用 data；**平铺所有 categories[].models[]**，不按
-#          category.type 过滤（参考实现口径）；同名模型首次出现者胜；
-#          `raccoon-work` 是应用内建 agent 路由位，跳过。
-#        · 模型 id 在 `name`（也兼容 model_name）；展示名优先
-#          display_description（截 64）> description > name。
-#        · context_window / max_tokens 先看顶层再看 params；
-#          billing_multiplier / billing_effective_multiplier / billing_status；
-#          billing_effective_multiplier=0 为限免。
-#        · params.raccoon_thinking = {supported, can_disable,
-#          display_levels[].value, default_level}；上游思考字段同名。
-#        · **识图标签不可靠**：sn-glm-5-3 标 vision 实际丢图；
-#          sn-glm-5-3-flash / sn-deepseek-v4-1-flash 无标签却能识图。
-#          已实测模型以 constants.MEASURED_VISION 为准，未测过才回退标签。
-#          → client.parse_catalog、catalog.normalize
-#        · **未知模型上游静默回落默认模型并返回 200**：必须本地按目录校验，
-#          并在首帧比对 `model` 回显。
-#          → adapter._assert_known_model、adapter._chat_once 的 relay
-#
-#      对话：
-#        · POST /api/web/llm/v2/chat/completions（v1 同路径在 /llm/v1）。
-#          标准 OpenAI Chat Completions 形状；流式是真增量 SSE，末尾
-#          `data: [DONE]`；思考在 choices[].delta.reasoning_content；
-#          非流式在 choices[0].message。
-#        · 完成对象正常在根上；有的账号 / 网关会把完整回复再包一层 `data`
-#          （偶尔是 JSON 字符串）。根上没有非空 choices 时再看 data / result，
-#          命中把外层 id / model 补回去；都没有才按 502 报错，并把上游摘要
-#          写进错误 —— 业务信封不能当成完成响应。
-#          → client.completion_of / client.chat、docs/multi-platform.md §16.3
-#        · HTTP 200 也可能是没有顶层 code 的错误信封（只有 error）：先归成
-#          upstream_error，再谈 choices，否则只会报「缺少 choices」。
-#          → client.classify
-#        · v1 **流式**实测报 invalid upstream stream response；v1 非流式可用。
-#          v2 非官网客户端可能被风控 429 code 200108。
-#          策略：流式先走 v2；非鉴权类失败退回 v1 非流式，再由
-#          synthesize_stream 合成 OpenAI chunk。非流式先 v2、失败再 v1。
-#          → client.chat / open_chat / synthesize_stream、adapter._complete
-#        · `reasoning_effort` 只做半套校验（垃圾值也可能 200），默认剥离；
-#          控制思考请用 raccoon_thinking。
-#        · `verbose: true` 是官方客户端会带的字段；max_tokens 缺省补 16384
-#          （留太小会得到「只有思考没有正文」）。客户端只发 OpenAI 新字段
-#          max_completion_tokens 时沿用它的值。
-#          → client.chat_body
-#        · 并发上限约 5；第 6 个回 429 user_model_rate_limited。
-#          账号×模型频率窗口恢复中位约 25 分钟；200108 按 25 分钟冷却。
-#          → constants.RISK_CONTROL_COOLDOWN、adapter._cool_down
-#
-#      积分 / 签到：
-#        · 余额：GET /api/web/points/v1/balance
-#            data.{available_points,daily_points,monthly_points,
-#                  reward_points,topup_points}（数字或字符串）。
-#            `daily_points` 是「会过期那一池」的剩余数。
-#          → client.balance、adapter.credits
-#        · 账单：GET /api/web/points/v1/bills?paging.limit=&paging.offset=0
-#            （v2 是 .../points/v2/bills，两者字段相同）
-#            列表在 data.items[]；字段 bill_id/client_type/event_name/
-#            biz_type/points/created_at，发放条目另有 grant_at / expire_at。
-#            `type=income` 只返回发放、`expense` 只返回消耗。
-#          → client.bills(kind=...)
-#        · 到期：`daily_grant`（每日 300 分）带 expire_at，为 grant_at +
-#            168h - 1s（北京时间第 7 天 23:59:59，grant_at 为当天 00:00:00）；
-#            `reward_grant`（登录奖励 / 新人礼包）没有
-#            expire_at，不过期。`daily_points` 与发放总额的差值就是已消耗部分，
-#            按最早到期先扣（FIFO）后得到每个到期时刻真正还能花的金额。
-#          → client.expire_packs、adapter.credits 的 expires / next_expire_at
-#        · 每日积分入口（安装版 1.2.x）：
-#            POST /api/web/desktop/v1/login/points/grant
-#          响应 data.{granted,popup}。老版本没有该接口（400/404）时退回
-#            GET /api/web/office/v3/setting_info
-#          服务端同样会发放，响应 data.point_grant_popups /
-#          data.point_grant_toast 是提示。
-#          → client.claim_daily_grant（自动降级）
-#        · 签到判定：先领取，再查 bills(type=income)；只汇总 points > 0 且
-#          created_at 属于北京时间当天（01:30 前按前一天宽限）的条目。
-#          → client.bill_is_today / daily_reward、adapter.checkin
-#        · 计费口径：每笔请求扣 1 积分（与 token 无关）；每日 00:00 发 300 分
-#          （7 天有效）。
-#
-#      账号导入：
-#        · 桌面客户端登录态（安装版 1.2.x）：
-#            %USERPROFILE%\.office-raccoon\agent\config\auth.json
-#          旧版 / 独立运行时：
-#            %USERPROFILE%\.box-agent\config\auth.json
-#          `RACCOON_DESKTOP_CONFIG_DIR`（新）/ `BOX_AGENT_CONFIG_DIR`（旧）可
-#          覆盖；字段 access_token / refresh_token / office_identity /
-#          office_org_name / office_org_role；也兼容 token / auth_token 作为
-#          access 别名。安装版只有 access_token，没有 refresh_token。
-#        · 设备号：%APPDATA%\office-raccoon\desktop-device-identity.json
-#          的 `clientDeviceId`；导入时一并带出，桌面端接口的
-#          `X-Client-Device-ID` 用它，而不是派生值。
-#          → desktop.read_accounts / read_device_id、store.device_id_for
-#        · 手工导入支持裸 JWT、Bearer 前缀、整段 Cookie 里的 xhx_token /
-#          access_token。导入不联网，首次刷新 / 探活在 refresh_account 或第一次
-#          对话时发生。
-#        · uid 派生优先 JWT 里的 user_id / userId / uid / userID / sub；
-#          拿不到才退回凭证哈希。不能用 refresh token 哈希：它每次轮换都会变。
-#          → store.derive_uid
-#
-#      设备绑定（记录，不在本轮实现）：
-#        · POST /api/web/auth/v1/devices_current_bind；
-#          user_info.trusted_device.device_bind_state 区分 unbound（可绑一次
-#          自愈）与 suspicious（需网页重登）；已绑会话重复 bind 会永久锁死；
-#          派生 device_id 必须 ≤64 字符。
-#
-#      OAuth（记录，不在本轮实现；账户页用「手工导入 / 本机导入」）：
-#        · GET /code/authorize?login_source=desktop&desktop_callback=loopback
-#            &appname=办公小浣熊客户端&state=<64 hex>&redirect=http://127.0.0.1:<port>/auth/callback
-#        · POST /api/web/auth/v1/login_with_authorization_code
-#            body {"authorization_code": code}
-#          → data.{access_token,refresh_token,office_identity,
-#                  office_org_name,office_org_role}
-#        · 桌面回调 scheme：office-raccoon://auth/callback
-#
-#      有意不跟：
-#        · 不引入参考仓的 Go 运行时 / 账号池 / 面板；选号 / 冷却 / 亲和按
-#          token-farm 口径。
-#        · 不实现网页扫码登录：OAuth 回环回调需要常驻回调端口，面板已有手工
-#          导入与本机客户端导入两条路径。
-#        · 不做设备绑定自愈：重复 bind 会永久锁死，风险高于收益；需要时由用户
-#          在网页重新登录。
-#        · 不按目录的 vision 标签决定是否接受图片（标签实测两个方向都错过）。
-#
-# ---- 2026-11 真机核对（桌面客户端 1.2.6，@raccoonoffice-desktop）
-#      安装包：D:\Program Files\@raccoonoffice-desktop（Electron，app.asar）。
-#      用户目录：%USERPROFILE%\.office-raccoon\（agent/config、logs、workspace）。
-#
-#      客户端指纹：
-#        · host_client_info: name=@raccoon/office-desktop、
-#          platform=desktop-windows-x64、version=v1.2.6、channel=official；
-#          clientInfo.version=1.2.6。
-#        · 领取接口按 UA 归一 `X-Client-Platform=desktop-windows`，版本头
-#          `X-Client-Version=v1.2.6`；普通对话在首次接入时以为不需要，2026-12-01
-#          改为**也要带**（与领取接口同一套值，见文末同步段）。
-#          → constants.CLIENT_PLATFORM / CLIENT_VERSION
-#
-#      模型：
-#        · 客户端 config.yaml：api_base=https://xiaohuanxiong.com/api/web/llm/v2，
-#          model=raccoon-090dd3，context=1,000,000，max output=100,000。
-#        · 目录默认模型 raccoon-090dd3（Raccoon-Work，visible=false）、
-#          raccoon-19b265 / 405a1c 等；`visible=false` 仍可调用。
-#        · **冷启动缓存为空时不能把真实模型判死**：raccoon-090dd3 与
-#          sn-qwen4-max 都实测可调用（非流式/流式均 200）。校验前若本地目录
-#          为空或过期，先按 catalog_retry_ttl 冷却地拉一次在线目录再判。
-#          → adapter._ensure_known_model、constants.DEFAULT_MODELS
-#
-#      积分真机样本（2026-11-30）：
-#        · balance: available_points=6900、daily_points=900、
-#          reward_points=6000、monthly/topup=0。
-#        · bills: daily_grant +300 grant_at=当天 00:00:00+08:00，expire_at =
-#          grant_at + 168h - 1s（第 7 天 23:59:59+08:00）；
-#          reward_grant +3000（登录奖励/新人礼包）无 expire_at；
-#          desktop -1（每请求扣 1 分）。
-#        · `type=income` 在 v1 / v2 都生效；v2 另有 has_more / next_cursor。
-#
-# ---- 2026-12-01 同步（建立锚点 + 风控三条 + 聊天设备头）----
-#      基线（本轮新建立的锚点，此前为「具体提交号待补」）：
-#        · haoxinyu1/xiaohuanxiong2api       02d2ef158d（2026-10-09） 无新提交
-#        · flying-dragon-ai/pi-provider-xhx   ceb22d4d03（2026-11-24，0.4.1）
-#        · zhlcba/dsh-raccoon-connect         c40dc05d2e（2026-11-30，0.2.6）
-#        · RobbsLuo/Coding2API                dbb3b728e7（2026-11-30，200108/200109 定论）
-#        · xxhhlk/raccoon2api                 ec98df33de（2026-10-04，仅 README）
-#
-#      取用（落点 server/platforms/raccoon/{constants,client,adapter}.py）：
-#        · 200108 / 200109 同属**账号级风控**，不是模型限流：
-#            - 200108「系统检测到当前账号存在异常调用」：实测 n=36，一簇 ≤60min、
-#              主体 4~12h、中位 388min、最长 870min，无一超 24h ⇒ 冷却 12h；
-#            - 200109「检测到异常调用或非官方客户端访问，账号已临时限制使用」：
-#              上游只说「几小时后自动解除」，取保守下沿 4h。
-#          换号 / 换模型 / 重登都无效，继续重试只会加深封禁。
-#          → constants.RISK_CONTROL_CODES / RISK_CONTROL_COOLDOWN /
-#            RISK_CONTROL_COOLDOWN_UNOFFICIAL；RATE_LIMIT_CODES 保留为旧名别名
-#        · 真实响应把业务码嵌在 `error.code`，顶层 `code` 是字符串 `"soft_rate"`；
-#          只读顶层会把它当普通 429，按几十秒冷却反复重试。`_code_of` 现在同时
-#          读顶层与 `error.code`。
-#          → client._code_of / classify / is_risk_control
-#        · 风控文案兜底只认上游两句原文（`存在异常调用` / `非官方客户端`），
-#          **不做** `rate_limit` 这类宽匹配：风控正文带 `"type":"rate_limit_error"`，
-#          宽匹配会让它在进风控分支前先被判成限流（Coding2API 2026-11-30 线上误判）。
-#        · 账号级风控命中后**不再回退 v1**：v1 同账号一样被拒，换接口只会再撞
-#          一次。直接上抛，交给上层冷却并换号。
-#          → adapter._complete / _chat_once
-#        · **聊天也要带设备头族**（推翻首次接入时「普通对话不带，少带指纹」）：
-#          设备绑定成功后上游按设备认会话，聊天不声明自己属于那台设备，就成了
-#          「已绑定设备 + 一个不带设备标识的陌生会话在调模型」——正是 200108 /
-#          200109 要抓的形态。聊天改用与桌面领取接口同一套 `X-Client-*`
-#          （`desktop-windows` / `v1.2.6` / `device_id_for(account)`）并补
-#          `Accept-Language`；本仓 UA 是 Chrome/131，正好是 Electron 桌面端的
-#          真实形状，不与平台头冲突。
-#          → client._headers(desktop=True) / _chat_headers
-#        · 回归：server/tests/test_platform_raccoon_adapter.py 新增
-#          `test_classify_risk_control_reads_nested_error_code`、
-#          `test_classify_200109_uses_unofficial_client_cooldown`、
-#          `test_plain_429_is_not_risk_control`、
-#          `test_risk_control_does_not_retry_v1_on_same_account`、
-#          `test_chat_carries_bound_device_headers`。
-#
-#      候选 / 未取（记录理由，留待后续）：
-#        · **v2→v1 默认顺序**（pi-provider-xhx 0.4.0）：它实测 v2 对非官方客户端有
-#          风控闸门（429 / 200108）、v1 没有，于是整条链路改走 v1 非流式再合成流。
-#          本仓不翻默认：① 已补设备头，走的是 Coding2API「绑定设备即放行 v2」的
-#          路线；② v1 流式上游本就是坏的（`invalid upstream stream response`，与本
-#          仓首次接入的记录一致），改 v1 会把所有流式降级成一次性吐块。若设备头
-#          上线后 200108 仍频发，再评估「无设备号的账号优先 v1」。
-#        · **请求节流 ≥400ms**（pi-provider-xhx 0.3.1）：官方客户端一次只发一个
-#          请求，突发会被判爬虫。本仓已有账号级并发闸门（上限约 5），但没有
-#          全局最小间隔；要做需要新的 pacing 维度，本轮不动。
-#        · **输出预留 16K 上限**（pi-provider-xhx 0.3.1）：本仓 `chat_body` 的
-#          缺省 `max_tokens` 已是 16384，但用户显式给更大值时不封顶。要不要强制
-#          封顶属于产品口径，记录不改。
-#        · **设备绑定（bind_device）**（Coding2API `4d63675147` / `c5201975a4`）：
-#          仍不实现。重复 bind / 并发 bind 会回 `device_session_mismatch` 永久
-#          锁死；本仓只在导入时带出桌面客户端的 `clientDeviceId`，需要绑定时由
-#          用户在网页重新登录。`c5201975a4` 的 unbound/suspicious 拆分与绑定锁
-#          是它自己账号池的方案，本仓没有对等结构。
-#        · **IAM 登录 + 页面启动补发积分**（Coding2API `4da7e4c906` / `bedbdf4368`）：
-#          本仓本就只做「本机客户端导入 + 手工 token」，签到走「先领取再查
-#          bills(type=income) 当天发放」，已覆盖「未过期旧积分不算今日已签」，
-#          没有可复用的 IAM 登录面。
-#
-#      ref 文件旧结论更正：
-#        · 上文「普通对话不带 X-Client-*，少带指纹」已作废，见本节；
-#        · 「200108 按 25 分钟冷却」已作废，200108 改 12h、200109 4h。
-#
-# ---- 同类实现（阅读用，不引入代码）----
-#   · 官方网页 / 桌面客户端的 /api/web/llm/v2 与 /api/web/points/v1 是协议
-#     原始来源；版本号与客户端头按官方客户端抄。
+# 来源 / 锚点 / 测试见 docs/reference/refs.json 的 `sources["raccoon/*"]`。
+
+# 上游与鉴权
+#   · 目标站点 https://xiaohuanxiong.com（网页 / 桌面客户端共用后端）。
+#   · 鉴权头 `Authorization: Bearer <access_token>`；网页 access 是 JWT，约 3 小时；
+#     refresh 也是 JWT，约 30 天。
+#   · 安装版桌面客户端（1.2.x）`auth.json` 里的 access token 实测 **30 天** 且
+#     **没有 refresh token**：按「仅 access」账号使用，到期后重新导入。
+#   · 常用头：Content-Type、Accept、User-Agent（Chrome 131 Windows）、X-Org-Code
+#     （个人版空串）、X-Raccoon-Language: zh。桌面端接口（每日积分触发）另要
+#     X-Client-Platform / X-Client-Version / X-Client-Device-ID。
+#     **聊天也带设备头族**：设备绑定成功后上游按设备认会话，聊天不声明自己属于
+#     那台设备，就成了「已绑定设备 + 一个不带设备标识的陌生会话在调模型」——正是
+#     200108 / 200109 要抓的形态。聊天改用与桌面领取接口同一套 `X-Client-*`
+#     （`desktop-windows` / `v1.2.6` / `device_id_for(account)`）并补
+#     `Accept-Language`；本仓 UA 是 Chrome/131，正好是 Electron 桌面端的真实形状，
+#     不与平台头冲突。
+#     → constants、client._headers(desktop=True) / _chat_headers
+#   · 鉴权失败：401 {"code":200003,"message":"authorization_verify_error"}；
+#     refresh 旧 token 重放：400 {"code":200822,"message":"refresh_conflict"}；
+#     授权码失效：业务码 200035。
+#     → client.classify、constants.AUTH_CODES / LOGIN_EXPIRED_CODES
+
+# 刷新（一次性轮换）
+#   · POST /api/web/auth/v1/refresh
+#     body 只有 {"refresh_token":"<jwt>"}，不带 Authorization；参数名写错回
+#     100002 params_invalid_error。
+#     → 200 {code:0,data:{access_token,refresh_token}}。
+#   · access 与 refresh **一起轮换**，旧 refresh 单次使用；上游也可能不回
+#     refresh_token（此时沿用旧值）。
+#   · 刷新成功必须**先原子落盘再使用**；同一账号的刷新用账号级锁串行。
+#     → adapter._token_for、store.patch_account
+
+# 模型目录
+#   · GET /api/web/llm/v2/model_catalog
+#     根上有 data 就用 data；**平铺所有 categories[].models[]**，不按
+#     category.type 过滤（参考实现口径）；同名模型首次出现者胜；
+#     `raccoon-work` 是应用内建 agent 路由位，跳过。
+#   · 模型 id 在 `name`（也兼容 model_name）；展示名优先 display_description
+#     （截 64）> description > name。
+#   · context_window / max_tokens 先看顶层再看 params；
+#     billing_multiplier / billing_effective_multiplier / billing_status；
+#     billing_effective_multiplier=0 为限免。
+#   · params.raccoon_thinking = {supported, can_disable, display_levels[].value,
+#     default_level}；上游思考字段同名。
+#   · **识图标签不可靠**：sn-glm-5-3 标 vision 实际丢图；sn-glm-5-3-flash /
+#     sn-deepseek-v4-1-flash 无标签却能识图。已实测模型以 constants.MEASURED_VISION
+#     为准，未测过才回退标签。
+#     → client.parse_catalog、catalog.normalize
+#   · **未知模型上游静默回落默认模型并返回 200**：必须本地按目录校验，并在首帧比对
+#     `model` 回显。
+#     → adapter._assert_known_model、adapter._chat_once 的 relay
+#   · 冷启动缓存为空时不能把真实模型判死：raccoon-090dd3 与 sn-qwen4-max 都实测可
+#     调用（非流式/流式均 200）。校验前若本地目录为空或过期，先按 catalog_retry_ttl
+#     冷却地拉一次在线目录再判。
+#     → adapter._ensure_known_model、constants.DEFAULT_MODELS
+#   · 客户端 config.yaml：api_base=https://xiaohuanxiong.com/api/web/llm/v2，
+#     model=raccoon-090dd3，context=1,000,000，max output=100,000。目录默认模型
+#     raccoon-090dd3（Raccoon-Work，visible=false）、raccoon-19b265 / 405a1c 等；
+#     `visible=false` 仍可调用。
+
+# 对话
+#   · POST /api/web/llm/v2/chat/completions（v1 同路径在 /llm/v1）。
+#     标准 OpenAI Chat Completions 形状；流式是真增量 SSE，末尾 `data: [DONE]`；
+#     思考在 choices[].delta.reasoning_content；非流式在 choices[0].message。
+#   · 完成对象正常在根上；有的账号 / 网关会把完整回复再包一层 `data`（偶尔是 JSON
+#     字符串）。根上没有非空 choices 时再看 data / result，命中把外层 id / model 补
+#     回去；都没有才按 502 报错，并把上游摘要写进错误 —— 业务信封不能当成完成响应。
+#     → client.completion_of / client.chat、docs/multi-platform.md §16.3
+#   · HTTP 200 也可能是没有顶层 code 的错误信封（只有 error）：先归成 upstream_error，
+#     再谈 choices，否则只会报「缺少 choices」。
+#     → client.classify
+#   · v1 **流式**实测报 invalid upstream stream response；v1 非流式可用。v2 非官网
+#     客户端可能被风控 429 code 200108。策略：流式先走 v2；非鉴权类失败退回 v1
+#     非流式，再由 synthesize_stream 合成 OpenAI chunk。非流式先 v2、失败再 v1。
+#     → client.chat / open_chat / synthesize_stream、adapter._complete
+#   · `reasoning_effort` 只做半套校验（垃圾值也可能 200），默认剥离；控制思考请用
+#     raccoon_thinking。
+#   · `verbose: true` 是官方客户端会带的字段；max_tokens 缺省补 16384（留太小会得到
+#     「只有思考没有正文」）。客户端只发 OpenAI 新字段 max_completion_tokens 时沿用
+#     它的值。
+#     → client.chat_body
+#   · 并发上限约 5；第 6 个回 429 user_model_rate_limited。账号×模型频率窗口恢复
+#     中位约 25 分钟。
+#     → constants.RISK_CONTROL_COOLDOWN、adapter._cool_down
+
+# 风控（账号级，不是模型限流）
+#   · 200108 / 200109 同属**账号级风控**：
+#       - 200108「系统检测到当前账号存在异常调用」：实测 n=36，一簇 ≤60min、
+#         主体 4~12h、中位 388min、最长 870min，无一超 24h ⇒ 冷却 12h；
+#       - 200109「检测到异常调用或非官方客户端访问，账号已临时限制使用」：上游只说
+#         「几小时后自动解除」，取保守下沿 4h。
+#     换号 / 换模型 / 重登都无效，继续重试只会加深封禁。
+#     → constants.RISK_CONTROL_CODES / RISK_CONTROL_COOLDOWN /
+#       RISK_CONTROL_COOLDOWN_UNOFFICIAL；RATE_LIMIT_CODES 保留为旧名别名
+#   · 真实响应把业务码嵌在 `error.code`，顶层 `code` 是字符串 `"soft_rate"`；只读顶层
+#     会把它当普通 429，按几十秒冷却反复重试。`_code_of` 现在同时读顶层与
+#     `error.code`。
+#     → client._code_of / classify / is_risk_control
+#   · 风控文案兜底只认上游两句原文（`存在异常调用` / `非官方客户端`），**不做**
+#     `rate_limit` 这类宽匹配：风控正文带 `"type":"rate_limit_error"`，宽匹配会让它在
+#     进风控分支前先被判成限流（Coding2API 2026-11-30 线上误判）。
+#   · 账号级风控命中后**不再回退 v1**：v1 同账号一样被拒，换接口只会再撞一次。直接
+#     上抛，交给上层冷却并换号。
+#     → adapter._complete / _chat_once
+#   · 回归：server/tests/test_platform_raccoon_adapter.py 新增
+#     `test_classify_risk_control_reads_nested_error_code`、
+#     `test_classify_200109_uses_unofficial_client_cooldown`、
+#     `test_plain_429_is_not_risk_control`、
+#     `test_risk_control_does_not_retry_v1_on_same_account`、
+#     `test_chat_carries_bound_device_headers`。
+
+# 积分 / 签到
+#   · 余额：GET /api/web/points/v1/balance
+#     data.{available_points,daily_points,monthly_points,reward_points,
+#     topup_points}（数字或字符串）。`daily_points` 是「会过期那一池」的剩余数。
+#     → client.balance、adapter.credits
+#   · 账单：GET /api/web/points/v1/bills?paging.limit=&paging.offset=0
+#     （v2 是 .../points/v2/bills，两者字段相同）
+#     列表在 data.items[]；字段 bill_id/client_type/event_name/biz_type/points/
+#     created_at，发放条目另有 grant_at / expire_at。
+#     `type=income` 只返回发放、`expense` 只返回消耗。
+#     → client.bills(kind=...)
+#   · 到期：`daily_grant`（每日 300 分）带 expire_at，为 grant_at + 168h - 1s
+#     （北京时间第 7 天 23:59:59，grant_at 为当天 00:00:00）；`reward_grant`
+#     （登录奖励 / 新人礼包）没有 expire_at，不过期。`daily_points` 与发放总额的差值
+#     就是已消耗部分，按最早到期先扣（FIFO）后得到每个到期时刻真正还能花的金额。
+#     → client.expire_packs、adapter.credits 的 expires / next_expire_at
+#   · 每日积分入口（安装版 1.2.x）：
+#       POST /api/web/desktop/v1/login/points/grant
+#     响应 data.{granted,popup}。老版本没有该接口（400/404）时退回
+#     GET /api/web/office/v3/setting_info，服务端同样会发放，响应
+#     data.point_grant_popups / data.point_grant_toast 是提示。
+#     → client.claim_daily_grant（自动降级）
+#   · 签到判定：先领取，再查 bills(type=income)；只汇总 points > 0 且 created_at 属于
+#     北京时间当天（01:30 前按前一天宽限）的条目。
+#     → client.bill_is_today / daily_reward、adapter.checkin
+#   · 计费口径：每笔请求扣 1 积分（与 token 无关）；每日 00:00 发 300 分（7 天有效）。
+#   · 真机样本（2026-11-30）：balance: available_points=6900、daily_points=900、
+#     reward_points=6000、monthly/topup=0；bills: daily_grant +300
+#     grant_at=当天 00:00:00+08:00，expire_at = grant_at + 168h - 1s；
+#     reward_grant +3000（登录奖励/新人礼包）无 expire_at；desktop -1（每请求扣 1 分）。
+#     `type=income` 在 v1 / v2 都生效；v2 另有 has_more / next_cursor。
+
+# 账号导入
+#   · 桌面客户端登录态（安装版 1.2.x）：
+#       %USERPROFILE%\.office-raccoon\agent\config\auth.json
+#     旧版 / 独立运行时：
+#       %USERPROFILE%\.box-agent\config\auth.json
+#     `RACCOON_DESKTOP_CONFIG_DIR`（新）/ `BOX_AGENT_CONFIG_DIR`（旧）可覆盖；字段
+#     access_token / refresh_token / office_identity / office_org_name /
+#     office_org_role；也兼容 token / auth_token 作为 access 别名。安装版只有
+#     access_token，没有 refresh_token。
+#   · 设备号：%APPDATA%\office-raccoon\desktop-device-identity.json 的
+#     `clientDeviceId`；导入时一并带出，桌面端接口的 `X-Client-Device-ID` 用它，
+#     而不是派生值。
+#     → desktop.read_accounts / read_device_id、store.device_id_for
+#   · 手工导入支持裸 JWT、Bearer 前缀、整段 Cookie 里的 xhx_token / access_token。
+#     导入不联网，首次刷新 / 探活在 refresh_account 或第一次对话时发生。
+#   · uid 派生优先 JWT 里的 user_id / userId / uid / userID / sub；拿不到才退回凭证
+#     哈希。不能用 refresh token 哈希：它每次轮换都会变。
+#     → store.derive_uid
+
+# 设备绑定（记录，不实现）
+#   · POST /api/web/auth/v1/devices_current_bind；
+#     user_info.trusted_device.device_bind_state 区分 unbound（可绑一次自愈）与
+#     suspicious（需网页重登）；已绑会话重复 bind 会永久锁死；派生 device_id 必须
+#     ≤64 字符。
+
+# OAuth（记录，不实现；账户页用「手工导入 / 本机导入」）
+#   · GET /code/authorize?login_source=desktop&desktop_callback=loopback
+#     &appname=办公小浣熊客户端&state=<64 hex>&redirect=http://127.0.0.1:<port>/auth/callback
+#   · POST /api/web/auth/v1/login_with_authorization_code
+#     body {"authorization_code": code}
+#     → data.{access_token,refresh_token,office_identity,office_org_name,office_org_role}
+#   · 桌面回调 scheme：office-raccoon://auth/callback
+
+# 客户端指纹
+#   · host_client_info: name=@raccoon/office-desktop、
+#     platform=desktop-windows-x64、version=v1.2.6、channel=official；
+#     clientInfo.version=1.2.6。
+#   · 领取接口按 UA 归一 `X-Client-Platform=desktop-windows`，版本头
+#     `X-Client-Version=v1.2.6`；普通对话同样带这一套（见「上游与鉴权」）。
+#     → constants.CLIENT_PLATFORM / CLIENT_VERSION
+
+# 有意偏离
+#   · 不引入参考仓的 Go 运行时 / 账号池 / 面板；选号 / 冷却 / 亲和按 token-farm 口径。
+#   · 不实现网页扫码登录：OAuth 回环回调需要常驻回调端口，面板已有手工导入与本机
+#     客户端导入两条路径。
+#   · 不做设备绑定自愈：重复 bind 会永久锁死，风险高于收益；需要时由用户在网页
+#     重新登录。unbound/suspicious 拆分与绑定锁是参考仓账号池的方案，本仓没有对等
+#     结构。
+#   · 不按目录的 vision 标签决定是否接受图片（标签实测两个方向都错过）。
+#   · 不做 IAM 登录 + 页面启动补发积分：本仓本就只做「本机客户端导入 + 手工 token」，
+#     签到走「先领取再查 bills(type=income) 当天发放」，已覆盖「未过期旧积分不算今日
+#     已签」，没有可复用的 IAM 登录面。
+
+# 候选（记录理由，留待后续）
+#   · **v2→v1 默认顺序**（pi-provider-xhx 0.4.0）：它实测 v2 对非官方客户端有风控闸门
+#     （429 / 200108）、v1 没有，于是整条链路改走 v1 非流式再合成流。本仓不翻默认：
+#     ① 已补设备头，走的是 Coding2API「绑定设备即放行 v2」的路线；② v1 流式上游本就是
+#     坏的（`invalid upstream stream response`），改 v1 会把所有流式降级成一次性吐块。
+#     若设备头上线后 200108 仍频发，再评估「无设备号的账号优先 v1」。
+#   · **请求节流 ≥400ms**（pi-provider-xhx 0.3.1）：官方客户端一次只发一个请求，突发会
+#     被判爬虫。本仓已有账号级并发闸门（上限约 5），但没有全局最小间隔；要做需要新的
+#     pacing 维度。
+#   · **输出预留 16K 上限**（pi-provider-xhx 0.3.1）：本仓 `chat_body` 的缺省
+#     `max_tokens` 已是 16384，但用户显式给更大值时不封顶。要不要强制封顶属于产品口径。
+
+# 同类实现（阅读用，不引入代码）
+#   · 官方网页 / 桌面客户端的 /api/web/llm/v2 与 /api/web/points/v1 是协议原始来源；
+#     版本号与客户端头按官方客户端抄。

@@ -1,323 +1,163 @@
-# 已人工核对过的 qoder2api-hub 提交 —— 本仓库 Qoder 适配层的协议事实来源
+# qoder2api-hub —— 本仓库 Qoder 适配层的协议事实来源。
 #
-# 仓库：https://github.com/shuishuipingan/qoder2api-hub （MIT）
-# 形态：不是 fork，也没有共享历史。协议层以**源码副本**放在
-#       server/platforms/qoder/_vendor/，整目录升级：
+# 形态：协议层以**源码副本**放在 server/platforms/qoder/_vendor/，整目录升级：
 #
 #         python server/platforms/qoder/tools/vendor_qoder.py --source /path/to/qoder2api-hub
 #         python server/platforms/qoder/tools/vendor_qoder.py --check
 #
 # 本地对上游只保留两处逻辑补丁：账号权重、明文导出（落点见 _vendor/README.md）。
 # 重新 vendor 后必须重新应用，server/tests/test_qoder_vendor.py 守着它们。
-#
-# 记录方式：一次同步写一段；未同步的提交号不要提前写进来（与
-# docs/reference/trae-ref.txt、docs/reference/workbuddy-panel-ref.txt 同一约定）。
+# 来源 / 锚点 / 测试见 docs/reference/refs.json 的 `sources.qoder`。
 
-# ---- 2026-11 第一批：1.7.12 (a59f89e) → 1.9.9 (d0f4837)，43 个非 merge 提交
-#      基线是上次 vendor 的版本（1.7.12，2026-11-01）；本次整目录升级到
-#      2026-11-13 的 v1.9.9。协议层升级后 embedded.py 补了 VPC 配置校验，
-#      docker-compose / .env.example 透传 QD_CN_VPC_ENDPOINT。
-#      已取（按能力，不是按提交逐个 cherry-pick；副本是整文件覆盖）：
-#        · usage 帧顺序 / 回读轮不再吞 usage / 顶层 cached_tokens（#124 后续）
-#        · 工具调用：同帧 tool_calls、坏 JSON 修复、无名调用、并行 index 复用、
-#          伪 XML <tool_call> 回读、namespace/MCP 展开与回程还原
-#        · Anthropic：工具参数双重编码、丢失后的静默结束、thinking block 粒度
-#        · 会话身份：business.id / chat_record_id / begin_at 稳定化（#128），
-#          session_id 与「一次提问」解耦（#136，缓存命中率不再 98%↔0%）
-#        · 错误归类：排队 / 额度 / 每日上限统一 429，不再被下游判成 Key 无效
-#        · 首字超时改换账号；思考档位双向 clamp；结构化工具历史补 Kimi 原生通道
-#        · 额度：端点自动探测、构成（套餐内/资源包/SOTA/共享池）、SOTA 合计、
-#          仅共享额度账号、已用额度展示
-#        · chunked 请求体（Claude Code / undici 的大请求不再 400 messages required）
-#        · 内联图片预处理（Pillow 可选，缺失时原样透传）
-#        · 会话缓存保温（QD_CACHE_KEEPALIVE，默认关闭；token-farm 不启动该线程）
-#        · 安全审计（#131）：白名单回写、Web 工具绕过授权/不记账、保留 uid、
-#          匿名注销、SSRF 三条绕过
-#        · 企业 VPC 专属域（QD_CN_VPC_ENDPOINT）与账号级多实例端点
-#        · 模型目录：QoDuck（app 场景独有）、harness catalog、占位符模板
-#        · 签到：活动列表抖动重试、同人去重按已领收尾、调度器 fired 持久化
-#        · 生命周期：PID1 SIGTERM、Windows 独占绑定、监听重试不退回 reuse
-#      未取：
-#        · 面板 / 看板（dashboard.html、i18n/、qoder_admin.py 的 UI 路由、
-#          赞助入口、统计页视觉重构、登录转场动效）：token-farm 有自己的前端，
-#          副本里这些路由只是死代码（qoder_admin.py 因 qoder_proxy 模块级导入
-#          而必须一起 vendor）；
-#        · 上游自更新 / Dockerfile / 启动停止脚本 / CI / tests 目录：不属于
-#          协议层，token-farm 的发布链自己管理；
-#        · Docker 默认 PID1 与 compose 相关改动：token-farm 以 uvicorn 启动，
-#          不使用上游 main()；
-#        · 锚点提交：d0f4837c8f38c090f6d76baadc3da2c09f5c66c0（v1.9.9）
-#          上一次基线：a59f89e60a6bc34b92d1ef08467618e1b78f136d（v1.7.12）
+# 协议事实（已落地）
+#   · usage 帧顺序 / 回读轮不再吞 usage / 顶层 cached_tokens。
+#   · 工具调用：同帧 tool_calls、坏 JSON 修复、无名调用、并行 index 复用、
+#     伪 XML <tool_call> 回读、namespace/MCP 展开与回程还原。
+#   · Anthropic：工具参数双重编码、丢失后的静默结束、thinking block 粒度。
+#   · 会话身份：business.id / chat_record_id / begin_at 稳定化，session_id 与
+#     「一次提问」解耦（缓存命中率不再 98%↔0%）。
+#   · 错误归类：排队 / 额度 / 每日上限统一 429，不再被下游判成 Key 无效。
+#   · 首字超时改换账号；思考档位双向 clamp；结构化工具历史补 Kimi 原生通道。
+#   · 额度：端点自动探测、构成（套餐内/资源包/SOTA/共享池）、SOTA 合计、
+#     仅共享额度账号、已用额度展示。
+#   · chunked 请求体（Claude Code / undici 的大请求不再 400 messages required）。
+#   · 内联图片预处理（Pillow 可选，缺失时原样透传）。
+#   · 会话缓存保温（QD_CACHE_KEEPALIVE，默认关闭；token-farm 不启动该线程）。
+#   · 安全审计：白名单回写、Web 工具绕过授权/不记账、保留 uid、匿名注销、
+#     SSRF 三条绕过。
+#   · 企业 VPC 专属域（QD_CN_VPC_ENDPOINT）与账号级多实例端点。
+#   · 模型目录：QoDuck（app 场景独有）、harness catalog、占位符模板。
+#   · 签到：活动列表抖动重试、同人去重按已领收尾、调度器 fired 持久化。
+#   · 生命周期：PID1 SIGTERM、Windows 独占绑定、监听重试不退回 reuse。
+#   · 持久排队诊断：上游长时间排队（6020/6021）时不再被误判成「成功但零输出」；
+#     等待/预算/排队位置写进日志与错误路径。
+#   · 面板关闭网关（POST /admin/shutdown）：三层闸门（面板会话 + 本地来源/显式
+#     confirm + QD_SHUTDOWN_DISABLE）与优雅退出。token-farm 内置网关跑在 uvicorn
+#     进程里，embedded.py 在导入上游前设 QD_SHUTDOWN_DISABLE=1，误触不会把整个
+#     后端带走。
+#   · 流失败收尾 + 实际模型身份审计：上游建流后失败/中断时补齐终止帧与错误归因；
+#     响应模型名以实际路由结果为准。新增 QD_UNKNOWN_MODEL=pass|auto|error，
+#     默认 pass 与旧行为一致。
+#   · 联网工具后端可选 + Responses 托管工具：qoder_web_response.py（请求级证据、
+#     引用渲染、Responses 事件回放）、qoder_external_web.py（SearXNG / Tavily /
+#     Brave / Serper / 自定义），qoder_webtools.py 从「本地引擎」扩成三种后端；
+#     /settings/web-tools 从布尔开关变成 {enabled, backend, external} 配置。
+#   · 官方搜索 / 抓取后端（qoder_official_web.py）：用调用方自己的 CN / INTL 账号
+#     签名调 /algo/api/v1/webSearch/oneSearch 与 /webFetch；VPC 账号与跨区借用
+#     凭据都显式拒绝。为此 qoder_accounts.http_json 新增 follow_redirects（官方
+#     请求不跟重定向，避免把签名 POST 转发到别处）。
+#   · 托管工具收尾加固：_chat_chunks 支持 reasoning 与 tool_calls、
+#     aggregate_stream(require_terminal=) 拒绝「没有终止帧」的上游流、
+#     iter_inner_sse 在托管模式下拒绝内嵌 error 帧、预算用尽后补一轮总结
+#     （此前最后一轮工具结果会被丢掉）、token 明细按字段累加。
+#   · Responses 流式工具入参 + 终态：function_call_arguments 的首个分片不再丢
+#     空白、custom 工具在收尾时一次性回放完整 input，finish_reason=content_filter
+#     也归入 incomplete（此前只认 length）。
+#   · 托管执行前拒绝内嵌上游错误：上游在同一响应里既给 stop 帧又给 error 帧时，
+#     不再把错误体当成正文回放、也不执行其中的工具调用。
+#   · 调度器尊重「已暂停」：启动巡检改 wait(10) 可取消，暂停状态下不跑初次巡检；
+#     token-farm 不启动调度器（embedded.py 不创建 Scheduler），取它是为了让副本
+#     与上游一致、避免以后接上时踩坑。
+#   · 签到保留上游奖励拒绝语义：活动返回的 failureCode 优先于 errorCode，
+#     SAME_PERSON_ALREADY_CLAIMED 仍归 blocked，success=false 不再被当成领取成功；
+#     兑换码缺货 / 任务未完成分别归入 pending / locked，其余拒绝写进错误明细，
+#     不再静默吞掉（run_checkin 结果为此返回 ok=false，避免把服务端拒绝变成对旧
+#     端点的再次领取）。
+#   · 允许省略默认 Qoder 系统提示词：新增 settings omit_default_system_prompt
+#     （默认关闭），默认仍保留 baseprompt 模板里的官方 system 提示词，仅显式开启
+#     时才清空；qoder_proxy 的 SYSTEM_PROMPT 默认值从 "You are a helpful
+#     assistant." 改为 None，构建请求体逻辑与旧默认行为等价。
+#   · 保护 prompt 设置写入与面板刷新：set_omit_default_system_prompt 在
+#     settings.json 无效时拒绝覆盖，保存路由校验布尔类型并回 400/500；
+#     runtime_settings_view 暴露该开关。
+#   · Anthropic 托管网络工具（qoder_anthropic_web.py）：把
+#     `web_search_20250305` / `web_fetch_20250910` 两类服务端工具翻成 Qoder 的托管
+#     工具调用，并按 Anthropic 的事件序列回给客户端（`server_tool_use` →
+#     `*_tool_result` → 继续推理）。含「混合托管工具与客户端工具」的续轮、
+#     托管工具的 `tool_choice` 与续轮上限、非法 named choice 与显式 usage 的
+#     拒绝。`qoder_proxy.py` 同步加了挂载点。
+#   · 抓取（fetch）后端可独立配置：新增 settings 的 web_fetch_backend
+#     （inherit|local|qoder|external，默认 inherit = 跟随搜索后端）与
+#     web_fetch_external 档案；endpoint 变化且未显式给 api_key 时清空旧 Key
+#     （避免把 A 站的 Key 发到 B 站）；QD_WEB_TOOLS / QD_WEB_TOOLS_BACKEND 环境
+#     覆盖生效时不再把该值写进 settings.json。
+#   · Anthropic 入口按请求决定 thinking：客户端显式发 thinking.enabled/adaptive、
+#     budget_tokens 或 output_config.effort 时输出空签名 thinking block（Key /
+#     面板 / QD_ANTHROPIC_THINKING 的显式 off 仍优先）；流式与非流式共用同一决策。
+#     thinking block 固定在 text 之前；stream_anthropic_events 重写块生命周期
+#     （thinking 先开后关、并行工具块不重叠、工具参数缺名先缓冲、坏 JSON 不编造
+#     参数、SEPC 帧索引稳定）。
+#   · Anthropic usage 补 output_tokens_details.thinking_tokens（Claude Code 读
+#     这个键；原来只发 reasoning_tokens，客户端显示 0），两个名字都保留以兼容
+#     既有调用方。
+#   · 显式模型解析拒绝不再重试/换号：上游返回 provider_error + "Cannot find
+#     model"（400/404）时归请求级故障（_is_upstream_model_rejection），不冷却账号、
+#     不轮换、不自动重试；日志只记状态/区域/消息数/工具数/图片数，不写请求正文；
+#     SSE 内嵌同形态错误也识别并按同一路径收尾。
+#   · 出站 web 设置与续轮快照守卫：settings.json 读失败/非对象时拒绝覆盖
+#     （_load_for_update），endpoint 变更清 Key（搜索与抓取各自）；续轮
+#     （pending hosted tools）只比较本次实际还会用到的工具配置，不再因为无关后端
+#     变化而 400。
+#   · 模型目录新增限时活动模型 HungerG（INTL 区、free、四档思考、1M/400K/200K
+#     上下文），并加 CATALOG_SUPPLEMENTS 到期时间（epoch 秒）：活动期内即使官方
+#     动态目录没列出也保留可见，到期后自动回到动态口径。
+#   · 出站身份句守卫（qoder_identity_guard.py）：上游对第三方 Agent 品牌身份句
+#     （"You are Claude Code," / "powered by DeepSeek Harness."）做大小写敏感的字面
+#     检测，命中返回 HTTP 200 + SSE 内嵌 403/10605/RESOURCE_LIMIT（硬拒，不是真实
+#     排队）。通用品牌正则、只在逗号/句号前插一个空格做最小中和、自家品牌 Qoder
+#     豁免、无命中返回原对象（零复制）。处理 system + 全部历史消息的文本 part 与
+#     reasoning_content；build_qoder_body 在 flatten 之后接入。
+#     开关 QD_IDENTITY_GUARD / settings.json 的 identity_guard。本仓**跟随上游
+#     默认（关闭）**：它会在命中句里改写提示词，属于产品策略，不在同步时替用户
+#     打开；docker-compose / .env.example / docs/qoder.md 只提供透传与说明
+#     （设 1 开启）。embedded.py 不注入该变量。
+#   · 网关默认值加固：推理凭据只认 Authorization / x-api-key，不再接受 ?key=；
+#     /accounts/export 默认只导出元数据（字段白名单），可恢复备份改走本地命令
+#     --backup-accounts；面板口令至少 12 位、非默认值，会话 token 绑定当前口令
+#     版本；默认口令不再是 "admin" 而是「未设置 → 面板锁定」，需
+#     --set-panel-password 在服务器本地设置；settings.json 原子写、所有写入先
+#     _load_for_update（读失败不覆盖）；API Key 比较改字节（surrogate 安全）；
+#     _is_loopback 用 ipaddress；请求行日志去掉 query；/realm 与设置类路由补
+#     面板鉴权；敏感响应加 Cache-Control: no-store；桌面凭据导入只接受服务端
+#     扫描结果，网络盘 / UNC / 符号链接一律拒绝。
+#   · 签到回执「未新增积分」不再显示成「领取成功 +0」：claim_campaign 把
+#     benefit.amount / amount 单独归一（malformed 记 0），新增 amount_reported
+#     区分「上游明确回报 0」与「上游没回报金额」；run_checkin 只在 only_daily 且
+#     earned==0 时改写文案。新增 state 字段（claimed / already_claimed /
+#     no_credit），供上层区分「真领到」与「上游已处理但没积分」。
+#   · Chat Completions 已知目录模型被上游回报通用标签 auto 时，响应 model 回显
+#     请求名；上游明确回报的其他模型名、未知 / BYOK 模型、自动路由都不改写，
+#     usage 的 upstream_model_key 与 resolved_model 仍独立记账。
+#   · 思考意图审计：requested_effort 拆成 reasoning_request，返回 (档位, intent)，
+#     intent 区分 absent / level / disabled / enabled_default / budget_unsupported /
+#     unrecognized；显式关闭思考都归 disabled。intent 随 session_trace 落 usage 行
+#     的 reasoning_intent 字段。
+#   · chat done 日志带 reasoning_tokens，model 用 %r 并截到 120 字符（避免超长
+#     模型名把日志行撑爆）。
 
-# ---- 2026-11 第二批：1.9.9 (d0f4837) → 1.9.11 (44b6f33)，4 个非 merge 提交
-#      整目录重新 vendor（唯一变动的协议文件仍是 qoder_proxy.py），
-#      server/platforms/qoder/_vendor/README.md 的版本戳已由脚本更新。
-#      已取：
-#        · f0b41e4 持久排队诊断：上游长时间排队（6020/6021）时不再被误判成
-#          「成功但零输出」；等待/预算/排队位置写进日志与错误路径。
-#        · adeadcb + deb48f8 面板关闭网关（POST /admin/shutdown）：三层闸门
-#          （面板会话 + 本地来源/显式 confirm + QD_SHUTDOWN_DISABLE）与优雅退出。
-#          token-farm 内置网关跑在 uvicorn 进程里，embedded.py 在导入上游前
-#          设 QD_SHUTDOWN_DISABLE=1，误触不会把整个后端带走。
-#        · 44b6f33 流失败收尾 + 实际模型身份审计：上游建流后失败/中断时补齐
-#          终止帧与错误归因；响应模型名以实际路由结果为准。新增
-#          QD_UNKNOWN_MODEL=pass|auto|error，默认 pass 与旧行为一致。
-#      未取：
-#        · 协议层仍不取上游 dashboard / i18n / admin UI / 自更新 / Docker / CI；
-#          只有 qoder_proxy.py 的协议与运维语义进入副本。
-#        · 账号权重补丁仍由本仓维护，vendor 后已重新应用
-#          （server/tests/test_qoder_vendor.py 守着重跑）。
-#        · 锚点提交：44b6f3377a68e20f0f6d2fb4a626ca616db2415f（v1.9.11）
-#          上一次基线：d0f4837c8f38c090f6d76baadc3da2c09f5c66c0（v1.9.9）
+# 有意偏离
+#   · 面板 / 看板（dashboard.html、i18n/、qoder_admin.py 的 UI 路由、赞助入口、
+#     统计页视觉重构、登录转场动效）：token-farm 有自己的前端，副本里这些路由
+#     只是死代码（qoder_admin.py 因 qoder_proxy 模块级导入而必须一起 vendor）。
+#   · 上游自更新 / Dockerfile / 启动停止脚本 / CI / tests 目录：不属于协议层，
+#     token-farm 的发布链自己管理。
+#   · Docker 默认 PID1 与 compose 相关改动：token-farm 以 uvicorn 启动，不使用
+#     上游 main()。
+#   · 面板侧的 /settings/web-tools 表单：token-farm 的入口仍是平台设置的
+#     「本地 Web 工具」布尔开关，只切 enabled，不改 backend；要用官方 / 外部后端时
+#     在 accounts/settings.json 里配。
+#   · 面板侧的「省略默认系统提示词」开关：token-farm 平台设置暂不暴露，该值保持
+#     默认 false（可在 accounts/settings.json 手工配置）。
+#   · qoder_updater 的自更新改动只是随文件保留，token-farm 不调用。
+#   · 版本号与 CHANGELOG 本身：参考仓自己的发布提交。
 
-# ---- 2026-11 第三批：1.9.11 (44b6f33) → 1.9.12 (25d0594)，7 个非 merge 提交
-#      整目录重新 vendor。这一批不是「一个文件的小修」：新增三个模块、改写了
-#      联网工具链与 Responses 回放层，所以按能力逐项确认，不是照抄提交。
-#      已取（副本里与上游逐字节一致，只有导入改写）：
-#        · 7c5ac531 联网工具后端可选 + Responses 托管工具：新增 qoder_web_response.py
-#          （请求级证据、引用渲染、Responses 事件回放）、qoder_external_web.py
-#          （SearXNG / Tavily / Brave / Serper / 自定义），qoder_webtools.py 从
-#          「本地引擎」扩成三种后端；/settings/web-tools 从布尔开关变成
-#          {enabled, backend, external} 配置，qoder_settings.py 新增
-#          web_tools_config / set_web_tools_config。
-#        · 09ee227f 官方搜索 / 抓取后端（qoder_official_web.py）：用调用方自己的
-#          CN / INTL 账号签名调 /algo/api/v1/webSearch/oneSearch 与 /webFetch；
-#          VPC 账号与跨区借用凭据都显式拒绝。为此 qoder_accounts.http_json 新增
-#          follow_redirects（官方请求不跟重定向，避免把签名 POST 转发到别处）。
-#        · 6c85790e / 7fc498d6 托管工具收尾加固：_chat_chunks 支持 reasoning 与
-#          tool_calls、aggregate_stream(require_terminal=) 拒绝「没有终止帧」的
-#          上游流、iter_inner_sse 在托管模式下拒绝内嵌 error 帧、预算用尽后补
-#          一轮总结（此前最后一轮工具结果会被丢掉）、token 明细按字段累加。
-#        · 2dff160c Responses 流式工具入参 + 终态：function_call_arguments
-#          的首个分片不再丢空白、custom 工具在收尾时一次性回放完整 input，
-#          finish_reason=content_filter 也归入 incomplete（此前只认 length）。
-#        · 5f9a8089 托管执行前拒绝内嵌上游错误：上游在同一响应里既给 stop 帧
-#          又给 error 帧时，不再把错误体当成正文回放、也不执行其中的工具调用。
-#        · 25d05944 调度器尊重「已暂停」：启动巡检改 wait(10) 可取消，暂停状态
-#          下不跑初次巡检；token-farm 不启动调度器（embedded.py 不创建
-#          Scheduler），取它是为了让副本与上游一致、避免以后接上时踩坑。
-#      未取（副本里没有，也不需要）：
-#        · dashboard.html / i18n/ / docs/official-web-tools.md / scripts/probe_* /
-#          tests/_test_* / Dockerfile / docker-compose.yml：面板与发布链是自己的。
-#        · 面板侧的 /settings/web-tools 表单（dashboard.html）：token-farm 的入口
-#          仍是平台设置的「本地 Web 工具」布尔开关，只切 enabled，不改 backend；
-#          要用官方 / 外部后端时在 accounts/settings.json 里配（文档已写明）。
-#        · 账号权重补丁仍由本仓维护，vendor 后已重新应用
-#          （server/tests/test_qoder_vendor.py 守着；本批新增两条清单守卫：
-#          副本里出现的每个 qoder_* 包内导入都必须在 MODULES 里）。
-#        · 锚点提交：25d05944cdc9b36cb69b162d9cba0d8e8989f4db（v1.9.12）
-#          上一次基线：44b6f3377a68e20f0f6d2fb4a626ca616db2415f（v1.9.11）
-
-# ---- 2026-11 第四批：1.9.12 (25d05944) → 1.9.13 (285d98be)，4 个非 merge 提交
-#      整目录重新 vendor（变动的协议文件：qoder_accounts.py、qoder_proxy.py、
-#      qoder_scheduler.py、qoder_settings.py、qoder_tasks.py；无新增模块 / 数据
-#      文件，MODULES / DATA_FILES 不变）。_vendor/README.md 与 __init__.py 的
-#      版本戳已由脚本更新。
-#      已取（副本里与上游逐字节一致，只有导入改写）：
-#        · 958f14f6 签到保留上游奖励拒绝语义：活动返回的 failureCode 优先于
-#          errorCode，SAME_PERSON_ALREADY_CLAIMED 仍归 blocked，success=false
-#          不再被当成领取成功；兑换码缺货 / 任务未完成分别归入 pending / locked，
-#          其余拒绝写进错误明细，不再静默吞掉（run_checkin 结果为此返回 ok=false，
-#          避免把服务端拒绝变成对旧端点的再次领取）。
-#        · f57c56e9 允许省略默认 Qoder 系统提示词：新增 settings
-#          omit_default_system_prompt（默认关闭），默认仍保留 baseprompt 模板里的
-#          官方 system 提示词，仅显式开启时才清空；qoder_proxy 的 SYSTEM_PROMPT
-#          默认值从 "You are a helpful assistant." 改为 None，构建请求体逻辑与
-#          旧默认行为等价。
-#        · 1a9ae799 保护 prompt 设置写入与面板刷新：set_omit_default_system_prompt
-#          在 settings.json 无效时拒绝覆盖，保存路由校验布尔类型并回 400/500；
-#          runtime_settings_view 暴露该开关。
-#        · 285d98be 版本号提升到 1.9.13。
-#        · 431c3f01 是 PR #166 的 merge 提交本身，未单独取；其内容已随
-#          f57c56e9 / 1a9ae799 进入副本。
-#      本地适配：
-#        · 账号权重补丁仍由本仓维护，vendor 后已重新应用（qoder_accounts.py 的
-#          WEIGHT_MIN/WEIGHT_MAX、normalize_weight/selection_weight、
-#          Account.weight、_weighted_pick、_rotate_pick/_rotate_unweighted、
-#          set_weight；qoder_proxy.py 的 /accounts/weight），
-#          server/tests/test_qoder_vendor.py 守着重跑。
-#        · embedded.py：1.9.13 移除了 DEFAULT_SYSTEM_PROMPT 常量，初始化处改为
-#          proxy.SYSTEM_PROMPT = None（与上游默认一致，默认行为不变）。
-#      未取（副本里没有，也不需要）：
-#        · dashboard.html / i18n/ / docs/ / tests/_test_*：面板与发布链是自己的。
-#        · 面板侧的「省略默认系统提示词」开关：token-farm 平台设置暂不暴露，
-#          该值保持默认 false（可在 accounts/settings.json 手工配置）。
-#        · 锚点提交：285d98be756e3f20a51a2a35b4ea7a575e107b1c（v1.9.13）
-#          上一次基线：25d05944cdc9b36cb69b162d9cba0d8e8989f4db（v1.9.12）
-
-# ---- 2026-11 第二批：v1.9.13 (285d98be) → v1.9.14 (88753423)，6 个非 merge 提交
-#      整目录 re-vendor 到 v1.9.14，副本按上游逐字节对齐（仅保留包内相对导入
-#      与账号权重补丁）。本批改动集中在 Anthropic 协议的**托管网络工具**：
-#        · 3eeea0f7 / 0460afdd / 91e9d72c / 0d8c507c / 95cc3105 / 1441e49f
-#          新增 `qoder_anthropic_web.py`：把 `web_search_20250305` /
-#          `web_fetch_20250910` 两类服务端工具翻成 Qoder 的托管工具调用，
-#          并按 Anthropic 的事件序列回给客户端（`server_tool_use` →
-#          `*_tool_result` → 继续推理）。含「混合托管工具与客户端工具」的续轮
-#          （`0460afdd`）、托管工具的 `tool_choice` 与续轮上限（`0d8c507c` /
-#          `95cc3105`）、非法 named choice 与显式 usage 的拒绝（`1441e49f`）。
-#          `qoder_proxy.py` 同步加了挂载点；`qoder_webtools.py` /
-#          `qoder_web_response.py` 只做小改。
-#      本地适配：
-#        · `tools/vendor_qoder.py` 的 `MODULES` 加 `qoder_anthropic_web.py`；
-#          该文件依赖 `qoder_web_response` / `qoder_webtools`，两者本就在副本里。
-#        · 账号权重补丁重新应用（`WEIGHT_MIN/MAX`、`normalize_weight`、
-#          `selection_weight`、`Account.weight`、`_weighted_pick`、
-#          `_rotate_unweighted`、`set_weight`、`/accounts/weight`），
-#          `--check` 通过，`test_qoder_vendor` 守着。
-#        · `_vendor/__init__.py` 版本戳 1.9.14 / 88753423e41c…。
-#      未取：`88753423` 是版本号与发布说明本身。
-#      锚点提交：88753423e41c25b82afea22f271f265f06da2ad8（v1.9.14）
-#      上一次基线：285d98be756e3f20a51a2a35b4ea7a575e107b1c（v1.9.13）
-
-# ---- 2026-11 第五批：1.9.14 (88753423) → 1.10.1 (3cc8617e88)，8 个代码提交
-#      （另有 16445268 只改 docs、ec822b3b / 3cc8617e 是版本发布）。
-#      整目录重新 vendor（变动的协议文件：qoder_anthropic.py、qoder_anthropic_web.py、
-#      qoder_catalog.py、qoder_catalog_intl.json、qoder_external_web.py、
-#      qoder_proxy.py、qoder_settings.py、qoder_webtools.py；无新增模块，MODULES 与
-#      DATA_FILES 不变）。_vendor/README.md 与 __init__.py 的版本戳已由脚本更新；
-#      副本与上游逐字节一致（compare 脚本核对），只有包内相对导入与账号权重补丁。
-#      已取：
-#        · cf7e2cdb1b 抓取（fetch）后端可独立配置：新增 settings 的
-#          web_fetch_backend（inherit|local|qoder|external，默认 inherit = 跟随搜索
-#          后端）与 web_fetch_external 档案；qoder_external_web 增加 FETCH_DEFAULTS /
-#          normalize_fetch / endpoint_origin；qoder_webtools 让搜索与抓取各自解析
-#          后端。endpoint 变化且未显式给 api_key 时清空旧 Key（避免把 A 站的 Key
-#          发到 B 站）；QD_WEB_TOOLS / QD_WEB_TOOLS_BACKEND 环境覆盖生效时不再
-#          把该值写进 settings.json。
-#        · f106a697d2 + 732fb0db31 Anthropic 入口按请求决定 thinking：客户端显式发
-#          thinking.enabled/adaptive、budget_tokens 或 output_config.effort 时输出
-#          空签名 thinking block（Key / 面板 / QD_ANTHROPIC_THINKING 的显式 off 仍
-#          优先）；流式与非流式共用同一决策。thinking block 固定在 text 之前；
-#          stream_anthropic_events 重写块生命周期（thinking 先开后关、并行工具块
-#          不重叠、工具参数缺名先缓冲、坏 JSON 不编造参数、SEPC 帧索引稳定）。
-#          同时 workload 会为托管工具段选择同一 thinking 决策。
-#        · 71b9f40f0c Anthropic usage 补 output_tokens_details.thinking_tokens
-#          （Claude Code 读这个键；原来只发 reasoning_tokens，客户端显示 0），
-#          两个名字都保留以兼容既有调用方。
-#        · d91956c340 显式模型解析拒绝不再重试/换号：上游返回
-#          provider_error + "Cannot find model"（400/404）时归请求级故障
-#          （_is_upstream_model_rejection），不冷却账号、不轮换、不自动重试；日志
-#          只记状态/区域/消息数/工具数/图片数，不写请求正文；SSE 内嵌同形态错误
-#          也识别并按同一路径收尾。
-#        · 631909c6e0 出站 web 设置与续轮快照守卫：settings.json 读失败/非对象时
-#          拒绝覆盖（_load_for_update），endpoint 变更清 Key（搜索与抓取各自）；
-#          续轮（pending hosted tools）只比较本次实际还会用到的工具配置
-#          （operational_config + relevant_names），不再因为无关后端变化而 400。
-#        · ef8e53e024 模型目录新增限时活动模型 HungerG（INTL 区、free、四档思考、
-#          1M/400K/200K 上下文），并加 CATALOG_SUPPLEMENTS 到期时间（epoch 秒）：
-#          活动期内即使官方动态目录没列出也保留可见，到期后自动回到动态口径；
-#          队列探针文案补充说明。qoder_catalog_intl.json 快照同步该条目。
-#      未取（副本里没有，也不需要）：
-#        · dashboard.html / i18n/en.json / docs/*.md / tests/_test_*：面板与发布链
-#          是自己的。上游这一批把 fetch 后端配置做进了 dashboard 表单，token-farm
-#          没有托管工具设置界面，配置入口仍是平台设置的环境变量或
-#          accounts/settings.json（与第三批一致）。
-#        · ec822b3b1e / 3cc8617e88：版本号与发布说明本身。
-#        · 16445268d4：只改 docs/clients.md 与 docs/models.md 的说明，无可落地代码。
-#      本地适配：
-#        · 账号权重补丁重新应用（qoder_accounts.py 的 WEIGHT_MIN/WEIGHT_MAX、
-#          normalize_weight/selection_weight、Account.weight、_weighted_pick、
-#          _rotate_pick/_rotate_unweighted、set_weight；qoder_proxy.py 的
-#          /accounts/weight，路由锚点从 1.9.14 的 /accounts/enable 段迁到 1.10.1 的
-#          /accounts/set 段之后）。--check 通过，test_qoder_vendor 13 项通过；
-#          qoder 相关测试 132 项通过。
-#        · embedded.py 无需改动：上游 main() 的初始化步骤没有新增模块级状态；
-#          SYSTEM_PROMPT 默认仍是 None，embedded.py 显式赋值与之等价。
-#      锚点提交：3cc8617e88efd57c76a20a9ca20fb6f224daa913（v1.10.1）
-#      上一次基线：88753423e41c25b82afea22f271f265f06da2ad8（v1.9.14）
-
-# ---- 2026-11 第六批：1.10.1 (3cc8617e88) → 1.10.3 (36fa929592)，5 个非 merge 提交
-#      （另有 c3bb164d 是 PR #168 的 merge 提交；5 个里的 36fa9295 是版本发布本身）。
-#      整目录重新 vendor（变动的协议文件：qoder_accounts.py、qoder_proxy.py、
-#      qoder_settings.py、qoder_updater.py，新增 qoder_identity_guard.py；
-#      qoder_anthropic.py / qoder_anthropic_web.py / qoder_catalog.py /
-#      qoder_external_web.py / qoder_webtools.py 只有行尾差异，内容与 1.10.1 一致）。
-#      MODULES 新增 qoder_identity_guard.py；_vendor/README.md 与 __init__.py
-#      的版本戳已由脚本更新。
-#      已取：
-#        · 5c51a547 + 3c2e507c + 9308852c 出站身份句守卫（PR #168）：上游对
-#          第三方 Agent 品牌身份句（"You are Claude Code," /
-#          "powered by DeepSeek Harness."）做大小写敏感的字面检测，命中返回
-#          HTTP 200 + SSE 内嵌 403/10605/RESOURCE_LIMIT（硬拒，不是真实排队）。
-#          新增 qoder_identity_guard.py：通用品牌正则、只在逗号/句号前插一个
-#          空格做最小中和、自家品牌 Qoder 豁免（避免普通请求缓存前缀漂移）、
-#          无命中返回原对象（零复制）。处理 system + 全部历史消息的文本 part
-#          与 reasoning_content；build_qoder_body 在 flatten 之后接入，最新
-#          用户提示词从处理后的 messages 取，避免 chat_context 副本漏出。
-#          开关 QD_IDENTITY_GUARD / settings.json 的 identity_guard。
-#          本仓**跟随上游默认（关闭）**：它会在命中句里改写提示词，属于产品
-#          策略，不在同步时替用户打开；docker-compose / .env.example /
-#          docs/qoder.md 只提供透传与说明（设 1 开启）。embedded.py 不注入该
-#          变量。
-#        · 9ffe4f69 网关默认值加固（v1.10.2）：
-#          - 推理凭据只认 Authorization / x-api-key，不再接受 ?key=；
-#          - /accounts/export 默认只导出元数据（字段白名单），可恢复备份改走
-#            本地命令 --backup-accounts；
-#          - 面板口令至少 12 位、非默认值，会话 token 绑定当前口令版本；默认
-#            口令不再是 "admin" 而是「未设置 → 面板锁定」，需
-#            --set-panel-password 在服务器本地设置；
-#          - settings.json 原子写（mkstemp + utf-8-sig 读）、所有写入先
-#            _load_for_update（读失败不覆盖），改密码 / 模型上下文等补锁；
-#          - API Key 比较改字节（surrogate 安全）；_is_loopback 用 ipaddress；
-#            请求行日志去掉 query（避免凭据进日志）；/realm 与设置类路由补
-#            面板鉴权；敏感响应加 Cache-Control: no-store；
-#          - 桌面凭据导入只接受服务端扫描结果；网络盘 / UNC / 符号链接一律
-#            拒绝；新增仅终端可用的 --import-local-credential。
-#          - 新增 --set-panel-password / --backup-accounts /
-#            --import-local-credential 三个离线入口（token-farm 不调用，
-#            副本随文件一起保留）。
-#      本地适配：
-#        · 明文导出：上游 1.10.2 起 /accounts/export?secrets=1 一律 403，而本仓
-#          管理端「导出明文凭据」经内置网关 HTTP 导出。改为只对同时持有网关
-#          API Key 的调用方放开 secrets（内置网关的 Key 每进程随机、只在内存），
-#          只有 X-Panel-Token 的浏览器面板仍只能读元数据；落点在该分支，另增
-#          一行 import hmac。
-#        · 账号权重补丁重新应用（WEIGHT_MIN/WEIGHT_MAX、normalize_weight、
-#          selection_weight、Account.weight、_weighted_pick、_rotate_pick/
-#          _rotate_unweighted、set_weight；/accounts/weight 路由锚点仍在
-#          /accounts/set 之后）。--check 通过，test_qoder_vendor 19 项通过；
-#          qoder 相关测试 98 项通过。
-#        · embedded.py：无逻辑改动（身份守卫默认关闭，跟随上游；面板口令仍由
-#          embedded 首次随机设置，满足新口令策略的 12 位下限）。
-#      未取：
-#        · dashboard.html / i18n / docs / tests / Dockerfile / docker-compose /
-#          SECURITY.md：面板与发布链是自己的；
-#        · qoder_updater 的自更新改动只是随文件保留，token-farm 不调用。
-#      锚点提交：36fa929592684c0676e3167b812a158edbf036f2（v1.10.3）
-#      上一次基线：3cc8617e88efd57c76a20a9ca20fb6f224daa913（v1.10.1）
-
-# ---- 2026-11 第二十四批：v1.10.3 (36fa929592) → v1.10.4 (2b0981c991)
-#      上游 1 个非 merge 提交（2b0981c991），整体重 vendor 到 v1.10.4。
-#      已取：
-#        · 签到回执「未新增积分」不再显示成「领取成功 +0」（#174）：
-#          claim_campaign 把 benefit.amount / amount 单独归一（malformed 记 0，
-#          不再当成正收益），新增 amount_reported 区分「上游明确回报 0」与
-#          「上游没回报金额」；run_checkin 只在 only_daily 且 earned==0 时改写
-#          文案，其余路径照旧。新增 state 字段（claimed / already_claimed /
-#          no_credit），供上层区分「真领到」与「上游已处理但没积分」。
-#        · Chat Completions 已知目录模型被上游回报通用标签 auto 时，响应 model
-#          回显请求名（#175）：_chat_display_model + iter_inner_sse(chat_display)
-#          / _chat_chunks(chat_display)；上游明确回报的其他模型名、未知 / BYOK
-#          模型、自动路由都不改写，usage 的 upstream_model_key 与 resolved_model
-#          仍独立记账。
-#        · 思考意图审计（#176）：requested_effort 拆成 reasoning_request，返回
-#          (档位, intent)，intent 区分 absent / level / disabled /
-#          enabled_default / budget_unsupported / unrecognized；显式关闭思考
-#          （thinking=false、enable_thinking=false、reasoning.enabled=false、
-#          thinking.type=disabled、effort=off/none）都归 disabled。intent 随
-#          session_trace 落 usage 行的 reasoning_intent 字段。
-#        · chat done 日志带 reasoning_tokens，model 用 %r 并截到 120 字符
-#          （避免超长模型名把日志行撑爆）。
-#      本地补丁：账号权重、明文导出照旧重新应用（vendor 脚本会覆盖，已按
-#      _vendor/README.md 的落点重放）。--check 通过，test_qoder_vendor 19 项、
-#      Qoder 四套件 100 项通过。
-#      未取：
-#        · dashboard.html / i18n / docs/api.md / CHANGELOG / tests：面板与发布链
-#          是自己的；上游那两份 JS 测试只测它自己的 dashboard 渲染。
-#      锚点提交：2b0981c99166d681cdc8c9b38629c8c1b7306634（v1.10.4）
-#      上一次基线：36fa929592684c0676e3167b812a158edbf036f2（v1.10.3）
-#
-# ---- 2026-12-01 同步（0 取）----
-#      当前 HEAD 仍是 2b0981c991（v1.10.4），与锚点相同，无新提交。
-#      锚点不动。
-
+# 本地补丁（每次 vendor 后重放）
+#   · 账号权重：qoder_accounts.py 的 WEIGHT_MIN/WEIGHT_MAX、normalize_weight/
+#     selection_weight、Account.weight、_weighted_pick、_rotate_pick/
+#     _rotate_unweighted、set_weight；qoder_proxy.py 的 /accounts/weight。
+#   · 明文导出：上游 1.10.2 起 /accounts/export?secrets=1 一律 403，而本仓管理端
+#     「导出明文凭据」经内置网关 HTTP 导出。改为只对同时持有网关 API Key 的调用方
+#     放开 secrets（内置网关的 Key 每进程随机、只在内存），只有 X-Panel-Token 的
+#     浏览器面板仍只能读元数据；落点在该分支，另增一行 import hmac。
+#   · embedded.py：上游 1.9.13 移除了 DEFAULT_SYSTEM_PROMPT 常量，初始化处改为
+#     proxy.SYSTEM_PROMPT = None（与上游默认一致，默认行为不变）。

@@ -1,1804 +1,481 @@
-# 已人工核对过的 workbuddy2api-panel 提交 —— 本次同步的来源。
+# workbuddy2api-panel / workbuddy-manager —— 本仓库面板与网关上游的协议事实来源。
 #
-# 同步的是「对本项目有益」的能力，不是整套 Go 实现：只移植协议无关的
-# 运维 / 观测 / 调度语义能力（请求 ID、Prometheus、隐藏模型、通用 Webhook、
-# 原子写盘、入站体上限、超时与关停、CST 日界、保活窗口）。
-# 记录方式：一次同步对应一个提交；后续再同步时追加新行并更新 docs。
-# 尚未同步、但已评估过的候选能力见 docs/upstream-sync-misakano.md（基线之后）
-# 与 docs/upstream-sync-baseline-gaps.md（基线之前一直没移植的）。
-# 参考仓基线已推进到 7a48d72e（2026-11-13），那一份清单按 76 个非 merge 提交
-# 重扫过；本文只记**已经实际同步**的提交，未同步的提交号不要提前写进来。
-# 仓库：https://github.com/misakano7545/workbuddy2api-panel
-49fad282fb0d6d2e8c483bcbc3940a0031dfcb19
-
-# ---- 2026-11 第一批（六项，全部落地；详见 docs/upstream-sync-baseline-gaps.md
-#      的「同步状态」表）。其中 b494426a / c6f953a7 晚于 49fad282（基线之后），
-#      另 7 个早于基线、属于「基线之前一直没移植」的缺口——所以前两个在
-#      misakano 那份的「基线之后」提交索引里，后七个不在。
-#      标了「部分同步」的只取了列出的那部分，不要当成整提交已合入。
-
-# 状态文件落盘掉电安全（safefile）→ internal/safefile + pool/auth 两处接入
-4356a346f8ff156ae987d6391b1f60a191ac4400
-# Go 侧入站请求体上限（部分同步：只取上限与排空；同提交里的 11140 连坐保护未取，
-# 见 docs/upstream-sync-misakano.md 的 M-P0-1）
-b494426abad8c45db08d5ae5b82e55eda6f311cd
-# 慢上传可见性（部分同步：只取 3 秒 WARN；同提交里的在途名额释放回归未取）
-c6f953a7b3c75046cd721598fa6493652b6b7a7c
-# 优雅关停窗口可配且超时不再静默（部分同步：只取 server 段与 Shutdown 错误处理；
-# 同提交里「启动期 Fatal 前落盘池状态」未取）
-1e7a693b0e35e4a6c6c25d2591bba75b91aee7f8
-# 入站读取上限可配（部分同步：只取读取超时；同提交里的 expiring_soon 文档改动未取）
-16f83d753690b50397ec3725619466e6227390d6
-# CST 日界与钟点统一（internal/cst，9 处迁移）
-025cc107ab85300d2aeef517899158cc22bf1111
-# schedule.keepalive_refresh_window（只保留「校验拒绝 <=0」一种口径，
-# 未照抄参考仓运行期把 0 当「不过滤」的历史遗留）
-764293b8bfe74c0d4f48332890046df08c7c6e0a
-# models.hidden 黑名单：列表过滤 + 点名 404（Go 侧）
-b7297e5c7e3d9114fbcd857342463602601c3646
-# models.hidden 生效面补全（部分同步：只取 hidden；同提交里的「静态 API Key
-# 账号接入」与 dns_servers 覆盖未取——API Key 账号会撞 auth.NeedsRefresh 的
-# ExpiresAt<=0 陷阱，要接的话必须同时改）
-5ce1a2f429bc4871d36384445ace661ae0008383
-
-# ---- 2026-11 低风险九项：基线之后（参考仓 7a48d72e 之后）的一页摘要表里
-#      前 9 项，逐项按本地风格重写落地。与上面「第二批（改流量分布、需灰度）」
-#      不是同一批——那批还没做。标了「部分同步」的只取了列出的那部分。
-
-# 一个 data: 行里塞了多个 JSON 时拆分（sse.go 流式 + Aggregate 两条路径）
-afb5f224404f001d5250075d217f12e00bce6a10
-# 同 uid 多文件按 mtime 最新胜出（Go 侧；Python 侧 tencent.py 的同类排序未动）
-97d3f259a59eb8f07674ca5caf54eed84d2795d1
-# buddyapp_enter_click 的 isFirstPage 改布尔（task_runner.py 两处）
-8818458b899a44fdab3a188b3e82a3986b716487
-# 上游断流补截断终态 finish_reason=length（流式 + Aggregate 同口径）
-84a48d9edbec742ce8b15a578fc53641af740c5f
-# 请求级错误不再解绑会话粘性（failKeepBinding；渠道校验仍走 fail()）
-2b210e92dcbce09cdc5edc78339280e01e8baf4e
-# 11134 供应商过载归上游容量信号（ErrUpstreamQueue 改名 ErrUpstreamBusy，
-# 部分同步：只取 11134 + retry_policy.retry_after + 不解绑；6020 的「不再轮转」
-# 语义本地此前已有，6021 一并归入）
-48306862ff072284e004cfd43b857430e9038f7e
-# 出站补位空 text 段 + reasoning 镜像（部分同步：11151 归请求级本地此前已有，
-# 只取 guardEmptyTextParts + mirrorUpstreamReasoning；镜像放在 sanitize 之后，
-# 参考仓在之前——先镜像会把未净化原文抄进 reasoning）
-f987bacc555d7ef340654be42780673bb6ef5c9c
-# 清洗上游注入的身份指令 + ErrHardCredit 文案去「等签到恢复」（issue #187/#191）
-8f9fa3c550345282b2b7df06522011f648bfe5da
-# /v1/models 透出 promo_factor / promo_credits / promo_label（issue #203；
-# 部分同步：只取 modelPromotions 解析 + 三字段透出；未取同提交里的
-# modelTiers 文案透出与 PromoNote hover 说明）
-b64773e85c4f9dcb1e73cf6d4f2010fa55ff66a8
-# 签到「请稍后重试」的分钟级自动补签（10m/40m 两轮，不阻塞主批；
-# 部分同步：只取 checkin_retry.go + pool 侧签到记账；未取同提交里依赖的
-# GetCheckinActivityStatus / IsTransientBilling / SupportsPersonalEndpoints，
-# 改用本地已有的 checkinRetryable 判据）
-1adfa52099e2606c2519c7dc4f066fe34c0d10b8
-
-# ---- 2026-11 第二批：上游 workbuddy-manager（Go 网关仓）
-#      仓库：https://github.com/ithtelab/workbuddy-manager
-#      范围：80b4b21（v2.11.10）→ 8b5a4df4（v2.11.14），30 个非 merge 提交
-#      （区间内共 38 个提交，另 8 个是 merge）。
-#      这是另一套运行时（Go），与上面的 misakano 面板仓**不是同一来源**；
-#      只移植对本项目有益的部分，不整段合并。
-#      已取：
-#        · Go 网关补丁 0051–0056（sanitize tools/description、配置热重载、429
-#          最早重置、HTTP/2 transport、排队等待、模型冷却 reset_at 保留）；
-#        · 面板侧：余额公开接口与版本域、积分礼包口径、账号日志回填 tie-break、
-#          模型目录裁剪、Docker 更新守护（auths 持久化 / PID1 等待）、reload
-#          状态自愈、代理探测提示、多分组任务日志采集、reset_at 展示、按 uid
-#          复用凭据文件、重登目标锁定、调度归属（#375）与 reload 待处理保护
-#          （#419）、统计自定义日期范围与按账号/账号×模型聚合、成功请求趋势线、
-#          弹窗打开时隐藏 dock。
-#      未取：
-#        · Trace Tap（调用抓包）整段：新表、所有转发路径的采集点、/traces 页面
-#          与导航、tap 测试与文档；与本地定位不符，收益不足以覆盖维护面。
-#      注：上面「已取」是**批次级**判定。其中 c58f75c1 / 89d0dc82 有若干子项
-#      当时只落地一半（代理探测提示后端有、前端没显示等），已在下方
-#      「第二批补漏」段逐项补齐，以那一段为准。
-8b5a4df412b86d29b92c4740d0c9adc1f6750b99
-
-# ---- 2026-11 第二批补漏：上面那一批里「只差入口/展示」的子项
-#      仓库：https://github.com/ithtelab/workbuddy-manager
-#      核对方式：把 80b4b21..8b5a4df4 的 30 个非 merge 提交按「新增标识符」
-#      逐个回查本地代码，发现下列子项此前被整批记为已取，实际未落地：
-#        · c58f75c1 的**登录页表单安全**（其余三项 reload 读侧自愈 /
-#          credits 到账时间三元组 / keep_task_scheduler 改 async 本地都已有）：
-#          静态导出页在 JS 就绪前是原生表单，提前点登录会走默认 GET，把
-#          `?username=…&password=…` 拼进地址栏（浏览记录 / 反代日志 / Referer）。
-#          本地补：`login/page.tsx` 加 `method="post"` + 按钮 `!ready` 挂载门，
-#          新增 `server/tests/test_login_form_safety.py` 两个用例。
-#        · 89d0dc82 的四项：代理探测的 `hint` 展示（后端早已返回，前端只读
-#          `error`）、代理「聊天不走这里」作用域警示（`boundTotal` /
-#          `showChatScopeWarn` + 两条 i18n）、登录页 `usernamePlaceholder`
-#          本地化、出站 HTTP/2 的界面入口（Go 侧 config.upstream.http2 →
-#          ConfigureHTTP2 早已齐全，缺的只是 `UPSTREAM_FIELDS` 字段与
-#          `_sanitize_section` 的布尔白名单）。
-#      未取：
-#        · 074f29c0 / 9e85234f 的「表格默认居中 + wb-table-left / wb-first-left」：
-#          纯视觉改动，会改变全站所有表格的观感，需单独评估，暂不跟随。
-c58f75c17d17406d8ce35451f15ac221e0d69a1e
-89d0dc8290cca9841084d352b81cae9dc18bafd2
-
-# ---- 2026-11 第三批：Windows 启动器「开机自启时同时启动项目」
-#      仓库：https://github.com/ithtelab/workbuddy-manager
-#      提交：76e82c59（issue #388；早于基线 80b4b21，属基线之前的存量缺口，
-#            按「本地缺不缺」收录）
-#      问题：启动器的开机自启只把窗口静默到托盘，项目本身仍要用户手点
-#            「启动项目」——那自启就没有意义。
-#      已取：
-#        · `MainForm.cs` 加 `_chkAutostartProject`（勾选写 launcher.conf 的
-#          `autostart_project`，未勾开机自启时禁用）+ `_autoStartOnBoot`
-#          （自启拉起时按偏好自动启动项目）；
-#        · `OnStartClick` 抽出 `StartProject(bool quiet)`：quiet 时错误只写日志、
-#          `_openBrowserOnHealthy = !quiet`（不自动开浏览器）；
-#        · 新增 `test_windows_scripts.py` 的 WindowsAutostartProjectTest 6 个用例。
-#      本地额外加固（参考仓没有，属有意偏离）：
-#        · 端口占用分支也走 quiet（参考仓那里仍无条件 MessageBox.Show）——
-#          自启撞上端口占用会卡在没人点的对话框上；
-#        · 用独立的 `_bootedByAutostart` 记「本次是自启拉起的」：托盘初始化
-#          失败会把 `_startHidden` 清成 false（既定回退行为），若读它则
-#          「同时启动项目」在这类机器上静默失效；
-#        · 启动时机从 `Shown` 改到 `OnHandleCreated` + `BeginInvoke`：实测
-#          （.NET Framework 4.x）窗口被 `SetVisibleCore(false)` 拦下、从未
-#          显示时，`OnLoad` / `OnShown` 都不触发，只有 `OnHandleCreated` 会走。
-#          参考仓挂在 `Shown` 里，等于它的「同时启动项目」在真正的自启场景下
-#          永远不执行，只有托盘注册失败、窗口被迫显示时才碰巧生效；
-#        · `LoadConfig` 回填勾选状态时用 `_autostartLoading` 静音
-#          `OnAutostartProjectChanged`（参考仓没挡）：否则每次打开启动器都会
-#          把 launcher.conf 重写一遍。
-76e82c593039da1b9f919a26110dab5c9aea8b44
-
-# ---- 2026-11 成长任务批：附录 A 的 A-1～A-8 + 附录 B 的 B-8/B-9
-#      仓库：https://github.com/misakano7545/workbuddy2api-panel
-#      范围：连登管家闭环（补签 / 礼包 / 全档兑换 / 抽完次数）+ 两个只读状态
-#      端点。逐项落地说明见 docs/upstream-sync-misakano.md 的 A.1.1。
-#      这一批的提交都早于基线 49fad282（2026-09/10），属于「基线之前一直没移植」
-#      的能力，按「本地缺不缺」收录，与上面的低风险九项不是同一来源批次。
-#      已取：
-#        · 连登管家全链（补签 → 礼包 → 全档兑换 → 抽完次数）+ 与 activity 解耦；
-#        · 本月漏签由近及远补 + 每轮补签卡上限（schedule.makeup_cards_per_round）；
-#        · 新手礼包「先查状态 → 待领才领」+ 同期 guard；
-#        · 国际版签到「先查状态再领」（fail-closed）+ 签到活动状态端点；
-#        · 任务记录新增 streak-bonus 类型（面板 tasklog + 任务页 + 五份 locale）。
-#      未取：
-#        · 官方补偿整条链（状态查询 / 领取 / 排程）：活动 2026-10 已结束，
-#          Go 侧不再自动领，只在 Python 面板保留手动兜底；
-#        · Go 内嵌面板的持久化成长作业（panel/taskjobs.go、tasksweep.go）
-#          与 Go 版 scheduler/growth.go 持久作业：本地是 Python + Next.js，
-#          按 docs/upstream-sync-misakano.md 附录 A.5 不搬。
-1cb4568e8b4052bef33d6aab42c73d51dd40e242
-3b8c4f254ef28ebb32a324b781603da3c99b0702
-d6272fa32ee16cdc8aaf5b1db75212b666aa6961
-16f39d26985eab9d64f65fb78f4309689cb49b5e
-17d12a5fbc26644b5fd4aacf2018dd0fcfc277bd
-ef84fb6a3e71b8169d0880ad9bab792e47ebcfa4
-5367e78dc934d07328d6c012f94b1d8cd6b8464b
-bb6d581a52ebb499d5bbab71b5669b5c4796ee88
-96a33f134dcde4334b681a5d08b1fec6390eb374
-# （本批逐项对照是在参考仓 10d01b48 上复核的；那个 HEAD 本身没有移植，
-#  按本文约定不写提交号，只在 docs/upstream-sync-misakano.md 的 A.1.1 里注明。）
+# 参考仓（只作**协议事实来源**，本仓库不整段合并）：
 #
-# ---- 2026-11 成长任务补强（A-13 盲盒 + A-2 残余 + claim/accept 判据）
-#      无新增参考仓提交：盲盒与补签窗口的语义取自 MIT 许可的
-#      88lin/workbuddy-auto-signin、niyouqianma/workbuddy2api-hub；
-#      misakano 仓的 P1-2 只作为计划条目。逐项见
-#      docs/upstream-sync-misakano.md 的 A.1.2。按本文约定不写未同步的提交号。
-
-# ---- 2026-11 登录与协议批：附录 C 的 C-1 / C-2
-#      仓库：https://github.com/misakano7545/workbuddy2api-panel
-#      范围：参考仓 7a48d72e 之后的 8 个非 merge 提交，取 2 项、跳 4 项、暂缓 1 项。
-#      逐项判定见 docs/upstream-sync-misakano.md 的 C.1，落点与取舍见 C.2。
-#      已取：
-#        · 登录授权链接补真机参数：CN 带 version=5.9.3 + loginSessionId（uuid），
-#          GL 只带 version=5.9.4（官方 platform!=='workbuddy' 直接 return）；
-#          ?platform= 同时从 CLI 改回真机口径（CN workbuddy / GL workbuddy-ai，
-#          取自 product.json 的 authentication.attributes.platform）。
-#          落点是 Python 登录链（server/services/realm.py + tencent.start_login），
-#          因为本地面板的 /login 链在 Python 而非 Go。
-#        · Anthropic 结构化输出：/v1/messages 的 output_config.format{type:json_schema}
-#          映射为 response_format{json_schema:{name,strict,schema}}。只搬语义——
-#          本地 /v1/messages 在 Python server/routers/anthropic.py，参考仓的
-#          Go messages.go 搬不过来。
-#      未取：
-#        · 余额趋势灰线 / 日柱色板口径 / 示例配置 models.allowed 断言（ff398789、
-#          1a294b73、1ad68a0e）：改的是参考仓内嵌面板与它自己的 config 断言，
-#          本地是 Next.js 且没有「按账号的余额曲线」视图。
-#        · 二维码编码器补到 v9（eecc7299）：本地用 qrcode.react，无 v6 长度上限。
-#      暂缓：
-#        · 6020/6021 网关内先等一轮（b957e32b）：那半个提交依赖参考仓自己的
-#          headkeepalive.go（已提交响应头后的 error 帧改造），本地没有该文件
-#          （M-P1-7 未做）。留待与 M-P1-7 一起评估，不单独引入半边语义的开关。
-#      另注：Go 侧 cmd/login 本批刻意未动——它还停在 platform=CLI + CodeBuddy/2.63.2
-#      UA + 缺 x-domain/哨兵头（P2-4 整条），只补 version 会更自相矛盾。
-320f5d4daf65c6acffb3c724c023a959150cd8eb
-0e863d8380d837e1568fce6e14dcfbc02382635c
-fa4d62ceb81fc6714224947a2ec8cd781e47e7db
-
-# ---- 2026-11 第四批：v2.11.15（静态压缩 / 每日限额 / 列表排序 / 搜索透传）
-#      仓库：https://github.com/ithtelab/workbuddy-manager
-#      范围：8b5a4df4（v2.11.14）→ 48ba599b（v2.11.15），18 个非 merge 提交。
-#      已取（按能力重写，不整段 merge）：
-#        · 静态资源 gzip：8ab1f277 的开关 + 234269dc 的「只压静态、不压 API / 流式」。
-#          本地落点 server/main.py 的 StaticGzipMiddleware 与 config 的
-#          WB_GZIP_ENABLED / WB_GZIP_MIN_SIZE。本仓库外层有 @app.middleware('http')
-#          （cache_headers / 限流）会把响应包成流式，全局 GZipMiddleware 的
-#          minimum_size 会失效，所以照 234269dc 只压静态路径；SSE 不在压缩范围内。
-#        · 密钥每日 Token 限额：0e1311d0（db 列 + keysvc 判定 + /v1/usage 透出 +
-#          密钥页字段 + 五语种文案）。口径照抄：按本地日期、跨天读时归零、
-#          与总额度各自独立、任一超限即拒绝。
-#        · 账号列表拖拽排序：f86dc4ea（server/services/accountorder.py、
-#          GET/PUT /api/accounts/order、account-list 的 manual 排序、长按 320ms
-#          交互）。顺序按分组建键、写 settings、读不设管理员门槛，只影响展示。
-#        · 单账号刷新积分 / 到期角标按日合并 / 趋势图积分线：40d95589
-#          （refresh-credits 的 ?file=、CreditCountdown 按日合并、usage-chart 的
-#          credit 序列 + 独立右轴）。
-#        · 弹窗内浮层滚轮：08032232（Popover 的 container 落点 + 源码级守卫测试）。
-#        · Docker data 卷一行切换命名卷：2be01967（compose 的 WB_DATA_VOLUME、
-#          db.py 报错文案、.env.example）。本地卷名 / 服务名适配为
-#          token-farm-data / token-farm；默认仍是 ./data，老部署行为不变。
-#        · /v1/tools/search 透传：dce9acc4（Go 侧 handler + tool_search.go +
-#          agenttool_search.go）与 5e88629f（面板侧按 is_model_list 口径鉴权）。
-#          文档 48ba599b 的落点改为 docs/web-search-passthrough.md + README 的
-#          接口表，因为本仓库没有 dev/upstream-patches 目录，源码直接落在 upstream/。
-#      未取：
-#        · 26410a35 国际版 agenttool base 跟随账号 realm：国际版搜索域没有公开
-#          验证，upstream/ 里的 handler 仍对 global 号直接跳过，不拿生产号试错。
-#        · b51917ff 心跳测试时序、dcb818e6 发版标记：属于上游自己的 CI / 发版，
-#          本地没有对应实现。
-#        · 2a1cd450 / c33e1221 / 4ef69803 的文档截图与 DSH 插件装配说明：截图是
-#          上游面板；插件说明按本仓库文档风格重写在 web-search-passthrough.md。
-#        · c88738bf / 83be527b 的 CHANGELOG 段落：本仓库的更新日志自己写。
-#      本地差异（有意偏离）：
-#        · Python 侧没有 tap 抓包模块，tools/search 的采集点不接（聊天路由同样没有）。
-#        · 五语种文案由本地手工补齐（上游只改中英，或依赖它自己的 locale 生成）。
-8ab1f27706db3935e12bd80cca9909bfd55bf34e
-234269dcca15d197abcd7a953240b3bf1c7d4b0d
-0e1311d01ef65b1edffc73b06a9f00a26208fc8d
-f86dc4eaa2a0867338b58efeba74e72f26f7417d
-40d95589793b095a6ad14d3604314ceb45d28ffb
-08032232d3997bf8ac25c9b406f7563bd77fa4a0
-2be0196736ed3508e11b55e36390b7fac3452bb9
-dce9acc437719c52115efcef8489d545d9ea1d55
-5e88629f559a3e251b2cf5d4f5ada241e646a843
-
-# ---- 2026-11 第五批：v2.11.16 / v2.11.17（网关 CORS + 搜索参数校验）
-#      仓库：https://github.com/ithtelab/workbuddy-manager
-#      范围：48ba599b（v2.11.15）→ f32521fd（v2.11.17），8 个非 merge 提交。
-#      已取（按能力重写，不整段 merge）：
-#        · /v1/tools/search 全参数入站校验：158b7313。query 必须是非空字符串，
-#          type 固定 text2text，max_results 为 1..20 整数（排除 bool），
-#          allowed_domains / blocked_domains 为字符串数组，freshness 属
-#          d1|m1|y1（空串等同不传）；非法值 400 invalid_search_params，且不
-#          消耗账号池搜索配额。落点 server/routers/gateway.py 的
-#          _validate_search_params；合法 body 仍逐字段原样转发、未知字段放行。
-#          文档落点 docs/web-search-passthrough.md。
-#        · /v1、/v2 数据面 CORS 面板可配：5d01b598 + 176e4964 + 7a747c15。
-#          新增 server/services/gatewaycors.py（来源归一化 / 严格布尔 / 条数与
-#          长度上限 / 按路径段匹配）、main.py 的 GatewayCorsMiddleware（预检
-#          直接 204、未放行 403、白名单请求头回显、Vary: Origin 合并、与全局
-#          CORSMiddleware 共存时去重 allow-origin / 丢弃 allow-credentials）、
-#          GET/PUT /api/settings/gateway-cors，以及设置 → 系统 → 网关跨域面板 +
-#          五语种文案。管理面 WB_CORS_ORIGINS 的边界不变（仍禁止 *）。
-#      未取：
-#        · 25d1b904 / f32521fd 发版提交与 bb8238ff 的 CHANGELOG 段落：本仓库
-#          的发版与更新日志自己维护。
-#        · d01c534b 的 DSH 全参数实测截图：与上面 2a1cd450 同因（上游面板
-#          截图，本地文档按自己的风格描述协议与验证方式）。
-#      本地差异（有意偏离）：
-#        · 中间件挂在本仓库已有的 cache_headers / ApiBodyLimit / StripBasePath
-#          之内层，保证子路径部署（WB_BASE_PATH）先剥前缀、再按 /v1、/v2 的
-#          路径段匹配；上游没有子路径中间件，不需要这一层顺序。
-158b7313a618dd30d1a01523ad03905c07afe24b
-5d01b5983b5c80313c75fa59fadb6a7096bfc929
-176e4964036e15ca6972cbda5339fac479e6b112
-7a747c1527650b8aab616bd7b2a1b4724dd02225
-
-# ---- 2026-11 第六批：misakano c4b53cd 逐项评估后的 7 项小修
-#      仓库：https://github.com/misakano7545/workbuddy2api-panel
-#      范围：10d01b48 → c4b53cd（69 提交 = 54 非 merge + 15 merge），54 行逐项
-#            判定见 docs/upstream-sync-misakano.md 附录 D；本轮只取「值得」7 项，
-#            排期 / 需确认 / 随 M-P* 项不在本批。
-#      已取（按能力重写，不整段 merge）：
-#        · 签到回执失败词压过「已签到」03a50ce0：上游 HTTP 200 + code=0 也可能带
-#          失败文案（「签到失败，已签到天数不足 7 天」）。Go 侧
-#          upstream/internal/upstream/client.go 抽出 isAlreadyCheckinMsg，让
-#          IsAlreadyCheckin 共用同一判据；Python 侧 server/services/tencent.py 的
-#          is_already_checkin_message 加失败硬词，checkin() 的 code=0 分支先看
-#          文案，命中返回 -3（可重试）而不是 0。
-#        · 补签按账号错开 + 去重 8a39572f：upstream/internal/scheduler/
-#          checkin_retry.go 增加 retryMu/retryPending 入口去重（手动与排程各自
-#          失败不再重复打同一个号），补签循环按 [gap, 2×gap) 随机间隔、
-#          默认 2s；节奏在入口快照后作参数传入 goroutine。
-#        · LoadDir 只给胜出文件回填 realm 1414e9f7：upstream/internal/auth/auth.go
-#          先收齐全部文件再按 uid 取最后载入者为 winner，只给 winner 做
-#          BackfillRealm + SaveAtomic，落败文件保持原样（避免 mtime 变新导致
-#          双 realm 同 uid 的胜负来回翻）。
-#        · 身份指令改写收窄 767056cc：upstream/internal/upstream/sanitize.go
-#          身份词只作用于 assistant / 回流载体，不再挂进通用特征门控；句尾正则
-#          改成「点后不接字母数字」并保留点后字符，带点身份名（GPT-4.1）不再留
-#          半句。
-#        · 空 text 段逐字节补位 a7983640：upstream/internal/upstream/
-#          empty_text_part.go 改为在原始字符串里定位空 text 段的 value 区间，
-#          只替换那一段，不再整段 json.Marshal（键序 / 数字格式 / 转义不再被
-#          无声改写）。
-#        · 热重载不清空整池 47cc7e22：upstream/internal/pool/watch.go 在目录读
-#          不动或文件数为 0 且池非空时本轮不动；upstream/internal/auth 新增
-#          AdoptNewer，pool.upsertLocked 对已存在账号只采纳更新的令牌字段，
-#          不再换 *Auth 指针覆盖在途刷新。
-#        · 截断终态不盖掉 error 084176e4：upstream/internal/upstream/sse.go 增加
-#          errorSent，error 透传帧后不再补 finish_reason=length / upstream_truncated。
-#      未取：
-#        · 8519ea26 / 74456c87 模型规则、0a2a55fb 默认 + mp 任务列表合并：新功能，
-#          归入排期项（附录 D.4）。
-#        · eca5f30b / f5d08c04 积分语义、2fa6876e 指纹版本：与本地口径冲突或依赖
-#          未移植的指纹层，归入需确认项（附录 D.5）。
-#        · d3edea90 / de24d38f / 7dcae8ed / d700ec56 / 8622073e / 6be18704 /
-#          b60f1c0b：尚未移植的 M-P0-1 / M-P0-4 / M-P1-1 / M-P1-5 / M-P1-10 的
-#          后续修正，实现那几项时一并带上（附录 D.6）。
-#        · 其余为参考仓独有运行时（continue / toolonly / headkeepalive /
-#          responses / videos / narration / proxypool / windowprobe 等）或已覆盖，
-#          逐条见附录 D.7 / D.8。
-03a50ce00c82d089f9da3c3fdddf5a3fb9a5f8bd
-8a39572fe1ef07d410dfe5eaf19138b0d3fbff29
-1414e9f7889ecfd9de4b23b0a09eed7b98bd5b32
-767056cc017c1e570fee7afa6d68ad636fcecf3c
-a7983640054705d44ad728b70c870eda5dbced0b
-47cc7e220ec0341c02883c9756aae34b2562a193
-084176e485d0fbbc6f814f3b497a8b144d3d5113
-
-# ---- 2026-11 第七批：v2.11.18 前后 4 个提交（Responses / 统计 / 预警 / 密钥）
-#      仓库：https://github.com/ithtelab/workbuddy-manager
-#      范围：f32521fd（v2.11.17）→ d780cab，4 个非 merge 提交（d780cab 是打包提交）。
-#      已取（按能力重写，不整段 merge）：
-#        · Responses 透传 parallel_tool_calls a7e9891：server/routers/responses.py
-#          的 to_chat_request 只在客户端给了**布尔值**时透传（没给 / 给了字符串
-#          不补默认值，避免改掉上游自己的默认），to_responses_object 按同一值
-#          回显、未给时才是历史默认 true；两处调用点把 body.get 传下去。新增
-#          server/tests/test_responses_parallel_tool_calls.py；test_namespace_compat.py
-#          的调用点断言改为只锚前五个位置参数，后续再加可选参数不用改断言。
-#          本仓库没有 Trace Tap，to_responses_object 只有两个调用点（上游三个）。
-#        · 统计页实时并发 / RPM 指标条 a895c36：server/routers/stats.py 新增
-#          GET /api/stats/realtime 与 _PEAK_CACHE / _per_account_limit / _peaks /
-#          _series（并发用半开区间重叠扫描、桶边界对齐到 step 的绝对值、峰值
-#          缓存 60 秒；上游 /status 取不到时只把在途与容量标成未知，本地口径的
-#          rpm / 峰值 / 走势照常返回）。前端 web/lib/types.ts、web/lib/api.ts、
-#          web/components/common/layout/RealtimeStatsStrip.tsx（5 秒心跳，与页面
-#          60 秒节奏分开）、stats 页插在累计卡之前、globals.css 两条曲线色变量、
-#          五语种 stats.realtime* 文案；新增 server/tests/test_stats_realtime.py。
-#          本地统计页的时段是「天数 + 自定义区间」，组件按本地算出的天数取数。
-#        · 账号保护预警移到「设置 → 上游」61cfd1a：从仪表盘与账号页页头移除，
-#          挂到设置页 upstream 标签（仅 WorkBuddy）的顶部，与它解释的账号保护
-#          策略同处；AccountRiskWarnings 的折叠默认值改为「没有账号被暂停时
-#          收起」，用户手动选过则按偏好。本仓库没有
-#          docs/account-risk-protection.md 与 dev/verify_account_risk_ui.py，
-#          上游对这两处的改动相应未做。
-#        · d780cab 打包提交里的三项：
-#          - #450 /v1/usage 积分按小数返回：server/routers/gateway.py 的
-#            allowance() 加 integral 开关，token 段仍是整数（避免前端显示
-#            x.0），credits 段按 6 位小数保留；remaining 夹到 0。新增
-#            server/tests/test_usage_credits.py。
-#          - #446 「限时免费」判定抽成 web/lib/model-free.ts（tags 含「免费」或
-#            id 以 -free 结尾，两条取并集；认不出的一律不标免费），
-#            ModelWhitelistInput 改用它；新增 web/lib/model-free.test.mjs。
-#          - #447 自定义密钥形态：新增 WB_KEY_CUSTOM_ENABLED（默认关闭）与
-#            .env.example 说明；server/keysvc.py 增加长度 / 字符集 / 弱口令
-#            归一化（_norm_custom_token，按**整段**比对弱词，子串不误杀）、
-#            token_exists，resolve() 不再要求 wbk_ 前缀但仍做廉价预筛且仍按
-#            哈希 compare_digest；create_key 增加 custom_token 参数；
-#            server/routers/keys.py 的 KeyIn.custom_token 与
-#            _check_custom_token_allowed（开关 403 / 形态 400 / 重名 409）；
-#            密钥页新建表单增加可选字段（编辑不可改）、五语种文案；新增
-#            server/tests/test_custom_key_token.py。
-#      未取：
-#        · #449 启动器自启动修复：本仓库 windows/launcher/src/MainForm.cs 已用
-#          OnHandleCreated + _bootStartPosted 自己修好，无需再改。
-#        · d780cab 里的 CHANGELOG 段落与发版提交：本仓库的发版与更新日志
-#          自己维护。
-a7e98912ad6db2da9f155c8641509cdf2ea3aadb
-a895c3632be8cbdfd8e268eb1992e382df6535d1
-61cfd1a0fc5269567ec8af841c9a9b41fea21930
-d780cabdc0672d21dc3b035c2bf4fa6b6c415e39
-# ---- 2026-11 第八批：misakano 34120825 附录 E 落地 ----
-#      E-1 工具 schema 出站纠偏 + 11129 / 11152 登记（按本仓结构重写）：
-#        · 新增 upstream/internal/upstream/schema_normalize.go：
-#          normalizeToolParameters / normalizeSchemaTree / coerceSchemaKeywords /
-#          schemaNumber / schemaBool / inferEnumType / inlineKimiSchema。
-#          payload.go 的 normalizeToolPatterns 收口成唯一入口（tools[] 与
-#          functions[] 同口径），旧的 unescapePatternLiteralEscapes /
-#          normalizeToolEnumTypes / inferEnumTypes 并入。规整范围：关键字取值类型
-#          （minimum:"1"、uniqueItems:"true"、description:123、enum:"x"、
-#          additionalProperties:"false"）、nil 元数据键剔除（const/default 保留）、
-#          类型别名、required 去重清污、array items 解包、pattern `\_`、
-#          顶层 $ref 展开（仅顶层：嵌套 $ref 实测 200）。
-#        · client.go：isToolSchemaRejected（hasBusinessCode 认 11129/11152 +
-#          文案 markers）与 containsAnyMarker，接进 Classify 的 400 分支 →
-#          ErrBadParams，不再落 ErrClient 轮转全池。
-#        · hint.go：ErrBadParams 增加「问题在 tools」的 hint；FrameKind 增加
-#          frameRequestCodes，按 error.code 定类（11115/11129/11135/11148/
-#          11151/11152），只有码没有文案的帧不再判 ErrNone。
-#        · 新增 schema_normalize_test.go / tool_schema_guard_test.go。
-#      未取：a650bd04 / 392c4025 等 merge 面（子提交已判定，单独看无增量）。
-615dc753894fc10c859d43a10910c5820f0a2fea
-d6301fe9fdf8886e167e4f5e84ebebeea12dc63d
-733942a75011cb2dd66caa97281b1ad67fa95c90
-ae44d739f6f9fc9a0b37aea5667c69a0c6dd3814
-
-# ---- 2026-11 第八批：misakano 34120825 附录 E 落地 ----
-#      E-2 早到工具结果重排（27b7458f + e14a3d03，取后者的配对口径）：
-#        · Go：upstream/internal/upstream/tool_pairing.go 新增
-#          reorderEarlyToolResults / declaredToolCallIDs；payload.go 管线改为
-#          reorderEarly -> repack -> cleanup。归属按每个 id「已声明、未应答」
-#          计数正序扫描：命中未应答声明原地不动，否则归后面**最近**一次声明并
-#          预扣一次应答（不跟最后一次声明走，跨轮复用 call_0 才不会被误挪）。
-#          早到结果补在声明之后**连续 tool 结果之后**，同批相对顺序不变；
-#          孤儿结果不动，仍由 cleanupOrphanToolCalls 删。
-#        · Python：server/routers/responses.py 新增
-#          _reorder_early_tool_results / _declared_tool_call_ids，
-#          convertInputItems 收尾统一重排（与 Go 同口径）。
-#        · 新增 upstream/internal/upstream/tool_reorder_test.go、
-#          server/tests/test_responses_early_tool_results.py。
-#      未取：27b7458f 的 AutoBot 换址部分（本地无该运行时）。
-27b7458f7251942066f912c5677a0f9bc0c3ebdd
-e14a3d03face0961fc9a7a98449e7fc859e52b3c
-
-# ---- 2026-11 第八批：misakano 34120825 附录 E 落地 ----
-#      E-3 /v1/responses 回放补齐（0e41952f / 94a68792 / fdf05eae / f6682159）：
-#        · Chat 形状的 tool 消息（role=tool + tool_call_id）按
-#          function_call_output 处理：保留 tool_call_id 与 name，同样拆出图片、
-#          同样不在并行结果之间落图（94a68792）。
-#        · Chat 形状的 assistant 保留内联 reasoning_content 与 tool_calls：
-#          只有 tool_calls 没有 content 的 assistant 不再被整条丢掉（否则留下
-#          孤儿 tool 消息撞 11148）；内联思考与 reasoning 项按序拼接，完全相同
-#          只留一份（0e41952f 的缺口部分；reasoning 暂存主体本地已有）。
-#        · 惰性项（_replay_inert）：additional_tools / compaction_trigger /
-#          local_shell_call(_output) 等元数据项，以及 web_search_call /
-#          image_generation_call / mcp_call / computer_call 等无 role、无内容的
-#          托管工具回执，不生成消息、不清待挂推理、不打断工具组；带内容的未知
-#          类型照旧送达（fdf05eae）。
-#        · compaction / compaction_summary / context_compaction：解
-#          base64(JSON summary) 得到交接摘要，以 system 消息保留；解不出且像
-#          密文（base64/token 字符且长度 >= 32）就丢，其余按纯文本保留；
-#          UTF-8 字节封顶 32 KiB（f6682159）。
-#        · 新增 server/tests/test_responses_replay.py。
-#      未取：Go 侧 reasoning 前瞻归属（reasoningGroupTarget）——本地用「累积 +
-#      回落最后一条 assistant」的既有口径，E-3 判定为主体已覆盖，不重复改。
-0e41952fe4e1fc660c3d8e766dc5bc7b08dd6eb4
-94a6879211d2ee57856be30c1dc2f9e3670495e8
-fdf05eaeb63059823a6f17c4127c3028b4dc8bdf
-f668215979ef80d407d0e3a57197d110db93833e
-
-
-# ---- 2026-11 第九批：misakano 34120825 附录 D-12 / M-P2-7 指纹组落地 ----
-#       D-12 版本段（2fa6876e）：CN 三元组抬到 5.11.3 / CLI 2.176.0，GL 保持
-#       5.9.4 / 2.165.0；Go 与 Python 两侧都按 realm 分档，config 仍可覆盖。
-#       Python 登录授权 version 也从 5.9.3 跟到 5.11.3；task_runner /
-#       school_open_day 的 DESKTOP_UA 与 desktop 三元组（commit ecace0f7… /
-#       releaseDate 1794502169764）同步。
-#       M-P2-7 X-Client-*（96265d71 / a0b9f87e）：CN 才发
-#       X-Client-Version / Platform / Product（5.11.3 / windows / WorkBuddy），
-#       注入在 CommonHeaders + BillingHeaders；国际版一律不发。
-#       UA 品牌段按 realm 各归各（global 用 slug workbuddy-ai），新增 rpcUAFor
-#       与 chat 三段式分族（B-20 的 UA 分族部分）。
-#       小程序撤头（77ca3fe7）：dropClientIdentityHeaders /
-#       drop_client_identity_headers 供先经 billing 头再覆写
-#       X-Client-Platform: miniprogram 的路径使用。
-#       未取：b85d4f25 的官方头对拍夹具（本地没有 headorder/parity 门禁）、
-#       c9b059c4 的 panel 侧按取值测试（本地 Go 没有小程序路径，等价语义落在
-#       drop 测试里）；billing UA 改 axios/1.16.1、v3 探测两段式 UA
-#       （B-18/B-20）与头集/头顺序（B-21/B-22）仍按原判定留待独立批次。
-2fa6876e5ce17e22e7cd4dc707ab8d369f115e7d
-a0b9f87e65b705ea2d22a93678219fb15858c255
-96265d718bc63722c9eb885caea46900ca2522b3
-77ca3fe7ef42dab6a2ddd0098f305c7f3b35fea6
-b85d4f255a13340e250550ef4632dc6cb3169c7f
-c9b059c457bdccd691b3d1046912941614150411
-
-
-# ---- 2026-11 第十批：一档 4 项（M-P1-10 / M-P1-13 / B-4 / B-16）----
-#      M-P1-10 输出预算下限（2b9b7736）：显式 max_tokens 低于档位下限时抬到
-#      下限（low/minimal 4096、medium 6144、high 8192、xhigh 12288、max 16384），
-#      目录 maxOutputTokens 更小时以目录封顶；没给额度、探活级（小于 16）、显式关
-#      思考、档位未知都不动。调用点放在 normalizeReasoningEffort 之后，按实际
-#      生效档位算。
-#      未取：参考仓同提交里的面板展示与 ChatTiming 无关部分（本地无该 UI）。
-#      M-P1-13 签到回执四态（8125831d）：Go 新增 checkin_receipt.go
-#      （checked/already/pending/failed，判定顺序 pending 到 failed 到 already 到
-#      checked），report.go/client.go 拆出 *Raw 版本取原始 body（平铺成功回执、
-#      >=400 失败回执都只有原始 body 能救），scheduler.checkinOne 改走回执，
-#      checked 才显示回执里的积分；Python checkin_all 补 already/pending 标记、
-#      dailyplan 把「稍后重试」与真失败分开报。
-#      未取：参考仓 internal/panel 的 app.js / panel.go 与 node 前端测试（本地面板
-#      是 Python + Next.js，等价口径落在 checkin_all 与 dailyplan）。
-#      B-4 usage 缓存命中别名归一（782a6414）：按 prompt_tokens_details 到扁平别名
-#      到 input_tokens_details 取第一个正值，回写全部别名；真 miss 不造字段，
-#      Responses 形状的嵌套字段只在原本就有时回填。聚合与逐帧两条路径都接。
-#      B-16 上游调用分段耗时（75576b8b）：ChatTiming{Prep,Do} 可选 nil 出参，
-#      流水行追加 prep/do，仅本跳真测量过时输出。未取：同提交的 continue.go
-#      续写段与「requested/actual effort」两列——本地没有 continue 模块，
-#      effort 降级结果当前不返回，留到 B-15 档位策略层一起做。
-2b9b77363227ff1ab26640b6a477e3c69e60097c
-8125831de3f1d1a42c39c20bef0619a4d0ae0e2b
-782a641473573cc07d6784b19f738f45eb4b3ef0
-75576b8b57aaba5d782eb6db52a7aa70cd20bae4
-
-# ---- 2026-11 第十一批：一档剩余 5 项（M-P1-9 / B-2 / B-11 / M-P2-13 / D-9）----
-#      M-P1-9 思考标签拆分（771c887f）：上游漏进正文的 <think:...> 拆回 thinking 块。
-#      本地 /v1/messages 只有 Python 实现，落点在 server/routers/anthropic.py 的
-#      _ThinkTagSplitter：只在 content 以 <think: 开头时启用；未启用 thinking 时
-#      这些块按 CoT 丢弃；流式 _StreamTranslator 与非流式都接入，收尾前 flush 残留。
-#      B-2 body 侧会话轮级字段（56057810）：新增
-#      upstream/internal/upstream/conv_fields.go，injectConversationFields 只给最后
-#      一条 user 消息写 conversationRequestId + startsNewUserRequest + agent:"cli"；
-#      客户端已带则不覆盖，历史轮不改写；注入点在 InjectPromptCacheKey 之后
-#      （prepareBody 增 convReqID 参数）。本地头侧 X-Conversation-* 已有，本次只补
-#      body。
-#      B-11 昵称手动同步 + M-P2-16（04005ba2 / d78131ba）：tencent.fetch_account_profile
-#      走 GET {web_base}/console/account（Bearer + x-client-platform: web），只解析
-#      nickname/uid，uid 不一致报错；信封与顶层平铺两种响应都接；空昵称判失败。
-#      profilesync.sync_nicknames 只在手动刷新（force=true）收尾触发，并发
-#      WB_PROFILE_CONCURRENCY 默认 3，单号失败静默；wb2api.set_account_nickname
-#      只改 account.nickname（file_lock + 原子替换），未变化不写盘。
-#      realm.web_base 独立于 chat/billing：CN www.workbuddy.cn，GL www.workbuddy.ai。
-#      未取：参考仓 panel 侧同步昵称的日志分类（本地静默，不给资料接口加日志）。
-#      M-P2-13 热重载两条护栏（9e5c2cda / c54c5176 / 4f6adc0e）：auth.LoadDirReport
-#      区分「本轮有解析失败」，pool.SyncToDirAddOnly 只增不删；watch.reloadAuthDir
-#      里在途请求中的 uid 不删。未取：护栏 2/3（删除确认计数、内容指纹）与跨进程
-#      reloadMu——本地面板与上游是两个进程，拿不到 Go 侧的锁，等价语义落在
-#      「只增不删」与「在途不删」两条上。
-#      D-9 默认 + mp 任务列表合并（0a2a55fb）：默认列表 miss 时回落 _mp_task_status，
-#      命中后仍用默认头走 process_task（与上游 taskByCode 口径一致）；新增
-#      wb_wechat_oa_subscribe_task（MAPPING kind claimonly、minichat_in_map、默认
-#      codes 排除表），process_minichat_task 对 claimonly 只 accept → 回读 → claim，
-#      不构造事件。
-771c887fb326b579026966d5540d5cf413b1c577
-56057810efecfe85c352dcb0f140be05eecc2dc1
-04005ba24338b71f3309cab4b0c19879f62ef00d
-d78131bab8eda765640533098f79a58d4151452d
-9e5c2cda170a3de744d13543801ad85eec670d4a
-c54c51767d19c31dc149f3ff9cc21be2c7503dce
-4f6adc0e2649dea05b309d3c6ba6c41c05a28ee7
-0a2a55fb2603c2b2a79323ac25341a4ebab723f7
-
-# ---- 2026-11 第十二批：面板仓 d780cab → 2b6b386（panel / Web / Docker）----
-#      这一批没有 Go upstream/ 改动，全部落在面板与部署文件；上游与本地无共享
-#      历史，按提交逐项重写而不是 cherry-pick。
+#   · misakano7545/workbuddy2api-panel （面板仓，Go）
+#       账号池 / 签到 / 调度 / 面板 / 网关语义
+#   · ithtelab/workbuddy-manager （Go 网关仓）
+#       网关配置 / 保活 / 选号 / 成本账本 / 部署
 #
-#      2959b08 发版前审计：db._ensure_keys_hash_unique（idx_keys_hash 唯一索引，
-#      迁移时先删重复只留最早一行）；keysvc.TokenConflict（IntegrityError 包装，
-#      ValueError 子类）；routers/keys 409/400 分流；_peaks 改 SQL 窗口函数
-#      （区间 [ts-latency, ts)）；RealtimeStatsStrip 小修。开机自启触发点本地
-#      已用 OnHandleCreated 重写实现（比上游多一个「只排队一次」保护），未重取。
-#      4298544 弹窗内模型清单浮层：collisionBoundary 指向 Portal 落点
-#      （portalContainer），collisionPadding=8，避免被 DialogContent 裁掉。
-#      516dd70 客户端在途：新增 server/inflight.py（进程内计数 + 下溢告警），
-#      GatewayInFlightMiddleware 覆盖 /v1/、/v2/、/responses；接口出
-#      client_inflight，实时条 1 秒刷新并作为小字展示。
-#      ceb0324 实时并发口径：区间方向改为 [ts-latency, ts)；桶内取最大重叠；
-#      _per_account_limit 返回 {cn, global}，capacity 按 realm 分别乘；cn 的
-#      max_in_flight=0 表示不限（capacity=None，界面显示「不限」）。
-#      f078747 上游 /status 短缓存：成功 2 秒 / 失败 15 秒，挡住 1 秒轮询风暴。
-#      e2f2627 审计修：busy 守卫按 owner ticket 释放 + 换时段强制请求；
-#      在途补 /v2 与裸 /responses；_series 先按桶归拢再求重叠 + 1 秒结果缓存。
-#      211f233 代理审计：inflight 下溢告警；pgsync 字节预算雏形；i18n 微调。
-#      未取该提交在 _per_account_limit 里遗留的、return 之后的死代码。
-#      080a5c3 PG 备份失败退避 + 读超时：LAST_ATTEMPT_KEY / FAIL_COUNT_KEY，
-#      尝试时刻在 start_job 启动线程之前写（硬杀也不丢）；_backoff_factor 指数
-#      退避封顶 8×；连接加 tcp_user_timeout + keepalive 三件套。
-#      注意：上游此提交写的 socket_timeout 是 psycopg2 参数，psycopg3 会在建连
-#      前抛 ProgrammingError；本地未采用，只取 libpq 原生参数。
-#      07b39c0 PG 备份按字节预算装批：BATCH_BYTES=4MiB，_row_size 用
-#      sys.getsizeof（str 按真实存储宽度），_row_batches 逐行 fetchone。
-#      d2737dd Docker 时区：本地镜像仍是 Debian-slim，不跟进 ad1dae5 的 Alpine
-#      重写（基座、静态 docker CLI、compose 插件与构建阶段都不同，另属一件事）；
-#      但时区问题同源，已修：安装 tzdata、新增 ARG TZ、compose 的 build.args.TZ
-#      与 environment.TZ 对齐，避免 localtime 静默退回 UTC。
-#      未取：c2cc131（未合并分支「账号回填误报」）—— 本地诊断早已按 pending
-#      账号判断，不依赖 filled 标记；仅 CHANGELOG / 发版提交（5e59b92 / c3b7c29 /
-#      2b6b386）不取。
-2959b082632b786863cc3a28fd018494418695da
-42985443ca4d6cc738b52acf77625c3732ec7f6f
-516dd7000e1cd553ac183bbd73817f92812b4e80
-ceb03248293d6c0d1a0acb4a8903879d951e19b5
-f07874713a8f32f40174e6758d3a1c03fff45354
-e2f262726a715248ffbb44094b65f87e26c95d39
-211f2330ba60f88035962e31b0804f0ef8d9e0c8
-080a5c31e5a4479cadd7a86cc1f3409da01349e1
-07b39c0cb807692209eb014dba19f06d7ed2ba68
-d2737dd4c9341805cc6f47ed244e72cfa5adc9ed
-
-# ---- 2026-11 第十三批：misakano 34120825 → d40d4b8（3 个非 merge 提交）----
-#      仓库：https://github.com/misakano7545/workbuddy2api-panel
-#      已取（按本仓结构重写）：
-#        · d40d4b8 选不到号时把成因拆解写进 503 与 WARN（issue #276）：
-#          新增 upstream/internal/pool/nopick.go（NoPickForRealm 按 pick 的排除
-#          顺序给每个账号归一类：tried / 手动停用 / 系统禁用 / 冷却 / 在途占满），
-#          upstream/internal/server/noselect.go（按 realm+model 每分钟一条 WARN），
-#          handler 在选号失败处取快照，并在 no_healthy_account 的 gateway_hint
-#          末尾追加 no_pick{...}。本地没有 reserve_credits 与硬性 credit_floor
-#          （保底积分只是软偏好，不会造成选不到），所以拆解里不设这两类；
-#          手动停用沿用本地 manualDisabled 语义。测试：pool/nopick_test.go、
-#          server/nopick_hint_test.go。
-#      未取：
-#        · 85179d4 narration 救援开关 / 指令自报身份 / 今日救援计数：本地没有
-#          narration 模块，属于排期项（M-P1-3 + M-P2-17）。
-#        · 1fafb14 /v1/search、/v1/fetch、/v1/embeddings 进请求台账：这三个
-#          入口在本地是 Python 面板侧，Go 侧没有这些路由，没有可接的台账点。
-d40d4b83ed756f6a3362935042a35a26d1acb0a6
-
-# ---- 2026-11 第十四批：面板仓 2b6b386 → 7d5b163（v2.11.20）----
-#      仓库：https://github.com/ithtelab/workbuddy-manager
-#      本批无 Go upstream/ 改动，3 个实质提交里取 2 项、补 1 个修复：
-#        · a990935 + f0ffbe1 模型中心剔除视频 / 音频生成模型（issue #461）：
-#          server/services/tencent.py 的 _non_chat_model 原来只认 text-to-image；
-#          补 tag 白名单（text-to-video / image-to-video / text-to-speech …）、
-#          id 生成类片段（-video- / video-gen / -tts / tts- …）与后缀
-#          （-video / -tts / -audio，覆盖 hunyuan-video 这类无版本号命名）。
-#          多模态对话模型（understanding / -vl / vision / multimodal / omni）
-#          优先放行，避免把「能读视频但产出文本」的可用模型误杀。
-#          仍然只在**国内版**生效（调用方按 realm != GLOBAL 判定）。
-#          测试补进 server/tests/test_model_filter.py 的 NonChatFilterTest。
-#        · 6285931 统计页「昨日」单日范围：只取范围选择器 + 昨日取数这一半。
-#          web/lib/usage-chart.ts 新增 shiftDayKey / yesterdayKeyLocal；
-#          stats 页增加 isYesterday、range、spanDays、chartEnd 与 hourly 目标日，
-#          五份 locale 补 stats.yesterday。
-#          **未取** hourlyTargetFor() 重构：本地自定义同一天的小时图此前已按
-#          d === 1 + customStart 传参修好（chartEnd 还支持历史止日），不复刻上游
-#          的另一套判据。
-#        · 7d5b163 发版提交（只改上游 CHANGELOG 与 server/main.py 版本号）不取。
-a990935abf8c5d8eecaad963418cddb50e7a30c8
-f0ffbe18051680d0248cecbabdec294b890de669
-62859317608c533b2940a41c85f1389694cf3ced
-
-# ---- 2026-11 第十五批：misakano d40d4b8 → 937fef2（7 个非 merge 提交）----
-#      仓库：https://github.com/misakano7545/workbuddy2api-panel
-#      本批取 2 项、补 1 条对照用例；其余 4 项逐条写明不取原因。
-#      已取（按本仓结构重写）：
-#        · abed8395 工具 schema 的 JS \u 转义 → RE2 \x{...}（issue #276）：
-#          upstream/internal/upstream/schema_normalize.go 新增 reuEscape /
-#          re2Pattern；pattern 修复块从「只去 \_」改成「先去 \_、再译 \uXXXX 与
-#          \u{...}」，译完仍编不过就**删掉**这条 pattern（放宽一条本地正则，好过
-#          整包 tools 被上游 11129 否掉）。不含 \u 的 pattern 原样返回。
-#          测试：TestNormalizeSchemaJsUnicodePattern（双层转义 / \u{...} /
-#          不可译丢弃 / 兄弟字段不受影响）。
-#        · 937fef2b 单层转义 surrogate 的对照用例：同一测试文件里补一条「JSON
-#          解码阶段就已归一，出站无需修复」的断言，避免后人把两条路径混成一条。
-#        · b35a8d03 只取 11103 部分（issue #280）：新增
-#          upstream/internal/upstream/hint.go 的 IsRequestParamRejected /
-#          isBackendUnsupported，GatewayHint 顶部加 11103 文案；
-#          upstream/internal/server/handler.go 的 11133 fail-fast 分支改判
-#          IsRequestParamRejected，于是 11103 也走「400 + 上游原文，不轮转、
-#          不罚号」。测试：server/backend_unsupported_test.go（5 个号轮转 25 次
-#          的现场形态 → 一次就停、账号连败不涨）、hint_test.go 的 Kind 表。
-#      未取：
-#        · 923dbec2 官方语音端点 /v1/audio/speech 与 /v1/audio/transcriptions：
-#          本地 Go 侧没有 audio 路由，面板也没有语音入口；这项是「新增一条数据
-#          面 + 一套 features.tts_enabled / asr_enabled 开关」，属于排期能力，
-#          不是修 bug。真要接，应先有面板侧入口与真机抓包，否则只能照抄未验证
-#          的 PCM 参数。
-#        · 676f9da9 DeepSeek 官方形状别名 /v1/tools/search、/v1/tools/fetch：
-#          本地 Go 侧只有 /v1/tools/search（无 /v1/search、/v1/fetch），所以
-#          「别名」没有第二条路径可指；「按路径而非 UA 判定 DeepSeek 形状」也
-#          不适用——本地该端点本来就是原样透传，没有兼容层要门控。
-#        · 6ef24501 加号绑定号池出口（登录本身也走代理）：参考仓的加号链路在 Go
-#          侧（proxypool + panel.loginRoute），本地加号在 Python 面板
-#          （server/services/proxyroutes.py + 各平台 adapter 的登录），Go 侧没有
-#          auth/state → token → account 这条登录路由。协议事实已读过，但落点完全
-#          不同，不能照搬；要做得在面板侧单独设计（见 docs/upstream-sync-misakano.md
-#          附录 F 的记录）。
-#        · b902132c README 补嵌入 / 语音两行端点说明：纯文档，且描述的两个端点
-#          本地都没有，写进 README 会指向不存在的路由。
-937fef2b72da8dfbc8c49b52f992ed324290c8ce
-b35a8d039c35cb52d37d23094efcf915a4be6cb7
-abed839572c786cecead9c422e1114639e3244f8
-
-# ---- 2026-11 第十六批：面板仓 7d5b163 → eb76ab8b（v2.11.21，2 个非 merge 提交）----
-#      仓库：https://github.com/ithtelab/workbuddy-manager
-#      本批取 1 项（Web / 部署），发版提交不取：
-#        · 8e6f22f2 本地分发字体 + 数据卷防呆（两处部署失败的根治）：
-#          ① web/app/layout.tsx 从 next/font/google 改为 next/font/local，
-#          新增 web/app/fonts/Inter-variable.woff2 与 NotoSansSC-variable.woff2
-#          （与 Google 版同源、同 latin 子集），构建不再依赖 fonts.googleapis.com；
-#          ② .env.example 的 WB_DATA_VOLUME 默认改为命名卷 token-farm-data，
-#          并补上已有 ./data 数据的备份 / 回退说明。docker-compose.yml 早已支持
-#          该变量，本地只翻转模板默认值，老部署的 .env 不受影响。
-#        · eb76ab8b 发版提交（只改上游 CHANGELOG 与版本号）不取。
-8e6f22f2ac138a313be9f06e93654152f393eb43
-
-# ---- 2026-11 第十七批：misakano 937fef2 → be99749d（7 个非 merge 提交）----
-#      仓库：https://github.com/misakano7545/workbuddy2api-panel
-#      本批 0 取：7 个提交全部落在语音链路（issue #277）或探针上，本地 Go 侧
-#      没有 /v1/audio/*，面板也没有语音入口，没有可接的落点。逐条：
-#        · e1280ca5 ASR multipart Content-Type 被 CommonHeaders 覆盖
-#        · d582d709 README 标注 TTS→ASR 闭环已真号跑通
-#        · 269b92e2 未配置音色归请求级（TTS 500 + 10000）
-#        · 56c826c1 / b8a704b0 流式 ASR 探针（海外域对照 / 边界）
-#        · 08cb9351 ASR 3MB 入口拦截、15053 请求级、TTS 认 SSE 错误帧
-#        · be99749d crossacct 探针（前缀缓存按账号隔离）
-#      结论与 F.3 一致：等本地真的接语音端点时，再按「面板入口 + 真机抓包」
-#      一起做。详见 docs/upstream-sync-misakano.md 附录 G。
-
-# ---- 2026-11 第十八批：misakano be99749d → c4052548（5 个非 merge 提交）----
-#      仓库：https://github.com/misakano7545/workbuddy2api-panel
-#      本批取 2 项（第 1 项在本地补了 14401 与 11158 两个分支），3 项语音仍不取。
-#      已取（按本仓结构重写）：
-#        · d629a8ca 11102 模型 id 不存在归请求级（issue #280）：
-#          upstream/internal/upstream/client.go 新增 ErrModelMissing（11102 /
-#          14401），与 ErrModelBlocked（11158「该账号类型无权限」）彻底分开：
-#          前者请求级、不罚号、不轮转，末端透传 400 + 上游原文；后者保留
-#          (账号,模型) 负缓存 + 轮转（换到有权限的号真能成功）。
-#          判定收口成共用的 isModelCode（code 精确等于 + 窄短语命中，只看
-#          400/404），IsModelMissing 先判 11102/14401 再排除 11158。
-#          新增 modelMissingCodes = {11102, 14401}——14401「route config
-#          not found」是图像模型同族答复，换号与重试同样不可能成功。
-#          ModelBlockReasonFor 给 11158 独立前缀 ModelForbiddenReason，
-#          /status 台账与日志才分得清两种拒绝；ModelBlockReason 值仍留
-#          "11102" 前缀，历史 state.json 里的负缓存条目继续可识别。
-#          pool.BlockModelClear / ClearModelBlocks 同时认 "11102" 与 "11158"
-#          前缀。handler.applyErrorPolicy 的 ErrModelBlocked 分支改用
-#          ModelBlockReasonFor；chatCompletions 的请求级 fail-fast 分支加入
-#          ErrModelMissing（与 11101/11133/11151 同一处置），console-first
-#          回退判据同时认 ErrModelBlocked 与 ErrModelMissing。
-#          hint.go 给 11158 单独一条文案（「换到有权限的号仍可成功」），与
-#          11102 的「换号无用」区分开——共用一句会给出反向建议。
-#          pool 侧只改注释：负缓存 TTL 早已是 2m 起 / 封顶 10m，旧注释还写着
-#          6h/24h，与 entry.go 的常量自相矛盾，一并订正。
-#          测试：client_test.go（TestClassify 补 14401 行、TestIsModelMissing /
-#          TestIsModelBlocked 拆开、新增 TestModelBlockReasonFor）、hint_test.go、
-#          fallback_model_missing_test.go，新增
-#          upstream/internal/server/model_missing_test.go（11102 请求级不罚号
-#          / 11158 仍轮转两条端到端）。
-#        · 9ad206bd 同轮助手文字与工具调用合并回放（PR #281）：
-#          server/routers/responses.py 的 flush_calls 原来按「复用最后一条无
-#          tool_calls 的 assistant」兜底，会把**上一轮**的 final_answer 正文
-#          认领给下一轮的 function_call（跨轮拼接）。改为显式暂存本轮正文
-#          tool_turn_text：只有 assistant 消息、有正文、无内联 tool_calls 且
-#          phase != final_answer 才登记；user / system / tool 结果 / compaction
-#          都是回合边界，就地清空。回放成两条 assistant 时 Kimi 系会在进度行
-#          之后停住（模型看到「上一轮已经说完话」，把工具结果当新一轮输入）。
-#          测试：server/tests/test_responses_replay.py 新增 SameTurnReplayTest
-#          （进度行合并并行调用 + 两段 reasoning 按序拼接 / final_answer 边界 /
-#          compaction 边界 / user 边界）。
-#      未取：
-#        · 026f9c06 ASR 请求体落盘前钳到 3MB+64KiB、清理 multipart 临时文件：
-#          本地没有 /v1/audio/transcriptions，无落点。
-#        · d5ce7de4 TTS 缺 done 判截断 / ASR 认 response_format / 音频台账带
-#          账号：同上，整条 audio 数据面本地不存在。
-#        · c4052548 TTS 截断后换号重试的回归位：d5ce7de4 的测试补充，同样没有
-#          可接的路由。三条都归在附录 G.3 的「等本地真的接语音端点再做」。
-#      本批只记**已同步**的两个提交（见文件头第 10 行）；三条语音提交只在上面
-#      逐条写明不取原因，不写哈希。
-#      本地联动（不是上游提交，但分开 11102 / 11158 后必须跟着改，否则新语义只
-#      在 Go 侧生效、面板侧还按旧口径）：
-#        · server/services/wb2api.py 新增 is_model_block_reason /
-#          MODEL_BLOCK_REASON_PREFIXES=('11102','11158')，_clear_cooling_online
-#          与 modelrecovery 的复查判据都改用它——只认前缀、不做子串匹配，
-#          6004 限流与它共用 modelCooldowns，不能误清。不跟着改的话，11158
-#          新写入的负缓存只能靠「停上游改 state.json」清除。
-#        · server/services/tencent.py 的 classify_probe_result：11102 / 14401 /
-#          11158 统一归 no_model（该账号用不了这个模型，不是账号故障）。
-#        · server/services/wbforward.py 的 model_missing_body 认 14401 的
-#          「route config not found」短语（旧版本上游会把它包成 503）。
-#        · 测试：test_clear_cooling_non_docker.py 加 11158 在线清除用例；
-#          test_model_recovery_scheduler.py 加 11158 复查用例；
-#          test_probe_models.py 加三码分类用例；test_gateway_error_contract.py
-#          加 14401 改判用例。
-9ad206bdc50971e0a082d4ea1273dca05e12591c
-d629a8ca9d0e7d48700d9fd7e462dfdd2cc268ff
-
-# ---- 2026-11 第十九批：面板仓 eb76ab8b → caa82c22（v2.11.23，11 个非 merge 提交）----
-#      仓库：https://github.com/ithtelab/workbuddy-manager
-#      本批取 4 项（两个 Docker 提交合并成一项落地）、2 个发版提交不取，
-#      其余 5 项因架构不同不适用。本批无 Go upstream/ 改动。
-#      已取（按本仓结构重写）：
-#        · e9790faf compose 透传 .env 的 WB_ADMIN_PASSWORD + 镜像名可覆盖：
-#          docker-compose.yml 里 WB_ADMIN_PASSWORD 原来是**注释掉的固定值**，
-#          而 .env.example 写着「留空则随机生成并打印到日志」—— 用户按模板填的
-#          初始密码根本不会进容器，只会静默走随机密码。改为
-#          WB_ADMIN_PASSWORD: ${WB_ADMIN_PASSWORD:-}（空值仍走
-#          security.load_users 的 env_pwd or secrets.token_urlsafe(12)，不会
-#          出现空口令管理员）。镜像名改 ${WB_MANAGER_IMAGE:-token-farm:latest}，
-#          默认仍是本地构建产物名（否则 build 完容器用的还是另一个 tag）。
-#          .env.example 补 WB_MANAGER_IMAGE 段落。
-#          测试：test_docker_deploy.DockerAssetsTest 新增
-#          test_admin_password_is_passed_from_env / test_image_name_can_be_overridden。
-#        · 58189e99 容器日志降噪（issue #30 现场）：server/main.py 的 lifespan
-#          拆成 _start_services() / _stop_services()，启动失败走
-#          logsetup.exit_on_startup_failure()。新增 server/logsetup.py：
-#          format_startup_failure 把异常链压成「标题 + 每层『类型: 说明』
-#          （修法原文逐字保留）+ 只留 /server/ 项目栈帧」，_is_project_frame
-#          过滤 fastapi/starlette/contextlib；_exception_chain 同时走
-#          __cause__ 与 __context__ 并按 id 去重（自引用不死循环）。
-#          configure_access_log 按 WB_ACCESS_LOG 决定是否 disabled
-#          uvicorn.access（用 disabled 而非 setLevel：不依赖 handler 级别）。
-#          退出用 os._exit(1) 且**直接写 stderr + flush** —— 上游第一版只
-#          raise SystemExit(1)，实测仍被框架补 150 行栈；logger.error 在
-#          os._exit 下又可能一个字都不输出。
-#          server/config.py 新增 ACCESS_LOG（默认关）/ STARTUP_FAILURE_STACK
-#          （默认开）；.env.example 与 compose 透传这两个开关。
-#          测试：新增 server/tests/test_logsetup.py（13 项，含一条真起子进程
-#          跑退出路径、断言 rc=1 + stderr 有根因 + os._exit 之后不再执行）。
-#        · b7ce2197 + a9063d79 入口脚本按 PUID/PGID 对齐挂载目录属主
-#          （两个提交合并成一项）：bind mount 属主由宿主机决定（群晖 1026、
-#          普通 Linux 1000、root 建目录则 0），镜像固定跑 10001 时启动第一步
-#          DATA_DIR.mkdir() 就是 PermissionError，然后 restart: unless-stopped
-#          无限重启；而修法要求用户在 NAS 上开 SSH，不是合理前置条件。
-#          新增 deploy/docker-entrypoint.sh：以 root 起，用 /proc/mounts 判断
-#          哪些目录**真被挂载**（is_mount，不假定布局；不判断的话镜像内预建的
-#          同名目录会被误当成挂载点、推断出错误 PUID），按 PUID/PGID 或挂载
-#          目录实际属主对齐 app 的 uid/gid，chown 后降权执行 CMD；PUID/PGID
-#          非数字显式 exit 1；探测到 0 回落 10001，绝不以 root 跑业务进程；
-#          /app 与数据目录递归修、上游仓库目录只改顶层 + auths/ + config.json
-#          （它是 git 仓库，每次启动遍历上万个对象文件不划算）。
-#          WB_FIX_OWNERSHIP=0 **只跳过 chown 那一段**，不做 early-exit ——
-#          上游第一版写成 `exec "$@"` 直接跳出，把后续路径全跳过了。
-#          Dockerfile 删掉 USER app、改 ENTRYPOINT，并 chmod +x + sed 去 CR。
-#          .gitattributes 补 `*.sh text eol=lf`：CRLF 会让 shebang 变成
-#          `#!/bin/sh\r` 而报 ": not found"。
-#          docker-compose.yml 透传 PUID/PGID，并把「首次必须手工 chown」的
-#          说法改成「默认自动、异常时才需要」；.env.example 补 PUID/PGID 与
-#          WB_FIX_OWNERSHIP 说明。
-#          **本地偏离**：上游是 Alpine + su-exec + shadow；本仓是 Debian-slim，
-#          降权改用 util-linux 的 setpriv --reuid --regid --init-groups，
-#          uid/gid 改名用 passwd 包的 usermod/groupmod，两者都显式写进运行阶段
-#          的 apt 列表。
-#          dev/check_dockerfile.py 补第 6/7 条结构断言：必须有 ENTRYPOINT 指向
-#          docker-entrypoint.sh、必须 COPY deploy/、最终阶段不得写 USER、
-#          入口脚本用到的外部命令必须在**最终阶段**装好（按命令名反查包名：
-#          setpriv→util-linux、usermod/groupmod→passwd）。
-#          已实测能拦住三种真实故障：删掉 ENTRYPOINT（上游 PR #471 现场）、
-#          加回 USER app、运行阶段漏装 util-linux（上游 issue #473 现场）。
-#          测试：test_docker_deploy 新增 EntrypointPermissionsTest（9 项：
-#          shebang 必须 LF、sh -n 语法检查、只认真实挂载点、PUID=0 回落、
-#          开关不是 early-exit、PUID 必须数字、compose 透传、chmod/sed、
-#          运行阶段工具齐备）；DockerAssetsTest.test_dockerfile_present_and_non_root
-#          的 USER app 断言改成「有 ENTRYPOINT + 脚本里真的 setpriv」。
-#        · 7b2f76c7 i18n 术语统一：同一中文「反代网关」在外文译文里不一致
-#          （en 一律 gateway，ja/ko 标题里多写 reverse proxy，繁中 9 处写
-#          「反向代理」）。只改 ja/ko/zh-TW 的译文值，不动 key、不动中文源文、
-#          不动代码。本地 ja 1 处（login.subtitle）、ko 1 处、zh-TW 9 处；
-#          另把本地独有的 dashboard.platformScope（ja/zh-TW）与两条 phrases
-#          （zh-TW）一并统一 —— 上游没有这些 key，但同一术语不该两套写法。
-#          测试：server/tests/test_web_i18n 23 项通过；另用脚本核对五种语言
-#          已无「リバース / 리버스 / 反向代理 / reverse proxy」残留。
-#      未取：
-#        · faf69381 镜像内置上游任务脚本 + 新增 docker-compose.full.yml 双服务
-#          方案：会在 Dockerfile 加 `FROM ${UPSTREAM_IMAGE} AS upstream` 与
-#          `COPY --from=upstream`，让管理端镜像**硬依赖外部 GHCR 镜像**才能
-#          构建（上游自己写明「拉不到时构建会失败」），破坏本仓「镜像不含上游
-#          服务、可离线构建」的取舍。本仓 taskrun 已有「宿主目录 → docker cp」
-#          两条取脚本的路，第三条只是为 NAS 单根布局服务，代价不划算。
-#        · b5024a6f 上游服务改用 entrypoint 覆盖 + PUID 写死 10001：同一套双镜像
-#          方案的接线修正，本仓没有第二个容器，无落点。
-#        · 3901a932 CI 把上游镜像构建前移并给管理端钉版本：同上，是给
-#          `COPY --from=upstream` 补的接线；本仓管理端镜像不从上游镜像取任何
-#          东西，不需要这个顺序与 build-arg。
-#        · 9f040fe3 Alpine 运行阶段补装 su-exec/shadow：本仓是 Debian-slim，
-#          没有这两个包也没有那个 bug。**只取其教训** —— 已在
-#          dev/check_dockerfile.py 第 7 条落地（断言必须只看最终阶段，且按命令
-#          反查包名；上游那条断言在**整个文件**里搜，中间阶段那行就满足了它，
-#          等于从没检查过工具是否真在最终镜像里）。
-#        · efaef036 / caa82c22 发版提交（只改上游 CHANGELOG 与版本号）不取。
-#      发布前待办：本机 docker daemon 未运行，setpriv 降权路径只有结构层测试
-#      （语法 / 挂载点判断 / PUID=0 回落 / 工具齐备），没跑过真实容器。
-#      首次发版前请在有 docker 的机器上 `docker compose up -d --build` 起一次，
-#      确认容器内 `id` 是 PUID 而不是 0，且 ./data 属主被自动对齐。
-7b2f76c7cb0471f2b6f21b4475ac5b464a5ec165
-e9790faf8090413cb9e9de8232443fb8fc9638f9
-58189e99e95b9be342919558eb08d26f5d18b5a6
-b7ce2197cfe523ef40d416d9bd0e6ca466970dd0
-a9063d79b6b95c482b9037b7ca2722354120fc9d
-
-# ---- 2026-11 第二十批：面板仓 c4052548 → d221c721fc（8 个非 merge 提交）----
-#      仓库：https://github.com/misakano7545/workbuddy2api-panel
-#      本批取 2 项：d221c721fc（本批新增）+ f0c427d2ce 的**漏取部分**（基线之前
-#      就有的缺口，本批复核 c84b6f2be7 时发现）；另把 c84b6f2be7 的**教训**用于
-#      本批新增用例。其余 6 项（视频 ×3、MCP、两个 README）因本仓无对应数据面不取。
-#      已取（按本仓结构重写）：
-#        · d221c721fc 同域同名的优惠模型在列表里补标签（issue #286）：
-#          上游把限时免费的 hy4flash-free 与付费 hy4flash 的显示名都写成
-#          「Hy4 flash」，只认 name 的客户端里两行长一样，用户以为选了免费那条、
-#          实际发出的却是付费 id，积分照扣（真号实测两条 id 本身没问题）。
-#          参考仓在 Go 侧 modelList() 末尾加 disambiguatePromoNames；本仓的
-#          /v1/models 是**面板侧**组装的（server/routers/gateway.py），所以按
-#          本仓结构重写为 _disambiguate_promo_names()，挂在 list_models 的
-#          最后一步。口径与参考仓一致：同域内真有同名兄弟 + 该条目带
-#          promo_label → name 补「（标签）」；名字唯一的优惠模型不碰；跨域同名
-#          不碰；同名同标签的兄弟只改一条；**id 一个字节不动**（客户端发的是
-#          id，改 id 就改了路由）。
-#          两处**有意偏离**参考仓：
-#            ① 域判据按本仓现状重写。参考仓靠 id 上的 `cn:` / `global:` 前缀
-#               取域，而本仓在 _bare_cn_model_ids 之后 `cn:` 已被剥掉，照抄会把
-#               国内版条目算成另一个域、永远判不出「同名兄弟」。改为：`global:`
-#               前缀 = 国际版，其余裸名 = 国内版（与 _model_realm_of 同口径），
-#               `<平台>/<模型>` 按平台分段（Trae 等同名模型不会被算成国内版的
-#               兄弟）。
-#            ② 位置放在 modelpolicy.filter_payload **之后**。参考仓在 Go 侧
-#               没有面板的隐藏名单，放在末尾无所谓；本仓若先补标签再裁隐藏，
-#               被隐藏的兄弟仍参与计数，唯一剩下的那条会白拿一个后缀。
-#          测试：新增 server/tests/test_models_listing_promo_names.py（10 项：
-#          免费版带后缀 / 付费版不改名 / 唯一优惠模型不动 / 跨域不动 / id 不变 /
-#          同标签双胞胎只改一条 / 平台模型独立域 / 无标签不改 / 认不出的结构
-#          原样透传 / 入参不被就地修改）。
-#        · f0c427d2ce 的**毫秒 expiresAt 归一**（漏取补课，非本批新提交）：
-#          官方 CodeBuddy CLI / 桌面端的凭据文件把 expiresAt 写成**毫秒**
-#          （实测 1795254516410），插件 OAuth 与本仓落盘的是**秒**。参考仓在
-#          这个提交里加了 normalizeExpiresAt（阈值 1e11）+ expiresAtMillis 标志
-#          （内存统一秒、写回换回毫秒）。该提交此前只在
-#          docs/upstream-sync-baseline-gaps.md 的 P2-4「登录链路版本对齐」下被
-#          评估，**归一这一半从未取**——本仓 upstream/internal/auth/auth.go 既无
-#          normalizeExpiresAt 也无 expiresAtMillis（全仓搜零命中）。
-#          真实后果（已用探针验证，不是推测）：毫秒值按秒解释 → 到期时间落在
-#          公元 58800 年 → NeedsRefresh 恒 false → token 永不刷新 → 到期后账号
-#          静默 401，表现是「用了一个月突然全部失效」。Python 侧同源：
-#          wb2api.list_auth_accounts 算出「剩余五万多年」、续期巡检永不触发，
-#          accounts._uploaded_account 还会把这个毫秒值原样落盘。
-#          Go 侧（upstream/internal/auth/auth.go）：Parse 末尾归一（阈值 1e11，
-#          两侧都不会误判）；新增私有 expiresAtMillis 标志，SaveAtomic 经
-#          persistedExpiresAt() 按来源单位写回；AdoptNewer 把标志一起带走
-#          （磁盘那份换成官方凭据后，后续刷新必须继续写毫秒）。
-#          Python 侧：tencent.py 新增 _normalise_expires_at / _expires_at_millis，
-#          wb2api.list_auth_accounts 读侧归一、accounts._uploaded_account 导入侧
-#          归一、tencent.update_auth_tokens 写回按来源单位换算（上游若哪天回
-#          毫秒，也不会把毫秒写进秒制文件）、tencent.write_auth_file 重建整份
-#          文件时也跟随原文件单位（重登 / 覆盖导入是「按响应重建」，不跟随就把
-#          官方凭据缩到 1970 年代，桌面端随即判定过期）。
-#          测试：upstream/internal/auth/auth_test.go 新增 3 项（毫秒归一 + 未过期
-#          判定 + 单位标志、毫秒来源写回仍毫秒、秒制不被误判）；新增
-#          server/tests/test_expires_at_millis.py（20 项，覆盖读 / 导入 / 写回
-#          三条路径与边界值）。
-#      取用教训（不取提交本身）：
-#        · c84b6f2be7 把 auth 过期时间夹具从写死毫秒串改成相对当前时间
-#          （1795254516410 于 2026-11-21T09:48Z 到期，CI 的 binaries 就挂了）。
-#          本仓 upstream/internal/auth 没有 expires_test.go，也没有任何写死
-#          毫秒的夹具，**无该故障**。但上面那批新增用例同样要断言「未过期」，
-#          一律用
-#          `time.Now().Add(28*24*time.Hour)` / `int(time.time()) + 28*86400`
-#          构造，写死的那份旧值只用于验证换算本身 —— 教训直接落进新用例的写法。
-#          **同类「用例依赖外部条件」的毛病本仓也有一处**（全量回归时撞出来的，
-#          不是从参考仓抄的）：Cline 的 test_list_models_adds_prefix_and_falls_back
-#          要验「拿不到线上目录 → 退回内置免费档」，却没 patch 两个抓取函数，
-#          有网机器上会真的拉线上目录、断言必然红。已按该文件开头的「全部离线」
-#          约定堵住。顺着它又发现真缺口：list_models 只判 `models is None`，
-#          而 _live_models 在两个接口都失败时按设计返回**空表**，内置免费档的
-#          兜底永远走不到（模型页整片空白）。已改为按「空 / 没有」判断并补
-#          test_both_endpoints_down_falls_back_to_builtin_free_tier。
-#      未取：
-#        · c27d73114c 视频参考素材补成上游要的对象数组、e2d0eb6a40 该形状与
-#          参考图 URL 可达性的真号实测、4221f2b202 视频提交阶段 4xx 不罚号
-#          不换号：三条都围绕 `internal/server/videos.go` 的
-#          `/v1/videos/generations`。本仓 Go 侧没有 videos.go、面板也没有视频
-#          入口（全仓搜 /v1/videos 零命中），整条数据面不存在，没有落点。
-#          其中 4221f2b202 的判据（提交阶段 4xx 除 401/403/429 归请求级、
-#          零动作不罚号）与本仓 chat 链路已有的「请求级错误不罚号」同源，
-#          本仓早已覆盖，不需要为视频再抄一遍。
-#        · 24e59f89e3 MCP 的 generate_video 暴露 reference_* 参数：本仓没有 MCP
-#          工具面（Go 侧无 mcp.go，面板只做 chat / responses 透传），没有落点。
-#        · 0eeeb1e69e / 5b40d46d8c 两个 README 提交（加「合作伙伴」代理广告位）：
-#          与本项目无关，不取。
-d221c721fc0ace6cfab3f4562ebe2a6d7344d117
-f0c427d2ce5633b20ccd5db73b1c6532441475d5
-
-
-# ---- 2026-11 第二十一批：面板仓 d221c721fc → b1233f09（6 个非 merge 提交）----
-#      仓库：https://github.com/misakano7545/workbuddy2api-panel
-#      本批取 1 项（392f8ac7 的降级告警限流）；其余 5 项因本仓没有对应的
-#      运行时段 / 面板形态不取。本批无 upstream/ 之外的改动。
-#      已取（按本仓结构重写）：
-#        · 392f8ac7 模型目录降级 WARN 每种只报一次（issue #283）：global 域的
-#          企业端点永续 500、而 /v3/config 每次都接住时，每轮 warm model rates
-#          都重打一行 WARN，4 天 49 次，把真故障淹掉。参考仓新增
-#          degradedWarnOnce(key, format, args...)（进程内 map + mutex，同 key
-#          只打一次），两处探测的四条降级路径各给一个 key。
-#          本仓的两处等价落点：
-#            - upstream/internal/upstream/global_models.go 的 probeGlobalModels
-#              （v3 失败降级企业端点 / 企业端点失败降级 v3，两个 key：
-#              global-models/v3、global-models/enterprise）；
-#            - upstream/internal/upstream/client.go 的 FetchModels（同两条路径：
-#              fetch-models/v3、fetch-models/enterprise）。
-#          degradedWarnOnce 与两个包级变量放在 global_models.go（与参考仓一致）；
-#          企业端点持续失败那条文案补上「degraded to v3/config, catalog served
-#          normally」，第一次看到的人知道功能没坏。反向代价与参考仓相同：恢复后
-#          再失败不会重新告警，得等重启；逐次可见性靠每轮都写的 warm model rates
-#          那行。新增 upstream/internal/upstream/degraded_warn_test.go（同 key 只
-#          报一次 / 不同 key 各报一次）。`go build ./...`、`go vet
-#          ./internal/upstream/`、`go test ./internal/upstream/ -count=1` 通过。
-#      未取：
-#        · 6dc02b30 / f60c68d5 / 2e2358ca 三连（browser-complete 控制标记救援、
-#          续写提示中性化、合成续写不带网关身份）：落点集中在
-#          internal/server/{browser_complete.go,continue.go,narration.go,
-#          toolonly.go,handler.go}。本仓 upstream/internal/server/ 有 60 个 go
-#          文件但**没有**这几个：narration / toolonly / continue 这套「推理续写
-#          状态机」在本仓不存在，browser-complete 的独立控制标记也没有入口。
-#          不是「实现不同」而是整段运行时不存在，照搬会凭空多出一套没人驱动的
-#          中间层。相关教训（合成续写不要冒充上游网关身份）只适用于有该状态机
-#          的实现。
-#        · 53fbd2ecf6 面板「错误汇总可标已读」+ 账号池批量导出：前者依赖参考仓
-#          内嵌 Go 面板的日志环聚合表（internal/panel/errors.go 的 ErrStat +
-#          last_unix），本仓的日志页是按请求行直出（web/app/(main)/logs），
-#          没有「按账号 × 错误类型聚合 + 本机已读标记」这一层；后者的能力本仓
-#          已有：server/routers/accounts.py 的 GET /accounts/export 与
-#          server/routers/platforms.py 的 /{name}/accounts/export（含明文凭据、
-#          批量、审计日志 user/count/ip）；Qoder 走内置网关的 /accounts/export。
-#          导出格式与本仓导入格式对齐已由 test_account_upload.py 覆盖，不需要
-#          再抄一份参考仓的 {accounts:[...]} 形状。
-#        · b1233f090d 「每日变化」柱状图 <title> 挪进柱子自身：参考仓是手写 SVG
-#          字符串，把 <title> 挂在 <svg> 根下导致所有柱子共用第一条提示；本仓
-#          仪表盘的柱子/折线是 React + recharts（dashboard/page.tsx 的 <Bar> +
-#          <Tooltip>），悬停提示由组件按每个数据点渲染，不存在「兄弟节点 <title>
-#          被浏览器当成整图说明」这个形态。不是同一个渲染路径，无处可改。
-#      锚点提交：b1233f090d953f4eaf6adcb7e329e244e2270c54
-#      上一次基线：d221c721fc0ace6cfab3f4562ebe2a6d7344d117
-392f8ac7c47b083797037901f2d1f5110e26a0bc
-
-
-# ---- 2026-11 第二十二批：上游 manager caa82c22 → a83d93738b（2 个非 merge 提交）----
-#      仓库：https://github.com/ithtelab/workbuddy-manager
-#      本批 2 项全取。第一项横跨本仓五个流式出口，第二项是纯 Web 修复。
-#      已取（按本仓结构重写）：
-#        · 6c7648e4d3 流式转发补客户端断连检测与「内容空闲」看门狗（issue #485）：
-#          现场是「上游连接还活着、保活帧一直在来，但正文早就不产出」。httpx 的
-#          read timeout 每收到一个字节就重置，保活帧会不断把它刷新 —— 一条请求
-#          能从 1.8 秒首帧一直挂到 999 秒，客户端早在 600 秒就弃连，这段时间里
-#          一直占着上游连接与并发名额。
-#          本仓的流式出口比参考仓多：网关直连 `/v1/chat/completions` 一个，
-#          平台/组合模型又分 `raw_generator`（原样透传）与 `openai_sse`（转成
-#          OpenAI chunk）两条，协议转换层 anthropic / responses 各一条。因此
-#          按「一处配置、五个出口」重写，而不是照搬参考仓那三处：
-#            - server/config.py 新增 STREAM_IDLE_TIMEOUT（WB_STREAM_IDLE_TIMEOUT，
-#              默认 120 秒，0 = 关闭）；.env.example / docker-compose.yml 同步透传。
-#              参考仓的 docker-compose.full.yml 本仓不存在（只有 docker-compose.yml
-#              与 upstream/docker-compose.yml），跳过。
-#            - server/routers/gateway.py 新增 _sse_frame_has_content()：**按单帧**
-#              判断 content / reasoning_content / tool_calls。不能用累计的
-#              translator.saw_content —— 它首个 token 之后就永远为真，保活/空帧
-#              都会被当成正文，看门狗当场失效。
-#            - _platform_chat() 增加 request 参数；raw_generator() 用
-#              wbforward.scan_sse 喂一份 scratch_usage 检测正文，每块查
-#              request.is_disconnected()；openai_sse 调用透传 idle_timeout /
-#              disconnected。直连 `_chat` 的 generator 同样处理。
-#            - server/platforms/sse.py 的 openai_sse 增加 idle_timeout /
-#              disconnected：跟踪 last_content_at，正常走完才 yield DONE，
-#              中途中断改走既有 error_frame（这是转换层，不是透传层）。
-#            - anthropic._translate_stream / responses._stream_events 增加可选
-#              request 参数与看门狗，按单帧更新 last_content_at；收尾复用各自
-#              既有的 error / response.failed 路径。
-#          **有意偏离（与参考仓一致）**：raw 透传路径只断开上游并把原因写进
-#          request_logs.error，绝不注入网关自造的 SSE 帧（test_gateway_passthrough
-#          守着「转发路径不改写 SSE」）；截断由客户端按「流未正常结束」处理。
-#          测试：新增 server/tests/test_stream_idle_watchdog.py（假上游一帧正文后
-#          只发保活，断言 <0.55 秒中断、上游连接被关闭、日志含 idle、响应体里
-#          没有 upstream_idle_timeout 帧；另加 anthropic / responses 两条转换层
-#          中断用例），server/tests/test_platform_sse.py 补 idle 与 disconnect 两项。
-#        · a83d93738b 设置页时长字段在配置缺该键时显示字面 undefined 并标红
-#          （issue #486）：pickValues 的 duration 分支原写法
-#          `durationOk(f, raw) ? String(raw).trim() : f.def`，durationOk 内部按
-#          `String(raw ?? '')` 把 undefined 当空串判合法（allowEmpty 的
-#          credit_exhausted 正是如此），随后 String(undefined) 把 "undefined"
-#          填进表单、再被 DURATION_RE 判非法 → 红框。改为先归一成同一个字符串，
-#          键不存在（undefined / null）明确回退 f.def；dev/verify_new_controls.mjs
-#          补回归断言（值为空且无 .text-destructive）。`npx tsc --noEmit` 通过。
-#      锚点提交：a83d93738b1d6ebbd38f3dae1c5a90bf222e9280
-#      上一次基线：caa82c22b467e9d5cf613f500a17428edd2b1682
-6c7648e4d3270e60a68c03f53ab9e2577067c5b5
-a83d93738b1d6ebbd38f3dae1c5a90bf222e9280
-
-
-# ---- 2026-11 第二十三批：面板仓 b1233f09 → e39c2528ba（4 个非 merge 提交）----
-#      仓库：https://github.com/misakano7545/workbuddy2api-panel
-#      本批取 2 项（都是 upstream/ Go 侧），2 个 embeddings 提交不取。
-#      已取（按本仓结构重写）：
-#        · e39c2528ba TraeCode 自述句进脱敏表：上游按「interactive agent in
-#          TraeCode」这一连续短语判非官方渠道，命中即 400 11-128；单独 TraeCode /
-#          in Trae IDE / in Cursor 都 200。参考仓在 sanitizeFeatures 加
-#          "You are an interactive agent in TraeCode"、在 sanitizeRewrites 加
-#          → "You are an interactive agent"（只删这一段，句子其余部分与行为指令
-#          原样保留）。本仓 sanitize.go 结构相同，直接落位；逐字节快照测试
-#          TestSanitizeLiteralByteExact 的特征数 9→10、改写对数 7→8，并新增
-#          TestTraeCodeIntroRewritten（含「散词 TraeCode 不得误伤」）。
-#        · e64f7d3162 tool 配对吸收 hub #26 三修：
-#            ① 相邻两批 assistant.tool_calls（中间夹正文）先合并成一条
-#               （mergeAdjacentToolCalls：正文拼接、tool_calls 并批；content 是
-#               结构化 parts 时不动，宁可漏修不改形状）；
-#            ② repack 遇到孤儿 tool 结果不再 break，改成暂存后移 —— 否则孤儿
-#               后面的合法结果永远停在原位、中间夹着插入物，照样 11148；
-#            ③ cleanup 对同一 tool_call_id 的重复结果只留第一条（上游一个调用
-#               只认一条结果，多出来的判 11148）。
-#          本仓 repack 的变量名/边界写法与参考仓不同（本仓是 notices /
-#          noticeBeforeLaterResult），按本仓结构重写为 between / sawNonTool；
-#          边界保留本仓既有语义：结果前的 user/assistant 是轮次边界（break），
-#          只有 system/developer 视为插入物；后续 assistant 若带 tool_calls 是
-#          新组头，也必须 break 交还外层（真实会话 msg[181] 就是被吞掉后漏排）。
-#          payload.go 的管线顺序改为 合并 → 重排早到结果 → repack → 清理。
-#          测试：新增 upstream/internal/upstream/tool_pairing_hub26_test.go；
-#          `go test ./internal/upstream/ -count=1` 通过。
-#      未取：
-#        · f4c6f89b19 / 787401df7d 两个 embeddings 提交（请求级错误码
-#          input_too_large、TEI 413 归类与面板 cool_kind 熔断）：本仓没有
-#          embeddings 数据面（全仓搜 /v1/embeddings 零命中），整条链路不存在，
-#          没有落点。
-#      锚点提交：e39c2528ba2cea8eeb9cedac8caefdd8d9b1b3f5
-#      上一次基线：b1233f090d953f4eaf6adcb7e329e244e2270c54
-e64f7d31626006a2b73254348b89d0bb0293ba59
-e39c2528ba2cea8eeb9cedac8caefdd8d9b1b3f5
-
-
-# ---- 2026-11 第二十四批：上游 manager a83d93738b → 423d697acb（1 个非 merge 提交）----
-#      仓库：https://github.com/ithtelab/workbuddy-manager
-#      本批取 1 项：修上一批自己引入的误杀。
-#      已取（按本仓结构重写）：
-#        · 423d697acb 空闲看门狗改按「数据帧」续命，不再按正文 delta。
-#          上一批（第二十二批 6c7648e4d3）按 content / reasoning_content 判活跃，
-#          而长时间工具调用（生成一个大文件的参数）可能连续几分钟只有工具调用
-#          增量、没有正文 —— 那条流会被看门狗当成空闲并中断，属于把合法请求
-#          误杀。改法：只要这一块里有 `data:` 行就算活跃，只有纯保活注释
-#          （`: keepalive`）才计时。
-#          本仓落点比参考仓多一处，因为本仓多一条出口，而且判定下沉到了传输层：
-#            - server/services/wbforward.py 新增 has_data_frame(piece)：按**行首**
-#              `data:` 判断（正文里出现的 "data:" 在 JSON 值内部、不在行首，
-#              不会误续命）。放在传输层而不是 routers/，是因为 raw 透传与
-#              `_platform_chat` 两条路径都在这里取 SSE 文本。
-#            - gateway.py 两个 generator 都改用 has_data_frame；scan_sse 仍然
-#              照旧喂 scratch_usage（消费完整行、限制残留缓冲增长），只是不再
-#              拿它的 saw_content 续命。
-#            - anthropic._translate_stream / responses._stream_events 在解码后
-#              先判 has_data_frame，再走各自的逐行解析；原先那两处
-#              `_sse_frame_has_content(obj)` 续命调用删除，首字延迟判定
-#              （translator.saw_content）保持不动 —— 工具调用帧仍**不算**首字，
-#              否则「上游多久开始回话」这个指标会失真。
-#            - gateway._sse_frame_has_content() 随之删除：唯一用途就是续命，
-#              现在判定在传输层；留着会变成没人调用、却仍要维护的字段名列表。
-#            - platforms/sse.py 的 openai_sse 原判据是「delta 里除 role 外还有
-#              任意键」，那会把 `delta:{}` 之外的噪声也算进去；改成「除 role 外
-#              还有非空值」，与 has_data_frame 的口径对齐（该层拿到的是 dict，
-#              不是原始字节）。
-#          **有意保留的本地偏离**：raw 透传路径仍然只断开、不注入 SSE 错误帧
-#          （test_gateway_passthrough 守着）。
-#          测试：test_stream_idle_watchdog.py 新增 _ToolStream 假上游与
-#          test_tool_call_only_stream_is_not_killed（断言整条 600ms 工具流不被
-#          提前中断、日志里没有 error），转换层补 anthropic / responses 两条
-#          「只有工具帧不报 idle」用例；test_platform_sse.py 补
-#          test_tool_call_only_stream_is_not_idle。
-#      锚点提交：423d697acbeb539f3bf78a31971ff98686ca03bb（本批只同步这一个提交，面板仓那批的锚点不动）
-#      上一次基线：a83d93738b1d6ebbd38f3dae1c5a90bf222e9280
-423d697acbeb539f3bf78a31971ff98686ca03bb
-
-# ---- 2026-11 第二十五批：上游 manager 423d697acb → aac5cff8d0（1 个非 merge 提交）----
-#      仓库：https://github.com/ithtelab/workbuddy-manager
-#      本批取 1 项：续期失败日志的 uid 口径（issue #477）。
-#      已取（按本仓结构重写）：
-#        · aac5cff8d0 续期失败日志写真实 uid，并兼容历史上的文件名形态。
-#          旧版 _note_failure 只传 {'uid': '', 'file': name}，而 _record 取
-#          uid or file —— 于是历史行的 uid 是账号**文件名**。任务记录页的版本
-#          筛选按 uid 查账号表，文件名永远查不到，那条失败记录会在「国内版 /
-#          国际版」视图里被整段过滤掉（用户看不到账号为什么掉线）。
-#          本仓的**写入端**早已是修好的形态（renew.py 的四个 WorkBuddy 失败分支
-#          都传真实账号 dict，`_note_failure(..., acct)`），所以本次只补**读端**：
-#            - server/routers/accounts.py 的 _account_meta_resolvers 增加
-#              file → nickname 反向表（同时收 `workbuddy-x.json` 与去掉 .json 的
-#              `workbuddy-x` 两种形态，都用 setdefault，不覆盖真实 uid 的映射）；
-#              resolve_nick 在「完整 uid 命中」之后、「前缀命中」之前查这张表。
-#            - _realm_uid_filter 把文件名也映射到版本（同样两种形态、setdefault），
-#              这样 _uid_matches_realm 的精确匹配就能覆盖历史行；真实 uid 的
-#              映射仍然优先，前缀匹配逻辑一行没动。
-#          测试：server/tests/test_issue51_realm_summary_rows.py 新增
-#          LegacyFileUidCompatTest 两条（文件名匹配版本、文件名解析昵称）。
-#      未取：无（该提交只有这三处）。
-#      锚点提交：aac5cff8d0bf5957ff3bbbeb8a7164bd018c26f8（本批只同步这一个提交）
-#      上一次基线：423d697acbeb539f3bf78a31971ff98686ca03bb
-aac5cff8d0bf5957ff3bbbeb8a7164bd018c26f8
-
-# ---- 2026-11 第二十六批：上游 manager aac5cff8d0 → e846aa27b6（1 个非 merge 提交）----
-#      仓库：https://github.com/ithtelab/workbuddy-manager
-#      本批取 1 项：新增「首帧延迟」first_frame_ms（issue #493 / PR #495）。
-#      已取（按本仓结构重写）：
-#        · e846aa27b6 请求日志记录首帧延迟。现有 first_token_ms 是「首个正文/推理
-#          token」，而 issue #493 里它与上游 TTFB 差 123 秒——上游先发 role 帧，
-#          模型再思考，正文最后才来。两个口径并列，日志页能直接看出差在哪。
-#          - server/db.py：建表加 first_frame_ms 列 + 增量迁移补列（老库 ALTER，
-#            重复 connect() 幂等，旧行保持 NULL）+ INSERT 的列/占位符/取值三处
-#            同步（漏一处不会报错，只会永远写 NULL）。
-#          - server/services/wbforward.py 新增 has_payload_frame() 与
-#            first_frame_probe()：只认**带负载的** `data:` 行，`: keepalive`
-#            注释与 `data: [DONE]` 都不算（前者是排队心跳，算进来会让首帧退化
-#            成建连延迟；后者不代表产出过内容）。probe 跨块拼残片，未命中时只留
-#            最后一行，纯保活流不会让缓冲无限增长。
-#            与 has_data_frame 分开的原因：看门狗要**包含** [DONE] 与空 payload
-#            （它们也是上游在产出的证据），首帧不能算。
-#          - gateway.py：_record 加 first_frame 关键字参数并落库；raw_generator
-#            与 _platform_chat 的 generator 都在活跃度判定**之前**打点（首帧时刻
-#            与「是否续命」无关）。_platform_chat 那条走 platforms/sse.py，
-#            所以 openai_sse 的 on_finish 回调从 3 参扩到 4 参、在拼帧时判首帧：
-#            那一层拿到的是已解析 chunk，保活帧早被适配器丢掉，「第一个 chunk」
-#            就是首帧。
-#          - anthropic._translate_stream / responses._stream_events 同样在解码后
-#            先 probe，结果放进 state['first_frame']，由各自的 _record 调用带上。
-#          - 读端：/api/logs 的 _log_item 增加该字段（用 `in r.keys()` 兜住旧查询
-#            形状）；web/lib/types.ts 加注释；日志列表加一列、详情加一行；
-#            五语言 i18n 补 colFirstFrame / rowFirstFrame。前端一律 `!= null`
-#            判断（0 是合法值：同一秒内就回帧）。
-#          与第二十四批的看门狗共存：last_activity_at 与 first_frame_ms 是两个
-#          独立变量，一个记「最近活跃」、一个记「首次到达」，互不覆盖。
-#      未取：无（web 改动已按本仓日志页结构重写；本仓没有 next-intl 之外的前端
-#            框架差异需要处理）。
-#      锚点提交：e846aa27b6b7a4ee0531c7cb8d7d9ee8865b3dd4（本批只同步这一个提交）
-#      上一次基线：aac5cff8d0bf5957ff3bbbeb8a7164bd018c26f8
-e846aa27b6b7a4ee0531c7cb8d7d9ee8865b3dd4
-
-# ---- 2026-11 第二十七批：上游 manager e846aa27b6 → 79d6977d42（1 个非 merge 提交）----
-#      仓库：https://github.com/ithtelab/workbuddy-manager
-#      本批取 1 项：登录态失效标记收敛为「连续 401 + 布尔字段 + 界面可见」（#490）。
-#      已取（按本仓结构重写）：
-#        · 79d6977d42 账号登录态被上游作废后 billing 返回 401，面板拿不到实时积分
-#          只能回退展示 /status 旧快照 —— 那个数字会让用户以为账号还能用；而前端
-#          原先只在「未加载」分支用 invalid_reason，池内账号显示的是「在线 + 积分
-#          空白」，tooltip 还说「上游不可达」，恰好把「该重登」说成「上游坏了」。
-#          后端：
-#            - credits.py 新增标记表（settings 里的 credits_session_dead）。
-#              判定克制是重点：只认**明确的 401**（`查询失败 code=401`，
-#              `4010` 之类不误命中；`查询异常` 与带「代理/proxy」的文案不算），
-#              连续两次才置位（上游自己认为纯 401 可能是网关抖动/token 竞态），
-#              非 401 的临时失败不改标记（原实现任何非 401 都会清掉有效告警），
-#              查询成功/重登成功/账号删除都清，只在计数变化时写库，7 天 TTL，
-#              并兼容旧的「uid -> 时间戳」形态。
-#            - wb2api.py 加 30 秒短缓存（列表页每个账号都要用它，不缓存就是一次
-#              列表请求读一次库）；merge_pool_status 下发布尔 needs_relogin，
-#              并把 credits 置空 —— 登录态失效时上游那份也是旧快照，不能覆盖。
-#            - accounts.py 的 _save_and_finish 在落盘成功后清标记（重登成功即清，
-#              不必等下一次积分查询）。
-#          前端：
-#            - account-status.ts 新增 needsRelogin 分档（归入「需要注意」，优先于
-#              在线/冷却判定），徽章与积分格都显示「需重登」，tooltip 给出
-#              「重新扫码」的动作；needsRelogin() 同时认这个新标记。
-#            - accounts 页补徽章与积分格分支（积分格不再说「上游不可达」）；
-#              仪表盘的分档计数补新键；五语言 i18n 补 badgeNeedsRelogin /
-#              badgeNeedsReloginTitle。
-#          测试：新增 server/tests/test_session_dead.py 8 项（精确 401、单次不置位、
-#          两次置位、成功/删除清除、TTL、旧形态兼容、merge 置空与默认 false），
-#          web/lib/account-status.test.mjs 补两项。
-#      未取：无。
-#      锚点提交：79d6977d4237904405be67895ce7b969149a9da2（本批只同步这一个提交）
-#      上一次基线：e846aa27b6b7a4ee0531c7cb8d7d9ee8865b3dd4
-79d6977d4237904405be67895ce7b969149a9da2
-
-# ---- 2026-11 第二十八批：上游 manager aac5cff8d0 → 9290eeac39（1 个非 merge 提交）----
-#      注：按**父链**补齐，不是按记录顺序。链上是
-#      423d697acb → 79d6977d42 → aac5cff8d0 → 9290eeac39 → 16e16e6c4f →
-#      e846aa27b6；第二十五/二十六/二十七批先按价值做了 aac5cff8d0 /
-#      e846aa27b6 / 79d6977d42，本批回到 9290eeac39 补上链中间那一格。
-#      仓库：https://github.com/ithtelab/workbuddy-manager
-#      本批取 1 项：保活只刷临近到期的号，补 RT 轮换兜底与 429 不杀号（#489 / 补丁 0058）。
-#      已取（按本仓结构重写）：
-#        · 9290eeac39 保活从「每轮全池刷新」改成「按需刷新」。
-#          现场：refresh 响应实测 expiresIn=5184000 秒（60 天），旧行为每天把全池号
-#          刷一遍 —— 每个令牌一生要打 60 倍于必要的刷新请求，30+ 个号集中在同一分钟，
-#          正是上游判「过频」的诱因；刷新失败还会被记成 failed 甚至推进 session_dead
-#          计数（429 不是账号故障，三轮 429 就能把健康号禁用）。
-#          **本仓早就有 selective 窗口闸门**（G-P1-15 / 764293b8 的
-#          Config.KeepaliveRefreshWindow + a.NeedsRefresh(window)），所以本批只补
-#          真正缺的增量，不重复引入窗口过滤：
-#            - internal/auth/auth.go 新增 ExpiresAtValue()：与 AccessTokenValue /
-#              DomainValue / RefreshTokenValue 同族的加锁访问器。RefreshToken 在
-#              a.mu 内写回 ExpiresAt，闸门在锁外直读就是数据竞争；而且必须能区分
-#              「到期未知（<=0）」与「已过期」，NeedsRefresh 对两者都返回 true。
-#            - internal/scheduler/scheduler.go 新增三条判据的 keepaliveRefreshDue
-#              （三条任一成立即刷）：
-#                1. AT 剩余有效期 < 窗口（含已过期）；
-#                2. 到期未知（ExpiresAt<=0）且距上次刷新 >= 24h；
-#                3. 距上次刷新 >= 14 天（保证 refresh-token 至少两周轮换一次）。
-#              「上次刷新时刻」用 auth 文件 mtime 近似（authLastWrite）：上游
-#              SaveAtomic 与管理端 write_auth_file / tencent.update_auth_tokens 都是
-#              整份重写该文件，任何一次刷新都会前移 mtime；不新增 last_refresh 字段，
-#              因为它在任一条写路径上都可能被静默丢掉。FilePath 为空或 stat 失败时
-#              只保留判据 1（宁可少刷，也不退回每轮全刷）。
-#              常量 keepaliveRefreshWindow=72h 只作零值 Config 的运行期回落值 ——
-#              配置了正值就**原样采用**（运维配 24h 想要更勤地刷，不该被常量改宽）。
-#            - 循环体把 selective && window > 0 && !a.NeedsRefresh(window) 换成
-#              selective && !keepaliveRefreshDue(a, window, now)；账号间基础间隔从
-#              accountGap(ctx, 0) 提到 2 秒（刷的号少了，不必再贴着一秒一发）。
-#            - 刷新失败分支先判 upstream.ErrSoftRate（429 及其文案变体）：记 skipped、
-#              打一条「rate limited upstream, skip」，**不**算 failed、**不**推进
-#              session_dead 计数，也不进禁用判定。12153 的连续计数语义原样保留。
-#          本地偏离（有意）：
-#            - 手动「全部保活」仍然是**全量**刷新：RunKeepaliveNow 传 selective=false。
-#              上游 0058 把手动入口也一起过滤了，但那与本仓「人点了按钮就是要立刻全刷」
-#              的既有语义冲突，且会让运维失去一个明确的强制轮换手段。
-#            - 闸门跳过的号记 not_due（fresh++）而不是 skipped：日志里 skipped 与
-#              not_due 分开才能看出「只刷了 2 个号」是窗口在起作用还是池里本来没号。
-#            - 上游把 56 行的 keepalive_window_test.go 整份换成 185 行、并全部改调
-#              RunKeepaliveNow；本仓保留该文件原有的两条 NeedsRefresh 锚点（只改
-#              TestKeepaliveWindowConfigValidation 的注释：零值不再等于「不过滤」），
-#              新增的 8 条闸门用例另放 keepalive_due_test.go，统一走
-#              runKeepalive(ctx, true)（手动入口是全量，用它会把这批断言全部作废）。
-#          测试：新增 internal/scheduler/keepalive_due_test.go 8 项 —— 远期号不刷、
-#          手动保活仍全量、已过期号照刷、连续 429 不禁用、连续 12153 仍禁用、
-#          超过 14 天必刷、expiresAt=0 按 24h 兜底、无 FilePath 只按到期判据。
-#          另：refresh_race_test.go 里的 ExpiresAt=9999999999 用例**不用改** ——
-#          它走 RunKeepaliveNow（不过滤），这正是保留手动全量语义带来的好处。
-#      未取：无（该提交的其余改动是补丁文件本身与上游 dev/upstream-patches 目录，
-#            本仓没有那个目录；补丁内容已按上面逐条落进源码）。
-#      锚点提交：9290eeac39aa0caf4cc5a7cf4ef43aabfec17ce7（本批只同步这一个提交）
-#      上一次基线：aac5cff8d0bf5957ff3bbbeb8a7164bd018c26f8
-9290eeac39aa0caf4cc5a7cf4ef43aabfec17ce7
-
-# ---- 2026-11 第二十九批：上游 manager ad1d9b9ac5 → 2d35cb339c（1 个非 merge 提交）----
-#      仓库：https://github.com/ithtelab/workbuddy-manager
-#      本批取 1 项：成本账本从 per-1k 改 per-request 口径（#491 / 补丁 0059）。
-#      已取（按本仓结构重写）：
-#        · 2d35cb339c 选号的成本分层不再按「每千 token 单价」，改按「每次请求
-#          平均扣费」。现场：credit 主要是每次请求的固定底价，几乎不随 token
-#          增长；per1k 实际度量的是「这个号平均接到多长的请求」，跨账号能差
-#          1300 倍 —— 结果长请求号被当成「便宜」，越选越长，形成正反馈。
-#          internal/pool/entry.go：
-#            - stateModelCost / modelCostEntry 增加累计量 TotalCredit /
-#              TotalRequests / TotalTokens（老 state.json 没有，读出来是 0）；
-#            - costPerReq()：TotalRequests>0 时取 TotalCredit/TotalRequests；
-#              ==0 是老数据迁移形态，沿用旧 CostPer1k，**绝不置 0** —— 否则
-#              升级后全池瞬间按 0 成本挤进 tier 0；
-#            - per1k()：由累计量现算，降级为**诊断值**（TotalTokens==0 时返回
-#              持久化的旧值）；ModelCostStatus 新增 cost_per_req 字段；
-#            - costTier()：0 = 累计免费（TotalCredit==0 且至少 2 笔），
-#              1 = 无观测/单笔 0 未知（单笔 0 可能只是短请求的固定底价豁免），
-#              2 = 已累计收费；TotalRequests==0 时按旧 CostPer1k + Samples 迁移；
-#            - modelCostMinTokens=2000：tokens 低于该值的请求**只扣余额、不更新
-#              账本**（不创建条目、不刷 LastSeen），否则 max_tokens=5 的短探测
-#              会污染排序很久。
-#          internal/pool/state.go：
-#            - NoteModelCost 去掉 EMA（alpha=0.3），改累计量相加；负 credit 按 0
-#              防御；CostPer1k 由累计量现算；「限免结束」日志改判 prev.knownFree()
-#              且本次 credit>0，日志同时打 per1k 与 per-req；
-#            - 余额扣减与记账门槛解耦：短请求也是真实消费，必须扣余额。
-#          internal/pool/pick.go：
-#            - costTier 闭包改用 mc.costTier()，tier 2 取 mc.costPerReq()；
-#              weighted.cost1k 改名 costReq，比较器按 per-req 升序。
-#          internal/pool/persist.go：
-#            - 恢复侧剔除负累计量；落盘侧 CostPer1k 写 mc.per1k() 并带上三个
-#              累计量字段。老文件（只有 cost_per_1k）恢复后 Requests==0，走
-#              迁移语义，升级不改变现有分层结论。
-#          测试：cost_test.go 新增 noteFreeTier 辅助（两笔 0 才进 tier 0）与
-#          TestModelCostCumulativeNotEMA / TestModelCostShortRequestIgnored /
-#          TestModelCostZeroCreditTierRequiresTwo / TestModelCostPerRequestOrdering
-#          / TestModelCostPerRequestTotals；modelcost_persist_test.go 新增
-#          TestModelCostRestoreLegacyPer1kNotZeroed；handler_cost_test.go /
-#          handler_cost_explore_test.go / global_e2e_test.go 的 SSE 用量与断言
-#          跟着改成 2000 token 门槛与累计量口径。
-#      未取：无（上游同批的 dev/upstream-patches/0059-*.patch 本仓没有那个目录，
-#            补丁内容已逐条落进源码）。
-#      锚点提交：2d35cb339c7915f82c9f96688311a98007cc3b30（本批只同步这一个提交）
-#      上一次基线：9290eeac39aa0caf4cc5a7cf4ef43aabfec17ce7
-2d35cb339c7915f82c9f96688311a98007cc3b30
-
-
-# ---- 2026-11 尾段评估：上游 manager 2d35cb339c → 93395e16f1（8 个提交，判定不取）----
-#      仓库：https://github.com/ithtelab/workbuddy-manager
-#      这一段**没有要取的提交**，所以本节不追加哈希行：本文件最后一个哈希行
-#      仍是 2d35cb339c（第二十九批 / 0059）。
-#      下面写提交号只为下次重扫时不必逐条打开，不代表已同步。
-#      逐条结论：
-#        · 16e16e6c4f 按实测吞吐识别慢号并给降权建议（#496，新服务 814 行 +
-#          路由 + 两个测试文件）：属**选号 / 风控面**且要灰度。本仓账号权重有
-#          本地约束（set_weight 只允许持有进程内网关 API Key 的调用方），自动
-#          降权会绕过那条约束；多分组同 realm 时上游自己也承认无法区分请求
-#          归属（GET/apply 返回 409）。收益（省几次慢请求）与「自动改权重」的
-#          风险不成比例，不取。
-#        · 407db001b1 预警加短 TTL 缓存 + SQL 侧 active_only + 批量回填（#476）：
-#          优化对象是上游那份 282 行的 warnings()（逐行 SELECT 回填 detail）。
-#          本仓 accountrisk.warnings 只有约 40 行、单次 LIMIT 200、没有 detail
-#          回填那条 N+1 路径，缓存收益在本地接近于零；短 TTL 缓存反而给
-#          「暂停 / 恢复」状态多加一层延迟。不取。
-#        · b7aa9ad51f 每日任务统一组件 + 多时刻保留 + 冲突检测（#478）：1154 行
-#          里 938 行是 Next.js 组件（RefreshPlanCard 760 行 + 设置页布局重排），
-#          本仓面板不是同一套组件树；后端的「多时刻保留 / 冲突检测」绑在那个
-#          组件的交互上，单独搬过来没有落点。不取。
-#        · 4385320f0c 部署文档补两路日志变量对照表：只改上游 deploy/README.md，
-#          本仓部署文档在 docs/ 下、变量名也不同。不取。
-#        · ad1d9b9ac5 独立维护任务清理大表并收缩 WAL（#492 第一步）：上游列出的
-#          三个缺口里，request_logs 的滚动清理与 usage_hourly / task_logs /
-#          audit_logs / request_account_matches 的保留期本仓已有；确实还缺
-#          checkin_logs 与 account_risk_events 的保留期、以及「低流量部署几个月
-#          不触发清理」这个洞。但上游方案依赖它的 tap 模块与一整套
-#          RETENTION_DAYS 开关，并且把 _prune_request_logs 的签名与语义一起改掉
-#          （新增返回值、0 = 永久保留）——动的是本仓**每笔请求都会走**的写入
-#          路径，收益是「几个月后少占几百 MB」，该独立排期，不混进逐提交同步。
-#        · d2117697cb 设置页手动压缩数据库（#492 第二步）：257 行新组件 + 5 语言
-#          i18n + 维护路由，是面板 UI 功能，且依赖第一步的 dbmaintenance 服务与
-#          db.prune_older_than。第一步未取，第二步没有基座。不取。
-#        · c1853fe9be / 93395e16f1 未发布段 CHANGELOG 补全与措辞修正：只改上游
-#          CHANGELOG.md，本仓版本线与发版流程不同。不取。
-#      结论：79d6977d42..93395e16f1 这 12 个非 merge 提交已全部逐条判定。区间内
-#      取到 4 个：aac5cff8d0（第二十五批）、e846aa27b6（第二十六批）、
-#      9290eeac39（第二十八批 / 0058）、2d35cb339c（第二十九批 / 0059）；
-#      区间基线 79d6977d42 本身是第二十七批，不计入这 12 个。其余 8 个如上不取。
-#      上游 manager 仓这一段之后若还有新提交，从 93395e16f1 之后继续按父链逐个扫。
-
-
-# ---- 2026-11 第三十批：上游 manager 93395e16f1 → e30bb8c121（14 个非 merge 提交）----
-#      仓库：https://github.com/ithtelab/workbuddy-manager
-#      区间：93395e16f1..e30bb8c121，14 个非 merge、无 merge 提交。本批取 7 项、
-#            不取 7 项（其中 2 项 CHANGELOG、2 项 README 赞助位、1 项 docs）。
-#      已取（按本仓结构重写）：
-#        · 40a694f3a8 风控预警噪音收敛（#405）。
-#          - server/db.py 新增 existing_task_log_keys()：一次取出已知任务日志的
-#            复合键集合，供增量采集比对。
-#          - server/services/tasklog.py 的 _collect_once 只处理**新增**行：旧行
-#            反复重扫会把「确认后 total 归零」的历史状态又算回来。
-#          - server/services/accountrisk.py 的 classify_task 忽略「后重试」这类
-#            中间态文案：它们最终会被成功行覆盖，逐条告警只会把真失败挤出视线。
-#          - 测试：test_account_risk.py 补对应断言（21 项通过）。
-#        · 4020905447 代理线路表热重载 + 对象写法兼容（#379 / 0062）。
-#          - upstream/internal/upstream/proxies_json.go：ProxyTable 的值同时接受
-#            字符串与 {url,weight,enabled} 对象，对象只取 url（旧实现按
-#            map[string]string 解码，前端写入对象后整份 config.json 读失败，
-#            表现为「保存成功、线路全丢」）。
-#          - upstream/cmd/server/proxy_reload.go：每 5 秒按 config.json 的
-#            mtime+size 判断是否重载，变化才 Load + ConfigureProxies；失败只
-#            WARN、沿用旧表，不退出进程（旧实现只在启动时加载一次）。
-#          - upstream/internal/upstream/proxy_error_log.go：同一条线路的配置
-#            错误只打一次 ERR，避免每笔转发都刷屏。
-#          - 接线：cmd/server/config.go、cmd/server/main.go、internal/upstream/
-#            client.go、internal/upstream/routes_file.go；测试 proxies_json_test.go
-#            与 proxy_reload_test.go。
-#          未取该提交的 CHANGELOG 段（上游版本线）。
-#        · 8cf2dc4b24 账号列表 4 秒短缓存 + 仪表板积分拆线（#444）。
-#          - 新增 server/services/accountcache.py：TTL 4 秒；键为（分组 id、账号
-#            目录、目录 mtime_ns），目录变化自动换键；每组只保留一条；提供
-#            get/put/invalidate/clear/stats。
-#          - server/routers/accounts.py：list_accounts 命中即返回、未命中扫描后
-#            写入；upload / set_proxy / set_weight / set_skip_tasks（本仓 #437
-#            新增）/ _save_and_finish / 单号签到 / 批量签到 / task-run 启动 /
-#            单号与批量刷令牌 / 刷新计划立即执行 / 每日任务立即执行 / 清冷却 /
-#            强制冷却 / 备注 / 删除 / 移动（源+目标）/ 重启 / 停用启用 均作废
-#            对应分组缓存；跨全部分组的动作（刷新计划、每日任务）整表 clear。
-#          - server/routers/upstreams.py：分组建 / 改 / 删后 accountcache.clear()。
-#          - web/app/(main)/dashboard/page.tsx：积分从账号列表请求里拆成独立
-#            creditsState，首屏不再等全量积分；积分卡用骨架屏；心跳时
-#            creditsState.reload()；partialFailed / refreshing 合并展示。
-#          - 新增 server/tests/test_account_cache_444.py：命中、TTL 到期、目录
-#            mtime 自动换键、上传后立刻可见、备注/停用立刻可见、按分组失效、
-#            每组单条。
-#        · b1fd6dae2e 新任务码适配与明确提示（#429 / 0061）。
-#          - upstream/scripts/task_runner.py：新增任务码识别与 jump_url 动态专家
-#            解析（_parse_expert_deeplink / _expert_id_from_jump_url，只信任
-#            workbuddy.cn / codebuddy.cn / tencent.com 后缀）；UNSUPPORTED_TASKS 明确列出
-#            本执行器不支持的码；describe_task_code / describe_missing_task 把
-#            「已知但服务端未下发」「未知码」「明确不支持」分开说明；
-#            resolve_task_spec 统一任务规格，process_task / light_up /
-#            process_school_task / process_account 接入。
-#          - 新增 upstream/scripts/test_task_new_codes.py（13 项，-S 下通过）。
-#          本地偏离（有意）：本仓早已用静态 expertx / EXPERT_EXPERIENCE 实现
-#          4 个 expert_use_* 与 WorkBuddy_Valorant，不整体替换成上游的 channel
-#          创建方案，只补 jump_url 动态解析与新码分类；wb_wechat_oa_subscribe_task
-#          本地是 claimonly 实现，**未**列入 UNSUPPORTED_TASKS（UNSUPPORTED_TASKS
-#          只含 task_student_verify）。
-#        · dad3acba65 积分加载中改用专用文案（#444 收尾）。
-#          - web/app/(main)/dashboard/page.tsx：creditsPending 时用
-#            dashboard.creditsLoading，不再复用「等待上游」；其余分支不变。
-#          - 五语言 locale 补 creditsLoading。
-#        · 776d383465 账号级「不参与任务、保留转发」开关（#437 / 0060）。
-#          - Go：internal/auth 的 Auth 增加 SkipTasks（Parse / SaveAtomic /
-#            AdoptNewer 全链路保留，旧文件缺字段按 false）；internal/scheduler
-#            的签到、活跃上报、保活、旅行、开学季逐号跳过；测试 skip_tasks_test.go
-#            两个包各一份。
-#          - 面板后端：wb2api.set_account_skip_tasks / task_account_files，列表
-#            下发 skip_tasks；tencent.write_auth_file 写回时保留旧 skip_tasks；
-#            renew.refresh_all 跳过；taskrun 的 build_command(accounts=) 与
-#            exclude_skip_tasks，target=ALL 时按 task_account_files 传显式
-#            名单，全部跳过时明确报「所有账号都设置了不参与定时任务…」；
-#            routers/accounts.py 新增 POST /api/accounts/skip-tasks、上传透传、
-#            批量签到/领补偿跳过并单列 skip_tasks 计数。
-#          - 前端：账号页徽章 + 开关、api.ts setSkipTasks、types.ts 字段、五语言
-#            各 7 个键（徽章/提示/开关/保存回执/签到附注）。
-#          - 新增 server/tests/test_account_skip_tasks.py（22 项通过）。
-#        · e30bb8c121 移除内置人设、空 file 回落中性兜底（#498 / 0064）。
-#          - Go：删除 internal/prompt/defaultprompt.md 与 go:embed；prompt.file
-#            为空时 custom/append 只回落一段极短的中性提示词并打 WARN，不再静默
-#            注入约 15 KB 内置人设；保存配置时校验 custom/append 必须给出文件，
-#            避免「存得下、跑起来才发现空」。
-#          - 面板：wb2api.py 删除「空 file 自动填内置路径」的死分支，保存时校验
-#            custom/append 必须有文件；test_config_io.py / test_issue62_prompt_file.py
-#            跟着改；settings/layout.tsx 的说明/警示/占位符同步；五语言 locale
-#            改对应键。
-#      未取：
-#        · 9b0cfdc4a1 / be0c0e456a 只改上游 CHANGELOG（分别补 #405、#429/#497），
-#          本仓版本线与发版流程不同。
-#        · 6925ecde4b / 51d4e1c469 README 赞助位换成招租展位 / 双语 SVG，纯上游
-#          仓库运营内容，本仓 README 不承接。
-#        · b75e053bf7 docs(sticky) 慢号波动与 session_sticky.ttl 的取舍，只改
-#          上游文档；本仓对应说明已在 docs/ 与代码注释里。
-#        · 226fcd61e8 默认出站 UA 对齐官方桌面端（0063，issue #497）：本仓
-#          upstream/internal/upstream/headers.go 已按 realm 分得更细且有真机
-#          抓包依据——CN chat/RPC 三段式、global 品牌段用 `workbuddy-ai`
-#          （上游默认的 `WorkBuddy AI` 带空格，实测会触发 403/11140）、billing
-#          单独单段。该补丁把默认一律收成单段并加 ua_style，会抹掉 RPC 与 CLI
-#          两族差异，是退步。
-#        · 4bf612b078 管理端 UA 同步（#497 收尾）：本仓 server/services/realm.py
-#          已镜像同一套更强的分域语义（_ua 只服务 chat/refresh/探测三段式，
-#          billing 路径走 billing_ua 单段，版本按 realm 取）。采纳该提交的
-#          ua_style 会与不取的 Go 侧 0063 脱节，并把 chat/探测 UA 一起改成单段。
-#      锚点提交：e30bb8c121f7927f7be1d6c6f4400a3aa496324c（本批取到的最新提交）
-#      上一次基线：93395e16f1（上一段「尾段评估」的终点；该段无取用）
-40a694f3a81f83aa4b17ad8ba98a5a1a0997d6ad
-4020905447393582435e2e30fe8712380495d575
-8cf2dc4b242f3798060ab9ef0c38e658a47ae5b3
-b1fd6dae2e9a65a92e0f09e136240176ed94e58f
-dad3acba65d476bb16f6c61e27bbfef083cc9475
-776d38346516b79fa4f4eb0b01a6c3d31e9d9e51
-e30bb8c121f7927f7be1d6c6f4400a3aa496324c
-
-
-# ---- 2026-11-28 第三十一批：面板仓 e39c2528ba → 2a72e8ac12（15 个非 merge 提交）----
-#      仓库：https://github.com/misakano7545/workbuddy2api-panel
-#      本批取 4 项（都是 Go 侧能力 / 配置默认值），其余 11 项不取。
-#      已取（按本仓结构重写）：
-#        · 26b01b62ba 入站不是 JSON 就自己拒绝，不再让上游 11101 当回执（#295）。
-#          落点 upstream/internal/server/handler.go 的 chatCompletions：readBody
-#          之后先剥 BOM 与首尾空白，json.Valid 不通过就直接 400 invalid_request，
-#          并把开头 48 字节（logfmt.Truncate，rune 安全）回给客户端。收益是畸形
-#          body 不再真打上游花一次积分，报错也能直接看出客户端发了什么。
-#          新增 TestChatNonJSONBodyRejectedLocally（不打上游 + 错误码/片段）与
-#          TestChatBOMJSONStillForwarded（带 BOM 的合法 JSON 照旧转发）。
-#        · 0f6fd263a7 手动「立即保活」覆盖禁用号（#296）。本仓没有该提交前半段
-#          依赖的 SessionDeadButUsable / MarkRenewDead 链路（见下「未取」），只取
-#          force 这一半：RunKeepaliveNow 传 force=true，runKeepalive 的 disabled
-#          过滤改为 `st.Disabled && !force`；排程路径仍传 force=false，继续按
-#          disabled 过滤。新增 TestManualKeepaliveCoversDisabledAccount。
-#        · 232433d3d7 保活临期窗口默认 168h → 720h（#296）。本仓默认值在
-#          upstream/internal/config/schedule.go（不是参考仓的 cmd/server/config.go）：
-#          DefaultSchedule、Normalize 的空值回落、两处注释与 config.example.json
-#          同步改 720h；理由写进注释（RT 可能比 AT 先失效，7 天窗口会让新号前
-#          21 天一次都不试 refresh）。config / cmd.server 两个包的断言跟着改。
-#        · 2a72e8ac12 Status 透出凭证签发主机 domain（#296）。同一 realm 下可能
-#          混着多个签发方，上游按签发方整批清退。内部 Status 增加
-#          Domain（json `domain,omitempty`），statusOf 用 auth.DomainValue()
-#          （加锁读，避免与 RefreshToken 写竞争）；新增 TestStatusExposesDomain。
-#      未取：
-#        · 89c3c93f98「不可续期」标记 + access token 倒计时：本仓 handler / scheduler
-#          没有「refresh 已死但 AT 仍有效 → 继续用」这条路径（ErrSessionDead 直接
-#          按连续计数/禁用处理），MarkRenewDead 没有调用点；只加一个永远为 false
-#          的状态字段没有意义。面板倒计时同理。
-#        · 8c6479125e 可选把 system 挪到消息末尾（system_tail）与 8b7921df91
-#          对它的 revert：两个提交净效果为零，且本仓从未引入 features.system_tail。
-#        · 58614a6519 统计「缺 calls 包裹的 invoke 块」：本仓
-#          upstream/internal/upstream 没有 dsml.go（那套模型原生工具调用标记
-#          修复器不存在），没有落点。
-#        · fba9e147e6 截断按 rune 边界：本仓 logfmt.Truncate 早已是 rune 安全实现
-#          （internal/logfmt/logfmt.go，含 CJK 边界测试），无需再改。
-#        · 6fe24e3a1e zero-tool-calls 收尾日志带 tok/think：本仓没有这条日志，
-#          也没有 declaredTools / sawToolCalls 那套收尾判定。
-#        · 019348557e / c6b3cef679 面板 UI（积分到期分布展开、模型规则页积分列）：
-#          本仓面板是 Next.js web/，与参考仓 Go 内嵌 panel 不同构，UI 能力另行评估。
-#        · 064aab3511 / e21b97f593 embeddings（payload_too_large、README）：
-#          本仓没有 embeddings 数据面。
-#        · 7e9f53b4ec 参考仓库清单：上游自己的 autobot 运维文档，本仓不承接。
-#      锚点提交：2a72e8ac12732580e00cd068d7b2329bc95953fd（本批取到的最新提交）
-#      上一次基线：e39c2528ba2cea8eeb9cedac8caefdd8d9b1b3f5
-26b01b62ba58562749ed5b34b86198651e006626
-0f6fd263a733a218a04c60442dfedac6be7f9b56
-232433d3d779aff43deda0ad888de7d98caa0b6a
-2a72e8ac12732580e00cd068d7b2329bc95953fd
-
-
-# ---- 2026-11-28 第三十二批：上游 manager e30bb8c121 → 071b113e15（3 个非 merge 提交）----
-#      仓库：https://github.com/ithtelab/workbuddy-manager
-#      本批取 3 项（其中 1 项只取注释对齐），2 项不取。
-#      已取（按本仓结构重写）：
-#        · 79747194e8 11-128 请求级抢救支持 content parts 数组（0065，issue #479）。
-#          上游只新增 dev/upstream-patches/0065 补丁，本仓是源码树，手工落到
-#          upstream/internal/prompt/prompt.go 的 MoveSystemToUser：首条 user 的
-#          content 为字符串时保持原拼接；为 []any 时把 system 文本作为**第一个
-#          text part** 插到数组最前，其余 part（含 image_url）逐字保留；
-#          null / 其它类型仍保守返回 false。move_test.go 的「user 非纯文本」
-#          放弃用例改为 content=null，并新增 TestMoveSystemToUserSupportsContentParts
-#          （断言 text part 顺序、图片 part 原样）。
-#        · ee2a75b572 Next.js 15.5.25 → 15.5.29（SSG/ISR 缓存投毒公告）：
-#          web/package.json 的 next 与 eslint-config-next 同步升级；lock 用
-#          `npm install --package-lock-only` + `npm audit fix --package-lock-only`
-#          重算，带入 sharp 0.35.5 / source-map-js 1.2.4 / follow-redirects 1.16.3，
-#          生产依赖 `npm audit --omit=dev` 为 0 漏洞（dev-only brace-expansion 未动）。
-#        · 071b113e15 空闲看门狗说明修正：本仓无 WB_RETENTION_DAYS 保留期功能，
-#          compose 透传与 .env.example 不取；只取 server/config.py 的注释对齐——
-#          STREAM_IDLE_TIMEOUT 按「数据帧」计时（`data:` 才算，含工具调用增量；
-#          纯 `: keepalive` 不续命），与 server/services/wbforward.py 的
-#          has_data_frame 实现一致。
-#      未取：
-#        · 071b113e15 的 .env.example / docker-compose*.yml 保留期变量透传：
-#          本仓没有 #492 的保留期 / 各表覆盖 / 维护间隔 / WAL 上限配置，整条链路
-#          不存在。
-#        · 79747194e8 / ee2a75b572 里的上游 CHANGELOG：本仓版本线与发版流程不同。
-#      锚点提交：071b113e152573351259f9473f56c6c736439c4f（本批取到的最新提交）
-#      上一次基线：e30bb8c121f7927f7be1d6c6f4400a3aa496324c
-79747194e831135e1755ed1460c9f7b988cfaff6
-ee2a75b572695e3ecae1d54fe7afa2b5263bf9f1
-071b113e152573351259f9473f56c6c736439c4f
-
-
-# ---- 2026-11-28 第三十三批：上游 manager 071b113e15 → 72b12eed33（12 个非 merge 提交） ----
-#      仓库：https://github.com/ithtelab/workbuddy-manager
-#      本批取 8 项，来自 2ebe34c390 与 bba6b3a577；其余 4 个是本仓已同步提交经上游
-#      重写历史后的新 SHA，另 4 个是 CI / 发版说明 / 版本号，不取。
-#      已取（按本仓结构重写）：
-#        · 2ebe34c390 发版前安全审查修复（只取适用本仓的部分）：
-#          - 令牌保活不再被 skip_tasks 跳过：renew.refresh_all 删掉该跳过分支，
-#            否则只转发的账号约 60 天后 AT 到期必 401；新增
-#            test_skip_tasks_still_renews_token，并同步账号页徽章文案。
-#          - 更新链 fail-closed：deploy/update.py 的回退路径拿不到发布页摘要时
-#            默认 raise，只有 WB_ALLOW_UNVERIFIED_UPDATE=1 才继续；原有
-#            「照装但标注未比对」用例改为「拒绝」+「显式接受」两条
-#            （test_release_integrity / test_update_e2e）。
-#          - skip_tasks 写入可靠性：wb2api.set_account_skip_tasks 在读—改—写前
-#            比较 mtime/size，被上游续期插写就重读重试（最多 3 次）；
-#            routers/accounts.py 用 asyncio.to_thread 承接磁盘 I/O，changed 后
-#            显式失效账号缓存。新增并发竞态用例。
-#          - 需重登优先于旧余额：accounts 页 renderCredits 在 needs_relogin 时
-#            直接显示徽章；dashboard 的 unusable/valid 计入 needsRelogin，积分
-#            失败横幅的重试同时 reload 积分线，健康快照档位补 needsRelogin。
-#          - AccountRiskWarnings 加载失败时强制展开（错误行不能藏在折叠区）。
-#          - 首帧缓冲上限：wbforward.first_frame_probe 超过 1MB 只留尾部 4096
-#            字符，防异常上游持续发无换行大块造成内存增长与 O(n²) 重扫。
-#          - 五个 locale 的 skipTasksBadgeTitle 改为「token 保活/续期照常」。
-#        · bba6b3a577 排序偏好持久化（P2）：
-#          display-prefs.ts 增加 get/setAccountsSort(Direction) 与穷举哨兵，
-#          accounts 页挂载后回填、选档/切向/清除筛选时写回；拖拽自动切「自定义
-#          顺序」不写偏好。新增 web/lib/accounts-sort.test.mjs 与
-#          server/tests/test_accounts_sort.py（含 SortKey/哨兵双向等值断言）。
-#      未取：
-#        · 2ebe34c390 中的 DB 压缩、speedhealth、maintenance、tencent 成本迁移、
-#          realm.cli_ua / /v3/config 强制 CLI UA、代理日志脱敏：本仓无对应模块，
-#          或已有等价实现（realm._ua 本就三段式，wb2api 无 ua_style 落点）。
-#        · RefreshPlanCard 的签到双开关与 schedulerKeepNote：本仓没有
-#          DailyTasksSection（签到开关在 settings 页的另一套结构），无落点。
-#        · cbc104487f / 272ecf1030 / b7949e23ad / 52d13a578f / 0df3532790 /
-#          72b12eed33：CI、发版说明、版本号与 web 测试工作流，本仓流程不同。
-#        · eb7c39cd42 / 444c98411e / 6d05b201d9 / 299d337a65：与第三十二批已取
-#          内容相同（上游重写历史后的新 SHA），不重复。
-#      锚点提交：72b12eed33c5a0426ae267c9c73d3297768d0dad（本批取到的最新提交）
-#      上一次基线：071b113e152573351259f9473f56c6c736439c4f
-2ebe34c3903b4f34c4434a5ab2dc30a5ac321bf8
-bba6b3a57750f8319b5eae9d1fd0aec19a252e69
-
-
-# ---- 2026-11-29 第三十四批：面板仓 2a72e8ac12 → b8c466db49（5 个非 merge 提交，3 个 merge）----
-#      仓库：https://github.com/misakano7545/workbuddy2api-panel
-#      本批取 2 项（同一能力：按请求形态记忆的内容抢救），其余 3 项不取。
-#      已取（按本仓结构重写）：
-#        · c478bc7896 把成功的内容抢救步骤按请求形态记忆，替代全局降级（#270）：
-#          新增 upstream/internal/server/rescue.go：
-#          - rescueMemory：30 分钟 TTL、1024 条上限（按最久未用淘汰）、
-#            lookup / remember / forget / empty；
-#          - rescueKey：(realm, model, promptMode, promptText, system/developer 内容,
-#            tools) 的 SHA-256；剥掉 x-anthropic-billing-* 这类随请求变化的账务行，
-#            否则每次哈希都不同、记忆永远命不中；custom 模式返回空串——system 已被
-#            自有提示词替换，不存在「客户端 system 指纹」这条路径；
-#          - applyRescueStep：1=拆句留 system，2=搬进首条 user，3=换 Degraded。
-#          handler.chatCompletions 删掉 Handler 级 degradeGate，改 rescue rescueMemory：
-#          出站前记忆表非空时先按已确认序列重放；400 内容拦截改走 rescueBlocked()——
-#          重放后被拦先 forget（记忆失效）再逐级试探，每级只试一次、预算 3 次且不占
-#          账号轮转名额（i-- 抵消本轮 i++）；流式 / 非流式都只在**真成功**时 learnRescue
-#          （空流、截断、上游 error 帧都不记），非流式聚合失败 forget。
-#          为什么：此前一次误报会把**整实例**切到中性提示词直到次日 00:00 CST，
-#          一个客户端的误报会污染所有客户端（#270）；且救成功过的形态每轮仍要从
-#          第 1 级重试一遍。现在记忆到期（30 分钟、命中不续期）就重试原文，上游
-#          规则放宽后能恢复原始角色语义。
-#          新增 prompt.SplitSystemMessages / splitSentences（c478bc7896 依赖，本地
-#          基线前一直没移植）：只拆**最长的那一条** system/developer（content 为
-#          字符串时），按 `. ! ?` 后的空白断句并保留标点，拼回与原文逐字一致；
-#          单句 / content parts / 无 messages 保守返回 false。只拆一条——把多条都
-#          拆开会把一句指令切成两半（上游实测人格句拆开就失效）。
-#          未照搬上游 prompt.go 的 MoveSystemToUser(body, neutral) 与 EnsureSystemFirst：
-#          本地版本已支持 content parts 且合并多条 system/developer（第三十二批 0065），
-#          且不要求首条为 system，抢救阶段 2 直接复用本地单参版本。
-#          logging.chatStatsReader 增加 errorFrame / SawErrorFrame，parseSSELine 在
-#          usage 判空**之前**识别 error 字段——200 + 首帧 error 对客户端是失败，
-#          不能拿它当「抢救有效」的证据。
-#          删除 internal/server/degrade.go 与 degrade_test.go；nextMidnightCST 的唯一
-#          消费者就是这个状态机，cst_midnight.go / cst_day_test.go 一并删除
-#          （internal/cst 包本身仍被 pool 等使用）。
-#          测试：internal/prompt/split_test.go（拆分后仍在 system、拼回原文一致、
-#          版本号/域名不切、保守 false）；internal/server/rescue_test.go（形态隔离 /
-#          TTL 命中不续期 / LRU 容量 / 并发、billing 行不入哈希、端到端「首遇三级
-#          重放 → 记记忆 → 同形态 one-shot 重放 → 失效 forget」、3 次抢救预算与
-#          MaxRotate 分开）。handler_test.go 里依赖 h.degrade.Active() 的降级用例
-#          全部改写为抢救语义（首遇逐级重试、成功后同形态重放、失败 forget）。
-#        · b8c466db49 记忆表为空时跳过整段解码：rescueKeyOf 惰性求值，只有表非空
-#          （h.rescue.empty()）才为当前请求算 key。绝大多数请求从未撞墙，普通路径
-#          不再为算哈希多解一遍 JSON。随主提交一起取。
-#      未取：
-#        · afc6a9c0bb 只动 internal/server/videos.go 与 mcp.go：本地没有 /v1/videos
-#          数据面，也没有那套 MCP 端点。
-#        · 1badf02b21 模型降级链 + Go 内嵌面板（约 6183 行）：本地 Python 面板已有
-#          模型级 6004 冷却、请求内不换模型，面板是 Next.js，整条能力无落点；它依赖
-#          的降级矩阵正是本轮移除的「全局状态机」思路。
-#        · 33718a1e7b 入站 IP 黑名单：本地 server/ 已有全局 IP 白/黑名单
-#          （server/routers/security.py、iputil.evaluate）与「仅直连对端为回环/私网
-#          才采信 XFF」的可信代理解析；数据面各入口（gateway._global_ip_blocked、
-#          anthropic、/v1/models、/v1/usage）都已判定，黑名单审计日志也是既有能力，
-#          「入口中间件化」无新增收益。
-#        · 84c2f94e48 / 1caac2a1c6 / 62aeaa9209 三个 merge：只承载上面已核对的
-#          非 merge 内容（或本地没有的视频/限流数据面），不单独取。
-#      锚点提交：b8c466db49578ccb98030212aac96d27cb9ed52d（本轮核对到的面板仓 HEAD）
-#      上一次基线：2a72e8ac12732580e00cd068d7b2329bc95953fd
-c478bc7896b1c0b183bb38eed45348b4f764db4b
-b8c466db49578ccb98030212aac96d27cb9ed52d
-
-
-# ---- 2026-11-30 第三十五批：上游 manager 72b12eed33 → 51352ad4d4，2 个非 merge 提交 ----
-#      仓库：https://github.com/ithtelab/workbuddy-manager
-#      本批取 1 项（折线图单轴）；另 1 项本仓已有等价实现（只补回归测试）；
-#      发版提交不取。
-#      已取（按本仓结构重写）：
-#        · e2fd82b825 积分收支折线图改回单 Y 轴（issue #500）：
-#          web/app/(main)/dashboard/page.tsx 的 LineChart 删掉 inc / exp 两根轴与
-#          两条 Line 的 yAxisId，收支共用一根刻度。
-#          为什么：收入与支出是同一个单位（积分），双轴各自缩放会把几十倍的量级差
-#          抹成「两条线差不多高」（上游实测收入 642 / 支出 21636），读者会得出
-#          相反的结论；支出小时贴着 0 是真实比例。柱状图本来就是 flowTop 统一
-#          上限的单轴，不受影响。新增 server/tests/test_dashboard_credits_flow_axis.py
-#          钉住「折线图恰好一根 YAxis、没有 yAxisId」，并反向验证守卫有分辨力。
-#      等价实现（只补测试，不改代码）：
-#        · e2fd82b825（0071）global 模型目录探测的 /v3/config 主路强制三段式
-#          CLI UA：本仓 CommonHeaders → rpcUAFor 对所有 RPC 路径默认就发三段式
-#          CLI UA（显式配置 UserAgent 时尊重覆盖，与补丁的「UserAgent 为空才
-#          覆写」条件一致），不存在「默认桌面单段 UA 被 400 code 12403 拒」的路径；
-#          upstream/internal/upstream/global_models_test.go 新增
-#          TestGlobalModelsV3UsesCLIUA 锁住这条门禁。
-#          与上游的一处既有差异：企业端点（/v2、/console）本仓也发 CLI UA，
-#          上游只在 v3 覆写、企业端点保留桌面单段；两边都能解析，不跟。
-#      未取：
-#        · 51352ad4d4 release v2.12.1：版本号 / CHANGELOG，本仓版本线与发版
-#          流程不同。
-#        · e2fd82b825 里的上游 CHANGELOG 与 dev/upstream-patches/0071 补丁文件：
-#          本仓是源码树，没有补丁目录；说明已落到上面的等价实现与测试。
-#      锚点提交：51352ad4d4bff64aa76bec5ab3535bafde0601be（本轮核对到的 HEAD）
-#      上一次基线：72b12eed33c5a0426ae267c9c73d3297768d0dad
-e2fd82b82583e89cfe438cf089954c90e7e1adfb
-
-# ---- 2026-12-01 第三十六批：面板仓 b8c466db49 → 678ae17e01（9 个提交，2 个 merge，取 0 项）----
-#      仓库：https://github.com/misakano7545/workbuddy2api-panel
-#      本批 0 取：6 个功能提交全部依赖本仓没有的「账号级 model_rules /
-#      model_fallback / 窗口额度」结构，或属于选号权重策略（二档需灰度）。
-#      锚点不动：只有实际取到内容的批次才推进锚点。
+# 同步的是「对本项目有益」的能力，不是整套 Go 实现：只移植协议无关的运维 / 观测 /
+# 调度语义能力（请求 ID、Prometheus、隐藏模型、通用 Webhook、原子写盘、入站体上限、
+# 超时与关停、CST 日界、保活窗口、选号与成本账本、流式看门狗、内容抢救等）。
+# 本地面板是 Python + Next.js，与参考仓的 Go 内嵌面板不同构，UI 能力一律不移植。
+# 来源 / 锚点 / 测试见 docs/reference/refs.json 的 `sources.upstream` / `sources.misakano`。
 #
-#      eb036ce625 fix(pool,server): 规则拒绝不再算作冷却，no_pick 日志按最终错误码打（#304）
-#        · 依赖账号级 `model_rules` 与 `blockedByRules`；本仓 upstream/internal/pool
-#          没有 modelrules.go，也没有「规则拒绝」这一状态。不取。
-#
-#      96afee8ff6 feat(pool,server): 按上游窗口额度百分比提前避让（#305）
-#        · 新增 chatStatsReader.Quota() / pool.NoteModelQuota /
-#          SetModelQuotaSkipPercent / modelBlockAllWindowQuota，config
-#          pool.model_quota_skip_percent（默认 0 = 关闭）。
-#        · 纯追加、默认关闭，本身可移植；但它要解析 `usage.quota` 窗口数据，
-#          本仓 chatStatsReader 目前只读 completion_tokens / credit，没有窗口额度
-#          字段，落它要新增一份「模型 × 窗口」运行态 + 配置 + 回归。
-#        · 判为候选、本轮不落：默认关闭意味着不上线就没有收益，留到单独的
-#          「额度窗口避让」批次做，避免和本轮风控/协议改动混在一起。
-#
-#      833fee87d7 chore: 删掉误提交的提交信息文件
-#        · 参考仓自己的误提交清理。不取。
-#
-#      dfef02e57a feat(pool): 延迟感知选号 —— TTFB EWMA 以乘性因子进入权重
-#        · 新文件 internal/pool/latency.go，把每个账号实测 TTFB 的 EWMA 乘进
-#          选号权重。属「改选号权重」的二档灰度项：会改变流量分布，且在账号
-#          样本少时 EWMA 抖动会放大冷号效应。不取（留待灰度评估）。
-#
-#      48de20c564 fix(server): wait for pool quota before DeepSeek fallback
-#        · 依赖本仓没有的 `model_fallback` / `ModelBlockedForRealm`（降级链）。
-#          本仓上游没有「DeepSeek 兜底」这一层，不取。
-#
-#      ab4f7a38ab merge PR #307（延迟感知选号）
-#      10e0d2593d merge PR #308（全池额度耗尽后降级 DeepSeek v4）
-#        · 合并提交，内容即上面 #307/#308 两项。均不取。
-#
-#      6d311820bd fix(server,pool): PR #307/#308 收尾——清重复注释、本地限流链不受 6004 门控
-#        · 是 #307/#308 的收尾；两项都不取，本项同样不取。
-#
-#      678ae17e01 feat(panel,pool): 模型规则支持积分线（#309）；修模型规则页账号表「操作」列被压没
-#        · 一、积分线 `ModelRule.MinCredits`：黑名单在账号积分低于线时才生效，
-#          单独存 entry.ruleDenyLow（不进 ruleDeny 展开表），余额涨回自动恢复。
-#          依赖 model_rules / blockedByRules，本仓没有，不取。
-#        · 二、模型规则页账号表第 4 列被 table-layout:fixed 压成 0 宽的修复，
-#          对应当前本仓的面板 HTML；但本仓没有这张「模型规则页账号表」，无落点。
-#        · 新增的 modelrules_columns_test.go / modelrules_credits_test.go 都是
-#          围绕上述两块的回归，同样无落点。
-#
-#      本轮核对到的 HEAD：678ae17e0124（2026-12-01）
-#      锚点保持：b8c466db49578ccb98030212aac96d27cb9ed52d（未取，不推进）
+# 未同步但已评估过的候选能力见 docs/upstream-sync-misakano.md 与
+# docs/upstream-sync-baseline-gaps.md。
+
+# ── 落盘与安全 ────────────────────────────────────────────────
+#   · 状态文件落盘掉电安全（internal/safefile + pool/auth 两处接入）。
+#   · 原子写盘（SaveAtomic）：写入前先落临时文件再 rename，避免半截文件。
+#   · 热重载不清空整池：目录读不动或文件数为 0 且池非空时本轮不动；pool.upsertLocked
+#     对已存在账号只采纳更新的令牌字段，不再换 *Auth 指针覆盖在途刷新。
+#   · 令牌保活不被 skip_tasks 跳过：只转发的账号约 60 天后 AT 到期必 401。
+#   · 更新链 fail-closed：拿不到发布页摘要时默认拒绝安装，只有显式环境变量才继续。
+#   · 登录页表单安全：静态导出页在 JS 就绪前是原生表单，提前点登录会走默认 GET，把
+#     `?username=…&password=…` 拼进地址栏。本地补 `method="post"` + 按钮 `!ready`
+#     挂载门（server/tests/test_login_form_safety.py）。
+
+# ── 入站与关停 ────────────────────────────────────────────────
+#   · Go 侧入站请求体上限：只取上限与排空（上游同提交里的 11140 连坐保护未取）。
+#   · 慢上传可见性：只取 3 秒 WARN（在途名额释放回归未取）。
+#   · 优雅关停窗口可配且超时不再静默：只取 server 段与 Shutdown 错误处理（上游同提交
+#     里「启动期 Fatal 前落盘池状态」未取）。
+#   · 入站读取上限可配：只取读取超时。
+#   · 入站不是 JSON 就自己拒绝：readBody 之后先剥 BOM 与首尾空白，json.Valid 不通过
+#     就直接 400 invalid_request，并把开头 48 字节（rune 安全）回给客户端。畸形 body
+#     不再真打上游花一次积分，报错也能直接看出客户端发了什么。带 BOM 的合法 JSON
+#     照旧转发。
+#   · CST 日界与钟点统一（internal/cst，9 处迁移）。
+
+# ── 模型目录与策略 ────────────────────────────────────────────
+#   · models.hidden 黑名单：列表过滤 + 点名 404（Go 侧）。隐藏名单的生效面只取 hidden
+#     ——上游同提交里的「静态 API Key 账号接入」与 dns_servers 覆盖未取（API Key
+#     账号会撞 auth.NeedsRefresh 的 ExpiresAt<=0 陷阱）。
+#   · 模型目录降级 WARN 每种只报一次（进程内 map + mutex，同 key 只打一次）：global 域
+#     的企业端点永续 500 而 /v3/config 每次都接住时，每轮都重打一行 WARN，4 天 49 次，
+#     把真故障淹掉。本地落点是 global_models.go 的 probeGlobalModels 与 client.go 的
+#     FetchModels，各给两个 key（v3 / enterprise）。代价与上游相同：恢复后再失败不会
+#     重新告警，得等重启；逐次可见性靠每轮都写的 warm model rates 那行。
+#   · 模型中心剔除视频 / 音频生成模型：补 tag 白名单（text-to-video / image-to-video /
+#     text-to-speech …）、id 生成类片段（-video- / video-gen / -tts / tts- …）与后缀
+#     （-video / -tts / -audio，覆盖 hunyuan-video 这类无版本号命名）。多模态对话模型
+#     （understanding / -vl / vision / multimodal / omni）优先放行，避免把「能读视频
+#     但产出文本」的可用模型误杀。只在**国内版**生效。
+#   · 同域同名的优惠模型在列表里补标签：上游把限时免费的 hy4flash-free 与付费
+#     hy4flash 的显示名都写成「Hy4 flash」，只认 name 的客户端里两行长一样，用户以为
+#     选了免费那条、实际发出的却是付费 id，积分照扣。本地口径与上游一致：同域内真有
+#     同名兄弟 + 该条目带 promo_label → name 补「（标签）」；名字唯一的优惠模型不碰；
+#     跨域同名不碰；同名同标签的兄弟只改一条；**id 一个字节不动**。
+#     两处**有意偏离**上游：
+#       ① 域判据按本仓现状重写。上游靠 id 上的 `cn:` / `global:` 前缀取域，而本仓在
+#          _bare_cn_model_ids 之后 `cn:` 已被剥掉，照抄会把国内版条目算成另一个域、
+#          永远判不出「同名兄弟」。改为：`global:` 前缀 = 国际版，其余裸名 = 国内版
+#          （与 _model_realm_of 同口径），`<平台>/<模型>` 按平台分段。
+#       ② 位置放在 modelpolicy.filter_payload **之后**。上游在 Go 侧没有面板的隐藏
+#          名单，放在末尾无所谓；本仓若先补标签再裁隐藏，被隐藏的兄弟仍参与计数，唯一
+#          剩下的那条会白拿一个后缀。
+#   · /v1/models 透出 promo_factor / promo_credits / promo_label（只取三字段透出；未取
+#     上游同提交里的 modelTiers 文案透出与 PromoNote hover 说明）。
+#   · 「限时免费」判定抽成 web/lib/model-free.ts：tags 含「免费」或 id 以 -free 结尾，
+#     两条取并集；认不出的一律不标免费。
+
+# ── 请求 / 响应协议 ───────────────────────────────────────────
+#   · 一个 data: 行里塞了多个 JSON 时拆分（sse.go 流式 + Aggregate 两条路径）。
+#   · 上游断流补截断终态 finish_reason=length（流式 + Aggregate 同口径）；截断终态不
+#     盖掉 error（errorSent：error 透传帧后不再补 finish_reason=length /
+#     upstream_truncated）。
+#   · 出站补位空 text 段 + reasoning 镜像：在**原始字符串**里定位空 text 段的 value
+#     区间，只替换那一段，不再整段 json.Marshal（键序 / 数字格式 / 转义不再被无声
+#     改写）。镜像放在 sanitize 之后——先镜像会把未净化原文抄进 reasoning。
+#   · 清洗上游注入的身份指令：身份词只作用于 assistant / 回流载体，不再挂进通用
+#     特征门控；句尾正则改成「点后不接字母数字」并保留点后字符，带点身份名
+#     （GPT-4.1）不再留半句。
+#   · TraeCode 自述句进脱敏表：上游按「interactive agent in TraeCode」这一连续短语判
+#     非官方渠道，命中即 400 11-128；单独 TraeCode / in Trae IDE / in Cursor 都 200。
+#     脱敏只删这一段，句子其余部分与行为指令原样保留。
+#   · 空 text 段逐字节补位、reasoning 镜像顺序（见上）。
+#   · 上游额度用尽等终态错误不轮转全池（请求级 fail-fast）：11101 / 11133 / 11151 /
+#     11103 等归请求级，只在 400/404 判；文案缺失的帧按 error.code 定类，不再判「无错」。
+#   · 11102 模型 id 不存在归请求级（与 ErrModelBlocked 11158「该账号类型无权限」彻底
+#     分开）：前者请求级、不罚号、不轮转，末端透传 400 + 上游原文；后者保留
+#     (账号,模型) 负缓存 + 轮转（换到有权限的号真能成功）。14401「route config not
+#     found」与 11102 同族。11158 单独一条文案（「换到有权限的号仍可成功」），与 11102
+#     的「换号无用」区分开。负缓存 TTL 是 2m 起 / 封顶 10m。
+#   · 请求级错误不再解绑会话粘性（failKeepBinding；渠道校验仍走 fail()）。
+#   · 11134 供应商过载归上游容量信号（不换号、不解绑）；6020 的「不再轮转」语义本地
+#     此前已有，6021 一并归入。
+#   · 签到回执失败词压过「已签到」：上游 HTTP 200 + code=0 也可能带失败文案
+#     （「签到失败，已签到天数不足 7 天」）。回执四态 checked/already/pending/failed
+#     的判定顺序是 pending → failed → already → checked；原始 body 取值要能救平铺成功
+#     回执与 >=400 失败回执。
+#   · 签到「请稍后重试」的分钟级自动补签（10m/40m 两轮，不阻塞主批）。
+#   · 同 uid 多文件按 mtime 最新胜出，且只给胜出文件回填 realm（落败文件保持原样，
+#     避免 mtime 变新导致双 realm 同 uid 的胜负来回翻）。
+#   · 补签按账号错开 + 去重：补签循环按 [gap, 2×gap) 随机间隔；手动与排程各自失败
+#     不重复打同一个号。
+#   · 工具 schema 出站纠偏 + 11129 / 11152 登记（schema_normalize.go）：关键字取值
+#     类型归一（minimum:"1"、uniqueItems:"true"、description:123、enum:"x"、
+#     additionalProperties:"false"）、nil 元数据键剔除（const/default 保留）、类型别名、
+#     required 去重清污、array items 解包、pattern `\_`、顶层 $ref 展开（仅顶层：嵌套
+#     $ref 实测 200）。命中 11129/11152 归 ErrBadParams（问题在 tools），不再落
+#     ErrClient 轮转全池。
+#   · 工具 schema 的 JS \u 转义 → RE2 \x{...}：先把 `\_`、再译 \uXXXX 与 \u{...}；
+#     译完仍编不过就**删掉**这条 pattern（放宽一条本地正则，好过整包 tools 被上游
+#     11129 否掉）。不含 \u 的 pattern 原样返回。
+#   · 早到工具结果重排：按每个 id「已声明、未应答」计数正序扫描；命中未应答声明原地
+#     不动，否则归后面**最近**一次声明并预扣一次应答（不跟最后一次声明走，跨轮复用
+#     call_0 才不会被误挪）。早到结果补在声明之后**连续 tool 结果之后**，同批相对顺序
+#     不变；孤儿结果不动，仍由 cleanupOrphanToolCalls 删。
+#   · tool 配对三修：① 相邻两批 assistant.tool_calls（中间夹正文）先合并成一条；
+#     ② repack 遇到孤儿 tool 结果不再 break，改成暂存后移；③ cleanup 对同一
+#     tool_call_id 的重复结果只留第一条。
+#   · 同轮助手文字与工具调用合并回放：只有 assistant 消息、有正文、无内联 tool_calls
+#     且 phase != final_answer 才登记为「本轮正文」；user / system / tool 结果 /
+#     compaction 都是回合边界。回放成两条 assistant 时 Kimi 系会在进度行之后停住
+#     （模型看到「上一轮已经说完话」，把工具结果当新一轮输入）。
+#   · /v1/responses 回放补齐：Chat 形状的 tool 消息按 function_call_output 处理；
+#     Chat 形状的 assistant 保留内联 reasoning_content 与 tool_calls（只有 tool_calls
+#     没有 content 的 assistant 不再被整条丢掉，否则留下孤儿 tool 消息撞 11148）；
+#     惰性项（additional_tools / compaction_trigger / local_shell_call(_output) 等
+#     元数据项，以及 web_search_call / image_generation_call / mcp_call /
+#     computer_call 等无 role、无内容的托管工具回执）不生成消息、不清待挂推理、
+#     不打断工具组；带内容的未知类型照旧送达。compaction / compaction_summary /
+#     context_compaction 解 base64(JSON summary) 得到交接摘要，以 system 消息保留；
+#     解不出且像密文就丢，其余按纯文本保留；UTF-8 字节封顶 32 KiB。
+#   · 思考标签拆分：上游漏进正文的 <think:...> 拆回 thinking 块。只在 content 以
+#     <think: 开头时启用；未启用 thinking 时这些块按 CoT 丢弃；流式与非流式都接入，
+#     收尾前 flush 残留。
+#   · 11-128 请求级抢救支持 content parts 数组：首条 user 的 content 为字符串时保持原
+#     拼接；为 []any 时把 system 文本作为**第一个 text part** 插到数组最前，其余 part
+#     （含 image_url）逐字保留；null / 其它类型保守返回 false。
+#   · 把成功的内容抢救步骤按请求形态记忆，替代全局降级：rescueMemory 30 分钟 TTL、
+#     1024 条上限（按最久未用淘汰）；rescueKey 是 (realm, model, promptMode,
+#     promptText, system/developer 内容, tools) 的 SHA-256——剥掉 x-anthropic-billing-*
+#     这类随请求变化的账务行，否则每次哈希都不同、记忆永远命不中；custom 模式返回
+#     空串（system 已被自有提示词替换，不存在「客户端 system 指纹」这条路径）。
+#     applyRescueStep：1=拆句留 system，2=搬进首条 user，3=换 Degraded。
+#     400 内容拦截改走 rescueBlocked()：重放后被拦先 forget 再逐级试探，每级只试一次、
+#     预算 3 次且不占账号轮转名额；流式 / 非流式都只在**真成功**时 learnRescue（空流、
+#     截断、上游 error 帧都不记），非流式聚合失败 forget。
+#     为什么：此前一次误报会把**整实例**切到中性提示词直到次日 00:00 CST，一个客户端
+#     的误报会污染所有客户端；且救成功过的形态每轮仍要从第 1 级重试一遍。现在记忆到期
+#     （30 分钟、命中不续期）就重试原文。
+#     配套 prompt.SplitSystemMessages / splitSentences：只拆**最长的那一条**
+#     system/developer（content 为字符串时），按 `. ! ?` 后的空白断句并保留标点，
+#     拼回与原文逐字一致；单句 / content parts / 无 messages 保守返回 false。只拆一条
+#     ——把多条都拆开会把一句指令切成两半（上游实测人格句拆开就失效）。
+#     记忆表为空时跳过整段解码（rescueKeyOf 惰性求值）。
+#     logging.chatStatsReader 增加 errorFrame / SawErrorFrame，parseSSELine 在 usage
+#     判空**之前**识别 error 字段——200 + 首帧 error 对客户端是失败，不能拿它当
+#     「抢救有效」的证据。
+#   · 出站提示词：prompt.file 为空时 custom/append 只回落一段极短的中性提示词并打
+#     WARN，不再静默注入约 15 KB 内置人设；保存配置时校验 custom/append 必须给出
+#     文件，避免「存得下、跑起来才发现空」。
+#   · 显式 max_tokens 低于档位下限时抬到下限（low/minimal 4096、medium 6144、
+#     high 8192、xhigh 12288、max 16384），目录 maxOutputTokens 更小时以目录封顶；
+#     没给额度、探活级（小于 16）、显式关思考、档位未知都不动。调用点放在
+#     normalizeReasoningEffort 之后，按实际生效档位算。
+#   · body 侧会话轮级字段：injectConversationFields 只给最后一条 user 消息写
+#     conversationRequestId + startsNewUserRequest + agent:"cli"；客户端已带则不覆盖，
+#     历史轮不改写。
+#   · 毫秒 expiresAt 归一（阈值 1e11）：官方 CodeBuddy CLI / 桌面端的凭据文件把
+#     expiresAt 写成**毫秒**，插件 OAuth 与本仓落盘的是**秒**。毫秒值按秒解释 → 到期
+#     时间落在公元 58800 年 → NeedsRefresh 恒 false → token 永不刷新 → 到期后账号静默
+#     401（表现为「用了一个月突然全部失效」）。落点：Go 侧 Parse 末尾归一 + 私有
+#     expiresAtMillis 标志（SaveAtomic 按来源单位写回，AdoptNewer 带走标志）；Python 侧
+#     _normalise_expires_at / _expires_at_millis，读侧、导入侧、写回与整份文件重建都
+#     按来源单位换算（重建时不跟随就会把官方凭据缩到 1970 年代，桌面端随即判定过期）。
+
+# ── 账号 / 会话 ───────────────────────────────────────────────
+#   · buddyapp_enter_click 的 isFirstPage 改布尔。
+#   · 请求级错误不解绑粘性（见上）。
+#   · 昵称手动同步：fetch_account_profile 走 GET {web_base}/console/account（Bearer +
+#     x-client-platform: web），只解析 nickname/uid，uid 不一致报错；信封与顶层平铺两种
+#     响应都接；空昵称判失败。profilesync.sync_nicknames 只在手动刷新（force=true）
+#     收尾触发，并发 WB_PROFILE_CONCURRENCY 默认 3，单号失败静默；set_account_nickname
+#     只改 account.nickname（file_lock + 原子替换），未变化不写盘。
+#     realm.web_base 独立于 chat/billing：CN www.workbuddy.cn，GL www.workbuddy.ai。
+#   · 账号级「不参与任务、保留转发」开关（skip_tasks）：auth 的 Parse / SaveAtomic /
+#     AdoptNewer 全链路保留，旧文件缺字段按 false；签到、活跃上报、保活、旅行、开学季
+#     逐号跳过；签到与领补偿跳过并单列 skip_tasks 计数。
+#   · 登录态失效标记收敛为「连续 401 + 布尔字段 + 界面可见」：只认**明确的 401**
+#     （`查询失败 code=401`；`4010` 之类不误命中；`查询异常` 与带「代理/proxy」的文案
+#     不算），连续两次才置位（上游自己认为纯 401 可能是网关抖动/token 竞态），非 401
+#     的临时失败不改标记；查询成功/重登成功/账号删除都清，只在计数变化时写库，7 天
+#     TTL，并兼容旧的「uid -> 时间戳」形态。面板侧 needs_relogin 徽章与积分格都显示
+#     「需重登」，积分置空（登录态失效时上游那份也是旧快照，不能覆盖）。
+#   · 选不到号时把成因拆解写进 503 与 WARN：NoPickForRealm 按 pick 的排除顺序给每个
+#     账号归一类（tried / 手动停用 / 系统禁用 / 冷却 / 在途占满），按 realm+model 每
+#     分钟一条 WARN，gateway_hint 末尾追加 no_pick{...}。本地没有 reserve_credits 与
+#     硬性 credit_floor（保底积分只是软偏好，不会造成选不到），所以拆解里不设这两类。
+#   · 热重载两条护栏：LoadDirReport 区分「本轮有解析失败」，SyncToDirAddOnly 只增不删；
+#     在途请求中的 uid 不删。上游的护栏 2/3（删除确认计数、内容指纹）与跨进程 reloadMu
+#     不取——本地面板与上游是两个进程，拿不到 Go 侧的锁，等价语义落在「只增不删」与
+#     「在途不删」两条上。
+#   · 默认 + mp 任务列表合并：默认列表 miss 时回落 _mp_task_status，命中后仍用默认头
+#     走 process_task；新增 wb_wechat_oa_subscribe_task（MAPPING kind claimonly，
+#     minichat_in_map、默认 codes 排除表），process_minichat_task 对 claimonly 只
+#     accept → 回读 → claim，不构造事件。
+#   · 新任务码适配与明确提示：新增任务码识别与 jump_url 动态专家解析（只信任
+#     workbuddy.cn / codebuddy.cn / tencent.com 后缀）；UNSUPPORTED_TASKS 明确列出本执行器
+#     不支持的码；describe_task_code / describe_missing_task 把「已知但服务端未下发」
+#     「未知码」「明确不支持」分开说明。
+#     本地偏离：本仓早已用静态 expertx / EXPERT_EXPERIENCE 实现 4 个 expert_use_* 与
+#     WorkBuddy_Valorant，不整体替换成上游的 channel 创建方案，只补 jump_url 动态解析
+#     与新码分类；wb_wechat_oa_subscribe_task 本地是 claimonly 实现，**未**列入
+#     UNSUPPORTED_TASKS（只含 task_student_verify）。
+
+# ── 保活 / 续期 ───────────────────────────────────────────────
+#   · schedule.keepalive_refresh_window：只保留「校验拒绝 <=0」一种口径，未照抄参考仓
+#     运行期把 0 当「不过滤」的历史遗留。
+#   · 保活从「每轮全池刷新」改成「按需刷新」：refresh 响应实测 expiresIn=5184000 秒
+#     （60 天），旧行为每天把全池号刷一遍——每个令牌一生要打 60 倍于必要的刷新请求，
+#     30+ 个号集中在同一分钟，正是上游判「过频」的诱因；刷新失败还会被记成 failed
+#     甚至推进 session_dead 计数（429 不是账号故障，三轮 429 就能把健康号禁用）。
+#     本仓早就有 selective 窗口闸门，所以只补真正缺的增量：
+#       - ExpiresAtValue()：与 AccessTokenValue / DomainValue / RefreshTokenValue
+#         同族的加锁访问器（RefreshToken 在锁内写回 ExpiresAt，闸门在锁外直读就是
+#         数据竞争；且必须能区分「到期未知（<=0）」与「已过期」）。
+#       - keepaliveRefreshDue：AT 剩余有效期 < 窗口（含已过期）；到期未知且距上次刷新
+#         >= 24h；距上次刷新 >= 14 天（保证 refresh-token 至少两周轮换一次）。
+#         「上次刷新时刻」用 auth 文件 mtime 近似（上游 SaveAtomic 与管理端
+#         write_auth_file / update_auth_tokens 都是整份重写该文件）；不新增 last_refresh
+#         字段，因为它在任一条写路径上都可能被静默丢掉。FilePath 为空或 stat 失败时
+#         只保留判据 1（宁可少刷，也不退回每轮全刷）。keepaliveRefreshWindow=72h 只作
+#         零值 Config 的运行期回落值——配置了正值就**原样采用**。
+#       - 刷新失败分支先判软限流（429 及其文案变体）：记 skipped、打一条
+#         「rate limited upstream, skip」，**不**算 failed、**不**推进 session_dead
+#         计数，也不进禁用判定。
+#     本地偏离：手动「全部保活」仍然是**全量**刷新（上游把手动入口也一起过滤了，但那
+#     与本仓「人点了按钮就是要立刻全刷」的既有语义冲突）；闸门跳过的号记 not_due
+#     而不是 skipped（两者分开才能看出「只刷了 2 个号」是窗口在起作用还是池里本来
+#     没号）。
+#   · 保活临期窗口默认 168h → 720h：理由是 RT 可能比 AT 先失效，7 天窗口会让新号前
+#     21 天一次都不试 refresh。
+#   · 手动「立即保活」覆盖禁用号（force 一半）：排程路径仍按 disabled 过滤。
+#   · Status 透出凭证签发主机 domain：同一 realm 下可能混着多个签发方，上游按签发方
+#     整批清退。
+#   · 续期失败日志写真实 uid，并兼容历史上的文件名形态：旧版只传 {'uid': '', 'file':
+#     name}，而 _record 取 uid or file——历史行的 uid 是账号**文件名**，任务记录页按
+#     uid 查账号表永远查不到，那条失败记录会被整段过滤掉（用户看不到账号为什么掉线）。
+#     本地写入端早已是修好的形态，只补读端：file → nickname 反向表（同时收
+#     `workbuddy-x.json` 与去掉 .json 两种形态），resolve_nick 在「完整 uid 命中」之后、
+#     「前缀命中」之前查这张表。
+
+# ── 成本与选号 ────────────────────────────────────────────────
+#   · 成本账本从 per-1k 改 per-request 口径：credit 主要是每次请求的固定底价，几乎不随
+#     token 增长；per1k 实际度量的是「这个号平均接到多长的请求」，跨账号能差 1300 倍
+#     ——结果长请求号被当成「便宜」，越选越长，形成正反馈。
+#       - stateModelCost / modelCostEntry 增加累计量 TotalCredit / TotalRequests /
+#         TotalTokens（老 state.json 没有，读出来是 0）。
+#       - costPerReq()：TotalRequests>0 时取 TotalCredit/TotalRequests；==0 是老数据
+#         迁移形态，沿用旧 CostPer1k，**绝不置 0**——否则升级后全池瞬间按 0 成本挤进
+#         tier 0。
+#       - per1k()：由累计量现算，降级为**诊断值**（TotalTokens==0 时返回持久化的旧值）。
+#       - costTier()：0 = 累计免费（TotalCredit==0 且至少 2 笔），1 = 无观测/单笔 0 未知
+#         （单笔 0 可能只是短请求的固定底价豁免），2 = 已累计收费；TotalRequests==0 时
+#         按旧 CostPer1k + Samples 迁移。
+#       - modelCostMinTokens=2000：tokens 低于该值的请求**只扣余额、不更新账本**
+#         （不创建条目、不刷 LastSeen），否则 max_tokens=5 的短探测会污染排序很久。
+#       - 余额扣减与记账门槛解耦：短请求也是真实消费，必须扣余额。
+
+# ── 流式与观测 ────────────────────────────────────────────────
+#   · 流式转发补客户端断连检测与「内容空闲」看门狗：现场是「上游连接还活着、保活帧一直
+#     在来，但正文早就不产出」。httpx 的 read timeout 每收到一个字节就重置，保活帧会
+#     不断把它刷新——一条请求能从 1.8 秒首帧一直挂到 999 秒，客户端早在 600 秒就弃连，
+#     这段时间里一直占着上游连接与并发名额。
+#     本仓的流式出口比参考仓多（网关直连 / raw_generator / openai_sse / anthropic /
+#     responses），按「一处配置、五个出口」重写：
+#       - STREAM_IDLE_TIMEOUT（默认 120 秒，0 = 关闭）。
+#       - 按**单帧**判断活跃（content / reasoning_content / tool_calls）。不能用累计的
+#         translator.saw_content——它首个 token 之后就永远为真，保活/空帧都会被当成
+#         正文，看门狗当场失效。
+#       - 修正：只要这一块里有 `data:` 行就算活跃（按**行首**判断，正文里出现的
+#         "data:" 在 JSON 值内部、不会误续命），只有纯保活注释（`: keepalive`）才计时。
+#         否则长时间工具调用（生成一个大文件的参数）连续几分钟只有工具调用增量、没有
+#         正文，那条流会被看门狗当成空闲并中断，属于把合法请求误杀。判定下沉到传输层，
+#         因为 raw 透传与 _platform_chat 两条路径都在那里取 SSE 文本。
+#       - 首字延迟判定（translator.saw_content）保持不动——工具调用帧仍**不算**首字，
+#         否则「上游多久开始回话」这个指标会失真。
+#     **有意偏离（与上游一致）**：raw 透传路径只断开上游并把原因写进 request_logs.error，
+#     绝不注入网关自造的 SSE 帧（转发路径不改写 SSE）；截断由客户端按「流未正常结束」
+#     处理。
+#   · 首帧延迟 first_frame_ms：现有 first_token_ms 是「首个正文/推理 token」，而它与
+#     上游 TTFB 可能差 123 秒——上游先发 role 帧，模型再思考，正文最后才来。两个口径
+#     并列，日志页能直接看出差在哪。first_frame_probe 只认**带负载的** `data:` 行，
+#     `: keepalive` 注释与 `data: [DONE]` 都不算（前者是排队心跳，算进来会让首帧退化成
+#     建连延迟；后者不代表产出过内容）。与 has_data_frame 分开的原因：看门狗要**包含**
+#     [DONE] 与空 payload（它们也是上游在产出的证据），首帧不能算。探针跨块拼残片，
+#     未命中时只留最后一行，纯保活流不会让缓冲无限增长；超过 1MB 只留尾部 4096 字符，
+#     防异常上游持续发无换行大块造成内存增长与 O(n²) 重扫。
+#     与看门狗共存：last_activity_at 与 first_frame_ms 是两个独立变量，一个记「最近
+#     活跃」、一个记「首次到达」，互不覆盖。前端一律 `!= null` 判断（0 是合法值）。
+#   · usage 缓存命中别名归一：按 prompt_tokens_details → 扁平别名 → input_tokens_details
+#     取第一个正值，回写全部别名；真 miss 不造字段，Responses 形状的嵌套字段只在原本
+#     就有时回填。聚合与逐帧两条路径都接。
+#   · 上游调用分段耗时（ChatTiming{Prep,Do}）：流水行追加 prep/do，仅本跳真测量过时
+#     输出。
+#   · 代理线路表热重载 + 对象写法兼容：ProxyTable 的值同时接受字符串与
+#     {url,weight,enabled} 对象，对象只取 url（旧实现按 map[string]string 解码，前端写入
+#     对象后整份 config.json 读失败，表现为「保存成功、线路全丢」）。每 5 秒按
+#     config.json 的 mtime+size 判断是否重载，变化才 Load + ConfigureProxies；失败只
+#     WARN、沿用旧表，不退出进程。同一条线路的配置错误只打一次 ERR。
+#   · 账号列表 4 秒短缓存：键为（分组 id、账号目录、目录 mtime_ns），目录变化自动换键；
+#     每组只保留一条；上传 / 改代理 / 改权重 / 改 skip_tasks / 签到 / 刷令牌 / 备注 /
+#     删除 / 移动 / 重启 / 停用启用 均作废对应分组缓存，跨全部分组的动作整表 clear。
+#   · 风控预警噪音收敛：任务日志增量采集只处理**新增**行（旧行反复重扫会把「确认后
+#     total 归零」的历史状态又算回来）；告警分类忽略「后重试」这类中间态文案（它们最终
+#     会被成功行覆盖，逐条告警只会把真失败挤出视线）。
+#   · 密钥每日 Token 限额：按本地日期、跨天读时归零、与总额度各自独立、任一超限即拒绝。
+#   · 自定义密钥形态：长度 / 字符集 / 弱口令归一化（按**整段**比对弱词，子串不误杀），
+#     resolve() 不再要求 wbk_ 前缀但仍做廉价预筛且仍按哈希 compare_digest。
+#   · /v1/usage 积分按小数返回（token 段仍是整数，避免前端显示 x.0；credits 段按 6 位
+#     小数保留；remaining 夹到 0）。
+#   · Responses 透传 parallel_tool_calls：只在客户端给了**布尔值**时透传（没给 / 给了
+#     字符串不补默认值，避免改掉上游自己的默认），回显用同一值、未给时才是历史默认
+#     true。
+#   · 统计页实时并发 / RPM 指标条：新增 GET /api/stats/realtime，并发用半开区间重叠扫描、
+#     桶边界对齐到 step 的绝对值、峰值缓存 60 秒；上游 /status 取不到时只把在途与容量
+#     标成未知，本地口径的 rpm / 峰值 / 走势照常返回。
+#   · 客户端在途计数（server/inflight.py，进程内计数 + 下溢告警），GatewayInFlightMiddleware
+#     覆盖 /v1/、/v2/、/responses。
+#   · 上游 /status 短缓存：成功 2 秒 / 失败 15 秒，挡住 1 秒轮询风暴。
+#   · 账号列表拖拽排序、积分到期角标按日合并、趋势图积分线、弹窗内浮层滚轮、
+#     弹窗内模型清单浮层（collisionBoundary 指向 Portal 落点，避免被 DialogContent 裁掉）。
+
+# ── 面板 / 前端 / 部署 ────────────────────────────────────────
+#   · Windows 启动器「开机自启时同时启动项目」：_chkAutostartProject（勾选写 launcher.conf
+#     的 autostart_project，未勾开机自启时禁用）+ _autoStartOnBoot；OnStartClick 抽出
+#     StartProject(bool quiet)，quiet 时错误只写日志、不自动开浏览器。
+#     本地额外加固（上游没有，属有意偏离）：
+#       · 端口占用分支也走 quiet（上游那里仍无条件 MessageBox.Show）——自启撞上端口
+#         占用会卡在没人点的对话框上。
+#       · 用独立的 _bootedByAutostart 记「本次是自启拉起的」：托盘初始化失败会把
+#         _startHidden 清成 false（既定回退行为），若读它则「同时启动项目」在这类机器
+#         上静默失效。
+#       · 启动时机从 `Shown` 改到 `OnHandleCreated` + `BeginInvoke`：实测（.NET
+#         Framework 4.x）窗口被 SetVisibleCore(false) 拦下、从未显示时，OnLoad /
+#         OnShown 都不触发，只有 OnHandleCreated 会走。上游挂在 `Shown` 里，等于它的
+#         「同时启动项目」在真正的自启场景下永远不执行。
+#       · LoadConfig 回填勾选状态时用 _autostartLoading 静音 OnAutostartProjectChanged，
+#         否则每次打开启动器都会把 launcher.conf 重写一遍。
+#   · 静态资源 gzip：只压静态、不压 API / 流式。本仓库外层有 cache_headers / 限流会把
+#     响应包成流式，全局 GZipMiddleware 的 minimum_size 会失效；SSE 不在压缩范围内。
+#   · /v1、/v2 数据面 CORS 面板可配：来源归一化 / 严格布尔 / 条数与长度上限 / 按路径段
+#     匹配；预检直接 204、未放行 403、白名单请求头回显、Vary: Origin 合并、与全局
+#     CORSMiddleware 共存时去重 allow-origin / 丢弃 allow-credentials。管理面
+#     WB_CORS_ORIGINS 的边界不变（仍禁止 *）。
+#     本地偏离：中间件挂在本仓库已有的 cache_headers / ApiBodyLimit / StripBasePath
+#     之内层，保证子路径部署（WB_BASE_PATH）先剥前缀、再按 /v1、/v2 的路径段匹配；
+#     上游没有子路径中间件，不需要这一层顺序。
+#   · /v1/tools/search 透传（Go 侧 handler + tool_search.go + agenttool_search.go）与
+#     面板侧按 is_model_list 口径鉴权。
+#   · /v1/tools/search 全参数入站校验：query 必须是非空字符串，type 固定 text2text，
+#     max_results 为 1..20 整数（排除 bool），allowed_domains / blocked_domains 为字符串
+#     数组，freshness 属 d1|m1|y1（空串等同不传）；非法值 400 invalid_search_params，
+#     且不消耗账号池搜索配额。合法 body 仍逐字段原样转发、未知字段放行。
+#   · compose 透传 .env 的 WB_ADMIN_PASSWORD + 镜像名可覆盖：WB_ADMIN_PASSWORD 原来
+#     是**注释掉的固定值**，而 .env.example 写着「留空则随机生成并打印到日志」——用户按
+#     模板填的初始密码根本不会进容器，只会静默走随机密码。
+#   · 容器日志降噪：lifespan 拆成 _start_services() / _stop_services()，启动失败走
+#     logsetup.exit_on_startup_failure()；format_startup_failure 把异常链压成「标题 +
+#     每层『类型: 说明』（修法原文逐字保留）+ 只留 /server/ 项目栈帧」；退出用
+#     os._exit(1) 且**直接写 stderr + flush**——上游第一版只 raise SystemExit(1)，
+#     实测仍被框架补 150 行栈；logger.error 在 os._exit 下又可能一个字都不输出。
+#   · 入口脚本按 PUID/PGID 对齐挂载目录属主：bind mount 属主由宿主机决定，镜像固定跑
+#     10001 时启动第一步 DATA_DIR.mkdir() 就是 PermissionError，然后
+#     restart: unless-stopped 无限重启；而修法要求用户在 NAS 上开 SSH，不是合理前置
+#     条件。deploy/docker-entrypoint.sh 以 root 起，用 /proc/mounts 判断哪些目录**真被
+#     挂载**，按 PUID/PGID 或挂载目录实际属主对齐 app 的 uid/gid，chown 后降权执行 CMD；
+#     PUID/PGID 非数字显式 exit 1；探测到 0 回落 10001，绝不以 root 跑业务进程。
+#     WB_FIX_OWNERSHIP=0 **只跳过 chown 那一段**，不做 early-exit（上游第一版写成
+#     `exec "$@"` 直接跳出，把后续路径全跳过了）。
+#     **本地偏离**：上游是 Alpine + su-exec + shadow；本仓是 Debian-slim，降权改用
+#     util-linux 的 setpriv --reuid --regid --init-groups，uid/gid 改名用 passwd 包的
+#     usermod/groupmod。
+#   · 本地分发字体 + 数据卷防呆：web/app/layout.tsx 从 next/font/google 改为
+#     next/font/local（构建不再依赖 fonts.googleapis.com）；.env.example 的
+#     WB_DATA_VOLUME 默认改为命名卷 token-farm-data，老部署的 .env 不受影响。
+#   · Docker 时区：安装 tzdata、新增 ARG TZ、compose 的 build.args.TZ 与
+#     environment.TZ 对齐，避免 localtime 静默退回 UTC。
+#   · PG 备份失败退避 + 读超时：LAST_ATTEMPT_KEY / FAIL_COUNT_KEY，尝试时刻在
+#     start_job 启动线程之前写（硬杀也不丢）；退避因子指数封顶 8×；连接加
+#     tcp_user_timeout + keepalive 三件套。
+#     注意：上游此提交写的 socket_timeout 是 psycopg2 参数，psycopg3 会在建连前抛
+#     ProgrammingError；本地未采用，只取 libpq 原生参数。
+#   · PG 备份按字节预算装批：BATCH_BYTES=4MiB，_row_size 用 sys.getsizeof（str 按真实
+#     存储宽度），_row_batches 逐行 fetchone。
+#   · i18n 术语统一：同一中文「反代网关」在外文译文里不一致。只改译文值，不动 key、
+#     不动中文源文、不动代码。
+#   · 登录授权链接补真机参数：CN 带 version=5.9.3 + loginSessionId（uuid），GL 只带
+#     version=5.9.4；?platform= 改回真机口径（CN workbuddy / GL workbuddy-ai，取自
+#     product.json）。落点是 Python 登录链（本地面板的 /login 链在 Python 而非 Go）。
+#   · Anthropic 结构化输出：/v1/messages 的 output_config.format{type:json_schema} 映射
+#     为 response_format{json_schema:{name,strict,schema}}。只搬语义——本地
+#     /v1/messages 在 Python。
+#   · 版本三元组分档：CN 三元组抬到 5.11.3 / CLI 2.176.0，GL 保持 5.9.4 / 2.165.0；
+#     Go 与 Python 两侧都按 realm 分档，config 仍可覆盖。UA 品牌段按 realm 各归各
+#     （global 用 slug workbuddy-ai），新增 rpcUAFor 与 chat 三段式分族。
+#   · 小程序撤头：dropClientIdentityHeaders / drop_client_identity_headers 供先经
+#     billing 头再覆写 X-Client-Platform: miniprogram 的路径使用。
+#   · 出站 UA 分域：CN chat/RPC 三段式、global 品牌段用 `workbuddy-ai`（上游默认的
+#     `WorkBuddy AI` 带空格，实测会触发 403/11140），billing 单独单段。
+#   · 11-128 抢救的 system 拆分与搬运（见「请求 / 响应协议」）。
+#   · 账号保护预警移到「设置 → 上游」，与它解释的账号保护策略同处；折叠默认值改为
+#     「没有账号被暂停时收起」，用户手动选过则按偏好。
+#   · 积分收支折线图改回单 Y 轴：收入与支出是同一个单位（积分），双轴各自缩放会把几十倍
+#     的量级差抹成「两条线差不多高」，读者会得出相反的结论；支出小时贴着 0 是真实
+#     比例。柱状图本来就是 flowTop 统一上限的单轴，不受影响。
+#   · 统计页「昨日」单日范围：范围选择器 + 昨日取数。
+#   · 账号列表排序偏好持久化：display-prefs 增加 get/setAccountsSort 与穷举哨兵；
+#     拖拽自动切「自定义顺序」不写偏好。
+#   · Next.js 安全升级（SSG/ISR 缓存投毒公告）。
+#   · 账号列表拖拽排序与手动排序接口：GET/PUT /api/accounts/order，顺序按分组建键、
+#     写 settings、读不设管理员门槛，只影响展示。
+
+# ── 同步实现的（阅读用，不参与运行）──────────────────────────
+#   · 官方 CodeArts Agent 插件的 /api/v2/chat/completions 与 /v1/ops/* 协议原始来源。
+
+# ── 有意不跟 ──────────────────────────────────────────────────
+#   · 整段移植参考仓的 Go 运行时：面板是 Go 内嵌、账号池是它自己的调度，本地是 Python
+#     + Next.js，按能力重写而不是 merge。
+#   · Trace Tap（调用抓包）整段：新表、所有转发路径的采集点、/traces 页面与导航、
+#     tap 测试与文档；与本地定位不符，收益不足以覆盖维护面。本地也没有 Trace Tap，
+#     to_responses_object 只有两个调用点（上游三个）。
+#   · 模型规则 / model_fallback / 账号级窗口额度结构：本仓没有 modelrules.go，也就没有
+#     「规则拒绝」「模型降级链」「窗口额度避让」这一层状态（上游那几项都挂在它上面）。
+#   · 延迟感知选号（TTFB EWMA 乘进选号权重）：属「改选号权重」的二档灰度项——会改变流量
+#     分布，且在账号样本少时 EWMA 抖动会放大冷号效应。
+#   · 独立维护任务清理大表并收缩 WAL / 设置页手动压缩数据库：依赖上游的 tap 模块与整套
+#     RETENTION_DAYS 开关，并会改掉 _prune_request_logs 的签名与语义——动的是本仓
+#     **每笔请求都会走**的写入路径，收益是「几个月后少占几百 MB」，该独立排期。
+#   · 按实测吞吐识别慢号并给降权建议：属**选号 / 风控面**且要灰度。本仓账号权重有本地
+#     约束（set_weight 只允许持有进程内网关 API Key 的调用方），自动降权会绕过那条
+#     约束；多分组同 realm 时上游自己也承认无法区分请求归属。
+#   · 语音链路（/v1/audio/speech / transcriptions、ASR / TTS）：本仓没有 audio 路由，
+#     面板也没有语音入口，整条数据面不存在，没有落点。真要接，应先有面板侧入口与真机
+#     抓包，否则只能照抄未验证的 PCM 参数。
+#   · 视频（/v1/videos/generations）与 MCP 工具面：本仓没有这些数据面。
+#   · embeddings 数据面（/v1/embeddings）：本仓没有。
+#   · 参考仓独有的运行时（continue / toolonly / headkeepalive / responses / videos /
+#     narration / proxypool / windowprobe 等）：整段不存在，照搬会凭空多出一套没人
+#     驱动的中间层。
+#   · 池级熔断 / ReviveStaleLinkRests / ProbeRound / NoteProbeSuccess / 主动可用性
+#     探测：本仓探针是人工触发的，没有定时 sample 整池的状态机，照搬会多出一套没人
+#     消费的修复逻辑。
+#   · 账号级 model_rules 与按账号 × 模型限流：本仓冷却是账号维度，做这个要新增
+#     「账号 × 模型」冷却表、选号时按模型过滤、并在面板暴露。
+#   · 上游的表格视觉改动（默认居中 + wb-table-left）：会改变全站所有表格的观感，需
+#     单独评估。
+#   · 上游的 CHANGELOG / README 赞助位 / 发版提交 / 部署文档：本仓版本线与发版流程
+#     不同。
+#   · 镜像内置上游任务脚本 + docker-compose.full.yml 双服务方案：会让管理端镜像**硬依赖
+#     外部 GHCR 镜像**才能构建，破坏本仓「镜像不含上游服务、可离线构建」的取舍。
+#   · 上游默认出站 UA 统一收成单段并加 ua_style：本仓按 realm 分得更细且有真机抓包
+#     依据，该补丁会抹掉 RPC 与 CLI 两族差异，是退步。
+#   · 官方补偿整条链（状态查询 / 领取 / 排程）：活动 2026-10 已结束，Go 侧不再自动领，
+#     只在 Python 面板保留手动兜底。
+#   · Go 内嵌面板的持久化成长作业（panel/taskjobs.go、tasksweep.go）与 Go 版
+#     scheduler/growth.go 持久作业：本地是 Python + Next.js，不搬。
+#   · 余额趋势灰线 / 日柱色板口径 / 示例配置 models.allowed 断言：改的是参考仓内嵌面板
+#     与它自己的 config 断言，本地是 Next.js 且没有「按账号的余额曲线」视图。
+#   · 二维码编码器补到 v9：本地用 qrcode.react，无 v6 长度上限。
+#   · 6020/6021 网关内先等一轮：那半个提交依赖参考仓自己的 headkeepalive.go（已提交
+#     响应头后的 error 帧改造），本地没有该文件。留待与该文件一起评估，不单独引入半边
+#     语义的开关。
+#   · 国际版 agenttool base 跟随账号 realm：国际版搜索域没有公开验证，upstream/ 里的
+#     handler 仍对 global 号直接跳过，不拿生产号试错。
+#   · 加号绑定号池出口（登录本身也走代理）：参考仓的加号链路在 Go 侧，本地加号在
+#     Python 面板，协议事实已读过但落点完全不同，不能照搬。

@@ -1,0 +1,354 @@
+{
+  "$comment": "参考源同步状态。这里只存『当前值』，不是流水账：anchor = 最后一次真正取到内容的提交，checked = 最后一次核对过的 HEAD（可以领先 anchor，典型是 0 取批次）。历史在 git 里，逐批说明不再写文档。字段与用法见 docs/reference/README.md、dev/refs_status.py。",
+  "sources": {
+    "upstream": {
+      "ref": "docs/reference/workbuddy-panel-ref.txt",
+      "repo": "https://github.com/ithtelab/workbuddy-manager",
+      "branch": "main",
+      "anchor": "51352ad4d4bff64aa76bec5ab3535bafde0601be",
+      "checked": "51352ad4d4bff64aa76bec5ab3535bafde0601be",
+      "adapter": "upstream",
+      "tests": [
+        "server/tests/test_docs_packaging.py"
+      ],
+      "ignore": [
+        "CHANGELOG*",
+        "README*",
+        "docs/**",
+        ".github/**",
+        "*.md"
+      ]
+    },
+    "misakano": {
+      "ref": "docs/reference/workbuddy-panel-ref.txt",
+      "repo": "https://github.com/misakano7545/workbuddy2api-panel",
+      "branch": "main",
+      "anchor": "b8c466db49578ccb98030212aac96d27cb9ed52d",
+      "checked": "678ae17e01246e37f642747ad0891f7b559cb69c",
+      "adapter": "upstream",
+      "tests": [
+        "server/tests/test_docs_packaging.py"
+      ],
+      "ignore": [
+        "CHANGELOG*",
+        "README*",
+        "docs/**",
+        ".github/**",
+        "*.md"
+      ]
+    },
+    "trae": {
+      "ref": "docs/reference/trae-ref.txt",
+      "repo": "https://github.com/shuishuipingan/trae2api-hub",
+      "branch": "main",
+      "anchor": "f7b75787680c7aded6b277aee05ddfc7fbac4ba8",
+      "checked": "f7b75787680c7aded6b277aee05ddfc7fbac4ba8",
+      "adapter": "server/platforms/trae",
+      "tests": [
+        "server/tests/test_platform_trae_adapter.py",
+        "server/tests/test_platform_trae_client.py",
+        "server/tests/test_platform_trae_catalog.py"
+      ],
+      "watch": [
+        "trae_client.py",
+        "trae_fingerprint.py",
+        "trae_accounts.py",
+        "trae_sign.py",
+        "trae_catalog_cn.json",
+        "trae_catalog_intl.json",
+        "pricing/trae_pricing.json"
+      ]
+    },
+    "qoder": {
+      "ref": "docs/reference/qoder-ref.txt",
+      "repo": "https://github.com/shuishuipingan/qoder2api-hub",
+      "branch": "main",
+      "anchor": "2b0981c99166d681cdc8c9b38629c8c1b7306634",
+      "checked": "2b0981c99166d681cdc8c9b38629c8c1b7306634",
+      "adapter": "server/platforms/qoder",
+      "tests": [
+        "server/tests/test_platform_qoder_adapter.py",
+        "server/tests/test_qoder_vendor.py"
+      ],
+      "ignore": [
+        "CHANGELOG*",
+        "README*",
+        "docs/**",
+        ".github/**",
+        "tests/**",
+        "*.md"
+      ]
+    },
+    "discovery": {
+      "ref": "docs/reference/discovery-ref.txt",
+      "repo": "https://github.com/ZFXing-lite/discovery2api",
+      "branch": "main",
+      "anchor": "763ed2f510264dacf1a220db0236f6c5c50bdce1",
+      "checked": "763ed2f510264dacf1a220db0236f6c5c50bdce1",
+      "adapter": "server/platforms/discovery",
+      "tests": [
+        "server/tests/test_platform_discovery_adapter.py"
+      ]
+    },
+    "dumate": {
+      "ref": "docs/reference/dumate-ref.txt",
+      "repo": "https://github.com/wearetheone777/dumate2api",
+      "branch": "main",
+      "anchor": "db5c43483334618139464cc467bd28cf7a678004",
+      "checked": "ec71b06a71",
+      "adapter": "server/platforms/dumate",
+      "tests": [
+        "server/tests/test_platform_dumate_adapter.py"
+      ],
+      "watch": [
+        "src/dumate-*",
+        "src/qianfan-*"
+      ]
+    },
+    "cline": {
+      "ref": "docs/reference/cline-ref.txt",
+      "repo": "https://github.com/luawei1/cline2api",
+      "branch": "main",
+      "anchor": "f459f00395f81644230ecffc8c5bb20df368b40b",
+      "checked": "68751e7ea1",
+      "adapter": "server/platforms/cline",
+      "tests": [
+        "server/tests/test_platform_cline_adapter.py"
+      ]
+    },
+    "kilo": {
+      "ref": "docs/reference/kilo-ref.txt",
+      "repo": "https://github.com/Kilo-Org/kilocode",
+      "branch": "main",
+      "anchor": "bfdec5496922452222223c01b4cc6c89305b0279",
+      "checked": "286c1cc596",
+      "adapter": "server/platforms/kilo",
+      "tests": [
+        "server/tests/test_platform_kilo_adapter.py"
+      ],
+      "watch": [
+        "packages/kilo-gateway/**"
+      ]
+    },
+    "loomy": {
+      "ref": "docs/reference/loomy-ref.txt",
+      "repo": "https://github.com/xingluoyuankong/loomy2api",
+      "branch": "main",
+      "anchor": "cb27afdc975f2ab202a596da257b7f9c3bae75d2",
+      "checked": "cb27afdc975f2ab202a596da257b7f9c3bae75d2",
+      "adapter": "server/platforms/loomy",
+      "tests": [
+        "server/tests/test_platform_loomy_adapter.py"
+      ]
+    },
+    "codearts": {
+      "ref": "docs/reference/codearts-ref.txt",
+      "repo": "https://github.com/HITZY2002/codearts2api",
+      "branch": "main",
+      "anchor": "ee754d8849",
+      "checked": "ee754d8849",
+      "adapter": "server/platforms/codearts",
+      "tests": [
+        "server/tests/test_platform_codearts_adapter.py"
+      ]
+    },
+    "doubao": {
+      "ref": "docs/reference/doubao-ref.txt",
+      "repo": "https://github.com/yyydsz/doubao2api",
+      "branch": "main",
+      "anchor": "50ae2ef2e3",
+      "checked": "50ae2ef2e3",
+      "adapter": "server/platforms/doubao",
+      "tests": [
+        "server/tests/test_platform_doubao_adapter.py"
+      ],
+      "watch": [
+        "internal/doubao/**",
+        "internal/server/**"
+      ]
+    },
+    "lingxi/dsh-connect": {
+      "ref": "docs/reference/lingxi-ref.txt",
+      "repo": "https://github.com/xinstart-1/dsh-connect-lingxi",
+      "branch": "main",
+      "anchor": "3bad929e83",
+      "checked": "3bad929e83",
+      "adapter": "server/platforms/lingxi",
+      "tests": [
+        "server/tests/test_platform_lingxi_adapter.py"
+      ],
+      "watch": [
+        "docs/PROTOCOL.md",
+        "src/protocol/**"
+      ]
+    },
+    "lingxi/dsh-router": {
+      "ref": "docs/reference/lingxi-ref.txt",
+      "repo": "https://github.com/xfyang728/dsh-router-wpslingxi",
+      "branch": "main",
+      "anchor": "714126e79c",
+      "checked": "714126e79c",
+      "adapter": "server/platforms/lingxi",
+      "tests": [
+        "server/tests/test_platform_lingxi_adapter.py"
+      ]
+    },
+    "lingxi/magpie-wps-lingxi": {
+      "kind": "npm",
+      "ref": "docs/reference/lingxi-ref.txt",
+      "repo": "npm:@kevinfx/magpie-wps-lingxi",
+      "anchor": "0.3.3",
+      "checked": "0.3.3",
+      "adapter": "server/platforms/lingxi",
+      "note": "仅用于交叉核对字段名与错误文案"
+    },
+    "raccoon/xiaohuanxiong": {
+      "ref": "docs/reference/raccoon-ref.txt",
+      "repo": "https://github.com/haoxinyu1/xiaohuanxiong2api",
+      "branch": "main",
+      "anchor": "02d2ef158d",
+      "checked": "02d2ef158d",
+      "adapter": "server/platforms/raccoon",
+      "tests": [
+        "server/tests/test_platform_raccoon_adapter.py"
+      ]
+    },
+    "raccoon/pi-provider": {
+      "ref": "docs/reference/raccoon-ref.txt",
+      "repo": "https://github.com/flying-dragon-ai/pi-provider-xhx",
+      "branch": "main",
+      "anchor": "ceb22d4d03",
+      "checked": "ceb22d4d03",
+      "adapter": "server/platforms/raccoon",
+      "tests": [
+        "server/tests/test_platform_raccoon_adapter.py"
+      ],
+      "note": "候选未取：v2→v1 默认顺序、≥400ms 节流、输出 16K 强制封顶"
+    },
+    "raccoon/dsh-connect": {
+      "ref": "docs/reference/raccoon-ref.txt",
+      "repo": "https://github.com/zhlcba/dsh-raccoon-connect",
+      "branch": "main",
+      "anchor": "c40dc05d2e",
+      "checked": "c40dc05d2e",
+      "adapter": "server/platforms/raccoon",
+      "tests": [
+        "server/tests/test_platform_raccoon_adapter.py"
+      ]
+    },
+    "raccoon/coding2api": {
+      "ref": "docs/reference/raccoon-ref.txt",
+      "repo": "https://github.com/RobbsLuo/Coding2API",
+      "branch": "main",
+      "anchor": "dbb3b728e7",
+      "checked": "dbb3b728e7",
+      "adapter": "server/platforms/raccoon",
+      "tests": [
+        "server/tests/test_platform_raccoon_adapter.py"
+      ]
+    },
+    "raccoon/raccoon2api": {
+      "ref": "docs/reference/raccoon-ref.txt",
+      "repo": "https://github.com/xxhhlk/raccoon2api",
+      "branch": "main",
+      "anchor": "ec98df33de",
+      "checked": "ec98df33de",
+      "adapter": "server/platforms/raccoon",
+      "tests": [
+        "server/tests/test_platform_raccoon_adapter.py"
+      ],
+      "note": "仅 README"
+    },
+    "autoclaw/VVVVVILK": {
+      "ref": "docs/reference/autoclaw-ref.txt",
+      "repo": "https://github.com/VVVVVILK/AutoClawProxyAPI",
+      "branch": "main",
+      "anchor": "87bd0995b473f48438da365e74ff59ddb27f9c98",
+      "checked": "87bd0995b473f48438da365e74ff59ddb27f9c98",
+      "adapter": "server/platforms/autoclaw",
+      "tests": [
+        "server/tests/test_platform_autoclaw_adapter.py"
+      ],
+      "fetch": false,
+      "note": "仓库已 404（2026-12-01），协议事实以官方桌面端 v2.6.0 为准"
+    },
+    "autoclaw/hubo1989": {
+      "ref": "docs/reference/autoclaw-ref.txt",
+      "repo": "https://github.com/hubo1989/opencode-autoclaw-auth",
+      "branch": "main",
+      "anchor": "db2ad8984c7628d714be7ee10d6ef85c598482a4",
+      "checked": "db2ad8984c7628d714be7ee10d6ef85c598482a4",
+      "adapter": "server/platforms/autoclaw",
+      "tests": [
+        "server/tests/test_platform_autoclaw_adapter.py"
+      ]
+    },
+    "autoclaw/hj01857655": {
+      "ref": "docs/reference/autoclaw-ref.txt",
+      "repo": "https://github.com/hj01857655/AutoClaw2api",
+      "branch": "main",
+      "anchor": "dba59b0dd34c623904908f3a68c17d4d41a9434a",
+      "checked": "dba59b0dd34c623904908f3a68c17d4d41a9434a",
+      "adapter": "server/platforms/autoclaw",
+      "tests": [
+        "server/tests/test_platform_autoclaw_adapter.py"
+      ]
+    },
+    "autoclaw/zfxing": {
+      "ref": "docs/reference/autoclaw-ref.txt",
+      "repo": "https://github.com/ZFXing-lite/autoclaw2api",
+      "branch": "main",
+      "anchor": "15802ecd08b81197688452caed2f6a43a38c6a95",
+      "checked": "15802ecd08b81197688452caed2f6a43a38c6a95",
+      "adapter": "server/platforms/autoclaw",
+      "tests": [
+        "server/tests/test_platform_autoclaw_adapter.py"
+      ]
+    },
+    "autoclaw/justcnc": {
+      "ref": "docs/reference/autoclaw-ref.txt",
+      "repo": "https://github.com/JustCnc/autoclaw2api",
+      "branch": "main",
+      "anchor": "8c4458332a1fbedb15b75a00822f633f3cf2f30c",
+      "checked": "8c4458332a1fbedb15b75a00822f633f3cf2f30c",
+      "adapter": "server/platforms/autoclaw",
+      "tests": [
+        "server/tests/test_platform_autoclaw_adapter.py"
+      ]
+    },
+    "autoclaw/apmengzi": {
+      "ref": "docs/reference/autoclaw-ref.txt",
+      "repo": "https://github.com/apmengzi/autoclaw-switch",
+      "branch": "main",
+      "anchor": "1980f6e29474add6b870e9576c36fed705bf7cda",
+      "checked": "1980f6e29474add6b870e9576c36fed705bf7cda",
+      "adapter": "server/platforms/autoclaw",
+      "tests": [
+        "server/tests/test_platform_autoclaw_adapter.py"
+      ]
+    },
+    "minimax": {
+      "kind": "npm",
+      "ref": "docs/reference/minimax-ref.txt",
+      "repo": "npm:@magpie-community/opencode-minimax-auth",
+      "anchor": "0.2.11",
+      "checked": "0.2.11",
+      "adapter": "server/platforms/minimax",
+      "tests": [
+        "server/tests/test_platform_minimax_adapter.py"
+      ]
+    },
+    "accio": {
+      "kind": "npm",
+      "ref": "docs/reference/accio-ref.txt",
+      "repo": "npm:dsh-providers-hub",
+      "anchor": "2.41.261130",
+      "checked": "2.41.261130",
+      "adapter": "server/platforms/accio",
+      "tests": [
+        "server/tests/test_platform_accio_adapter.py"
+      ],
+      "note": "0.2.1-rc.5 在 npm 上不存在，版本线是主版本 + 日期后缀"
+    }
+  }
+}

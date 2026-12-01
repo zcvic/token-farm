@@ -12,7 +12,7 @@
 
 | 文件 | 对应适配层 | 参考源 |
 |---|---|---|
-| `trae-ref.txt` | `server/platforms/trae/` | `trae2api-hub`（同时是 `deploy/sync-upstream.*` 的基线锁） |
+| `trae-ref.txt` | `server/platforms/trae/` | `trae2api-hub`（基线在 `refs.json` 的 `sources.trae`） |
 | `qoder-ref.txt` | `server/platforms/qoder/` | Qoder 源码副本与本地补丁 |
 | `loomy-ref.txt` | `server/platforms/loomy/` | 讯飞星火 Loomy |
 | `dumate-ref.txt` | `server/platforms/dumate/` | 百度 DuMate |
@@ -26,11 +26,20 @@
 | `codearts-ref.txt` | `server/platforms/codearts/` | 华为云 CodeArts |
 | `autoclaw-ref.txt` | `server/platforms/autoclaw/` | AutoClaw（智谱 / Z.ai） |
 | `accio-ref.txt` | `server/platforms/accio/` | Accio（阿里国际站） |
-| `workbuddy-panel-ref.txt` | 面板上游 `workbuddy-manager` | 逐批同步记录与取舍 |
+| `workbuddy-panel-ref.txt` | 面板上游 `workbuddy-manager` | 协议事实与有意偏离 |
 
 ## 约定
 
-- **一次同步写一段**：记录本次核对到的基线（提交号）与取了什么、没取什么及原因。
-- **未核对的提交号不要提前写进来**，避免把「没看过」当成「已核对」。
-- 升级流程：对照参考源 diff → 改本仓库对应适配层 → 补
-  `server/tests/test_platform_<平台>_adapter.py` → 再更新本目录里的锚点与差异说明。
+- **状态只在 `refs.json`**：每个来源的 `anchor`（最后一次真正取到内容的提交）、
+  `checked`（最后一次核对过的 HEAD）、`repo` / `branch` / `watch` / `tests` 都在
+  那里；`*-ref.txt` 只写**协议事实**与**有意偏离**，不写批次流水、不写散文锚点。
+- **历史交给 git**：逐批说明不另存，`git log -p docs/reference/<file>-ref.txt` 就是流水。
+- **还没同步的**不写进本目录：条目在 `docs/upstream-sync-misakano.md`
+  （`M-` / `B-` / `D-`）与 `docs/upstream-sync-baseline-gaps.md`（`G-`）；
+  本目录只写**已同步**的协议事实与有意偏离。
+- **参考源只作协议事实来源**：本仓库不 fork、不共享历史、不 vendor 源码
+  （`qoder` 例外——`server/platforms/qoder/_vendor/` 是源码副本，按
+  `tools/vendor_qoder.py` 整目录升级）。
+- **升级流程**：`python dev/refs_status.py status <来源>` 看参考仓新提交 →
+  改本仓库对应适配层 → 跑 `refs.json` 里 `tests` 列的用例 →
+  `python dev/refs_status.py mark <来源>` 推进锚点。
