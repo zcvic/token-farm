@@ -1012,6 +1012,61 @@ CI、发版说明、版本号与 web 测试工作流提交（发版流程不同�
 - **kilocode**：35 个新提交里没有 `packages/kilo-gateway` 的改动，集中在 CI /
   docs-sync / secrets 导出与其它包；本仓 kilo 适配层无对应面，不取。
 
+### 其他参考仓核查（2026-12-01）
+
+同一轮把所有 `docs/reference/*.txt` 记录的上游/参考仓都核对了一遍，并把三个
+此前「锚点待补」的仓建立成具体提交号：
+
+| 参考仓 | 记录锚点 | 当前 HEAD | 结论 |
+| --- | --- | --- | --- |
+| `ithtelab/workbuddy-manager`（upstream） | `51352ad4d4` | 同锚点 | 无新提交 |
+| `misakano7545/workbuddy2api-panel` | `b8c466db49` | `678ae17e01` | 9 个提交，见下，0 取 |
+| `ZFXing-lite/discovery2api` | `763ed2f5` | 同锚点 | 无新提交 |
+| `shuishuipingan/qoder2api-hub` | `2b0981c9` (v1.10.4) | 同锚点 | 无新提交 |
+| `shuishuipingan/trae2api-hub` | `f7b75787` | 同锚点 | 无新提交 |
+| `HITZY2002/codearts2api` | `ee754d88` | 同锚点 | 无新提交 |
+| `xingluoyuankong/loomy2api` | `cb27afdc` | 同锚点 | 无新提交 |
+| `luawei1/cline2api` | `f459f003` | `68751e7e` | 与上次核对同 HEAD，无新提交 |
+| AutoClaw 6 个参考仓 | 2026-11-27 各锚点 | 5 个同锚点，`VVVVVILK` 404 | 无新提交 |
+| `wearetheone777/dumate2api` | `db5c4348` | `ec71b06a` | DuMate 通道零改动，不取 |
+| `Kilo-Org/kilocode` | `bfdec549` | `286c1cc5` | `packages/kilo-gateway` 零改动，不取 |
+| `yyydsz/doubao2api` | 待补 → **`50ae2ef2`** | 同锚点 | 仅面板 UI，0 取 |
+| `xinstart-1/dsh-connect-lingxi` | 待补 → **`3bad929e`** | 同锚点 | 0.0.20，0 取 |
+| `xfyang728/dsh-router-wpslingxi` | 待补 → **`714126e7`** | 同锚点 | 仅 docs，0 取 |
+| raccoon 5 个参考仓 | 见 `raccoon-ref.txt` | 见下 | 取 3 项，见下 |
+| `@magpie-community/opencode-minimax-auth` | `0.2.9` | `0.2.11` | 取 1 项，见下 |
+| `dsh-providers-hub`（Accio） | `0.2.1-rc.5`（不存在） | `2.41.261130` | 版本口径更正，0 取 |
+
+- **小浣熊（raccoon）**：`Coding2API@dbb3b728e7`（2026-11-30，n=36）与
+  `dsh-raccoon-connect@c40dc05d2e` 独立确认 `200108/200109` 是**账号级风控**，
+  换号换模型都无效。取 3 项：① `200109` 纳入风控码，200108 冷却 12h、
+  200109 4h（原 25min 太短）；② `_code_of` 同时读顶层 `code` 与 `error.code`
+  （真实响应把码嵌在 `error` 里，顶层是 `"soft_rate"`）；③ 聊天补
+  `X-Client-Platform/Version/Device-ID` 与 `Accept-Language`（推翻「普通对话
+  不带指纹」）。风控命中后不再在同账号上回退 v1。回归 5 项见
+  `docs/reference/raccoon-ref.txt`。
+  候选未取：`pi-provider-xhx@ceb22d4d03` 的「v2 有风控闸门、v1 没有，整链改
+  v1 非流式」——本仓已按设备头路线修 v2，改 v1 会让流式全部退化成一次性吐块；
+  请求 ≥400ms 节流、输出 16K 强制封顶同样记录不改。
+- **MiniMax**：`opencode-minimax-auth@0.2.10` 修了「刷新成功但落盘失败 → 下一次
+  拿已作废的 refresh 去打上游 → invalid_grant 登出」。本仓 `_token_for` 改为
+  新 token 先进 `self._refreshed` 内存副本、落盘失败不再抛 `store_error` 把账号
+  判负；0.2.11 的「按账号保留模型列表」是插件侧目录回退，本仓无对等落点，不取。
+- **Accio**：ref 里记的 `0.2.1-rc.5` 在 npm 上不存在。`dsh-providers-hub` 的真实
+  版本线是 `1.2.261015` → `2.41.261130`（日期后缀）。按 `2.41.261130` 逐文件
+  diff，`x-package-region`（cn→CN）、team 头注入到只读端点 / 目录、
+  `activeTeam` 解析、团队额度只认 Cookie 等结论本仓**全部已对齐**，0 取；只更正
+  版本口径。按账号 × 模型的限流标记记录为候选。
+- **面板仓**：`eb036ce625`（#304）、`48de20c564` / `6d311820bd`（#307/#308 收尾）、
+  `678ae17e01`（#309）都依赖本仓没有的 `model_rules` / `model_fallback` /
+  `ruleDenyLow` 结构；`dfef02e57a`（TTFB EWMA 选号）是二档灰度项；
+  `96afee8ff6`（#305 窗口额度百分比）纯追加、默认关闭，但要新增「模型 × 窗口」
+  运行态，记候选。本批 0 取，锚点不动。
+- **doubao / lingxi**：doubao 只有参考仓自己的面板重设计；lingxi 0.0.20 的
+  「不再自动裁剪上下文」本仓本来就不裁剪（`MAX_PROMPT_TOKENS` 只是声明上限），
+  「模型徽标 / 皮肤」是前端 UI，「智点读数门控」本仓已有 TTL 缓存。均 0 取，
+  本轮把三个「锚点待补」的仓建立为具体提交号。
+
 ```bash
 # 1) 在参考仓的临时 clone 里，把目标提交导出成补丁（一次一个提交）
 git format-patch -1 <commit> -o /tmp/sync

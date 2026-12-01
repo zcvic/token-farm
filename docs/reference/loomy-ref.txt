@@ -107,3 +107,7 @@
 #        · 微信 qrconnect 取码 / 长轮询与参考仓 wechat.py 一致（uuid 能从
 #          授权页 HTML 的 fordevtool 变量里取到，408 = 等待扫码）。
 cb27afdc975f2ab202a596da257b7f9c3bae75d2
+
+# ---- 2026-12-01 同步（0 取）----
+#      当前 HEAD 仍是 cb27afdc97（2026-11-14），与锚点相同，无新提交。
+#      锚点不动。

@@ -348,3 +348,8 @@
 #         /portal/promptcenter/v1/ops/credit/overview
 #         /portal/promptcenter/v1/ops/credit/campaign/{campaignId}
 #       只能用于人工核对，不能拿来当插件协议的余额接口。
+#
+# ---- 2026-12-01 同步（0 取）----
+#      当前 HEAD 仍是 ee754d8849（2026-11-11，#11 模型 ID 大小写 / 账号可用性），
+#      与锚点相同，无新提交。2026-11-30 的安装版 26.11.302 / 插件 26.11.300
+#      复核仍是本仓最新的事实来源，锚点不动。

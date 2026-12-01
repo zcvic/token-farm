@@ -92,3 +92,11 @@
 #   · GET  https://api.kilo.ai/api/profile（无效 token） → 401
 #   · POST https://api.kilo.ai/api/device-auth/codes     → 200
 #         {code, user_code, device_code, verificationUrl, expiresIn: 599}
+#
+# ---- 2026-12-01 同步（0 取）----
+#      当前 HEAD 286c1cc596（2026-11-30）较锚点 bfdec54969 有新增提交，但
+#      `packages/kilo-gateway` 零改动，新增集中在 JetBrains 模型选择器、CI /
+#      docs 与其它包；本仓 kilo 适配层无对应面，0 取。
+#      另核对上一轮 `e7ab222e` 起的 gateway 改动：只有 release 版本号，与
+#      401/403 的 `InvalidTokenError` 区分——本仓已把 401/403 归为
+#      `invalid_account` 并换号，语义等价。锚点不动。

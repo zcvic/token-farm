@@ -18,7 +18,7 @@
 # server/tests/test_platform_doubao_adapter.py → 更新本文件的锚点与差异说明。
 #
 # ---- 2026-11 首次接入
-#      基线：首次接入时参考仓 HEAD（具体提交号待补）。
+#      基线：首次接入时参考仓 HEAD（具体提交号待补；2026-12-01 起锚点见文末）。
 #
 #      已取（按能力，不是逐行移植）：
 #        · 凭证：**网页 Cookie**（`sessionid` / `sid_tt` / `session` / `ttwid` /
@@ -115,3 +115,11 @@
 #     （`modeSelectData.menuConfV2.mode_list`）才是模型清单的真正来源——
 #     不是接口下发。参考仓据此维护 `model_aliases`，本仓把它固化成
 #     `constants.DEFAULT_MODELS`。
+#
+# ---- 2026-12-01 同步（建立锚点，0 取）----
+#      基线：yyydsz/doubao2api 50ae2ef2e3（2026-11-27，merge PR #1
+#            `feat/redesign-panel-ui`）。
+#      核对：自首次接入以来唯一的改动是参考仓自己的面板重设计（前端 UI），
+#            `internal/doubao/doubao.go`、`internal/server/handler.go`、
+#            `checkin.go`、`quota.go` 一行未动。
+#      结论：0 取；锚点建立为 50ae2ef2e3。

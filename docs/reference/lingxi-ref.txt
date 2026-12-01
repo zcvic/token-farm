@@ -21,7 +21,8 @@
 # server/tests/test_platform_lingxi_adapter.py → 更新本文件的锚点与差异说明。
 #
 # ---- 2026-11 首次接入
-#      基线：首次接入时两个参考仓 HEAD（具体提交号待补）。
+#      基线：xinstart-1/dsh-connect-lingxi 3bad929e83（0.0.20，2026-11-16）；
+#            xfyang728/dsh-router-wpslingxi 714126e79c（2026-10-22）。
 #
 #      已取（按能力，不是逐行移植）：
 #        · 凭证：**网页 Cookie**，登录态字段是 `wps_sid`（导入时校验，缺了
@@ -168,3 +169,18 @@
 #        · 签到奖励 100 智点/天，第 7 天 200；按北京日期。
 #          → client.referral_* / bind_referral / redeem_gift_card
 #          → adapter.supports_tasks / task_status / run_task
+#
+# ---- 2026-12-01 同步（建立锚点，0 取）----
+#      基线：
+#        · xinstart-1/dsh-connect-lingxi 3bad929e83 = 0.0.20（2026-11-16）
+#        · xfyang728/dsh-router-wpslingxi 714126e79c（2026-10-22，仅 docs）
+#      0.0.20 的改动逐项核对：
+#        · **不再自动裁剪上下文**：删掉 `src/protocol/budget.ts`（144 行）与
+#          `test/budget.test.ts`，新增 `test/no-trim.test.ts`。本仓本来就**不**
+#          裁剪 messages（constants.MAX_PROMPT_TOKENS 只是 1M 的声明上限，聊天
+#          路径里没有按 token 预算丢消息的逻辑），已对齐，无需改。
+#        · 模型徽标自绘 / WorkBuddy 皮肤：前端 UI，本仓服务端没有对等落点。
+#        · 智点读数门控：本仓 adapter 的 credits / checkin 已按账号缓存并有
+#          `runtime_settings.credits_ttl` 控制读取频率，语义一致。
+#        · PROTOCOL.md 的改动是补「上下文不裁剪」的说明，没有新端点 / 新头。
+#      结论：0 取；两个仓的锚点建立为上述提交号。

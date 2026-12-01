@@ -261,3 +261,14 @@
 #     diff → 先更新本文件的「必须先实测」结论 → 再改
 #     server/platforms/autoclaw/ → 跑
 #     server/tests/test_platform_autoclaw_adapter.py → 回写锚点与差异说明。
+#
+# ---- 2026-12-01 同步（0 取）----
+#      逐仓核对，六个仓全部无新提交：
+#        · VVVVVILK/AutoClawProxyAPI：仓库已 **404**（删除或转私有）。
+#          协议事实以本文件记录的官方桌面端 v2.6.0 为准，不回退依赖该仓。
+#        · hubo1989/opencode-autoclaw-auth   db2ad8984c = 锚点
+#        · hj01857655/AutoClaw2api           dba59b0dd3 = 锚点
+#        · ZFXing-lite/autoclaw2api          15802ecd08 = 锚点
+#        · JustCnc/autoclaw2api              8c4458332a = 锚点
+#        · apmengzi/autoclaw-switch          1980f6e294 = 锚点
+#      结论：0 取，锚点全部不动。

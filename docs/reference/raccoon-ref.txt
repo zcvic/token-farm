@@ -31,7 +31,8 @@
 #        · 常用头：Content-Type、Accept、User-Agent（Chrome 131 Windows）、
 #          X-Org-Code（个人版空串）、X-Raccoon-Language: zh。
 #          桌面端接口（每日积分触发）另要 X-Client-Platform /
-#          X-Client-Version / X-Client-Device-ID；普通对话不带，少带指纹。
+#          X-Client-Version / X-Client-Device-ID。普通对话最初以为不带更好，
+#          2026-12-01 已推翻并改为**聊天也带**（见文末「2026-12-01 同步」）。
 #          → constants、client._headers
 #        · 鉴权失败：401 {"code":200003,"message":"authorization_verify_error"}；
 #          refresh 旧 token 重放：400 {"code":200822,"message":"refresh_conflict"}；
@@ -180,7 +181,8 @@
 #          platform=desktop-windows-x64、version=v1.2.6、channel=official；
 #          clientInfo.version=1.2.6。
 #        · 领取接口按 UA 归一 `X-Client-Platform=desktop-windows`，版本头
-#          `X-Client-Version=v1.2.6`；普通对话不需要客户端头。
+#          `X-Client-Version=v1.2.6`；普通对话在首次接入时以为不需要，2026-12-01
+#          改为**也要带**（与领取接口同一套值，见文末同步段）。
 #          → constants.CLIENT_PLATFORM / CLIENT_VERSION
 #
 #      模型：
@@ -201,6 +203,75 @@
 #          reward_grant +3000（登录奖励/新人礼包）无 expire_at；
 #          desktop -1（每请求扣 1 分）。
 #        · `type=income` 在 v1 / v2 都生效；v2 另有 has_more / next_cursor。
+#
+# ---- 2026-12-01 同步（建立锚点 + 风控三条 + 聊天设备头）----
+#      基线（本轮新建立的锚点，此前为「具体提交号待补」）：
+#        · haoxinyu1/xiaohuanxiong2api       02d2ef158d（2026-10-09） 无新提交
+#        · flying-dragon-ai/pi-provider-xhx   ceb22d4d03（2026-11-24，0.4.1）
+#        · zhlcba/dsh-raccoon-connect         c40dc05d2e（2026-11-30，0.2.6）
+#        · RobbsLuo/Coding2API                dbb3b728e7（2026-11-30，200108/200109 定论）
+#        · xxhhlk/raccoon2api                 ec98df33de（2026-10-04，仅 README）
+#
+#      取用（落点 server/platforms/raccoon/{constants,client,adapter}.py）：
+#        · 200108 / 200109 同属**账号级风控**，不是模型限流：
+#            - 200108「系统检测到当前账号存在异常调用」：实测 n=36，一簇 ≤60min、
+#              主体 4~12h、中位 388min、最长 870min，无一超 24h ⇒ 冷却 12h；
+#            - 200109「检测到异常调用或非官方客户端访问，账号已临时限制使用」：
+#              上游只说「几小时后自动解除」，取保守下沿 4h。
+#          换号 / 换模型 / 重登都无效，继续重试只会加深封禁。
+#          → constants.RISK_CONTROL_CODES / RISK_CONTROL_COOLDOWN /
+#            RISK_CONTROL_COOLDOWN_UNOFFICIAL；RATE_LIMIT_CODES 保留为旧名别名
+#        · 真实响应把业务码嵌在 `error.code`，顶层 `code` 是字符串 `"soft_rate"`；
+#          只读顶层会把它当普通 429，按几十秒冷却反复重试。`_code_of` 现在同时
+#          读顶层与 `error.code`。
+#          → client._code_of / classify / is_risk_control
+#        · 风控文案兜底只认上游两句原文（`存在异常调用` / `非官方客户端`），
+#          **不做** `rate_limit` 这类宽匹配：风控正文带 `"type":"rate_limit_error"`，
+#          宽匹配会让它在进风控分支前先被判成限流（Coding2API 2026-11-30 线上误判）。
+#        · 账号级风控命中后**不再回退 v1**：v1 同账号一样被拒，换接口只会再撞
+#          一次。直接上抛，交给上层冷却并换号。
+#          → adapter._complete / _chat_once
+#        · **聊天也要带设备头族**（推翻首次接入时「普通对话不带，少带指纹」）：
+#          设备绑定成功后上游按设备认会话，聊天不声明自己属于那台设备，就成了
+#          「已绑定设备 + 一个不带设备标识的陌生会话在调模型」——正是 200108 /
+#          200109 要抓的形态。聊天改用与桌面领取接口同一套 `X-Client-*`
+#          （`desktop-windows` / `v1.2.6` / `device_id_for(account)`）并补
+#          `Accept-Language`；本仓 UA 是 Chrome/131，正好是 Electron 桌面端的
+#          真实形状，不与平台头冲突。
+#          → client._headers(desktop=True) / _chat_headers
+#        · 回归：server/tests/test_platform_raccoon_adapter.py 新增
+#          `test_classify_risk_control_reads_nested_error_code`、
+#          `test_classify_200109_uses_unofficial_client_cooldown`、
+#          `test_plain_429_is_not_risk_control`、
+#          `test_risk_control_does_not_retry_v1_on_same_account`、
+#          `test_chat_carries_bound_device_headers`。
+#
+#      候选 / 未取（记录理由，留待后续）：
+#        · **v2→v1 默认顺序**（pi-provider-xhx 0.4.0）：它实测 v2 对非官方客户端有
+#          风控闸门（429 / 200108）、v1 没有，于是整条链路改走 v1 非流式再合成流。
+#          本仓不翻默认：① 已补设备头，走的是 Coding2API「绑定设备即放行 v2」的
+#          路线；② v1 流式上游本就是坏的（`invalid upstream stream response`，与本
+#          仓首次接入的记录一致），改 v1 会把所有流式降级成一次性吐块。若设备头
+#          上线后 200108 仍频发，再评估「无设备号的账号优先 v1」。
+#        · **请求节流 ≥400ms**（pi-provider-xhx 0.3.1）：官方客户端一次只发一个
+#          请求，突发会被判爬虫。本仓已有账号级并发闸门（上限约 5），但没有
+#          全局最小间隔；要做需要新的 pacing 维度，本轮不动。
+#        · **输出预留 16K 上限**（pi-provider-xhx 0.3.1）：本仓 `chat_body` 的
+#          缺省 `max_tokens` 已是 16384，但用户显式给更大值时不封顶。要不要强制
+#          封顶属于产品口径，记录不改。
+#        · **设备绑定（bind_device）**（Coding2API `4d63675147` / `c5201975a4`）：
+#          仍不实现。重复 bind / 并发 bind 会回 `device_session_mismatch` 永久
+#          锁死；本仓只在导入时带出桌面客户端的 `clientDeviceId`，需要绑定时由
+#          用户在网页重新登录。`c5201975a4` 的 unbound/suspicious 拆分与绑定锁
+#          是它自己账号池的方案，本仓没有对等结构。
+#        · **IAM 登录 + 页面启动补发积分**（Coding2API `4da7e4c906` / `bedbdf4368`）：
+#          本仓本就只做「本机客户端导入 + 手工 token」，签到走「先领取再查
+#          bills(type=income) 当天发放」，已覆盖「未过期旧积分不算今日已签」，
+#          没有可复用的 IAM 登录面。
+#
+#      ref 文件旧结论更正：
+#        · 上文「普通对话不带 X-Client-*，少带指纹」已作废，见本节；
+#        · 「200108 按 25 分钟冷却」已作废，200108 改 12h、200109 4h。
 #
 # ---- 同类实现（阅读用，不引入代码）----
 #   · 官方网页 / 桌面客户端的 /api/web/llm/v2 与 /api/web/points/v1 是协议

@@ -1,7 +1,9 @@
 # Accio（阿里国际站 AI 电商工作台）协议事实 —— 本仓库 Accio 适配层的参考
 #
 # 参考源：dsh-providers-hub（MIT，DSH 插件包）
-#         版本 0.2.1-rc.5（2026-11 取到的 npm 包快照，不分发 git 历史）
+#         2026-12-01 更正：npm 上**没有** 0.2.1-rc.5。实际版本线是
+#         `1.2.261015` → `2.41.261130`（主版本 + 日期后缀）。本轮以
+#         `2.41.261130`（2026-11-30）为锚点重新核对，见文末同步段。
 #         核对范围：
 #           src/accio.ts           常量 / 凭据 / 纯函数 / 错误分级
 #           src/accio-product.ts   双区基址与产品口径
@@ -189,3 +191,42 @@
 #    · 目录响应 data[].modelList[] 的分页（当前只读第一页）。
 #    · 工具调用首帧是否总带 id（无名 / 无 id 时已做丢弃与 anon 兜底）。
 #    · 额度三桶在某些账号上是否只有 daily（当前按存在即读、缺即跳过）。
+#
+# ---- 2026-12-01 版本口径更正 + 复核（dsh-providers-hub 2.41.261130）----
+#      口径更正：
+#        · 上文写的 `0.2.1-rc.5` 在 npm 上**查无此版本**（可能误抄自其它参考包）。
+#          `dsh-providers-hub` 的真实版本线是 `1.2.261015`（2026-10-15）起、
+#          每主版本一个日期后缀，当前 latest = `2.41.261130`（2026-11-30）。
+#        · 本轮以 `2.41.261130` 为锚点，并把 `1.2.261015`（最早含 accio 模块的
+#          版本）到 `2.41.261130` 的 `lib/accio*.js` 逐文件 diff 了一遍。
+#
+#      核对结果（0 取：本仓已全部对齐）：
+#        · `x-package-region`：参考实现从「只对 global 发 GLOBAL」补齐为
+#          `global` → `GLOBAL`、`cn` → `CN`（官方 `aa()` 的白名单就是 CN|GLOBAL；
+#          cn 值来自 app.asar 静态取证）。本仓 client._headers 早就是两区都发，
+#          无需改。
+#        · `x-team-id` / `x-accio-route-region`：参考实现把注入面从「推理端点」
+#          扩到「除 publicCatalog 外的所有出站请求」，包括目录 `/api/llm/config/v2`
+#          与只读的 userinfo / subscription / quota。本仓 client.py 的
+#          `_headers` 与目录请求都在有值时发这两个头，已对齐。
+#        · `activeTeam` 解析：官方形状 `{teamId, teamName, role} | null`，
+#          `teamId` 必须是非空字符串才算团队，`null` 是合法的「个人空间」。
+#          本仓 client.fetch_userinfo / login.py 已按同一判据解析并落盘 teamId。
+#        · 团队额度只认网页会话 Cookie、OAuth token 打 `/gateway/*` 恒 401：
+#          参考仓也独立得出同一结论，并把「不带 Cookie 的 x-team-id 对团队额度
+#          无效」写死为结论。本仓已记录为「不支持」，无需改。
+#        · 登录成功后补一次 userinfo 以拿到 activeTeam.teamId / routeRegion /
+#          userName（失败不影响登录）：本仓 login.py 已在兑换后补这一枪。
+#        · 新增的 `ACCIO_MAX_ROTATE = 8`、`ACCIO_RATE_LIMIT_COOLDOWN_MS = 1h`
+#          与本仓 MAX_ACCOUNTS_TRY=8 / 429 冷却 1h 一致。
+#        · OAuth 侧只多了「关闭自动打开浏览器」偏好；本仓不自动开浏览器。
+#
+#      候选（未取，留待单独评估）：
+#        · 参考实现新增**按账号 × 模型**记限流（`accountPool.updateModelRateLimit`），
+#          429 时只冻该模型而不是整号。本仓冷却目前是账号维度，做这个要新增
+#          「账号 × 模型」冷却表、选号时按模型过滤、并在面板暴露；
+#          收益是单模型饱和时不再误冻整号，成本是新的状态维度与回归面。
+#          本轮不动，记录为候选。
+#
+#      结论：协议事实 0 取；只把版本口径从错误的 0.2.1-rc.5 更正为
+#      `dsh-providers-hub@2.41.261130`。

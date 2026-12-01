@@ -1751,3 +1751,54 @@ b8c466db49578ccb98030212aac96d27cb9ed52d
 #      锚点提交：51352ad4d4bff64aa76bec5ab3535bafde0601be（本轮核对到的 HEAD）
 #      上一次基线：72b12eed33c5a0426ae267c9c73d3297768d0dad
 e2fd82b82583e89cfe438cf089954c90e7e1adfb
+
+# ---- 2026-12-01 第三十六批：面板仓 b8c466db49 → 678ae17e01（9 个提交，2 个 merge，取 0 项）----
+#      仓库：https://github.com/misakano7545/workbuddy2api-panel
+#      本批 0 取：6 个功能提交全部依赖本仓没有的「账号级 model_rules /
+#      model_fallback / 窗口额度」结构，或属于选号权重策略（二档需灰度）。
+#      锚点不动：只有实际取到内容的批次才推进锚点。
+#
+#      eb036ce625 fix(pool,server): 规则拒绝不再算作冷却，no_pick 日志按最终错误码打（#304）
+#        · 依赖账号级 `model_rules` 与 `blockedByRules`；本仓 upstream/internal/pool
+#          没有 modelrules.go，也没有「规则拒绝」这一状态。不取。
+#
+#      96afee8ff6 feat(pool,server): 按上游窗口额度百分比提前避让（#305）
+#        · 新增 chatStatsReader.Quota() / pool.NoteModelQuota /
+#          SetModelQuotaSkipPercent / modelBlockAllWindowQuota，config
+#          pool.model_quota_skip_percent（默认 0 = 关闭）。
+#        · 纯追加、默认关闭，本身可移植；但它要解析 `usage.quota` 窗口数据，
+#          本仓 chatStatsReader 目前只读 completion_tokens / credit，没有窗口额度
+#          字段，落它要新增一份「模型 × 窗口」运行态 + 配置 + 回归。
+#        · 判为候选、本轮不落：默认关闭意味着不上线就没有收益，留到单独的
+#          「额度窗口避让」批次做，避免和本轮风控/协议改动混在一起。
+#
+#      833fee87d7 chore: 删掉误提交的提交信息文件
+#        · 参考仓自己的误提交清理。不取。
+#
+#      dfef02e57a feat(pool): 延迟感知选号 —— TTFB EWMA 以乘性因子进入权重
+#        · 新文件 internal/pool/latency.go，把每个账号实测 TTFB 的 EWMA 乘进
+#          选号权重。属「改选号权重」的二档灰度项：会改变流量分布，且在账号
+#          样本少时 EWMA 抖动会放大冷号效应。不取（留待灰度评估）。
+#
+#      48de20c564 fix(server): wait for pool quota before DeepSeek fallback
+#        · 依赖本仓没有的 `model_fallback` / `ModelBlockedForRealm`（降级链）。
+#          本仓上游没有「DeepSeek 兜底」这一层，不取。
+#
+#      ab4f7a38ab merge PR #307（延迟感知选号）
+#      10e0d2593d merge PR #308（全池额度耗尽后降级 DeepSeek v4）
+#        · 合并提交，内容即上面 #307/#308 两项。均不取。
+#
+#      6d311820bd fix(server,pool): PR #307/#308 收尾——清重复注释、本地限流链不受 6004 门控
+#        · 是 #307/#308 的收尾；两项都不取，本项同样不取。
+#
+#      678ae17e01 feat(panel,pool): 模型规则支持积分线（#309）；修模型规则页账号表「操作」列被压没
+#        · 一、积分线 `ModelRule.MinCredits`：黑名单在账号积分低于线时才生效，
+#          单独存 entry.ruleDenyLow（不进 ruleDeny 展开表），余额涨回自动恢复。
+#          依赖 model_rules / blockedByRules，本仓没有，不取。
+#        · 二、模型规则页账号表第 4 列被 table-layout:fixed 压成 0 宽的修复，
+#          对应当前本仓的面板 HTML；但本仓没有这张「模型规则页账号表」，无落点。
+#        · 新增的 modelrules_columns_test.go / modelrules_credits_test.go 都是
+#          围绕上述两块的回归，同样无落点。
+#
+#      本轮核对到的 HEAD：678ae17e0124（2026-12-01）
+#      锚点保持：b8c466db49578ccb98030212aac96d27cb9ed52d（未取，不推进）
