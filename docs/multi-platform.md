@@ -1165,7 +1165,7 @@ Cline 是同一个问题、同一个做法：access token 约 10 分钟且由适
 | 豆包 | 有 | 有（额度汇总） | 无 | Cookie 无 refresh；额度来自 `window_limits` 汇总，401 换号、429/5xx 按设置冷却 |
 | 灵犀 | 有（每日签到） | 有（智点 + 赠送批次） | 无 | Cookie 无 refresh；余额来自 `credits/balance`，15 天内到期批次单列；401 换号、429/5xx 按设置冷却 |
 | 商汤小浣熊 | 有（触发每日积分） | 有（积分 + 明细） | 有（一次性 refresh） | 余额来自 `points/v1/balance`；签到靠桌面端 `setting_info` 触发后核对账单；401 换号、200108 按 25 分钟冷却 |
-| 华为云 CodeArts 码道 | 有（`/v1/ops/*` 三步） | 无（只有累计签到领取量） | 有（一次性 refresh + DPoP） | 上游没有积分余额接口，`credits()` 给的是累计领取量；签到 claim 成功才算数；401 换号、429 冷却 |
+| 华为云 CodeArts 码道 | 有（`/v1/ops/*` 三步） | 无（只有累计领取量，含已到账活动） | 有（一次性 refresh + DPoP） | 上游没有积分余额接口，`credits()` 给的是累计领取量（本地累计与活动列表已到账合计取较大值）；签到 claim 成功才算数；401 换号、429 冷却 |
 | AutoClaw | 有（`daily_signin`，按任务列表判断） | 有（钱包 `total_balance`） | 有（一次性 refresh） | 余额来自 `/agent-assetmgr/api/v2/wallets`；国内站可能没有签到任务，这时返回「没有可签到的任务」而不是失败；`810000` 只冷却「账号 + 模型」 |
 
 Discovery 的「额度」在界面上是**三态**，不是数字：`ok` / `rate_limited` /
@@ -2414,8 +2414,14 @@ token 的寿命上游不回，无法当判据。
   并发请求会各领一次。
 - 积分只能来自 claim 结果（`pendingTotalAmount` 优先，否则
   `benefitAmount`）。**插件协议没有积分余额接口**，所以 `credits()` 返回的是
-  累计签到领取量，`remain` 为 `None`、`source` 为 `checkin`；一次都没领过时给
-  `credits_unsupported` 错误，而不是画一个假余额。
+  累计领取量：`remain` 为 `None`，`source` 为 `checkin`；本地还没有累计值时，
+  只读查一次活动列表，用「已到账活动合计」补上并落盘（`source: campaign`），
+  连已到账活动都没有时给 `credits_unsupported` 错误，而不是画一个假余额。
+- 「已到账活动合计」只统计 `CLAIMED` / `CONFIRMED` / `CONSUMED` 的
+  `USER_LOGIN` 与 `NEW_USER_REGISTER`，同一活动只算一次，学生认证与
+  `benefitUnit` 非 `CREDIT` 的活动不计入；`AUTO_GRANT`（新用户注册 300）虽然
+  不 claim / confirm，也按 `benefitAmount` 计入。活动列表只保留当前周期，所以
+  它与本地累计取**较大值**而不是相加，避免每次签到重复计入。
 - 签到失败只记签到结果，不计入推理错误、不冷却、不停用账号。
 
 ### 17.8 账号调度

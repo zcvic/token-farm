@@ -203,7 +203,12 @@
 #          （不得重复领取）；CONFIRMED / CONSUMED 直接「已领取」。
 #        · 只有 code == 0 才算成功。积分只能来自 claim 结果
 #          （pendingTotalAmount 优先，否则 benefitAmount）——上游没有余额接口，
-#          credits 给的是累计签到领取量，不是真实余额。
+#          credits 给的是累计领取量，不是真实余额。
+#        · 本地还没有累计值时（新导入、旧版本把失败记成了 0）：只读查一次
+#          delivery，把已到账（CLAIMED / CONFIRMED / CONSUMED）的 USER_LOGIN +
+#          NEW_USER_REGISTER 的 benefitAmount 补进来（AUTO_GRANT 的新用户分也
+#          计入，学生认证与非 CREDIT 单位不计），与本地累计取较大值而不是相加；
+#          仍然没有时给 credits_unsupported，不回 0。
 #        · 同一账号领取必须串行（幂等键按毫秒生成，并发会各领一次）。
 #        → client.fetch_campaigns / checkin、adapter.checkin / credits
 #

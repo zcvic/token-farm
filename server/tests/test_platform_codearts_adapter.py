@@ -182,6 +182,12 @@ class StoreTest(_DbCase):
             self.assertNotIn(secret, dumped)
         self.assertTrue(public['has_token'])
         self.assertTrue(public['has_refresh_token'])
+        # 账号列表的 `credits` 与积分接口同口径：只存过累计领取量时也要能读出来，
+        # 否则同一个人在两处会显示两个数（列表 0 / 快照 350）。
+        self.assertIsNone(public['credits'])
+        self.assertEqual(
+            store.public_account({**saved, 'creditsAwarded': 350})['credits'],
+            350)
         self.assertTrue(public['token_auto_refresh'])
         self.assertEqual(public['realm'], 'cn')
 
@@ -375,7 +381,10 @@ class CheckinTest(unittest.TestCase):
         by_id = {c['campaign_id']: c for c in out['campaigns']}
         self.assertNotIn(39, by_id, '学生认证活动不得自动领取')
         self.assertEqual(by_id[62]['message'], '已自动发放')
+        self.assertEqual(by_id[62]['credits'], 300.0)
         self.assertIn('领取成功 +50 积分', out['message'])
+        # 活动列表里已到账的只有新用户 300（每日签到此刻还是 ELIGIBLE）。
+        self.assertEqual(out['claimed_total'], 300.0)
 
     def test_campaign_is_matched_by_type_when_id_changes(self) -> None:
         campaigns = [self._campaign(999, 'USER_LOGIN', 'ELIGIBLE',
@@ -412,6 +421,27 @@ class CheckinTest(unittest.TestCase):
         self.assertTrue(out['ok'])
         self.assertEqual(out['credits'], 0.0)
         self.assertEqual(out['campaigns'][0]['message'], '已领取')
+        # 今天已经领过：列表里这条是已到账，累计值要能补上 50。
+        self.assertEqual(out['claimed_total'], 50.0)
+
+    def test_claimed_credits_only_counts_credited_selected_campaigns(self) -> None:
+        campaigns = [
+            # 已到账的每日签到：算 50。
+            self._campaign(34, 'USER_LOGIN', 'CONFIRMED', amount=50),
+            # 同一活动重复出现在列表里：只算一次。
+            self._campaign(34, 'USER_LOGIN', 'CONFIRMED', amount=50),
+            # AUTO_GRANT 的新用户积分已直接入账：算 300。
+            self._campaign(62, 'NEW_USER_REGISTER', 'CLAIMED', amount=300,
+                           trigger_mode='AUTO_GRANT'),
+            # ELIGIBLE / 未领取：不算。
+            self._campaign(35, 'USER_LOGIN', 'ELIGIBLE', amount=50,
+                           pending=50, claimable=True),
+            # 学生认证 / 非积分单位：不算。
+            self._campaign(39, 'STUDENT_CERTIFIED', 'CONFIRMED', amount=5000),
+            {**self._campaign(63, 'USER_LOGIN', 'CONFIRMED', amount=50),
+             'benefitUnit': 'TOKEN'},
+        ]
+        self.assertEqual(client.claimed_credits(campaigns), 350.0)
 
     def test_credit_requests_carry_plugin_headers(self) -> None:
         seen: dict[str, dict] = {}
@@ -931,6 +961,28 @@ class CodeArtsAdapterTest(_DbCase):
         self.assertEqual(out['earned_credit'], 30.0)
         self.assertEqual(store.read_account('ca_1')['creditsAwarded'], 30.0)
 
+    def test_checkin_keeps_observed_total_when_nothing_new_was_claimed(self) -> None:
+        self._seed()
+
+        async def fake_checkin(cred, **kwargs):
+            # 导入前已经在官方 IDE 领过签到：本地累计是 0，活动列表已到账 350。
+            return {'ok': True, 'credits': 0.0, 'message': '已领取',
+                    'claimed_total': 350.0,
+                    'campaigns': [{'campaign_id': 34, 'ok': True,
+                                   'credits': 0.0}]}
+
+        with mock.patch.object(client, 'checkin', new=fake_checkin), \
+                mock.patch.object(self.adapter, '_token_for',
+                                  new=mock.AsyncMock(
+                                      return_value=client.Credential(
+                                          'AK', 'SK', 'ST'))):
+            out = asyncio.run(self.adapter.checkin('ca_1'))
+        self.assertEqual(out['earned_credit'], 0.0)
+        self.assertEqual(out['credits'], 350.0)
+        raw = store.read_account('ca_1')
+        self.assertEqual(raw['creditsAwarded'], 350.0)
+        self.assertEqual(raw['credits'], 350.0)
+
     def test_credits_reports_checkin_total_not_a_fake_balance(self) -> None:
         self._seed(creditsAwarded=120.0)
         out = asyncio.run(self.adapter.credits('ca_1'))
@@ -938,10 +990,39 @@ class CodeArtsAdapterTest(_DbCase):
         self.assertIsNone(out['remain'])
         self.assertEqual(out['source'], 'checkin')
 
+    def test_credits_derives_from_already_claimed_campaigns(self) -> None:
+        self._seed()
+        campaigns = [
+            {'campaignId': 62, 'type': 'NEW_USER_REGISTER',
+             'status': 'CLAIMED', 'benefitAmount': 300,
+             'benefitUnit': 'CREDIT', 'extra': {'triggerMode': 'AUTO_GRANT'}},
+            {'campaignId': 34, 'type': 'USER_LOGIN', 'status': 'CONFIRMED',
+             'benefitAmount': 50, 'benefitUnit': 'CREDIT'},
+            {'campaignId': 39, 'type': 'STUDENT_CERTIFIED', 'status': 'CLAIMED',
+             'benefitAmount': 5000, 'benefitUnit': 'CREDIT'},
+        ]
+        with mock.patch.object(client, 'fetch_campaigns',
+                               new=mock.AsyncMock(return_value=campaigns)), \
+                mock.patch.object(self.adapter, '_token_for',
+                                  new=mock.AsyncMock(
+                                      return_value=client.Credential(
+                                          'AK', 'SK', 'ST'))):
+            out = asyncio.run(self.adapter.credits('ca_1'))
+        # 学生认证不该被算进来；每日签到 + 新用户 300 = 350。
+        self.assertEqual(out['credits'], 350.0)
+        self.assertEqual(out['source'], 'campaign')
+        self.assertEqual(store.read_account('ca_1')['creditsAwarded'], 350.0)
+
     def test_credits_without_checkin_is_an_honest_error(self) -> None:
         self._seed()
-        with self.assertRaises(PlatformError) as ctx:
-            asyncio.run(self.adapter.credits('ca_1'))
+        with mock.patch.object(client, 'fetch_campaigns',
+                               new=mock.AsyncMock(return_value=[])), \
+                mock.patch.object(self.adapter, '_token_for',
+                                  new=mock.AsyncMock(
+                                      return_value=client.Credential(
+                                          'AK', 'SK', 'ST'))):
+            with self.assertRaises(PlatformError) as ctx:
+                asyncio.run(self.adapter.credits('ca_1'))
         self.assertEqual(ctx.exception.code, 'credits_unsupported')
 
     def test_candidates_skip_disabled_checkin_only_and_cooling(self) -> None:

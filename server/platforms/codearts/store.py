@@ -425,7 +425,9 @@ def public_account(account: dict) -> dict:
             'reward': checkin.get('reward'),
             'campaigns': checkin.get('campaigns') or [],
         },
-        'credits': account.get('credits'),
+        'credits': (account.get('credits')
+                    if account.get('credits') is not None
+                    else account.get('creditsAwarded')),
         'credits_at': int(account.get('creditsAt') or 0),
         'models_count': int(account.get('modelsCount') or 0),
         'models_at': int(account.get('modelsAt') or 0),

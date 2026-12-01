@@ -33,7 +33,7 @@ __all__ = [
     'refresh', 'exchange_code', 'poll_ticket', 'normalize_token_response',
     'current_user', 'caller_identity', 'probe',
     'fetch_agent_models', 'fetch_builtin_models', 'fetch_benefit_models',
-    'claim_benefit', 'fetch_catalog', 'benefit_balance',
+    'claim_benefit', 'fetch_catalog', 'benefit_balance', 'claimed_credits',
     'build_chat_body', 'open_chat', 'iter_events', 'aggregate', 'checkin',
     'canonical_model', 'session_id_for', 'new_chat_id',
 ]
@@ -1321,6 +1321,50 @@ def _campaign_selected(campaign: dict, campaign_id: int) -> bool:
     return campaign_id in C.CREDIT_CAMPAIGNS
 
 
+# 已经入账的状态：CLAIMED 是 claim 成功待 confirm，CONFIRMED / CONSUMED 是
+# 上游确认到账。AUTO_GRANT（新用户注册）由上游直接发放，也落在 CLAIMED。
+_CREDITED_STATUS = ('CLAIMED', 'CONFIRMED', 'CONSUMED')
+
+
+def claimed_credits(campaigns: Iterable[dict]) -> float:
+    """活动列表里**已经领取 / 到账**的积分合计。
+
+    为什么需要它：插件协议没有余额接口，而「第一天就没领到」（比如导入前已经
+    在官方 IDE 领过签到、新用户 300 是 AUTO_GRANT 直接入账）会让本地的
+    `creditsAwarded` 一直是 0。这里按当前活动列表补一个可核对的数字：
+    只统计每日签到 / 新用户两类，只统计已到账状态，同一活动只算一次。
+
+    它不是账户余额（活动列表只保留当前周期），调用方必须如实标注
+    `source`，不能拿它冒充余额。
+    """
+    total = 0.0
+    seen: set[int] = set()
+    for campaign in campaigns:
+        if not isinstance(campaign, dict):
+            continue
+        try:
+            campaign_id = int(campaign.get('campaignId'))
+        except (TypeError, ValueError):
+            continue
+        if campaign_id in seen or not _campaign_selected(campaign,
+                                                         campaign_id):
+            continue
+        unit = str(campaign.get('benefitUnit') or '')
+        if unit and unit != 'CREDIT':
+            continue
+        status = str(campaign.get('status') or '').strip().upper()
+        if status not in _CREDITED_STATUS:
+            continue
+        amount = _num(campaign.get('pendingTotalAmount'))
+        if not amount:
+            amount = _num(campaign.get('benefitAmount'))
+        if not amount or amount <= 0:
+            continue
+        total += float(amount)
+        seen.add(campaign_id)
+    return total
+
+
 async def checkin(cred: Credential, *, proxy: str | None = None,
                   timeout: float = C.CREDITS_TIMEOUT) -> dict:
     """领取每日签到（`USER_LOGIN`）与新用户（`NEW_USER_REGISTER`）积分。
@@ -1373,6 +1417,10 @@ async def checkin(cred: Credential, *, proxy: str | None = None,
             continue
         if trigger_mode == 'AUTO_GRANT':
             # 新用户注册等自动发放活动：上游直接入账，没有 claim/confirm。
+            amount = _num(campaign.get('pendingTotalAmount'))
+            if not amount:
+                amount = _num(campaign.get('benefitAmount'))
+            result['credits'] = float(amount or 0)
             result['message'] = {
                 'CLAIMED': '已自动发放',
                 'CONFIRMED': '已到账',
@@ -1430,4 +1478,7 @@ async def checkin(cred: Credential, *, proxy: str | None = None,
         message = '; '.join(f'{item["title"]}: {item["message"]}'
                             for item in results)
     return {'ok': ok, 'credits': total, 'message': message,
-            'campaigns': results}
+            'campaigns': results,
+            # 活动列表里已经到账的合计（含本轮的 claim）。本地从来没有记录过
+            # 领取量时，适配器用它在不伪造余额的前提下给出一个可核对的数字。
+            'claimed_total': claimed_credits(campaigns)}

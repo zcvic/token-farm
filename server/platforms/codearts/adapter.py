@@ -449,21 +449,30 @@ class CodeArtsAdapter(PlatformAdapter):
             reward = float(result.get('credits') or 0.0)
             ok = bool(result.get('ok'))
             previous = store.read_account(uid) or {}
-            total = float(_num(previous.get('creditsAwarded')) or 0.0)
-            if reward > 0:
-                total += reward
+            previous_total = _num(previous.get('creditsAwarded'))
+            # 本地累计 + 本轮领取；再和「活动列表里已到账的合计」取较大值：
+            # 导入前就已经在官方 IDE 领过签到的账号，本轮 reward 是 0，只靠
+            # 本地累计会永远显示 0。活动列表只保留当前周期，所以只能取较大值，
+            # 不能相加（否则每次签到都会把同一个活动重复计入）。
+            observed = float(result.get('claimed_total') or 0.0)
+            total = max(float(previous_total or 0.0) + reward, observed)
+            patch: dict[str, Any] = {
+                'checkin': {
+                    'last_at': int(time.time()),
+                    'last_result': 'ok' if ok else 'error',
+                    'reward': reward,
+                    'campaigns': result.get('campaigns') or [],
+                },
+                'loginState': '正常',
+            }
+            if total > 0 or previous_total is not None:
+                patch['creditsAwarded'] = total
+                # 账号列表里的 `credits` 字段与快照同口径，避免同一个人在两处
+                # 显示不同的数字（public_account 只读这个字段）。
+                patch['credits'] = total
+                patch['creditsAt'] = int(time.time())
             try:
-                store.patch_account(uid, {
-                    'checkin': {
-                        'last_at': int(time.time()),
-                        'last_result': 'ok' if ok else 'error',
-                        'reward': reward,
-                        'campaigns': result.get('campaigns') or [],
-                    },
-                    'creditsAwarded': total,
-                    'creditsAt': int(time.time()),
-                    'loginState': '正常',
-                })
+                store.patch_account(uid, patch)
             except (FileNotFoundError, ValueError, OSError):
                 pass
             self._credits.pop(uid, None)
@@ -484,8 +493,9 @@ class CodeArtsAdapter(PlatformAdapter):
     async def usage(self, account_id: str) -> dict:
         """额度 / 用量快照。
 
-        上游**没有**积分余额接口：这里给出的是「签到累计领取量」+ 只读的活动
-        列表，绝不编一个看起来像余额的数字。
+        上游**没有**积分余额接口：这里给出的是「累计领取量」（本地累计与活动
+        列表已到账合计取较大值）+ 只读的活动列表，绝不编一个看起来像余额的
+        数字。
         """
         account = self._require(account_id)
         uid = str(account.get('uid') or '')
@@ -506,7 +516,9 @@ class CodeArtsAdapter(PlatformAdapter):
             out['errors'].append({'endpoint': 'v1/ops/delivery',
                                   'code': exc.code, 'message': exc.message})
             return out
-        awarded = float(_num(account.get('creditsAwarded')) or 0.0)
+        local = float(_num(account.get('creditsAwarded')) or 0.0)
+        observed = client.claimed_credits(campaigns)
+        awarded = max(local, observed)
         out['session_usage'] = {
             'total': awarded,
             'used': None,
@@ -520,9 +532,10 @@ class CodeArtsAdapter(PlatformAdapter):
     async def credits(self, account_id: str) -> dict:
         """积分快照（默认 60 秒缓存）。
 
-        上游没有余额接口，所以给的是**累计签到领取量**（`source: checkin`），
-        并明确 `remain` 未知。一次都没领过时如实报错，而不是回 0——0 会被
-        读成「积分用完了」。
+        上游没有余额接口，所以给的是**累计领取量**（`source: checkin`），并明确
+        `remain` 未知。本地还没有可信累计值时（新导入、旧版本把失败也记成了 0），
+        只读查一次活动列表，用「已到账活动合计」补一个可核对的数字并落盘；
+        连已到账活动都没有时如实报错，而不是回 0——0 会被读成「积分用完了」。
         """
         account = self._require(account_id)
         uid = str(account.get('uid') or '')
@@ -535,10 +548,43 @@ class CodeArtsAdapter(PlatformAdapter):
             checkin = account.get('checkin')
             if isinstance(checkin, dict):
                 awarded = _num(checkin.get('reward'))
-        if awarded is None:
-            raise PlatformError(
-                'CodeArts 没有积分余额接口；先跑一次签到，才能给出累计领取量',
-                status=400, code='credits_unsupported')
+        source = 'checkin'
+        if awarded is None or awarded <= 0:
+            # 停用 / 凭据不全的账号不在这里触发上游查询：积分列表是全量遍历的，
+            # 每张卡片都去换一次一次性 refresh token 只会放大掉线窗口。
+            if store.is_disabled(account) \
+                    or not store.has_credentials(account):
+                raise PlatformError(
+                    'CodeArts 没有积分余额接口；账号当前不可用，暂时无法给出'
+                    '累计领取量', status=400,
+                    code='credits_unsupported')
+            proxy = self._proxy_for(account)
+            try:
+                cred = await self._token_for(account, proxy=proxy)
+                campaigns = await client.fetch_campaigns(
+                    cred, proxy=proxy,
+                    timeout=self._timeout('credits_timeout', C.CREDITS_TIMEOUT))
+            except PlatformError as exc:
+                raise PlatformError(
+                    'CodeArts 没有积分余额接口；签到还没成功过，暂时无法给出'
+                    '累计领取量', status=400,
+                    code='credits_unsupported') from exc
+            derived = client.claimed_credits(campaigns)
+            if derived <= 0:
+                raise PlatformError(
+                    'CodeArts 没有积分余额接口；当前活动里还没有已到账的积分',
+                    status=400, code='credits_unsupported')
+            awarded = derived
+            source = 'campaign'
+            # 落盘后下一次（包括仪表盘快照）就不用再打一次活动列表。
+            try:
+                store.patch_account(uid, {
+                    'creditsAwarded': awarded,
+                    'credits': awarded,
+                    'creditsAt': int(time.time()),
+                })
+            except (FileNotFoundError, ValueError, OSError):
+                pass
 
         out = {
             'uid': uid,
@@ -550,8 +596,8 @@ class CodeArtsAdapter(PlatformAdapter):
             'unit': 'credits',
             'expires': [],
             'next_expire_at': None,
-            'source': 'checkin',
-            'note': '累计签到领取量，不是账户余额（上游未提供余额接口）',
+            'source': source,
+            'note': '累计签到领取量（含已到账活动），不是账户余额（上游未提供余额接口）',
         }
         self._credits[uid] = (
             time.time() + runtime_settings.credits_ttl(self.name), out)
