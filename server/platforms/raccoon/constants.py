@@ -76,13 +76,23 @@ DEFAULT_CONTEXT_WINDOW = 128_000
 # 上游没有目录时（新部署、目录接口失败）的兜底模型。
 DEFAULT_MODEL = 'sn-sensenova-6-8-flash-lite'
 
-# 语义上等于「额度耗尽 / 账号被风控」的业务码。
-RATE_LIMIT_CODES = {200108}
+# 账号级风控：HTTP 429 + `"type":"rate_limit_error"`，但**不是模型限流**。
+# 换号、换模型、重试都无效，只能等上游自行解除；继续重试只会加深封禁。
+#   · 200108「系统检测到当前账号存在异常调用，模型调用功能已暂时受限」
+#   · 200109「检测到异常调用或非官方客户端访问，账号已临时限制使用」
+# 时长依据（Coding2API `dbb3b728e7`，2026-11-30，n=36）：200108 一簇 ≤60min、
+# 主体 4~12h、中位 388min、最长 870min，无一超过 24h → 12h 起步；
+# 200109 上游只说「几小时后自动解除」，取保守下沿 4h。
+# zhlcba/dsh-raccoon-connect 0.2.6 独立得出同一结论：200108 必须归为不可重试
+# 的账号级错误，不能按状态码 429 当模型限流。
+RISK_CONTROL_CODES = {200108, 200109}
+RISK_CONTROL_COOLDOWN = 12 * 60 * 60
+RISK_CONTROL_COOLDOWN_UNOFFICIAL = 4 * 60 * 60
+# 兼容旧名字：此前只有 200108 一个码。
+RATE_LIMIT_CODES = RISK_CONTROL_CODES
+
 AUTH_CODES = {200003}
 LOGIN_EXPIRED_CODES = {200035, 200822}
-
-# 200108 是账号级风控，不是普通限流：恢复中位约 25 分钟。
-RISK_CONTROL_COOLDOWN = 25 * 60
 
 # ── 模型目录（离线兜底）────────────────────────────────────
 # 2026-09 真机可见模型；新部署在第一次成功拉目录后会被线上目录覆盖。

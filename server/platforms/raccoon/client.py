@@ -50,8 +50,13 @@ def _headers(account: dict, token: str, *, desktop: bool = False,
     """官方网页 / 桌面客户端共用的一套头。
 
     只补必要的几项：`Authorization`、浏览器 UA、`X-Org-Code`（个人版空串）与
-    `X-Raccoon-Language`。桌面端接口再补 `X-Client-*`，普通对话不带——
-    多带客户端指纹只会增加风控面。
+    `X-Raccoon-Language`。`desktop=True` 再补 `X-Client-*`：桌面端接口与
+    **模型调用**都要带，且必须和绑定设备时用的是同一个设备号。
+
+    聊天早期以为「多带客户端指纹只会增加风控面」，实测是反的：设备绑定成功
+    后上游按设备认会话，聊天却不声明自己属于那台设备，就成了「已绑定设备 +
+    一个不带设备标识的陌生会话在调模型」——正是 200108 / 200109 要抓的形态。
+    （Coding2API `dbb3b728e7`，2026-11-30 实测；dsh-raccoon-connect 0.2.6 同结论）
     """
     out = {
         'Authorization': f'Bearer {token}',
@@ -64,6 +69,7 @@ def _headers(account: dict, token: str, *, desktop: bool = False,
     if desktop:
         from . import store  # noqa: PLC0415 —— 只读设备号派生
         out.update({
+            'Accept-Language': 'zh-CN,zh;q=0.9',
             'X-Client-Platform': C.CLIENT_PLATFORM,
             'X-Client-Version': C.CLIENT_VERSION,
             'X-Client-Device-ID': store.device_id_for(account),
@@ -82,15 +88,26 @@ def _json(response: httpx.Response) -> object:
 
 
 def _code_of(payload: object) -> int | None:
+    """取业务码：顶层 `code`，其次是 `error.code`。
+
+    上游真实的账号级风控响应把码嵌在 `error` 里，顶层的 `code` 是字符串
+    `"soft_rate"`（如 `{"error":{"code":200108,...},"code":"soft_rate"}`）。
+    只读顶层会把它当成普通 429，按几十秒冷却反复重试，反而加深封禁。
+    """
     if not isinstance(payload, dict):
         return None
-    raw = payload.get('code')
-    if raw in (None, ''):
-        return None
-    try:
-        return int(raw)
-    except (TypeError, ValueError):
-        return None
+    candidates = [payload.get('code')]
+    error = payload.get('error')
+    if isinstance(error, dict):
+        candidates.append(error.get('code'))
+    for raw in candidates:
+        if raw in (None, ''):
+            continue
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            continue
+    return None
 
 
 def _message_of(payload: object) -> str:
@@ -124,7 +141,8 @@ def classify(status: int, payload: object,
     """上游失败 → 带 HTTP 语义的 `PlatformError`；成功返回 None。
 
     只有明确的鉴权失败才报 401（否则账号会被误标失效并从池里摘掉）；
-    风控 200108 映射成 429 并给足冷却；其余 4xx 按参数错误。
+    账号级风控 200108 / 200109 映射成 429 并按实测时长给足冷却（换模型、
+    重试都没用）；其余 4xx 按参数错误。
     """
     code = _code_of(payload)
     message = _message_of(payload) or fallback
@@ -134,10 +152,11 @@ def classify(status: int, payload: object,
     if code in C.LOGIN_EXPIRED_CODES:
         return PlatformError(message, status=401, code='login_expired',
                              payload=payload)
-    if code in C.RATE_LIMIT_CODES:
+    if code in C.RISK_CONTROL_CODES:
+        seconds = (C.RISK_CONTROL_COOLDOWN_UNOFFICIAL
+                   if code == 200109 else C.RISK_CONTROL_COOLDOWN)
         return PlatformError(message, status=429, code='rate_limited',
-                             retry_after=C.RISK_CONTROL_COOLDOWN,
-                             payload=payload)
+                             retry_after=seconds, payload=payload)
     if status == 429:
         return PlatformError(message, status=429, code='rate_limited',
                              payload=payload)
@@ -502,7 +521,11 @@ def chat_body(body: dict) -> dict:
 
 
 def _chat_headers(account: dict, token: str, stream: bool) -> dict[str, str]:
-    return _headers(account, token,
+    """模型调用头：带设备头族（与桌面端领取接口同一套值）。
+
+    设备号必须与绑定 / 心跳一致，否则上游当「另一台设备」，绑定失效即风控。
+    """
+    return _headers(account, token, desktop=True,
                     accept='text/event-stream' if stream else 'application/json')
 
 
@@ -717,14 +740,18 @@ def sse_to_completion(chunks: list[object], model: str) -> dict:
 
 
 def is_risk_control(exc: PlatformError) -> bool:
-    """是否是账号级风控（200108 / 被标记异常流量）。"""
+    """是否是账号级风控（200108 / 200109）。
+
+    码走 `_code_of`（顶层或 `error.code`），文案只认上游那两句原文——不做
+    「异常调用」这类宽匹配，用户回显里出现同样的词时会把普通错误误判成封号。
+    """
     if exc.status != 429:
         return False
     payload = exc.payload
-    if isinstance(payload, dict) and _code_of(payload) in C.RATE_LIMIT_CODES:
+    if isinstance(payload, dict) and _code_of(payload) in C.RISK_CONTROL_CODES:
         return True
     text = str(exc.message or '')
-    return '200108' in text or 'abnormal' in text.lower()
+    return '存在异常调用' in text or '非官方客户端' in text
 
 
 def is_stream_unavailable(exc: PlatformError) -> bool:

@@ -826,7 +826,8 @@ class RaccoonAdapter(PlatformAdapter):
         if exc.status == 402:
             seconds = CREDITS_COOLDOWN_SECONDS
         elif exc.status == 429:
-            # 200108 是账号级风控，恢复中位约 25 分钟；普通 429 才按设置。
+            # 账号级风控（200108 / 200109）已在 client.classify 里按实测时长
+            # 填好 retry_after（12h / 4h）；普通 429 才按设置。
             seconds = exc.retry_after or runtime_settings.cooldown_429(self.name) \
                 or 60
         elif exc.status >= 500:
@@ -980,8 +981,9 @@ class RaccoonAdapter(PlatformAdapter):
             if exc.status in (401, 402, 403):
                 raise
             if exc.status == 429 and client.is_risk_control(exc):
-                # 账号级风控：v1 非流式通常仍可用，试一次；不行再上抛。
-                pass
+                # 账号级风控不是模型问题：v1 同账号一样会被拒，换接口只会
+                # 再撞一次、加深封禁。交给上层冷却并换号。
+                raise
             return await client.chat(account, access, body, base=C.LLM_V1,
                                      proxy=proxy, timeout=timeout)
 
@@ -1010,6 +1012,9 @@ class RaccoonAdapter(PlatformAdapter):
                 idle_timeout=float(runtime['idle_timeout']))
         except PlatformError as exc:
             if exc.status in (401, 402, 403):
+                raise
+            if exc.status == 429 and client.is_risk_control(exc):
+                # 账号级风控：换 v1 也救不了同一个账号，直接上抛冷却换号。
                 raise
             completion = await client.chat(
                 account, access, {**payload, 'stream': False}, base=C.LLM_V1,

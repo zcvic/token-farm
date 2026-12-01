@@ -167,6 +167,37 @@ class RaccoonProtocolTest(unittest.TestCase):
         self.assertEqual(error.retry_after, C.RISK_CONTROL_COOLDOWN)
         self.assertTrue(client.is_risk_control(error))
 
+    def test_classify_risk_control_reads_nested_error_code(self) -> None:
+        """真实响应把业务码嵌在 error 里，顶层 code 是字符串 soft_rate。"""
+        payload = {'error': {'code': 200108,
+                             'message': '系统检测到当前账号存在异常调用'},
+                   'code': 'soft_rate', 'type': 'soft_rate'}
+        error = client.classify(429, payload)
+        self.assertIsNotNone(error)
+        assert error is not None
+        self.assertEqual(error.status, 429)
+        self.assertEqual(error.retry_after, C.RISK_CONTROL_COOLDOWN)
+        self.assertTrue(client.is_risk_control(error))
+
+    def test_classify_200109_uses_unofficial_client_cooldown(self) -> None:
+        error = client.classify(429, {
+            'error': {'code': 200109, 'message': '非官方客户端访问'},
+            'code': 'soft_rate'})
+        self.assertIsNotNone(error)
+        assert error is not None
+        self.assertEqual(error.status, 429)
+        self.assertEqual(error.retry_after,
+                         C.RISK_CONTROL_COOLDOWN_UNOFFICIAL)
+        self.assertTrue(client.is_risk_control(error))
+
+    def test_plain_429_is_not_risk_control(self) -> None:
+        error = client.classify(429, {'error': {'code': 200429,
+                                                'message': 'too many'}})
+        self.assertIsNotNone(error)
+        assert error is not None
+        self.assertIsNone(error.retry_after)
+        self.assertFalse(client.is_risk_control(error))
+
     def test_classify_200_error_envelope_is_upstream_error(self) -> None:
         """HTTP 200 也可能是错误信封（没有顶层 code，只有 error）。"""
         error = client.classify(200, {'error': {'message': 'content blocked'}})
@@ -284,6 +315,27 @@ class RaccoonProtocolTest(unittest.TestCase):
         self.assertEqual(seen['headers']['X-Client-Device-ID'], 'dev-1')
         self.assertEqual(seen['headers']['X-Client-Version'],
                          C.CLIENT_VERSION)
+
+    def test_chat_carries_bound_device_headers(self) -> None:
+        """模型调用必须声明设备：缺了就是「未绑定设备的陌生会话」，判风控。"""
+        seen: list[dict] = []
+
+        async def fake_request(method, url, **kwargs):
+            seen.append(kwargs.get('headers') or {})
+            return httpx.Response(200, json={
+                'choices': [{'message': {'role': 'assistant',
+                                         'content': 'ok'}}],
+            })
+
+        with mock.patch.object(client, '_request', new=fake_request):
+            asyncio.run(client.chat(
+                {'uid': 'rc_1', 'deviceId': 'dev-chat'}, 'tok',
+                {'messages': []}, base=C.LLM_V2))
+        headers = seen[0]
+        self.assertEqual(headers['X-Client-Device-ID'], 'dev-chat')
+        self.assertEqual(headers['X-Client-Platform'], C.CLIENT_PLATFORM)
+        self.assertEqual(headers['X-Client-Version'], C.CLIENT_VERSION)
+        self.assertEqual(headers['Accept-Language'], 'zh-CN,zh;q=0.9')
 
     def test_claim_daily_grant_falls_back_to_setting_info(self) -> None:
         urls: list[str] = []
@@ -691,8 +743,8 @@ class RaccoonAdapterTest(unittest.TestCase):
         async def fake_chat(account, access, body, *, base, **kwargs):
             calls.append(base)
             if base == C.LLM_V2:
-                raise PlatformError('risk', status=429, code='rate_limited',
-                                    payload={'code': 200108})
+                raise PlatformError('upstream boom', status=502,
+                                    code='upstream_error')
             return {'id': 'chatcmpl-1', 'created': 1,
                     'model': 'sn-glm-5-3',
                     'choices': [{'index': 0, 'finish_reason': 'stop',
@@ -837,7 +889,7 @@ class RaccoonAdapterTest(unittest.TestCase):
         self.assertEqual(calls[0].get('kind'), 'income')
 
     # ── 冷却 ──────────────────────────────────────────────
-    def test_risk_control_cools_for_25_minutes_and_drops_from_selection(
+    def test_risk_control_cools_for_long_cooldown_and_drops_from_selection(
             self) -> None:
         self._seed()
         exc = client.classify(429, {'code': 200108, 'message': 'abnormal'})
@@ -847,6 +899,23 @@ class RaccoonAdapterTest(unittest.TestCase):
         self.assertGreater(remaining, C.RISK_CONTROL_COOLDOWN - 10)
         # 风控号立刻从选号池里消失，不会下一个请求又撞上去。
         self.assertEqual(self.adapter._candidates(), [])
+
+    def test_risk_control_does_not_retry_v1_on_same_account(self) -> None:
+        """账号级风控换模型/换接口都没用，不能在同账号上再撞一次。"""
+        bases: list[str] = []
+
+        async def fake_chat(account, access, body, *, base, proxy, timeout):
+            bases.append(base)
+            raise client.classify(429, {
+                'error': {'code': 200109, 'message': '非官方客户端访问'},
+                'code': 'soft_rate'})
+
+        with mock.patch.object(client, 'chat', new=fake_chat):
+            with self.assertRaises(PlatformError):
+                asyncio.run(self.adapter._complete(
+                    {}, 'tok', {'model': 'sn-glm-5-3'},
+                    proxy=None, timeout=10))
+        self.assertEqual(bases, [C.LLM_V2])
 
     def test_credits_exhausted_cools_for_ten_minutes(self) -> None:
         self._seed()
