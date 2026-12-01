@@ -17,7 +17,14 @@
  */
 
 import {Fragment, useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {ChevronRight, Download, RefreshCw, RotateCcw, ScrollText} from 'lucide-react';
+import {
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  RefreshCw,
+  RotateCcw,
+  ScrollText,
+} from 'lucide-react';
 
 import {
   Dialog,
@@ -60,8 +67,8 @@ import {useT} from '@/lib/i18n/provider';
 import {notify} from '@/lib/toast';
 import type {ApiKey, ComboLogQuery, ComboLogsResponse, RequestLog} from '@/lib/types';
 
-/** 一次最多展示多少条。汇总由后端按整段时间算，不受这个上限影响。 */
-const LOG_LIMIT = 100;
+/** 每页条数。汇总与导出由后端按整段时间算，不受分页影响。 */
+const PAGE_SIZE = 20;
 
 /** 默认时间范围（天）。「重置筛选」要把天数改回这个值。 */
 const DEFAULT_DAYS = '7';
@@ -83,6 +90,7 @@ export function ComboLogsDialog({
   /** 成员下拉的候选：后端的 `members`，与当前筛选无关，切筛选时不会消失。 */
   const [members, setMembers] = useState<string[]>([]);
   const [keys, setKeys] = useState<ApiKey[]>([]);
+  const [page, setPage] = useState(1);
   const [data, setData] = useState<ComboLogsResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [exporting, setExporting] = useState(false);
@@ -97,6 +105,16 @@ export function ComboLogsDialog({
     if (status !== 'all') setStatus('all');
     if (keyId !== 'all') setKeyId('all');
     if (members.length) setMembers([]);
+    // 另一个组合的条数不同，停在第 N 页可能直接落到空白页。
+    if (page !== 1) setPage(1);
+  }
+
+  // 每次打开都从最新一页看起：关掉弹窗时可能已经翻到第 5 页，期间日志被清理过
+  // 的话，再打开会是一张空白表格 + 「第 5 / 1 页」这种自相矛盾的页码。
+  const wasOpen = useRef(open);
+  if (wasOpen.current !== open) {
+    wasOpen.current = open;
+    if (open && page !== 1) setPage(1);
   }
 
   /**
@@ -118,7 +136,7 @@ export function ComboLogsDialog({
     // 汇总却还是上一次的，短暂显示一组不属于当前组合的数字。
     setData(null);
     try {
-      const out = await logApi.comboLogs(name, {...query, limit: LOG_LIMIT});
+      const out = await logApi.comboLogs(name, {...query, page, limit: PAGE_SIZE});
       setData(out);
       // 成员下拉始终按「这个组合 + 时间范围」给，不随成员 / 状态 / 密钥筛选收窄。
       setMembers(out.members ?? []);
@@ -129,7 +147,7 @@ export function ComboLogsDialog({
     } finally {
       setLoading(false);
     }
-  }, [name, query]);
+  }, [name, query, page]);
 
   // 密钥下拉只喂筛选，跟翻页 / 时间范围无关：开关弹窗时取一次即可。
   useEffect(() => {
@@ -155,10 +173,11 @@ export function ComboLogsDialog({
     setMember('all');
     setStatus('all');
     setKeyId('all');
+    setPage(1);
   }
 
   /**
-   * 导出当前时间范围的**全部**记录（不受列表 100 条限制）。
+   * 导出当前时间范围的**全部**记录（不受弹窗分页限制）。
    *
    * 后端有行数上限，超出时只给最近的一段并用响应头说明；这里必须把
    * 「没导全」如实说出来，否则用户会拿一份不完整的数据做统计。
@@ -196,10 +215,13 @@ export function ComboLogsDialog({
     ? members
     : [member, ...members];
   const hasQueryFilter = member !== 'all' || status !== 'all' || keyId !== 'all';
+  // 总页数按筛选后的总条数算，不是当前页的条数；没有记录时也显示 1 / 1。
+  const pages = Math.max(1, Math.ceil((data?.total ?? 0) / PAGE_SIZE));
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-[1180px]" showCloseButton>
+      {/* 13 列 + 分页：默认 512px 与 1180px 都放不下，宽度按视口放开到 1440px。 */}
+      <DialogContent className="max-w-[1440px]" showCloseButton>
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <ScrollText className="h-4 w-4 text-muted-foreground" />
@@ -210,11 +232,11 @@ export function ComboLogsDialog({
           </DialogDescription>
         </DialogHeader>
 
-        <DialogBody className="max-h-[min(680px,calc(100dvh-12rem))]">
+        <DialogBody className="max-h-[min(840px,calc(100dvh-9rem))]">
           <div className="space-y-3 px-6 pb-4">
             <div className="space-y-2">
               <div className="flex flex-wrap items-end gap-2">
-                <Select value={days} onValueChange={setDays}>
+                <Select value={days} onValueChange={(v) => { setDays(v); setPage(1); }}>
                   <SelectTrigger
                     size="sm"
                     className="w-[130px] bg-background"
@@ -229,7 +251,7 @@ export function ComboLogsDialog({
                   </SelectContent>
                 </Select>
                 {/* 成员筛选：组合最常见的排查就是「这几个失败都落在谁身上」。 */}
-                <Select value={member} onValueChange={setMember}>
+                <Select value={member} onValueChange={(v) => { setMember(v); setPage(1); }}>
                   <SelectTrigger
                     size="sm"
                     className="w-[170px] bg-background"
@@ -244,7 +266,7 @@ export function ComboLogsDialog({
                     ))}
                   </SelectContent>
                 </Select>
-                <Select value={status} onValueChange={setStatus}>
+                <Select value={status} onValueChange={(v) => { setStatus(v); setPage(1); }}>
                   <SelectTrigger
                     size="sm"
                     className="w-[120px] bg-background"
@@ -258,7 +280,7 @@ export function ComboLogsDialog({
                     <SelectItem value="error">{t('common.failure')}</SelectItem>
                   </SelectContent>
                 </Select>
-                <Select value={keyId} onValueChange={setKeyId}>
+                <Select value={keyId} onValueChange={(v) => { setKeyId(v); setPage(1); }}>
                   <SelectTrigger
                     size="sm"
                     className="w-[160px] bg-background"
@@ -410,10 +432,36 @@ export function ComboLogsDialog({
               </div>
             )}
 
-            {!loading && !error && data && data.total > items.length && (
-              <p className="text-[11px] text-muted-foreground">
-                {t('combos.logTruncated', {shown: fmtNumber(items.length), total: fmtNumber(data.total)})}
-              </p>
+            {!loading && !error && data && data.total > 0 && (
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-[11px] text-muted-foreground">
+                  {t('combos.logPageInfo', {
+                    total: fmtNumber(data.total), page, pages,
+                  })}
+                </div>
+                <div className="flex gap-1">
+                  <Button
+                    variant="outline"
+                    size="icon"
+                    className="h-7 w-7 rounded-md"
+                    aria-label={t('common.previousPage')}
+                    disabled={page <= 1 || loading}
+                    onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  >
+                    <ChevronLeft className="h-3.5 w-3.5" />
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="icon"
+                    className="h-7 w-7 rounded-md"
+                    aria-label={t('common.nextPage')}
+                    disabled={page >= pages || loading}
+                    onClick={() => setPage((p) => Math.min(pages, p + 1))}
+                  >
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  </Button>
+                </div>
+              </div>
             )}
           </div>
         </DialogBody>

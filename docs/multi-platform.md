@@ -1652,12 +1652,13 @@ Trae 事件 → OpenAI chunk：
   `platform` 列为空串、`realm` 由 `global:` 前缀判定，与直连一致。
 - **请求日志**：组合卡片上的「请求日志」走 `GET /api/logs/combo/<name>`，按
   `request_logs.model = 'combo/<name>'` **等值**筛选（日志页的模型筛是 LIKE，
-  会把 `combo/fast` 与 `combo/fast2` 混在一起）。返回最近 N 条明细 +
-  整段时间范围的汇总（请求数、成功率、成功请求平均耗时、token、积分）。
-  汇总不受 `limit` 影响；平均耗时只统计成功请求，避免 429 / 5xx 的毫秒级
-  失败把均值拉低。明细里的「实际成员」取 `mapped_model`，版本取该行的 `realm`。
+  会把 `combo/fast` 与 `combo/fast2` 混在一起）。明细按 `page`（从 1 开始）
+  与 `limit`（每页条数，上限 200）分页，并附带整段时间范围的汇总（请求数、
+  成功率、成功请求平均耗时、token、积分）。汇总不受分页影响；平均耗时只统计
+  成功请求，避免 429 / 5xx 的毫秒级失败把均值拉低。明细里的「实际成员」取
+  `mapped_model`，版本取该行的 `realm`。
   「导出 CSV」走 `GET /api/logs/combo/<name>/export`：同一时间范围、同样的
-  等值筛选，但**不受弹窗 100 条限制**；列里带首字延迟、生成耗时与输出速率
+  等值筛选，但**不受弹窗分页限制**；列里带首字延迟、生成耗时与输出速率
   （与统计页同一公式 `latency − first_token`），便于按成员 / 时间透视比较快慢。
   行数上限为 20000，超出时只给最近的一段，并用 `X-Export-Truncated` /
   `X-Export-Rows` / `X-Export-Total` 响应头告知，前端据此提示缩小时间范围。

@@ -808,8 +808,11 @@ export interface ComboLogSummary {
 export interface ComboLogsResponse {
   /** 实际查询的组合名（`combo/<name>`） */
   model: string;
+  /** 符合筛选条件的总条数（不是当前页条数） */
   total: number;
-  /** 最近 N 条，按时间倒序 */
+  /** 实际返回的页码（后端钳制后的值） */
+  page: number;
+  /** 当前页的 N 条，按时间倒序 */
   items: RequestLog[];
   /** 筛选下拉的候选成员：这个组合在时间范围内落过的成员（不受其余筛选影响） */
   members: string[];
@@ -819,6 +822,9 @@ export interface ComboLogsResponse {
 /** 组合日志的查询参数；列表、导出与「成员下拉」共用同一套口径。 */
 export interface ComboLogQuery {
   days?: number;
+  /** 页码，从 1 开始；列表翻页用，导出不需要 */
+  page?: number;
+  /** 每页条数；导出忽略此参数（导出按整个时间范围给） */
   limit?: number;
   /** 实际成员（`mapped_model`）精确匹配；'all' / 空 = 全部 */
   member?: string;

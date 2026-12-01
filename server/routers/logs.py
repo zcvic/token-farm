@@ -278,6 +278,7 @@ def list_logs(
 def combo_logs(
     name: str,
     days: int = 7,
+    page: int = 1,
     limit: int = 50,
     member: str | None = None,
     status: str | None = None,
@@ -294,8 +295,12 @@ def combo_logs(
     筛选条件与列表一致，否则「状态 = 失败」时右边还写着 90% 成功率，两边对不上。
     平均耗时只取成功请求——429 / 上游 5xx 往往几毫秒就返回，混进去会把均值
     拉低，看起来比实际更快。
+
+    分页与日志页同一口径：`page` 从 1 开始，`limit` 是每页条数；两者都要钳制，
+    否则超大整数会在 SQLite 绑定期溢出抛 500，`limit` 无上限还能一次拉走整张表。
     """
     combination = _combo_model(name)
+    page = max(1, min(int(page), 100_000))
     limit = max(1, min(int(limit), 200))
     clause, args = _combo_where(name, days, member, status, key_id)
 
@@ -315,12 +320,13 @@ def combo_logs(
     rows = db.query(
         f'SELECT l.*, k.name AS key_name FROM request_logs l '
         f'LEFT JOIN api_keys k ON k.id = l.key_id {clause} '
-        f'ORDER BY l.id DESC LIMIT ?',
-        (*args, limit),
+        f'ORDER BY l.id DESC LIMIT ? OFFSET ?',
+        (*args, limit, (page - 1) * limit),
     )
     return {
         'model': combination,
         'total': total,
+        'page': page,
         'items': [_log_item(r) for r in rows],
         # 成员下拉的选项：按这个组合的时间范围给，不受其它筛选项影响。
         'members': _combo_members(name, days),
@@ -350,7 +356,7 @@ def export_combo_logs(
 
     与弹窗列表的区别只有两点，都是导出该有的语义：
 
-      · **不受列表条数限制**：弹窗一次只显示 100 条，导出要按整个时间范围给，
+      · **不受列表分页限制**：弹窗一次只显示一页，导出要按整个时间范围给，
         否则「导出」只是把屏幕上的几行复制出去；
       · **带上生成耗时与输出速率**：同一套公式（`latency − first_token`）与
         统计页一致，排查「组合为什么比直连慢」时可以直接按成员 / 时间透视。

@@ -2923,6 +2923,7 @@
     "logDesc": "依 combo/{name} 精確篩選的最近呼叫；彙總依所選時間範圍與篩選條件計算。",
     "logEmpty": "這段時間還沒有這個組合的請求",
     "logEmptyFiltered": "沒有符合目前篩選的請求",
+    "logPageInfo": "共 {total} 筆 · 第 {page}/{pages} 頁",
     "logRequests": "請求數",
     "logSuccessRate": "成功率",
     "logAvgLatency": "平均耗時",

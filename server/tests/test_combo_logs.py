@@ -78,9 +78,10 @@ class ComboLogsTest(unittest.TestCase):
                   ts=self.now - 10 * 86400)
 
     def _call(self, name: str = 'fast', days: int = 7, limit: int = 50,
-              **filters: object) -> dict:
+              page: int = 1, **filters: object) -> dict:
         return logs_router.combo_logs(
-            name, days=days, limit=limit, user={'username': 'admin'}, **filters)
+            name, days=days, page=page, limit=limit,
+            user={'username': 'admin'}, **filters)
 
     def test_exact_match_excludes_similar_names_and_direct_calls(self) -> None:
         self._seed()
@@ -112,6 +113,29 @@ class ComboLogsTest(unittest.TestCase):
         self.assertEqual(len(out['items']), 1)
         self.assertEqual(out['summary']['total'], 3,
                          '汇总不能只算返回的那一屏')
+
+    def test_pagination_walks_backwards_without_overlap(self) -> None:
+        """翻页按 id 倒序切片：两页不重不漏，汇总始终覆盖全部记录。"""
+        self._seed()
+        first = self._call(limit=2)
+        second = self._call(limit=2, page=2)
+        self.assertEqual(first['page'], 1)
+        self.assertEqual(second['page'], 2)
+        self.assertEqual(len(first['items']), 2)
+        self.assertEqual(len(second['items']), 1)
+        ids = [i['id'] for i in first['items'] + second['items']]
+        self.assertEqual(len(ids), len(set(ids)), '两页不能有重复行')
+        self.assertEqual(ids, sorted(ids, reverse=True), '仍然按时间倒序')
+        self.assertEqual(second['summary']['total'], 3,
+                         '翻页不影响汇总口径')
+
+    def test_pagination_clamps_invalid_page(self) -> None:
+        """页码 / 每页条数都要钳制：0 与超大值不能变成负 OFFSET 或整表导出。"""
+        self._seed()
+        self.assertEqual(len(self._call(limit=2, page=0)['items']), 2)
+        self.assertEqual(self._call(limit=2, page=10_000)['items'], [])
+        self.assertEqual(len(self._call(limit=0)['items']), 1,
+                         'limit=0 钳到 1，而不是返回整表')
 
     def test_days_zero_means_no_time_filter(self) -> None:
         self._seed()

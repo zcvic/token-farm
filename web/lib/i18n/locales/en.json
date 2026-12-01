@@ -2950,6 +2950,7 @@
     "logDesc": "Recent calls filtered exactly by combo/{name}; the summary reflects the selected time range and filters.",
     "logEmpty": "No requests for this combo in this period",
     "logEmptyFiltered": "No requests match the current filters",
+    "logPageInfo": "{total} records · Page {page} of {pages}",
     "logRequests": "Requests",
     "logSuccessRate": "Success rate",
     "logAvgLatency": "Avg latency",

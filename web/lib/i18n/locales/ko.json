@@ -2923,6 +2923,7 @@
     "logDesc": "combo/{name}으로 정확히 필터링한 최근 호출입니다. 요약은 선택한 기간과 필터 조건을 기준으로 합니다.",
     "logEmpty": "이 기간에 이 조합으로 들어온 요청이 없습니다",
     "logEmptyFiltered": "현재 필터와 일치하는 요청이 없습니다",
+    "logPageInfo": "총 {total}건 · {page}/{pages} 페이지",
     "logRequests": "요청 수",
     "logSuccessRate": "성공률",
     "logAvgLatency": "평균 지연",

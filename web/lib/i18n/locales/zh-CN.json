@@ -2678,6 +2678,7 @@
     "logDesc": "按 combo/{name} 精确筛选的最近调用；汇总按所选时间范围与筛选条件计算。",
     "logEmpty": "这段时间还没有这个组合的请求",
     "logEmptyFiltered": "没有符合当前筛选的请求",
+    "logPageInfo": "共 {total} 条 · 第 {page}/{pages} 页",
     "logRequests": "请求数",
     "logSuccessRate": "成功率",
     "logAvgLatency": "平均耗时",

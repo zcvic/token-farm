@@ -2923,6 +2923,7 @@
     "logDesc": "combo/{name} で完全一致に絞り込んだ最近の呼び出し。集計は選択した期間と絞り込み条件が対象です。",
     "logEmpty": "この期間にこの組み合わせへのリクエストはありません",
     "logEmptyFiltered": "現在の絞り込みに一致するリクエストはありません",
+    "logPageInfo": "全 {total} 件 · {page}/{pages} ページ",
     "logRequests": "リクエスト数",
     "logSuccessRate": "成功率",
     "logAvgLatency": "平均レイテンシ",

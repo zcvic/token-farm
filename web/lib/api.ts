@@ -1045,7 +1045,7 @@ export const logApi = {
       params as Record<string, unknown> | undefined,
     ),
   /**
-   * 组合日志导出（CSV）。不受弹窗列表条数限制，按所选时间范围导出。
+   * 组合日志导出（CSV）。不受弹窗分页限制，按所选时间范围导出。
    *
    * 后端有行数上限，超出时只给最近的一段；`truncated` / `rows` / `total`
    * 直接取自响应头，前端据此**如实**提示用户缩小范围，而不是假装导全了。
