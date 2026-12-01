@@ -137,6 +137,11 @@ DuMate 账号页的「任务」分段（`supports_tasks=true`）包含成长任�
 上游业务码 `410121` 表示「该任务次数已发放」，并发 / 重复提交时常见，按已
 完成处理，不算失败。任务**非每日重置**。
 
+`task_id` 在任务列表里是数字，完成时也必须按数字发送（`{"task_id": 10204}`）。
+上游按 int 绑定，发字符串会返回「参数错误:TaskID」——这是 2026-12 实测的
+接口行为；面板内部统一用字符串展示，`client.complete_task` 出网前会还原
+成数字（纯数字串才转，`daily_signin` 这类字符串 id 保持原样）。
+
 ### 4.2 抽奖
 
 `GET /activity/growth-plan/draw/status?source=web` 返回剩余次数、奖品池、

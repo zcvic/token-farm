@@ -421,6 +421,21 @@ def _optional_float(value: object) -> float | None:
         return None
 
 
+def _id_payload(value: object) -> object:
+    """把界面统一存成字符串的 id 还原成上游要的类型。
+
+    成长任务的 `task_id`、抽奖记录的 `draw_record_id` 在上游都是 **JSON 数字**。
+    本仓为了面板统一，把它们归一成 str；如果原样发回去，服务端按数字绑定会
+    失败并报「参数错误:TaskID」/「参数错误:DrawRecordID」（实测字符串
+    `"10204"` 会 400，数字 `10204` 正常）。纯数字串还原成 int，其它（如
+    `daily_signin`）保持字符串。
+    """
+    if isinstance(value, bool) or isinstance(value, int):
+        return value
+    text = str(value if value is not None else '').strip()
+    return int(text) if text.isdigit() else text
+
+
 # 不能自动完成的任务，按「卡在哪一步」分类，供界面给出可操作的提示，
 # 而不是一律显示「需在客户端完成」——邀请、开通会员、下载客户端是三件
 # 完全不同的事，混成一句话会让人以为换个端就能做完。
@@ -506,10 +521,13 @@ async def complete_task(cookie: str, task_id: str, *, proxy: str | None = None,
     业务失败（例如 410121「该任务次数已发放」）由 `_web_json` 抛
     `PlatformError`，调用方从 `exc.payload` 里取业务码决定是否按「已完成」处理。
     网页客户端还会带 `source: web`，上游据此记活动来源。
+
+    `task_id` 必须按**数字**发送：上游按数字绑定，字符串会报
+    「参数错误:TaskID」（2026-12 实测），所以这里统一过 `_id_payload`。
     """
     payload = await _web_json(
         'POST', C.TASK_COMPLETE_PATH, cookie, proxy=proxy, timeout=timeout,
-        body={'task_id': str(task_id or ''), 'source': C.ACTIVITY_SOURCE})
+        body={'task_id': _id_payload(task_id), 'source': C.ACTIVITY_SOURCE})
     return {'result': unwrap_result(payload), 'raw': payload}
 
 
@@ -580,9 +598,9 @@ async def claim_prize(cookie: str, draw_record_id: str, *,
 
     积分 / 会员类奖品抽到即自动到账，**不要**再调这个接口；对已 SUCCESS 的
     记录调用会报「参数错误:DrawRecordID」。只有实物奖（`prize_type=PHYSICAL`）
-    需要收货信息。
+    需要收货信息。`draw_record_id` 同样要按数字发送（见 `_id_payload`）。
     """
-    body: dict[str, Any] = {'draw_record_id': str(draw_record_id or '')}
+    body: dict[str, Any] = {'draw_record_id': _id_payload(draw_record_id)}
     if str(contact or '').strip():
         body['contact'] = str(contact).strip()
     payload = await _web_json(

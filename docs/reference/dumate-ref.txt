@@ -225,7 +225,9 @@
 #
 #      ② 上报完成
 #        POST /api/dumate/activity/growth-plan/task/complete
-#        body {task_id, source:"web"} → result 含 reward_count。
+#        body {task_id: <number>, source:"web"} → result 含 reward_count。
+#        `task_id` 在任务列表里是数字，完成时也必须按数字发送：上游按 int
+#        绑定，发字符串（"10204"）会报「参数错误:TaskID」（2026-12 实测）。
 #        业务失败仍是 HTTP 200 + code；410121 = 「该任务次数已发放」，
 #        按「已完成」处理（并发 / 重复提交的常态，不是错误）。
 #        可自动完成的类型：QUERY_INPUT（先发一条匹配 query 的消息）与
@@ -289,6 +291,7 @@
 #    `{activationId, taskId, taskType, query, suiteName}`，用户发消息后用
 #    `task.query` 做匹配（QUERY_INPUT / CODE_MODE），匹配通过才调用
 #    `POST /activity/growth-plan/task/complete`，body `{task_id, source:'web'}`。
+#    `task_id` 必须按数字发（同上：字符串会被判「参数错误:TaskID」）。
 #    即：完成判定依赖「真的发过内容匹配的消息」，不能只上报 task_id。
 #    SUITE 类任务在真实使用套件后上报；INVITATION / 订阅 / 客户端推送类没有
 #    可自动路径。

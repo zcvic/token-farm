@@ -673,7 +673,9 @@ DuMate（百度搭子）复用同一组契约，但动作集合不同：任务�
 
 `QUERY_INPUT` 会先用该账号发一条匹配 `query` 的消息（`model-text`，
 `max_tokens=128`）再上报完成。`completed_count >= repeat_count` 即已完成；
-上游业务码 `410121`（次数已发放）按已完成处理，不算失败。不能自动完成的
+上游业务码 `410121`（次数已发放）按已完成处理，不算失败。`task_id` /
+`draw_record_id` 在上游是 JSON 数字，上报时要还原成 int（字符串会报
+「参数错误:TaskID」/「参数错误:DrawRecordID」）。不能自动完成的
 任务按原因归类（`invite` / `subscription` / `client`），面板据此给本地化
 提示，而不是一律「去客户端」。抽奖响应里的奖品字段在**顶层**
 （`prize_name` / `prize_type`），不是嵌套的 `prize`。

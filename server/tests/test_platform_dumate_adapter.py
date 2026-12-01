@@ -709,6 +709,51 @@ class DumateAdapterTest(unittest.TestCase):
         self.assertEqual(package['granted_at'], 1700000000000)
         self.assertEqual(package['expire_at'], 1700086400000)
 
+    def test_client_complete_task_sends_numeric_task_id(self) -> None:
+        """上游按数字绑定 task_id；发字符串会报「参数错误:TaskID」。"""
+        captured: dict = {}
+
+        async def fake_web(method, path, cookie, **kwargs):
+            captured.update(method=method, path=path, **kwargs)
+            return {'result': {'reward_count': 1}}
+
+        with mock.patch.object(client, '_web_json', new=fake_web):
+            out = asyncio.run(client.complete_task(_COOKIE, '10204'))
+
+        self.assertEqual(captured['path'], C.TASK_COMPLETE_PATH)
+        body = captured['body']
+        self.assertEqual(body['task_id'], 10204)
+        self.assertIsInstance(body['task_id'], int)
+        self.assertEqual(body['source'], 'web')
+        self.assertEqual(out['result'], {'reward_count': 1})
+
+    def test_client_complete_task_keeps_non_numeric_task_id(self) -> None:
+        captured: dict = {}
+
+        async def fake_web(method, path, cookie, **kwargs):
+            captured.update(method=method, path=path, **kwargs)
+            return {'result': {}}
+
+        with mock.patch.object(client, '_web_json', new=fake_web):
+            asyncio.run(client.complete_task(_COOKIE, 'daily_signin'))
+
+        self.assertEqual(captured['body']['task_id'], 'daily_signin')
+
+    def test_client_claim_prize_sends_numeric_draw_record_id(self) -> None:
+        captured: dict = {}
+
+        async def fake_web(method, path, cookie, **kwargs):
+            captured.update(method=method, path=path, **kwargs)
+            return {'result': {}}
+
+        with mock.patch.object(client, '_web_json', new=fake_web):
+            asyncio.run(client.claim_prize(_COOKIE, '9001', contact='张三'))
+
+        self.assertEqual(captured['path'], C.PRIZE_CLAIM_PATH)
+        self.assertEqual(captured['body']['draw_record_id'], 9001)
+        self.assertIsInstance(captured['body']['draw_record_id'], int)
+        self.assertEqual(captured['body']['contact'], '张三')
+
     def test_usage_includes_conversation_consumption(self) -> None:
         self._seed()
         windows: list[tuple] = []
