@@ -562,8 +562,9 @@ def record_platform_balance(platform: str, uid: str,
     """登记一次平台账号余额，返回登记时刻（epoch 秒）。
 
     与 `record_balance` 的区别：**不写积分流水**。平台模式的收入已经由签到路由
-    写进带 `platform` 列的 `checkin_logs`；而 `task_logs` 没有平台列，在这里再写
-    `kind='credit'` 会被 WorkBuddy 的「积分收支」一起统计，等于重复入账。
+    写进带 `platform` 列的 `checkin_logs` **和** `task_logs`（`kind='checkin'`，
+    平台任务页的「自动任务与积分记录」读后者）；在这里再写一条 `kind='credit'`
+    会让同一笔到账在平台任务页被统计两次，等于重复入账。
 
     所以这里只保存「最近一次看到的余额」，用途有两个：只读对账、以及实时查询
     失败时给界面一个明确标注过时间的上次登记值（而不是一个 `—`）。

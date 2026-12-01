@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from server import config, db  # noqa: E402
 from server import upstreamsvc  # noqa: E402
 from server.routers import accounts as accounts_router  # noqa: E402
+from server.routers import platforms as platforms_router  # noqa: E402
 from server.services import renew  # noqa: E402
 
 
@@ -135,6 +136,39 @@ class PlatformTaskLogScopeTest(unittest.TestCase):
                 platform='trae', realm='cn', user={'role': 'admin'})
         self.assertEqual(res['total'], 1)
         self.assertEqual([it['uid'] for it in res['items']], ['t-cn'])
+
+    def test_platform_checkin_writes_auto_task_log_with_earnings(self) -> None:
+        """平台签到要同时进 task_logs，平台页的「自动任务与积分记录」才有数据。"""
+        platforms_router._log_platform_checkin(
+            'trae',
+            {'uid': 't-cn', 'nickname': 'T', 'realm': 'cn'},
+            {'ok': True, 'message': '签到成功', 'earned_credit': 100},
+            'platform-manual',
+        )
+        rows = db.list_task_logs(platform='trae')
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['kind'], 'checkin')
+        self.assertEqual(rows[0]['credits'], 100)
+        self.assertEqual(rows[0]['realm'], 'cn')
+        # 不能污染 WorkBuddy 的自动任务视图（platform=''）
+        self.assertEqual(db.count_task_logs(platform=''), 0)
+        with mock.patch.object(upstreamsvc, 'list_upstreams', return_value=[]):
+            res = accounts_router.task_logs(
+                platform='trae', realm='cn', user={'role': 'admin'})
+        self.assertEqual(res['total'], 1)
+        self.assertEqual(res['stats']['by_kind']['checkin']['credits'], 100)
+
+    def test_platform_checkin_failure_keeps_zero_credit(self) -> None:
+        platforms_router._log_platform_checkin(
+            'trae',
+            {'uid': 't-cn', 'nickname': 'T', 'realm': 'cn'},
+            {'ok': False, 'message': '签到失败', 'earned_credit': 50},
+            'platform-batch',
+        )
+        rows = db.list_task_logs(platform='trae')
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['level'], 'error')
+        self.assertEqual(rows[0]['credits'], 0)
 
     def test_clear_checkin_route_keeps_workbuddy_and_platform_scopes_separate(self) -> None:
         """`platform=` 空串只清 WorkBuddy；省略才是「清全部」。"""

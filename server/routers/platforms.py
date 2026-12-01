@@ -930,19 +930,45 @@ def _log_platform_checkin(name: str, account: dict, result: dict,
     uid = str(account.get('uid') or '')
     if not uid:
         return
+    ok = bool(result.get('ok'))
+    credits = max(0, int(result.get('earned_credit') or 0))
+    realm = _db_realm(account)
     db.add_checkin_log(
         uid,
         str(account.get('nickname') or ''),
         source,
-        bool(result.get('ok')),
+        ok,
         # 平台结果没有统一的数字错误码；字符串码留给 message，不硬塞进 code
         result.get('code') if isinstance(result.get('code'), int) else None,
         str(result.get('message') or ''),
         kind='checkin',
         platform=name,
-        realm=_db_realm(account),
-        credits=int(result.get('earned_credit') or 0),
+        realm=realm,
+        credits=credits,
     )
+    # 同一条签到也写进 task_logs：平台任务页的「自动任务与积分记录」读的是
+    # 这张表。只写 checkin_logs 的话，平台页能看到签到记录，却看不到对应的
+    # 任务类型、积分收益与按类型汇总（用户反馈的「平台任务页没有自动任务与
+    # 积分记录」）。platform 列把它与 WorkBuddy 的采集行隔离开。
+    #
+    # 失败留一行同样重要：签到失败时「没有记录」与「签了但没成功」在界面上
+    # 必须能区分。credits 只在成功时计入，失败行不虚构收益。
+    now = int(time.time())
+    message = str(result.get('message') or '').strip() or ('签到成功' if ok else '签到失败')
+    try:
+        db.add_task_logs([{
+            'ts': now,
+            'uid': uid,
+            'kind': 'checkin',
+            'level': ('credit' if ok and credits else 'ok') if ok else 'error',
+            'credits': credits if ok else 0,
+            'message': message,
+            'platform': str(name).strip().lower(),
+            'realm': realm,
+            'dedup_key': f'platform-checkin:{name}:{uid}:{source}:{now}',
+        }])
+    except Exception as exc:  # noqa: BLE001
+        logger.warning('写平台签到任务记录失败（%s/%s）: %s', name, uid, exc)
 
 
 @router.post('/{name}/accounts/{account_id}/checkin')

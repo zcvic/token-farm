@@ -1146,6 +1146,11 @@ Cline 是同一个问题、同一个做法：access token 约 10 分钟且由适
   「立即刷新全部」——`POST /api/platforms/{name}/accounts-refresh?force=true`
   只跑该平台的 `refresh_*_all`，不会顺带刷新别的平台；没有续期能力的平台回
   400，不伪装成「刷了 0 个」。
+- **自动任务与积分记录**：与 WorkBuddy 任务页同一块能力，读 `task_logs` 里
+  `platform=<本平台>` 的全部行，支持时间范围、按任务类型筛选与累计积分汇总。
+  平台签到成功 / 失败都会写一行 `kind='checkin'`（带 `earned_credit` 的实际
+  到账额），令牌续期写 `kind='keepalive'`；续期行的 `credits=1` 只是成功标记，
+  界面汇总会把它排除，避免把续期次数当成积分收入。
 - **平台专属动作**（`supports_tasks`）：邀请码 / 兑换码 / 成长任务等，仍由
   `PlatformTasksPanel` 承担。
 
