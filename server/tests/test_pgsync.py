@@ -736,6 +736,9 @@ class AutoExportBackoffTest(unittest.TestCase):
         workdir = _tmp.mkdtemp()
         env = dict(os.environ)
         env['WB_DATA_DIR'] = workdir
+        # 子进程用固定 UTF-8 写 stdout，父进程也按 UTF-8 读：默认走 locale，
+        # Windows 上是 GBK，而调用方若设了 PYTHONIOENCODING=utf-8 就会读崩。
+        env['PYTHONIOENCODING'] = 'utf-8'
         env['PYTHONPATH'] = os.environ.get('PYTHONPATH', '')
         code = '\n'.join([
             'from server import db',
@@ -749,7 +752,7 @@ class AutoExportBackoffTest(unittest.TestCase):
         ])
         proc = subprocess.Popen([_sys.executable, '-S', '-c', code], env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                text=True)
+                                text=True, encoding='utf-8')
         try:
             first = proc.stdout.readline()
             self.assertIn('True', first, f'子进程没能启动任务：{first!r}')
