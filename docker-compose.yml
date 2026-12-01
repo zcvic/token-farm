@@ -72,6 +72,10 @@ services:
       TZ: Asia/Shanghai
       # 首启管理员密码；不设（或留空）则随机生成并打印到日志（推荐首启后立即改）
       WB_ADMIN_PASSWORD: ${WB_ADMIN_PASSWORD:-}
+      # 登录全局限速（跨 IP 的失败窗口）：留空 = 默认 60 次 / 60 秒。
+      # 达到上限后登录接口在密码校验前直接 429，窗口结束自动恢复。
+      WB_LOGIN_RATE_MAX: ${WB_LOGIN_RATE_MAX:-}
+      WB_LOGIN_RATE_WINDOW: ${WB_LOGIN_RATE_WINDOW:-}
       # 逐请求 access log（uvicorn）默认关闭，避免健康检查与前端轮询刷屏；
       # 临时抓请求时设 WB_ACCESS_LOG=1。启动失败时只打根因与修法，设
       # WB_STARTUP_FAILURE_STACK=0 可连精简栈一起关掉。
