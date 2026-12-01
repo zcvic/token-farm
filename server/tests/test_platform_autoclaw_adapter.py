@@ -28,7 +28,7 @@ from server import config, db
 from server.platforms.base import PlatformError
 from server.platforms.autoclaw import (
     catalog, client, constants as C, protocol as P, store)
-from server.platforms.autoclaw.adapter import AutoclawAdapter
+from server.platforms.autoclaw.adapter import AutoclawAdapter, _stable_uuid
 from server.platforms import settings as runtime_settings
 
 
@@ -264,6 +264,51 @@ class AutoclawSignatureTest(unittest.TestCase):
         self.assertEqual(P.bearer_headers(''), {})
 
 
+class AutoclawChatHeadersTest(unittest.TestCase):
+    """国内 2.x 对话头对齐官方 2.6.0 的 `managed_model_gateway`。"""
+
+    def test_cn_chat_headers_match_official_shape(self) -> None:
+        headers = client.chat_headers(
+            'cn', 'tok', 'zai_glm-5.3-flash',
+            device_id='dev-1', session_id='11111111-2222-4333-8444-555555555555',
+            agent_id='agent-1')
+        self.assertEqual(headers['X-Client-Type'], C.CLIENT_TYPE)
+        self.assertEqual(headers['x_trace_id'], C.TRACE_ID)
+        self.assertEqual(headers['X-Request-Model'], 'zai_glm-5.3-flash')
+        self.assertEqual(headers['X-Session-Id'],
+                         '11111111-2222-4333-8444-555555555555')
+        # 官方把同一个 physicalRequestId 写进这两个头。
+        self.assertEqual(headers['X-Trace-Id'], headers['X-Request-Id'])
+        self.assertEqual(str(uuid.UUID(headers['X-Request-Id'])),
+                         headers['X-Request-Id'])
+        # 官方对话头里没有这两个；带上只会扩大与官方的形态差异。
+        self.assertNotIn('X-Device-Id', headers)
+        self.assertNotIn('X-Agent-Id', headers)
+        self.assertNotIn('X-Harness-Type', headers)
+        self.assertEqual(headers['X-Authorization'], 'Bearer tok')
+
+    def test_cn_request_id_is_fresh_per_call(self) -> None:
+        first = client.chat_headers('cn', 'tok', 'zai_auto')
+        second = client.chat_headers('cn', 'tok', 'zai_auto')
+        self.assertNotEqual(first['X-Request-Id'], second['X-Request-Id'])
+
+    def test_global_chat_headers_stay_on_v1_contract(self) -> None:
+        headers = client.chat_headers(
+            'global', 'tok', 'glm-4.6', device_id='dev-1',
+            session_id='ignored', agent_id='ignored')
+        self.assertEqual(headers['X-Request-Model'], 'glm-4.6')
+        self.assertEqual(headers['X-Device-Id'], 'dev-1')
+        self.assertNotIn('X-Client-Type', headers)
+        self.assertNotIn('X-Trace-Id', headers)
+        self.assertNotIn('X-Session-Id', headers)
+
+    def test_stable_session_id_is_a_hyphenated_uuid(self) -> None:
+        value = _stable_uuid('realm|account|conversation')
+        self.assertEqual(str(uuid.UUID(value)), value)
+        self.assertEqual(value, _stable_uuid('realm|account|conversation'))
+        self.assertNotEqual(value, _stable_uuid('realm|account|other'))
+
+
 class AutoclawJwtTest(unittest.TestCase):
     def test_claims_expiry_and_realm_hint(self) -> None:
         token = _jwt({'exp': 1700003600, 'source_id': 'agent-cn-1',
@@ -423,6 +468,19 @@ class AutoclawErrorTest(unittest.TestCase):
         self.assertEqual(failure.status, 422)
         self.assertEqual(failure.code, 'bad_request')
         self.assertEqual(failure.message, 'bad schema')
+
+    def test_406_explains_shape_not_model_id(self) -> None:
+        # 上游 406 的响应体通常为空；至少要告诉用户这多半不是模型 id 的问题。
+        failure = P.classify_error(406)
+        self.assertEqual(failure.kind, P.KIND_CLIENT)
+        self.assertEqual(failure.status, 406)
+        self.assertEqual(failure.code, 'bad_request')
+        self.assertIn('406', failure.message)
+        self.assertIn('不是', failure.message)
+        self.assertIn('max_tokens', failure.message)
+        # 上游给了文案时保留原文，不要吞掉。
+        with_text = P.classify_error(406, message='forbidden')
+        self.assertIn('forbidden', with_text.message)
 
     def test_dangerous_activity_is_blocked_even_on_http_200(self) -> None:
         failure = P.classify_error(

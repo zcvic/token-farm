@@ -34,8 +34,10 @@ realm_hint` 只能认出「国内短信号」，认不出时按记录走）。�
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import time
+import uuid
 from typing import Any, AsyncIterator, Callable
 
 from ... import db
@@ -1411,8 +1413,16 @@ class AutoclawAdapter(PlatformAdapter):
         access = await self._token_for(account, proxy=proxy, force=force_token)
         device = self._device_of(account)
         # 会话 id 用亲和键的稳定派生值：既是同一段对话的粘性标识，又不会把
-        # 原始 prompt / 用户输入直接塞进上游请求头。只有国内 2.x 会发它。
-        session_id = (f'ses_{_stable_hex(affinity)}' if affinity else '')
+        # 原始 prompt / 用户输入直接塞进上游请求头。只有国内 2.x 会发它；
+        # 官方这个头是带连字符的 UUID（工作区 session 即 UUID），不发
+        # `ses_...` 前缀——上游对请求头的形状校验没有公开文档，按官方形态走。
+        if affinity:
+            session_id = _stable_uuid(affinity)
+        elif P.site(realm).get('contract') == 'v2':
+            # 官方对每一段对话都带 session id；没有亲和键时给一个新 UUID。
+            session_id = str(uuid.uuid4())
+        else:
+            session_id = ''
         payload = self.chat_body(model, body)
         timeout = float(runtime['request_timeout'])
 
@@ -1474,11 +1484,20 @@ class AutoclawAdapter(PlatformAdapter):
         return chat
 
 
-def _stable_hex(text: str) -> str:
-    """亲和键 → 稳定的 24 位 hex（不把原文带进上游请求头）。"""
-    import hashlib
+def _stable_uuid(text: str) -> str:
+    """亲和键 → 稳定的 UUID（v4 形态）。
 
-    return hashlib.sha256(str(text or '').encode('utf-8')).hexdigest()[:24]
+    官方对话头 `X-Session-Id` 是带连字符的 UUID（工作区 session 就是 UUID），
+    不用 `ses_...` 前缀。用 sha256 派生并置 v4 / RFC 4122 版本位，保证每次同
+    一段对话拿到同一个合法 UUID，同时不把原文带进上游请求头。
+    """
+    digest = hashlib.sha256(str(text or '').encode('utf-8')).digest()
+    raw = bytearray(digest[:16])
+    raw[6] = (raw[6] & 0x0F) | 0x40
+    raw[8] = (raw[8] & 0x3F) | 0x80
+    hexed = raw.hex()
+    return (f'{hexed[0:8]}-{hexed[8:12]}-{hexed[12:16]}-'
+            f'{hexed[16:20]}-{hexed[20:32]}')
 
 
 _TASK_ID_KEYS = ('task_id', 'taskId', 'id', 'key', 'code', 'name')

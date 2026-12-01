@@ -129,9 +129,12 @@
 #             input[]（含 image 才算多模态）/ creditConsumptionLevel
 #         · 每个区域用自己的账号与 host 拉；没有账号时目录应为空，不要回退成
 #           「另一个区域的目录」——那会让用户以为模型可用。
-#         · 国内 2.x 实测只有 4 个：zai_auto / zai_auto-fast /
-#           zaicoding_glm-5.3 / zai_glm-5.3-flash；国际另有 glm-5-turbo 与
-#           tdpsk_deepseek-*。模型上下线以实时目录为准，不写死。
+#         · 国内 2.x 的实时目录（官方 2.6.0 远端快照，2026-11-30 刷新）：
+#           zai_auto / zai_auto-fast / zai_glm-x-preview（GLM-5.4）/
+#           zaicoding_glm-5.3 / zai_glm-5.3-flash / zai_glm-5.3-flashx-legal；
+#           国际另有 glm-5-turbo 与 tdpsk_deepseek-*。模型上下线以实时目录为
+#           准，不写死；`zai_glm-5.3-flash` 现在是目录里的正常条目（也是官方
+#           自动评审用的内置模型），遇到 406 不要先怀疑模型名。
 #
 #      8. 对话
 #         · 国际：POST {GLOBAL}/autoclaw-proxy/proxy/autoclaw/v1/chat/completions
@@ -139,10 +142,21 @@
 #             （`/v1/` 两版都出现过；国内 2.x 默认不带）
 #         · OpenAI 兼容（SSE / 非流式）；模型放在 X-Request-Model 头，部分版本
 #           也要求 body.model 保留带前缀的目录名。
-#         · 2.x 国内契约与 1.x 国际契约不是一套：请求体禁发 max_tokens /
-#           max_completion_tokens / max_output_tokens（406），system 要带 2.x
-#           banner，禁发 X-Harness-Type；正文出现特定外来的 agent 身份句可能 406。
-#           2.x 另带 X-Session-Id / X-Agent-Id。
+#         · 2.x 国内契约与 1.x 国际契约不是一套：请求体里的 max_tokens 取
+#           30..8192 的小正整数会被上游预校验拦截（406 空体；不传或 >=10000
+#           放行，官方自动评审那次就发 10000），本仓库按 2.x 契约不发这几个
+#           字段；system 要带 2.x banner，禁发 X-Harness-Type；正文出现特定
+#           外来的 agent 身份句也可能 406。
+#         · 官方 2.6.0 managed_model_gateway 的对话头（main.cjs headersForService
+#           + resolveAuthorization）：签名头 X-Version / X-Tm(win|mac) /
+#           X-Product / X-Auth-Appid / X-Auth-TimeStamp /
+#           X-Auth-Sign=md5("<appid>&<ts>&<key>") / X-Lang / X-Channel，然后
+#           **删掉** Authorization / x-authorization，只放 X-Authorization；
+#           再补 X-Trace-Id = X-Request-Id = physicalRequestId（同一个 UUID）、
+#           X-Request-Model、X-Client-Type: pc、x_trace_id: autoclaw-desktop、
+#           X-Session-Id（带连字符的 UUID；官方工作区 session 就是 UUID）、
+#           run 作用域才有的 X-Query-Id / X-Return-Billing。
+#           官方对话头**没有** X-Device-Id / X-Agent-Id / X-Harness-Type。
 #         · 流式默认补 stream_options.include_usage=true，否则拿不到 usage。
 #         → 适配器不要自己改写 system / messages 去「过风控」：见「有意不跟」。
 #
@@ -212,6 +226,19 @@
 #         · 5xx / 超时 → transient，可换号；不要因为链路错误冻号
 #         · WAF 表现不统一：{"message":"forbidden"} 前缀、406、以及把
 #           DANGEROUS_ACTIVITY_BLOCKED 当正常正文返回（HTTP 200 / stop）
+#         · 406 的上游响应体通常是空的，且**不代表模型 id 不存在**。独立实现
+#           （RisingInsight/startport 的 autoclaw.go，MIT）记录的触发条件：
+#           ① max_tokens 取 30..8192 的小正整数；② system 首句命中 agent 身份
+#              指纹（它必须是 OpenClaw 身份句开头，且不得含 Claude Code /
+#              Codex / ZCode / DeepSeek Harness 之类的自我介绍句）；
+#           ③ X-Harness-Type: zcode（403 / 406，禁发）；④ 其它请求形态风控。
+#           本仓库对 ①② 的处理：① 按 2.x 契约不发 max_tokens 族；② **不改写**
+#           用户 system（见「有意不跟」），只在 406 时给可排查提示。
+#         · 官方 2.6.0 的 managed gateway 错误映射只有 402 与 403 的
+#           serviceCode（810000/810001/410004/820002..820005，其中 820003 =
+#           model_request_headers_invalid），**没有 406 分支**——406 是给非官方
+#           客户端形态的预校验拒绝。
+#         · 406 当前分级：client / 406 / bad_request，不冷却账号、不自动换号。
 #
 # ---- 必须先实测的分歧（未验证，不要写死进代码）
 #      · CN chat 路径带不带 /v1：**已收敛** —— 官方 2.6.0 不带
@@ -219,16 +246,20 @@
 #      · CN 是否还有签到：**已收敛** —— 官方改用
 #        /asset-operation/api/v1/checkin/{card,claim} 签到卡；
 #        daily_signin 只给老账号回退，两处都读不到才回「本区没有签到」。
-#      · 模型名放 X-Request-Model 还是 body.model：两处都写最稳，但需实测
-#        上游是否因多余字段报错。
+#      · 模型名放 X-Request-Model 还是 body.model：**已收敛** —— 官方 2.6.0
+#        两处都写（同是目录 id），实测不会因多余字段报错；适配器也两处都写。
 #      · 鉴权头：VVVVVILK 同时发 Authorization 与 X-Authorization；
 #        hj / apmengzi 说 2.x 只认 X-Authorization（标准头 401）。
 #      · 客户端版本：1.18.x 与 2.x 的请求体、头、凭证加密都不是一套。
 #        第一版应固定一个版本矩阵，不要混用两个参考源的常量。
 #        （国内固定 2.6.0、渠道 official；国际 1.18.1。）
 #      · 国内 2.x 的 max_completion_tokens / store / reasoning_effort 与
-#        「禁发 max_tokens 族」互相矛盾；可能分「官方渠道」与「managed
-#        gateway」两套契约，需用真实账号分别验证。
+#        「禁发 max_tokens 族」互相矛盾：**已收敛一半**——官方 2.6.0 自动评审
+#        对 managed gateway 发 {model, stream:false, temperature:0,
+#        max_tokens:10000}，说明 max_tokens >= 10000 是放行的，被拦的是 30..8192
+#        的小值（独立实现 RisingInsight/startport 的 autoclaw.go 两份实测一致）。
+#        本仓库仍按 2.x 契约不发该族（不注入、不改写），保持「不猜上游」。
+#        max_completion_tokens / store / reasoning_effort 未复验，维持现状。
 #
 # ---- 有意不跟
 #     · 不复制参考仓的 system prompt / 身份句改写（VVVVVILK 的
@@ -255,6 +286,10 @@
 #       前缀可参考，但模型统一走 CN 沙箱 relay，不适合服务器直连。
 #     · eequaled/GLMproxy（MIT）：只有模型目录与 Anthropic 别名映射，
 #       没有账号池 / 登录，可用于对照模型 id 与 credit 档位。
+#     · RisingInsight/startport（MIT）internal/provider/autoclaw.go：Go 原生
+#       适配器，记录上游 2026-09 起的几道闸（X-Harness-Type 禁发、system 身份
+#       白名单、max_tokens 小值 406、X-Tm 不发 linux）。它的 system 规范化是
+#       「改写用户请求」，本仓库不跟（见上）；但 406 的成因清单与它一致。
 #
 # ---- 升级流程
 #     clone 参考仓 → 看 internal/protocol（VVVVVILK）或 index.mjs（hubo）的

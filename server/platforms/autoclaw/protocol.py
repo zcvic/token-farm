@@ -350,6 +350,28 @@ def is_dangerous_activity(value: object) -> bool:
     return 'DANGEROUS_ACTIVITY_BLOCKED' in text.upper()
 
 
+#: 406 在当前协议里是「请求形态被拒」，上游**不回原因**（响应体为空）。这句
+#: 提示来自官方 2.6.0 客户端 + 独立实现的实测记录，列的是真正能排查的方向，
+#: 免得用户先去怀疑模型 id。
+_NOT_ACCEPTABLE_HINT = (
+    '上游拒收请求（HTTP 406）——网关没给原因，一般不是模型 id 不存在。'
+    '实测过的触发条件：'
+    '① 请求体里的 max_tokens 取 30..8192 的小值会被预校验拦截'
+    '（本适配器已按国内 2.x 契约不发这类字段）；'
+    '② system 首句命中上游的 agent 身份指纹（Claude Code / Codex / ZCode / '
+    'DeepSeek Harness 之类的自我介绍句）——本仓库不改写用户的 system 提示词，'
+    '请改用官方客户端默认提示词，或换已知可用的账号复验；'
+    '③ 其它请求头 / 请求形态被风控拦截。'
+)
+
+
+def _not_acceptable_text(text: str) -> str:
+    """给 406 补一条可执行的提示，保留上游原文（如果有）。"""
+    if text and not text.startswith('上游 HTTP'):
+        return f'{_NOT_ACCEPTABLE_HINT}上游文案：{text}'
+    return _NOT_ACCEPTABLE_HINT
+
+
 def classify_error(status: int, *, biz_code: object = None, message: object = '',
                    body: object = None,
                    retry_after: object = None) -> Failure | None:
@@ -386,6 +408,11 @@ def classify_error(status: int, *, biz_code: object = None, message: object = ''
     if status == 429:
         return Failure(KIND_SOFT_RATE, 429, 'rate_limited', text,
                        retry_after=_retry_after(retry_after), biz_code=code)
+    if status == 406:
+        # 406 的上游响应体通常是空的，旧文案只剩「上游 HTTP 406」，用户无法
+        # 判断到底是模型、请求体还是请求头的问题。这里给一份可排查的方向。
+        return Failure(KIND_CLIENT, 406, 'bad_request',
+                       _not_acceptable_text(text), biz_code=code)
     if status >= 500:
         return Failure(KIND_TRANSIENT, 502, 'upstream_error', text,
                        biz_code=code)

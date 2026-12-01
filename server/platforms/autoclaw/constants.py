@@ -39,6 +39,9 @@ APP_ID = '100003'
 APP_SECRET = '38d2391985e2369a5fb8227d8e6cd5e5'
 PRODUCT = 'autoclaw'
 CLIENT_TYPE = 'pc'
+# 官方 2.6.0 对话网关的 `x_trace_id`（下划线写法，值是固定字面量
+# `autoclaw-desktop`，不是 UUID；与 `X-Trace-Id` / `X-Request-Id` 无关）。
+TRACE_ID = 'autoclaw-desktop'
 DEFAULT_LANG = 'zh-CN'
 # 官方 2.6.0 的渠道标识。旧版本用过 `AutoClaw26` / `AutoClaw4`，上游两者都收，
 # 但新版本以 `official` 为准；要模拟旧客户端时由调用方显式覆盖。

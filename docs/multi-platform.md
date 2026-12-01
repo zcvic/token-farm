@@ -2456,7 +2456,7 @@ token 的寿命上游不回，无法当判据。
 | 账号面 | `autoglm-acceleration-api.zhipuai.cn`（回退 `autoglm-api`） | `autoglm-api.autoglm.ai` |
 | 推理面 | `autoglm-acceleration-api.zhipuai.cn`（回退 `autoglm-api`） | `autoglm-api.autoglm.ai` |
 | 客户端版本 | 2.6.0（`X-Channel: official`） | 1.18.1（`X-Channel: official`） |
-| 请求体 | 2.x，**禁发** `max_tokens` / `X-Harness-Type`（406） | 1.x，可用 `max_tokens` |
+| 请求体 | 2.x：小 `max_tokens`（30..8192）会 406，本适配器不发该族；禁发 `X-Harness-Type` | 1.x，可用 `max_tokens` |
 | 签到 | 签到卡 `/asset-operation/api/v1/checkin/*`（老号回退 `daily_signin`） | 同左 |
 
 国内两个域名已实测收敛：**账号面也是 acceleration**。`agent-send-code` 在
@@ -2541,8 +2541,14 @@ token 的寿命上游不回，无法当判据。
 
 对话请求：`POST {inference}/autoclaw-proxy/proxy/autoclaw/chat/completions`
 （官方 2.6.0 **不带 `/v1`**；带 `/v1` 的写法保留成回退）。
-国内 2.x **禁发** `max_tokens`（会 406）与 `X-Harness-Type`；国际 1.x 可以用
-`max_tokens`。流式补 `stream_options.include_usage=true`，否则拿不到 usage。
+国内 2.x 不发 `max_tokens` 族（小值 30..8192 会被上游 406，不传或 ≥10000 放行），
+也不发 `X-Harness-Type`；国际 1.x 可以用 `max_tokens`。流式补
+`stream_options.include_usage=true`，否则拿不到 usage。
+
+国内 2.x 的对话头按官方模型网关对齐：`X-Request-Model`、`X-Client-Type: pc`、
+`x_trace_id: autoclaw-desktop`、`X-Trace-Id` = `X-Request-Id`（同一个 UUID）、
+`X-Session-Id`（带连字符的 UUID）。官方对话头里没有 `X-Device-Id` /
+`X-Agent-Id`，适配器也不发。
 
 ### 18.5 错误分级
 
@@ -2559,6 +2565,7 @@ biz_code)`：
 | 403 | 风控 / 指纹错误：换号，但**不**冻号（`X-Tm` 写错也会 403） |
 | 402 | 额度耗尽：冻 10 分钟 |
 | 5xx | 统一报 502（与其它平台一致） |
+| 406 | 请求形态被拒（空体）：给可排查提示，不冷却账号、不换号重试；**不是**模型 id 问题 |
 | `DANGEROUS_ACTIVITY_BLOCKED` | 内容拦截（403），不换号 |
 
 刷新还有一条单独的分级：`400002` 回落 `agent-refresh`；`400000` 只说明「这个域名

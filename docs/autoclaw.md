@@ -29,7 +29,7 @@ AutoClaw（中文名「澳龙」）是智谱推出的桌面端 AI Agent，基于
 | 账号面（登录 / 刷新 / 签到 / 钱包 / 邀请码 / 模型目录） | `https://autoglm-acceleration-api.zhipuai.cn` | `https://autoglm-api.autoglm.ai` |
 | 推理面 | `https://autoglm-acceleration-api.zhipuai.cn` | `https://autoglm-api.autoglm.ai` |
 | 客户端版本（官方 2.6.0） | 2.6.0（2.x，`X-Channel: official`） | 1.18.x（1.x，`X-Channel: official`） |
-| 模型目录（参考） | 4 个：`zai_auto` / `zai_auto-fast` / `zaicoding_glm-5.3` / `zai_glm-5.3-flash` | 另含 `zai_glm-5-turbo`、`tdpsk_deepseek-*` |
+| 模型目录（参考） | 实时快照 6 个：`zai_auto` / `zai_auto-fast` / `zai_glm-x-preview` / `zaicoding_glm-5.3` / `zai_glm-5.3-flash` / `zai_glm-5.3-flashx-legal` | 另含 `zai_glm-5-turbo`、`tdpsk_deepseek-*` |
 | 签到 | 签到卡 `/asset-operation/api/v1/checkin/*` | 同左；老账号回退 `daily_signin` |
 
 国内版两个域名已实测收敛：**账号面也在 acceleration**。`agent-send-code` 在
@@ -162,22 +162,32 @@ input[]（含 image 才算多模态）/ creditConsumptionLevel
 部分版本也要求 `body.model` 保留带前缀的目录名。流式默认补
 `stream_options.include_usage=true`。
 
-**两代客户端的请求体约束不同**，这是接入时最容易被混用的地方：
+**两代客户端的请求体 / 请求头约束不同**，这是接入时最容易被混用的地方：
 
 | | 国际 1.x | 国内 2.x（参考） |
 | --- | --- | --- |
-| `max_tokens` 族 | 可用 | 禁发（406） |
-| system | 常规 | 需带 2.x banner |
-| `X-Harness-Type` | 账号面需要 | 对话禁发（406） |
-| 额外头 | `X-Request-Model` | `X-Session-Id` / `X-Agent-Id` |
+| `max_tokens` 族 | 可用 | 小值（30..8192）上游 406；本适配器不发 |
+| system | 常规 | 官方带 OpenClaw banner；本适配器不改写 |
+| `X-Harness-Type` | 账号面需要 | 对话禁发（403 / 406） |
+| 额外头 | `X-Request-Model` | `X-Request-Model` / `X-Client-Type` / `x_trace_id` / `X-Trace-Id` + `X-Request-Id` / `X-Session-Id` |
 | 鉴权头 | `Authorization` / `X-Authorization` | 只认 `X-Authorization` |
+
+国内 2.x 的对话头按官方 2.6.0 的 `managed_model_gateway` 对齐：除了签名头
+（`X-Auth-Appid` / `X-Auth-TimeStamp` / `X-Auth-Sign`）、`X-Product` /
+`X-Version` / `X-Tm` / `X-Lang` / `X-Channel` 与 `X-Authorization` 外，只发
+`X-Request-Model`、`X-Client-Type: pc`、`x_trace_id: autoclaw-desktop`、
+`X-Trace-Id` 与 `X-Request-Id`（**同一个 UUID**，官方一个
+`physicalRequestId` 写两处）、`X-Session-Id`（**带连字符的 UUID**，不是
+`ses_...`）。官方对话头里**没有** `X-Device-Id` / `X-Agent-Id`，早期实现多带
+这两个头，已在国内 2.x 上去掉——多出来的头只会扩大与官方请求的形态差异。
 
 第一版应固定一个版本矩阵（国际 1.18.x、国内 2.6.0），不要把两个参考源的
 常量混在一起。请求体归一放在「选号之前」，与用哪个账号无关。
 
 和本仓库其他平台一样，适配器只做协议翻译：**不改写 system / messages**
 去绕上游风控，也不做 `force-model` 静默改写。上游 406 或 WAF 拦截要原样
-暴露成可解释的错误。
+暴露成可解释的错误。406 的上游响应体通常是空的，所以 `classify_error` 会给
+一句可排查的提示（见 §7）。
 
 ---
 
@@ -244,6 +254,14 @@ body `{source_id:"autoclaw", device_id, key:"client_common_config", app:"zwork"}
 - WAF 表现不统一：`{"message":"forbidden"}` 前缀、406、以及把
   `DANGEROUS_ACTIVITY_BLOCKED` 当正常正文返回（HTTP 200 / finish_reason=stop）。
   最后一种不是协议错误，也不能靠换号绕过；按上游内容判定处理，不自动重试。
+- **406 不等于「模型 id 不存在」**：上游通常只回空体。`classify_error` 会给一句
+  可排查的提示，已实测的三类触发是：① `max_tokens` 取 30..8192 的小值会被
+  预校验拦截（本适配器按国内 2.x 契约不发这类字段）；② system 首句命中上游的
+  agent 身份指纹（Claude Code / Codex / ZCode / DeepSeek Harness 的自我介绍
+  句）；③ 其它请求头 / 请求形态被风控拦截。第 ② 类只能靠改写用户请求绕过，
+  本仓库**不做**，只提示调用方改用官方客户端默认提示词或换号复验。406 不冷却
+  账号、也不自动换号重试。模型名是否在上游目录里是另一回事：缓存过目录时
+  适配器会在发请求前用 400 拒绝未知模型，不会走到 406。
 
 ---
 
@@ -253,16 +271,17 @@ body `{source_id:"autoclaw", device_id, key:"client_common_config", app:"zwork"}
    （`/autoclaw-proxy/proxy/autoclaw/chat/completions`），带 `/v1` 只作回退。
 2. **国内有没有 `daily_signin`** —— 已确认：官方改用签到卡
    `/asset-operation/api/v1/checkin/*`，`daily_signin` 只给老账号回退。
-3. **模型名放 header 还是 body** —— 两处都写不会 400，实现里只放 body，
-   header 不重复写。
+3. **模型名放 header 还是 body** —— 已确认：官方两处都写
+   （`X-Request-Model` 与 `body.model` 都是目录里的 id，例如
+   `zai_glm-5.3-flash`），实测不会 400；适配器也两处都写。
 4. **鉴权头**：`Authorization` 与 `X-Authorization` 都支持（按版本）。
 5. **国际 OAuth 的端口池**与滑块引导页能否在服务器 + 远程浏览器场景下工作；
    如果不行，第一版只做「粘回调」。
 
 第 1、2 条已按官方 2.6.0 客户端（`main.cjs`）收敛，并在真实上游复验了登录
 （`agent-send-code` 在 acceleration 域 `code:0`，`agent-login` 无尾斜杠返回业务
-信封）。第 3~5 条维持「不赌一个答案」的实现：两种写法都保留，联调后只需收敛
-顺序，不需要改策略层。
+信封）；第 3 条同样按 `main.cjs` 收敛（两处都写）。第 4~5 条维持「不赌一个
+答案」的实现：两种写法都保留，联调后只需收敛顺序，不需要改策略层。
 
 阶段 2 已经把常量、签名、路径、目录归一与错误分级做成不联网的纯函数
 （`constants.py` / `protocol.py` / `catalog.py`），并加了离线单测；协议结论回写

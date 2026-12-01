@@ -530,15 +530,17 @@ async def fetch_catalog(realm: object, access: str = '', *,
 
 
 # ── 对话 ────────────────────────────────────────────────────
-#: 国内 2.x 明确禁发的输出预算字段（406）。国际 1.x 可以带，所以按区域剥。
+#: 国内 2.x 的「输出预算」字段。上游对 30..8192 的小正整数回 406（不传或
+#: >=10000 放行，官方自动评审就发 10000）；国际 1.x 可以带，所以按区域剥。
 _MAX_TOKEN_FIELDS = ('max_tokens', 'max_completion_tokens', 'max_output_tokens')
 
 
 def prepare_chat_body(realm: object, body: dict) -> dict:
     """按区域契约整理请求体。
 
-    · 国内 2.x 剥掉 `max_tokens` 族：上游对这几个字段回 406，带上只会让整次
-      请求失败；输出预算由上游默认值决定。
+    · 国内 2.x 剥掉 `max_tokens` 族：上游对这些字段的小值（30..8192）回
+      406，带上会让整次请求失败；本适配器不猜阈值、也不把用户的小值悄悄
+      抬到 10000，输出预算交给上游默认值。
     · 流式补 `stream_options.include_usage=true`，否则拿不到 usage。
     · `reasoning_effort` 原样保留：两代契约对它的说法互相矛盾，剥掉会静默
       改变客户端语义，交给上游判定并原样暴露错误。
@@ -562,21 +564,14 @@ def chat_headers(realm: object, access: str, model: str, *,
     """对话头。
 
     `X-Request-Model` 是模型名的权威位置（部分版本也读 `body.model`，所以两处
-    都写）。国内 2.x 另带 `X-Session-Id` / `X-Agent-Id`；`X-Harness-Type` 在
-    对话里**禁发**（406），本函数从不发它。
+    都写）。`X-Harness-Type` 在对话里**禁发**（406），本函数从不发它。
+    国内 2.x 的头集合见 `_chat_extra`。
     """
-    extra: dict[str, str] = {'X-Request-Model': str(model or '')}
-    device = str(device_id or '').strip()
-    if device:
-        extra['X-Device-Id'] = device
     region = P.normalize_realm(realm)
-    if P.site(region).get('contract') == 'v2':
-        if session_id:
-            extra['X-Session-Id'] = session_id
-        if agent_id:
-            extra['X-Agent-Id'] = agent_id
-    return _headers(region, access=access, extra=extra,
-                    accept='text/event-stream' if stream else 'application/json')
+    return _headers(
+        region, access=access,
+        extra=_chat_extra(region, model, device_id, session_id, agent_id),
+        accept='text/event-stream' if stream else 'application/json')
 
 
 async def chat(realm: object, access: str, body: dict, *, model: str,
@@ -619,15 +614,32 @@ async def chat(realm: object, access: str, body: dict, *, model: str,
 
 def _chat_extra(realm: str, model: str, device_id: object,
                 session_id: str, agent_id: str) -> dict[str, str]:
+    """对话业务头（除签名 / 鉴权 / Accept 之外的部分）。
+
+    国内 2.x 对齐官方 2.6.0 的 `managed_model_gateway` 请求头：官方只带
+    `X-Request-Model`、`X-Client-Type: pc`、`x_trace_id: autoclaw-desktop`、
+    `X-Trace-Id` + `X-Request-Id`（同一个 UUID）与 `X-Session-Id`。
+    早期实现多带的 `X-Device-Id` / `X-Agent-Id` 不在官方对话头里，会扩大与
+    官方请求的形态差异（406 的一类来源就是请求形态），因此 2.x 不再发送。
+
+    国际 1.x 维持原样（只有 `X-Request-Model`；给了设备 id 才带
+    `X-Device-Id`），不做未经实测的头集合改动。
+    """
     extra: dict[str, str] = {'X-Request-Model': str(model or '')}
-    device = str(device_id or '').strip()
-    if device:
-        extra['X-Device-Id'] = device
-    if P.site(realm).get('contract') == 'v2':
-        if session_id:
-            extra['X-Session-Id'] = session_id
-        if agent_id:
-            extra['X-Agent-Id'] = agent_id
+    if P.site(realm).get('contract') != 'v2':
+        device = str(device_id or '').strip()
+        if device:
+            extra['X-Device-Id'] = device
+        return extra
+
+    request_id = str(uuid.uuid4())
+    extra['X-Client-Type'] = C.CLIENT_TYPE
+    extra['x_trace_id'] = C.TRACE_ID
+    # 官方把同一个 physicalRequestId 同时写进这两个头。
+    extra['X-Trace-Id'] = request_id
+    extra['X-Request-Id'] = request_id
+    if session_id:
+        extra['X-Session-Id'] = session_id
     return extra
 
 
