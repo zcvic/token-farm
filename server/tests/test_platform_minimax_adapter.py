@@ -401,6 +401,42 @@ class MinimaxAdapterTest(unittest.TestCase):
         # 会每小时都判成快过期，白白多轮换一轮一次性 token。
         self.assertEqual(raw['refreshExpiredAt'], '')
 
+    def test_store_failure_keeps_rotated_token_in_memory(self) -> None:
+        """落盘失败不能把刚换到的 token 丢掉：旧 refresh 已被上游作废。
+
+        参考 @magpie-community/opencode-minimax-auth 0.2.10 / 0.2.11：
+        保存失败时把新 token 留在内存继续用，而不是让下一次刷新再拿磁盘上
+        那个已作废的 refresh token 去打上游（那会 invalid_grant 直接登出）。
+        """
+        self._seed(token='', expiredAt='')
+        calls: list[str] = []
+        real_patch = store.patch_account
+        failed = {'n': 0}
+
+        async def fake_refresh(realm, refresh, **kwargs):
+            calls.append(refresh)
+            return {'access_token': 'new-access', 'refresh_token': 'new-refresh',
+                    'expires_in': 3600}
+
+        def flaky_patch(uid, patch):
+            if patch.get('token') and not failed['n']:
+                failed['n'] += 1
+                raise OSError('file is locked')
+            return real_patch(uid, patch)
+
+        with mock.patch.object(client, 'refresh_token', new=fake_refresh), \
+                mock.patch.object(store, 'patch_account', new=flaky_patch):
+            token = asyncio.run(self.adapter._token_for(
+                store.read_account('mm_1'), proxy=None))
+            self.assertEqual(token, 'new-access')
+            # 磁盘仍是旧值；内存里必须还留着新 token，后续请求直接可用，
+            # 不会再用旧的 refresh token 去换发。
+            self.adapter._tokens.clear()
+            again = asyncio.run(self.adapter._token_for(
+                store.read_account('mm_1'), proxy=None))
+        self.assertEqual(again, 'new-access')
+        self.assertEqual(calls, [_REFRESH])
+
     def test_rotation_clears_stale_refresh_expiry(self) -> None:
         """旧 refresh token 的到期时间不能跟着新 token 一起留下。"""
         self._seed(token='', expiredAt='')

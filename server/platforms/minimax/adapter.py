@@ -3,7 +3,8 @@
 与 Loomy / DuMate 同构：本文件只负责**策略**，协议在 `client.py`。
 
   · 选号（权重 SWRR + LRU + 会话粘性）与单账号并发闸门；
-  · 一次性 refresh token 的轮换与**先落盘再使用**；
+  · 一次性 refresh token 的轮换：先落盘再使用，落盘失败时保留内存副本
+    （旧 refresh token 已被上游作废，丢了就等于把账号打死）；
   · 签到、积分明细、套餐窗口；
   · 模型目录缓存（在线 → 快照）；
   · OpenAI ↔ Anthropic 的请求 / 响应 / 流式翻译（`translate.py`）。
@@ -103,6 +104,9 @@ class MinimaxAdapter(PlatformAdapter):
         self._locks: dict[str, asyncio.Lock] = {}
         self._last_used: dict[str, float] = {}
         self._tokens: dict[str, tuple[float, str]] = {}
+        # 落盘失败时保留的最新 token（见 _token_for）。键是 uid，值只含
+        # token / refreshToken / expiredAt / refreshExpiredAt / refreshedAt。
+        self._refreshed: dict[str, dict] = {}
         self._credits: dict[str, tuple[float, dict]] = {}
         self._limiter = AccountLimiter(self.name)
         self._swrr: dict[str, float] = {}
@@ -152,6 +156,13 @@ class MinimaxAdapter(PlatformAdapter):
 
         refresh token 是**一次性**的：上游换发后旧的立即作废。因此刷新成功
         必须先把新 token 落盘，再返回给调用方；并发刷新由账号级锁串行。
+
+        落盘**失败**是唯一不能按「报错就完」处理的路径：上游已经把旧 refresh
+        token 作废了，此时如果把新 token 丢掉、只把错误抛给调用方，下一次请求
+        还会拿磁盘上那个已作废的 token 去换，直接 invalid_grant 把账号判死。
+        所以新 token 先进 `self._refreshed`，落盘成功再清掉；落盘失败就靠内存
+        副本继续刷新，等下一次落盘成功（或进程重启前）都不会再用旧 token。
+        （参考 @magpie-community/opencode-minimax-auth 0.2.10 / 0.2.11）
         """
         uid = str(account.get('uid') or '')
         now = time.time()
@@ -165,6 +176,11 @@ class MinimaxAdapter(PlatformAdapter):
                 return cached[1]
 
             fresh = store.read_account(uid) or account
+            # 上一次落盘失败留下的 token 优先于磁盘：磁盘上那个 refresh 已经
+            # 被上游作废，只有内存副本还能换发。
+            override = self._refreshed.get(uid)
+            if override:
+                fresh = {**fresh, **override}
             realm = store.normalize_realm(fresh.get('realm'))
             access = str(fresh.get('token') or '').strip()
             expires = store.epoch_from_iso(fresh.get('expiredAt'))
@@ -182,6 +198,7 @@ class MinimaxAdapter(PlatformAdapter):
                         timeout=self._session_timeout())
                 except PlatformError as exc:
                     if exc.status == 401:
+                        self._refreshed.pop(uid, None)
                         self._mark_expired(uid, exc.message)
                     else:
                         try:
@@ -198,21 +215,38 @@ class MinimaxAdapter(PlatformAdapter):
                 # 留着旧值：留着会让「按剩余寿命续期」每小时都判成「快过期」，
                 # 白白多轮换一轮一次性 token（见 services/renew.py）。
                 refresh_expires_in = int(data.get('refresh_expires_in') or 0)
+                patch = {
+                    'token': new_access,
+                    'refreshToken': new_refresh,
+                    'expiredAt': store.iso_from_epoch(new_expires),
+                    'refreshExpiredAt': store.iso_from_epoch(
+                        time.time() + refresh_expires_in)
+                    if refresh_expires_in > 0 else '',
+                    'refreshedAt': store.iso_from_epoch(time.time()),
+                    'lastRefreshError': '',
+                    'loginState': '正常',
+                }
+                # 先放内存再落盘：落盘失败时这也保证本次换发的新 token 不丢。
+                self._refreshed[uid] = {
+                    'token': new_access,
+                    'refreshToken': new_refresh,
+                    'expiredAt': patch['expiredAt'],
+                    'refreshExpiredAt': patch['refreshExpiredAt'],
+                    'refreshedAt': patch['refreshedAt'],
+                }
                 try:
-                    store.patch_account(uid, {
-                        'token': new_access,
-                        'refreshToken': new_refresh,
-                        'expiredAt': store.iso_from_epoch(new_expires),
-                        'refreshExpiredAt': store.iso_from_epoch(
-                            time.time() + refresh_expires_in)
-                        if refresh_expires_in > 0 else '',
-                        'refreshedAt': store.iso_from_epoch(time.time()),
-                        'lastRefreshError': '',
-                        'loginState': '正常',
-                    })
+                    store.patch_account(uid, patch)
                 except (FileNotFoundError, ValueError, OSError) as exc:
-                    raise PlatformError(f'保存 MiniMax 新 token 失败：{exc}',
-                                        status=500, code='store_error') from exc
+                    # 落盘失败不回滚内存副本，也不把账号判负：调用方继续用
+                    # 新 token，后续刷新从 self._refreshed 取新 refresh。
+                    try:
+                        store.patch_account(uid, {
+                            'lastRefreshError':
+                                f'保存 MiniMax 新 token 失败：{exc}'[:200]})
+                    except (FileNotFoundError, ValueError, OSError):
+                        pass
+                else:
+                    self._refreshed.pop(uid, None)
                 self._tokens[uid] = (new_expires, new_access)
                 return new_access
 
@@ -221,12 +255,14 @@ class MinimaxAdapter(PlatformAdapter):
                 self._tokens[uid] = (expires or time.time() + 60, access)
                 return access
 
+            self._refreshed.pop(uid, None)
             self._mark_expired(uid, 'refresh token 缺失')
             raise PlatformError('MiniMax Code 账号缺少 refresh token，请重新登录',
                                 status=401, code='login_expired')
 
     def _drop_token(self, uid: str) -> None:
         self._tokens.pop(str(uid or ''), None)
+        self._refreshed.pop(str(uid or ''), None)
 
     async def _identity(self, account: dict, access: str, *,
                         proxy: str | None) -> dict:
