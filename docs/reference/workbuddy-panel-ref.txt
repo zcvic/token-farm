@@ -26,6 +26,11 @@
 #   · 登录页表单安全：静态导出页在 JS 就绪前是原生表单，提前点登录会走默认 GET，把
 #     `?username=…&password=…` 拼进地址栏。本地补 `method="post"` + 按钮 `!ready`
 #     挂载门（server/tests/test_login_form_safety.py）。
+#   · 登录失败跨 IP 全局限速（server/security.py）：`WB_LOGIN_RATE_MAX`（默认 60）/
+#     `WB_LOGIN_RATE_WINDOW`（默认 60 秒）在进程内按**失败次数**计，与按 IP 的登录
+#     锁定正交——换 IP 的撞库不再绕过单 IP 限制。只读判定 `login_rate_limited()`，
+#     计数在密码校验失败后 `record_login_failure()`；正确密码不会被别人的失败提前
+#     消耗，成功登录也不会清零攻击者的窗口。窗口过期后从当前失败重新计数。
 
 # ── 入站与关停 ────────────────────────────────────────────────
 #   · Go 侧入站请求体上限：只取上限与排空（上游同提交里的 11140 连坐保护未取）。
@@ -70,6 +75,13 @@
 #     上游同提交里的 modelTiers 文案透出与 PromoNote hover 说明）。
 #   · 「限时免费」判定抽成 web/lib/model-free.ts：tags 含「免费」或 id 以 -free 结尾，
 #     两条取并集；认不出的一律不标免费。
+#   · 付费变体（misakano `47e040ed4d` / PR #310）的协议事实：`/v3/config` 的
+#     `ModelRateLimitCap.lines[].paidId` 声明「免费 id → 付费变体」（CN hy3 → hy3-x，
+#     INTL deepseek-v4.1-flash → -sg）。官方客户端把它们并进免费那一行、免费额度撞顶
+#     后由用户切换，因此菜单与原版 `data.agents[].models` 对得上。本仓**不取**面板
+#     「付费变体」单列（见「有意不跟」：UI 能力不移植）；网关也不自动改道到付费变体
+#     ——撞顶后自动续跑等于替用户花积分，且上游 429 与 6004 语义不同（6004 已是模型级
+#     额度，由 `pool.model_fallback` 按等价模型处理）。
 
 # ── 请求 / 响应协议 ───────────────────────────────────────────
 #   · 一个 data: 行里塞了多个 JSON 时拆分（sse.go 流式 + Aggregate 两条路径）。
@@ -179,6 +191,9 @@
 #     按来源单位换算（重建时不跟随就会把官方凭据缩到 1970 年代，桌面端随即判定过期）。
 
 # ── 账号 / 会话 ───────────────────────────────────────────────
+#   · 代理测活失败的提示要与「测试目标被拦」区分：`ipinfo.io` 被服务商拦截时把
+#     `WB_PROXY_PROBE_URL` 换成允许的地址再测；只有 `socks5h://` 报错而 `socks5://`
+#     正常时提示代理的远端 DNS（socks5h 把域名交给代理解析）。
 #   · buddyapp_enter_click 的 isFirstPage 改布尔。
 #   · 请求级错误不解绑粘性（见上）。
 #   · 昵称手动同步：fetch_account_profile 走 GET {web_base}/console/account（Bearer +
@@ -302,6 +317,14 @@
 #     防异常上游持续发无换行大块造成内存增长与 O(n²) 重扫。
 #     与看门狗共存：last_activity_at 与 first_frame_ms 是两个独立变量，一个记「最近
 #     活跃」、一个记「首次到达」，互不覆盖。前端一律 `!= null` 判断（0 是合法值）。
+#   · 首帧等待上限面板可调（server/services/upstreamtimeout.py）：长上下文请求第一段
+#     正文可能要等 100 秒以上，两层各自 120 秒的超时会随机先撞——同一密钥同一模型
+#     出现 200 / 502 交替。面板只暴露上游的 `upstream.header_timeout_seconds`
+#     （settings「出站标识与超时」段，输入 30–600 秒），管理端每请求现读、并按
+#     `READ_MARGIN_SECONDS=30` 比上游多等，确保先收到上游可读的错误。配置解析按
+#     (路径, mtime, size) 缓存且 2 秒强制重读（粗 mtime 的文件系统避免吃旧值）；
+#     老配置里 >600 但仍是正常秒数的值照常采信，只挡非正整数与 >1 小时。上游启动时
+#     只读一次 config.json，面板保存后自动触发一次优雅重载。
 #   · usage 缓存命中别名归一：按 prompt_tokens_details → 扁平别名 → input_tokens_details
 #     取第一个正值，回写全部别名；真 miss 不造字段，Responses 形状的嵌套字段只在原本
 #     就有时回填。聚合与逐帧两条路径都接。
@@ -353,6 +376,15 @@
 #         否则每次打开启动器都会把 launcher.conf 重写一遍。
 #   · 静态资源 gzip：只压静态、不压 API / 流式。本仓库外层有 cache_headers / 限流会把
 #     响应包成流式，全局 GZipMiddleware 的 minimum_size 会失效；SSE 不在压缩范围内。
+#   · 静态产物标准 MIME（server/staticmime.py）：Windows 的 Python `mimetypes` 会读
+#     注册表，个别环境把 `.js` / `.mjs` 映射成 text/plain、`.css` 映射错，严格 MIME
+#     检查下打包版前端白屏。启动时（main.py 模块导入）显式覆盖 js/mjs/css 三类，
+#     必须早于任何静态响应。
+#   · 请求日志按账号筛选：`GET /api/logs?account=…`。取值是账号列里的
+#     `昵称(uid8)` 片段，`none` 是「未采集」哨兵（只命中 account 为空**且**
+#     COALESCE(account_expected,1)=1 的行；被 IP 拦截 / 鉴权失败这种本来就没有账号的
+#     行不算）。uid8 形如 `[A-Za-z0-9_-]{4,16}`，前端下拉选项与后端 `_UID8_RE`
+#     同口径（测试里有常量守卫钉住两边）。面板切国内版 / 国际版时复位账号筛选。
 #   · /v1、/v2 数据面 CORS 面板可配：来源归一化 / 严格布尔 / 条数与长度上限 / 按路径段
 #     匹配；预检直接 204、未放行 403、白名单请求头回显、Vary: Origin 合并、与全局
 #     CORSMiddleware 共存时去重 allow-origin / 丢弃 allow-credentials。管理面
@@ -479,3 +511,33 @@
 #     handler 仍对 global 号直接跳过，不拿生产号试错。
 #   · 加号绑定号池出口（登录本身也走代理）：参考仓的加号链路在 Go 侧，本地加号在
 #     Python 面板，协议事实已读过但落点完全不同，不能照搬。
+#   · 桌面端托盘与统一数据目录（misakano `6d83a228b4` + `53db2a749f` + `3e132e11e3`）：
+#     本仓已有自己的 C# 启动器（托盘 / 开机静默 /「同时启动项目」），服务数据目录
+#     刻意留在项目内 `data/`（`WB_DATA_DIR` 可覆盖），搬到 `%APPDATA%` 会破坏便携包
+#     与容器挂载；`auth_dir` 迁移及失败回滚只在参考仓单二进制里成立，没有落点。
+#     PR #303 的显式打开浏览器 / 快照版号注入也是它自己的 CI 与 Go 启动链。
+#   · 面板单列付费变体（misakano `47e040ed4d`）：Go 内嵌面板的 UI 能力；本仓模型中心
+#     只做展示（name + id），网关选号不读 `paidId`，不引入旁路表与单列行。协议事实
+#     见「模型目录与策略」。
+#   · coding2api 的 zen 免费档链路（`9dc6de6d3b` / `a6377835d8` / `4019bc674e` /
+#     `df96c019b0`）：本仓没有 zen 渠道与 Bun 侧车，出口代理 / TLS 指纹绕过的前提
+#     不存在。
+#   · coding2api 的 legacy `/v1/completions`（`f336f6b349`）：本仓数据面是
+#     chat/completions（v1/v2）+ responses + anthropic，没有 legacy completions 的
+#     真实客户端需求；新增一条 prompt→chat 转换面要长期跟三种响应形态，收益不足。
+#   · officeace / generic 渠道 / provider binding 去重（`dfc8e447dd` / `fb9d59c5cb` /
+#     `193674bbc3`）：本仓没有 officeace 与 generic provider 体系，平台适配器是另一套
+#     Python 结构。
+#   · compose 命名卷与去掉 container_name（`0f0c271e4e`）：本仓已用 `WB_DATA_VOLUME`
+#     支持命名卷（默认 bind），且「一键更新」按固定 container_name 操作，不删。
+#   · 容器内拒绝安装 launchd（`45fd8d177c`）：本仓没有 launchd 安装脚本。
+#   · 全站 IP 黑名单中间件 / 不可续期标注（`60be129c1a`）：本地 IP 策略已在 /v1、/v2、
+#     /responses、Anthropic 入口生效；扩成全站中间件会把管理面一起挡掉（策略配错即
+#     无法登录），暂不取。不可续期标注依赖统一 credentials 表，本仓凭据按平台各自
+#     保存，没有同类字段。
+#   · P1 六项（`41a97ab2a6`）：零输出判错已有平台级 `empty_output_error`；模型黑名单
+#     已有 `models.hidden`；控制字符不能递归一刀切（本仓 CodeArts 的 PEM 私钥含
+#     换行）；入站 gzip / 按模型最小间隔 / 跨渠道批量导出在本地没有对应入口或数据面。
+#   · CodeArts 日期后缀模型的展示名收敛（`e4ae8f2237`）：本仓 `/v1/models` 的 id 带
+#     平台前缀，不存在按展示名跨渠道归一键；模型中心同时显示 name 与 id，`-1017`
+#     不会与其它渠道撞成重复模型，故 raw id 与展示名都保持现状。

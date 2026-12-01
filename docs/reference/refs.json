@@ -5,8 +5,8 @@
       "ref": "docs/reference/workbuddy-panel-ref.txt",
       "repo": "https://github.com/ithtelab/workbuddy-manager",
       "branch": "main",
-      "anchor": "51352ad4d4bff64aa76bec5ab3535bafde0601be",
-      "checked": "51352ad4d4bff64aa76bec5ab3535bafde0601be",
+      "anchor": "2f00da1e48ad825760155d7e538ef437b2074c86",
+      "checked": "51f4d9a0c633c0df82e0fbfa1ffaf81725daa5dc",
       "adapter": "upstream",
       "tests": [
         "server/tests/test_docs_packaging.py"
@@ -24,7 +24,7 @@
       "repo": "https://github.com/misakano7545/workbuddy2api-panel",
       "branch": "main",
       "anchor": "b8c466db49578ccb98030212aac96d27cb9ed52d",
-      "checked": "678ae17e01246e37f642747ad0891f7b559cb69c",
+      "checked": "47e040ed4d4fdad881547d8e6c659073778e6d47",
       "adapter": "upstream",
       "tests": [
         "server/tests/test_docs_packaging.py"
@@ -121,7 +121,7 @@
       "repo": "https://github.com/Kilo-Org/kilocode",
       "branch": "main",
       "anchor": "bfdec5496922452222223c01b4cc6c89305b0279",
-      "checked": "286c1cc596",
+      "checked": "bcf6434662812448162c28b12c63233d048f45aa",
       "adapter": "server/platforms/kilo",
       "tests": [
         "server/tests/test_platform_kilo_adapter.py"
@@ -156,8 +156,8 @@
       "ref": "docs/reference/doubao-ref.txt",
       "repo": "https://github.com/yyydsz/doubao2api",
       "branch": "main",
-      "anchor": "50ae2ef2e3",
-      "checked": "50ae2ef2e3",
+      "anchor": "cdfce2f44d3ef4760fad9641c19dae6cc163fc77",
+      "checked": "34ba860e0ef76b81535f6e331c84deabde83367e",
       "adapter": "server/platforms/doubao",
       "tests": [
         "server/tests/test_platform_doubao_adapter.py"
@@ -241,7 +241,7 @@
       "repo": "https://github.com/RobbsLuo/Coding2API",
       "branch": "main",
       "anchor": "dbb3b728e7",
-      "checked": "dbb3b728e7",
+      "checked": "f336f6b3497952cc6642e245d10547b718592f74",
       "adapter": "server/platforms/raccoon",
       "tests": [
         "server/tests/test_platform_raccoon_adapter.py"
