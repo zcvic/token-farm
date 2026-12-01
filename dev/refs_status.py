@@ -55,9 +55,12 @@ def load() -> dict:
 
 
 def save(data: dict) -> None:
+    # newline='\n'：Windows 上 write_text 默认会把 \n 翻成 CRLF，而仓库里的
+    # refs.json 是 LF —— 不锁会在每次 mark 后产生一份「整文件都改了」的假 diff。
     REFS.write_text(
         json.dumps(data, ensure_ascii=False, indent=2) + '\n',
         encoding='utf-8',
+        newline='\n',
     )
 
 
