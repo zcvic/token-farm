@@ -7,7 +7,7 @@
   · 未知模型上游会静默回落默认模型并 200，必须本地按目录拒绝；
   · v2 流式失败要退回 v1 非流式，再由 `synthesize_stream` 合成 SSE；
   · 签到没有独立领取接口，靠桌面端 `setting_info` 触发后核对账单；
-  · 积分只按「北京时间当天、points > 0」的条目汇总（01:30 前按前一天宽限）。
+  · 积分只按「北京时间当天、points > 0」的条目汇总（01:30 前今天/前一天都算）。
 """
 from __future__ import annotations
 
@@ -373,12 +373,52 @@ class RaccoonProtocolTest(unittest.TestCase):
         self.assertIn('type=income', seen['url'])
         self.assertIn('paging.limit=100', seen['url'])
 
-    def test_bill_grace_before_0130_uses_previous_day(self) -> None:
+    def test_bill_grace_before_0130_accepts_today_and_previous_day(self) -> None:
         now = datetime(2026, 9, 2, 1, 0, tzinfo=_BEIJING).timestamp()
-        bill = {'points': 300, 'created_at': _bill_time('2026-09-01')}
-        self.assertTrue(client.bill_is_today(bill, now))
-        yes = {'points': 300, 'created_at': _bill_time('2026-09-02')}
-        self.assertFalse(client.bill_is_today(yes, now))
+        prev = {'points': 300, 'created_at': _bill_time('2026-09-01')}
+        today = {'points': 300, 'created_at': _bill_time('2026-09-02')}
+        # 凌晨宽限：前一天与今天都算「今天」，不能像旧实现那样把今天漏掉。
+        self.assertTrue(client.bill_is_today(prev, now))
+        self.assertTrue(client.bill_is_today(today, now))
+        later = datetime(2026, 9, 2, 2, 0, tzinfo=_BEIJING).timestamp()
+        self.assertFalse(client.bill_is_today(prev, later))
+
+    def test_daily_reward_prefers_today_over_grace(self) -> None:
+        # 凌晨：今天 00:00 已发 300，前一天还有一条 300 —— 只算今天的 300，
+        # 不能把跨日两笔叠加成 600。
+        now = datetime(2026, 9, 2, 1, 0, tzinfo=_BEIJING).timestamp()
+        items = [
+            {'points': 300, 'created_at': _bill_time('2026-09-02')},
+            {'points': 300, 'created_at': _bill_time('2026-09-01')},
+        ]
+        self.assertEqual(client.daily_reward(items, now), 300)
+        # 今天还没到账时退回前一天。
+        only_prev = [{'points': 300,
+                      'created_at': _bill_time('2026-09-01')}]
+        self.assertEqual(client.daily_reward(only_prev, now), 300)
+
+    def test_dump_tool_writes_bodies_without_credentials(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {'WB_RACCOON_DUMP_DIR': tmp}):
+            client._dump_request('POST', 'https://x/api/web/points/v1/bills',
+                                 {'paging': {'limit': 50}})
+            client._dump_response(200, '{"code": 0, "data": {"items": []}}')
+            names = os.listdir(tmp)
+            self.assertTrue(any(n.startswith('request-') for n in names))
+            self.assertTrue(any(n.startswith('response-') for n in names))
+            blob = ''
+            for name in names:
+                with open(os.path.join(tmp, name), encoding='utf-8') as fh:
+                    blob += fh.read()
+            self.assertIn('/api/web/points/v1/bills', blob)
+            self.assertNotIn('Authorization', blob)
+            self.assertNotIn('Bearer', blob)
+
+    def test_dump_tool_is_off_by_default(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('WB_RACCOON_DUMP_DIR', None)
+            self.assertFalse(client._dump_dir())
+            self.assertEqual(client._dump_path('request', 'json'), '')
 
 
 class RaccoonAdapterTest(unittest.TestCase):

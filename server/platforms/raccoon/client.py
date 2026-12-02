@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -36,6 +37,70 @@ __all__ = [
 ]
 
 _BEIJING = timezone(timedelta(hours=8))
+
+# 调试抓包（可选）：设置 `WB_RACCOON_DUMP_DIR` 后，把上游**请求 / 响应**落到
+# 该目录，便于和桌面客户端对照签到与积分口径。默认关闭。
+#
+# 只写「方法、URL、请求体、状态码、响应体」；**不写任何请求头或凭据**
+# （Authorization / Bearer token / cookie 一律不落盘），避免把账号分享出去时
+# 连 token 一起泄露。与 `codearts/client.py` 的 `WB_CODEARTS_DUMP_DIR` 同款开关。
+DUMP_MAX_BYTES = 4 * 1024 * 1024
+
+
+def _dump_dir() -> str:
+    root = str(os.environ.get('WB_RACCOON_DUMP_DIR') or '').strip()
+    if not root:
+        return ''
+    try:
+        os.makedirs(root, exist_ok=True)
+    except OSError:
+        return ''
+    return root
+
+
+def _dump_path(kind: str, suffix: str) -> str:
+    root = _dump_dir()
+    if not root:
+        return ''
+    stamp = time.strftime('%Y%m%dT%H%M%S')
+    return os.path.join(root, f'{kind}-{stamp}-{uuid.uuid4().hex[:6]}.{suffix}')
+
+
+def _dump_json(kind: str, payload: object) -> None:
+    path = _dump_path(kind, 'json')
+    if not path:
+        return
+    try:
+        with open(path, 'w', encoding='utf-8', newline='\n') as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+def _dump_text(kind: str, text: str, suffix: str = 'txt') -> None:
+    path = _dump_path(kind, suffix)
+    if not path:
+        return
+    try:
+        with open(path, 'w', encoding='utf-8', newline='\n') as fh:
+            fh.write(text[:DUMP_MAX_BYTES])
+    except OSError:
+        pass
+
+
+def _dump_request(method: str, url: str, body: object) -> None:
+    _dump_json('request', {'method': method, 'url': url, 'body': body})
+
+
+def _dump_response(status: int, text: str) -> None:
+    try:
+        payload = json.loads(text) if text else None
+    except ValueError:
+        payload = None
+    if payload is not None:
+        _dump_json('response', {'status': status, 'body': payload})
+    else:
+        _dump_json('response', {'status': status, 'body': text[:DUMP_MAX_BYTES]})
 
 
 # ── 通用 ────────────────────────────────────────────────────
@@ -191,6 +256,9 @@ async def _request(method: str, url: str, *, token: str = '',
                    body: object = None, headers: dict[str, str] | None = None,
                    proxy: str | None = None, timeout: float,
                    stream: bool = False) -> httpx.Response:
+    dump = bool(_dump_dir())
+    if dump:
+        _dump_request(method, url, body)
     if stream:
         async with config.http_client(
                 httpx.Timeout(timeout, connect=10),
@@ -204,11 +272,14 @@ async def _request(method: str, url: str, *, token: str = '',
     async with config.http_client(
             httpx.Timeout(timeout, connect=10),
             proxy=_selected_proxy(proxy), lane='raccoon') as client:
-        return await client.request(method, url, headers=headers,
-                                    content=(json.dumps(
-                                        body, ensure_ascii=False
-                                    ).encode('utf-8') if body is not None
-                                        else None))
+        response = await client.request(method, url, headers=headers,
+                                        content=(json.dumps(
+                                            body, ensure_ascii=False
+                                        ).encode('utf-8') if body is not None
+                                            else None))
+    if dump:
+        _dump_response(response.status_code, response.text)
+    return response
 
 
 async def _read_error(response: httpx.Response) -> tuple[str, object]:
@@ -603,39 +674,57 @@ async def open_chat(account: dict, token: str, body: dict,
 
 
 async def iter_chunks(response: httpx.Response) -> AsyncIterator[dict]:
-    """把上游 SSE 读成 OpenAI chunk dict；跳过保活 / `[DONE]`。"""
+    """把上游 SSE 读成 OpenAI chunk dict；跳过保活 / `[DONE]`。
+
+    `WB_RACCOON_DUMP_DIR` 打开时，顺带把上游原始 SSE 行落盘（`chat-stream-*.sse`），
+    便于对照增量分片与结束帧。原始行不含请求头，但**包含对话内容**，用完请自行
+    清理。
+    """
     buffer: list[str] = []
-    async for line in response.aiter_lines():
-        if line == '':
-            if not buffer:
+    raw: list[str] = []
+    raw_bytes = 0
+    dump = bool(_dump_dir())
+    try:
+        async for line in response.aiter_lines():
+            if dump:
+                raw.append(line)
+                raw_bytes += len(line) + 1
+                if raw_bytes > DUMP_MAX_BYTES:
+                    dump = False
+                    raw = []
+            if line == '':
+                if not buffer:
+                    continue
+                text = '\n'.join(buffer).strip()
+                buffer = []
+                if not text or text == '[DONE]':
+                    continue
+                try:
+                    obj = json.loads(text)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict):
+                    yield obj
                 continue
+            if line.startswith('data:'):
+                buffer.append(line[5:].strip())
+            elif line.startswith(':') or line.startswith('event:') \
+                    or line.startswith('id:') or line.startswith('retry:'):
+                continue
+            elif line.strip():
+                buffer.append(line.strip())
+        if buffer:
             text = '\n'.join(buffer).strip()
-            buffer = []
-            if not text or text == '[DONE]':
-                continue
-            try:
-                obj = json.loads(text)
-            except ValueError:
-                continue
-            if isinstance(obj, dict):
-                yield obj
-            continue
-        if line.startswith('data:'):
-            buffer.append(line[5:].strip())
-        elif line.startswith(':') or line.startswith('event:') \
-                or line.startswith('id:') or line.startswith('retry:'):
-            continue
-        elif line.strip():
-            buffer.append(line.strip())
-    if buffer:
-        text = '\n'.join(buffer).strip()
-        if text and text != '[DONE]':
-            try:
-                obj = json.loads(text)
-            except ValueError:
-                obj = None
-            if isinstance(obj, dict):
-                yield obj
+            if text and text != '[DONE]':
+                try:
+                    obj = json.loads(text)
+                except ValueError:
+                    obj = None
+                if isinstance(obj, dict):
+                    yield obj
+    finally:
+        if dump and raw:
+            _dump_text('chat-stream', '\n'.join(raw), 'sse')
 
 
 def _stream_text(delta: dict) -> bool:
@@ -963,25 +1052,49 @@ def parse_bill_time(value: object) -> float:
 
 def bill_is_today(bill: dict, now: float | None = None,
                   grace_minutes: int = 90) -> bool:
-    """账单是否属于「今天」（北京时间，凌晨按前一天宽限）。
+    """账单是否属于「今天」（北京时间；凌晨宽限窗口内也接受前一天）。
 
-    积分发放发生在 00:00 后不久；如果用户在 01:30 前签到，账单可能还挂在
-    前一天，按北京时间当天硬判会把刚发的积分漏掉。
+    积分发放发生在 00:00 后不久。旧实现把 01:30 前的目标日期**整体**改成
+    前一天，于是「今天 00:00 刚发的分」被漏掉，凌晨签到误报「今天还没有积分
+    到账」（真机：2026-12-01 的 daily_grant 就是 `created_at=00:00:00`）。
+    现在今天与前一天都算：今天优先，前一天的条目只在宽限窗口内兜底。
     """
     stamp = parse_bill_time(bill.get('created_at') or bill.get('createdAt'))
     if stamp <= 0:
         return False
     current = beijing_now(now)
-    day = current.date()
+    day = datetime.fromtimestamp(stamp, tz=_BEIJING).date()
+    if day == current.date():
+        return True
     if (current.hour * 60 + current.minute) < grace_minutes:
-        day = (current - timedelta(days=1)).date()
-    return datetime.fromtimestamp(stamp, tz=_BEIJING).date() == day
+        return day == (current - timedelta(days=1)).date()
+    return False
 
 
 def daily_reward(items: list[dict], now: float | None = None) -> int:
-    """当天正向积分之和（只算 `points > 0` 的条目）。"""
-    return sum(_point(item.get('points')) for item in items
-               if bill_is_today(item, now) and _point(item.get('points')) > 0)
+    """当天正向积分之和（只算 `points > 0` 的条目）。
+
+    今天已有到账时只算今天；今天为 0 且在凌晨宽限窗口内时，退回前一天的
+    发放。两者不叠加，避免把跨日的两笔都算成「今天」。
+    """
+    current = beijing_now(now)
+    today = current.date()
+    grace = (current.hour * 60 + current.minute) < 90
+    today_sum = 0
+    grace_sum = 0
+    for item in items:
+        points = _point(item.get('points'))
+        if points <= 0:
+            continue
+        stamp = parse_bill_time(item.get('created_at') or item.get('createdAt'))
+        if stamp <= 0:
+            continue
+        day = datetime.fromtimestamp(stamp, tz=_BEIJING).date()
+        if day == today:
+            today_sum += points
+        elif grace and day == (current - timedelta(days=1)).date():
+            grace_sum += points
+    return today_sum or grace_sum
 
 
 def expire_packs(items: list[dict], *, remaining: object = None,

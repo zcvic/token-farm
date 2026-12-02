@@ -30,7 +30,7 @@
 #     **聊天也带设备头族**：设备绑定成功后上游按设备认会话，聊天不声明自己属于
 #     那台设备，就成了「已绑定设备 + 一个不带设备标识的陌生会话在调模型」——正是
 #     200108 / 200109 要抓的形态。聊天改用与桌面领取接口同一套 `X-Client-*`
-#     （`desktop-windows` / `v1.2.6` / `device_id_for(account)`）并补
+#     （`desktop-windows` / `v1.2.7` / `device_id_for(account)`）并补
 #     `Accept-Language`；本仓 UA 是 Chrome/131，正好是 Electron 桌面端的真实形状，
 #     不与平台头冲突。
 #     → constants、client._headers(desktop=True) / _chat_headers
@@ -151,7 +151,9 @@
 #     data.point_grant_popups / data.point_grant_toast 是提示。
 #     → client.claim_daily_grant（自动降级）
 #   · 签到判定：先领取，再查 bills(type=income)；只汇总 points > 0 且 created_at 属于
-#     北京时间当天（01:30 前按前一天宽限）的条目。
+#     北京时间当天的条目。01:30 前（凌晨宽限）今天与前一天都算：今天已有到账只算
+#     今天，今天为 0 才退回前一天——旧实现把目标日期整体改成前一天，会漏掉今天
+#     00:00 刚发的分（见下方 2026-12-02 真机）。
 #     → client.bill_is_today / daily_reward、adapter.checkin
 #   · 计费口径：每笔请求扣 1 积分（与 token 无关）；每日 00:00 发 300 分（7 天有效）。
 #   · 真机样本（2026-11-30）：balance: available_points=6900、daily_points=900、
@@ -159,6 +161,35 @@
 #     grant_at=当天 00:00:00+08:00，expire_at = grant_at + 168h - 1s；
 #     reward_grant +3000（登录奖励/新人礼包）无 expire_at；desktop -1（每请求扣 1 分）。
 #     `type=income` 在 v1 / v2 都生效；v2 另有 has_more / next_cursor。
+#   · 真机样本（2026-12-02，安装版 1.2.7，个人版）：
+#       balance: available_points=6856、daily_points=856、reward_points=6000、
+#       monthly/topup=0。
+#       bills(type=income) 当天条目：biz_type=daily_grant、points=300、
+#       created_at=2026-12-02T17:21:05+08:00（**实际发放时刻，不一定是 00:00**）、
+#       grant_at=2026-12-02T00:00:00+08:00、expire_at=2026-12-08T23:59:59+08:00。
+#       前一天补发条目 bill_id=`daily_makeup:<uid>:20261201:free:300:grant`，
+#       created_at=2026-12-01T00:00:00+08:00、expire_at=2026-12-01T23:59:59+08:00
+#       （**当天就过期**，不算今日到账）。reward_grant 无 expire_at。
+#       → 发放是**懒触发**的：客户端没请求前当天可能没有账单，`created_at` 记录
+#       真正发放时刻；因此 00:00~01:30 之间必须同时接受「今天」和「前一天」。
+#   · 真机样本（2026-12-02）每日领取：
+#       POST /api/web/desktop/v1/login/points/grant → {"code":0,
+#       "data":{"granted":false,"popup":null}}（当天已发过时 granted=false）。
+#       GET /api/web/office/v3/setting_info →
+#       data.daily_point_claim={enabled:false,status:"claimed",points:0,
+#       business_date_timestamp:1796140800000}（=2026-12-02 00:00:00+08:00）、
+#       data.point_grant_popups=[]。客户端只把
+#       `enabled===true && status==="claimable"` 当作「可领」，`claimed` 表示当天
+#       已领；个人版 `enabled=false`，该字段是办公侧每日领取入口，**不等于**桌面端
+#       登录发放，不能单独当作「今天已到账」的权威信号。
+#       GET /api/web/points/v1/tasks → new_user_task_states:
+#       register_pack=completed、desktop_login=completed、mobile_login=unfinished。
+#       POST /api/web/points/v2/daily-claim/prepare → HTTP 404
+#       `404 page not found`（仅企业/网页侧，桌面端不接）。
+#   · 客户端 1.2.7 的领取调用（asar 实证）：`fetchWithAuth` POST 上述 grant，
+#     头只带 `X-Client-Platform`（按 UA 归一 desktop-windows）、
+#     `X-Client-Version=v<clientInfo.version>`（即 v1.2.7），有 orgCode 才带
+#     `X-Org-Code`；**不带请求体**。仅当 `data.granted` 为真才弹 popup 并刷新积分。
 
 # 账号导入
 #   · 桌面客户端登录态（安装版 1.2.x）：
@@ -195,10 +226,10 @@
 
 # 客户端指纹
 #   · host_client_info: name=@raccoon/office-desktop、
-#     platform=desktop-windows-x64、version=v1.2.6、channel=official；
-#     clientInfo.version=1.2.6。
+#     platform=desktop-windows-x64、version=v1.2.7、channel=official；
+#     clientInfo.version=1.2.7（2026-12-02 本机安装版实测 ProductVersion 1.2.7.0）。
 #   · 领取接口按 UA 归一 `X-Client-Platform=desktop-windows`，版本头
-#     `X-Client-Version=v1.2.6`；普通对话同样带这一套（见「上游与鉴权」）。
+#     `X-Client-Version=v1.2.7`；普通对话同样带这一套（见「上游与鉴权」）。
 #     → constants.CLIENT_PLATFORM / CLIENT_VERSION
 
 # 有意偏离

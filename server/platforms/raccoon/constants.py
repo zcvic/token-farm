@@ -43,11 +43,11 @@ USER_AGENT = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
               'AppleWebKit/537.36 (KHTML, like Gecko) '
               'Chrome/131.0.0.0 Safari/537.36')
 
-# 桌面端接口（每日积分触发等）会校验客户端头。安装版 1.2.6 的领取接口按
-# UA 归一出 `desktop-windows`，版本号直接透传 `v1.2.6`；`X-Client-Device-ID`
+# 桌面端接口（每日积分触发等）会校验客户端头。安装版 1.2.7 的领取接口按
+# UA 归一出 `desktop-windows`，版本号直接透传 `v1.2.7`；`X-Client-Device-ID`
 # 优先用客户端自己的 `clientDeviceId`（见 desktop.read_device_id）。
 CLIENT_PLATFORM = 'desktop-windows'
-CLIENT_VERSION = 'v1.2.6'
+CLIENT_VERSION = 'v1.2.7'
 # 日志 / host_client_info 里的完整平台标识，仅作记录。
 CLIENT_HOST_PLATFORM = 'desktop-windows-x64'
 RACCOON_LANGUAGE = 'zh'

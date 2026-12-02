@@ -453,6 +453,27 @@ class RaccoonAdapter(PlatformAdapter):
         reward = client.daily_reward(items)
         granted = bool(grant.get('granted') or grant.get('popups')
                        or grant.get('toast'))
+        # 上游「发放」与「账单入账」之间有延迟：本次确实发了分、账单却还没
+        # 出现时，短暂等待后重查一次，避免刚领取就报「今天还没有积分到账」。
+        if reward <= 0:
+            await asyncio.sleep(1.0)
+            try:
+                retry_items = await client.bills(
+                    access, limit=50, kind='income', proxy=proxy,
+                    timeout=timeout)
+            except PlatformError:
+                retry_items = []
+            if retry_items:
+                items = retry_items
+                reward = client.daily_reward(items)
+        if reward <= 0:
+            # 账单仍未入账，但领取提示里带了本次发放的积分：以提示为准。
+            for popup in grant.get('popups') or []:
+                if isinstance(popup, dict):
+                    try:
+                        reward += int(float(popup.get('points') or 0))
+                    except (TypeError, ValueError):
+                        continue
         ok = reward > 0
         # 上游在 00:00 会主动发放；用户点「签到」时积分可能已经在账上，
         # 只有本次领取接口回 `granted` / 弹了提示才算「本次发放」。
