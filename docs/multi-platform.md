@@ -1918,6 +1918,9 @@ Qoder 的协议包含 COSY 签名、设备指纹、OAuth 设备授权、模型�
 - 请求头里的客户端指纹三件套 `x-kso-app-name` / `x-kso-app-version` /
   `x-kso-device-id` 由适配器补齐；设备号默认由 Cookie 稳定派生
   （`constants.device_id_for`），同一账号不会每次换一台设备。
+- `User-Agent` 用桌面端改写后的 Chromium UA
+  （`… Lingxi Claw/<版本> Chrome/144… Electron/40… Safari/537.36`），
+  版本与 `x-kso-app-version` 同步，而不是裸 Chrome UA —— 部分接口据此识别桌面端。
 
 ### 15.2 对话协议：三步握手
 
@@ -1933,9 +1936,10 @@ Qoder 的协议包含 COSY 签名、设备指纹、OAuth 设备授权、模型�
 **没开实扣积分时**（默认）会话 + run 按「账号 + 设备 + 模型」缓存 1 小时
 （`constants.RUN_TTL_SECONDS`），与参考实现一致；run 失效（404 且文案含 run /
 会话 / 过期 / not found / 不存在）时丢掉缓存重建一次再试。开了实扣积分后 run
-必须每轮新建（见 §15.6）。对话头另带 `X-Client-Type` / `X-Cc-Session-ID` /
-`X-Cc-Run-ID` / `X-Request-Id`，Cookie 有 `copilot_server_branch` 时再带
-`X-Cc-Region`。
+必须每轮新建（见 §15.6）。对话头另带 `Accept: text/event-stream` /
+`X-Client-Type` / `X-Client-Lang` / `X-Client-Language`（新老 app-server 各取
+其一，两个都发）/ `X-Cc-Session-ID` / `X-Cc-Run-ID` / `X-Request-Id`，Cookie 有
+`copilot_server_branch` 时再带 `X-Cc-Region`。
 
 请求体本身是 OpenAI 形状，但实测有两条硬约束（`chat.build_body`）：
 
@@ -1953,7 +1957,7 @@ Qoder 的协议包含 COSY 签名、设备指纹、OAuth 设备授权、模型�
 
 | 上游 | 处理 |
 | --- | --- |
-| `choices[].text` | 正文增量 → `delta.content` |
+| `choices[].text` | 正文增量 → `delta.content`（新版帧也可能放在 `choices[].delta.content`，两种都认） |
 | `choices[].reasoning_content` | 同层思考内容 → `delta.reasoning_content` |
 | `choices[].tool_calls` | 同层工具调用；按 `index` 聚合 `function.arguments` |
 | `finish_reason` | 唯一的结束标记；**没有** `[DONE]`，收尾帧由 `finish()` 统一发 |
@@ -2019,9 +2023,9 @@ run 生命周期（`running → completed`）后才结算，不上报的 run 永
 实现要点（`adapter._meter_*`、`client.report_status`、`settle.py`）：
 
 - 发对话前 `PUT /api/public/v1/sessions/{session_id}/execution_status`，body
-  `{group_id, status:"running", run_token, lease_seconds:90}`；成功收尾再报
-  `completed`（`terminal_reason: completed`），失败收尾报 `failed`。`completed`
-  是上游结算的**唯一触发点**，缺了就不扣费。
+  `{group_id, status:"running", run_token, session_type:"cowork_client",
+  lease_seconds:90}`；成功收尾再报 `completed`（`terminal_reason: completed`），
+  失败收尾报 `failed`。`completed` 是上游结算的**唯一触发点**，缺了就不扣费。
 - `completed` 的上报**扛得住取消**：客户端断开会让请求作用域被取消，但这时
   上报会改用独立任务补发一次——否则这次对话白跑（上游不扣费，本端也查不到
   流水）。这与参考实现「必须用独立 context」的口径一致。

@@ -38,7 +38,8 @@
 #   · 实扣积分（可选，面板 credit_meter / TF_LINGXI_CREDIT_METER）：
 #       - 不上报 execution_status 的 run **永远不结算**；上报 running
 #         （lease_seconds=90）→ completed 才会扣积分，completed 是唯一结算触发点。
-#         body: {group_id, status, run_token, [lease_seconds|terminal_reason]}
+#         body: {group_id, status, run_token, session_type, [lease_seconds|terminal_reason]}
+#         （session_type=cowork_client；1.3.52 的 execution_status 请求固定带它）
 #         → client.report_status / adapter._meter_*
 #       - 每轮新建 run（run 是计费单元）；detail 每轮还新建 session，收尾按
 #         session_id 查
@@ -54,12 +55,18 @@
 #         usage_daily、usage_hourly、api_keys.used_credit；查不到保持 NULL，绝不估算。
 #         → server/platforms/lingxi/settle.py / db.apply_deferred_credit
 #   · 请求头：基础头 Cookie / User-Agent / Referer:<base>/ / Accept:application/json；
+#     User-Agent 是桌面端 Electron 改写后的 Chromium UA：
+#       Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36
+#       (KHTML, like Gecko) Lingxi Claw/1.3.52 Chrome/144.0.7559.236
+#       Electron/40.8.2 Safari/537.36
 #     Cookie = 用户 cookie + `x-kso-app-name=win-lingxi-desktop`、
-#     `x-kso-app-version=1.3.31`、`x-kso-device-id=<DEVICE_ID>`。
-#     对话头另加 Content-Type / X-Client-Type=lingxi_claw / X-Client-Lang=zh-CN /
+#     `x-kso-app-version=1.3.52`、`x-kso-device-id=<DEVICE_ID>`。
+#     对话头另加 Content-Type / Accept=text/event-stream /
+#     X-Client-Type=lingxi_claw / X-Client-Lang=zh-CN /
+#     X-Client-Language=zh-CN（1.3.52 的 app-server 两个键都在）/
 #     X-Cc-Agent-Type / X-Request-Id / X-Cc-Session-ID / X-Cc-Run-ID；
 #     cookie 含 copilot_server_branch 时加 X-Cc-Region。
-#     → client._headers
+#     → client._agent_headers
 #   · 设备号默认由 Cookie 稳定派生（constants.device_id_for），账号里有 deviceId 则
 #     优先用账号值；同一个账号每次换设备号等于自己制造风控特征。
 #     → store.device_of
@@ -73,7 +80,8 @@
 #         上游行为不稳定）。
 #     → server/platforms/lingxi/chat.py:build_body
 #   · SSE 形状（**没有 [DONE]**，靠 choices[].finish_reason 收尾）：
-#       - choices[].text              正文增量（不是 delta.content）
+#       - choices[].text              正文增量（老抓包；新版也有
+#                                     choices[].delta.content 形状，两种都认）
 #       - choices[].reasoning_content 思考内容（与 text 同层）
 #       - choices[].tool_calls        工具调用，按 index 聚合 arguments
 #       - choices[].finish_reason     唯一的结束标记

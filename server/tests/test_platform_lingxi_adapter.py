@@ -288,6 +288,20 @@ class LingxiTranslatorTest(unittest.TestCase):
         self.assertEqual(tr.text, '你好')
         self.assertEqual(tr.reasoning, '想一想')
 
+    def test_delta_shaped_frames_are_also_accepted(self) -> None:
+        """1.3.52 的 aigateway 也可能发 `choices[].delta.content`。"""
+        tr = chat.StreamTranslator('lingxi/x')
+        chunks = tr.feed({'code': 'Success', 'choices': [
+            {'index': 0, 'delta': {'content': '你',
+                                   'reasoning_content': '想'}}]})
+        chunks += tr.feed({'code': 'Success', 'choices': [
+            {'index': 0, 'delta': {'content': '好'}}]})
+        content = ''.join(c['choices'][0]['delta'].get('content', '')
+                          for c in chunks)
+        self.assertEqual(content, '你好')
+        self.assertEqual(tr.text, '你好')
+        self.assertEqual(tr.reasoning, '想')
+
     def test_finish_reason_ends_the_stream_and_finish_emits_it(self) -> None:
         tr = chat.StreamTranslator('lingxi/x')
         tr.start()
@@ -455,10 +469,19 @@ class LingxiClientTest(unittest.TestCase):
         self.assertEqual(headers['x-cc-run-id'], 'run-1')
         self.assertEqual(headers['x-client-type'], C.CLIENT_TYPE)
         self.assertEqual(headers['x-cc-agent-type'], C.CLIENT_TYPE)
+        self.assertEqual(headers['x-client-lang'], C.CLIENT_LANG)
+        self.assertEqual(headers['x-client-language'], C.CLIENT_LANG)
+        self.assertEqual(headers['accept'], 'text/event-stream')
         self.assertIn('x-request-id', headers)
+        ua = headers['user-agent']
+        self.assertTrue(ua.startswith('Mozilla/5.0 (Windows NT 10.0; Win64; x64)'))
+        self.assertIn(f'Lingxi Claw/{C.KSO_APP_VERSION}', ua)
+        self.assertIn('Chrome/144.0.7559.236', ua)
+        self.assertIn('Electron/40.8.2', ua)
         cookie = headers['cookie']
         self.assertIn('wps_sid=abc123def456', cookie)
         self.assertIn('x-kso-app-name=win-lingxi-desktop', cookie)
+        self.assertIn(f'x-kso-app-version={C.KSO_APP_VERSION}', cookie)
         self.assertIn('x-kso-device-id=dev-1', cookie)
         self.assertEqual(seen['chat_body']['model'], 'deepseek-v4.1-flash')
 
@@ -599,9 +622,17 @@ class LingxiClientTest(unittest.TestCase):
 
         asyncio.run(go())
         self.assertEqual([s[0] for s in seen], ['PUT', 'PUT'])
+        # running 带 lease；completed 带 terminal_reason。两边都固定带
+        # session_type（1.3.52 的 execution_status 请求形状）。
+        self.assertEqual(seen[0][1], {'group_id': 'grp-1',
+                                      'status': 'running',
+                                      'run_token': 'grp-1',
+                                      'session_type': 'cowork_client',
+                                      'lease_seconds': 90})
         self.assertEqual(seen[1][1], {'group_id': 'grp-1',
                                       'status': 'completed',
                                       'run_token': 'grp-1',
+                                      'session_type': 'cowork_client',
                                       'terminal_reason': 'failed'})
 
     def test_parse_expenses_tolerates_numeric_id_and_income_rows(self) -> None:

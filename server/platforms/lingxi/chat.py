@@ -9,7 +9,8 @@
 
 响应侧与 OpenAI 有三处本质差异：
 
-  1. 正文在 `choices[].text`，不是 `delta.content`；
+  1. 正文在 `choices[].text`（新版帧也可能放在 `choices[].delta.content`），
+     两种形状都要认；
   2. **没有 `[DONE]`**，靠 `choices[].finish_reason` 收尾；
   3. `usage.total_tokens` 是「当前上下文大小」而不是本轮用量，必须自己重算。
 
@@ -350,11 +351,21 @@ class StreamTranslator:
                 continue
             index = choice.get('index')
             index = index if isinstance(index, int) and index >= 0 else 0
+            # 老抓包的正文在 `choices[].text`；1.3.52 的 aigateway 里也有
+            # `choices[].delta.content` 这一形状。两种都认，优先 `text`。
+            raw_delta = choice.get('delta')
+            raw_delta = raw_delta if isinstance(raw_delta, dict) else {}
             text = choice.get('text')
+            if not isinstance(text, str) or not text:
+                text = raw_delta.get('content')
             text = text if isinstance(text, str) else ''
             reasoning = choice.get('reasoning_content')
+            if not isinstance(reasoning, str) or not reasoning:
+                reasoning = raw_delta.get('reasoning_content')
             reasoning = reasoning if isinstance(reasoning, str) else ''
             raw_calls = choice.get('tool_calls')
+            if not isinstance(raw_calls, list) or not raw_calls:
+                raw_calls = raw_delta.get('tool_calls')
             raw_calls = raw_calls if isinstance(raw_calls, list) else []
 
             delta: dict[str, Any] = {}

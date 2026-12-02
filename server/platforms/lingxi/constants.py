@@ -53,11 +53,25 @@ EXPENSE_PATH = '/api/public/v1/credits/transaction/expense'
 # ── 客户端指纹 ──────────────────────────────────────────────
 CLIENT_TYPE = 'lingxi_claw'
 CLIENT_LANG = 'zh-CN'
-# 与参考实现一致：灵犀桌面端是 Chromium 壳，UA 只到 WebKit 段。
-USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
 
 KSO_APP_NAME = 'win-lingxi-desktop'
-KSO_APP_VERSION = '1.3.31'
+# 桌面端 `package.json` 的版本号；Electron 主进程用 `app.getVersion()` 拼进
+# `x-kso-app-version` 指纹（1.3.52 为 2026-11 的安装版）。
+KSO_APP_VERSION = '1.3.52'
+
+# 桌面端 Chromium 壳的真实 UA：Electron 启动时把默认 UA 里的
+# `<app>/` 段换成 `Lingxi Claw/`，版本号取 `app.getVersion()`。
+# 上游部分接口据此判断「是不是桌面客户端」，别只发裸 Chrome UA。
+USER_AGENT = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+              'AppleWebKit/537.36 (KHTML, like Gecko) '
+              f'Lingxi Claw/{KSO_APP_VERSION} '
+              'Chrome/144.0.7559.236 Electron/40.8.2 Safari/537.36')
+
+# 建会话与 run 生命周期上报共用的会话类型。项目会话是
+# `cowork_client_project`，本端没有项目概念，固定用普通客户端会话。
+SESSION_TYPE = 'cowork_client'
+# `execution_status` 的 running 租约（秒）。
+RUNNING_LEASE_SECONDS = 90
 
 # Cookie 里必须有的登录态字段。缺了必然 401，导入时就该拒绝。
 COOKIE_FIELDS = ('wps_sid',)

@@ -170,9 +170,14 @@ def _agent_headers(account: dict, base: str, session_id: str,
                    run_id: str) -> dict[str, str]:
     headers = {
         **_basic_headers(account, base),
+        # 对话接口是 SSE，桌面端这里发 text/event-stream（其余接口仍是 json）。
+        'Accept': 'text/event-stream',
         'Content-Type': 'application/json',
         'X-Client-Type': C.CLIENT_TYPE,
+        # 参考抓包用的是 `X-Client-Lang`；1.3.52 的 app-server 里另有
+        # `X-Client-Language`。两个都带，避免新老网关取不同的键。
         'X-Client-Lang': C.CLIENT_LANG,
+        'X-Client-Language': C.CLIENT_LANG,
         'X-Cc-Agent-Type': C.CLIENT_TYPE,
         'X-Request-Id': str(uuid.uuid4()),
         'X-Cc-Session-ID': session_id,
@@ -585,9 +590,11 @@ async def report_status(account: dict, run: dict, status: str, *,
         'group_id': gid,
         'status': status,
         'run_token': gid,
+        # 1.3.52 的 execution_status 请求体固定带 session_type，与建会话一致。
+        'session_type': C.SESSION_TYPE,
     }
     if status == 'running':
-        body['lease_seconds'] = 90
+        body['lease_seconds'] = C.RUNNING_LEASE_SECONDS
     elif reason:
         body['terminal_reason'] = reason
     path = C.EXECUTION_STATUS_PATH.format(session_id=quote(sid, safe=''))
@@ -878,7 +885,7 @@ async def _create_session(account: dict, base: str, *, proxy: str | None,
     payload = await _json_request(
         account, 'POST', f'{base}{C.SESSIONS_PATH}',
         body={
-            'session_type': 'cowork_client',
+            'session_type': C.SESSION_TYPE,
             'agent_version': 2,
             'env': {
                 'device_id': store.device_of(account),
