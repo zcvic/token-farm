@@ -6,7 +6,7 @@
 
   · **OAuth**（`account.minimax.*`）——设备码登录与 refresh token 轮换；
   · **模型**（`agent.minimax.*`）——模型目录与 Anthropic Messages 对话；
-  · **账号**（`agent.minimaxi.com` / `agent.minimax.io`）——带 `yy` /
+  · **账号**（`agent.minimax.cn` / `agent.minimax.io`）——带 `yy` /
     `x-signature` 签名的身份 / 套餐 / 签到 / 积分明细接口；
   · **控制台**（`www.minimaxi.com` / `platform.minimax.io`）——M Plan 的
     窗口余量。
@@ -360,32 +360,25 @@ def _tz_offset() -> int:
     return -int(seconds)
 
 
-def signed_request(info: dict, path: str, *, access: str, user_id: object = '',
-                   body: object = None, query: dict | None = None,
-                   now_ms: int | None = None) -> tuple[str, dict[str, str], str | None]:
-    """构造一次带 `yy` / `x-signature` 的账号 API 请求。
+def _os_name() -> str:
+    """客户端上报的 `os_name`（Electron 口径，不是 Python 的 `sys.platform`）。"""
+    platform = sys.platform.lower()
+    if platform.startswith('win'):
+        return 'Windows'
+    if platform == 'darwin':
+        return 'macOS'
+    if platform.startswith('linux'):
+        return 'Linux'
+    return 'unknown'
+
+
+def _signed_call(info: dict, path: str, params: dict[str, str], *,
+                 now: int, access: str, body: object = None,
+                 ) -> tuple[str, dict[str, str], str | None]:
+    """把参数拼成 URL，并按客户端同一套 `yy` / `x-signature` 规则签名。
 
     返回 `(url, headers, body_text)`；GET 的 body_text 为 None。
     """
-    now = int(now_ms if now_ms is not None else time.time() * 1000)
-    params: dict[str, str] = {
-        'device_platform': 'mcode',
-        'biz_id': C.SIGN_BIZ_ID,
-        'app_id': C.SIGN_APP_ID,
-        'version_code': C.SIGN_VERSION_CODE,
-    }
-    params.update({str(k): str(v) for k, v in (query or {}).items()})
-    params.update({
-        'unix': str(now),
-        'timezone_offset': str(_tz_offset()),
-        'sys_language': info['lang'],
-        'lang': info['lang'],
-        'device_id': '0',
-        'os_name': sys.platform,
-        'browser_name': 'mcode',
-        'user_id': str(user_id or '').strip() or '0',
-        'client': 'mcode',
-    })
     query_text = urllib.parse.urlencode(params)
     at = f'{path}?{query_text}'
     body_text = None if body is None else json.dumps(body, ensure_ascii=False,
@@ -408,6 +401,107 @@ def signed_request(info: dict, path: str, *, access: str, user_id: object = '',
     return f"{info['agent'].rstrip('/')}{at}", headers, body_text
 
 
+def signed_request(info: dict, path: str, *, access: str, user_id: object = '',
+                   body: object = None, query: dict | None = None,
+                   now_ms: int | None = None) -> tuple[str, dict[str, str], str | None]:
+    """主进程身份接口（`/v1/api/user/info`）的 mcode 签名请求。
+
+    参考 `account-identity.js`：`device_platform=mcode` / `client=mcode`，
+    并带 `os_name` / `browser_name=mcode`。
+    """
+    now = int(now_ms if now_ms is not None else time.time() * 1000)
+    params: dict[str, str] = {
+        'device_platform': 'mcode',
+        'biz_id': C.SIGN_BIZ_ID,
+        'app_id': C.SIGN_APP_ID,
+        'version_code': C.SIGN_VERSION_CODE,
+    }
+    params.update({str(k): str(v) for k, v in (query or {}).items()})
+    params.update({
+        'unix': str(now),
+        'timezone_offset': str(_tz_offset()),
+        'sys_language': info['lang'],
+        'lang': info['lang'],
+        'device_id': '0',
+        'os_name': sys.platform,
+        'browser_name': 'mcode',
+        'user_id': str(user_id or '').strip() or '0',
+        'client': 'mcode',
+    })
+    return _signed_call(info, path, params, now=now, access=access, body=body)
+
+
+def matrix_request(info: dict, path: str, *, access: str, user_id: object = '',
+                   body: object = None, query: dict | None = None,
+                   now_ms: int | None = None) -> tuple[str, dict[str, str], str | None]:
+    """矩阵接口（工作区 / 会员）的桌面 Runtime 签名请求。
+
+    参考 `subscription-quota/transport.js`：`device_platform=web`、
+    `client=desktop`，带 `region` / `is_desktop=1` 和真实 `user_id`；
+    **不**带 `os_name` / `browser_name`。
+    """
+    now = int(now_ms if now_ms is not None else time.time() * 1000)
+    params: dict[str, str] = {
+        'device_platform': 'web',
+        'biz_id': C.SIGN_BIZ_ID,
+        'app_id': C.SIGN_APP_ID,
+        'version_code': C.SIGN_VERSION_CODE,
+    }
+    params.update({str(k): str(v) for k, v in (query or {}).items()})
+    params.update({
+        'unix': str(now),
+        'timezone_offset': str(_tz_offset()),
+        'sys_language': info['lang'],
+        'lang': info['lang'],
+        'device_id': '0',
+        'user_id': str(user_id or '').strip() or '0',
+        'client': 'desktop',
+        'region': info['region'],
+        'is_desktop': '1',
+    })
+    return _signed_call(info, path, params, now=now, access=access, body=body)
+
+
+def web_request(info: dict, path: str, *, access: str, user_id: object = '',
+                body: object = None, query: dict | None = None,
+                now_ms: int | None = None) -> tuple[str, dict[str, str], str | None]:
+    """渲染进程 web 口径请求（签到 / 积分明细）。
+
+    参考前端 `requestParams` 生成器：`device_platform=web`、
+    `client=desktop`、`is_desktop=1`、`desktop_version=<appVersion>`，
+    并带 `os_name` / `browser_name`；`region` 由域名决定，不放进查询。
+    """
+    now = int(now_ms if now_ms is not None else time.time() * 1000)
+    params: dict[str, str] = {
+        'device_platform': 'web',
+        'biz_id': C.SIGN_BIZ_ID,
+        'app_id': C.SIGN_APP_ID,
+        'version_code': C.SIGN_VERSION_CODE,
+    }
+    params.update({str(k): str(v) for k, v in (query or {}).items()})
+    params.update({
+        'unix': str(now),
+        'timezone_offset': str(_tz_offset()),
+        'is_desktop': '1',
+        'desktop_version': C.DESKTOP_VERSION,
+        'sys_language': info['lang'],
+        'lang': info['lang'],
+        'device_id': '0',
+        'os_name': _os_name(),
+        'browser_name': 'Chrome',
+        'user_id': str(user_id or '').strip() or '0',
+        'client': 'desktop',
+    })
+    return _signed_call(info, path, params, now=now, access=access, body=body)
+
+
+_SIGNERS = {
+    'mcode': signed_request,
+    'matrix': matrix_request,
+    'web': web_request,
+}
+
+
 def _check_envelope(payload: object, what: str) -> dict:
     if not isinstance(payload, dict):
         raise PlatformError(f'{what}：上游返回不是 JSON 对象', status=502,
@@ -426,6 +520,10 @@ def _check_envelope(payload: object, what: str) -> dict:
     if isinstance(base, dict):
         code = base.get('status_code')
         if isinstance(code, (int, float)) and int(code) != 0:
+            if int(code) == 30700:
+                raise PlatformError(
+                    f'{what}：当前网络地区不可用，请更换代理出口后重试',
+                    status=403, code='region_restricted', payload=payload)
             raise PlatformError(
                 f"{what}：{_error_text(base, f'状态 {code}')}", status=502,
                 code='account_error', payload=payload)
@@ -436,8 +534,16 @@ async def account_call(realm: object, path: str, *, access: str,
                        user_id: object = '', body: object = None,
                        query: dict | None = None, proxy: str | None = None,
                        timeout: float = C.ACCOUNT_TIMEOUT,
+                       sign: str = 'mcode',
                        what: str = 'MiniMax 账号接口') -> dict:
-    """一次签名账号 API 调用；主域名不可达时切到备用域名。"""
+    """一次签名账号 API 调用；主域名不可达时切到备用域名。
+
+    `sign` 选择参数口径：`mcode`（主进程身份接口）、`matrix`（工作区 /
+    会员）、`web`（签到 / 积分明细）。三套参数不同，不能混用。
+    """
+    signer = _SIGNERS.get(sign)
+    if signer is None:
+        raise ValueError(f'unknown sign profile: {sign}')
     info = site(realm)
     origins = [info['agent']]
     if info.get('agent_fallback') and info['agent_fallback'] != info['agent']:
@@ -445,7 +551,7 @@ async def account_call(realm: object, path: str, *, access: str,
     last: Exception | None = None
     for origin in origins:
         local = {**info, 'agent': origin}
-        url, headers, body_text = signed_request(
+        url, headers, body_text = signer(
             local, path, access=access, user_id=user_id, body=body, query=query)
         try:
             async with config.http_client(_timeout(timeout),
@@ -513,7 +619,7 @@ async def fetch_membership(realm: object, access: str, user_id: str, *,
     try:
         workspace = await account_call(
             realm, C.WORKSPACE_PATH, access=access, user_id=user_id, body={},
-            proxy=proxy, timeout=timeout, what='工作区')
+            proxy=proxy, timeout=timeout, sign='matrix', what='工作区')
     except PlatformError as exc:
         if exc.status in (401, 402):
             raise
@@ -523,7 +629,7 @@ async def fetch_membership(realm: object, access: str, user_id: str, *,
         try:
             payload = await account_call(
                 realm, C.MEMBERSHIP_PATH, access=access, user_id=user_id,
-                body={}, proxy=proxy, timeout=timeout, what='套餐')
+                body={}, proxy=proxy, timeout=timeout, sign='matrix', what='套餐')
         except PlatformError as inner:
             if inner.status == 404:
                 return {}
@@ -545,7 +651,7 @@ async def fetch_membership(realm: object, access: str, user_id: str, *,
         payload = await account_call(
             realm, C.MEMBERSHIP_PATH, access=access, user_id=user_id,
             body={'workspace_id': workspace_id}, proxy=proxy, timeout=timeout,
-            what='套餐')
+            sign='matrix', what='套餐')
     except PlatformError as exc:
         if exc.status in (401, 402):
             raise
@@ -596,7 +702,7 @@ async def checkin_status(realm: object, access: str, user_id: str, *,
     payload = await account_call(
         realm, C.CHECKIN_STATUS_PATH, access=access, user_id=user_id,
         query=dict(C.CHECKIN_QUERY), proxy=proxy, timeout=timeout,
-        what='签到面板')
+        sign='web', what='签到面板')
     data = payload.get('data') if isinstance(payload.get('data'), dict) else {}
     days = data.get('days') if isinstance(data.get('days'), list) else []
     return {'days': [d for d in days if isinstance(d, dict)]}
@@ -608,7 +714,7 @@ async def claim_checkin(realm: object, access: str, user_id: str, *,
     payload = await account_call(
         realm, C.CHECKIN_CLAIM_PATH, access=access, user_id=user_id, body={},
         query=dict(C.CHECKIN_QUERY), proxy=proxy, timeout=timeout,
-        what='签到')
+        sign='web', what='签到')
     data = payload.get('data') if isinstance(payload.get('data'), dict) else {}
     return {
         'claim_result': _int_or_zero(data.get('claim_result')),
@@ -627,7 +733,8 @@ async def credit_details(realm: object, access: str, user_id: str, *,
                  'page_size': str(page_size), 'include_expired': 'true'}
         payload = await account_call(
             realm, C.CREDIT_DETAILS_PATH, access=access, user_id=user_id,
-            query=query, proxy=proxy, timeout=timeout, what='积分明细')
+            query=query, proxy=proxy, timeout=timeout,
+            sign='web', what='积分明细')
         data = payload if isinstance(payload.get('details'), list) else payload.get('data')
         if not isinstance(data, dict) or not isinstance(data.get('details'), list):
             return []
@@ -666,7 +773,11 @@ async def plan_quota(realm: object, access: str, group: str = '', *,
     except (PlatformError, httpx.HTTPError):
         pass
     try:
-        return await ask(C.PLAN_QUOTA_FALLBACK, timeout)
+        # 客户端 Runtime 走的是 coding_plan/remains，固定要求这两个查询参数；
+        # 缺了会被开放平台当成未知接口。
+        fallback = (f'{C.PLAN_QUOTA_FALLBACK}?business=Agent'
+                    '&device_platform=desktop')
+        return await ask(fallback, timeout)
     except httpx.HTTPError as exc:
         raise _network_error(exc) from exc
 

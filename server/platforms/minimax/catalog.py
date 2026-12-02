@@ -105,8 +105,10 @@ def parse_models(payload: object) -> list[dict]:
                        if isinstance(detail.get('effortOptions'), list)
                        else detail.get('effort_options')
                        if isinstance(detail.get('effort_options'), list) else [])
+        # 客户端把 `default` 也当成一个可选 effort（M3.1-Flash 的默认项），
+        # 只丢掉空值与禁用项 `none`。
         efforts = [str(x) for x in efforts
-                   if isinstance(x, str) and x not in ('', 'default', 'none')]
+                   if isinstance(x, str) and x not in ('', 'none')]
         limit = raw.get('limit') if isinstance(raw.get('limit'), dict) else {}
         item: dict[str, Any] = {
             'id': model_id,

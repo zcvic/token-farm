@@ -120,11 +120,28 @@ class MinimaxCatalogTest(unittest.TestCase):
         self.assertEqual(catalog.parse_models({'providers': []}), [])
         self.assertEqual(catalog.parse_models({'providers': [{'providerId': 'x'}]}), [])
 
+    def test_parse_live_models_keeps_default_effort(self) -> None:
+        """客户端把 `default` 也作为一个 effort；不要把它过滤掉。"""
+        payload = {'providers': [{
+            'providerId': 'minimax',
+            'config': {
+                'models': {
+                    'MiniMax-M3.1-Flash': {
+                        'thinking': {'effortOptions': ['default', 'low'],
+                                     'defaultEffort': 'default'},
+                        'thinking_config': {'mode': 'forced_on'},
+                    },
+                },
+            },
+        }]}
+        models = catalog.parse_models(payload)
+        self.assertEqual(models[0]['efforts'], ['default', 'low'])
+
     def test_default_catalog_has_m3(self) -> None:
         models = catalog.default_models()
         ids = {m['id'] for m in models}
         self.assertIn('MiniMax-M3', ids)
-        self.assertIn('MiniMax-M3.1-Flash-Preview', ids)
+        self.assertIn('MiniMax-M3.1-Flash', ids)
         self.assertTrue(all(m['type'] == 'chat' for m in models))
 
 
@@ -244,6 +261,59 @@ class MinimaxClientSigningTest(unittest.TestCase):
         self.assertEqual(url, again[0])
         self.assertEqual(headers['yy'], again[1]['yy'])
         self.assertEqual(headers['x-signature'], again[1]['x-signature'])
+
+    def test_matrix_request_uses_web_desktop_profile(self) -> None:
+        """矩阵接口（工作区 / 会员）是桌面 Runtime 口径，与身份接口不同。"""
+        url, _, body = client.matrix_request(
+            client.site('cn'), C.WORKSPACE_PATH, access='a', user_id='u1',
+            body={}, now_ms=1700000000000)
+        self.assertIn('/matrix/api/v1/user/get_user_extra_info?', url)
+        self.assertIn('device_platform=web', url)
+        self.assertIn('client=desktop', url)
+        self.assertIn('region=cn', url)
+        self.assertIn('is_desktop=1', url)
+        self.assertIn('user_id=u1', url)
+        # 桌面 Runtime 的矩阵请求不带 os_name / browser_name。
+        self.assertNotIn('os_name=', url)
+        self.assertNotIn('browser_name=', url)
+        self.assertEqual(body, '{}')
+
+    def test_web_request_matches_renderer_params(self) -> None:
+        """签到 / 积分明细走渲染进程口径：web + desktop + 真实 desktop_version。"""
+        url, _, body = client.web_request(
+            client.site('cn'), C.CHECKIN_STATUS_PATH, access='a', user_id='u1',
+            query=dict(C.CHECKIN_QUERY), now_ms=1700000000000)
+        self.assertIsNone(body)
+        self.assertIn('device_platform=web', url)
+        self.assertIn('client=desktop', url)
+        self.assertIn('desktop_version=3.1.19', url)
+        self.assertIn('os_name=', url)
+        self.assertIn('browser_name=Chrome', url)
+        self.assertIn('user_id=u1', url)
+
+    def test_plan_quota_fallback_sends_required_query(self) -> None:
+        """coding_plan/remains 必须带 business=Agent&device_platform=desktop。"""
+        urls: list[str] = []
+
+        class FakeClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def get(self, url, headers=None):
+                urls.append(url)
+                if C.PLAN_QUOTA_PATH in url:
+                    return httpx.Response(404, text='not found')
+                return httpx.Response(200, json={'model_remains': []})
+
+        with mock.patch.object(config, 'http_client',
+                               lambda *args, **kwargs: FakeClient()):
+            asyncio.run(client.plan_quota('cn', 'a', 'g-1'))
+        self.assertTrue(urls)
+        self.assertIn(f'{C.PLAN_QUOTA_FALLBACK}?business=Agent'
+                      '&device_platform=desktop', urls[-1])
 
     def test_parse_plan(self) -> None:
         windows = client.parse_plan({'model_remains': [{
