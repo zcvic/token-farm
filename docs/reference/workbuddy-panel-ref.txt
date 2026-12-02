@@ -75,7 +75,7 @@
 #     上游同提交里的 modelTiers 文案透出与 PromoNote hover 说明）。
 #   · 「限时免费」判定抽成 web/lib/model-free.ts：tags 含「免费」或 id 以 -free 结尾，
 #     两条取并集；认不出的一律不标免费。
-#   · 付费变体（misakano `47e040ed4d` / PR #310）的协议事实：`/v3/config` 的
+#   · 付费变体（misakano `47e040ed4d` / `a14fbed504` / PR #310）的协议事实：`/v3/config` 的
 #     `ModelRateLimitCap.lines[].paidId` 声明「免费 id → 付费变体」（CN hy3 → hy3-x，
 #     INTL deepseek-v4.1-flash → -sg）。官方客户端把它们并进免费那一行、免费额度撞顶
 #     后由用户切换，因此菜单与原版 `data.agents[].models` 对得上。本仓**不取**面板
@@ -487,8 +487,10 @@
 #   · 池级熔断 / ReviveStaleLinkRests / ProbeRound / NoteProbeSuccess / 主动可用性
 #     探测：本仓探针是人工触发的，没有定时 sample 整池的状态机，照搬会多出一套没人
 #     消费的修复逻辑。
-#   · 账号级 model_rules 与按账号 × 模型限流：本仓冷却是账号维度，做这个要新增
-#     「账号 × 模型」冷却表、选号时按模型过滤、并在面板暴露。
+#   · 账号级 model_rules 与按账号 × 模型限流（misakano `4f4cd0bf35` /
+#     `7d6199cb21`）：本仓冷却是账号维度，做这个要新增「账号 × 模型」冷却表、
+#     选号时按模型过滤、并在面板暴露。6004 的「先换号 / 先换模型」顺序也挂在
+#     同一层策略上，没有落点。
 #   · 上游的表格视觉改动（默认居中 + wb-table-left）：会改变全站所有表格的观感，需
 #     单独评估。
 #   · 上游的 CHANGELOG / README 赞助位 / 发版提交 / 部署文档：本仓版本线与发版流程
@@ -516,7 +518,7 @@
 #     刻意留在项目内 `data/`（`WB_DATA_DIR` 可覆盖），搬到 `%APPDATA%` 会破坏便携包
 #     与容器挂载；`auth_dir` 迁移及失败回滚只在参考仓单二进制里成立，没有落点。
 #     PR #303 的显式打开浏览器 / 快照版号注入也是它自己的 CI 与 Go 启动链。
-#   · 面板单列付费变体（misakano `47e040ed4d`）：Go 内嵌面板的 UI 能力；本仓模型中心
+#   · 面板单列付费变体（misakano `47e040ed4d` / `a14fbed504`）：Go 内嵌面板的 UI 能力；本仓模型中心
 #     只做展示（name + id），网关选号不读 `paidId`，不引入旁路表与单列行。协议事实
 #     见「模型目录与策略」。
 #   · coding2api 的 zen 免费档链路（`9dc6de6d3b` / `a6377835d8` / `4019bc674e` /

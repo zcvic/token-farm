@@ -9,7 +9,8 @@
 #       stream.ts / constants.ts（v1/v2 差异、OAuth、思考档位）
 #   · zhlcba/dsh-raccoon-connect
 #       upstream-protocol.md（实测头、目录、对话、刷新、识图、风控）
-#   · RobbsLuo/Coding2API （网页 JWT 交叉核对）
+#   · RobbsLuo/Coding2API （网页 JWT 交叉核对；`25cd067e87` 的 Lingxi
+#     PermissionDenied 语义落到灵犀适配层，协议事实见 lingxi-ref.txt）
 #   · xxhhlk/raccoon2api
 #       仓库只有 README.md / LICENSE，没有源码；只作协议摘要参考。
 #

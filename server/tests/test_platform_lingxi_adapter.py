@@ -28,7 +28,9 @@ from server.platforms import settings as runtime_settings
 from server.platforms.base import PlatformError
 from server.platforms.lingxi import (catalog, chat, client, constants as C,
                                      settle, store)
-from server.platforms.lingxi.adapter import LingxiAdapter
+from server.platforms.lingxi.adapter import (
+    LingxiAdapter, PERMISSION_DENIED_COOLDOWN_MAX_SECONDS,
+    PERMISSION_DENIED_COOLDOWN_SECONDS)
 from server.platforms.sse import DONE, openai_sse
 from server.services import requestctx
 
@@ -373,6 +375,23 @@ class LingxiTranslatorTest(unittest.TestCase):
                           for c in chunks)
         self.assertEqual(content, 'ok')
 
+    def test_permission_denied_frame_does_not_steal_user_unauthorized(self):
+        """两者文案只差两个字：401 的 `UserUnauthorized` 必须先判成鉴权失效。"""
+        tr = chat.StreamTranslator('lingxi/x')
+        with self.assertRaises(chat.StreamError) as ctx:
+            tr.feed({'code': 'PermissionDenied', 'message': '无权限'})
+        self.assertEqual(ctx.exception.code, 'permission_denied')
+
+        tr = chat.StreamTranslator('lingxi/x')
+        with self.assertRaises(chat.StreamError) as ctx:
+            tr.feed({'code': 'UserUnauthorized', 'message': '用户无权限'})
+        self.assertEqual(ctx.exception.code, 'auth_expired')
+
+        tr = chat.StreamTranslator('lingxi/x')
+        # 正文里的「无权限」不能被当诊断字段；能正常产出 chunk 就不抛异常。
+        chunks = tr.feed({'code': 'Success', 'choices': [{'text': '无权限'}]})
+        self.assertTrue(chunks)
+
     def test_empty_completion_is_aggregated_without_content(self) -> None:
         tr = chat.StreamTranslator('lingxi/x')
         tr.feed({'code': 'Success', 'choices': [{'finish_reason': 'stop'}]})
@@ -417,6 +436,32 @@ class LingxiClientTest(unittest.TestCase):
         err = client.classify(400, {'code': 'AuditFailed',
                                     'message': '内容被审核'}, '失败')
         self.assertEqual((err.status, err.code), (400, 'audit_blocked'))
+
+    def test_classify_permission_denied_is_account_restricted(self) -> None:
+        """403 的 `PermissionDenied` 是账号对话通路被收回，不是模型不存在。"""
+        for body in ({'code': 'PermissionDenied', 'message': '无权限'},
+                     {'message': '无权限'},
+                     {'code': '403000001'}):
+            err = client.classify(403, body, '失败')
+            self.assertEqual((err.status, err.code),
+                             (403, 'permission_denied'))
+            self.assertIn('PermissionDenied', err.message)
+
+        # 401 的「用户无权限」必须先判鉴权：重贴 Cookie 能好。
+        err = client.classify(401, {'code': 'UserUnauthorized',
+                                    'message': '用户无权限'}, '失败')
+        self.assertEqual((err.status, err.code), (401, 'auth_expired'))
+
+        # 其它 403 保持原口径（本仓没有「软失败」一档）。
+        err = client.classify(403, {'message': 'forbidden'}, '失败')
+        self.assertEqual((err.status, err.code), (404, 'model_not_found'))
+
+    def test_permission_denied_predicate_ignores_model_body(self) -> None:
+        self.assertTrue(client.is_permission_denied(
+            {'code': 'PermissionDenied'}))
+        self.assertTrue(client.is_permission_denied({'message': '无权限'}))
+        self.assertFalse(client.is_permission_denied({
+            'code': 'Success', 'choices': [{'text': '无权限'}]}))
 
     # ── 三步握手 ─────────────────────────────────────────
     def test_open_chat_runs_handshake_and_sends_agent_headers(self) -> None:
@@ -987,6 +1032,49 @@ class LingxiAdapterTest(unittest.TestCase):
         for uid in ('lx_1', 'lx_2'):
             self.assertFalse(store.read_account(uid).get('coolingUntil'))
 
+    def test_permission_denied_cools_account_and_stops_rotation(self) -> None:
+        self._seed(uid='lx_1')
+        self._seed(uid='lx_2')
+        seen: list[str] = []
+
+        async def fake_open(account, body, model, **kwargs):
+            seen.append(str(account.get('uid')))
+            raise PlatformError('上游拒绝该账号的对话通路', status=403,
+                                code='permission_denied')
+
+        with mock.patch.object(client, 'open_chat', new=fake_open):
+            with self.assertRaises(PlatformError) as ctx:
+                asyncio.run(self.adapter.chat('default', {
+                    'messages': [{'role': 'user', 'content': 'hi'}]}))
+        self.assertEqual(ctx.exception.code, 'permission_denied')
+        # 同池账号通常同源：当前请求不再换号重撞。
+        self.assertEqual(seen, ['lx_1'])
+        raw = store.read_account('lx_1')
+        remaining = raw['coolingUntil'] - time.time()
+        self.assertGreater(
+            remaining, PERMISSION_DENIED_COOLDOWN_SECONDS - 60)
+        self.assertIn('PermissionDenied', raw.get('coolingReason') or '')
+        self.assertFalse(store.read_account('lx_2').get('coolingUntil'))
+
+    def test_permission_denied_cooldown_doubles_then_caps(self) -> None:
+        self._seed(uid='lx_1')
+        base = PERMISSION_DENIED_COOLDOWN_SECONDS
+        ceiling = PERMISSION_DENIED_COOLDOWN_MAX_SECONDS
+        exc = PlatformError('无权限', status=403, code='permission_denied')
+
+        self.assertTrue(self.adapter._cool_down('lx_1', exc))
+        first = store.read_account('lx_1')['coolingUntil'] - time.time()
+        self.assertAlmostEqual(first, base, delta=60)
+
+        self.assertTrue(self.adapter._cool_down('lx_1', exc))
+        second = store.read_account('lx_1')['coolingUntil'] - time.time()
+        self.assertAlmostEqual(second, 2 * base, delta=60)
+
+        for _ in range(20):
+            self.adapter._cool_down('lx_1', exc)
+        capped = store.read_account('lx_1')['coolingUntil'] - time.time()
+        self.assertAlmostEqual(capped, ceiling, delta=60)
+
     # ── 对话 ──────────────────────────────────────────────
     def test_chat_nonstream_aggregates_sse(self) -> None:
         self._seed()
@@ -1084,6 +1172,29 @@ class LingxiAdapterTest(unittest.TestCase):
                 asyncio.run(collect())
         self.assertEqual(ctx.exception.status, 400)
         self.assertEqual(ctx.exception.code, 'audit_blocked')
+
+    def test_chat_stream_permission_denied_cools_the_account(self) -> None:
+        self._seed()
+
+        async def fake_open(account, body, model, **kwargs):
+            return _FakeResponse(_sse(
+                {'code': 'Success', 'choices': [{'text': 'hi'}]},
+                {'code': 'PermissionDenied', 'message': '无权限'}))
+
+        async def collect():
+            result = await self.adapter.chat('default', {
+                'stream': True,
+                'messages': [{'role': 'user', 'content': 'hi'}]})
+            return [c async for c in result.stream]
+
+        with mock.patch.object(client, 'open_chat', new=fake_open):
+            with self.assertRaises(PlatformError) as ctx:
+                asyncio.run(collect())
+        self.assertEqual(ctx.exception.status, 403)
+        self.assertEqual(ctx.exception.code, 'permission_denied')
+        # 流式已经发出 200 头，当前请求无法换号；但账号必须冷却。
+        raw = store.read_account('lx_1')
+        self.assertGreater(raw.get('coolingUntil') or 0, time.time())
 
     def test_stream_error_reaches_the_sse_layer_as_502(self) -> None:
         self._seed()

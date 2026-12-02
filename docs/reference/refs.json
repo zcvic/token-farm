@@ -24,7 +24,7 @@
       "repo": "https://github.com/misakano7545/workbuddy2api-panel",
       "branch": "main",
       "anchor": "b8c466db49578ccb98030212aac96d27cb9ed52d",
-      "checked": "47e040ed4d4fdad881547d8e6c659073778e6d47",
+      "checked": "50248300b0304fb179dadbae19e7867ea3b9aeed",
       "adapter": "upstream",
       "tests": [
         "server/tests/test_docs_packaging.py"
@@ -95,7 +95,7 @@
       "repo": "https://github.com/wearetheone777/dumate2api",
       "branch": "main",
       "anchor": "db5c43483334618139464cc467bd28cf7a678004",
-      "checked": "ec71b06a71",
+      "checked": "cced49c4835dbd827a62e102f1be45f75231cdaa",
       "adapter": "server/platforms/dumate",
       "tests": [
         "server/tests/test_platform_dumate_adapter.py"
@@ -121,7 +121,7 @@
       "repo": "https://github.com/Kilo-Org/kilocode",
       "branch": "main",
       "anchor": "bfdec5496922452222223c01b4cc6c89305b0279",
-      "checked": "bcf6434662812448162c28b12c63233d048f45aa",
+      "checked": "e5ec05d949f9665406ed78cdfc17b88e2541f2f2",
       "adapter": "server/platforms/kilo",
       "tests": [
         "server/tests/test_platform_kilo_adapter.py"
@@ -157,7 +157,7 @@
       "repo": "https://github.com/yyydsz/doubao2api",
       "branch": "main",
       "anchor": "cdfce2f44d3ef4760fad9641c19dae6cc163fc77",
-      "checked": "34ba860e0ef76b81535f6e331c84deabde83367e",
+      "checked": "6f26ba01d262b1fb13ad0c8f36f20ea5b942b6b3",
       "adapter": "server/platforms/doubao",
       "tests": [
         "server/tests/test_platform_doubao_adapter.py"
@@ -240,8 +240,8 @@
       "ref": "docs/reference/raccoon-ref.txt",
       "repo": "https://github.com/RobbsLuo/Coding2API",
       "branch": "main",
-      "anchor": "dbb3b728e7",
-      "checked": "f336f6b3497952cc6642e245d10547b718592f74",
+      "anchor": "25cd067e878f76264ed02b92293de44198468a0a",
+      "checked": "163664b406b720a9b4abbf76e8da5433e7c34bfa",
       "adapter": "server/platforms/raccoon",
       "tests": [
         "server/tests/test_platform_raccoon_adapter.py"

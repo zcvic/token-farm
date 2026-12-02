@@ -16,9 +16,11 @@
 灵犀有两个基址（`lingxi.wps.cn` 与登录域 `lingxi.kdocs.cn`）：部分账号的会话
 只在一侧有效，所有只读接口都按「先主站、再登录域」试。
 
-错误口径（`PROTOCOL.md` §5）：**只有明确的鉴权失败才报 401**，其余 4xx 归 404，
-5xx 原样，兜底 502；审核拦截是 400 `audit_blocked`，且只匹配诊断字段，不匹配
-模型正文（正文里出现 `sensitive` 这种普通英文词很常见）。
+错误口径（`PROTOCOL.md` §5）：**只有明确的鉴权失败才报 401**；403 的诊断字段
+点名 `PermissionDenied` / `403000001` /「无权限」时是**账号对话通路被收回**，
+报 403 `permission_denied`（由适配层冷却）；其余 4xx 归 404，5xx 原样，兜底
+502。审核拦截是 400 `audit_blocked`，且只匹配诊断字段，不匹配模型正文（正文里
+出现 `sensitive` 这种普通英文词很常见）。
 """
 from __future__ import annotations
 
@@ -44,7 +46,8 @@ __all__ = [
     'redeem_gift_outcome',
     'open_chat', 'iter_frames', 'parse_balance', 'parse_expenses',
     'session_expenses', 'report_status', 'parse_tasks', 'claim_outcome',
-    'classify', 'is_audit', 'beijing_date', 'normalize_user_cookie',
+    'classify', 'is_audit', 'is_permission_denied', 'is_auth_failure',
+    'beijing_date', 'normalize_user_cookie',
     'forget_run',
 ]
 
@@ -61,6 +64,21 @@ _AUDIT_FIELDS = (
 )
 _AUTH_MARKERS = re.compile(r'unauthor|登录|凭据|credential|cookie|sid|expired',
                            re.I)
+# 账号**对话通路权限被收回**（`PermissionDenied` / `403000001` / 文案「无权限」）。
+# 与 401 的区别是决定性的：cookie 与额度都还在（账号面 profile / balance /
+# tasks / plans 照常 200），只有对话面被上游拒绝；换号、重贴 Cookie、换通路
+# 都无效（2026-12-01 Coding2API 实测三号 × 四条通路 × 10 个
+# `X-Client-Type` 枚举值全拒）。若不单独判，它会被当成「模型/参数不对」而
+# 且账号永远不冷却，调度器会持续重撞同一个号。
+_PERMISSION_DENIED = re.compile(
+    r'permissiondenied|403000001|无权限|没有使用.{0,8}权限', re.I)
+# 帧内错误里的鉴权失效。比 HTTP 体上的 `_AUTH_MARKERS` 更窄（不带裸 `sid`）：
+# 帧的 `message` 里有「会话 sid」这类普通描述，宽匹配会把 run 过期误判成
+# Cookie 失效。`UserUnauthorized` 必须先于 `无权限` 判，两个文案只差两个字。
+_AUTH_FRAME = re.compile(
+    r'unauthor|unauthenticated|login required|not logged in|wps_sid|'
+    r'登录(?:态)?.{0,4}(?:失效|过期|无效)|凭据.{0,4}(?:失效|过期|无效)',
+    re.I)
 
 
 def _text_of(value: object, limit: int = 400) -> str:
@@ -106,11 +124,26 @@ def is_audit(value: object) -> bool:
     return bool(text) and any(marker in text for marker in _AUDIT_MARKERS)
 
 
+def is_permission_denied(value: object) -> bool:
+    """是否是「账号对话通路被收回」。与 `is_audit` 一样**只看诊断字段**。"""
+    text = _audit_text(value)
+    return bool(text) and bool(_PERMISSION_DENIED.search(text))
+
+
+def is_auth_failure(value: object) -> bool:
+    """帧内错误的鉴权失效判定；只取诊断字段，口径见 `_AUTH_FRAME`。"""
+    text = _audit_text(value)
+    return bool(text) and bool(_AUTH_FRAME.search(text))
+
+
 def classify(status: int, body: object, fallback: str) -> PlatformError:
     """上游失败 → 带 HTTP 语义的 `PlatformError`。
 
     关键规则：**只有明确的鉴权失败才报 401**，否则会把账号误标成「未登录」
     并从号池里摘掉；其余 4xx 一律 404（模型或参数不对），5xx 原样，兜底 502。
+    `403` 里点名 `PermissionDenied` / `403000001` / 「无权限」的是**账号对话
+    通路被收回**（cookie 有效、额度也在），单独报 403 `permission_denied`，
+    由适配层冷却账号；其余 403 仍是原来的 404（本仓没有「软失败」一档）。
     """
     detail = _text_of(body)
     message = fallback if not detail else f'{fallback}：{detail}'
@@ -118,9 +151,16 @@ def classify(status: int, body: object, fallback: str) -> PlatformError:
         return PlatformError(message, status=400, code='audit_blocked',
                              payload=body)
     if status in (401, 403):
+        # 鉴权必须先判：401 的 `UserUnauthorized`（「用户无权限」）与通路被
+        # 收回只差两个字，顺序反了会让「重贴 Cookie 能好」的号吃长冷却。
         if not detail or _AUTH_MARKERS.search(detail):
             return PlatformError(message, status=401, code='auth_expired',
                                  payload=body)
+        if status == 403 and is_permission_denied(body):
+            return PlatformError(
+                f'{fallback}：上游拒绝该账号的对话通路（PermissionDenied，'
+                f'换号 / 重贴 Cookie 无效）：{detail}',
+                status=403, code='permission_denied', payload=body)
         return PlatformError(message, status=404, code='model_not_found',
                              payload=body)
     if status in (400, 404, 422):

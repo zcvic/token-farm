@@ -94,9 +94,25 @@
 #     → 400 audit_blocked。
 #     → chat._diagnostics / Adapter._translate_error
 #   · 错误映射：401/403 且文案匹配 /unauthor|登录|凭据|credential|cookie|sid|expired/i
-#     （或文案为空）→ 401 auth_expired，否则 → 404；400/404/422 → 404；5xx 原样；
-#     其它 → 502。
-#     → client.classify
+#     （或文案为空）→ 401 auth_expired；403 且诊断字段点名 PermissionDenied /
+#     403000001 /「无权限」→ 403 permission_denied（账号对话通路被收回，见下）；
+#     其余 403 → 404；400/404/422 → 404；5xx 原样；其它 → 502。
+#     → client.classify / is_auth_failure / is_permission_denied
+#   · `PermissionDenied`（`403` / `403000001` / 文案「无权限」）是**账号对话
+#     通路权限被收回**，不是瞬时故障，也不是 cookie 失效：
+#       - cookie 与额度都有效（账号面 profile / balance / tasks / plans 全 200），
+#         只有对话面被拒；换号、重贴 Cookie、换通路都无效。2026-12-01
+#         Coding2API 实测三号 × 四条通路（agent-runtime HTTP / cowork_web WS /
+#         cowork_client WS / ai-gateway）× 10 个 X-Client-Type 枚举值全拒，
+#         故 magpie 的「403 回落 cowork_web」在本渠道不成立。
+#       - 判定必须在鉴权之后：401 的 `UserUnauthorized`（「用户无权限」）与它
+#         只差两个字，先判通路会误把「重贴能好」的号放进长冷却。
+#       - 同时以 HTTP 403 与 HTTP 200 帧内错误两种形态出现，两处同判；帧内
+#         只读诊断字段（code / message / ...），不看正文。
+#       - 冷却：6h 起步、连续命中翻倍、封顶 3 天；命中后当前请求不再换号
+#         （同池账号通常同源，反复重撞是上游判「自动化」的证据）。成功一次清零。
+#     → client.classify / chat.StreamTranslator.feed /
+#       adapter._cool_down / PERMISSION_DENIED_COOLDOWN_*
 #   · 模型目录：GET /api/aioffice/v1/sessions/plans → data.plans[] + data.models[]，
 #     顺序保持；字段 key / name / desc / tag / intro / multiplier /
 #     support_multimodal / max_context_tokens / max_input_tokens / max_new_tokens /
@@ -153,3 +169,5 @@
 #   · 自动裁剪上下文：参考仓 0.0.20 删掉了 `src/protocol/budget.ts`，本仓本来就不裁剪
 #     messages（constants.MAX_PROMPT_TOKENS 只是 1M 的声明上限，聊天路径里没有按
 #     token 预算丢消息的逻辑），已对齐。
+#   · PermissionDenied 的连续命中计数只在适配器进程内（冷却截止时间已落盘），
+#     重启后最多少翻一倍；参考仓把计数放在调度器的候选状态里，效果相同。

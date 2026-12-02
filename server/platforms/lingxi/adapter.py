@@ -50,6 +50,15 @@ SETTING_MODELS_ATTEMPT = 'platforms.lingxi.models_attempt'
 # 「维持旧行为：直接上抛、不换号不冻结」，由设置项开启。
 QUOTA_COOLDOWN_SECONDS = 3600
 
+# 账号**对话通路权限被收回**（403 PermissionDenied / 403000001 /「无权限」）的
+# 冷却：6h 起步、连续命中翻倍、封顶 3 天。与 429 / 5xx 不同，它不会自己好——
+# Cookie 与额度都还在（账号面 profile / balance / tasks / plans 全 200），只有
+# 对话面被拒；换号、重贴 Cookie、换通路都无效（Coding2API 2026-12-01 实测
+# 三号 × 四条通路 × 10 个 X-Client-Type 全拒）。起步取 6h 比临时风控保守，
+# 但不锁一周：万一是上游灰度回滚，静默一周的代价太大。
+PERMISSION_DENIED_COOLDOWN_SECONDS = 6 * 3600
+PERMISSION_DENIED_COOLDOWN_MAX_SECONDS = 3 * 86400
+
 # 任务中心的状态词（桌面客户端）：可领取 / 已领取；其余（incomplete）需要
 # 用户在客户端完成对应动作，本端只展示、不代做。
 _TASK_DONE_STATUS = {'claimed', 'completed', 'done', 'finished'}
@@ -162,6 +171,9 @@ class LingxiAdapter(PlatformAdapter):
         # 同一账号的任务写操作串行（领取 / 绑邀请码 / 兑换），避免连点重复提交。
         self._task_locks: dict[str, asyncio.Lock] = {}
         self._last_used: dict[str, float] = {}
+        # 连续命中 PermissionDenied 的次数（uid -> n）；成功一次即清零。只放
+        # 进程内：冷却截止时间已经落盘，重启后最多少翻一倍，不会重复长冷却。
+        self._permission_hits: dict[str, int] = {}
         self._probes: dict[str, tuple[float, dict]] = {}
         self._credits: dict[str, tuple[float, dict]] = {}
         self._limiter = AccountLimiter(self.name)
@@ -928,7 +940,18 @@ class LingxiAdapter(PlatformAdapter):
 
     def _cool_down(self, uid: str, exc: PlatformError) -> bool:
         """按设置把出错的账号冻结一段时间；返回 True = 应换下一个账号。"""
-        if exc.status == 402:
+        reason = f'chat {exc.status}'
+        if exc.code == 'permission_denied':
+            if not uid:
+                return False
+            hits = self._permission_hits.get(uid, 0) + 1
+            self._permission_hits[uid] = hits
+            seconds = min(
+                PERMISSION_DENIED_COOLDOWN_SECONDS * (2 ** min(hits - 1, 20)),
+                PERMISSION_DENIED_COOLDOWN_MAX_SECONDS)
+            reason = ('chat 403 PermissionDenied（上游拒绝该账号的对话通路，'
+                      '换号 / 重贴 Cookie 无效）')
+        elif exc.status == 402:
             seconds = QUOTA_COOLDOWN_SECONDS
         elif exc.status == 429:
             seconds = runtime_settings.cooldown_429(self.name) or 60
@@ -939,7 +962,7 @@ class LingxiAdapter(PlatformAdapter):
         if seconds <= 0 or not uid:
             return False
         try:
-            store.set_cooling(uid, time.time() + seconds, f'chat {exc.status}')
+            store.set_cooling(uid, time.time() + seconds, reason)
         except (FileNotFoundError, ValueError, OSError):
             return False
         return True
@@ -986,6 +1009,11 @@ class LingxiAdapter(PlatformAdapter):
                 if affinity and (exc.status in (401, 403, 429)
                                  or exc.status >= 500):
                     self._affinity.unbind(affinity)
+                # 对话通路被收回是账号级事实，不是瞬时故障：冷却后**当前请求
+                # 不再换号**（同池账号通常同源，连续重撞只会加深自动化判定）。
+                if exc.code == 'permission_denied':
+                    self._cool_down(uid, exc)
+                    raise
                 # 401 是 Cookie 失效：冻了也不会自己好，只换号不冷却。
                 if exc.status != 401 and self._cool_down(uid, exc):
                     continue
@@ -1000,6 +1028,7 @@ class LingxiAdapter(PlatformAdapter):
             if affinity:
                 self._affinity.bind(affinity, uid)
             if result.stream is None and result.raw_stream is None:
+                self._permission_hits.pop(uid, None)
                 release()
                 return result
             inner = result.closer
@@ -1244,9 +1273,13 @@ class LingxiAdapter(PlatformAdapter):
                                     model=wrapper_model, account_hint=uid,
                                     realm=store.REALM)
             except chatproto.StreamError as exc:
-                raise PlatformError(exc.message, status=400
-                                    if exc.code == 'audit_blocked' else 502,
-                                    code=exc.code) from exc
+                raise PlatformError(
+                    exc.message,
+                    status=(400 if exc.code == 'audit_blocked'
+                            else 401 if exc.code == 'auth_expired'
+                            else 403 if exc.code == 'permission_denied'
+                            else 502),
+                    code=exc.code) from exc
             finally:
                 await _close()
                 await self._meter_finish(account, meter, failed=not ok)
@@ -1283,8 +1316,15 @@ class LingxiAdapter(PlatformAdapter):
                 chat.error = exc.message
                 failure = PlatformError(
                     exc.message,
-                    status=400 if exc.code == 'audit_blocked' else 502,
+                    status=(400 if exc.code == 'audit_blocked'
+                            else 401 if exc.code == 'auth_expired'
+                            else 403 if exc.code == 'permission_denied'
+                            else 502),
                     code=exc.code)
+                # 流已经返回 200 之后才发现对话通路被收回：头都发出去了，
+                # 当前请求无法换号，但账号必须冷却，否则后续请求继续重撞。
+                if exc.code == 'permission_denied':
+                    self._cool_down(uid, failure)
             except PlatformError as exc:
                 chat.error = exc.message
                 failure = exc
@@ -1297,6 +1337,8 @@ class LingxiAdapter(PlatformAdapter):
             # 的空流，日志里也还是 200。
             if failure is not None:
                 raise failure
+            # 整条流正常跑完才算「恢复」：只有这时才清掉连续命中计数。
+            self._permission_hits.pop(uid, None)
 
         chat.stream = relay()
         return chat

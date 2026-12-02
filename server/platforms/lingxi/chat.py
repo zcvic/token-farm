@@ -14,8 +14,8 @@
   2. **没有 `[DONE]`**，靠 `choices[].finish_reason` 收尾；
   3. `usage.total_tokens` 是「当前上下文大小」而不是本轮用量，必须自己重算。
 
-`code !== "Success"` 与审核标记都是**流内错误**，必须以异常形式抛给上层：
-安静吞掉会让客户端看到一条正常结束的空流。
+`code !== "Success"`、审核标记、鉴权失效与 `PermissionDenied` 都是**流内
+错误**，必须以异常形式抛给上层：安静吞掉会让客户端看到一条正常结束的空流。
 """
 from __future__ import annotations
 
@@ -328,13 +328,24 @@ class StreamTranslator:
     def feed(self, frame: object) -> list[dict]:
         if not isinstance(frame, dict) or self._closed or self._seen_finish:
             return []
-        # 审核拦截：只匹配诊断字段，模型正文不参与（见 client.is_audit）。
-        from .client import is_audit  # noqa: PLC0415 —— 避免循环导入
+        # 错误判定只匹配诊断字段，模型正文不参与（见 client 的三个 is_*）。
+        from .client import (  # noqa: PLC0415 —— 避免循环导入
+            _text_of, is_audit, is_auth_failure, is_permission_denied)
+        # 鉴权必须先判：401 的 `UserUnauthorized`（「用户无权限」）与通路被
+        # 收回的「无权限」只差两个字，顺序反了会把能重贴好的号放进长冷却。
+        if is_auth_failure(frame):
+            self._fail(StreamError(
+                f'灵犀上游登录态失效：{_text_of(frame) or "上游错误"}',
+                code='auth_expired'))
         if is_audit(frame):
             self._fail(StreamError('灵犀上游返回 AuditFailed：内容被审核拦截',
                                    code='audit_blocked'))
+        if is_permission_denied(frame):
+            self._fail(StreamError(
+                '灵犀上游拒绝该账号的对话通路（PermissionDenied，'
+                f'换号 / 重贴 Cookie 无效）：{_text_of(frame) or "上游错误"}',
+                code='permission_denied'))
         if not _success_code(frame.get('code')):
-            from .client import _text_of  # noqa: PLC0415
             self._fail(StreamError(
                 f'灵犀上游返回 {frame.get("code")}：'
                 f'{_text_of(frame) or "上游错误"}'))

@@ -50,7 +50,9 @@
 #       - `SSE_ACK.ack_client_meta`   会话 id（本轮只解析不保存）
 #     → chat.StreamTranslator.feed
 #   · 历史压平：豆包没有多轮消息数组，历史按「用户：/ 助手：/ 系统：」拼成一段放在
-#     最后一条 user 之前（参考实现 `flatten_history`）。
+#     最后一条 user 之前（参考实现 `flatten_history`）。2026-12-02 `6f26ba01d2`
+#     修正两个口径：排除的是**最后一条 user 自身**（按 index，不按「最后一条」），
+#     且 `system` / `developer` 一并压进历史，避免丢系统提示。
 #     → chat.flatten_messages
 #   · 首轮请求体（参考仓 `4d625b1b45` 的最终形态）：工作模式下
 #     `option.general_task_param` 保留旧结构，**再叠加**顶层 `ext.general_task_param`
@@ -96,10 +98,13 @@
 #     用户。
 #   · **SSE 心跳**：参考实现按 `heartbeat_seconds` 补 `: ping` 防中间层判超时。本仓
 #     的流式出口由网关统一管理，豆包上游本身有心跳事件，暂不额外补帧。
-#   · **agent 工具链**：MCP server（`72c8ffe82b`）、`local.workspace.apply` 真实落盘
-#     （`cd2d68bb0a`）、cmd_call 轮询与本地工具声明（`98c2967cad`）、tool_calls 桥接
-#     （`2a6b0aa4dc` / `34ba860e0e`）。本仓是纯文本转发，工具调用由下游客户端执行；
-#     在网关里执行本地命令既违背单向转发边界，也没有可信的工作目录与权限模型。
+#   · **agent 工具链**：MCP server（`72c8ffe82b` / `6f26ba01d2` 的 MCP / agent
+#     沙箱 confinement）、`local.workspace.apply` 真实落盘（`cd2d68bb0a`）、
+#     cmd_call 轮询与本地工具声明（`98c2967cad`）、tool_calls 桥接
+#     （`2a6b0aa4dc` / `34ba860e0e` / `6f26ba01d2` 的 `tool_call_id`）、msg/ack
+#     失败重试（`cf4a7f3af9`，避免流式请求卡成空响应）。本仓是纯文本转发，
+#     工具调用由下游客户端执行；在网关里执行本地命令既违背单向转发边界，
+#     也没有可信的工作目录与权限模型。
 #   · **扫码登录 `aid=497858`**（`660fbc4aa3`）：本仓只支持抓包导入 Cookie，见上。
 #   · 不引入参考仓的 HTTP 服务、面板、密钥分发与按密钥用量统计（本仓的密钥 /
 #     白名单 / 统计是同一套）。
