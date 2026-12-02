@@ -118,20 +118,43 @@ def new_state() -> str:
 
 
 def new_ttid() -> str:
+    """早期版本的登录 URL 指纹（`ttid_` + 32 hex）。
+
+    0.39.3 已改用 `utdid`；保留这个函数只为兼容外部调用 / 手工拼链接。
+    """
     return f'{C.TTID_PREFIX}{secrets.token_hex(16)}'
 
 
+def new_utdid(now_ms: int | None = None) -> str:
+    """登录 URL 的设备指纹，形状与 0.39.3 的 `Xw()` 一致。
+
+    官方是 `utd-<毫秒时间戳>-<8 字节 hex>`；登录阶段还没有账号，所以这里只
+    生成一次性值。后续请求体的 `properties.utdid` 仍用 `store.utdid_for`
+    里按账号持久化的那一份（两处用途不同，不要混用）。
+    """
+    stamp = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    return f'utd-{stamp}-{secrets.token_hex(8)}'
+
+
 def build_auth_url(realm: object, redirect_uri: str, state: str,
-                   code_challenge: str) -> str:
-    """授权页地址；参数缺一不可（缺 `code_challenge` 会命中 legacy 门禁）。"""
+                   code_challenge: str, utdid: str | None = None) -> str:
+    """授权页地址；参数缺一不可（缺 `code_challenge` 会命中 legacy 门禁）。
+
+    0.39.3 官方 `LoginService.start` 的参数集合是：
+
+        return_url / state / code_challenge / code_challenge_method=S256 /
+        client_id=accio-work / utdid
+
+    早期版本用的 `ttid` + `language` 已不再发送；多发的旧参数虽然会被网关
+    忽略，但这里按当前客户端保持最小集合，避免把「旧口径」当成事实。
+    """
     query = {
         'return_url': str(redirect_uri or ''),
         'state': str(state or ''),
         'code_challenge': str(code_challenge or ''),
         'code_challenge_method': 'S256',
         'client_id': C.CLIENT_ID,
-        'ttid': new_ttid(),
-        'language': C.LANGUAGE,
+        'utdid': str(utdid or '').strip() or new_utdid(),
     }
     return (login_url(realm) + '?'
             + urllib.parse.urlencode(query, quote_via=urllib.parse.quote))
@@ -334,14 +357,58 @@ def _number(value: object) -> float | None:
     return number if math.isfinite(number) else None
 
 
+def _bool(value: object) -> bool | None:
+    return value if isinstance(value, bool) else None
+
+
+def _text(value: object) -> str | None:
+    text = str(value or '').strip()
+    return text or None
+
+
+def provider_of(model: object) -> str:
+    """模型名 → 上游 provider，口径与 0.39.3 的 `j()` 一致。
+
+    官方优先读模型元数据里的 provider，读不到才按名字猜；本仓目录里没有
+    这个字段，所以只保留名字启发式。默认回退 `openai`（官方亦然）。
+    """
+    name = str(model or '').strip().lower()
+    if any(token in name for token in ('gpt', 'o1-', 'o3-', 'o4-')):
+        return 'openai'
+    for key in ('claude', 'gemini', 'qwen', 'whale'):
+        if key in name:
+            return key
+    return 'openai'
+
+
 def build_chat_body(*, model: str, token: str, messages: object,
                     tools: object = None, temperature: object = None,
                     max_output_tokens: object = None,
-                    utdid: str, request: str | None = None) -> dict:
-    """构造对话请求体（已 snake_case 化，`properties` 子树单独覆盖）。"""
+                    utdid: str, request: str | None = None,
+                    timeout: object = None, top_p: object = None,
+                    include_thoughts: object = None,
+                    thinking_budget: object = None,
+                    thinking_level: object = None,
+                    reasoning_effort: object = None,
+                    tool_choice: object = None,
+                    response_format: object = None,
+                    auto_model: object = None) -> dict:
+    """构造对话请求体（已 snake_case 化，`properties` 子树单独覆盖）。
+
+    可选字段直接对应 0.39.3 `oe()` 里的同名字段：调用方不传时值为 `None`，
+    `to_snake` 会把整个键丢掉——官方客户端也是用 `undefined` 达到同样效果，
+    不要写 `null` / 空串（上游会把空串当成「显式选择了空档位」）。
+    """
     req = str(request or request_id())
     contents, system = serialize_messages(messages)
     tool_list = to_tools(tools)
+    provider = provider_of(model)
+    effort = _text(reasoning_effort)
+    # 0.39.3 的 `ae()`：openai 系的 reasoningEffort 要挪进
+    # `properties.reasoning_effort`，顶层不再发（其它 provider 仍走顶层）。
+    props_effort = None
+    if effort and provider == 'openai':
+        props_effort, effort = effort, None
     camel: dict[str, Any] = {
         'model': str(model or ''),
         'empid': '',
@@ -355,7 +422,16 @@ def build_chat_body(*, model: str, token: str, messages: object,
         'tools': tool_list if tool_list else None,
         'temperature': _number(temperature),
         'maxOutputTokens': _number(max_output_tokens),
+        'timeout': _number(timeout),
+        'includeThoughts': _bool(include_thoughts),
+        'thinkingBudget': _number(thinking_budget),
+        'thinkingLevel': _text(thinking_level),
+        'reasoningEffort': effort,
+        'topP': _number(top_p),
         'stopSequences': [],
+        'toolChoice': _text(tool_choice),
+        'responseFormat': _text(response_format),
+        'autoModel': _bool(auto_model),
         'properties': {
             'utdid': str(utdid or ''),
             'version': C.APP_VERSION,
@@ -371,12 +447,22 @@ def build_chat_body(*, model: str, token: str, messages: object,
     assert isinstance(body, dict)
     # properties 子树**不参与**通用转换：`appKey` 保持驼峰，
     # `normalized_response` 保持 snake（两种键形混用是实测成功形状）。
-    body['properties'] = {
+    props: dict[str, Any] = {
         'utdid': str(utdid or ''),
         'version': C.APP_VERSION,
         'appKey': C.APP_KEY,
         'normalized_response': 'true',
     }
+    # 0.39.3 的 `ie()` 只给 gemini 系模型补 `properties.toolConfig`
+    # （JSON 字符串），要求上游按流式分片下发工具参数；本仓的帧合并逻辑
+    # 本来就按分片实现，所以直接跟随。
+    if provider == 'gemini':
+        props['toolConfig'] = json.dumps(
+            {'functionCallingConfig': {'streamFunctionCallArguments': True}},
+            separators=(',', ':'))
+    if props_effort:
+        props['reasoning_effort'] = props_effort
+    body['properties'] = props
     return body
 
 

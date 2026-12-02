@@ -348,7 +348,7 @@
       "tests": [
         "server/tests/test_platform_accio_adapter.py"
       ],
-      "note": "0.2.1-rc.5 在 npm 上不存在，版本线是主版本 + 日期后缀"
+      "note": "0.2.1-rc.5 在 npm 上不存在，版本线是主版本 + 日期后缀；另以本机桌面客户端 0.39.3 的 app.asar 静态阅读校正版本、域名与请求字段"
     }
   }
 }

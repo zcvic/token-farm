@@ -13,6 +13,15 @@
 #           docs/agent-notes/providers-accio.md
 #                                  逐项实测笔记（含请求/响应样例）
 #
+#         **第二事实源**：本机安装的桌面客户端 0.39.3
+#           D:\Program Files\Accio\versions\0.39.3\resources\app.asar
+#         解包后静态阅读（只读，不联外网、不运行客户端）：
+#           out\renderer\assets\domain-config-*.js   双区域名 / 环境地址
+#           out\main\index.js                        OAuth / utdid / 认证端点
+#           out\main\gateway-worker.js               目录 / ADK 对话 / 头部
+#         桌面端与参考实现冲突时以桌面端为准，冲突点在本文件逐条标注
+#         「0.39.3」。桌面端不含签到、账号池、代理等本仓自建能力。
+#
 # 形态：账号 / 登录 / 目录 / 积分 / 对话全部在 server/platforms/accio/ 里按协议
 #       事实重写（httpx + 标准库，不新增依赖）；参考源的 HTTP 服务、账号池、
 #       面板、轮询与浏览器自动化一律不引入。
@@ -21,8 +30,13 @@
 
 # 1. 双区只差登录页域名
 #    · 国内 cn     ：https://www.accio-ai.com/login
-#    · 国际 global ：https://zh.accio.com/login
+#    · 国际 global ：https://www.accio.com/login
+#      （0.39.3 的 domain-config 已统一为 www.accio.com；参考实现 / 早期文档写
+#        zh.accio.com，已废弃。prod 登录基址同域，pre / offline 为
+#        https://pre-www.accio.com）
 #    · 网关两区相同：https://phoenix-gw.alibaba.com
+#      （0.39.3 pre 环境是若干 pre-*-phoenix-gw.alibaba-inc.com，offline 为
+#        http://localhost:7001；本仓只走 prod）
 #    · token 两区通用；区域由服务端按账号下发（userinfo.routeRegion）。
 #    ⇒ 登录前无法自动判断区域，发起登录时必须让用户先选。
 #    ⇒ 旧式 accio/ 不猜区域：实际区域取自被选中账号记录的 realm。
@@ -31,11 +45,14 @@
 #    · client_id = 'accio-work'（公开客户端，没有 client_secret）
 #    · verifier  = 48 随机字节的 base64url（无 padding）
 #    · challenge = base64url(SHA-256(verifier))
-#    · state     = 32 字节 hex
-#    · ttid      = 'ttid_' + 32 hex
-#    · 授权 URL 参数：
+#    · state     = 32 字节 hex（0.39.3：randomBytes(32).toString('hex')）
+#    · utdid     = 'utd-' + 毫秒时间戳 + '-' + 16 hex
+#                  （0.39.3 的 Xw() 生成并持久化；桌面端首启生成后长期沿用）
+#    · 授权 URL 参数（0.39.3 LoginService.start）：
 #        return_url / state / code_challenge / code_challenge_method=S256 /
-#        client_id=accio-work / ttid / language=zh
+#        client_id=accio-work / utdid
+#      **不再发送 ttid 与 language**（参考实现 / 早期文档有，0.39.3 已移除）。
+#      本仓保留 new_ttid() 只为兼容外部调用，登录流程不再用它。
 #    · 上游**没有** return_url 白名单 ⇒ 用本机回环
 #        http://127.0.0.1:<端口>/auth/callback（只绑 127.0.0.1）
 #    · 回调里的 state 必须与发起时逐字相同，否则拒绝。
@@ -46,6 +63,9 @@
 #        body {code, codeVerifier, clientId, redirectUri}
 #    · 续期 POST /api/auth/refresh_token
 #        body {accessToken, refreshToken}
+#    · 0.39.3 另有账号切换专用的 POST /api/auth/safe/refresh_token
+#      （旧版客户端里是 /api/auth/switch/renew；由常量 account_switch_enabled
+#       控制）。本仓没有账号切换面板，不消费它，只在 constants 登记事实。
 #    · 信封 {success, code, message, data}：success !== true 即失败；
 #      accessToken / refreshToken / expiresAt 三者缺一即无效。
 #    · 兑换响应偶尔带 sgcookie，缺了不影响请求。
@@ -58,23 +78,34 @@
 #    · userinfo：POST /api/auth/userinfo，body {accessToken}（GET 会 405）
 #      → 取 routeRegion / activeTeam.teamId / userName。
 #      activeTeam 为 null 表示个人空间；teamId 非空才写账号与请求头。
-#    · 额度 / 目录：GET，token 放 query ?accessToken=（缺 token 回 400）。
+#    · 额度：GET /api/entitlement/*，token 放 query ?accessToken=（缺 token 回 400）。
+#      （目录不是 GET，见第 7 节：POST + body {token, supportAutoModel}。）
 #    · 额度信封判据是 success !== false。
 #    · 认证失败判据：HTTP 401/403，或 body code/message 为 '401' / 'NOT_LOGIN'。
 #    · 团队额度 /gateway/subscription/current 只认网页 Cookie，token 打过去 401 ⇒
 #      如实记录为「不支持」，不伪造数字。
 
 # 5. 请求头
-#    固定发：
+#    对话 / 账号面固定发：
 #      Content-Type: application/json
 #      Accept: application/json（流式时 text/event-stream）
-#      utdid / version:0.34.4 / appKey:OneChat / x-package-region
+#      utdid / version:0.39.3 / appKey:OneChat / x-package-region
 #      x-package-region: cn→CN，global→GLOBAL（官方白名单就是 CN|GLOBAL）
 #    有值才发（空串一律不发）：
 #      sgcookie / x-team-id / x-accio-route-region
+#    · 0.39.3 顶层请求拦截器会给非 publicCatalog 的 POST body 前缀注入
+#      {utdid, version}，GET 在 query 注入 utdid、version；本仓按字段显式发送，
+#      不依赖拦截器行为。
 #    · utdid 实测只在请求体 properties.utdid 被校验，且上游不核对取值；本地生成一份
 #      稳定的即可（每次请求现造会被当成换设备）。
 #    · x-team-id 保留但不解决团队额度（团队额度只认 Cookie）。
+#    目录请求头不同（0.39.3 /api/llm/config/v2）：
+#      Accept: application/json
+#      Accept-Language / x-language
+#      x-app-version: 0.39.3
+#      x-package-region
+#      If-None-Match（可选，ETag 条件请求；304 表示目录未变）
+#      ⇒ **不发** utdid / version / appKey（那是对话端指纹）。
 
 # 6. 对话请求体（Gemini 风格信封）
 #    POST /api/adk/llm/generateContent?sg_k=<md5(requestId)>
@@ -83,8 +114,28 @@
 #    · tools 是**扁平**形态且 schema 字符串化：
 #        [{name, description, parameters_json: JSON.stringify(params)}]
 #      没有工具时不发 tools 键。不能写成 function_declarations。
-#    · 固定字段：empid/tenant/iai_tag 空串；stop_sequences:[]；incremental:true；
+#    · 固定字段：empid/tenant/iai_tag 空串；stop_sequences:[]；
 #      normalized_response:'true'；message_id 必填且不重复。
+#    · ⚠️ `incremental:true`：0.39.3 的 `oe()` **不再把 incremental 放进 HTTP
+#      body**（它只是 SDK 侧「增量解析 vs 累积」的开关，见 streamFromTransport）。
+#      本仓仍保留发送，因为早期版本这样实测成功、上游会忽略未知字段；这是
+#      **有意兼容**，不是 0.39.3 的事实。
+#    · 0.39.3 的 oe() 还会透传这些可选字段（undefined 时整个键不出现）：
+#        timeout / includeThoughts / thinkingBudget / thinkingLevel /
+#        reasoningEffort / topP / toolChoice / responseFormat / autoModel
+#      （autoModel 为 false 时按 `?? undefined` 语义仍会发 false；本仓用
+#       bool 判断，只有显式传 bool 才发）
+#    · provider 判定（0.39.3 的 j()，优先读模型元数据，读不到按名字猜）：
+#        gpt / o1- / o3- / o4- → openai；claude / gemini / qwen / whale；
+#        其余默认 openai。
+#    · ae()：provider=openai 且传了 reasoningEffort 时，改写成
+#        properties.reasoning_effort，**删掉**顶层 reasoningEffort；
+#        其它 provider 仍把 reasoningEffort 放顶层。
+#    · ie()：provider=gemini 时在 properties 里补
+#        toolConfig = JSON.stringify({functionCallingConfig:
+#                      {streamFunctionCallArguments:true}})
+#      注意 toolConfig 在 **properties 子树内**（先展开 properties 再拼键），
+#      不是请求体顶层；openai / claude / qwen 不加。
 #    · properties 子树不参与通用 camel→snake：
 #        {utdid, version, appKey, normalized_response:'true'}
 #      两种键形混用是实测成功形状。
@@ -97,13 +148,24 @@
 #    · 图片本轮**不实装**：遇到图片块抛 UnsupportedContent（转 400），不静默丢。
 
 # 7. 模型目录
-#    POST /api/llm/config/v2，body {token}
+#    POST /api/llm/config/v2，body {token, supportAutoModel}
+#      supportAutoModel 是 **boolean**（0.39.3 里由灰度开关
+#      `auto_model_config_enabled` 决定，默认 false）。旧 SDK 入口
+#      fetchModelCatalog 的 body 只有 {token}，已不再使用。
 #    响应 data[].modelList[]，带 x-team-id / x-accio-route-region / x-package-region。
-#    · visible !== true 剔除。
+#    · 请求头见第 5 节末（Accept / Accept-Language / x-language /
+#      x-app-version / x-package-region / 可选 If-None-Match）。
+#    · 响应可带 ETag；带 If-None-Match 时 304 表示目录未变，复用缓存，
+#      **不要**用空表覆盖。
+#    · 0.39.3 客户端保留 `visible !== false`（含缺失）与 `auto:*` 伪条目；
+#      本仓不消费自动选模，仍要求 `visible === true`，避免把未声明可见性或
+#      auto:* 混进对外模型表。
 #    · 对外 id 用展示名归一后的 slug；**先剥第一个 · 之后的内容**（含裸「免费」）再
-#      slug 化，否则倍率后缀会进 id。上行用上游 modelCode，反查不到原样发。
-#    · effectiveMultiple 拼进展示名「名称 · x倍率」：0 与 1 也拼，非有限值不拼；已带
-#      · x1.5 后缀的先剥再拼，避免重复。
+#      slug 化，否则倍率后缀会进 id。上行用上游 modelCode（0.39.3 允许
+#      modelName 兜底），反查不到原样发。
+#    · 倍率回退链：effectiveMultiple → discount.effectiveMultiplier →
+#      usageMultiple → usageMultiplier。拼进展示名「名称 · x倍率」：0 与 1 也拼，
+#      非有限值不拼；已带 · x1.5 后缀的先剥再拼，避免重复。
 #    · 目录按倍率升序，无倍率最后。
 #    · reasoningEfforts 原样保留远端顺序；null 与 [] 都表达为「无档位」；efforts 为
 #      null 但 defaultReasoningEffort 有值时声明为单档；defaultEffort 只有落在
@@ -171,11 +233,20 @@
 #    · OAuth 侧「关闭自动打开浏览器」偏好：本仓不自动开浏览器。
 
 # 12. 未实测清单（联调时优先核对）
-#    · 授权 URL 的完整参数顺序与 return_url 编码（当前按参考实现拼）。
+#    · 授权 URL 参数已按 0.39.3 静态代码对齐（utdid，无 ttid/language），但
+#      **没有真实账号跑过登录**：确认 return_url 编码与 utdid 是否被服务端校验。
 #    · 兑换 / 续期响应里 data 的嵌套层级（当前同时容忍 data.* 与顶层）。
+#    · /api/auth/safe/refresh_token 只在账号切换时使用，本仓未接。
+#    · 目录 304 条件缓存：桌面端带 If-None-Match，本仓已支持但未实测。
+#    · supportAutoModel=true 时上游是否真的返回 auto:* 条目（本仓固定 false）。
 #    · 目录响应 data[].modelList[] 的分页（当前只读第一页）。
+#    · gemini 系补 properties.toolConfig 后，工具参数是否确实改为分片下发
+#      （本仓合并逻辑已兼容两种形态，但没在真实模型上对拍）。
 #    · 工具调用首帧是否总带 id（无名 / 无 id 时已做丢弃与 anon 兜底）。
 #    · 额度三桶在某些账号上是否只有 daily（当前按存在即读、缺即跳过）。
+#    · 客户端登记的账单端点（listUserMessageBill / listGrantRecords /
+#      queryCreditUsageTrend / queryBillingHistory / queryMessageCredit）本仓
+#      未接，响应形状也未核对。
 
 # 候选（未取，留待单独评估）
 #   · 参考实现新增**按账号 × 模型**记限流（`accountPool.updateModelRateLimit`），429 时

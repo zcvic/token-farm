@@ -8,8 +8,9 @@
 > 分歧记录与「有意不做」。
 >
 > 协议事实来自 2026-11 对网页端 / 桌面端请求的核对，参考源是 `dsh-providers-hub`
-> （MIT，DSH 插件包，`0.2.1-rc.5`）。本仓库为**原生重写**，没有 vendor 目录、
-> 不合并参考源。来源与「未实测」标注见
+> （MIT，DSH 插件包，`0.2.1-rc.5`），并以本机安装的桌面客户端 **0.39.3**
+> （`app.asar` 静态阅读）校正版本号、双区域名、登录参数与请求字段。本仓库为
+> **原生重写**，没有 vendor 目录、不合并参考源。来源与「未实测」标注见
 > [`docs/reference/accio-ref.txt`](reference/accio-ref.txt)。
 
 Accio 是阿里国际站的 AI 电商工作台（不是通用编程助手），走 OAuth 2.0 + PKCE
@@ -23,7 +24,7 @@ AutoClaw 属于同一类接入对象：**没有开放平台 API，协议层由�
 | | 国内版 `cn` | 国际版 `global` |
 | --- | --- | --- |
 | 模型前缀 | `acciocn/` | `acciocom/` |
-| 登录页 | `https://www.accio-ai.com/login` | `https://zh.accio.com/login` |
+| 登录页 | `https://www.accio-ai.com/login` | `https://www.accio.com/login` |
 | 网关 | `https://phoenix-gw.alibaba.com` | 同左 |
 | `x-package-region` | `CN` | `GLOBAL` |
 | token | 两区通用 | 同左 |
@@ -74,16 +75,19 @@ refresh → `invalid_grant` → 账号被标死。这与 CodeArts 的「续期�
    - `verifier` = 48 随机字节的 base64url（无 padding）；
    - `challenge` = base64url(SHA-256(verifier))；
    - `state` = 32 字节 hex；
-   - `ttid` = `ttid_` + 32 hex；
+   - `utdid` = `utd-<毫秒时间戳>-<16 hex>`（0.39.3 的设备指纹；早期版本的
+     `ttid` + `language` 已不再发送）；
 3. 在浏览器打开授权 URL（参数：`return_url` / `state` / `code_challenge` /
-   `code_challenge_method=S256` / `client_id=accio-work` / `ttid` /
-   `language=zh`）；
+   `code_challenge_method=S256` / `client_id=accio-work` / `utdid`）；
 4. `return_url` 用本机回环 `http://127.0.0.1:<端口>/auth/callback`——上游**没有**
    `return_url` 白名单，所以只能用本地回环（只绑 127.0.0.1）。回调里的 `state`
    必须与发起时**逐字相同**；
 5. 兑换 `POST /api/oauth/token`，body
    `{code, codeVerifier, clientId, redirectUri}`；
-6. 续期 `POST /api/auth/refresh_token`，body `{accessToken, refreshToken}`；
+6. 续期 `POST /api/auth/refresh_token`，body `{accessToken, refreshToken}`。
+   0.39.3 另有一个账号切换专用的 `POST /api/auth/safe/refresh_token`（旧版
+   客户端里是 `/api/auth/switch/renew`），本仓库没有账号切换面板，不消费它，
+   只在 `constants.SAFE_REFRESH_PATH` 登记事实；
 7. 登录成功后补一次 `userinfo` 拿 `routeRegion` / `activeTeam.teamId` /
    `userName`，失败不影响登录。`activeTeam` 为 null 表示个人空间，`teamId` 非空
    才写入账号与请求头。
@@ -110,7 +114,7 @@ refresh → `invalid_grant` → 账号被标死。这与 CodeArts 的「续期�
 Content-Type: application/json
 Accept: application/json（流式时 text/event-stream）
 utdid: <账号持久化值>
-version: 0.34.4
+version: 0.39.3
 appKey: OneChat
 x-package-region: CN | GLOBAL
 ```
@@ -142,11 +146,21 @@ x-accio-route-region: <userinfo.routeRegion>
   "stop_sequences": [],
   "incremental": true,
   "properties": {
-    "utdid": "...", "version": "0.34.4",
+    "utdid": "...", "version": "0.39.3",
     "appKey": "OneChat", "normalized_response": "true"
   }
 }
 ```
+
+0.39.3 的 `oe()` 还会按调用方传入的值携带 `timeout` / `include_thoughts` /
+`thinking_budget` / `thinking_level` / `reasoning_effort` / `top_p` /
+`tool_choice` / `response_format` / `auto_model`。本仓库这些都做成可选参数：
+调用方不传时**整个键都不出现**（官方用 `undefined` 达到同样效果），不要写
+`null` 或空串。
+
+0.39.3 的 `oe()` 不再把 `incremental` 放进 HTTP body（它只是客户端侧「增量解析
+还是累积」的开关）。本仓库仍保留 `incremental: true`，因为早期版本这样实测成功、
+上游会忽略未知字段——这是**有意兼容**，不是 0.39.3 的事实。
 
 三处硬约束：
 
@@ -157,6 +171,17 @@ x-accio-route-region: <userinfo.routeRegion>
 
 `properties` 子树**不参与**通用 camel → snake 转换，保持
 `{utdid, version, appKey, normalized_response}` 这种混合键形——这是实测成功形状。
+
+还有两处按模型 provider 分支（0.39.3 的 `j()` / `ae()` / `ie()`）：
+
+- provider 先按模型名判断：`gpt` / `o1-` / `o3-` / `o4-` → openai，`claude` /
+  `gemini` / `qwen` / `whale` 各自命中，其余默认 openai；
+- **openai 系**的 `reasoning_effort` 要挪进 `properties.reasoning_effort`，顶层
+  不再发；其它 provider 仍放顶层；
+- **gemini 系**会在 `properties` 内补
+  `toolConfig = JSON.stringify({functionCallingConfig:{streamFunctionCallArguments:true}})`，
+  让上游按分片下发工具参数（本仓库的跨帧合并逻辑本就兼容两种形态）。注意它和
+  `reasoning_effort` 一样在 **`properties` 子树内**，不是请求体顶层。
 
 ### 4.3 消息序列化
 
@@ -174,14 +199,32 @@ x-accio-route-region: <userinfo.routeRegion>
 
 ## 5. 模型目录
 
-`POST /api/llm/config/v2`，body `{token}`，响应 `data[].modelList[]`，带
-`x-team-id` / `x-accio-route-region` / `x-package-region`。
+`POST /api/llm/config/v2`，body `{token, supportAutoModel}`（0.39.3 新增
+`supportAutoModel` 灰度开关，默认 `false`），响应 `data[].modelList[]`。
 
-- `visible !== true` 剔除；
+请求头（0.39.3 口径）：
+
+```
+Accept: application/json
+Accept-Language: zh
+x-language: zh
+x-app-version: 0.39.3
+x-package-region: CN | GLOBAL
+If-None-Match: <上一次的 ETag>        # 可选，304 时复用缓存
+```
+
+`utdid` / `version` / `appKey` 是对话端指纹，目录端点不发；`x-team-id` /
+`x-accio-route-region` 仍保留（缺了会拿到个人空间目录）。响应带 ETag 时可用
+`If-None-Match` 做条件请求，304 表示目录未变，**不要**用空表覆盖已有缓存。
+
+- `visible !== true` 剔除（0.39.3 客户端放宽成 `visible !== false` 并保留
+  `auto:*` 伪条目；本适配器不消费自动选模，仍要求显式可见）；
 - 对外 id 用展示名归一后的 slug：**先剥第一个 `·` 之后的内容**（含裸「免费」
-  后缀），再做 slug 化；上行用上游 `modelCode`；
+  后缀），再做 slug 化；上行用上游 `modelCode`（0.39.3 允许 `modelName` 兜底）；
 - `effectiveMultiple` 拼进展示名 `名称 · x倍率`：0 与 1 也拼，非有限值不拼；
-  已带 `· x1.5` 后缀的先剥再拼；
+  已带 `· x1.5` 后缀的先剥再拼；倍率回退链是
+  `effectiveMultiple` → `discount.effectiveMultiplier` → `usageMultiple` →
+  `usageMultiplier`；
 - 目录按倍率升序，无倍率最后；
 - `reasoningEfforts` 原样保留远端顺序；`null` 与 `[]` 都表达为「无档位」，但
   `efforts` 为 null 而 `defaultReasoningEffort` 有值时声明为单档；
@@ -246,7 +289,11 @@ x-accio-route-region: <userinfo.routeRegion>
 - 认证失败判据是 HTTP 401/403 或 body `code` / `message` 为 `'401'` /
   `NOT_LOGIN`；
 - 团队额度（`/gateway/subscription/current`）只认网页 Cookie，token 打过去 401，
-  如实记录为不支持。
+  如实记录为不支持；
+- 0.39.3 客户端还登记了 `listUserMessageBill` / `listGrantRecords` /
+  `queryCreditUsageTrend` / `queryBillingHistory` / `queryMessageCredit` 等账单
+  端点，本仓库当前只展示余额与倒计时，未接这些明细查询（避免把未核对的响应
+  形状当成事实）。
 
 ---
 

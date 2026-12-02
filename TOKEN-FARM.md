@@ -345,7 +345,7 @@ MANAGER_REPO = os.environ.get('WB_MANAGER_REPO') or 'zcvic/token-farm'
 | `raccoon-ref` | [xiaohuanxiong2api](https://github.com/haoxinyu1/xiaohuanxiong2api)、[pi-provider-xhx](https://github.com/flying-dragon-ai/pi-provider-xhx)、[dsh-raccoon-connect](https://github.com/zhlcba/dsh-raccoon-connect)、[Coding2API](https://github.com/RobbsLuo/Coding2API) | 小浣熊网页 / 桌面端协议事实来源，**原生重写**、无副本 | 对照 JWT 一次性轮换 / 在线目录 / 对话降级 / 积分账单，改 `server/platforms/raccoon/` |
 | `codearts-ref` | [codearts2api](https://github.com/HITZY2002/codearts2api)（MIT） | 华为云 CodeArts 码道协议事实来源，**原生重写**、无副本 | 对照 AK/SK 签名 / DPoP / OAuth2 PKCE / 三路目录 / SSE 重拼 / 签到三步，改 `server/platforms/codearts/` |
 | `autoclaw-ref` | [AutoClawProxyAPI](https://github.com/VVVVVILK/AutoClawProxyAPI)（MIT）、[opencode-autoclaw-auth](https://github.com/hubo1989/opencode-autoclaw-auth)（MIT）、[AutoClaw2api](https://github.com/hj01857655/AutoClaw2api)、[autoclaw2api](https://github.com/ZFXing-lite/autoclaw2api)、[autoclaw-switch](https://github.com/apmengzi/autoclaw-switch)（MIT） | AutoClaw 双区协议事实来源，**原生重写**、无副本 | 对照双区基址 / `X-Auth-Sign` / 短信与 OAuth 登录 / 目录 / 对话 / 签到，改 `server/platforms/autoclaw/` |
-| `accio-ref` | `dsh-providers-hub`（MIT，DSH 插件包） | Accio 双站协议事实来源，**原生重写**、无副本 | 对照双区登录页 / OAuth PKCE / `generateContent` 信封 / 目录倍率 / 积分三桶，改 `server/platforms/accio/` |
+| `accio-ref` | `dsh-providers-hub`（MIT，DSH 插件包）、本机桌面客户端 0.39.3（`app.asar` 静态阅读） | Accio 双站协议事实来源，**原生重写**、无副本 | 对照双区登录页 / OAuth PKCE / `generateContent` 信封 / 目录倍率 / 积分三桶，改 `server/platforms/accio/` |
 
 上游 Go 源码（workbuddy2api）已经并入本仓库的 `upstream/`，日常直接在这里改，
 不再从外部仓库 fetch / merge。面板侧新能力的参考来源是
@@ -463,9 +463,10 @@ AutoClaw（智谱 / Z.ai，中文名「澳龙」）同样没有开放平台 API�
 
 Accio（阿里国际站 AI 电商工作台）没有开放平台 API，协议事实来自网页端与桌面端
 的真实请求，核对自 `dsh-providers-hub`（MIT）。本仓库为**原生重写**：国内与国际
-两站只有登录页域名不同（`www.accio-ai.com` / `zh.accio.com`），网关与推理面是同一
+两站只有登录页域名不同（`www.accio-ai.com` / `www.accio.com`），网关与推理面是同一
 个（`phoenix-gw.alibaba.com`），区域由服务端按账号下发，登录前无法自动判断，所以
-登录时必须先选区域；登录是 OAuth 2.0 + PKCE(S256) 回环回调，`client_id` 是公开
+登录时必须先选区域（当前对齐桌面端 0.39.3，旧文档里的 `zh.accio.com` 已废弃）；
+登录是 OAuth 2.0 + PKCE(S256) 回环回调，`client_id` 是公开
 客户端、无 secret；对话是 Gemini 风格信封，`token` 必须放在**请求体**里（放
 `Authorization` 头恒回 402），`system_instruction` 是字符串、工具 schema 字符串化，
 工具参数分片到达需要跨帧合并。积分只有每日 / 每月 / 推荐三个只读桶，**没有签到

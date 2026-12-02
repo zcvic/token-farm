@@ -1025,6 +1025,8 @@ class AccioAdapter(PlatformAdapter):
                 token=access,
                 messages=body.get('messages'), tools=body.get('tools'),
                 temperature=body.get('temperature'),
+                top_p=body.get('top_p'),
+                reasoning_effort=body.get('reasoning_effort'),
                 max_output_tokens=_max_tokens_of(body),
                 utdid=store.utdid_for(account))
         except P.UnsupportedContent as exc:

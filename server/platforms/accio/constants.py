@@ -8,7 +8,10 @@
 ## 两个区域
 
   · `cn`     —— 国内站，登录页 `https://www.accio-ai.com/login`；
-  · `global` —— 国际站，登录页 `https://zh.accio.com/login`。
+  · `global` —— 国际站，登录页 `https://www.accio.com/login`。
+
+（`docs/reference/accio-ref.txt` 记录的早期版本国际站是 `zh.accio.com`；0.39.3
+的 `domain-config` 已统一成 `www.accio.com`，两处都保留说明。）
 
 **只有登录页分区域**：两侧的网关都是 `https://phoenix-gw.alibaba.com`，
 token 也通用，区域由服务端按账号下发（`userinfo.routeRegion`）。登录前无法
@@ -32,7 +35,7 @@ REALM_LABELS = {'cn': '国内版', 'global': '国际版'}
 GATEWAY = 'https://phoenix-gw.alibaba.com'
 LOGIN_BASE = {
     'cn': 'https://www.accio-ai.com',
-    'global': 'https://zh.accio.com',
+    'global': 'https://www.accio.com',
 }
 LOGIN_PATH = '/login'
 CALLBACK_PATH = '/auth/callback'
@@ -40,7 +43,7 @@ CALLBACK_PATH = '/auth/callback'
 # ── 客户端指纹 ──────────────────────────────────────────────
 CLIENT_ID = 'accio-work'      # 公开客户端：没有 client_secret
 APP_KEY = 'OneChat'
-APP_VERSION = '0.34.4'
+APP_VERSION = '0.39.3'
 LANGUAGE = 'zh'
 TTID_PREFIX = 'ttid_'
 PACKAGE_REGION = {'cn': 'CN', 'global': 'GLOBAL'}
@@ -48,6 +51,9 @@ PACKAGE_REGION = {'cn': 'CN', 'global': 'GLOBAL'}
 # ── 路径 ────────────────────────────────────────────────────
 TOKEN_EXCHANGE_PATH = '/api/oauth/token'
 REFRESH_PATH = '/api/auth/refresh_token'
+# 账号切换专用的「安全续期」：0.39.3 新增。普通按需续期仍用 REFRESH_PATH；
+# 这里只登记事实，适配器不在切换账号时消费它（本仓没有账号切换面板）。
+SAFE_REFRESH_PATH = '/api/auth/safe/refresh_token'
 USERINFO_PATH = '/api/auth/userinfo'
 CATALOG_PATH = '/api/llm/config/v2'
 CHAT_PATH = '/api/adk/llm/generateContent'

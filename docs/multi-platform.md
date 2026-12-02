@@ -2723,7 +2723,8 @@ SWRR + LRU、会话亲和（`session_affinity`）、单账号并发闸门、`max
 
 原生实现，包在 `server/platforms/accio/`，只用 httpx + 标准库，不引入第三方
 运行时。Accio 是阿里国际站的 AI 电商工作台，没有开放平台 API，协议事实来自
-网页端与桌面端的真实请求，核对自 `dsh-providers-hub`（MIT，DSH 插件包）。取用
+网页端与桌面端的真实请求，核对自 `dsh-providers-hub`（MIT，DSH 插件包），并用
+本机桌面客户端 **0.39.3** 的 `app.asar` 静态校正版本、域名与请求字段。取用
 范围与「有意不跟」见 `docs/reference/accio-ref.txt`。
 
 **两个区域只差登录页域名**：网关、推理面、token 都是同一套，区域由服务端按
@@ -2735,7 +2736,7 @@ SWRR + LRU、会话亲和（`session_affinity`）、单账号并发闸门、`max
 | | 国内版 `cn` | 国际版 `global` |
 | --- | --- | --- |
 | 模型前缀 | `acciocn/` | `acciocom/` |
-| 登录页 | `https://www.accio-ai.com/login` | `https://zh.accio.com/login` |
+| 登录页 | `https://www.accio-ai.com/login` | `https://www.accio.com/login` |
 | 网关（两区相同） | `https://phoenix-gw.alibaba.com` | 同左 |
 | `x-package-region` | `CN` | `GLOBAL` |
 | 额度 / 目录 | 按账号区域下发，两区接口一致 | 同左 |
@@ -2768,13 +2769,17 @@ SWRR + LRU、会话亲和（`session_affinity`）、单账号并发闸门、`max
 
 1. 面板先让用户选国内版 / 国际版（`realm`），再调 `login_start`；
 2. 后端生成 `verifier`（48 随机字节 base64url）、`challenge`（SHA-256）、
-   `state`（32 字节 hex）与一次性 `ttid`，拼授权 URL 并在浏览器打开；
+   `state`（32 字节 hex）与一次性 `utdid`（`utd-<毫秒时间戳>-<16 hex>`，对齐
+   桌面端 0.39.3；早期版本的 `ttid` + `language` 参数已废弃），拼授权 URL 并在
+   浏览器打开；
 3. `return_url` 用本机回环 `http://127.0.0.1:<端口>/auth/callback`（只绑
    127.0.0.1），回调里的 `state` 必须与发起时**逐字相同**；
 4. 兑换 `POST /api/oauth/token`，body 是
    `{code, codeVerifier, clientId, redirectUri}`；`client_id='accio-work'` 是
    公开客户端，**没有 secret**；
 5. 续期 `POST /api/auth/refresh_token`，body `{accessToken, refreshToken}`；
+   0.39.3 另有账号切换专用的 `POST /api/auth/safe/refresh_token`，本仓库没有
+   账号切换面板，不消费它（只在 `constants.SAFE_REFRESH_PATH` 登记事实）；
 6. 登录成功后补一次 `userinfo` 拿 `routeRegion` / `activeTeam.teamId` /
    `userName`，失败不影响登录。
 
@@ -2806,8 +2811,18 @@ legacy 门禁。响应信封是 `{success, code, message, data}`，`success !== 
   `{utdid, version, appKey, normalized_response:'true'}`（两种键形混用是实测成功
   形状）；
 - `empid` / `tenant` / `iai_tag` 固定空串；`stop_sequences: []`、
-  `incremental: true`、`normalized_response: 'true'` 固定；`message_id` 必填且
-  同一次 `requestId` 内不能重复。
+  `normalized_response: 'true'` 固定；`message_id` 必填且同一次 `requestId` 内
+  不能重复；`incremental: true` 是为兼容早期版本保留（0.39.3 的 HTTP body
+  已不含它，它只是客户端侧的增量/累积开关）；
+- 0.39.3 的 `oe()` 还支持 `timeout` / `include_thoughts` / `thinking_budget` /
+  `thinking_level` / `reasoning_effort` / `top_p` / `tool_choice` /
+  `response_format` / `auto_model` 等可选字段：调用方不传时**整个键都不出现**
+  （对齐桌面端的 `undefined`），不要写 `null` 或空串；
+- provider 分支：openai 系的 `reasoning_effort` 挪进
+  `properties.reasoning_effort`、顶层不发；gemini 系在 `properties` 内补
+  `toolConfig`（JSON 字符串，`streamFunctionCallArguments:true`）。两者都在
+  `properties` 子树内，不是请求体顶层；provider 按模型名启发式判断（gpt/o1-/o3-/
+  o4- → openai，claude / gemini / qwen / whale，其余默认 openai）。
 
 历史消息：system / developer 拼进 `system_instruction`；`role='tool'` 转成
 `{role:'user', parts:[{function_response:{id,name,response_json}}]}`；assistant 的
@@ -2816,13 +2831,20 @@ legacy 门禁。响应信封是 `{success, code, message, data}`，`success !== 
 
 ### 19.5 模型目录
 
-目录是 `POST /api/llm/config/v2`，body `{token}`，读 `data[].modelList[]`：
+目录是 `POST /api/llm/config/v2`，body `{token, supportAutoModel}`（0.39.3 新增
+`supportAutoModel` 灰度开关，默认 `false`），读 `data[].modelList[]`。请求头用
+桌面端口径：`Accept: application/json`、`Accept-Language` / `x-language`、
+`x-app-version`、`x-package-region`，可选 `If-None-Match`（304 时复用缓存，
+**不要**用空表覆盖）；`utdid` / `version` / `appKey` 是对话端指纹，目录端点不发。
 
-- `visible !== true` 的模型剔除；
+- `visible !== true` 的模型剔除（桌面端放宽成 `visible !== false` 并保留
+  `auto:*` 伪条目；本适配器不消费自动选模，仍要求显式可见）；
 - 对外 id 用展示名归一后的 slug（先剥第一个 `·` 之后的内容，含「免费」后缀），
-  上行用上游 `modelCode`；反查不到时原样发 slug，由上游报错；
-- `effectiveMultiple`（倍率）拼进展示名 `名称 · x倍率`，0 与 1 也拼；已带
-  `· x1.5` 后缀的先剥再拼，避免重复；
+  上行用上游 `modelCode`（0.39.3 允许 `modelName` 兜底）；反查不到时原样发
+  slug，由上游报错；
+- 倍率回退链：`effectiveMultiple` → `discount.effectiveMultiplier` →
+  `usageMultiple` → `usageMultiplier`；倍率拼进展示名 `名称 · x倍率`，0 与 1
+  也拼；已带 `· x1.5` 后缀的先剥再拼，避免重复；
 - 目录按倍率升序，无倍率的排最后；
 - `reasoningEfforts` 原样保留远端顺序；`null` / `[]` 都表达为「无档位」，
   但 `efforts` 为 null 而 `defaultReasoningEffort` 有值时声明为单档；

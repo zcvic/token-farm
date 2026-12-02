@@ -23,7 +23,8 @@
 ## 区域
 
 两个区域只差登录页域名（`cn` → `www.accio-ai.com`，`global` →
-`zh.accio.com`）；网关与 token 通用，但服务端按账号下发实际区域，**登录前
+`www.accio.com`；0.39.3 起国际站不再用 `zh.accio.com`）；网关与 token
+通用，但服务端按账号下发实际区域，**登录前
 无法自动判断**，所以发起登录时必须由用户先选区域。
 """
 from __future__ import annotations
@@ -369,7 +370,9 @@ def start(realm: str | None = None) -> dict[str, Any]:
     server.daemon_threads = True
     port = int(server.server_address[1])
     redirect_uri = f'http://127.0.0.1:{port}{C.CALLBACK_PATH}'
-    url = P.build_auth_url(region, redirect_uri, oauth_state, challenge)
+    utdid = P.new_utdid()
+    url = P.build_auth_url(region, redirect_uri, oauth_state, challenge,
+                           utdid=utdid)
 
     now = _now()
     with _lock:
@@ -386,6 +389,7 @@ def start(realm: str | None = None) -> dict[str, Any]:
                 'challenge': challenge,
                 'oauthState': oauth_state,
                 'redirectUri': redirect_uri,
+                'utdid': utdid,
                 'port': port,
                 'status': 'pending',
                 'error': '',

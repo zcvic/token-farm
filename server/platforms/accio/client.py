@@ -148,6 +148,38 @@ def headers(account: dict, *, accept: str = 'application/json') -> dict[str, str
     return out
 
 
+def _catalog_headers(account: dict, *,
+                     if_none_match: str | None = None) -> dict[str, str]:
+    """模型目录请求头（0.39.3 口径）。
+
+    官方目录请求只发 `Accept` / `Accept-Language` / `x-language` /
+    `x-app-version` / `x-package-region`，并按 ETag 发 `If-None-Match`。
+    `utdid` / `version` / `appKey` 是对话端的指纹，目录端点不需要。
+
+    `x-team-id` / `x-accio-route-region` 仍保留：缺了会拿到个人空间而不是
+    当前团队空间的目录（实测结论，见 `docs/reference/accio-ref.txt`）。
+    """
+    realm = P.normalize_realm(account.get('realm'))
+    language = C.LANGUAGE
+    out: dict[str, str] = {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        'Accept-Language': language,
+        'x-language': language,
+        'x-app-version': C.APP_VERSION,
+        'x-package-region': C.PACKAGE_REGION.get(realm, 'CN'),
+    }
+    team_id = str(account.get('teamId') or '').strip()
+    if team_id:
+        out['x-team-id'] = team_id
+    route = str(account.get('routeRegion') or '').strip()
+    if route:
+        out['x-accio-route-region'] = route
+    if if_none_match:
+        out['If-None-Match'] = str(if_none_match).strip()
+    return out
+
+
 def _credit_headers(account: dict) -> dict[str, str]:
     """只读额度端点的头：实测不需要 `utdid` / `version` / `appKey`。
 
@@ -327,12 +359,23 @@ async def user_info(account: dict, access: str, *, proxy: str | None = None,
 # ── 目录 ────────────────────────────────────────────────────
 async def fetch_catalog(account: dict, access: str, *,
                         proxy: str | None = None,
-                        timeout: float = C.REQUEST_TIMEOUT) -> list[dict]:
-    """`POST /api/llm/config/v2`，body `{token}`。"""
+                        timeout: float = C.REQUEST_TIMEOUT,
+                        if_none_match: str | None = None,
+                        support_auto_model: bool = False) -> list[dict]:
+    """`POST /api/llm/config/v2`，body `{token, supportAutoModel}`。
+
+    0.39.3 起 body 多一个 `supportAutoModel`（灰度开关，默认 false）；响应
+    支持 ETag 条件请求：传 `if_none_match` 且上游回 304 时返回 **空表**，
+    调用方应保留已有缓存，不要把空表覆盖进缓存。
+    """
     url = P.gateway_url(C.CATALOG_PATH)
+    body = {'token': access, 'supportAutoModel': bool(support_auto_model)}
     response = await _request(
-        'POST', url, headers_in=headers(account), body={'token': access},
-        proxy=proxy, timeout=timeout)
+        'POST', url,
+        headers_in=_catalog_headers(account, if_none_match=if_none_match),
+        body=body, proxy=proxy, timeout=timeout)
+    if response.status_code == 304:
+        return []
     payload = _json(response)
     if response.status_code >= 400:
         raise _response_failure(response, payload, 'Accio 模型目录查询失败')

@@ -68,7 +68,7 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual(P.normalize_realm('国际版'), 'global')
         self.assertEqual(P.normalize_realm(''), 'cn')
         self.assertEqual(P.login_url('global'),
-                         'https://zh.accio.com/login')
+                         'https://www.accio.com/login')
         self.assertEqual(P.login_url('cn'), 'https://www.accio-ai.com/login')
 
     def test_pkce_pair_is_s256_and_urlsafe(self) -> None:
@@ -90,8 +90,10 @@ class ProtocolTest(unittest.TestCase):
         self.assertIn('code_challenge_method=S256', url)
         self.assertIn('code_challenge=challenge-y', url)
         self.assertIn('state=state-x', url)
-        self.assertIn('language=zh', url)
-        self.assertIn('ttid=ttid_', url)
+        # 0.39.3 的登录 URL 用 utdid 设备指纹，不再发 ttid / language。
+        self.assertIn('utdid=utd-', url)
+        self.assertNotIn('ttid=', url)
+        self.assertNotIn('language=', url)
 
 
 # ── 请求体 ──────────────────────────────────────────────────
@@ -172,6 +174,47 @@ class ChatBodyTest(unittest.TestCase):
         self.assertTrue(body['message_id'])
         self.assertNotEqual(body['message_id'], body['request_id'])
 
+    def test_optional_generation_fields_are_omitted_or_sent(self) -> None:
+        # 不传时整个键都不出现（不能是 null / 空串）。
+        body = self._body()
+        for key in ('timeout', 'top_p', 'include_thoughts', 'thinking_budget',
+                    'thinking_level', 'reasoning_effort', 'tool_choice',
+                    'response_format', 'auto_model'):
+            self.assertNotIn(key, body)
+        # 传了就按 0.39.3 的 snake 键名发给上游（用非 openai 模型，避免
+        # reasoning_effort 被挪进 properties，见下一个用例）。
+        body = self._body(
+            model='gemini-2.5-pro',
+            timeout=30, top_p=0.9, include_thoughts=True,
+            thinking_budget=1024, thinking_level='high',
+            reasoning_effort='medium', tool_choice='auto',
+            response_format='json', auto_model=False)
+        self.assertEqual(body['timeout'], 30)
+        self.assertEqual(body['top_p'], 0.9)
+        self.assertTrue(body['include_thoughts'])
+        self.assertEqual(body['thinking_budget'], 1024)
+        self.assertEqual(body['thinking_level'], 'high')
+        self.assertEqual(body['reasoning_effort'], 'medium')
+        self.assertEqual(body['tool_choice'], 'auto')
+        self.assertEqual(body['response_format'], 'json')
+        self.assertIs(body['auto_model'], False)
+
+    def test_provider_specific_properties(self) -> None:
+        # 0.39.3 的 ae()：openai 系的 reasoningEffort 挪进 properties，
+        # 顶层不再发；claude / qwen 等仍走顶层。
+        body = self._body(model='gpt-4o', reasoning_effort='high')
+        self.assertNotIn('reasoning_effort', body)
+        self.assertEqual(body['properties']['reasoning_effort'], 'high')
+        body = self._body(model='claude-sonnet-4', reasoning_effort='high')
+        self.assertEqual(body['reasoning_effort'], 'high')
+        self.assertNotIn('reasoning_effort', body['properties'])
+        # 0.39.3 的 ie()：只给 gemini 系模型补 properties.toolConfig。
+        body = self._body(model='gemini-2.5-pro')
+        cfg = json.loads(body['properties']['toolConfig'])
+        self.assertIs(
+            cfg['functionCallingConfig']['streamFunctionCallArguments'], True)
+        self.assertNotIn('toolConfig', self._body(model='gpt-4o')['properties'])
+
 
 # ── 错误分级 ────────────────────────────────────────────────
 class FailureClassTest(unittest.TestCase):
@@ -239,6 +282,21 @@ class HeadersTest(unittest.TestCase):
         self.assertEqual(headers['utdid'], store.utdid_for(
             {'realm': 'cn', 'teamId': 't1'}))
 
+    def test_catalog_headers_match_desktop_client(self) -> None:
+        headers = client._catalog_headers(
+            {'realm': 'global', 'teamId': 't1', 'routeRegion': 'GLOBAL'},
+            if_none_match='W/"v1"')
+        self.assertEqual(headers['x-app-version'], C.APP_VERSION)
+        self.assertEqual(headers['x-package-region'], 'GLOBAL')
+        self.assertEqual(headers['Accept-Language'], 'zh')
+        self.assertEqual(headers['x-language'], 'zh')
+        self.assertEqual(headers['If-None-Match'], 'W/"v1"')
+        self.assertEqual(headers['x-team-id'], 't1')
+        self.assertEqual(headers['x-accio-route-region'], 'GLOBAL')
+        # 目录端点不发对话端的指纹头。
+        for key in ('utdid', 'version', 'appKey'):
+            self.assertNotIn(key, headers)
+
 
 # ── 目录归一 ────────────────────────────────────────────────
 class CatalogTest(unittest.TestCase):
@@ -288,6 +346,22 @@ class CatalogTest(unittest.TestCase):
         ]}]}
         models = catalog.parse(payload, realm='cn')
         self.assertEqual([m['slug'] for m in models], ['a', 'b', 'c'])
+
+    def test_model_name_and_multiple_fallbacks(self) -> None:
+        # 0.39.3 允许 modelName 兜底 modelCode，倍率也从 usage* 兜底。
+        item = catalog.normalize_one({
+            'modelName': 'Fallback', 'modelDisplayName': 'Fallback',
+            'visible': True, 'usageMultiple': 0.5})
+        self.assertEqual(item['id'], 'Fallback')
+        self.assertEqual(item['multiple'], 0.5)
+        item = catalog.normalize_one({
+            'modelCode': 'X', 'modelDisplayName': 'X', 'visible': True,
+            'discount': {'effectiveMultiplier': 2}})
+        self.assertEqual(item['multiple'], 2)
+        item = catalog.normalize_one({
+            'modelCode': 'Y', 'modelDisplayName': 'Y', 'visible': True,
+            'usageMultiplier': 1.5})
+        self.assertEqual(item['multiple'], 1.5)
 
     def test_no_offline_snapshot(self) -> None:
         self.assertEqual(catalog.default_models(), [])

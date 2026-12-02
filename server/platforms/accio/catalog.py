@@ -137,8 +137,12 @@ def normalize_one(raw: object, realm: object = C.DEFAULT_REALM) -> dict[str, Any
     if not isinstance(raw, dict):
         return None
     if raw.get('visible') is not True:
+        # 0.39.3 客户端保留 `visible !== false`（含缺失）与 `auto:*` 伪条目；
+        # 本适配器不消费自动选模，仍要求显式 `visible === true`，避免把
+        # 「未声明可见性」或 `auto:*` 混进对外模型表。
         return None
-    code = str(raw.get('modelCode') or raw.get('model_code') or '').strip()
+    code = str(raw.get('modelCode') or raw.get('model_code')
+               or raw.get('modelName') or raw.get('model_name') or '').strip()
     if not code:
         return None
     region = normalize_realm(realm)
@@ -149,7 +153,18 @@ def normalize_one(raw: object, realm: object = C.DEFAULT_REALM) -> dict[str, Any
     if not slug:
         return None
     efforts, default_effort = _efforts_of(raw)
+    # 0.39.3 的倍率回退链：
+    #   effectiveMultiple → discount.effectiveMultiplier → usageMultiple
+    #   → usageMultiplier
     multiple = _num(raw.get('effectiveMultiple'))
+    if multiple is None:
+        discount = raw.get('discount')
+        if isinstance(discount, dict):
+            multiple = _num(discount.get('effectiveMultiplier'))
+    if multiple is None:
+        multiple = _num(raw.get('usageMultiple'))
+    if multiple is None:
+        multiple = _num(raw.get('usageMultiplier'))
     modalities = _modalities_of(raw)
     return {
         'id': code,
