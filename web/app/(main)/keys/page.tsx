@@ -1,7 +1,7 @@
 'use client';
 
 import {useCallback, useEffect, useRef, useState} from 'react';
-import {KeyRound, Plus, Trash2, Ban, CircleCheck, Pencil, RotateCcw, Copy, Check, Loader2} from 'lucide-react';
+import {KeyRound, Plus, Trash2, Ban, CircleCheck, Pencil, RotateCcw, Copy, Check, Loader2, ScrollText} from 'lucide-react';
 import {useHeartbeat} from '@/lib/use-heartbeat';
 import {useAsyncAll} from '@/lib/use-async-data';
 import {notify} from '@/lib/toast';
@@ -14,6 +14,7 @@ import {PageSectionTabs} from '@/components/common/layout/PageSectionTabs';
 import {EmptyState} from '@/components/common/layout/EmptyState';
 import {ConfirmDialog} from '@/components/common/layout/ConfirmDialog';
 import {ModelWhitelistInput} from '@/components/common/keys/ModelWhitelistInput';
+import {KeyLogsDialog} from '@/components/common/keys/KeyLogsDialog';
 import {LoadError} from '@/components/common/states/LoadError';
 import {SkeletonBar} from '@/components/common/states/SkeletonBar';
 import {useAuth} from '@/lib/auth-context';
@@ -209,6 +210,13 @@ export default function KeysPage() {
   const [revealing, setRevealing] = useState<number | null>(null);
   /** 刚复制成功的那一行（短暂显示对勾，移动端看不到 toast 时也有反馈） */
   const [copiedId, setCopiedId] = useState<number | null>(null);
+  /**
+   * 正在查看调用日志的密钥；null = 弹窗关闭。
+   *
+   * 存整行而不只是 id：弹窗标题要显示名称，且日志行刚打开时列表可能正好在
+   * 心跳刷新 —— 若只存 id、再去 keys 里找，一旦这一刻列表为空，标题就会变空。
+   */
+  const [logsKey, setLogsKey] = useState<ApiKey | null>(null);
   /**
    * 一次性展示弹窗里选中的导出目标（cc-switch 还要分 Claude / Codex）。
    *
@@ -832,6 +840,8 @@ export default function KeysPage() {
               <TableHead className="text-[11px] text-muted-foreground">{t('keys.colIpModels')}</TableHead>
               <TableHead className="text-[11px] text-muted-foreground">{t('keys.colUsedTokens')}</TableHead>
               <TableHead className="text-[11px] text-muted-foreground">{t('keys.colLastUsed')}</TableHead>
+              {/* 调用日志对只读账号也开放（接口只要求登录），所以这一列不随 isAdmin 隐藏 */}
+              <TableHead className="text-[11px] text-muted-foreground">{t('keys.colLogs')}</TableHead>
               {isAdmin && <TableHead className="pr-4 text-right text-[11px] text-muted-foreground">{t('accounts.colActions')}</TableHead>}
             </TableRow>
           </TableHeader>
@@ -1011,6 +1021,18 @@ export default function KeysPage() {
                     ) : (
                       <span className="text-muted-foreground/70">{t('keys.neverUsed')}</span>
                     )}
+                  </TableCell>
+                  <TableCell>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="h-7 w-7 rounded-md"
+                      title={t('keys.viewLogs')}
+                      aria-label={t('keys.viewLogs')}
+                      onClick={() => setLogsKey(k)}
+                    >
+                      <ScrollText className="h-3.5 w-3.5" />
+                    </Button>
                   </TableCell>
                   {isAdmin && (
                     <TableCell className="pr-4">
@@ -1727,6 +1749,14 @@ export default function KeysPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* 单把密钥的调用日志：按 key_id 查日志接口，不跟随页面顶部的版本 / 平台
+          筛选（一把密钥可能同时调 WorkBuddy 与平台模型）。 */}
+      <KeyLogsDialog
+        apiKey={logsKey}
+        open={!!logsKey}
+        onOpenChange={(v) => { if (!v) setLogsKey(null); }}
+      />
     </div>
   );
 }
