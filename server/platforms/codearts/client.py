@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 import uuid
 from typing import Any, AsyncIterator, Iterable
@@ -28,12 +29,94 @@ from ..base import PlatformError
 from . import constants as C
 from . import dpop, signer, store
 
+# 调试抓包（可选）：设置 `WB_CODEARTS_DUMP_DIR` 后，把上游**原始数据**落到
+# 该目录（含对话请求体，里面有提示词与消息），便于和桌面端对照积分口径 /
+# 工具调用分片。默认关闭；不写任何请求头或鉴权信息（AK/SK / x-auth-token
+# 不会进文件）。
+DUMP_MAX_BYTES = 8 * 1024 * 1024
+
+
+def _dump_dir() -> str:
+    root = str(os.environ.get('WB_CODEARTS_DUMP_DIR') or '').strip()
+    if not root:
+        return ''
+    try:
+        os.makedirs(root, exist_ok=True)
+    except OSError:
+        return ''
+    return root
+
+
+def _dump_name(kind: str, suffix: str) -> str:
+    root = _dump_dir()
+    if not root:
+        return ''
+    stamp = time.strftime('%Y%m%dT%H%M%S')
+    return os.path.join(root, f'{kind}-{stamp}-{uuid.uuid4().hex[:6]}.{suffix}')
+
+
+def _dump_json(kind: str, payload: object) -> None:
+    path = _dump_name(kind, 'json')
+    if not path:
+        return
+    try:
+        with open(path, 'w', encoding='utf-8', newline='\n') as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+class _StreamDump:
+    """按行写上游 SSE；超过上限只留一个截断标记，避免日志无限增长。"""
+
+    def __init__(self, kind: str) -> None:
+        self.path = _dump_name(kind, 'sse')
+        self._fh = None
+        self._size = 0
+        self._truncated = False
+        if self.path:
+            try:
+                self._fh = open(self.path, 'w', encoding='utf-8',
+                                newline='\n')
+            except OSError:
+                self._fh = None
+                self.path = ''
+
+    def write(self, line: str) -> None:
+        if self._fh is None:
+            return
+        data = line if line.endswith('\n') else line + '\n'
+        size = len(data.encode('utf-8'))
+        if self._size + size > DUMP_MAX_BYTES:
+            if not self._truncated:
+                try:
+                    self._fh.write('# ... truncated ...\n')
+                except OSError:
+                    self.close()
+                self._truncated = True
+            return
+        try:
+            self._fh.write(data)
+        except OSError:
+            self.close()
+            return
+        self._size += size
+
+    def close(self) -> None:
+        if self._fh is not None:
+            try:
+                self._fh.close()
+            finally:
+                self._fh = None
+
 __all__ = [
     'Credential', 'ChatStream', 'StreamTranslator',
     'refresh', 'exchange_code', 'poll_ticket', 'normalize_token_response',
     'current_user', 'caller_identity', 'probe',
     'fetch_agent_models', 'fetch_builtin_models', 'fetch_benefit_models',
     'claim_benefit', 'fetch_catalog', 'benefit_balance', 'claimed_credits',
+    'checkin_state',
+    'fetch_credit_package', 'parse_credit_package',
     'build_chat_body', 'open_chat', 'iter_events', 'aggregate', 'checkin',
     'canonical_model', 'session_id_for', 'new_chat_id',
 ]
@@ -829,6 +912,8 @@ async def open_chat(cred: Credential, payload: dict, *, chat_id: str = '',
                     idle_timeout: float = C.CHAT_IDLE_TIMEOUT) -> ChatStream:
     """发起流式对话，并在返回前完成首帧业务错误校验。"""
     body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+    # 只在 WB_CODEARTS_DUMP_DIR 打开时落盘，且不含请求头。
+    _dump_json('chat-request', payload)
     headers = _chat_headers(cred, body, chat_id=chat_id,
                             session_id=session_id, benefit=benefit)
     url = C.SNAP_HOST + C.EP_CHAT_V2
@@ -919,40 +1004,50 @@ def _scan_line(line: str, pending_event: str) \
 
 
 async def iter_events(stream: ChatStream) -> AsyncIterator[tuple[str, object]]:
-    """把 SSE 读成 `(event, payload)`；`[DONE]` 结束。"""
-    pending_event = ''
-    for line in stream.prefetched:
-        event, data = _scan_line(line, pending_event)
-        if event is not None:
-            pending_event = event
-            continue
-        if data is None:
-            continue
-        if data.strip() == '[DONE]':
-            return
-        try:
-            payload = json.loads(data)
-        except ValueError:
-            pending_event = ''
-            continue
-        yield pending_event.lower(), payload
+    """把 SSE 读成 `(event, payload)`；`[DONE]` 结束。
+
+    `WB_CODEARTS_DUMP_DIR` 打开时，顺带把上游原始行落盘（`chat-stream-*.sse`），
+    用于核对工具调用分片与 `finish_reason`；默认不写。
+    """
+    dump = _StreamDump('chat-stream')
+    try:
         pending_event = ''
-    async for line in stream._lines:
-        event, data = _scan_line(line, pending_event)
-        if event is not None:
-            pending_event = event
-            continue
-        if data is None:
-            continue
-        if data.strip() == '[DONE]':
-            return
-        try:
-            payload = json.loads(data)
-        except ValueError:
+        for line in stream.prefetched:
+            dump.write(line)
+            event, data = _scan_line(line, pending_event)
+            if event is not None:
+                pending_event = event
+                continue
+            if data is None:
+                continue
+            if data.strip() == '[DONE]':
+                return
+            try:
+                payload = json.loads(data)
+            except ValueError:
+                pending_event = ''
+                continue
+            yield pending_event.lower(), payload
             pending_event = ''
-            continue
-        yield pending_event.lower(), payload
-        pending_event = ''
+        async for line in stream._lines:
+            dump.write(line)
+            event, data = _scan_line(line, pending_event)
+            if event is not None:
+                pending_event = event
+                continue
+            if data is None:
+                continue
+            if data.strip() == '[DONE]':
+                return
+            try:
+                payload = json.loads(data)
+            except ValueError:
+                pending_event = ''
+                continue
+            yield pending_event.lower(), payload
+            pending_event = ''
+    finally:
+        dump.close()
 
 
 # ── SSE 语义 → OpenAI chunk ─────────────────────────────────
@@ -1029,6 +1124,8 @@ class StreamTranslator:
         self.tool_calls: dict[int, dict] = {}
         self._sent_content = 0
         self._sent_reasoning = 0
+        self._sent_call_args: dict[int, int] = {}
+        self._sent_call_name: dict[int, str] = {}
         self._role_sent = False
 
     # ── 对外 ──
@@ -1054,6 +1151,9 @@ class StreamTranslator:
         delta = _delta_of(payload)
         if delta is not None:
             self._apply_delta(delta)
+            finish = _finish_of(payload)
+            if finish:
+                self.finish = finish
             return self._drain()
         text = _first(payload.get('text'), payload.get('content'))
         if isinstance(payload.get('delta'), str):
@@ -1091,7 +1191,13 @@ class StreamTranslator:
         else:
             head = []
         tail = self._drain()
-        return head + tail + [self._chunk({}, self.finish or 'stop')]
+        tail += self._drain_tool_calls(force=True)
+        finish = self.finish or 'stop'
+        # 有的上游在带 tool_calls 的帧里仍报 `stop`；客户端按 OpenAI 语义
+        # 等 `tool_calls` 才会继续执行工具，这里统一成 `tool_calls`。
+        if self.tool_calls and finish in ('stop', ''):
+            finish = 'tool_calls'
+        return head + tail + [self._chunk({}, finish)]
 
     # ── 内部 ──
     def _raise_if_error(self, payload: dict) -> None:
@@ -1148,16 +1254,23 @@ class StreamTranslator:
             call = self.tool_calls.setdefault(
                 index, {'index': index, 'id': '', 'type': 'function',
                         'function': {'name': '', 'arguments': ''}})
-            if raw.get('id'):
+            if raw.get('id') and not call['id']:
                 call['id'] = str(raw['id'])
-            if raw.get('type'):
+            if raw.get('type') and call['type'] == 'function':
                 call['type'] = str(raw['type'])
             function = raw.get('function')
             if isinstance(function, dict):
-                if function.get('name'):
-                    call['function']['name'] += str(function['name'])
-                if function.get('arguments'):
-                    call['function']['arguments'] += str(function['arguments'])
+                name = function.get('name')
+                # 与桌面端一致：名字 / id 只认第一片，后续帧只累加参数。
+                # 上游有些版本每帧都把完整名字带上，累加会得到
+                # `write_filewrite_file`。
+                if isinstance(name, str) and name and not call['function']['name']:
+                    call['function']['name'] = name
+                arguments = function.get('arguments')
+                if isinstance(arguments, dict):
+                    arguments = json.dumps(arguments, ensure_ascii=False)
+                if isinstance(arguments, str) and arguments:
+                    call['function']['arguments'] += arguments
 
     def _drain(self) -> list[dict]:
         out: list[dict] = []
@@ -1173,6 +1286,54 @@ class StreamTranslator:
                 {'reasoning_content': self.reasoning[self._sent_reasoning:]},
                 None))
             self._sent_reasoning = len(self.reasoning)
+        out.extend(self._drain_tool_calls())
+        return out
+
+    def _drain_tool_calls(self, force: bool = False) -> list[dict]:
+        """把累计的 tool_calls 按 OpenAI 增量发出去。
+
+        `_accumulate_tool_calls` 收的是完整字符串（上游按 index 分片累加），
+        这里只发**新增部分**；第一次见到某个 index 时把 id / type / name 一起
+        带上。以前只在非流式 `aggregate()` 里读 `tool_calls`，流式请求会丢掉
+        工具调用——客户端看到正文结束、没有工具、`finish_reason=stop`，就表现
+        成「回答突然中断」。
+        """
+        out: list[dict] = []
+        for index in sorted(self.tool_calls):
+            call = self.tool_calls[index]
+            function = call.get('function') or {}
+            name = str(function.get('name') or '')
+            arguments = str(function.get('arguments') or '')
+            sent_args = self._sent_call_args.get(index)
+            if sent_args is None:
+                # 只带 index 的空片先不发：等 id / name / 参数到了再发第一帧，
+                # 否则会先用合成 id 占位，客户端的工具结果就对不上真实 id。
+                if not force and not (call.get('id') or name or arguments):
+                    continue
+                delta = {
+                    'index': index,
+                    'id': str(call.get('id') or f'call_{index}'),
+                    'type': str(call.get('type') or 'function'),
+                    'function': {'name': name, 'arguments': arguments},
+                }
+                self._sent_call_args[index] = len(arguments)
+                self._sent_call_name[index] = name
+                out.append(self._chunk({'tool_calls': [delta]}, None))
+                continue
+            sent_name = self._sent_call_name.get(index, '')
+            update: dict[str, str] = {}
+            if name and name != sent_name:
+                # 名称理论上一次到齐；分了片就只补剩余部分，避免客户端把名字
+                # 拼成 `write_filewrite_file`。
+                update['name'] = name[len(sent_name):] \
+                    if name.startswith(sent_name) else name
+                self._sent_call_name[index] = name
+            if len(arguments) > sent_args:
+                update['arguments'] = arguments[sent_args:]
+                self._sent_call_args[index] = len(arguments)
+            if update:
+                out.append(self._chunk({'tool_calls': [{
+                    'index': index, 'function': update}]}, None))
         return out
 
     def _chunk(self, delta: dict, finish: str | None) -> dict:
@@ -1200,6 +1361,21 @@ def _delta_of(payload: dict) -> dict | None:
     return delta if isinstance(delta, dict) else None
 
 
+def _finish_of(payload: dict) -> str:
+    """`finish_reason` 的位置：顶层或 `choices[0]` 的兄弟字段。
+
+    上游（CodeArts v2）把 `finish_reason` 放在 choice 里，而 `_delta_of` 只
+    取 `delta`；不单独读一次就会把 `tool_calls` / `length` 都当成 `stop`。
+    """
+    text = str(payload.get('finish_reason') or '').strip()
+    if text:
+        return text
+    choices = payload.get('choices')
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        return str(choices[0].get('finish_reason') or '').strip()
+    return ''
+
+
 def aggregate(events: list[tuple[str, object]], model: str) -> dict:
     """把一串事件聚合成 `chat.completion`（非流式请求用）。"""
     translator = StreamTranslator(model)
@@ -1216,18 +1392,135 @@ def aggregate(events: list[tuple[str, object]], model: str) -> dict:
             message['content'] = None
     usage = translator.usage or {'prompt_tokens': 0, 'completion_tokens': 0,
                                  'total_tokens': 0}
+    finish = translator.finish or 'stop'
+    # 与 finish_chunks 同口径：带工具调用时上游常仍报 `stop`，客户端按
+    # `tool_calls` 才会去执行工具。
+    if translator.tool_calls and finish in ('stop', ''):
+        finish = 'tool_calls'
     return {
         'id': translator.id,
         'object': 'chat.completion',
         'created': translator.created,
         'model': model,
         'choices': [{'index': 0, 'message': message,
-                     'finish_reason': translator.finish or 'stop'}],
+                     'finish_reason': finish}],
         'usage': usage,
     }
 
 
-# ── 签到 / 积分 ─────────────────────────────────────────────
+# ── 积分余额 / 签到 ─────────────────────────────────────────
+def _metric_of(metrics: list, name: str) -> dict | None:
+    for item in metrics:
+        if isinstance(item, dict) and item.get('name') == name:
+            return item
+    return None
+
+
+def _metric_category(metrics: list, name: str) -> dict | None:
+    """分类用量（基础 / 按需 / 赠送），口径与桌面端一致。"""
+    metric = _metric_of(metrics, name)
+    if not isinstance(metric, dict):
+        return None
+    if metric.get('package_credit_amount') is None \
+            or metric.get('package_credit_used') is None:
+        return None
+    return {
+        'total': _num(metric.get('package_credit_amount')) or 0.0,
+        'used': _num(metric.get('package_credit_used')) or 0.0,
+        'expiring': _num(metric.get('package_credit_expiring_amount')) or 0.0,
+    }
+
+
+# 上游套餐状态 → 面板口径。
+PACKAGE_STATUS = {'normal': 'active', 'closed': 'expired', 'freeze': 'frozen'}
+
+
+def parse_credit_package(payload: object) -> dict | None:
+    """解析 `/snap-manager/v1/statistics/plugin` 的积分套餐。
+
+    响应形状（桌面端 `CreditPackageService.extractFromResponse` 同款）：
+
+        {metrics: [{name: "usageTotalPackageCredit",
+                    package_credit_amount, package_credit_used,
+                    package_credit_remain, package_credit_expiring_amount,
+                    value}], package: {...}, end_date, ...}
+
+    `usageTotalPackageCredit` 是主池；`basic / ondemand / bonus` 是分类用量。
+    没有主池指标时返回 None——面板据此回退到「签到累计领取量」，而不是把
+    0 当成「积分用完了」。
+    """
+    body = payload if isinstance(payload, dict) else {}
+    inner = body.get('data')
+    if isinstance(inner, dict) and ('metrics' in inner or 'package' in inner):
+        # 少数网关把业务实体包在 `data` 里；两种形状都认。
+        body = inner
+    metrics = body.get('metrics')
+    if not isinstance(metrics, list):
+        return None
+    total = _metric_of(metrics, 'usageTotalPackageCredit')
+    if not isinstance(total, dict):
+        return None
+    amount = _num(total.get('package_credit_amount')) or 0.0
+    used = _num(total.get('package_credit_used')) or 0.0
+    remain = _num(total.get('package_credit_remain'))
+    if remain is None:
+        remain = max(amount - used, 0.0)
+    percentage = _num(total.get('value'))
+    if percentage is None:
+        percentage = (used / amount * 100.0) if amount > 0 else 0.0
+    package = body.get('package') if isinstance(body.get('package'), dict) else {}
+    status = str(package.get('status') or '').strip().lower()
+    return {
+        'total': amount,
+        'used': used,
+        'remaining': remain,
+        'expiring': _num(total.get('package_credit_expiring_amount')) or 0.0,
+        'percentage': percentage,
+        'reset_at': _parse_time(body.get('end_date')),
+        'start_at': _parse_time(body.get('start_date')),
+        'status': PACKAGE_STATUS.get(status, status),
+        'package_name': _first(package.get('package_name_cn'),
+                               package.get('package_name_en')),
+        'spec_code': str(package.get('spec_code') or ''),
+        'is_credit_package': bool(package.get('is_credit_package')),
+        'is_token_package': bool(package.get('is_token_package')),
+        'basic': _metric_category(metrics, 'usageBasicPackageCredit'),
+        'ondemand': _metric_category(metrics, 'usageOnDemandPackageCredit'),
+        'bonus': _metric_category(metrics, 'usageBonusPackageCredit'),
+    }
+
+
+async def fetch_credit_package(cred: Credential, *, proxy: str | None = None,
+                               timeout: float = C.CREDITS_TIMEOUT) -> dict | None:
+    """查询套餐积分余额（桌面端右上角「剩余 / 已用」的口径）。
+
+    与 `/v1/current/user` 同主机、同 `SDK-HMAC-SHA256` 签名；`x-auth-token`
+    也要在签名之前加入，桌面客户端会把它和其他头一起计入 SignedHeaders。
+    """
+    url = C.SNAP_MANAGER + C.EP_CREDIT_STATISTICS
+    headers = _signed(cred, 'GET', url, {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        'X-Language': C.LANGUAGE,
+        'x-auth-token': cred.security_token,
+        'plugin-name': C.PLUGIN_NAME,
+        'plugin-version': C.PLUGIN_VERSION,
+    })
+    try:
+        response = await _request('GET', url, headers=headers, proxy=proxy,
+                                  timeout=timeout)
+    except httpx.HTTPError as exc:
+        raise _network_error(exc) from exc
+    data = _json(response)
+    _dump_json('credit', data if data is not None
+               else {'raw': response.text[:20000]})
+    error = classify(response.status_code, data, '查询 CodeArts 积分余额失败')
+    if error is not None:
+        raise error
+    return parse_credit_package(data)
+
+
+# ── 签到 ────────────────────────────────────────────────────
 async def _credit_request(method: str, path: str, payload: object,
                           cred: Credential, *, proxy: str | None,
                           timeout: float) -> object:
@@ -1363,6 +1656,47 @@ def claimed_credits(campaigns: Iterable[dict]) -> float:
         total += float(amount)
         seen.add(campaign_id)
     return total
+
+
+def checkin_state(campaigns: Iterable[dict]) -> dict:
+    """从活动列表里读「今日签到」状态（只读，不发请求）。
+
+    桌面端把每日签到的 `CLAIMED` / `CONFIRMED` / `CONSUMED` 都显示成「今日已
+    领」（按钮文案见活动 `displayConfig.claimButtonText`）。这里用同一判据，
+    并且要求当前**不可再领**（`claimable` 为假）才算今天领过——上游若把状态
+    留在旧值、却又允许再领，不能被误判成「已签到」。
+
+    返回 `known=False` 表示列表里没有每日签到活动：调用方应保留本地记录，
+    不要把它当成「今天没签」。
+    """
+    for campaign in campaigns:
+        if not isinstance(campaign, dict):
+            continue
+        try:
+            campaign_id = int(campaign.get('campaignId'))
+        except (TypeError, ValueError):
+            continue
+        kind = _campaign_kind(campaign)
+        if kind:
+            if kind != 'USER_LOGIN':
+                continue
+        elif campaign_id not in C.CREDIT_CAMPAIGNS:
+            continue
+        status = str(campaign.get('status') or '').strip().upper()
+        amount = _num(campaign.get('pendingTotalAmount'))
+        if not amount:
+            amount = _num(campaign.get('benefitAmount'))
+        checked = status in _CREDITED_STATUS and not campaign.get('claimable')
+        return {
+            'known': True,
+            'checked_in': checked,
+            # 已签到时上游的 `pendingTotalAmount` 是 0，当天金额要看 benefitAmount。
+            'credits': float(amount) if checked and amount else None,
+            'campaign_id': campaign_id,
+            'status': status,
+        }
+    return {'known': False, 'checked_in': False, 'credits': None,
+            'campaign_id': None, 'status': ''}
 
 
 async def checkin(cred: Credential, *, proxy: str | None = None,

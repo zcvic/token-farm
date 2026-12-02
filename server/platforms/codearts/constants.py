@@ -40,6 +40,9 @@ EP_BENEFIT_CLAIM = '/api/v1/benefit/claim'
 EP_CREDIT_DELIVERY = '/v1/ops/delivery'
 EP_CREDIT_CLAIM = '/v1/ops/claim'
 EP_CREDIT_CONFIRM = '/v1/ops/confirm'
+# 积分套餐余额（桌面端右上角那个数）。挂在 `/snap-manager` 下，与
+# `/v1/current/user` 同一套 AK/SK 签名 + `x-auth-token`，不是 `/v1/ops/*`。
+EP_CREDIT_STATISTICS = '/v1/statistics/plugin'
 
 TOKEN_URL = STS_HOST + EP_OAUTH_TOKENS
 

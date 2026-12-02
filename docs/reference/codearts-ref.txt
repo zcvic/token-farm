@@ -195,6 +195,18 @@
 #     拼写。
 #     → client.build_chat_body / open_chat / iter_events / StreamTranslator /
 #       aggregate / classify、adapter._chat_once
+#   · 工具调用是 OpenAI 增量形状：首帧带 index/id/type/function.name，后续帧只补
+#     function.arguments。finish_reason 在 choices[0] 里（不在 delta 里），为
+#     tool_calls 时客户端才会执行工具。只把 tool_calls 收进聚合结果、不发 delta，
+#     客户端就会看到「正文结束、没有工具」，表现成答到一半就停。
+#     → StreamTranslator._drain_tool_calls / _finish_of
+#
+# 调试抓包（默认关闭）
+#   · 设 WB_CODEARTS_DUMP_DIR=<目录> 后，把上游原始数据落盘：credit-*.json
+#     （statistics/plugin 响应）、chat-request-*.json（请求体，含提示词）、
+#     chat-stream-*.sse（原始 SSE 行）。只写请求体与响应，不写请求头，AK/SK 与
+#     x-auth-token 不会进文件；单文件超过 8 MB 截断。
+#     → client._dump_json / _StreamDump
 
 # 签到 / 积分
 #   · GET {SNAP_HOST}/v1/ops/delivery?channel=IDE
@@ -222,8 +234,31 @@
 #       2  学生认证领积分     STUDENT_CERTIFIED MANUAL_CLAIM（需认证）
 #     旧的 campaignId 1 / 4 已不是当前每日签到 / 新用户活动，必须按 `type` 识别，不能
 #     写死 ID。
+#   · 积分余额：GET {SNAP_HOST}/snap-manager/v1/statistics/plugin
+#     头在对话那套之外补 x-auth-token: <security_token>，同样做 AK/SK 签名。
+#     响应直接是 {metrics:[...], package:{...}, start_date, end_date}（少数网关
+#     再包一层 data）。桌面端 CreditPackageService.extractFromResponse 的口径：
+#       metrics[name=usageTotalPackageCredit] 的 package_credit_amount（总额）、
+#         package_credit_used（已用）、package_credit_remain（剩余）、
+#         package_credit_expiring_amount（将过期）、value（已用百分比）；
+#       usageBasicPackageCredit / usageOnDemandPackageCredit /
+#         usageBonusPackageCredit 是同一形状的分类用量；
+#       package.status: normal→active、closed→expired、freeze→frozen。
+#     → client.fetch_credit_package / parse_credit_package、adapter.credits
+#   · 签到所得直接并入套餐余额，不再单独当奖池；credits 的 remain / limit /
+#     used 用上面的套餐口径，source 为 entitlement（当天签过到为
+#     entitlement+checkin）。
+#   · 「今天是否已签到」不只看本地记录：delivery 里 USER_LOGIN 活动处于 CLAIMED /
+#     CONFIRMED / CONSUMED 且 claimable=false 就算今天已领（在桌面端领过也成立）。
+#     已领时 pendingTotalAmount 是 0，当天金额要看 benefitAmount；活动列表查询失败
+#     只影响签到标记，不影响余额。
+#     → client.checkin_state
+#   · 余额接口正常返回、但响应里没有 usageTotalPackageCredit 时，才退回「累计领取
+#     量」（source: checkin / campaign），并明确 remain 未知；不回 0，避免被读成
+#     「积分用完了」。接口本身失败（账号失效 / 网络）时直接抛错，路由保留上一次
+#     登记的真实余额并标成旧数据，不用累计量覆盖。
 #   · 只有 code == 0 才算成功。积分只能来自 claim 结果（pendingTotalAmount 优先，否则
-#     benefitAmount）——上游没有余额接口，credits 给的是累计领取量，不是真实余额。
+#     benefitAmount）。
 #   · 本地还没有累计值时（新导入、旧版本把失败记成了 0）：只读查一次 delivery，把已
 #     到账（CLAIMED / CONFIRMED / CONSUMED）的 USER_LOGIN + NEW_USER_REGISTER 的
 #     benefitAmount 补进来（AUTO_GRANT 的新用户分也计入，学生认证与非 CREDIT 单位
@@ -231,8 +266,8 @@
 #   · 同一账号领取必须串行（幂等键按毫秒生成，并发会各领一次）。
 #   · 网页版门户另有一套 cookie 会话接口（不是插件协议，也不适合本仓库的 AK/SK
 #     凭证）：/portal/promptcenter/v1/ops/credit/overview 与
-#     /portal/promptcenter/v1/ops/credit/campaign/{campaignId}。只能用于人工核对，
-#     不能拿来当插件协议的余额接口。
+#     /portal/promptcenter/v1/ops/credit/campaign/{campaignId}。只能用于人工核对；
+#     账户余额以 statistics/plugin 为准。
 #     → client.fetch_campaigns / checkin、adapter.checkin / credits
 
 # 账号导入

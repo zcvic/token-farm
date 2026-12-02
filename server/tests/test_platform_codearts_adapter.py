@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import tempfile
 import time
 import unittest
@@ -443,6 +444,124 @@ class CheckinTest(unittest.TestCase):
         ]
         self.assertEqual(client.claimed_credits(campaigns), 350.0)
 
+    def test_checkin_state_reads_daily_campaign_status(self) -> None:
+        # 真实响应（2026-12）：今天在桌面端领过，34 是 CONFIRMED 且不可再领。
+        state = client.checkin_state([
+            self._campaign(62, 'NEW_USER_REGISTER', 'CLAIMED', amount=300,
+                           trigger_mode='AUTO_GRANT'),
+            self._campaign(34, 'USER_LOGIN', 'CONFIRMED', amount=50),
+        ])
+        self.assertTrue(state['known'])
+        self.assertTrue(state['checked_in'])
+        self.assertEqual(state['credits'], 50.0)
+        self.assertEqual(state['campaign_id'], 34)
+
+    def test_checkin_state_claimable_daily_is_not_checked_in(self) -> None:
+        # 状态还留在旧值、但上游允许再领：不能当成「今天已签到」。
+        state = client.checkin_state([
+            self._campaign(34, 'USER_LOGIN', 'CONFIRMED', amount=50,
+                           pending=50, claimable=True),
+        ])
+        self.assertTrue(state['known'])
+        self.assertFalse(state['checked_in'])
+        self.assertIsNone(state['credits'])
+
+    def test_checkin_state_is_unknown_without_daily_campaign(self) -> None:
+        state = client.checkin_state([
+            self._campaign(62, 'NEW_USER_REGISTER', 'CLAIMED', amount=300),
+            self._campaign(39, 'STUDENT_CERTIFIED', 'CONFIRMED', amount=5000),
+        ])
+        self.assertFalse(state['known'])
+        self.assertFalse(state['checked_in'])
+
+    def test_credit_package_parse_matches_desktop_metrics(self) -> None:
+        out = client.parse_credit_package({
+            'metrics': [
+                {'name': 'usageTotalPackageCredit',
+                 'package_credit_amount': 1000,
+                 'package_credit_used': 250,
+                 'package_credit_remain': 750,
+                 'package_credit_expiring_amount': 100,
+                 'value': 25},
+                {'name': 'usageBasicPackageCredit',
+                 'package_credit_amount': 800,
+                 'package_credit_used': 200,
+                 'package_credit_expiring_amount': 0},
+            ],
+            'package': {'status': 'normal', 'package_name_cn': '专业版',
+                        'spec_code': 'pro', 'is_credit_package': True},
+            'end_date': '2026-12-31T00:00:00Z',
+        })
+        self.assertIsNotNone(out)
+        self.assertEqual(out['remaining'], 750.0)
+        self.assertEqual(out['total'], 1000.0)
+        self.assertEqual(out['used'], 250.0)
+        self.assertEqual(out['percentage'], 25.0)
+        self.assertEqual(out['basic']['used'], 200.0)
+        self.assertEqual(out['status'], 'active')
+        self.assertEqual(out['package_name'], '专业版')
+        self.assertGreater(out['reset_at'], 0)
+
+    def test_credit_package_parse_without_total_metric_is_none(self) -> None:
+        # 没有主池指标时交给适配器回退累计领取量，不能把 0 当余额。
+        self.assertIsNone(client.parse_credit_package({'metrics': []}))
+        self.assertIsNone(client.parse_credit_package({'data': {'metrics': []}}))
+
+    def test_credit_package_request_is_signed_with_auth_token(self) -> None:
+        seen: dict = {}
+
+        class FakeResponse:
+            status_code = 200
+            text = json.dumps({
+                'metrics': [{'name': 'usageTotalPackageCredit',
+                             'package_credit_amount': 10,
+                             'package_credit_used': 2,
+                             'package_credit_remain': 8}],
+                'package': {'status': 'normal'},
+            })
+
+        async def fake_request(method, url, **kwargs):
+            seen['url'] = url
+            seen['headers'] = kwargs['headers']
+            return FakeResponse()
+
+        with mock.patch.object(client, '_request', new=fake_request):
+            out = asyncio.run(client.fetch_credit_package(
+                client.Credential('AK', 'SK', 'ST')))
+        self.assertEqual(out['remaining'], 8.0)
+        self.assertTrue(seen['url'].endswith(
+            '/snap-manager/v1/statistics/plugin'))
+        self.assertEqual(seen['headers']['x-auth-token'], 'ST')
+        self.assertEqual(seen['headers']['X-Security-Token'], 'ST')
+        # x-auth-token 必须计入 SignedHeaders，而不是签名后再挂上去。
+        self.assertIn('x-auth-token', seen['headers']['Authorization'].lower())
+
+    def test_credit_dump_writes_raw_response_when_enabled(self) -> None:
+        class FakeResponse:
+            status_code = 200
+            text = json.dumps({
+                'metrics': [{'name': 'usageTotalPackageCredit',
+                             'package_credit_amount': 10,
+                             'package_credit_used': 1,
+                             'package_credit_remain': 9}],
+                'package': {'status': 'normal'},
+                'end_date': '2026-12-31T00:00:00Z',
+            })
+
+        async def fake_request(method, url, **kwargs):
+            return FakeResponse()
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+                os.environ, {'WB_CODEARTS_DUMP_DIR': tmp}), \
+                mock.patch.object(client, '_request', new=fake_request):
+            out = asyncio.run(client.fetch_credit_package(
+                client.Credential('AK', 'SK', 'ST')))
+            files = list(Path(tmp).glob('credit-*.json'))
+            self.assertEqual(len(files), 1)
+            dumped = json.loads(files[0].read_text(encoding='utf-8'))
+        self.assertEqual(out['remaining'], 9.0)
+        self.assertEqual(dumped['metrics'][0]['package_credit_remain'], 9)
+
     def test_credit_requests_carry_plugin_headers(self) -> None:
         seen: dict[str, dict] = {}
 
@@ -524,6 +643,109 @@ class ChatProtocolTest(unittest.TestCase):
                             for c in out)
         self.assertEqual(content, '答案')
         self.assertEqual(reasoning, '想一下')
+
+    def test_stream_translator_emits_tool_call_deltas(self) -> None:
+        translator = client.StreamTranslator('codearts/x')
+        out: list[dict] = []
+        out += translator.feed('', {'delta': {'tool_calls': [{
+            'index': 0, 'id': 'call_1', 'type': 'function',
+            'function': {'name': 'read_file', 'arguments': '{"pa'}}]}})
+        out += translator.feed('', {'delta': {'tool_calls': [{
+            'index': 0, 'function': {'arguments': 'th":"a.txt"}'}}]}})
+        calls = [chunk['choices'][0]['delta']['tool_calls'][0]
+                 for chunk in out if chunk['choices'][0]['delta'].get('tool_calls')]
+        self.assertEqual(calls[0]['id'], 'call_1')
+        self.assertEqual(calls[0]['function']['name'], 'read_file')
+        # 名字只发一次，参数按增量拼回去正好一份完整 JSON。
+        self.assertEqual(sum(1 for call in calls
+                             if call['function'].get('name')), 1)
+        self.assertEqual(''.join(call['function'].get('arguments') or ''
+                                 for call in calls), '{"path":"a.txt"}')
+        tail = translator.finish_chunks()
+        self.assertEqual(tail[-1]['choices'][0]['finish_reason'], 'tool_calls')
+
+    def test_stream_translator_skips_empty_tool_call_frame(self) -> None:
+        translator = client.StreamTranslator('codearts/x')
+        # 只带 index 的空片不能先用合成 id 占位，否则后续工具结果对不上。
+        empty = translator.feed('', {'delta': {'tool_calls': [{'index': 0}]}})
+        self.assertFalse(any(c['choices'][0]['delta'].get('tool_calls')
+                             for c in empty))
+        out = translator.feed('', {'delta': {'tool_calls': [{
+            'index': 0, 'id': 'call_9', 'type': 'function',
+            'function': {'name': 'write_file', 'arguments': '{}'}}]}})
+        calls = [c['choices'][0]['delta']['tool_calls'][0]
+                 for c in out if c['choices'][0]['delta'].get('tool_calls')]
+        self.assertEqual(calls[0]['id'], 'call_9')
+        self.assertEqual(calls[0]['function']['name'], 'write_file')
+
+    def test_stream_translator_reads_choice_finish_reason(self) -> None:
+        # 上游把 finish_reason 放在 choices[0] 的兄弟字段：`length` 不能被
+        # 悄悄改成 `stop`，否则客户端会以为「正常答完」而不是「被截断」。
+        translator = client.StreamTranslator('codearts/x')
+        translator.feed('', {'choices': [{
+            'index': 0, 'delta': {'content': 'hi'},
+            'finish_reason': None}]})
+        tail = translator.finish_chunks()
+        self.assertEqual(tail[-1]['choices'][0]['finish_reason'], 'stop')
+        translator = client.StreamTranslator('codearts/x')
+        translator.feed('', {'choices': [{
+            'index': 0, 'delta': {'content': 'hi'},
+            'finish_reason': 'length'}]})
+        self.assertEqual(
+            translator.finish_chunks()[-1]['choices'][0]['finish_reason'],
+            'length')
+
+    def test_aggregate_marks_tool_calls_finish_reason(self) -> None:
+        data = client.aggregate(
+            [('', {'delta': {'tool_calls': [{
+                'index': 0, 'id': 'call_1', 'type': 'function',
+                'function': {'name': 'read_file',
+                             'arguments': '{"path":"a.txt"}'}}]}}),
+             ('', {'text': '[DONE]'})],
+            'codearts/x')
+        message = data['choices'][0]['message']
+        self.assertEqual(message['tool_calls'][0]['id'], 'call_1')
+        self.assertIsNone(message['content'])
+        self.assertEqual(data['choices'][0]['finish_reason'], 'tool_calls')
+
+    def test_iter_events_dumps_raw_sse_when_enabled(self) -> None:
+        class FakeLines:
+            def __init__(self, lines: list[str]) -> None:
+                self._it = iter(lines)
+
+            def __aiter__(self) -> 'FakeLines':
+                return self
+
+            async def __anext__(self) -> str:
+                try:
+                    return next(self._it)
+                except StopIteration:
+                    raise StopAsyncIteration
+
+        class FakeStream:
+            def __init__(self, prefetched: list[str],
+                         lines: list[str]) -> None:
+                self.prefetched = prefetched
+                self._lines = FakeLines(lines)
+
+        payload = {'delta': {'tool_calls': [{
+            'index': 0, 'id': 'call_1', 'type': 'function',
+            'function': {'name': 'read_file', 'arguments': '{}'}}]}}
+        stream = FakeStream(['data: ' + json.dumps(payload)],
+                            ['data: [DONE]'])
+
+        async def run() -> list[tuple[str, object]]:
+            return [event async for event in client.iter_events(stream)]
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+                os.environ, {'WB_CODEARTS_DUMP_DIR': tmp}):
+            events = asyncio.run(run())
+            files = list(Path(tmp).glob('chat-stream-*.sse'))
+            self.assertEqual(len(files), 1)
+            raw = files[0].read_text(encoding='utf-8')
+        self.assertIn('"tool_calls"', raw)
+        self.assertIn('[DONE]', raw)
+        self.assertEqual(events[0][1], payload)
 
     def test_done_marker_closes_stream(self) -> None:
         translator = client.StreamTranslator('codearts/x')
@@ -983,12 +1205,200 @@ class CodeArtsAdapterTest(_DbCase):
         self.assertEqual(raw['creditsAwarded'], 350.0)
         self.assertEqual(raw['credits'], 350.0)
 
-    def test_credits_reports_checkin_total_not_a_fake_balance(self) -> None:
+    def test_usage_reports_package_balance_and_campaigns(self) -> None:
+        self._seed()
+        balance = {
+            'remaining': 750.0, 'total': 1000.0, 'used': 250.0,
+            'status': 'active', 'package_name': '专业版',
+            'reset_at': time.time() + 86400,
+        }
+        campaigns = [{'campaignId': 34, 'type': 'USER_LOGIN',
+                      'status': 'ELIGIBLE', 'benefitAmount': 50,
+                      'benefitUnit': 'CREDIT'}]
+        with mock.patch.object(
+                client, 'fetch_credit_package',
+                new=mock.AsyncMock(return_value=balance)), \
+                mock.patch.object(client, 'fetch_campaigns',
+                                  new=mock.AsyncMock(return_value=campaigns)), \
+                mock.patch.object(self.adapter, '_token_for',
+                                  new=mock.AsyncMock(
+                                      return_value=client.Credential(
+                                          'AK', 'SK', 'ST'))):
+            out = asyncio.run(self.adapter.usage('ca_1'))
+        self.assertEqual(out['session_usage']['total'], 1000)
+        self.assertEqual(out['session_usage']['used'], 250)
+        self.assertEqual(out['session_usage']['remaining'], 750)
+        self.assertTrue(out['entitlement']['quota_known'])
+        self.assertEqual(out['entitlement']['package_name'], '专业版')
+        self.assertEqual(len(out['campaigns']), 1)
+        self.assertEqual(out['errors'], [])
+        # 34 还是 ELIGIBLE：今天没签，别把待领金额当成已签到。
+        self.assertFalse(out['checked_in'])
+        self.assertIsNone(out['checkin_credits'])
+
+    def test_usage_reports_checkin_state_from_campaign_status(self) -> None:
+        self._seed()
+        campaigns = [
+            {'campaignId': 62, 'type': 'NEW_USER_REGISTER',
+             'status': 'CLAIMED', 'benefitAmount': 300,
+             'benefitUnit': 'CREDIT', 'extra': {'triggerMode': 'AUTO_GRANT'}},
+            # 今天在桌面端领过：本地没有 checkin 记录，也得显示已签到。
+            {'campaignId': 34, 'type': 'USER_LOGIN', 'status': 'CONFIRMED',
+             'benefitAmount': 50, 'benefitUnit': 'CREDIT',
+             'pendingTotalAmount': 0.0, 'claimable': False},
+        ]
+        with mock.patch.object(
+                client, 'fetch_credit_package',
+                new=mock.AsyncMock(return_value=None)), \
+                mock.patch.object(client, 'fetch_campaigns',
+                                  new=mock.AsyncMock(return_value=campaigns)), \
+                mock.patch.object(self.adapter, '_token_for',
+                                  new=mock.AsyncMock(
+                                      return_value=client.Credential(
+                                          'AK', 'SK', 'ST'))):
+            out = asyncio.run(self.adapter.usage('ca_1'))
+        self.assertTrue(out['checked_in'])
+        self.assertEqual(out['checkin_credits'], 50)
+
+    def test_usage_falls_back_to_claimed_total_when_no_metric(self) -> None:
+        self._seed()
+        campaigns = [
+            {'campaignId': 62, 'type': 'NEW_USER_REGISTER',
+             'status': 'CLAIMED', 'benefitAmount': 300,
+             'benefitUnit': 'CREDIT', 'extra': {'triggerMode': 'AUTO_GRANT'}},
+            {'campaignId': 34, 'type': 'USER_LOGIN', 'status': 'CONFIRMED',
+             'benefitAmount': 50, 'benefitUnit': 'CREDIT'},
+        ]
+        with mock.patch.object(
+                client, 'fetch_credit_package',
+                new=mock.AsyncMock(return_value=None)), \
+                mock.patch.object(client, 'fetch_campaigns',
+                                  new=mock.AsyncMock(return_value=campaigns)), \
+                mock.patch.object(self.adapter, '_token_for',
+                                  new=mock.AsyncMock(
+                                      return_value=client.Credential(
+                                          'AK', 'SK', 'ST'))):
+            out = asyncio.run(self.adapter.usage('ca_1'))
+        # 没有套餐指标时才退回累计领取量，且明确余额未知。
+        self.assertEqual(out['session_usage']['total'], 350)
+        self.assertIsNone(out['session_usage']['remaining'])
+        self.assertFalse(out['entitlement']['quota_known'])
+        # 34 是 CONFIRMED 且不可再领：今天已经签过。
+        self.assertTrue(out['checked_in'])
+        self.assertEqual(out['checkin_credits'], 50)
+
+    def test_credits_reports_package_balance(self) -> None:
+        self._seed()
+        balance = {
+            'remaining': 750.0, 'total': 1000.0, 'used': 250.0,
+            'expiring': 100.0, 'percentage': 25.0,
+            'status': 'active', 'package_name': '专业版',
+            'reset_at': time.time() + 86400,
+        }
+        with mock.patch.object(
+                client, 'fetch_credit_package',
+                new=mock.AsyncMock(return_value=balance)), \
+                mock.patch.object(client, 'fetch_campaigns',
+                                  new=mock.AsyncMock(return_value=[])), \
+                mock.patch.object(self.adapter, '_token_for',
+                                  new=mock.AsyncMock(
+                                      return_value=client.Credential(
+                                          'AK', 'SK', 'ST'))):
+            out = asyncio.run(self.adapter.credits('ca_1'))
+        self.assertEqual(out['credits'], 750)
+        self.assertEqual(out['remain'], 750)
+        self.assertEqual(out['limit'], 1000)
+        self.assertEqual(out['used'], 250)
+        self.assertEqual(out['source'], 'entitlement')
+        self.assertEqual(out['package_status'], 'active')
+        # 签到所得并入套餐池，界面据此把「签到奖池」换成「今日签到」。
+        self.assertTrue(out['checkin_included'])
+        self.assertFalse(out['checked_in'])
+
+    def test_credits_reads_checkin_state_from_campaigns(self) -> None:
+        self._seed()
+        balance = {
+            'remaining': 350.0, 'total': 350.0, 'used': 0.0,
+            'status': 'active', 'package_name': '体验版',
+        }
+        campaigns = [
+            {'campaignId': 34, 'type': 'USER_LOGIN', 'status': 'CONFIRMED',
+             'benefitAmount': 50, 'benefitUnit': 'CREDIT',
+             'pendingTotalAmount': 0.0, 'claimable': False},
+        ]
+        with mock.patch.object(
+                client, 'fetch_credit_package',
+                new=mock.AsyncMock(return_value=balance)), \
+                mock.patch.object(client, 'fetch_campaigns',
+                                  new=mock.AsyncMock(return_value=campaigns)), \
+                mock.patch.object(self.adapter, '_token_for',
+                                  new=mock.AsyncMock(
+                                      return_value=client.Credential(
+                                          'AK', 'SK', 'ST'))):
+            out = asyncio.run(self.adapter.credits('ca_1'))
+        self.assertEqual(out['credits'], 350)
+        self.assertTrue(out['checked_in'])
+        self.assertEqual(out['checkin_credits'], 50)
+        self.assertEqual(out['source'], 'entitlement+checkin')
+
+    def test_credits_skips_campaign_list_when_already_checked_in(self) -> None:
+        self._seed(checkin={'last_result': 'ok',
+                            'last_at': int(time.time()), 'reward': 50})
+        balance = {'remaining': 400.0, 'total': 350.0, 'used': 0.0,
+                   'status': 'active', 'package_name': '体验版'}
+        fetch_campaigns = mock.AsyncMock(return_value=[])
+        with mock.patch.object(
+                client, 'fetch_credit_package',
+                new=mock.AsyncMock(return_value=balance)), \
+                mock.patch.object(client, 'fetch_campaigns',
+                                  new=fetch_campaigns), \
+                mock.patch.object(self.adapter, '_token_for',
+                                  new=mock.AsyncMock(
+                                      return_value=client.Credential(
+                                          'AK', 'SK', 'ST'))):
+            out = asyncio.run(self.adapter.credits('ca_1'))
+        # 本地已记录今天签过，不必再打一次活动列表。
+        fetch_campaigns.assert_not_awaited()
+        self.assertTrue(out['checked_in'])
+        self.assertEqual(out['checkin_credits'], 50)
+
+    def test_credits_tolerates_campaign_failure(self) -> None:
+        self._seed()
+        balance = {'remaining': 350.0, 'total': 350.0, 'used': 0.0,
+                   'status': 'active', 'package_name': '体验版'}
+        with mock.patch.object(
+                client, 'fetch_credit_package',
+                new=mock.AsyncMock(return_value=balance)), \
+                mock.patch.object(client, 'fetch_campaigns',
+                                  new=mock.AsyncMock(side_effect=PlatformError(
+                                      'ops down', status=502,
+                                      code='network_error'))), \
+                mock.patch.object(self.adapter, '_token_for',
+                                  new=mock.AsyncMock(
+                                      return_value=client.Credential(
+                                          'AK', 'SK', 'ST'))):
+            out = asyncio.run(self.adapter.credits('ca_1'))
+        # 活动列表只是用来补「是否已签到」，失败不该让余额整条查不出来。
+        self.assertEqual(out['credits'], 350)
+        self.assertFalse(out['checked_in'])
+
+    def test_credits_does_not_overwrite_snapshot_on_balance_failure(self) -> None:
         self._seed(creditsAwarded=120.0)
-        out = asyncio.run(self.adapter.credits('ca_1'))
-        self.assertEqual(out['credits'], 120.0)
-        self.assertIsNone(out['remain'])
-        self.assertEqual(out['source'], 'checkin')
+        with mock.patch.object(
+                client, 'fetch_credit_package',
+                new=mock.AsyncMock(side_effect=PlatformError(
+                    'network down', status=502, code='network_error'))), \
+                mock.patch.object(client, 'fetch_campaigns',
+                                  new=mock.AsyncMock(return_value=[])), \
+                mock.patch.object(self.adapter, '_token_for',
+                                  new=mock.AsyncMock(
+                                      return_value=client.Credential(
+                                          'AK', 'SK', 'ST'))):
+            with self.assertRaises(PlatformError) as ctx:
+                asyncio.run(self.adapter.credits('ca_1'))
+        # 余额接口失败时不能用累计签到量冒充「最新余额」，否则会覆盖快照；
+        # 路由会改为回退上次登记值并标成旧数据。
+        self.assertEqual(ctx.exception.code, 'network_error')
 
     def test_credits_derives_from_already_claimed_campaigns(self) -> None:
         self._seed()
@@ -1001,22 +1411,28 @@ class CodeArtsAdapterTest(_DbCase):
             {'campaignId': 39, 'type': 'STUDENT_CERTIFIED', 'status': 'CLAIMED',
              'benefitAmount': 5000, 'benefitUnit': 'CREDIT'},
         ]
-        with mock.patch.object(client, 'fetch_campaigns',
-                               new=mock.AsyncMock(return_value=campaigns)), \
+        with mock.patch.object(
+                client, 'fetch_credit_package',
+                new=mock.AsyncMock(return_value=None)), \
+                mock.patch.object(client, 'fetch_campaigns',
+                                  new=mock.AsyncMock(return_value=campaigns)), \
                 mock.patch.object(self.adapter, '_token_for',
                                   new=mock.AsyncMock(
                                       return_value=client.Credential(
                                           'AK', 'SK', 'ST'))):
             out = asyncio.run(self.adapter.credits('ca_1'))
         # 学生认证不该被算进来；每日签到 + 新用户 300 = 350。
-        self.assertEqual(out['credits'], 350.0)
+        self.assertEqual(out['credits'], 350)
         self.assertEqual(out['source'], 'campaign')
         self.assertEqual(store.read_account('ca_1')['creditsAwarded'], 350.0)
 
     def test_credits_without_checkin_is_an_honest_error(self) -> None:
         self._seed()
-        with mock.patch.object(client, 'fetch_campaigns',
-                               new=mock.AsyncMock(return_value=[])), \
+        with mock.patch.object(
+                client, 'fetch_credit_package',
+                new=mock.AsyncMock(return_value=None)), \
+                mock.patch.object(client, 'fetch_campaigns',
+                                  new=mock.AsyncMock(return_value=[])), \
                 mock.patch.object(self.adapter, '_token_for',
                                   new=mock.AsyncMock(
                                       return_value=client.Credential(

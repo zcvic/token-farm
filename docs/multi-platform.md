@@ -1170,7 +1170,7 @@ Cline 是同一个问题、同一个做法：access token 约 10 分钟且由适
 | 豆包 | 有 | 有（额度汇总） | 无 | Cookie 无 refresh；额度来自 `window_limits` 汇总，401 换号、429/5xx 按设置冷却 |
 | 灵犀 | 有（每日签到） | 有（智点 + 赠送批次） | 无 | Cookie 无 refresh；余额来自 `credits/balance`，15 天内到期批次单列；401 换号、429/5xx 按设置冷却 |
 | 商汤小浣熊 | 有（触发每日积分） | 有（积分 + 明细） | 有（一次性 refresh） | 余额来自 `points/v1/balance`；签到靠桌面端 `setting_info` 触发后核对账单；401 换号、200108 按 25 分钟冷却 |
-| 华为云 CodeArts 码道 | 有（`/v1/ops/*` 三步） | 无（只有累计领取量，含已到账活动） | 有（一次性 refresh + DPoP） | 上游没有积分余额接口，`credits()` 给的是累计领取量（本地累计与活动列表已到账合计取较大值）；签到 claim 成功才算数；401 换号、429 冷却 |
+| 华为云 CodeArts 码道 | 有（`/v1/ops/*` 三步） | 有（套餐剩余 / 总额 / 已用，`/snap-manager/v1/statistics/plugin`） | 有（一次性 refresh + DPoP） | 签到所得直接并入主余额；余额接口正常但没有套餐指标时才退回累计领取量，接口失败时保留上次真实余额并标旧；签到 claim 成功才算数；401 换号、429 冷却 |
 | AutoClaw | 有（`daily_signin`，按任务列表判断） | 有（钱包 `total_balance`） | 有（一次性 refresh） | 余额来自 `/agent-assetmgr/api/v2/wallets`；国内站可能没有签到任务，这时返回「没有可签到的任务」而不是失败；`810000` 只冷却「账号 + 模型」 |
 
 Discovery 的「额度」在界面上是**三态**，不是数字：`ok` / `rate_limited` /
@@ -2367,6 +2367,14 @@ token 的寿命上游不回，无法当判据。
 - **未知模型**：本地按目录校验（`_assert_known_model`）。校验只在**真发现过
   目录**时启用（`catalog.has_live_catalog()`）：冷启动只有种子，拿种子去判
   「未知」会把账号其实有的模型误拒成 400。
+- **工具调用**按 OpenAI 增量转发：首帧带 `index` / `id` / `type` /
+  `function.name`，后续帧只补 `function.arguments`；`finish_reason` 在
+  `choices[0]` 里（不在 `delta` 里），为 `tool_calls` 时客户端才会执行工具。
+  只把工具调用收进聚合结果、不发 delta，客户端会看到「正文结束、没有工具」，
+  表现成回答突然中断。
+- **排查用抓包**：设 `WB_CODEARTS_DUMP_DIR=<目录>` 会把积分接口响应、对话
+  请求体（含提示词）与上游原始 SSE 落盘；只写请求体与响应，不写请求头，
+  AK/SK 与 `x-auth-token` 不会进文件。默认关闭，单文件超过 8 MB 截断。
 
 ### 17.6 模型目录（三路合并，按账号）
 
@@ -2419,11 +2427,27 @@ token 的寿命上游不回，无法当判据。
 - 状态 `CLAIMED` **只补 confirm**（崩溃恢复，不得重复领取、不再记一次积分）。
 - 只有 `code == 0` 才算成功。**同一账号领取必须串行**：幂等键按毫秒生成，两个
   并发请求会各领一次。
-- 积分只能来自 claim 结果（`pendingTotalAmount` 优先，否则
-  `benefitAmount`）。**插件协议没有积分余额接口**，所以 `credits()` 返回的是
-  累计领取量：`remain` 为 `None`，`source` 为 `checkin`；本地还没有累计值时，
-  只读查一次活动列表，用「已到账活动合计」补上并落盘（`source: campaign`），
-  连已到账活动都没有时给 `credits_unsupported` 错误，而不是画一个假余额。
+- **积分余额**走 `GET /snap-manager/v1/statistics/plugin`（与 `/v1/current/user`
+  同主机、同 AK/SK 签名，签名头里额外带 `x-auth-token`）。响应里的
+  `usageTotalPackageCredit` 给出 `package_credit_amount`（总额）/
+  `package_credit_used`（已用）/ `package_credit_remain`（剩余）/
+  `package_credit_expiring_amount`（将过期）与 `value`（已用百分比）；
+  `package.status` 按 `normal→active`、`closed→expired`、`freeze→frozen`
+  映射。面板的 `remain` / `limit` / `used` 就是这三个数，`credits` 取剩余。
+- 签到所得**直接并入主余额**，不再单独当奖池相加；当天签过到时 `checked_in`
+  为真，`source` 为 `entitlement+checkin`。面板把这一行标成「今日签到」而不是
+  「签到奖池」，因为它已经算在余额里了。
+- 「今天是否已签到」优先用本地记录；本地没有时读一次活动列表：`USER_LOGIN`
+  活动处于 `CLAIMED` / `CONFIRMED` / `CONSUMED` 且 `claimable` 为假，就算
+  今天已领——在**桌面客户端**领过也会显示已签到。已领时 `pendingTotalAmount`
+  是 0，当天金额取 `benefitAmount`；活动列表查询失败只影响签到标记，不影响
+  余额（`→ client.checkin_state`）。
+- 余额接口**正常返回、但响应里没有 `usageTotalPackageCredit`** 时，`credits()`
+  才退回累计领取量：`remain` 为 `None`、`source` 为 `checkin`；本地还没有
+  累计值时，只读查一次活动列表，用「已到账活动合计」补上并落盘
+  （`source: campaign`），连已到账活动都没有时给 `credits_unsupported` 错误，
+  而不是画一个假余额。接口本身失败（账号失效 / 网络）时直接抛错，由路由保留
+  上一次登记的真实余额并标成旧数据，**不会**用累计量覆盖它。
 - 「已到账活动合计」只统计 `CLAIMED` / `CONFIRMED` / `CONSUMED` 的
   `USER_LOGIN` 与 `NEW_USER_REGISTER`，同一活动只算一次，学生认证与
   `benefitUnit` 非 `CREDIT` 的活动不计入；`AUTO_GRANT`（新用户注册 300）虽然
@@ -2436,7 +2460,7 @@ token 的寿命上游不回，无法当判据。
 与 DuMate / Discovery / 灵犀 / 小浣熊同一套 `_NATIVE_POOL`：权重 SWRR + LRU、
 会话亲和（`session_affinity`）、单账号并发闸门、`max_accounts_try` 换号、
 `cooldown_429` / `cooldown_5xx` 冷却。401 只换号、不冷却；`min_credits` /
-`credit_meter` 不适用（没有余额接口，也无法按本次对话精确计量）。
+`credit_meter` 不适用（余额可查，但扣费在上游按 token 结算，无法按本次对话精确计量）。
 
 ### 17.9 有意不跟
 

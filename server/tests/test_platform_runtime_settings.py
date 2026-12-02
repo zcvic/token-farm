@@ -156,9 +156,9 @@ class DefaultsTest(_DbCase):
         self.assertFalse(raccoon['min_credits'])
         self.assertFalse(raccoon['credit_meter'])
         self.assertFalse(raccoon['desktop_sync'])
-        # CodeArts 码道与小浣熊同组：原生选号 / 按账号的在线目录 / 签到。
-        # 区别在「余额」——上游没有积分余额接口，`credits` 给的是累计签到
-        # 领取量，因此同样没有 `min_credits`（不能按余额挑号）。
+        # CodeArts 码道与小浣熊同组：原生选号 / 按账号的在线目录 / 签到 /
+        # 套餐积分余额。余额虽可查，但还没有按余额挑号的 `min_credits`
+        # 门槛（余额接口失败时会退回累计签到领取量）。
         codearts = runtime_settings.capabilities('codearts')
         self.assertTrue(codearts['max_accounts_try'])
         self.assertTrue(codearts['session_affinity'])

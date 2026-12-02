@@ -2734,8 +2734,10 @@ export interface PlatformCredits {
   remain?: number | null;
   limit?: number | null;
   used?: number | null;
-  /** 签到奖池（单独一池，不能和主余额相加） */
+  /** 签到奖池（单独一池，不能和主余额相加）；CodeArts 是「今日签到」且已并入余额 */
   checkin_credits?: number | null;
+  /** 签到所得是否已经算在主余额里（CodeArts：不是独立奖池） */
+  checkin_included?: boolean;
   checked_in?: boolean;
   /** 分批过期的权益包，按到期时间升序 */
   expires?: PlatformCreditsExpiry[];

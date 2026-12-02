@@ -54,6 +54,28 @@ def _num(value: object) -> float | None:
         return None
 
 
+def _credit_number(value: object) -> float | int:
+    """积分显示口径：整数就回 int，有小数（部分福利按小数计）保留两位。"""
+    number = _num(value) or 0.0
+    return int(number) if float(number).is_integer() else round(number, 2)
+
+
+def _checkin_today(account: dict) -> tuple[bool, float | None]:
+    """本地签到记录里今天是否已签到，以及当天实际到账的积分。"""
+    checkin = account.get('checkin')
+    if not isinstance(checkin, dict):
+        return False, None
+    if str(checkin.get('last_result') or '') != 'ok':
+        return False, None
+    at = _num(checkin.get('last_at'))
+    if not at or at <= 0:
+        return False, None
+    today = time.strftime('%Y-%m-%d')
+    if time.strftime('%Y-%m-%d', time.localtime(at)) != today:
+        return False, None
+    return True, _num(checkin.get('reward')) or 0.0
+
+
 def _account_weight(account: dict) -> float:
     value = _num(account.get('weight'))
     if value is None or value <= 0:
@@ -491,57 +513,164 @@ class CodeArtsAdapter(PlatformAdapter):
         }
 
     async def usage(self, account_id: str) -> dict:
-        """额度 / 用量快照。
+        """额度 / 用量快照：套餐余额（剩余 / 总额 / 已用）+ 今日签到与活动列表。
 
-        上游**没有**积分余额接口：这里给出的是「累计领取量」（本地累计与活动
-        列表已到账合计取较大值）+ 只读的活动列表，绝不编一个看起来像余额的
-        数字。
+        余额来自桌面端同款 `/snap-manager/v1/statistics/plugin`；签到活动列表
+        只读，不在这里领取。余额接口失败时不编数字，`entitlement` 标成未知。
         """
         account = self._require(account_id)
         uid = str(account.get('uid') or '')
         proxy = self._proxy_for(account)
+        timeout = self._timeout('credits_timeout', C.CREDITS_TIMEOUT)
+        checked_in, today_reward = _checkin_today(account)
         out: dict[str, Any] = {
             'uid': uid,
             'realm': store.REALM,
             'session_usage': None,
             'entitlement': None,
+            'campaigns': [],
+            'checked_in': checked_in,
             'errors': [],
         }
+        cred = None
         try:
             cred = await self._token_for(account, proxy=proxy)
-            campaigns = await client.fetch_campaigns(
-                cred, proxy=proxy,
-                timeout=self._timeout('credits_timeout', C.CREDITS_TIMEOUT))
         except PlatformError as exc:
-            out['errors'].append({'endpoint': 'v1/ops/delivery',
-                                  'code': exc.code, 'message': exc.message})
-            return out
-        local = float(_num(account.get('creditsAwarded')) or 0.0)
-        observed = client.claimed_credits(campaigns)
-        awarded = max(local, observed)
-        out['session_usage'] = {
-            'total': awarded,
-            'used': None,
-            'remaining': None,
-            'at': int(time.time()),
-        }
-        out['entitlement'] = {'quota_known': False, 'remaining': None}
-        out['campaigns'] = campaigns
+            out['errors'].append({'endpoint': 'token', 'code': exc.code,
+                                  'message': exc.message})
+
+        if cred is not None:
+            balance, campaigns = await asyncio.gather(
+                client.fetch_credit_package(cred, proxy=proxy, timeout=timeout),
+                client.fetch_campaigns(cred, proxy=proxy, timeout=timeout),
+                return_exceptions=True)
+            if isinstance(balance, PlatformError):
+                out['errors'].append({'endpoint': 'statistics/plugin',
+                                      'code': balance.code,
+                                      'message': balance.message})
+                out['entitlement'] = {'quota_known': False, 'remaining': None}
+            elif isinstance(balance, dict):
+                remaining = float(balance.get('remaining') or 0)
+                total = float(balance.get('total') or 0)
+                used = float(balance.get('used') or 0)
+                out['session_usage'] = {
+                    'total': _credit_number(total),
+                    'used': _credit_number(used),
+                    'remaining': _credit_number(remaining),
+                    'at': int(time.time()),
+                }
+                out['entitlement'] = {
+                    'quota_known': True,
+                    'remaining': _credit_number(remaining),
+                    'limit': _credit_number(total),
+                    'used': _credit_number(used),
+                    'reset_at': balance.get('reset_at') or None,
+                    'status': balance.get('status') or '',
+                    'package_name': balance.get('package_name') or '',
+                }
+            else:
+                # 接口正常但没给套餐指标：退回累计领取量，并明确余额未知。
+                observed = (client.claimed_credits(campaigns)
+                            if isinstance(campaigns, list) else 0.0)
+                awarded = max(
+                    float(_num(account.get('creditsAwarded')) or 0.0), observed)
+                if awarded > 0:
+                    out['session_usage'] = {
+                        'total': _credit_number(awarded),
+                        'used': None,
+                        'remaining': None,
+                        'at': int(time.time()),
+                    }
+                out['entitlement'] = {'quota_known': False, 'remaining': None}
+            if isinstance(campaigns, PlatformError):
+                out['errors'].append({'endpoint': 'v1/ops/delivery',
+                                      'code': campaigns.code,
+                                      'message': campaigns.message})
+            elif isinstance(campaigns, list):
+                out['campaigns'] = campaigns
+                # 签到状态以**上游活动列表**为准：今天可能在桌面端领过，
+                # 本地没有 `checkin` 记录，只看本地会一直显示「未签到」。
+                state = client.checkin_state(campaigns)
+                if state['known']:
+                    checked_in = bool(state['checked_in'])
+                    if state['credits'] is not None:
+                        today_reward = float(state['credits'])
+        out['checked_in'] = checked_in
+        out['checkin_credits'] = (_credit_number(today_reward)
+                                  if checked_in and today_reward else None)
         return out
 
     async def credits(self, account_id: str) -> dict:
-        """积分快照（默认 60 秒缓存）。
+        """积分快照（默认 60 秒缓存）：套餐池的剩余 / 总额 / 已用。
 
-        上游没有余额接口，所以给的是**累计领取量**（`source: checkin`），并明确
-        `remain` 未知。本地还没有可信累计值时（新导入、旧版本把失败也记成了 0），
-        只读查一次活动列表，用「已到账活动合计」补一个可核对的数字并落盘；
-        连已到账活动都没有时如实报错，而不是回 0——0 会被读成「积分用完了」。
+        与桌面端同一个接口和口径（`usageTotalPackageCredit`）：`credits` 是
+        **剩余**，`limit` 是总额，`used` 是已用；签到所得直接并入主余额，不再
+        当成另一个奖池相加。仅当接口正常返回、但响应里没有套餐指标时才退回
+        「累计领取量」（`source: checkin` / `campaign`），并明确 `remain` 未知。
+        接口本身失败（账号失效 / 网络）时直接抛出，让路由保留上一条真实余额
+        快照并标成旧数据，而不是用累计领取量覆盖它。
+
+        「今天是否已签到」优先看本地记录；本地没有时读一次活动列表，这样在
+        **桌面端**领过积分也能显示成已签到（活动列表失败不影响余额）。
         """
         account = self._require(account_id)
         uid = str(account.get('uid') or '')
         cached = self._credits.get(uid)
         if cached and cached[0] > time.time():
             return cached[1]
+
+        proxy = self._proxy_for(account)
+        timeout = self._timeout('credits_timeout', C.CREDITS_TIMEOUT)
+        checked_in, today_reward = _checkin_today(account)
+
+        cred = await self._token_for(account, proxy=proxy)
+        if checked_in:
+            balance = await client.fetch_credit_package(
+                cred, proxy=proxy, timeout=timeout)
+        else:
+            # 本地没有今天的签到记录时，顺带读一次活动列表：今天可能在**桌面端**
+            # 领过，只看本地会一直显示「未签到」。活动列表失败不影响余额。
+            balance, campaign_list = await asyncio.gather(
+                client.fetch_credit_package(cred, proxy=proxy,
+                                            timeout=timeout),
+                client.fetch_campaigns(cred, proxy=proxy, timeout=timeout),
+                return_exceptions=True)
+            if isinstance(balance, BaseException):
+                raise balance
+            if isinstance(campaign_list, list):
+                state = client.checkin_state(campaign_list)
+                if state['known']:
+                    checked_in = bool(state['checked_in'])
+                    if state['credits'] is not None:
+                        today_reward = float(state['credits'])
+
+        if balance is not None:
+            remain = float(balance.get('remaining') or 0)
+            total = float(balance.get('total') or 0)
+            used = float(balance.get('used') or 0)
+            out = {
+                'uid': uid,
+                'realm': store.REALM,
+                'credits': _credit_number(remain),
+                'remain': _credit_number(remain),
+                'limit': _credit_number(total),
+                'used': _credit_number(used),
+                'unit': 'credits',
+                'checkin_credits': _credit_number(today_reward)
+                if checked_in and today_reward else None,
+                'checked_in': checked_in,
+                # 签到所得已经算在套餐池里（不是另一个奖池），界面据此换标签。
+                'checkin_included': True,
+                'expires': [],
+                'next_expire_at': None,
+                'source': 'entitlement+checkin' if checked_in else 'entitlement',
+                'package': str(balance.get('package_name') or ''),
+                'package_status': str(balance.get('status') or ''),
+                'reset_at': balance.get('reset_at') or None,
+            }
+            self._credits[uid] = (
+                time.time() + runtime_settings.credits_ttl(self.name), out)
+            return out
 
         awarded = _num(account.get('creditsAwarded'))
         if awarded is None:
@@ -555,25 +684,23 @@ class CodeArtsAdapter(PlatformAdapter):
             if store.is_disabled(account) \
                     or not store.has_credentials(account):
                 raise PlatformError(
-                    'CodeArts 没有积分余额接口；账号当前不可用，暂时无法给出'
-                    '累计领取量', status=400,
+                    'CodeArts 积分余额接口未返回套餐数据；账号当前不可用，'
+                    '暂时无法给出累计领取量', status=400,
                     code='credits_unsupported')
-            proxy = self._proxy_for(account)
             try:
                 cred = await self._token_for(account, proxy=proxy)
                 campaigns = await client.fetch_campaigns(
-                    cred, proxy=proxy,
-                    timeout=self._timeout('credits_timeout', C.CREDITS_TIMEOUT))
+                    cred, proxy=proxy, timeout=timeout)
             except PlatformError as exc:
                 raise PlatformError(
-                    'CodeArts 没有积分余额接口；签到还没成功过，暂时无法给出'
-                    '累计领取量', status=400,
+                    'CodeArts 积分余额接口未返回套餐数据；签到还没成功过，'
+                    '暂时无法给出累计领取量', status=400,
                     code='credits_unsupported') from exc
             derived = client.claimed_credits(campaigns)
             if derived <= 0:
                 raise PlatformError(
-                    'CodeArts 没有积分余额接口；当前活动里还没有已到账的积分',
-                    status=400, code='credits_unsupported')
+                    'CodeArts 积分余额接口未返回套餐数据；当前活动里还没有'
+                    '已到账的积分', status=400, code='credits_unsupported')
             awarded = derived
             source = 'campaign'
             # 落盘后下一次（包括仪表盘快照）就不用再打一次活动列表。
@@ -589,15 +716,20 @@ class CodeArtsAdapter(PlatformAdapter):
         out = {
             'uid': uid,
             'realm': store.REALM,
-            'credits': float(awarded),
+            'credits': _credit_number(awarded),
             'remain': None,
             'limit': None,
             'used': None,
             'unit': 'credits',
+            'checkin_credits': _credit_number(today_reward)
+            if checked_in and today_reward else None,
+            'checked_in': checked_in,
+            'checkin_included': True,
             'expires': [],
             'next_expire_at': None,
             'source': source,
-            'note': '累计签到领取量（含已到账活动），不是账户余额（上游未提供余额接口）',
+            'note': '累计签到领取量（含已到账活动），不是账户余额'
+                    '（积分余额接口未返回套餐数据）',
         }
         self._credits[uid] = (
             time.time() + runtime_settings.credits_ttl(self.name), out)

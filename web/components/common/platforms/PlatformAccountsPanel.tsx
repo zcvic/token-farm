@@ -1919,7 +1919,9 @@ export function PlatformAccountsPanel({
                         <span className="text-right tabular-nums text-foreground">
                           {creditNum(usageCredit?.used, usageUnit)}
                         </span>
-                        <span>{t('platforms.creditsCheckin')}</span>
+                        <span>{usageCredit?.checkin_included
+                          ? t('platforms.creditsCheckinToday')
+                          : t('platforms.creditsCheckin')}</span>
                         <span className="text-right tabular-nums text-foreground">
                           {creditNum(usageCredit?.checkin_credits, usageUnit)}
                           {usageCredit?.checked_in
