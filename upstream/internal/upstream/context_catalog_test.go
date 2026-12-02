@@ -93,3 +93,48 @@ func TestContextCatalogValuesPositive(t *testing.T) {
 		}
 	}
 }
+
+// TestContextWindowListingWorkBuddy5113Catalog 回归锚点：5.11.3 product.json 里在售
+// 但本表原先未收录的 chat 模型，context_length 必须按 maxInputTokens 取真值（而不是
+// 错误落到 1M 兜底）；max_output 一律未知 → 省略（product.json 的 maxOutputTokens 是
+// 客户端单次请求上限，不是模型最大输出，刻意不用——见 context_catalog.go 对应块注释）。
+func TestContextWindowListingWorkBuddy5113Catalog(t *testing.T) {
+	cases := []struct {
+		model string
+		want  int64
+	}{
+		{"default", 200000},
+		{"default-1.1", 200000},
+		{"default-1.2", 200000},
+		{"deepseek-v3-2-volc", 96000},
+		{"deepseek-v3-1-volc", 96000},
+		{"deepseek-v3-1-lkeap", 96000},
+		{"deepseek-v3-1", 96000},
+		{"deepseek-v3-0324-lkeap", 112000},
+		{"deepseek-r1-0528-lkeap", 96000},
+		{"minimax-m2.5", 200000},
+		{"minimax-m2.7", 200000},
+		{"minimax-m3-pay", 512000},
+		{"glm-5.3-flashx", 1000000},
+		{"glm-5.0", 200000},
+		{"glm-5.0-turbo", 200000},
+		{"glm-4.7", 200000},
+		{"glm-4.6", 168000},
+		{"glm-4.6v", 128000},
+		{"kimi-k3-2", 1000000},
+		{"kimi-k2-thinking", 256000},
+		{"kimi-k2-instruct-taiji", 31000},
+		{"hy3-x", 192000},
+		{"hunyuan-chat", 128000},
+		{"hunyuan-2.0-thinking", 128000},
+		{"hunyuan-2.0-instruct", 128000},
+	}
+	for _, c := range cases {
+		if got := ContextWindowListing(c.model, 0); got != c.want {
+			t.Errorf("%s: context_length=%d want %d (5.11.3 product.json maxInputTokens)", c.model, got, c.want)
+		}
+		if got, ok := MaxOutputTokensListing(c.model, 0); ok || got != 0 {
+			t.Errorf("%s: max_output_tokens=%d,%v want 0,false (unknown → omit)", c.model, got, ok)
+		}
+	}
+}
