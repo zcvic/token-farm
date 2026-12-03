@@ -205,6 +205,17 @@
 #     拼写。
 #     → client.build_chat_body / open_chat / iter_events / StreamTranslator /
 #       aggregate / classify、adapter._chat_once
+#   · `TM.000010051 您当前无权调用该模型` 的真实语义是「上游不认这个 model id 字符串」，
+#     不是账号没权限、更不是额度耗尽。它的 code 子串里含 `1005`，用 `"1005" in text`
+#     之类的宽匹配会把它判成「积分耗尽」并冻结整账号——Coding2API 2026-12-02 线上
+#     因此把三条满额度凭证各冻了 12h。本仓没有 `1005` 宽匹配：000010051 走
+#     MODEL_ERROR_MARKERS → 400（模型级，不冷账号），再换拼写重试一次；
+#     001001005 走 BAD_REQUEST_MARKERS。实测：快照日 id
+#     `deepseek-v4.1-flash-1017` 三条全通，裸名 `deepseek-v4.1-flash` 三条全拒
+#     （生产链路经 STATIC_ALIASES 已自动映射；探针 / 直连未登记变体才会踩到）。
+#     探针另注：推理模型的 max_tokens 至少给 512，给 16 会全被思考吃掉、正文为空，
+#     看起来像失败。
+#     （raccoon/coding2api `de712f4f8d`）
 #   · 工具调用是 OpenAI 增量形状：首帧带 index/id/type/function.name，后续帧只补
 #     function.arguments。finish_reason 在 choices[0] 里（不在 delta 里），为
 #     tool_calls 时客户端才会执行工具。只把 tool_calls 收进聚合结果、不发 delta，

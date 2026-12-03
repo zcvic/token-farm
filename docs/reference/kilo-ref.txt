@@ -69,6 +69,17 @@
 #     `reasoning_effort` 字符串。
 #   · 官方仓的 auto-routing worker、计费与遥测：本仓无池级调度与计费面。
 
+# 未同步评估（2026-12-03，checked e5ec05d9..79951cd6）
+#   · `7c44bcc13d` feat(cli): enforce organization policy in Core v1：
+#     `packages/kilo-gateway/src/permission-policy.ts` 是 CLI 侧的 managed
+#     permission 求值（组织策略 schema / allow-ask-deny / 会话隐藏金额），
+#     `api/models.ts` 新增的 `memberOnly` 只改官方 CLI 拉模型的取址与
+#     `redirect:"error"`，`api/profile.ts` 只是对 organizationId 做
+#     encodeURIComponent 并把 redirect 交给调用方。三者都是客户端行为，不改变
+#     `api.kilo.ai` / `ai-gateway` 的协议形状，本仓适配层不跟。
+#   · 其余 15 条全是 JetBrains 插件的 body 生命周期 / shutdown / hosted watch
+#     竞态修复与 release 提交，与网关协议无关。
+
 # 实测记录（2026-11）
 #   · GET  https://ai-gateway.kilo.ai/api/v1/models      → 200（OpenRouter schema）
 #   · GET  https://api.kilo.ai/api/profile（无效 token） → 401

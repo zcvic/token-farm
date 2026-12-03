@@ -2222,8 +2222,9 @@ API，协议事实来自其网页 / 桌面客户端共用的私有后端，核�
 与 DuMate / Discovery / 灵犀同一套 `_NATIVE_POOL`：权重 SWRR + LRU、会话
 亲和（`session_affinity`）、单账号并发闸门、`max_accounts_try` 换号、
 `cooldown_429` / `cooldown_5xx` 冷却。**401 只换号、不冷却**；账号并发默认 2
-（上游约 5 并发，第 6 个回 `429 user_model_rate_limited`）。风控 `200108` 按
-约 25 分钟冷却；积分耗尽按 402 冻 10 分钟。`min_credits` / `credit_meter`
+（上游约 5 并发，第 6 个回 `429 user_model_rate_limited`）。账号级风控 `200108`
+按 12h 冷却、`200109` 按 4h（换号 / 换模型 / 重登都无效）；积分耗尽按 402 冻 10
+分钟。`min_credits` / `credit_meter`
 不适用：上游每请求扣固定 1 分，账单延迟归账，无法按本次对话精确计量。
 
 ### 16.7 有意不跟
@@ -2231,8 +2232,11 @@ API，协议事实来自其网页 / 桌面客户端共用的私有后端，核�
 - **网页 OAuth 扫码登录**：回环回调需要常驻回调端口，面板已有「手工导入 +
   本机客户端导入」两条路径。授权码换 token
   （`POST /auth/v1/login_with_authorization_code`）已记录协议，但本轮不接。
-- **设备绑定自愈**：`POST /auth/v1/devices_current_bind` 在已绑会话上重复
-  bind 会永久锁死，风险高于收益；需要时由用户在网页重新登录。
+- **设备绑定 / 心跳**：`POST /auth/v1/devices_current_bind` 本身幂等（已绑回
+  100002），但需要按账号持久化稳定的 `client_device_id` 并周期发心跳；本仓账号
+  存储没有服务端 device id 字段，也没有调度器。需要绑定态时由用户在真机客户端
+  登录一次再导入（导入会带出 `clientDeviceId`）。换 `client_device_id` 重绑才会
+  回 `device_session_mismatch` 并把设备标 suspicious。
 - **参考仓的 Go 运行时 / 账号池 / 面板**：选号 / 冷却 / 亲和全部按 token-farm
   口径。
 - **按目录 vision 标签决定接受图片**：标签实测两个方向都错过。

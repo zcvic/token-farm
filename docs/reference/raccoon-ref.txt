@@ -98,6 +98,13 @@
 #     「只有思考没有正文」）。客户端只发 OpenAI 新字段 max_completion_tokens 时沿用
 #     它的值。
 #     → client.chat_body
+#   · `max_tokens` 的接受区间由上游**按模型**校验，超范围回 400，正文里点名区间，
+#     两种措辞都实测过：
+#       Range of max_tokens should be [1, 131072]
+#       max_tokens参数非法：限制数值范围[1,131072]
+#     区间随模型和版本变化，不能当常量。本仓默认 16k、目录上限 ≤100k，正常都在区间
+#     内；客户端显式给更大值时原样透传，由上游 400 暴露（未做自动 clamp / 重试）。
+#     （pi-provider-xhx `e4ddbcfcc1`，2026-12-02 实测）
 #   · 并发上限约 5；第 6 个回 429 user_model_rate_limited。账号×模型频率窗口恢复
 #     中位约 25 分钟。
 #     → constants.RISK_CONTROL_COOLDOWN、adapter._cool_down
@@ -210,11 +217,29 @@
 #     哈希。不能用 refresh token 哈希：它每次轮换都会变。
 #     → store.derive_uid
 
-# 设备绑定（记录，不实现）
-#   · POST /api/web/auth/v1/devices_current_bind；
-#     user_info.trusted_device.device_bind_state 区分 unbound（可绑一次自愈）与
-#     suspicious（需网页重登）；已绑会话重复 bind 会永久锁死；派生 device_id 必须
-#     ≤64 字符。
+# 设备绑定 / 心跳（记录，不实现）
+#   · 绑定端点 POST /api/web/auth/v1/devices_current_bind（**复数 + 下划线**；猜的
+#     /device*、/bind* 路径一律 404）。body：
+#       {client_device_id_source:"unknown", client_device_id:<uuid>,
+#        client_platform:"desktop-windows", client_version:"v1.2.7",
+#        device_name:"…", os:"windows", os_version:"10.0.19045",
+#        application:"desktop", push_permission:"unknown"}
+#     **服务端生成 device_id**；客户端只提供稳定的 `client_device_id`。绑定是幂等
+#     写操作：已绑会话重复 bind 回业务码 100002（「已有设备」= 成功态，不是失败），
+#     此时从 GET /api/web/auth/v1/user_info 的 data.trusted_device.device_id 取回
+#     服务端 id。
+#   · 心跳 POST /api/web/auth/v1/devices_current_heartbeat，body `{}`，头里的
+#     X-Client-Device-ID 仍是 `client_device_id`，让设备保持 online；收到
+#     `device_bind_required`（绑定丢失）时用**同一个** id 重新 bind 即可恢复。
+#   · `client_device_id` **必须终身不变**：换一个 id 再绑，上游回
+#     `device_session_mismatch` 并把设备标 suspicious。早期记录的「重复 bind 会
+#     永久锁死」据此修正为「换 id 重绑才锁死」，不是端点本身不可重入。
+#     （pi-provider-xhx `d7070650b6` / `0c47fcc80d`，2026-12-02 真机验证：
+#     bind 后 user_info 里 trusted_device.bound=true。）
+#   · 仍不实现：绑定 / 心跳需要按账号持久化 `client_device_id` 并周期性发心跳，本仓
+#     账号存储目前只保留导入时带出的客户端 device id（供聊天头用），没有服务端 id
+#     字段也没有调度器。手工 token 账号若从未在真机绑定过，聊天仍可能撞 200109；
+#     需要时用真机客户端登录一次再导入（导入会带出 clientDeviceId）。
 
 # OAuth（记录，不实现；账户页用「手工导入 / 本机导入」）
 #   · GET /code/authorize?login_source=desktop&desktop_callback=loopback
@@ -231,18 +256,34 @@
 #   · 领取接口按 UA 归一 `X-Client-Platform=desktop-windows`，版本头
 #     `X-Client-Version=v1.2.7`；普通对话同样带这一套（见「上游与鉴权」）。
 #     → constants.CLIENT_PLATFORM / CLIENT_VERSION
+#   · 第三方实现 pi-provider-xhx 的 `identityHeaders()` 还在每个请求上带
+#     `x-client-name: @raccoon/office-desktop`、`x-client-channel: official`，并把
+#     `x-client-platform` 写成 `desktop-windows-x64`；它抄的是 1.1.0 包的常量。
+#     本仓以 1.2.7 真机领取请求为准：只带 Platform=desktop-windows、Version=v1.2.7
+#     （+ Device-ID / Org-Code），**不凭空补 name / channel**，也不把 Platform 改成
+#     x64 形态——头集混搭比少两个头更像伪造。
 
 # 有意偏离
 #   · 不引入参考仓的 Go 运行时 / 账号池 / 面板；选号 / 冷却 / 亲和按 token-farm 口径。
 #   · 不实现网页扫码登录：OAuth 回环回调需要常驻回调端口，面板已有手工导入与本机
 #     客户端导入两条路径。
-#   · 不做设备绑定自愈：重复 bind 会永久锁死，风险高于收益；需要时由用户在网页
-#     重新登录。unbound/suspicious 拆分与绑定锁是参考仓账号池的方案，本仓没有对等
-#     结构。
+#   · 不做设备绑定 / 心跳：端点本身幂等（重复 bind 回 100002），但需要按账号持久化
+#     `client_device_id` 并周期性发心跳；本仓账号存储没有服务端 device id 字段，也
+#     没有调度器。需要绑定态时由用户在真机客户端登录一次再导入（导入会带出
+#     clientDeviceId）。详见「设备绑定 / 心跳」。
 #   · 不按目录的 vision 标签决定是否接受图片（标签实测两个方向都错过）。
 #   · 不做 IAM 登录 + 页面启动补发积分：本仓本就只做「本机客户端导入 + 手工 token」，
 #     签到走「先领取再查 bills(type=income) 当天发放」，已覆盖「未过期旧积分不算今日
 #     已签」，没有可复用的 IAM 登录面。
+
+# 未同步评估（coding2api，2026-12-03，checked 163664b4..06ff8427）
+#   · `de712f4f8d` 模型级负缓存：本仓没有 `"1005"` 宽匹配，该码已按模型错误 400
+#     处理，事实与回归见 codearts-ref.txt（`TM.000010051` 段落）。
+#   · `07f3f0277e` 出口熔断参数可配 + codearts 探针：本仓没有对等出口熔断池，
+#     探针脚本不随包；探针的两条教训（必须经别名表发快照日 id、max_tokens≥512）
+#     已记入 codearts-ref.txt。
+#   · 其余为参考仓面板 / DB / i18n / 保留期 / Responses web_search / zen 侧车：
+#     产品面不同（本仓是 JSON 账号库、没有小时汇总表与 zen 运行时），不适用。
 
 # 候选（记录理由，留待后续）
 #   · **v2→v1 默认顺序**（pi-provider-xhx 0.4.0）：它实测 v2 对非官方客户端有风控闸门

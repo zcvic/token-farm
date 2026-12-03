@@ -1208,6 +1208,43 @@ class CodeArtsAdapterTest(_DbCase):
         self.assertFalse(store.is_cooling(store.read_account('ca_1')))
         self.assertFalse(store.is_cooling(store.read_account('ca_2')))
 
+    def test_model_forbidden_400_does_not_cool_or_rotate(self) -> None:
+        """TM.000010051 是模型级错误（code 子串含 1005），不能当额度耗尽冻账号。
+
+        Coding2API `de712f4f8d`（2026-12-02）用 `"1005" in text` 判额度耗尽，
+        把三条满额度凭证各冻了 12h。这里锁住：同一账号只换拼写重试，不轮换、
+        不冷却。
+        """
+        self._seed('ca_1')
+        self._seed('ca_2')
+        attempts: list[str] = []
+
+        async def fake_open(cred, payload, **kwargs):
+            attempts.append(cred.security_token)
+            raise PlatformError('TM.000010051 您当前无权调用该模型',
+                                status=400, code='upstream_error')
+
+        async def fake_token(account, *, proxy=None, force=False):
+            return client.Credential(account['accessKeyId'],
+                                     account['secretAccessKey'],
+                                     account['securityToken'])
+
+        async def run() -> None:
+            with mock.patch.object(client, 'open_chat', new=fake_open), \
+                    mock.patch.object(self.adapter, '_token_for',
+                                      new=fake_token):
+                await self.adapter.chat(
+                    'glm-5.2',
+                    {'messages': [{'role': 'user', 'content': 'hi'}],
+                     'stream': True})
+
+        with self.assertRaises(PlatformError) as ctx:
+            asyncio.run(run())
+        self.assertEqual(ctx.exception.status, 400)
+        self.assertEqual(set(attempts), {'ST-ca_1'})
+        self.assertFalse(store.is_cooling(store.read_account('ca_1')))
+        self.assertFalse(store.is_cooling(store.read_account('ca_2')))
+
     def test_no_account_raises_no_account(self) -> None:
         with self.assertRaises(PlatformError) as ctx:
             asyncio.run(self.adapter.chat(

@@ -95,7 +95,7 @@
       "repo": "https://github.com/wearetheone777/dumate2api",
       "branch": "main",
       "anchor": "db5c43483334618139464cc467bd28cf7a678004",
-      "checked": "cced49c4835dbd827a62e102f1be45f75231cdaa",
+      "checked": "301671bc559a873ff19e8325be98e26a59ed4d15",
       "adapter": "server/platforms/dumate",
       "tests": [
         "server/tests/test_platform_dumate_adapter.py"
@@ -121,7 +121,7 @@
       "repo": "https://github.com/Kilo-Org/kilocode",
       "branch": "main",
       "anchor": "bfdec5496922452222223c01b4cc6c89305b0279",
-      "checked": "e5ec05d949f9665406ed78cdfc17b88e2541f2f2",
+      "checked": "79951cd6e27bb3b978b46a3955ec1bb297b798ef",
       "adapter": "server/platforms/kilo",
       "tests": [
         "server/tests/test_platform_kilo_adapter.py"
@@ -217,8 +217,8 @@
       "ref": "docs/reference/raccoon-ref.txt",
       "repo": "https://github.com/flying-dragon-ai/pi-provider-xhx",
       "branch": "main",
-      "anchor": "ceb22d4d03",
-      "checked": "ceb22d4d03",
+      "anchor": "0c47fcc80d004ec9f8229f3baba2ef76326fc5a0",
+      "checked": "721749dc001628646dbdbce11e7fe6380fe2bd37",
       "adapter": "server/platforms/raccoon",
       "tests": [
         "server/tests/test_platform_raccoon_adapter.py"
@@ -240,8 +240,8 @@
       "ref": "docs/reference/raccoon-ref.txt",
       "repo": "https://github.com/RobbsLuo/Coding2API",
       "branch": "main",
-      "anchor": "25cd067e878f76264ed02b92293de44198468a0a",
-      "checked": "163664b406b720a9b4abbf76e8da5433e7c34bfa",
+      "anchor": "de712f4f8d8cda725e24956142439dab572f6ad6",
+      "checked": "06ff8427a4a567d00cc8bc41c997f794e54acbe6",
       "adapter": "server/platforms/raccoon",
       "tests": [
         "server/tests/test_platform_raccoon_adapter.py"

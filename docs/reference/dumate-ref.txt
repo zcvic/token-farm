@@ -200,6 +200,14 @@
 #    `base64(iv(12) || authTag(16) || ciphertext)`，AES-256-GCM，无 AAD；
 #    密钥是同目录 `.cookie-key`（32 字节）。导入只读，不写回。
 
+# 未同步评估（2026-12-03，checked cced49c4..301671bc）
+#   · `4a12681b8d` 被 await 的定时器不再 unref：参考仓 Node 进程内签到 / 额度快照
+#     的定时器语义；本仓是 Python asyncio 任务，没有 unref 这层，不适用。
+#   · `7d842c13d4` windowprobe 墙钟按北京时间生成：只修参考仓自己的 CI 测试，
+#     本仓测试用 UTC 显式换算，不适用。
+#   · `e7acd8144f` 发行包 + tag 自动发布（v2.1.0）：参考仓的打包 / 发版流水线，
+#     本仓走自己的 release 流程，不适用。
+
 # 有意偏离
 #   · 不跟参考仓的 playwright「浏览器登录器」：它要求服务端有图形界面、还要额外
 #     装 Edge/Chrome 或 playwright-core。本项目改用纯 HTTP 的百度 Passport 扫码
