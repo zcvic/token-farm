@@ -110,13 +110,16 @@ def _points_of(data: object) -> float | None:
 
 
 def _multiplier_of(item: dict) -> float | None:
-    """模型倍率：字段缺失 / 为 0 时从名称里取**最后**一个 `x数字`。
+    """模型倍率：字段缺失时才从名称里取**最后**一个 `x数字`。
 
     为什么取最后一个：型号本身就带数字（「Spark-X2.6 …(x0.0)」取第一个会
     读成 2.6，实际倍率是末尾的 0.0）。
+
+    `0.0` 是合法值（限时免费），不能当成「字段缺失」——否则会从新名字
+    "Spark X2.6" 里把 2.6 读出来。
     """
     value = _num(item.get('multiplier'))
-    if value:
+    if value is not None:
         return value
     name = str(item.get('name') or '')
     found = re.findall(r'(?:x|×)([0-9]+(?:\.[0-9]+)?)', name, re.I)
@@ -937,7 +940,7 @@ class LoomyAdapter(PlatformAdapter):
                        or caps.get('context_length'))
         max_out = _num(raw.get('max_output_tokens')
                        or caps.get('max_output_tokens'))
-        return {
+        result = {
             'id': C.outward_model(model_id),
             'wire_id': model_id,
             'name': str(raw.get('name') or model_id),
@@ -948,6 +951,12 @@ class LoomyAdapter(PlatformAdapter):
             'modalities': modalities,
             'reasoning': bool(caps.get('reasoning')),
         }
+        # 字段级修正与 catalogue 共用同一张表：上游名字已是 "Spark X2.6"
+        # （无倍率后缀）时正则读不到，仍把倍率钉死 0.0。
+        override = C.MODEL_FIELD_OVERRIDES.get(model_id)
+        if override:
+            result.update(override)
+        return result
 
     async def _live_models(self, *, timeout: float) -> list[dict]:
         """用一个可用账号拉一次上游目录；失败就换下一个。"""
@@ -1284,7 +1293,9 @@ class LoomyAdapter(PlatformAdapter):
                     self._affinity.unbind(affinity)
                 if self._cool_down(uid, exc):
                     continue
-                if exc.status in (401, 403):
+                # 401/403 登录态失效；404/406 是「该账号用不了这个模型/能力」
+                # 的账号能力事实，不是瞬时故障：只换号，不冷却账号。
+                if exc.status in (401, 403, 404, 406):
                     continue
                 raise
             except BaseException:

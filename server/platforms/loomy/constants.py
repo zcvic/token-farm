@@ -48,15 +48,22 @@ CAMPUS_DEVICE_ID_PREFIX = 'loomy-campus-'
 #: 对外模型 id → 上游线 id。上游有两处「名字对不上」：
 #:
 #:   · `DeepSeek-V4.1-Flash` 对外展示成官方小写 id `deepseek-v4.1-flash`；
-#:   · 1017 快照上游 API 省略了 `.1`（`deepseek-v4-flash-1017`），
-#:     对外仍用官方 id `deepseek-v4.1-flash-1017`。
+#:   · 1017 快照 2026-12-03 起上游 API 直接用官方 id
+#:     `deepseek-v4.1-flash-1017`；旧简写 `deepseek-v4-flash-1017` 已死
+#:     （调它静默回落 spark-x2.6），仍把老客户端发来的简写翻回官方 id。
 #:
 #: 请求时必须翻回上游 id，否则上游会静默回落到默认模型（实测 spark-x2.6）。
 MODEL_ALIASES = {
     'deepseek-v4.1-flash': 'DeepSeek-V4.1-Flash',
-    'deepseek-v4.1-flash-1017': 'deepseek-v4-flash-1017',
+    'deepseek-v4-flash-1017': 'deepseek-v4.1-flash-1017',
 }
-REVERSE_MODEL_ALIASES = {wire: outward for outward, wire in MODEL_ALIASES.items()}
+
+#: 上游线 id → 对外模型 id。**不能由 MODEL_ALIASES 反推**：1017 的映射方向
+#: 与上面相反（官方 id 直通，简写才需要翻译），自动反推会把上游的官方 id
+#: 错翻成已死的简写。
+OUTWARD_MODEL_ALIASES = {
+    'DeepSeek-V4.1-Flash': 'deepseek-v4.1-flash',
+}
 
 DEFAULT_MODEL = 'deepseek-v4.1-flash-1017'
 
@@ -64,37 +71,54 @@ DEFAULT_MODEL = 'deepseek-v4.1-flash-1017'
 #: （`None` = 未知，不要当成 0）；`type` 不是 `chat` 的模型不会出现在
 #: token-farm 的模型清单里（本仓库只有 chat/completions 一条上游通路）。
 FALLBACK_MODELS = (
-    {'id': 'spark-x2.6', 'name': 'Spark-X2.6 正式版(限时免费)(x0.0)',
+    {'id': 'spark-x2.6', 'name': 'Spark X2.6',
      'type': 'chat', 'multiplier': 0.0, 'context_length': 1048576,
      'max_tokens': 131072, 'modalities': ['text']},
-    {'id': 'deepseek-v4.1-flash', 'name': 'DeepSeek V4.1 Flash(x2.0)',
+    {'id': 'deepseek-v4.1-flash', 'name': 'DeepSeek V4.1 Flash',
      'type': 'chat', 'multiplier': 2.0, 'context_length': 1048576,
      'max_tokens': 384000, 'modalities': ['text', 'image']},
-    {'id': 'deepseek-v4.1-flash-1017', 'name': 'DeepSeek V4.1 Flash 1017(x2.0)',
+    {'id': 'deepseek-v4.1-flash-1017', 'name': 'DeepSeek V4.1 Flash 1017',
      'type': 'chat', 'multiplier': 2.0, 'context_length': 1048576,
      'max_tokens': 384000, 'modalities': ['text', 'image']},
-    {'id': 'GLM-5.3-Flash', 'name': 'GLM 5.3 Flash(x0.8)',
+    {'id': 'Hy4-Flash', 'name': 'Hy4 Flash',
+     'type': 'chat', 'multiplier': None, 'context_length': 1000000,
+     'max_tokens': 64000, 'modalities': ['text', 'image']},
+    {'id': 'GLM-5.3-Flash', 'name': 'GLM 5.3 Flash',
      'type': 'chat', 'multiplier': 0.8, 'context_length': 1048576,
      'max_tokens': 131072, 'modalities': ['text', 'image', 'video']},
-    {'id': 'qwen3.8-flash', 'name': 'qwen 3.8 flash（x0.8）',
+    {'id': 'qwen3.8-flash', 'name': 'Qwen 3.8 Flash',
      'type': 'chat', 'multiplier': 0.8, 'context_length': 1000000,
      'max_tokens': 131072, 'modalities': ['text', 'image', 'video']},
+    {'id': 'doubao-seedream-5.5', 'name': 'doubao-seedream-5.5',
+     'type': 'image', 'multiplier': None, 'context_length': 0,
+     'max_tokens': 0, 'modalities': ['text', 'image']},
     {'id': 'Hy-Image-3.5-preview', 'name': 'Hy image 3.5 preview',
      'type': 'image', 'multiplier': 0.0, 'context_length': 100000,
      'max_tokens': 0, 'modalities': ['text', 'image']},
     {'id': 'doubao-seedream-5-lite', 'name': 'Doubao seedream 5 lite',
      'type': 'image', 'multiplier': 0.0, 'context_length': 128000,
-     'max_tokens': 0, 'modalities': ['text', 'image']},
-    {'id': 'qwen-image-3.0-pro', 'name': 'qwen image 3.0 pro',
-     'type': 'image', 'multiplier': 0.0, 'context_length': 0,
-     'max_tokens': 0, 'modalities': ['text', 'image']},
-    {'id': 'mimo-v2.5', 'name': 'MiMo V2.5（x3.3）',
-     'type': 'chat', 'multiplier': 3.3, 'context_length': 1024000,
-     'max_tokens': 128000, 'modalities': ['text', 'image', 'audio', 'video']},
-    {'id': 'auto', 'name': '自动 · 均衡',
+     'max_tokens': 131072, 'modalities': ['text', 'image']},
+    {'id': 'seedance-2-0-fast', 'name': 'Seedance 2.0 Fast',
      'type': 'chat', 'multiplier': None, 'context_length': 0,
-     'max_tokens': 0, 'modalities': ['text']},
+     'max_tokens': 0, 'modalities': ['text', 'image', 'video', 'audio']},
+    {'id': 'seedance-2-0', 'name': 'Seedance 2.0',
+     'type': 'chat', 'multiplier': None, 'context_length': 0,
+     'max_tokens': 0, 'modalities': ['text', 'image', 'video', 'audio']},
+    {'id': 'seedance-2-5', 'name': 'Seedance 2.5',
+     'type': 'chat', 'multiplier': None, 'context_length': 0,
+     'max_tokens': 0, 'modalities': ['text', 'image', 'video', 'audio']},
+    {'id': 'auto', 'name': '自动',
+     'type': 'chat', 'multiplier': None, 'context_length': 1048576,
+     'max_tokens': 384000, 'modalities': ['text', 'image']},
 )
+
+#: 对实时 `/models` 目录的字段级修正（解析后钉死）。
+#:
+#: `spark-x2.6` 2026-12-03 起上游名字已是干净的 "Spark X2.6"（无倍率后缀），
+#: 解析不到倍率；这里仍把倍率钉死 0.0（限时免费），双保险。
+MODEL_FIELD_OVERRIDES = {
+    'spark-x2.6': {'multiplier': 0.0},
+}
 
 
 def wire_model(model: object) -> str:
@@ -106,4 +130,4 @@ def wire_model(model: object) -> str:
 def outward_model(model: object) -> str:
     """上游模型名 → 对外模型名。"""
     name = str(model or '').strip()
-    return REVERSE_MODEL_ALIASES.get(name, name)
+    return OUTWARD_MODEL_ALIASES.get(name, name)

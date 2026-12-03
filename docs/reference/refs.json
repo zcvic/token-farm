@@ -134,8 +134,8 @@
       "ref": "docs/reference/loomy-ref.txt",
       "repo": "https://github.com/xingluoyuankong/loomy2api",
       "branch": "main",
-      "anchor": "cb27afdc975f2ab202a596da257b7f9c3bae75d2",
-      "checked": "cb27afdc975f2ab202a596da257b7f9c3bae75d2",
+      "anchor": "04ee2e20712c29d9e01da15fb43fe2e99b1a7277",
+      "checked": "04ee2e20712c29d9e01da15fb43fe2e99b1a7277",
       "adapter": "server/platforms/loomy",
       "tests": [
         "server/tests/test_platform_loomy_adapter.py"

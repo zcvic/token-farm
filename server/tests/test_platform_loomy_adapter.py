@@ -272,10 +272,24 @@ class LoomyAdapterTest(unittest.TestCase):
 
     def test_multiplier_last_x_wins(self) -> None:
         self.assertEqual(_multiplier_of({'multiplier': 2.0}), 2.0)
+        # 0.0 是合法倍率，不能被当成缺失再从名字里读 2.6
+        self.assertEqual(_multiplier_of(
+            {'multiplier': 0.0, 'name': 'Spark X2.6'}), 0.0)
         self.assertEqual(_multiplier_of(
             {'name': 'Spark-X2.6 正式版(限时免费)(x0.0)', 'multiplier': 0}),
             0.0)
         self.assertIsNone(_multiplier_of({'multiplier': None, 'name': 'auto'}))
+
+    def test_from_live_pins_spark_multiplier_and_keeps_official_1017(self) -> None:
+        spark = LoomyAdapter._from_live(
+            {'id': 'spark-x2.6', 'name': 'Spark X2.6', 'type': 'chat',
+             'context_length': 1048576})
+        self.assertEqual(spark['multiplier'], 0.0)
+        snapshot = LoomyAdapter._from_live(
+            {'id': 'deepseek-v4.1-flash-1017', 'name': 'DeepSeek V4.1 Flash 1017',
+             'type': 'chat', 'context_length': 1048576})
+        self.assertEqual(snapshot['id'], 'deepseek-v4.1-flash-1017')
+        self.assertEqual(snapshot['wire_id'], 'deepseek-v4.1-flash-1017')
 
     def test_scan_sse_extracts_usage_and_first_content(self) -> None:
         usage: dict = {}
@@ -524,7 +538,7 @@ class LoomyAdapterTest(unittest.TestCase):
             chat = asyncio.run(self.adapter.chat(
                 'deepseek-v4.1-flash-1017',
                 {'messages': [{'role': 'user', 'content': 'hi'}]}))
-        self.assertEqual(captured['model'], 'deepseek-v4-flash-1017')
+        self.assertEqual(captured['model'], 'deepseek-v4.1-flash-1017')
         self.assertEqual(chat.payload['choices'][0]['message']['content'], 'ok')
         self.assertEqual(chat.usage['credit'], 3.0)
         self.assertEqual(chat.model, 'loomy/deepseek-v4.1-flash-1017')
@@ -563,6 +577,22 @@ class LoomyAdapterTest(unittest.TestCase):
         relogin.assert_awaited_once()
         self.assertEqual(calls['n'], 2)
         self.assertEqual(store.read_account('u-1')['session'], 'alive')
+
+    def test_chat_skips_406_without_cooling_the_account(self) -> None:
+        """406（账号暂不支持该能力）只换号，不把账号打出聊天池。"""
+        self._seed(uid='u-1', session='session-1')
+        self._seed(uid='u-2', session='session-2')
+
+        async def fake_chat(session, body, **kwargs):
+            if session == 'session-1':
+                raise PlatformError('当前账号暂不支持该能力', status=406,
+                                    code='upstream_error')
+            return {'choices': [], 'usage': {}}
+
+        with mock.patch.object(client, 'chat', new=fake_chat):
+            chat = asyncio.run(self.adapter.chat('m', {'messages': []}))
+        self.assertEqual(chat.account_hint, 'u-2')
+        self.assertFalse(store.is_cooling(store.read_account('u-1')))
 
     def test_chat_stream_relays_bytes_and_fills_usage(self) -> None:
         self._seed()
@@ -923,13 +953,32 @@ class LoomyConstantsTest(unittest.TestCase):
     def test_wire_and_outward_aliases(self) -> None:
         self.assertEqual(C.wire_model('deepseek-v4.1-flash'),
                          'DeepSeek-V4.1-Flash')
+        # 2026-12-03：官方 1017 id 直通，旧简写翻回官方 id
         self.assertEqual(C.wire_model('deepseek-v4.1-flash-1017'),
-                         'deepseek-v4-flash-1017')
+                         'deepseek-v4.1-flash-1017')
+        self.assertEqual(C.wire_model('deepseek-v4-flash-1017'),
+                         'deepseek-v4.1-flash-1017')
         self.assertEqual(C.outward_model('DeepSeek-V4.1-Flash'),
                          'deepseek-v4.1-flash')
-        self.assertEqual(C.outward_model('deepseek-v4-flash-1017'),
+        self.assertEqual(C.outward_model('deepseek-v4.1-flash-1017'),
                          'deepseek-v4.1-flash-1017')
+        # 官方 id 不能被反向别名翻成已死的简写
+        self.assertEqual(C.outward_model('deepseek-v4-flash-1017'),
+                         'deepseek-v4-flash-1017')
         self.assertEqual(C.wire_model('GLM-5.3-Flash'), 'GLM-5.3-Flash')
+
+    def test_fallback_catalogue_matches_20261203(self) -> None:
+        ids = [m['id'] for m in C.FALLBACK_MODELS]
+        self.assertEqual(len(ids), 13)
+        for gone in ('qwen-image-3.0-pro', 'mimo-v2.5'):
+            self.assertNotIn(gone, ids)
+        for added in ('Hy4-Flash', 'doubao-seedream-5.5',
+                      'seedance-2-0-fast', 'seedance-2-0', 'seedance-2-5'):
+            self.assertIn(added, ids)
+        auto = next(m for m in C.FALLBACK_MODELS if m['id'] == 'auto')
+        self.assertEqual(auto['context_length'], 1048576)
+        self.assertEqual(auto['max_tokens'], 384000)
+        self.assertEqual(auto['modalities'], ['text', 'image'])
 
 
 class LoomyClientTest(unittest.TestCase):

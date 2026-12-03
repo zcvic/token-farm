@@ -20,10 +20,19 @@
 #   · 模型网关请求头：Authorization Bearer 与 token 都发；**每次现生成
 #     traceparent**（缺失时上游挂到超时）；loomy-version 只做存在性校验 →
 #     client.model_headers。
-#   · 模型目录与倍率、2026-11-14 快照（10 个模型、官方客户端 0.9.39）；别名表：
-#     对外 deepseek-v4.1-flash ↔ 上游 DeepSeek-V4.1-Flash，
-#     对外 deepseek-v4.1-flash-1017 ↔ 上游 deepseek-v4-flash-1017；请求时必须翻回
-#     上游 id，否则上游静默回落到默认模型 → constants.py。
+#   · 模型目录与倍率、2026-12-03 快照（13 个模型、官方客户端 0.9.39）：下线
+#     qwen-image-3.0-pro / mimo-v2.5，新增 Hy4-Flash、doubao-seedream-5.5、
+#     seedance-2-0-fast / 2-0 / 2-5。live /models 的 name 已无 "(xN.N)" 后缀，
+#     倍率不在 API 里；老模型沿用客户端显示值，新模型未知（None），
+#     spark-x2.6 钉死 0.0（限时免费）。别名表：
+#     对外 deepseek-v4.1-flash ↔ 上游 DeepSeek-V4.1-Flash；
+#     1017 上游 API 2026-12-03 起直接用官方 id deepseek-v4.1-flash-1017，
+#     旧简写 deepseek-v4-flash-1017 已死（静默回落 spark-x2.6），仍把它翻回
+#     官方 id。请求时必须翻回上游 id，否则上游静默回落到默认模型 →
+#     constants.py / adapter._from_live。
+#   · 错误分级（2026-12-03 实测）：404 / 406 是「该账号用不了这个模型/能力」的
+#     账号能力事实，不是瞬时故障 → 只换号，不冷却账号（参考仓对 404/406 做
+#     模型级冷却；本仓库暂无模型级冷却存储，退化为换号）。
 #   · 积分流水：/points/records 只认 camelCase 的 pageNo / pageSize（page_size 被
 #     静默忽略并钳到 20 条）→ client.py。
 #   · 会话寿命：本地不再按 14 天假过期判死，凭证死活以上游 401/403 为唯一权威；
@@ -76,8 +85,12 @@
 #     有自己的前端。
 #   · browser.py（本机 Chromium + CDP 截二维码）：要求面板与浏览器同机，与
 #     「远程部署也能登录」冲突，本地改用服务端取码。
-#   · httpc.py（手写 HTTP/1.1 连接池 + 代理隧道）：本地统一用 httpx，出口由
-#     config.resolve_account_proxy / config.http_client 决定。
+#   · httpc.py（手写 HTTP/1.1 连接池 + 代理隧道；2026-12-03 起还给流式调用做了
+#     连接回池）：本地统一用 httpx，出口由 config.resolve_account_proxy /
+#     config.http_client 决定。连接复用交给 httpx 的连接池，不另建一套。
+#   · 429 退避（2026-11-26 线上回仓）：参考仓把 429 当模型级繁忙，首次退避 8s、
+#     第二次直接停、不再换号。本仓库的冷却按账号且默认 0，也没有模型级冷却
+#     存储，因此不移植；429 仍按账号冷却设置处理，未开启时换下一个号。
 #   · usage.py 的用量台账与积分倍率记账：token-farm 有自己的 request_logs /
 #     usage_daily。
 #   · Dockerfile / docker-compose / 启动停止脚本 / 自更新 / CI：发布链由本仓库管理。
