@@ -145,8 +145,8 @@
       "ref": "docs/reference/codearts-ref.txt",
       "repo": "https://github.com/HITZY2002/codearts2api",
       "branch": "main",
-      "anchor": "ee754d8849",
-      "checked": "ee754d8849",
+      "anchor": "cd9817d1e2e99ffefdeeb3befe1bc804dfe39392",
+      "checked": "cd9817d1e2e99ffefdeeb3befe1bc804dfe39392",
       "adapter": "server/platforms/codearts",
       "tests": [
         "server/tests/test_platform_codearts_adapter.py"

@@ -780,6 +780,18 @@ class ChatProtocolTest(unittest.TestCase):
         self.assertEqual(model.status, 400)
         self.assertIsNone(client.classify(200, {'text': 'ok'}))
 
+    def test_gateway_transient_and_waf_classification(self) -> None:
+        apig = 'InferHub.APIG.0101.404 The API does not exist or has not been published'
+        self.assertTrue(C.is_gateway_transient(apig))
+        self.assertFalse(C.is_waf_block(apig))
+        waf = 'InferHub.MaaS.003002002.502 CloudWAF 访问被拦截！'
+        self.assertTrue(C.is_gateway_transient(waf))
+        self.assertTrue(C.is_waf_block(waf))
+        # 401 的文本分类不改变鉴权优先级（由 adapter 先判 401）。
+        self.assertFalse(C.is_gateway_transient('plain upstream error'))
+        self.assertTrue(C.is_queue_limit('tm.00001041 并发会话超限'))
+        self.assertTrue(C.is_queue_limit('inferhub.modelarts.81111.429'))
+
     def test_normalize_token_response_reads_credentials(self) -> None:
         out = client.normalize_token_response({
             'user_id': 'u-1', 'user_name': 'alice', 'domain_id': 'd-1',
@@ -1127,6 +1139,74 @@ class CodeArtsAdapterTest(_DbCase):
         # 成功的拼写被记住：下一次直接用它。
         self.assertEqual(
             self.adapter._model_ids[('glm-5.2', False)], attempts[1])
+
+    def test_gateway_transient_rotates_without_cooling_accounts(self) -> None:
+        self._seed('ca_1')
+        self._seed('ca_2')
+        _, opener = self._fake_stream([
+            'data: {"text": "ok"}', 'data: {"text": "[DONE]"}'])
+        attempts: list[str] = []
+
+        async def fake_open(cred, payload, **kwargs):
+            attempts.append(cred.security_token)
+            if len(attempts) == 1:
+                raise PlatformError(
+                    'InferHub.APIG.0101.404 The API does not exist or has '
+                    'not been published', status=502, code='upstream_error')
+            return await opener()
+
+        async def fake_token(account, *, proxy=None, force=False):
+            return client.Credential(account['accessKeyId'],
+                                     account['secretAccessKey'],
+                                     account['securityToken'])
+
+        async def run() -> None:
+            with mock.patch.object(client, 'open_chat', new=fake_open), \
+                    mock.patch.object(self.adapter, '_token_for',
+                                      new=fake_token):
+                chat = await self.adapter.chat(
+                    'glm-5.2',
+                    {'messages': [{'role': 'user', 'content': 'hi'}],
+                     'stream': True})
+                [chunk async for chunk in chat.stream]
+                await chat.aclose()
+
+        asyncio.run(run())
+        self.assertEqual(len(attempts), 2)
+        self.assertFalse(store.is_cooling(store.read_account('ca_1')))
+        self.assertFalse(store.is_cooling(store.read_account('ca_2')))
+
+    def test_waf_block_terminates_without_rotation_or_cooling(self) -> None:
+        self._seed('ca_1')
+        self._seed('ca_2')
+        attempts: list[str] = []
+
+        async def fake_open(cred, payload, **kwargs):
+            attempts.append(cred.security_token)
+            raise PlatformError(
+                'InferHub.MaaS.003002002.502 CloudWAF 访问被拦截！',
+                status=502, code='upstream_error')
+
+        async def fake_token(account, *, proxy=None, force=False):
+            return client.Credential(account['accessKeyId'],
+                                     account['secretAccessKey'],
+                                     account['securityToken'])
+
+        async def run() -> None:
+            with mock.patch.object(client, 'open_chat', new=fake_open), \
+                    mock.patch.object(self.adapter, '_token_for',
+                                      new=fake_token):
+                await self.adapter.chat(
+                    'glm-5.2',
+                    {'messages': [{'role': 'user', 'content': 'hi'}],
+                     'stream': True})
+
+        with self.assertRaises(PlatformError) as ctx:
+            asyncio.run(run())
+        self.assertEqual(ctx.exception.status, 502)
+        self.assertEqual(len(attempts), 1)
+        self.assertFalse(store.is_cooling(store.read_account('ca_1')))
+        self.assertFalse(store.is_cooling(store.read_account('ca_2')))
 
     def test_no_account_raises_no_account(self) -> None:
         with self.assertRaises(PlatformError) as ctx:

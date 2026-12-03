@@ -191,6 +191,16 @@
 #     InferHub.002002009 / not registered / 4004.200 / benefit not found /
 #     tm.000010051 / 无权调用该模型 → 400（模型或权限，不是账号故障）；
 #     InferHub.001001005 / request param is invalid → 400；其余 → 502。
+#   · 平台级错误（2026-12-02）：
+#     · APIG 网关「接口不存在/未发布」（InferHub.APIG.0101.404）是平台抖动，
+#       与账号无关：换号重试，不冷却账号、不把模型标成不可用；
+#     · CloudWAF 显式拦截（InferHub.MaaS.003002002.502 + CloudWAF / 访问被拦截）
+#       是本次请求的终点：直接返回上游失败，不轮转、不冷却；401 优先于任何
+#       文本分类；
+#     · 账号级排队已满（tm.00001041 / 并发会话 / modelarts.81111.429 / tpm limit）
+#       换一个健康且本地槽位空闲的账号；没有候选时才回同账号等待，不冷却账号。
+#     → constants.is_gateway_transient / is_waf_block / is_queue_limit、
+#       adapter._cool_down / _chat_accounts
 #   · 模型 ID 拼写错误换一种写法重试一次（全大写 / 全小写里挑不同的），成功后记住这个
 #     拼写。
 #     → client.build_chat_body / open_chat / iter_events / StreamTranslator /
@@ -221,7 +231,10 @@
 #   · POST {SNAP_HOST}/v1/ops/confirm  {campaignId}
 #   · 三个都是 snap 根路径（不是 /snap-manager），头 Content-Type /
 #     Agent-Type: PromptCenter / X-Language: zh-cn，并做 AK/SK 签名。
-#   · 只处理 campaignId 1（每日签到）与 4（新用户）；benefitUnit 非空且非 CREDIT
+#   · 只处理「每日签到」与「新用户注册」两类活动，优先按 `type` 识别
+#     （USER_LOGIN / NEW_USER_REGISTER）；响应缺 type 时退回 ID 白名单
+#     {1, 4, 34, 62}（2026-12-03 上游只认 1 / 4 / 34 这组每日签到 ID，
+#     34 = 每日签到领 50 积分；旧版是 1 / 4）。benefitUnit 非空且非 CREDIT
 #     跳过；按 extra.startTime / endTime（RFC3339Nano）判未开始 / 已结束。状态 ELIGIBLE
 #     且 claimable 才 claim；CLAIMED 只补 confirm（不得重复领取）；CONFIRMED / CONSUMED
 #     直接「已领取」。实测活动：
@@ -232,8 +245,7 @@
 #          上游自动入账，不需要 claim/confirm）
 #       39 2026年学生专属福利 STUDENT_CERTIFIED MANUAL_CLAIM（需认证）
 #       2  学生认证领积分     STUDENT_CERTIFIED MANUAL_CLAIM（需认证）
-#     旧的 campaignId 1 / 4 已不是当前每日签到 / 新用户活动，必须按 `type` 识别，不能
-#     写死 ID。
+#     → client._campaign_selected / constants.CREDIT_CAMPAIGNS
 #   · 积分余额：GET {SNAP_HOST}/snap-manager/v1/statistics/plugin
 #     头在对话那套之外补 x-auth-token: <security_token>，同样做 AK/SK 签名。
 #     响应直接是 {metrics:[...], package:{...}, start_date, end_date}（少数网关
@@ -286,5 +298,10 @@
 # 刻意不做
 #   · 不跟参考实现的 Go 运行时 / 账号池 / 轮询 / 冷却 / 前缀改写，那些由 token-farm
 #     自己负责。
+#   · 参考实现 2026-12-02 的调用历史 / telemetry 面板（internal/server/history.go、
+#     telemetry.go、admin.go 的 /admin/history）：那是它自己面板的展示与统计，
+#     本仓库有 request_logs / usage_daily；积分余额口径已按 statistics/plugin 落地。
+#   · 登录页「不再自动打开 OAuth 窗口」（internal/server/panel.html）：本仓库面板
+#     用自己的登录流程，不引入它的窗口行为。
 #   · 不自动领取福利（claimAuto）：写操作只在显式 checkin / 平台任务里做。
 #   · 不做浏览器自动化、不做 TLS 指纹伪造（项目红线）。

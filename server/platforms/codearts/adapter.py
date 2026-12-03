@@ -949,6 +949,12 @@ class CodeArtsAdapter(PlatformAdapter):
 
     def _cool_down(self, uid: str, exc: PlatformError) -> bool:
         """按设置把出错的账号冻结一段时间；返回 True = 应换下一个账号。"""
+        if C.is_gateway_transient(exc.message):
+            # 平台级抖动不是账号故障，冷却会把整池账号依次判死。
+            return False
+        if C.is_queue_limit(exc.message):
+            # 上游该账号排队已满：换号即可，不冷却账号。
+            return False
         if exc.status == 402:
             seconds = CREDITS_COOLDOWN_SECONDS
         elif exc.status == 429:
@@ -1042,12 +1048,21 @@ class CodeArtsAdapter(PlatformAdapter):
                 if affinity and (exc.status in (401, 403, 429)
                                  or exc.status >= 500):
                     self._affinity.unbind(affinity)
+                if C.is_waf_block(exc.message):
+                    # 显式 WAF 拦截是本次请求的终点：上游已明确拒绝，换号只会
+                    # 再被拦一次。直接返回上游失败，不轮转、不处罚账号。
+                    raise
                 if exc.status == 401:
                     self._mark_expired(uid, exc.message)
                     continue
+                if C.is_gateway_transient(exc.message):
+                    # APIG / WAF 平台抖动与账号无关；换号重试，但不冷却账号。
+                    continue
                 if self._cool_down(uid, exc):
                     continue
-                if exc.status == 403:
+                if (exc.status in (403, 429)
+                        or C.is_queue_limit(exc.message)):
+                    # 403 = 该账号不能做这件事；429 / 队列已满 = 换个号即可。
                     continue
                 raise
             except BaseException:

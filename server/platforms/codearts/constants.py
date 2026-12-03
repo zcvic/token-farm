@@ -150,6 +150,18 @@ MODEL_ERROR_MARKERS = (
 )
 # 请求参数无效（客户端问题）。
 BAD_REQUEST_MARKERS = ('inferhub.001001005', 'request param is invalid')
+# 上游该账号排队已满（TPM / 并发会话 / 429）：换一个号即可，不冷却账号。
+QUEUE_LIMIT_MARKERS = (
+    'tm.00001041', '并发会话', 'inferhub.modelarts.81111.429', 'tpm limit',
+)
+# 华为平台侧抖动（与账号无关）：不能冷却账号，也不能把模型标记为不可用。
+GATEWAY_TRANSIENT_MARKERS = (
+    'inferhub.apig.0101.404',
+    'the api does not exist or has not been published',
+)
+# 华为 CloudWAF 显式拦截页：本次请求的终点，换号只会再被拦一次。
+WAF_BLOCK_CODE = 'inferhub.maas.003002002.502'
+WAF_BLOCK_MARKERS = ('cloudwaf', '访问被拦截')
 # refresh token 终态失效：继续重试没有意义，必须重新登录。
 REFRESH_EXPIRED_MARKERS = (
     'invalid_grant', 'expiredrefreshtoken', 'invaliddpopheader',
@@ -171,6 +183,27 @@ def is_rate_limited(text: object) -> bool:
 def is_bad_request(text: object) -> bool:
     low = str(text or '').lower()
     return any(marker in low for marker in BAD_REQUEST_MARKERS)
+
+
+def is_queue_limit(text: object) -> bool:
+    """账号级排队已满：换号可解，不冷却账号。"""
+    low = str(text or '').lower()
+    return any(marker in low for marker in QUEUE_LIMIT_MARKERS)
+
+
+def is_gateway_transient(text: object) -> bool:
+    """华为 APIG / WAF 平台侧抖动：与账号状态无关。"""
+    low = str(text or '').lower()
+    if any(marker in low for marker in GATEWAY_TRANSIENT_MARKERS):
+        return True
+    return is_waf_block(text)
+
+
+def is_waf_block(text: object) -> bool:
+    """显式 CloudWAF 拦截：只认线上实测到的错误码 + 页面签名。"""
+    low = str(text or '').lower()
+    return WAF_BLOCK_CODE in low and any(
+        marker in low for marker in WAF_BLOCK_MARKERS)
 
 
 def is_refresh_expired(text: object) -> bool:
