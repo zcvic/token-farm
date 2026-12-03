@@ -1,10 +1,11 @@
-// client_identity_test.go 钉住 5.11.3 桌面端 X-Client-* 三头的隔离口径：
-// 只发国内版，国际版一律不发；版本段按 realm 取内置默认，可被 config 覆盖。
+// client_identity_test.go 钉住桌面端 X-Client-* 三头的口径：
+// 两侧都发，只有产品段按 realm 分叉（CN 驼峰 WorkBuddy / GL slug workbuddy-ai）；
+// 版本段按 realm 取内置默认，可被 config 覆盖。
 //
-// 为什么必须有这条测试：两侧分发包不同（CN 5.11.3 / GL 5.9.4），国际版
-// app.asar 里没有 proxy-env2 的 registerOutboundHeaderProvider，官方国际客户端
-// 从不发这三个头。一旦有人把注入挪进不分 realm 的公共函数，国际链路就会多出
-// 一层它不存在的指纹。
+// 为什么必须有这条测试：两侧分发包版本不同（CN 5.11.3 / GL 5.11.7），国际版
+// 5.11.7 的 app.asar 已有 proxy-env2 的 registerOutboundHeaderProvider，真机
+// 280/339 条首方 flow 带三头，取值恒为 5.11.7 / windows / workbuddy-ai。旧实现
+// 按「国际版停在 5.9.4」跳过这三头，前提已消失。
 package upstream
 
 import (
@@ -31,14 +32,18 @@ func TestClientIdentityCN(t *testing.T) {
 	}
 }
 
-func TestClientIdentityGlobalAbsent(t *testing.T) {
+func TestClientIdentityGlobal(t *testing.T) {
 	a := &auth.Auth{AccessToken: "at", UID: "u1", Domain: "www.workbuddy.ai"}
 	c := &Client{}
 	req := httptest.NewRequest(http.MethodPost, "https://www.workbuddy.ai/v2/report", nil)
 	c.CommonHeaders(req, a)
-	for _, hdr := range []string{"X-Client-Version", "X-Client-Platform", "X-Client-Product"} {
-		if got := req.Header.Get(hdr); got != "" {
-			t.Errorf("global %s = %q want empty（国际版不发三头）", hdr, got)
+	for hdr, want := range map[string]string{
+		"X-Client-Version":  "5.11.7",
+		"X-Client-Platform": "windows",
+		"X-Client-Product":  "workbuddy-ai",
+	} {
+		if got := req.Header.Get(hdr); got != want {
+			t.Errorf("global %s = %q want %q", hdr, got, want)
 		}
 	}
 }
@@ -46,21 +51,24 @@ func TestClientIdentityGlobalAbsent(t *testing.T) {
 func TestClientIdentityBillingByRealm(t *testing.T) {
 	c := &Client{}
 	for _, tc := range []struct {
-		name    string
-		a       *auth.Auth
-		present bool
+		name        string
+		a           *auth.Auth
+		wantVersion string
+		wantProduct string
 	}{
-		{"cn", &auth.Auth{AccessToken: "at", UID: "u1"}, true},
-		{"global", &auth.Auth{AccessToken: "at", UID: "u1", Domain: "www.workbuddy.ai"}, false},
+		{"cn", &auth.Auth{AccessToken: "at", UID: "u1"}, "5.11.3", "WorkBuddy"},
+		{"global", &auth.Auth{AccessToken: "at", UID: "u1", Domain: "www.workbuddy.ai"}, "5.11.7", "workbuddy-ai"},
 	} {
 		req := httptest.NewRequest(http.MethodGet, "https://billing.example/v2/billing/meter/x", nil)
 		c.BillingHeaders(req, tc.a)
-		got := req.Header.Get("X-Client-Platform")
-		if tc.present && got != "windows" {
+		if got := req.Header.Get("X-Client-Platform"); got != "windows" {
 			t.Errorf("%s billing X-Client-Platform = %q want windows", tc.name, got)
 		}
-		if !tc.present && got != "" {
-			t.Errorf("%s billing X-Client-Platform = %q want empty", tc.name, got)
+		if got := req.Header.Get("X-Client-Version"); got != tc.wantVersion {
+			t.Errorf("%s billing X-Client-Version = %q want %q", tc.name, got, tc.wantVersion)
+		}
+		if got := req.Header.Get("X-Client-Product"); got != tc.wantProduct {
+			t.Errorf("%s billing X-Client-Product = %q want %q", tc.name, got, tc.wantProduct)
 		}
 	}
 }
@@ -99,10 +107,10 @@ func TestRPCUAForRealmShape(t *testing.T) {
 	if got, want := c.rpcUAFor(cn), "WorkBuddy/5.11.3 WorkBuddy/5.11.3 CLI/2.176.0"; got != want {
 		t.Errorf("rpcUAFor(cn) = %q want %q", got, want)
 	}
-	if got, want := c.rpcUAFor(gl), "workbuddy-ai/5.9.4 workbuddy-ai/5.9.4 CLI/2.165.0"; got != want {
+	if got, want := c.rpcUAFor(gl), "workbuddy-ai/5.11.7 workbuddy-ai/5.11.7 CLI/2.176.0"; got != want {
 		t.Errorf("rpcUAFor(global) = %q want %q", got, want)
 	}
-	if got, want := c.userAgent(gl), "WorkBuddy/5.9.4 workbuddy-ai/5.9.4 CLI/2.165.0"; got != want {
+	if got, want := c.userAgent(gl), "WorkBuddy/5.11.7 workbuddy-ai/5.11.7 CLI/2.176.0"; got != want {
 		t.Errorf("userAgent(global) = %q want %q", got, want)
 	}
 }

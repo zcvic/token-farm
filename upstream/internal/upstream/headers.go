@@ -16,28 +16,30 @@ const (
 	// defaultClientVersionCN / defaultClientVersionGlobal 出站 WorkBuddy 客户端版本段
 	// （UA 的 `WorkBuddy/<ver>` 与白名单头组的 X-IDE-Version）。
 	//
-	// 取值来自官方分发包（2026-11 复核）：
+	// 取值来自官方分发包（2026-12-02 国际版 5.11.7 真机抓包复核）：
 	//
 	//	国内版 WorkBuddy    5.11.3（endpoint www.workbuddy.cn）
-	//	国际版 WorkBuddy AI 5.9.4（endpoint www.workbuddy.ai）
+	//	国际版 WorkBuddy AI 5.11.7（endpoint www.workbuddy.ai）
 	//
 	// **必须按 realm 分开**：两侧分发包不同档，全局一个值会把国际号的 UA 拼成
-	// 「5.9.4 + CLI/2.176.0」这种官方不存在的组合。config upstream.client_version
+	// 「5.11.7 + CLI/2.165.0」这种官方不存在的组合。config upstream.client_version
 	// 可覆盖（空 = 按 realm 取内置默认）。
 	defaultClientVersionCN     = "5.11.3"
-	defaultClientVersionGlobal = "5.9.4"
+	defaultClientVersionGlobal = "5.11.7"
 	// defaultCliVersion* 出站 UA 中 `CLI/<ver>` 段版本 = 各分发包内置的
-	// @genie/agent-cli，**随包走**：CN 5.11.3 包带 2.176.0，国际版最新仍停在
-	// 5.9.4（带 2.165.0）。config upstream.cli_version 可覆盖（空 = 按 realm 取默认）。
+	// @genie/agent-cli，**随包走**：国内 5.11.3 与国际 5.11.7 当前都带 2.176.0。
+	// config upstream.cli_version 可覆盖（空 = 按 realm 取默认）。
 	defaultCliVersionCN     = "2.176.0"
-	defaultCliVersionGlobal = "2.165.0"
+	defaultCliVersionGlobal = "2.176.0"
 
-	// defaultClientIdentityPlatform / defaultClientIdentityProduct 5.11.3 桌面端
-	// X-Client-* 头里的两段固定值。真机国内版全量样本恒为 windows / WorkBuddy
-	// （mac 包会是 macos；产品名取 product config 的 applicationName），2026-11-18
-	// 抓包 130 次命中无一例外。版本段不在这里，走 clientVersion（可被 config 覆盖）。
-	defaultClientIdentityPlatform = "windows"
-	defaultClientIdentityProduct  = "WorkBuddy"
+	// defaultClientIdentityPlatform / defaultClientIdentityProduct 桌面端
+	// X-Client-* 头里的两段固定值。真机国内版恒为 windows / WorkBuddy
+	// （mac 包会是 macos；产品名取 product config 的 applicationName）。
+	// 国际版产品段是打包期改写后的小写 slug `workbuddy-ai`（同 UA 第二段的由来），
+	// 见 defaultClientIdentityProductGlobal。版本段不在这里，走 clientVersion（可被 config 覆盖）。
+	defaultClientIdentityPlatform      = "windows"
+	defaultClientIdentityProduct       = "WorkBuddy"
+	defaultClientIdentityProductGlobal = "workbuddy-ai"
 
 	originRefererCN     = "https://www.codebuddy.cn"
 	originRefererGlobal = "https://www.workbuddy.ai"
@@ -53,7 +55,7 @@ func originRefererFor(a *auth.Auth) string {
 }
 
 // clientVersion 生效的 WorkBuddy 客户端版本：Client.ClientVersion 非空则取之，
-// 否则按 realm 取内置默认（CN 5.11.3 / global 5.9.4）。
+// 否则按 realm 取内置默认（CN 5.11.3 / global 5.11.7）。
 func (c *Client) clientVersion(a *auth.Auth) string {
 	if c != nil && c.ClientVersion != "" {
 		return c.ClientVersion
@@ -80,28 +82,46 @@ func (c *Client) cliVersion(a *auth.Auth) string {
 	return defaultCliVersionFor(a)
 }
 
-// injectClientIdentityHeaders 注入 5.11.3 桌面端新增的 X-Client-* 三头。
+// injectClientIdentityHeaders 注入桌面端新增的 X-Client-* 三头。
 //
-// **只对国内版发，国际版一律不发**。理由是两侧分发包不同：国际版停在 5.9.4，
-// app.asar 里没有 proxy-env2 的 registerOutboundHeaderProvider，官方国际客户端
-// 从不发这三个头；把国内的 5.11.3 形态套到国际链路，等于给那条链加一层它不
-// 存在的指纹。版本号（UA / X-IDE-Version）本来就按 realm 各取各的，头集也必须
-// 各归各的。
+// **两侧都发，只有产品段按 realm 分叉**：国内版 applicationName 是驼峰 `WorkBuddy`，
+// 国际版是打包期改写后的小写 slug `workbuddy-ai`（与 UA 第二段同源）。
 //
-// 依据（2026-11-18 真机抓包，国内桌面端 5.11.3）：三个头在 130 次命中里恒同现，
-// 取值固定 5.11.3 / windows / WorkBuddy；覆盖范围不只 RPC 族（/v2/report、
-// /v2/chat/busy、refresh、/console/*、billing），/v2/chat/completions 与
-// /v3/config 也带——注入点在全局请求拦截器，按 origin 判定，不按路径。
+// 旧口径是「国际版不发这三头」，理由是「国际版停在 5.9.4，app.asar 里没有
+// proxy-env2 的 registerOutboundHeaderProvider」。那条理由建立在**版本**上而不是
+// realm 上，国际版升到 5.11.7 后前提消失。2026-12-02 本机国际版 5.11.7 真机抓包
+// （339 条首方 flow）实测：280 条带 X-Client-*，取值恒为 `5.11.7 / windows /
+// workbuddy-ai`，覆盖 chat、/v3/config、/v2/report、refresh、billing、portal 等
+// 全部 origin——与国内版 5.11.3 的「按 origin 注入」行为一致。
 //
-// X-Device-Token 不在这里补：它的取值来自客户端 Turing SDK，网关侧没有等价来源，
-// 凭空造一个反而更可疑；账号配了 device_token 时由 injectDeviceToken 注入。
+// 依据（国内版，2026-11-18 抓包 130 次）：三个头恒同现，取值固定；覆盖范围不只
+// RPC 族，/v2/chat/completions 与 /v3/config 也带——注入点在全局请求拦截器，按
+// origin 判定，不按路径。官方客户端自身的头序三族各异（node fetch / axios /
+// 渲染器），且 Go 的 net/http 落盘时按字典序写头，逐字节复刻头序不可行、也不是
+// 判别特征，故不复刻。
+//
+// X-Device-Token 不在这里补：真机确实几乎每请求都带，但它的取值来自客户端 Turing
+// SDK，网关侧没有等价来源，凭空造一个反而更可疑；账号配了 device_token 时由
+// injectDeviceToken 在它自己的调用点注入。
 func (c *Client) injectClientIdentityHeaders(req *http.Request, a *auth.Auth) {
-	if a == nil || a.IsGlobal() {
+	// nil 账号（匿名探测/无 realm 语义的调用）不发：没有 realm 就取不出产品段。
+	// 真机侧该头由 origin 拦截器注入、与登录态无关，但网关没有匿名出站的真实样本，
+	// 不在这里凭空扩面。
+	if a == nil {
 		return
 	}
 	req.Header.Set("X-Client-Version", c.clientVersion(a))
 	req.Header.Set("X-Client-Platform", defaultClientIdentityPlatform)
-	req.Header.Set("X-Client-Product", defaultClientIdentityProduct)
+	req.Header.Set("X-Client-Product", clientIdentityProductFor(a))
+}
+
+// clientIdentityProductFor X-Client-Product 取值：国际版取小写 slug，其余（含 nil
+// 账号的国内默认形态）取驼峰 productName。
+func clientIdentityProductFor(a *auth.Auth) string {
+	if a != nil && a.IsGlobal() {
+		return defaultClientIdentityProductGlobal
+	}
+	return defaultClientIdentityProduct
 }
 
 // dropClientIdentityHeaders 撤掉 injectClientIdentityHeaders 注入的三头，供
@@ -118,7 +138,7 @@ func (c *Client) dropClientIdentityHeaders(req *http.Request) {
 // uaBrandFor 出站 UA 的**品牌段**：按 realm 取，两版形态不同。
 //
 // CN 5.11.3 → `WorkBuddy`（驼峰 productName 原样）；
-// global 5.9.4 → `workbuddy-ai`（Electron userAgentFallback 的 asciiSlug：非字母
+// global 5.11.7 → `workbuddy-ai`（Electron userAgentFallback 的 asciiSlug：非字母
 // 数字换成 `-` 并转小写）。此前 global 用 `WorkBuddy AI`（带空格）是旧证据，
 // 与真机不符，品牌段错曾触发上游 403 code 11140 "request illegal"。
 func uaBrandFor(a *auth.Auth) string {
@@ -135,7 +155,7 @@ func uaBrandFor(a *auth.Auth) string {
 // 按 realm 换品牌 slug：
 //
 //	CN 5.11.3    → WorkBuddy/5.11.3 WorkBuddy/5.11.3 CLI/2.176.0
-//	global 5.9.4 → WorkBuddy/5.9.4 workbuddy-ai/5.9.4 CLI/2.165.0
+//	global 5.11.7 → WorkBuddy/5.11.7 workbuddy-ai/5.11.7 CLI/2.176.0
 //
 // 官方无任何 UA 随机化，故默认确定性。realm 判定委托 auth.Realm()（含全局开关
 // 逃生门）。
@@ -171,7 +191,7 @@ func (c *Client) userAgent(a *auth.Auth) string {
 // portal/*：
 //
 //	CN 5.11.3    → WorkBuddy/5.11.3 WorkBuddy/5.11.3 CLI/2.176.0
-//	global 5.9.4 → workbuddy-ai/5.9.4 workbuddy-ai/5.9.4 CLI/2.165.0
+//	global 5.11.7 → workbuddy-ai/5.11.7 workbuddy-ai/5.11.7 CLI/2.176.0
 //
 // CN 下与 userAgent 同值（品牌段本来就是驼峰），只有 global 会分叉——旧实现让
 // global 的 RPC 请求也发 `WorkBuddy/…` 首段，与真机不符。
@@ -188,7 +208,7 @@ func (c *Client) rpcUAFor(a *auth.Auth) string {
 // 语义对齐官方 application-manifest.js:27590-27601（banner 白名单接口显式头组）：
 // 这类接口用单段 `WorkBuddy/<clientVersion>`（不带 CLI 段——官方 banner 显式覆写 UA
 // 为 `WorkBuddy/<pkgVer>`，RestOperations 层的 CLI 扩展段被业务层固化覆盖掉）。
-// 版本段同样按 realm 取（CN 5.11.3 / global 5.9.4）。
+// 版本段同样按 realm 取（CN 5.11.3 / global 5.11.7）。
 // 默认（client_name 空）即生效（伪造官方桌面端指纹）；
 // 显式 client_name="SaaS" 则不设 UA（还原旧行为，Go 默认 UA）。
 func (c *Client) billingUA(a *auth.Auth) string {

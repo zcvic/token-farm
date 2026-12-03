@@ -18,6 +18,10 @@
 
 # ── 落盘与安全 ────────────────────────────────────────────────
 #   · 状态文件落盘掉电安全（internal/safefile + pool/auth 两处接入）。
+#   · 配置与状态文件的 UTF-8 BOM：Windows 记事本「UTF-8 带 BOM」保存后
+#     json.Valid/Unmarshal 会报 invalid character '\ufeff'（启动失败 / 面板保存被拒）。
+#     在读取边界剥掉：safefile.Read / keep 与 cmd/server 的 Load；.bak 入库前也剥，
+#     避免回退时把 BOM 带回来。
 #   · 原子写盘（SaveAtomic）：写入前先落临时文件再 rename，避免半截文件。
 #   · 热重载不清空整池：目录读不动或文件数为 0 且池非空时本轮不动；pool.upsertLocked
 #     对已存在账号只采纳更新的令牌字段，不再换 *Auth 指针覆盖在途刷新。
@@ -431,15 +435,20 @@
 #     存储宽度），_row_batches 逐行 fetchone。
 #   · i18n 术语统一：同一中文「反代网关」在外文译文里不一致。只改译文值，不动 key、
 #     不动中文源文、不动代码。
-#   · 登录授权链接补真机参数：CN 带 version=5.9.3 + loginSessionId（uuid），GL 只带
-#     version=5.9.4；?platform= 改回真机口径（CN workbuddy / GL workbuddy-ai，取自
-#     product.json）。落点是 Python 登录链（本地面板的 /login 链在 Python 而非 Go）。
+#   · 登录授权链接补真机参数：CN 带 version=5.11.3 + loginSessionId（uuid），GL 只带
+#     version=5.11.7（2026-12-02 国际分发包 5.11.7 跟进；旧值 5.9.4）；?platform= 改回
+#     真机口径（CN workbuddy / GL workbuddy-ai，取自 product.json）。落点是 Python
+#     登录链（本地面板的 /login 链在 Python 而非 Go）。
 #   · Anthropic 结构化输出：/v1/messages 的 output_config.format{type:json_schema} 映射
 #     为 response_format{json_schema:{name,strict,schema}}。只搬语义——本地
 #     /v1/messages 在 Python。
-#   · 版本三元组分档：CN 三元组抬到 5.11.3 / CLI 2.176.0，GL 保持 5.9.4 / 2.165.0；
-#     Go 与 Python 两侧都按 realm 分档，config 仍可覆盖。UA 品牌段按 realm 各归各
+#   · 版本三元组分档：CN 三元组 5.11.3 / CLI 2.176.0，GL 5.11.7 / CLI 2.176.0
+#     （2026-12-02 国际版 5.11.7 真机抓包；旧值 5.9.4 / 2.165.0）；Go 与 Python
+#     两侧都按 realm 分档，config 仍可覆盖。UA 品牌段按 realm 各归各
 #     （global 用 slug workbuddy-ai），新增 rpcUAFor 与 chat 三段式分族。
+#   · X-Client-* 三头两侧都发（2026-12-02）：CN `5.11.3 / windows / WorkBuddy`，
+#     GL `5.11.7 / windows / workbuddy-ai`；只有产品段按 realm 分叉。旧口径「国际版
+#     停在 5.9.4 所以不发」是版本理由，前提已消失。
 #   · 小程序撤头：dropClientIdentityHeaders / drop_client_identity_headers 供先经
 #     billing 头再覆写 X-Client-Platform: miniprogram 的路径使用。
 #   · 出站 UA 分域：CN chat/RPC 三段式、global 品牌段用 `workbuddy-ai`（上游默认的

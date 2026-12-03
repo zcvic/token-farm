@@ -1031,12 +1031,12 @@ type Client struct {
 	ClientName string
 
 	// ClientVersion WorkBuddy 客户端版本段（出站 UA 的 `WorkBuddy/<ver>` + B 段的
-	// X-IDE-Version）。空 = 内置默认，**按 realm 分档**：CN 5.11.3 / GL 5.9.4
+	// X-IDE-Version）。空 = 内置默认，**按 realm 分档**：CN 5.11.3 / GL 5.11.7
 	// （defaultClientVersionCN/Global）。config upstream.client_version 覆盖。
 	ClientVersion string
 
 	// CliVersion 出站 UA 中 `CLI/<ver>` 段版本。空 = 内置默认，按 realm 分档：
-	// CN 2.176.0 / GL 2.165.0（各分发包内置 @genie/agent-cli）。
+	// CN 2.176.0 / GL 2.176.0（各分发包内置 @genie/agent-cli）。
 	// config upstream.cli_version 覆盖。
 	CliVersion string
 

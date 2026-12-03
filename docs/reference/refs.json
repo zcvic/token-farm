@@ -23,8 +23,8 @@
       "ref": "docs/reference/workbuddy-panel-ref.txt",
       "repo": "https://github.com/misakano7545/workbuddy2api-panel",
       "branch": "main",
-      "anchor": "b8c466db49578ccb98030212aac96d27cb9ed52d",
-      "checked": "50248300b0304fb179dadbae19e7867ea3b9aeed",
+      "anchor": "ede604514dd8161b825a742d8e49303983d05444",
+      "checked": "9d1d0190c0fd5d9ae571aa0a871c2c2f7389edd7",
       "adapter": "upstream",
       "tests": [
         "server/tests/test_docs_packaging.py"

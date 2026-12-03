@@ -10,8 +10,8 @@ import (
 
 // globalUAString global realm 默认出站 UA：第二段品牌为官方国际版的 slug
 // `workbuddy-ai`（Electron userAgentFallback 的 asciiSlug 形态），版本段按 realm
-// 取内置默认（global 5.9.4 / CLI 2.165.0）。
-const globalUAString = "WorkBuddy/5.9.4 workbuddy-ai/5.9.4 CLI/2.165.0"
+// 取内置默认（global 5.11.7 / CLI 2.176.0）。
+const globalUAString = "WorkBuddy/5.11.7 workbuddy-ai/5.11.7 CLI/2.176.0"
 
 // TestChatHeadersGlobalRealm global 账号的 chat 请求头对齐 intl 三件套：
 //  1. UA 第二段为 `workbuddy-ai/<v>`（非 CN 的 `WorkBuddy/<v>`）；
@@ -127,7 +127,7 @@ func TestChatHeadersCNNoEnterpriseZeroRegression(t *testing.T) {
 }
 
 // TestDefaultWorkBuddyUAForGlobal UA 品牌段与版本段按 realm 切换的单元级断言：
-// global → 第二段 `workbuddy-ai` 且 5.9.4/2.165.0；CN → 第二段 `WorkBuddy` 且
+// global → 第二段 `workbuddy-ai` 且 5.11.7/2.176.0；CN → 第二段 `WorkBuddy` 且
 // 5.11.3/2.176.0。
 func TestDefaultWorkBuddyUAForGlobal(t *testing.T) {
 	c := &Client{}
@@ -139,7 +139,7 @@ func TestDefaultWorkBuddyUAForGlobal(t *testing.T) {
 	}
 	// version 覆盖仍生效：global 平台段跟随 clientVersion，CLI 段取 global 默认。
 	c2 := &Client{ClientVersion: "6.0.0"}
-	if got := c2.defaultWorkBuddyUAFor(&auth.Auth{Domain: "www.workbuddy.ai"}); got != "WorkBuddy/6.0.0 workbuddy-ai/6.0.0 CLI/2.165.0" {
+	if got := c2.defaultWorkBuddyUAFor(&auth.Auth{Domain: "www.workbuddy.ai"}); got != "WorkBuddy/6.0.0 workbuddy-ai/6.0.0 CLI/2.176.0" {
 		t.Errorf("defaultWorkBuddyUAFor(global, v6) = %q", got)
 	}
 }

@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -123,10 +124,10 @@ type Config struct {
 		UserAgent string `json:"user_agent"`
 		// ClientVersion WorkBuddy 客户端版本段（出站 UA 的 `WorkBuddy/<ver>` 与白名单
 		// 头组 X-IDE-Version 的取值）。空 = 内置默认，**按 realm 分档**：国内 5.11.3 /
-		// 国际 5.9.4（两侧分发包不同档）；显式配置则两条链路都随配置走。
+		// 国际 5.11.7（两侧分发包不同档）；显式配置则两条链路都随配置走。
 		ClientVersion string `json:"client_version"`
 		// CliVersion 出站 UA 中 `CLI/<ver>` 段的版本。空 = 内置默认，按 realm 分档：
-		// 国内 2.176.0 / 国际 2.165.0（随各分发包内置的 @genie/agent-cli）；显式配置
+		// 国内 2.176.0 / 国际 2.176.0（随各分发包内置的 @genie/agent-cli）；显式配置
 		// 则随配置走。
 		CliVersion string `json:"cli_version"`
 
@@ -311,6 +312,8 @@ func Default() *Config {
 }
 
 // Load 从文件读，再用 WB2A_* env 覆盖。
+// UTF-8 BOM 在解析前剥掉：Windows 记事本「UTF-8 带 BOM」保存的 JSON 会让
+// json.Unmarshal 直接报 invalid character '\ufeff'，启动 Fatalf（hub#62 同款）。
 func Load(path string) (*Config, error) {
 	c := Default()
 	if path != "" {
@@ -318,6 +321,7 @@ func Load(path string) (*Config, error) {
 		if err != nil {
 			return nil, fmt.Errorf("read config: %w", err)
 		}
+		raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 		if err := json.Unmarshal(raw, c); err != nil {
 			return nil, fmt.Errorf("parse config: %w", err)
 		}

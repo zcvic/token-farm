@@ -555,7 +555,7 @@ Python 侧慢读日志（按需），以及在途名额释放的回归测试（�
 | **M-B-17** | `/v2/chat/busy`：单次最多 50 个模型，`busy_level` 六态，`unknown` 不当不可用；只做观测，不参与选号（等价 `M-P1-4`） | 低到中 |
 | **M-B-18** | 模型目录 UA 探测：v3 探测换 IDE UA 拿更全目录；只在确认目录缺模型时再加，不要把所有路径的 UA 混成一个 | 低到中 |
 | **M-B-20** | billing UA / v3 探测 UA：品牌段与 RPC/chat 分族已落地；`axios/1.16.1` 与两段式 `v3ProbeUA` 未取，需真实抓包复核 | 中；品牌段错曾触发 11140 |
-| **M-B-21** | 出站头集合：不要零散改。先建「官方黄金头集」分组回归（chat/report/refresh/billing/v3），再逐组对齐；先改版本/UA，再改增删头，最后动头顺序 / TLS | 中到高；头改错影响全部出站请求 |
+| **M-B-21** | 出站头集合：不要零散改。先建「官方黄金头集」分组回归（chat/report/refresh/billing/v3），再逐组对齐；先改版本/UA，再改增删头，最后动头顺序 / TLS。**已取（2026-12-02 `a278249355` / `e39e9f56f7`）**：GL 版本段 5.11.7 / CLI 2.176.0、X-Client-* 两侧都发（产品段 GL `workbuddy-ai`）、登录 version 跟 5.11.7。**未取**：链路族会话级稳定（X-Trace-ID / X-B3-ParentSpanId 按会话键派生、只有 SpanId 逐次变）与 body 历史消息 `traceId` / tool `agent=cli`——依赖本仓还没有的 acp-connection-id / traceparent / buildTimeOrderedUUID 整套头族，单独搬半边会头体不一致 | 中到高；头改错影响全部出站请求 |
 | **M-B-23** | sanitize / thinking / tool_pairing 双向分叉：逐函数 diff，保留本地已有特征，只补参考新增（优先 `sanitize_brand_scope` 与 reasoning backfill） | 中；整段覆盖会丢本地特征 |
 | **M-B-24** | 代理池 / 按账号路由：本地已有 `Auth.ProxyName` 与按账号 transport；池级轮换只在多出口是刚需时评估 | 中 |
 
@@ -644,6 +644,9 @@ Python 侧慢读日志（按需），以及在途名额释放的回归测试（�
 | `B-10` 国际版注册 / 地区、`B-13` 小程序任务 | Python 侧已有等价实现，不搬 Go |
 | （无编号）桌面端托盘 + 统一用户数据目录（`6d83a228b4`、`53db2a749f`、`3e132e11e3`） | 本仓已有 C# 启动器托盘；数据目录刻意留在项目内 `data/`（可配 `WB_DATA_DIR`），迁到 `%APPDATA%` 会破坏便携包 / 容器挂载。`auth_dir` 迁移、失败回滚、快照版号注入都只在参考仓单二进制与它的 CI 里成立 |
 | 面板单列付费变体（`47e040ed4d`，#310） | Go 内嵌面板 UI 能力；本仓模型中心只做展示，网关不读 `paidId`，不引入旁路表。协议事实已记入 `docs/reference/workbuddy-panel-ref.txt`（ModelRateLimitCap 语义；不做撞顶自动改道） |
+| 控制台写失败容错（`81a9209a2d`，#314） | 参考仓的 Windows 托盘 / `-H=windowsgui` 构建与 `cmd/server/console.go` / `desktop_*.go` 本仓没有（本仓用 C# 启动器托盘）；日志链与 sink 也不同。BOM 与配置可读部分见 `ede604514d` |
+| refresh 失败死法标签（`369526f1e4`，#296） | 只改日志标签（revoked / expired / invalid_grant / 12153 / gateway401），依赖参考仓 `internal/upstream/verify.go` 与 `SessionDeadButUsable`；本仓 upstream 没有这条 refresh 三态求证链（见 `M-B-5`），先不搬孤立标签 |
+| proxypool 探测超时默认 30s + 抖动用例（`ede604514d` / `9d1d0190c0`） | 本仓 upstream 没有 `internal/proxypool`（代理按账号路由，见 `M-P2-19` / `M-B-24`）。同提交里的 **BOM 配置可读**已单独移植（`safefile.Read/keep` + `cmd/server.Load`） |
 
 ## 维护
 
