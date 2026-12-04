@@ -285,6 +285,24 @@
 #   · 其余为参考仓面板 / DB / i18n / 保留期 / Responses web_search / zen 侧车：
 #     产品面不同（本仓是 JSON 账号库、没有小时汇总表与 zen 运行时），不适用。
 
+# 未同步评估（coding2api，2026-12-04，checked 06ff8427..f876679a）
+#   · `f876679a4b` / `41dab6d844` / `fd4f3f91c6`：Copilot 渠道的额度快照、换票回退
+#     GitHub token、设备码登录展示 user_code。本仓没有 Copilot / Qwen Code 渠道，
+#     只有小浣熊的原生 JWT 适配层，不适用。
+#   · `5bda0fe5ef` 小浣熊重导入保留按需登录凭据：参考仓按「整份覆盖」保存，故需
+#     `preserve_on_import` 继承手机号 / 密码；本仓 `store.save_account` 本来就是
+#     `{**old, **account}` 合并，新导入未带 login_secret 时旧值自然保留，不存在
+#     该覆盖路径，无需移植。
+#   · `db2d5572d8` / `6cdab9bef8` / `53d8ede77d` / `db9ef312f0` / `31b19a18c2` /
+#     `df4d503c5e` / `d2c2d6259e` 等：小时汇总表、保留期热更、失败归因与英文文案，
+#     都是参考仓的管理台 / 数据库产品面；本仓是 JSON 账号库 + 独立 Next.js 前端。
+#   · `0948d69758` / `c9420b9691` / `1b158f30a1` / `079bc5ee90`：向量能力显式标记、
+#     generic 渠道 embeddings、`encoding_format=base64` 与 PROPOSAL 渠道落地，
+#     本仓没有 embeddings 数据面与 generic 渠道。
+#   · 其余 `7ff681521e` / `e90206fb57` / `66b1551ce5` / `b54cfb9a00` / `49e61f5b02` /
+#     `a761050cc9` / `7bf00a4347` / `a6c34814f2` / `ebc4a920be` / `b97e8f32f9` /
+#     `fe4a07437b`：Web i18n / 统计页 / launchd 安装脚本，均不适用。
+
 # 候选（记录理由，留待后续）
 #   · **v2→v1 默认顺序**（pi-provider-xhx 0.4.0）：它实测 v2 对非官方客户端有风控闸门
 #     （429 / 200108）、v1 没有，于是整条链路改走 v1 非流式再合成流。本仓不翻默认：

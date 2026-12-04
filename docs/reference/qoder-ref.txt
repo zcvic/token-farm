@@ -134,6 +134,14 @@
 #     的 reasoning_intent 字段。
 #   · chat done 日志带 reasoning_tokens，model 用 %r 并截到 120 字符（避免超长
 #     模型名把日志行撑爆）。
+#   · 1.10.5 首帧前失败不再先发 200：流式入口先窥探首个 SSE 数据行再提交响应头；
+#     上游在建流前就报错（连接 / 认证 / 429 等）时按真实 HTTP 状态返回，客户端不会
+#     收到「200 然后立刻 EOF」。空流 / 只收到非数据帧统一归 502，错误文案走
+#     EMPTY_UPSTREAM_STREAM_MESSAGE；chat / Anthropic / Responses 三条流共用同一判定
+#     （chunks_seen == 0 即失败），不再把「成功但零输出」当正常结束。
+#   · 1.10.5 排队与限流收尾：RateLimited 不再落到通用 502 —— 返回 429 + Retry-After
+#     + 可读原因；排队「fast」模式改为立即 503 + Retry-After 让客户端自己重试，
+#     不再在 200 流里塞错误块。记录仍写 usage / error 表，模型与状态码不变。
 
 # 有意偏离
 #   · 面板 / 看板（dashboard.html、i18n/、qoder_admin.py 的 UI 路由、赞助入口、

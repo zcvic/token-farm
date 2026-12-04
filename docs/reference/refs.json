@@ -5,8 +5,8 @@
       "ref": "docs/reference/workbuddy-panel-ref.txt",
       "repo": "https://github.com/ithtelab/workbuddy-manager",
       "branch": "main",
-      "anchor": "2f00da1e48ad825760155d7e538ef437b2074c86",
-      "checked": "51f4d9a0c633c0df82e0fbfa1ffaf81725daa5dc",
+      "anchor": "80b9a740f4db4047bbea2613be35df5419c35c39",
+      "checked": "3f47e8d2bf54ab2efcf91f85d7d8175d2c88412a",
       "adapter": "upstream",
       "tests": [
         "server/tests/test_docs_packaging.py"
@@ -24,7 +24,7 @@
       "repo": "https://github.com/misakano7545/workbuddy2api-panel",
       "branch": "main",
       "anchor": "ede604514dd8161b825a742d8e49303983d05444",
-      "checked": "9d1d0190c0fd5d9ae571aa0a871c2c2f7389edd7",
+      "checked": "0bd4cff83f87149301ea9a4889b5c722b849da1a",
       "adapter": "upstream",
       "tests": [
         "server/tests/test_docs_packaging.py"
@@ -63,8 +63,8 @@
       "ref": "docs/reference/qoder-ref.txt",
       "repo": "https://github.com/shuishuipingan/qoder2api-hub",
       "branch": "main",
-      "anchor": "2b0981c99166d681cdc8c9b38629c8c1b7306634",
-      "checked": "2b0981c99166d681cdc8c9b38629c8c1b7306634",
+      "anchor": "f915fc9fa82a82215c393b1f50decfb8b1caf043",
+      "checked": "f915fc9fa82a82215c393b1f50decfb8b1caf043",
       "adapter": "server/platforms/qoder",
       "tests": [
         "server/tests/test_platform_qoder_adapter.py",
@@ -121,7 +121,7 @@
       "repo": "https://github.com/Kilo-Org/kilocode",
       "branch": "main",
       "anchor": "bfdec5496922452222223c01b4cc6c89305b0279",
-      "checked": "79951cd6e27bb3b978b46a3955ec1bb297b798ef",
+      "checked": "9d2c774fb3bc94430f6613821d98b6c2d07ca24a",
       "adapter": "server/platforms/kilo",
       "tests": [
         "server/tests/test_platform_kilo_adapter.py"
@@ -157,7 +157,7 @@
       "repo": "https://github.com/yyydsz/doubao2api",
       "branch": "main",
       "anchor": "cdfce2f44d3ef4760fad9641c19dae6cc163fc77",
-      "checked": "6f26ba01d262b1fb13ad0c8f36f20ea5b942b6b3",
+      "checked": "ec9103516ccafb0886d8fc98c67aecf0580b2163",
       "adapter": "server/platforms/doubao",
       "tests": [
         "server/tests/test_platform_doubao_adapter.py"
@@ -241,7 +241,7 @@
       "repo": "https://github.com/RobbsLuo/Coding2API",
       "branch": "main",
       "anchor": "de712f4f8d8cda725e24956142439dab572f6ad6",
-      "checked": "06ff8427a4a567d00cc8bc41c997f794e54acbe6",
+      "checked": "f876679a4b0851def25a6725692f6ef8aa61db90",
       "adapter": "server/platforms/raccoon",
       "tests": [
         "server/tests/test_platform_raccoon_adapter.py"

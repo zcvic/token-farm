@@ -77,7 +77,7 @@ from .qoder_accounts import (get_realm_config, gateway_candidates,
                             local_vm_status)
 from pathlib import Path
 
-VERSION = "1.10.4"
+VERSION = "1.10.5"
 
 CURRENT_REALM = os.environ.get("QD_PROXY_DEFAULT_REALM", "cn")
 
@@ -693,7 +693,8 @@ def record_usage(model, usage, stream=None, elapsed_ms=None, ttft_ms=None,
         row.update(fp)
     if session_trace:
         # Never serialize tenant identifiers, client conversation IDs or prompts.
-        for field in ("session_affinity", "upstream_session_id", "route_rule", "reasoning_intent"):
+        for field in ("session_affinity", "upstream_session_id", "route_rule", "reasoning_intent",
+                      "resolved_is_generic"):
             if session_trace.get(field):
                 row[field] = session_trace[field]
         for field in ("output_content_chars", "output_reasoning_chars", "output_has_tool_call",
@@ -3195,6 +3196,10 @@ def _capture_model_identity(chunk, holder=None, usage_ctx=None):
         holder["resolved_model"] = actual
     if usage_ctx is not None:
         usage_ctx["resolved_model"] = actual
+        # Same judgement as the client-facing label: a generic label for a pinned
+        # catalog request is not a different model. The raw label stays in
+        # resolved_model; the marker only stops the panel drawing an arrow.
+        usage_ctx["resolved_is_generic"] = _chat_display_model(actual, usage_ctx) != actual
 
 
 # 离线合并结果的短 TTL memo（MAJOR：请求路径每请求一次磁盘 IO 的节流）。
@@ -7892,6 +7897,39 @@ def queue_mode():
 
 
 QUEUE_MSG_WAIT_ZH = "上游模型排队中（10605 / RESOURCE_LIMIT）：已等待 %d 秒，仍在队列中"
+def _is_empty_upstream(holder):
+    """True only when aggregate_stream saw no upstream chunk at all (issue #178).
+
+    Such a stream must not be reported as a successful completion with no
+    content. Only an explicit zero count counts; anything else (older callers,
+    missing key) keeps the previous behaviour.
+    """
+    return isinstance(holder, dict) and holder.get("chunks_seen") == 0
+
+
+def _peek_or_none(iterator):
+    """First item of an iterator, or None when it yields nothing.
+
+    The caller keeps consuming the same iterator afterwards, so an upstream
+    error raised while reading the first item surfaces exactly where it did
+    before (issue #178).
+    """
+    try:
+        return next(iterator)
+    except StopIteration:
+        return None
+
+
+def _prepend(first, rest):
+    yield first
+    for item in rest:
+        yield item
+
+
+EMPTY_UPSTREAM_STREAM_MESSAGE = (
+    "上游没有返回任何内容（空流），本轮未完成。请稍后重试；若持续出现，"
+    "请核对账号额度、模型与网关运行日志中的上游错误。")
+
 QUEUE_MSG_FAIL_ZH = ("上游模型排队超时（已等待 %d 秒，上限 %d 秒）：请稍后重试，"
                      "请按建议退避；持续排队原因未确认，不应无限重试或据此判定账号正常/风控。")
 
@@ -10079,6 +10117,8 @@ def aggregate_stream(resp, model, resp_id=None, holder=None, allowed_names=None,
     content, reasoning, finish = [], [], None
     tool_calls_map = {}
     usage = holder.get("usage") if holder else None
+    # issue #178：上游一条 chunk 都没有 = 空流，调用方据此拒绝按成功收尾。
+    holder["chunks_seen"] = 0
     started = time.time()
     first_chunk_at = None
     created = None
@@ -10093,6 +10133,7 @@ def aggregate_stream(resp, model, resp_id=None, holder=None, allowed_names=None,
             continue
         if not isinstance(chunk, dict):
             continue
+        holder["chunks_seen"] += 1
         if first_chunk_at is None:
             first_chunk_at = time.time()
         if chunk.get("id"):
@@ -11686,6 +11727,34 @@ class Handler(BaseHTTPRequestHandler):
                            "code": 503}, "qoder_queue": info},
                 ensure_ascii=False) + "\n\n").encode("utf-8"))
             self._sse_write(b"data: [DONE]\n\n")
+
+    def _wait_for_upstream_retry(self, seconds, info=None):
+        """重开上游前的等待（issue #178）。
+
+        info 为 None：还没向客户端提交响应，静默等一小段（瞬时错误的退避）。
+        info 非空：可见模式的排队等待——先把流开起来发一条排队提示，等待期间
+        每 5 秒发一次心跳，避免客户端/中间代理因空闲把连接掐断。
+        返回 False 表示等待期间客户端已断开，此时不应再发上游请求。
+        """
+        try:
+            seconds = max(0.0, float(seconds))
+        except (TypeError, ValueError):
+            seconds = 0.0
+        try:
+            if info is not None:
+                self._queue_notice("chat", info)
+            if not getattr(self, "_chunked", False):
+                time.sleep(seconds)
+                return True
+            whole, rest = divmod(seconds, 5.0)
+            for _ in range(int(whole)):
+                time.sleep(5.0)
+                self._sse_write(b": ping\n\n")
+            if rest:
+                time.sleep(rest)
+            return True
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            return False
 
     def _json(self, code, obj, extra_headers=None):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -14132,13 +14201,24 @@ class Handler(BaseHTTPRequestHandler):
                     #       iter_inner_sse(...), allowed_names=...))
                     # allowed_names 必须来自**转换后的 chat_req**；用 Anthropic
                     # 原始 payload 会取不到工具名 -> 回读守卫失效 -> #9/#11 泄漏回归。
-                    inner = sse_with_heartbeat(
+                    inner = iter(sse_with_heartbeat(
                         recover_leaked_tool_calls(
                             iter_inner_sse(upstream, holder=holder),
                             allowed_names=_tool_names_from_payload(chat_req)),
-                        self._sse_write)
+                        self._sse_write))
+                    first_line = _peek_or_none(inner)
+                    if first_line is None:
+                        # issue #178：上游一条数据行都没有。必须在事件生成器启动前判断：
+                        # 它会把空流收成 message_stop（成功终态），客户端就当成空回合。
+                        record_error(model, 502, "empty upstream stream",
+                                     elapsed_ms=int((time.time() - t_start) * 1000), stream=True,
+                                     account=account.uid if account else None,
+                                     key_id=self._key_id_for_usage())
+                        self._sse_write(qoder_anthropic.anthropic_error_frame(EMPTY_UPSTREAM_STREAM_MESSAGE))
+                        self._sse_end()
+                        return
                     for frame in qoder_anthropic.stream_anthropic_events(
-                            inner, model, holder,
+                            _prepend(first_line, inner), model, holder,
                             thinking_mode_override=thinking_mode):
                         if first_ms is None:
                             first_ms = int((time.time() - t_start) * 1000)
@@ -14193,6 +14273,17 @@ class Handler(BaseHTTPRequestHandler):
                                                      exc.detail)
                 return self._error(
                     exc.status if str(exc.status).isdigit() else 502, msg, etype)
+            except RateLimited as exc:
+                # issue #71 / #178：排队或限速耗尽 -> 429 + Retry-After + 可读原因。
+                # RateLimited 不是 UpstreamStatus 的子类，落到通用分支会变成 502 原始文本。
+                record_error(model, 429, exc.detail,
+                             elapsed_ms=int((time.time() - t_start) * 1000),
+                             stream=want_stream,
+                             account=account.uid if account else None,
+                             key_id=self._key_id_for_usage())
+                msg, etype = friendly_upstream_error(429, exc.detail)
+                return self._error(429, msg, etype,
+                                   retry_after=getattr(exc, "wait", None))
             except Exception as exc:
                 record_error(model, 502, str(exc),
                              elapsed_ms=int((time.time() - t_start) * 1000),
@@ -14200,6 +14291,13 @@ class Handler(BaseHTTPRequestHandler):
                              account=account.uid if account else None,
                              key_id=self._key_id_for_usage())
                 return self._error(502, "upstream stream error: %s" % exc)
+            if _is_empty_upstream(holder):
+                # issue #178：上游一条 chunk 都没有，不能按“成功但没有内容”返回
+                record_error(model, 502, "empty upstream stream",
+                             elapsed_ms=int((time.time() - t_start) * 1000), stream=False,
+                             account=account.uid if account else None,
+                             key_id=self._key_id_for_usage())
+                return self._error(502, EMPTY_UPSTREAM_STREAM_MESSAGE, "server_error")
             wall = int((time.time() - t_start) * 1000)
             result = qoder_anthropic.chat_to_messages(
                 chat_obj, model=model, thinking_mode_override=thinking_mode)
@@ -14784,13 +14882,24 @@ class Handler(BaseHTTPRequestHandler):
                             # issue #87：Responses 与 chat 走**同一条**回读链
                             # （此前只有 chat/Anthropic 有，Codex 侧泄漏型工具
                             # 调用只能等流末才被解析出来）。
-                            inner = _count_src(
+                            inner = iter(_count_src(
                                 sse_with_heartbeat(
                                     recover_leaked_tool_calls(
                                         iter_inner_sse(cur, holder=holder),
                                         allowed_names=_tool_names_from_payload(chat_req)),
-                                    self._sse_write))
-                            for frame in stream_responses_events(inner, model, holder):
+                                    self._sse_write)))
+                            first_line = _peek_or_none(inner)
+                            if first_line is None:
+                                # issue #178：上游一条数据行都没有。必须在事件生成器启动前判断：
+                                # 它会把空流收成 response.completed（成功终态），客户端就当成空回合。
+                                record_error(model, 502, "empty upstream stream",
+                                             elapsed_ms=int((time.time() - t_start) * 1000), stream=True,
+                                             account=account.uid if account else None,
+                                             key_id=self._key_id_for_usage())
+                                self._sse_write(_responses_failed_frame(holder, 502, EMPTY_UPSTREAM_STREAM_MESSAGE))
+                                self._sse_end()
+                                return
+                            for frame in stream_responses_events(_prepend(first_line, inner), model, holder):
                                 if first_ms is None:
                                     first_ms = int((time.time() - t_start) * 1000)
                                 self._sse_write(clean_responses_frame(frame))
@@ -14948,6 +15057,17 @@ class Handler(BaseHTTPRequestHandler):
                                                      exc.detail)
                 return self._error(exc.status if str(exc.status).isdigit() else 502,
                                    msg, etype)
+            except RateLimited as exc:
+                # issue #71 / #178：排队或限速耗尽 -> 429 + Retry-After + 可读原因。
+                # RateLimited 不是 UpstreamStatus 的子类，落到通用分支会变成 502 原始文本。
+                record_error(model, 429, exc.detail,
+                             elapsed_ms=int((time.time() - t_start) * 1000),
+                             stream=want_stream,
+                             account=account.uid if account else None,
+                             key_id=self._key_id_for_usage())
+                msg, etype = friendly_upstream_error(429, exc.detail)
+                return self._error(429, msg, etype,
+                                   retry_after=getattr(exc, "wait", None))
             except Exception as exc:
                 record_error(model, 502, str(exc),
                              elapsed_ms=int((time.time() - t_start) * 1000),
@@ -14955,6 +15075,13 @@ class Handler(BaseHTTPRequestHandler):
                              account=account.uid if account else None,
                              key_id=self._key_id_for_usage())
                 return self._error(502, "upstream stream error: %s" % exc)
+            if _is_empty_upstream(holder):
+                # issue #178：上游一条 chunk 都没有，不能按“成功但没有内容”返回
+                record_error(model, 502, "empty upstream stream",
+                             elapsed_ms=int((time.time() - t_start) * 1000), stream=False,
+                             account=account.uid if account else None,
+                             key_id=self._key_id_for_usage())
+                return self._error(502, EMPTY_UPSTREAM_STREAM_MESSAGE, "server_error")
             wall = int((time.time() - t_start) * 1000)
             result = chat_to_response(chat_obj, model, custom_names,
                                        ns_map=tool_ns,
@@ -15365,14 +15492,35 @@ class Handler(BaseHTTPRequestHandler):
         with upstream:
             holder = {"usage": None}
             if want_stream:
-                self._sse_begin()
+                # issue #178：响应头**推迟**到第一段真正要写给客户端的数据（或第一次
+                # 心跳）再发。
+                # 在此之前上游若已经失败（额度耗尽 / 模型拒绝 / 排队快速失败 / 空流），
+                # 还能用正常的 HTTP 错误状态码 + JSON 说明返回。一旦先发了 200 响应头，
+                # 失败就只能写成流里的错误块，而 ZCode 这类 AI SDK 客户端不会展示它，
+                # 只会报「模型没有返回任何内容」，真实原因对用户不可见。
+                committed = False
                 emitted = False
                 first_ms = None
+
+                def _commit():
+                    nonlocal committed
+                    if not committed:
+                        self._sse_begin()
+                        committed = True
+
+                def _heartbeat(data):
+                    # 上游迟迟不吐首帧时照常发心跳保活（长上下文首字可达 40–70 秒），
+                    # 此时才提交流。上游的应答帧——数据或错误——通常远早于第一次
+                    # 心跳到达，所以早到的失败仍然能用 HTTP 错误状态码返回。
+                    if not committed:
+                        _commit()
+                    self._sse_write(data)
                 # 流内信封重试（同上：200 建流后信封投 418 的形态），仅在
                 # 尚未向客户端写出任何上游字节时重开。
                 attempts = 0
                 cur = upstream
                 pump_exc = None
+                fast_queue, fast_wait = False, 0
                 # issue #83: cross-realm failover at most once per request
                 _switched71 = False
                 try:
@@ -15382,9 +15530,10 @@ class Handler(BaseHTTPRequestHandler):
                                     recover_leaked_tool_calls(
                                         iter_inner_sse(cur, holder=holder, chat_display=True),
                                         allowed_names=_tool_names_from_payload(payload), audit=usage_ctx),
-                                    self._sse_write):
+                                    _heartbeat):
                                 if first_ms is None:
                                     first_ms = int((time.time() - t_start) * 1000)
+                                _commit()
                                 emitted = True
                                 self._sse_write(line)
                             break
@@ -15397,6 +15546,13 @@ class Handler(BaseHTTPRequestHandler):
                             return
                         except UpstreamStatus as exc:
                             _handle_envelope_account_cooldown(account, exc, model=model, session_key=session_key)
+                            _q_wait = _envelope_queue_wait(exc)
+                            if (_q_wait > 0 and queue_mode() == "fast"
+                                    and not committed and not emitted):
+                                # fast 的口径是“不等，立即给可重试错误 + Retry-After”，
+                                # 对先 200 建流、再投递排队信封的形态同样适用。
+                                pump_exc, fast_queue, fast_wait = exc, True, _q_wait
+                                break
                             if should_retry_envelope(exc, emitted, attempts, usage_ctx=usage_ctx):
                                 attempts += 1
                                 log("chat in-stream envelope status %s on "
@@ -15405,7 +15561,23 @@ class Handler(BaseHTTPRequestHandler):
                                        min(attempts + 1, _queue_budget()),
                                        _queue_budget()),
                                     level="WARN", tag="chat")
-                                time.sleep(_envelope_retry_wait(exc, attempts))
+                                # 排队要按 retryAfterSeconds 等：可见模式下先把流开起来并
+                                # 告知客户端，等待期间持续发心跳（否则空闲连接会被掐断）。
+                                _notice = None
+                                if _q_wait > 0 and queue_mode() == "visible":
+                                    _notice = {"queued": True, "waited_seconds": int(time.time() - t_start),
+                                               "wait_seconds": int(_q_wait),
+                                               "budget_seconds": QUEUE_WAIT_BUDGET_SECS,
+                                               "message": QUEUE_MSG_WAIT_ZH % int(time.time() - t_start)}
+                                if _notice is not None:
+                                    _commit()
+                                if not self._wait_for_upstream_retry(
+                                        _envelope_retry_wait(exc, attempts), info=_notice):
+                                    record_error(model, 499, "client disconnected while waiting in queue",
+                                                 elapsed_ms=int((time.time() - t_start) * 1000),
+                                                 stream=True, account=account.uid if account else None,
+                                                 key_id=self._key_id_for_usage())
+                                    return
                                 if _is_image_conversion_timeout(exc.detail):
                                     cur.close()  # Release team concurrency before reopening.
                                 try:
@@ -15463,6 +15635,14 @@ class Handler(BaseHTTPRequestHandler):
                             pass
                 if pump_exc is not None:
                     exc = pump_exc
+                    if fast_queue and not committed:
+                        # 与 HTTP 层排队一致：503 + Retry-After + 中文原因，客户端自己重试
+                        record_error(model, 503, exc.detail,
+                                     elapsed_ms=int((time.time() - t_start) * 1000), stream=True,
+                                     account=account.uid if account else None,
+                                     key_id=self._key_id_for_usage())
+                        _msg, _et = friendly_upstream_error(503, exc.detail)
+                        return self._error(503, _msg, _et, retry_after=int(fast_wait))
                     # issue #100：同上——RateLimited 没有 .status
                     _cst = _exc_http_status(exc, 429)
                     wall = int((time.time() - t_start) * 1000)
@@ -15472,6 +15652,12 @@ class Handler(BaseHTTPRequestHandler):
                                  key_id=self._key_id_for_usage())
                     msg, etype = friendly_upstream_error(
                         _to_int_status(_cst), exc.detail)
+                    if not committed:
+                        # 客户端还没收到响应头：按普通 HTTP 错误返回（任何客户端都能
+                        # 识别），排队类错误带 Retry-After；不再是 200 流里的错误块。
+                        return self._error(_to_int_status(_cst), msg, etype,
+                                           retry_after=(getattr(exc, "wait", None)
+                                                        or getattr(exc, "retry_after", None)))
                     err = json.dumps({"error": {
                         "message": msg, "type": etype,
                         "code": _client_error_status(_cst, etype)}},   # issue #137
@@ -15484,6 +15670,12 @@ class Handler(BaseHTTPRequestHandler):
                     self._sse_end()
                     return
                 if not emitted:
+                    if not committed:
+                        record_error(model, 502, "empty upstream stream",
+                                     elapsed_ms=int((time.time() - t_start) * 1000),
+                                     stream=True, account=account.uid if account else None,
+                                     key_id=self._key_id_for_usage())
+                        return self._error(502, EMPTY_UPSTREAM_STREAM_MESSAGE, "server_error")
                     err = json.dumps({"error": {
                         "message": "empty upstream stream",
                         "type": "server_error"}})
@@ -15506,6 +15698,18 @@ class Handler(BaseHTTPRequestHandler):
                 result, account = aggregate_with_envelope_retry(
                     upstream, payload, session_key, req_realm, model,
                     holder, account, usage_ctx=usage_ctx)
+            except RateLimited as exc:
+                # issue #71 / #178：排队或限速耗尽 -> 429 + Retry-After + 可读原因。
+                # RateLimited 不是 UpstreamStatus 的子类，此前落到通用分支变成
+                # 502 "upstream stream error"，客户端既拿不到 Retry-After 也看不懂原因。
+                record_error(model, 429, exc.detail,
+                             elapsed_ms=int((time.time() - t_start) * 1000),
+                             stream=want_stream,
+                             account=account.uid if account else None,
+                             key_id=self._key_id_for_usage())
+                msg, etype = friendly_upstream_error(429, exc.detail)
+                return self._error(429, msg, etype,
+                                   retry_after=getattr(exc, "wait", None))
             except UpstreamStatus as exc:
                 record_error(model, exc.status, exc.detail,
                              elapsed_ms=int((time.time() - t_start) * 1000),
@@ -15529,6 +15733,13 @@ class Handler(BaseHTTPRequestHandler):
                              account=account.uid if account else None,
                              key_id=self._key_id_for_usage())
                 return self._error(502, "upstream stream error: %s" % exc)
+            if _is_empty_upstream(holder):
+                # issue #178：上游一条 chunk 都没有，不能按“成功但没有内容”返回
+                record_error(model, 502, "empty upstream stream",
+                             elapsed_ms=int((time.time() - t_start) * 1000), stream=False,
+                             account=account.uid if account else None,
+                             key_id=self._key_id_for_usage())
+                return self._error(502, EMPTY_UPSTREAM_STREAM_MESSAGE, "server_error")
             wall = int((time.time() - t_start) * 1000)
             first_at = result.get("first_chunk_at")
             first_ms = int((first_at - t_start) * 1000) if first_at else None

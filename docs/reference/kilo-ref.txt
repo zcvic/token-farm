@@ -80,6 +80,19 @@
 #   · 其余 15 条全是 JetBrains 插件的 body 生命周期 / shutdown / hosted watch
 #     竞态修复与 release 提交，与网关协议无关。
 
+# 未同步评估（2026-12-04，checked 79951cd6..9d2c774f）
+#   · `3b5519efae` managed Kilo catalog and inference over UTS：把 CLI 的模型目录与
+#     推理改为经 UTS 受管账户签发的作用域令牌，涉及 `packages/core` / `kilo-gateway`
+#     的账户迁移与大量 UI；本仓只用 device-auth 的 API key，不实现 UTS 受管账户。
+#   · `bb97d28c30` / `35444880af` / `09a87d8210`：把 embeddings / presence /
+#     organization permission policy 的读取改为独立作用域令牌（scoped UTS grant），
+#     是官方 CLI 的权限模型，不改变 `api.kilo.ai` 的协议形状，适配层不跟。
+#   · `1694768935` 组织独占锁（Core session admission）：CLI 会话并发策略，无网关面。
+#   · `9fc5c19de6` remove autocomplete：整体删除官方 CLI / 扩展的自动补全功能，
+#     与本仓的 OpenAI 兼容转发无关。
+#   · `9d2c774fb3` release v7.8.43 与其余 changeset / JetBrains 修复：发版与 IDE
+#     插件运行时，不移植。
+
 # 实测记录（2026-11）
 #   · GET  https://ai-gateway.kilo.ai/api/v1/models      → 200（OpenRouter schema）
 #   · GET  https://api.kilo.ai/api/profile（无效 token） → 401

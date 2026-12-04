@@ -86,6 +86,14 @@
 #     `doubao/glm-5.3`，`upstream_model()` 对未收录的名字原样透传。
 #     → constants.DEFAULT_MODELS、catalog.default_models
 
+# 未同步评估（2026-12-04，checked cdfce2f4..ec9103516c）
+#   · `ec9103516c` 是**参考仓自己的 Go HTTP 网关**（新增 Anthropic `/v1/messages`、
+#     OpenAI 流式 / CORS / 模型后缀、Docker 部署、号池与会话修复），`internal/doubao/`
+#     一行未改，没有新的豆包协议事实。本仓的 OpenAI / Anthropic / Responses 兼容面
+#     已在 Python 网关统一实现，不引入参考仓的 HTTP 服务与 Docker 壳。
+#   · 其中「上游提前 EOF / 空流算失败」的语义本仓按平台级 `empty_output_error` 与
+#     流式终止帧处理，见各平台适配层；不把这段 Go 侧判定照搬成平台协议。
+
 # 有意偏离
 #   · **上游会话复用**：参考实现保存 `SSE_ACK` 的 `conversation_id` 并在下一轮带
 #     回去。本仓每轮都重发「压平后的历史 + 最后一条 user」：客户端重发的全文与上游

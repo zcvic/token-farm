@@ -552,3 +552,45 @@
 #   · CodeArts 日期后缀模型的展示名收敛（`e4ae8f2237`）：本仓 `/v1/models` 的 id 带
 #     平台前缀，不存在按展示名跨渠道归一键；模型中心同时显示 name 与 id，`-1017`
 #     不会与其它渠道撞成重复模型，故 raw id 与展示名都保持现状。
+
+# ── 2026-12-04 同步（upstream 51f4d9a0..3f47e8d2） ─────────────
+#   · 已取 `80b9a740f4` 的后端语义（issue #513）：「只保留面板」只切上游
+#     `checkin_enabled`，**不再一起关 `activity_enabled`**。面板 compensation 只领
+#     活动补偿，不含活跃上报 `/v2/report` 与成长奖励（连签兑换 / 抽奖 / 礼包）；
+#     国际版没有签到体系，活跃上报是每天约 30 积分的唯一来源。冲突判定也只保留
+#     checkin，避免界面继续提示「领取补偿冲突」。落点 server/routers/accounts.py，
+#     回归 server/tests/test_daily_plan.py。参考仓同提交的「国际版只显示活跃上报 /
+#     自动保活」UI 未取：本仓 RefreshPlanCard 是另一套精简面板（不渲染上游任务行），
+#     且任务页已有 global 提示，照搬会与现有组件结构冲突。
+#   · 已取 `1f67a6ee75`：`updater.can_control_docker()` 在
+#     `config.WB2API_MODE != 'docker'` 时直接返回 False（native / systemd 不必反复
+#     拉起 docker info，Windows 上每次会读几十 MB 的 docker.exe）；新增
+#     `updater.is_running()` 只读更新锁 / 状态文件 pid，不触发 docker 探测，冷却与
+#     模型恢复巡检改用它（server/services/{cooling,modelrecovery}.py）。
+#   · 未取 `aa4671c5f1` 同址分组按本组目录隔离选号（issue #510）：本仓的分组模型是
+#     「一个上游实例 = 一个独立 auth_dir + 端口 + api_key」，`keysvc.resolve` 后由
+#     `upstreamsvc.resolve_for_key` 直接定位到该实例；不存在多个分组共享同一上游
+#     地址却在服务端 auth_dir 里混选号的形态，该 bug 没有落点。
+#   · 未取 `2c2f4165ed` / `b35ad0b8b1` / `3f47e8d2bf`（grouppool 加固 / 双计费 /
+#     realm_totals）：本仓没有 `server/services/grouppool.py`（分组直连是参考仓为
+#     同址多组新增的中间层），相关失败分类、用量去重与仪表盘计数都挂在它上面；
+#     其中 `paused_cached` / tool_calls 按 id 归槽等片段依赖本仓不存在的
+#     `aggregate_chat_sse` 与 `_risk_cached` 调用方，不能只取半边。
+#   · `7189385af7` 是参考仓 v2.12.3 发版提交，本仓版本线独立，不跟。
+#
+# 未同步评估（misakano，2026-12-04，checked 9d1d0190..0bd4cff8）
+#   · `d2d131f040` 品牌词改写默认收窄到 identity（只 system/developer）：参考仓用
+#     `features.sanitize_brand_scope` 控制，默认 `all` 会改写 user / assistant / tool
+#     里的同名文本（issue #318）。本仓 Go 侧脱敏是另一套：注入身份指令已限定在
+#     assistant 正文与 reasoning 回流载体，`TraeCode` 等自述句仍在通用 `sanitizeText`
+#     里按全角色替换；要照搬得新增配置字段并逐层传进 Client，且会改变现有
+#     「assistant/user 也做自述句中和」的取舍。留作候选，先记录：若用户反馈「让模型
+#     复述原文得到被改写句」再按 identity 作用域落地，并补回归。
+#   · `63e3ec60cf` proxypool 启动预热 + 自检行不算活跃上报失败：参考仓 Go 内嵌面板
+#     的代理池状态机（`internal/proxypool`），本仓代理是 Python `proxies` /
+#     `proxyroutes` 与按账号保存的出口，没有「启动时等一轮探测」的同一结构。
+#   · `b5f33e8211` 全池在途占满回 429 pool_busy：本仓 Go 网关已有 `pool.NoPick` 与
+#     ErrUpstreamBusy 429 分支，但选号失败（含纯在途占满）仍统一 503；改成「只有
+#     在途占满且无其它成因时 429 + Retry-After」会影响 `/healthz` 的 503 同口径与
+#     现有选号日志，属于行为变更，本轮不取。下游重试放大的事实已记录，留作候选。
+#   · `0bd4cff83f` 抖动测试慢节点 3s：仅测试稳定性，参考仓用例，不适用。

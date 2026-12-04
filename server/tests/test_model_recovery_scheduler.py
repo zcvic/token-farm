@@ -16,7 +16,7 @@ class ModelRecoverySchedulerTests(unittest.IsolatedAsyncioTestCase):
             {'model': 'deepseek-v4.1-flash', 'reason': '11102 model not available'}]}
         self.patches = [
             patch.object(recovery.config, 'DATA_DIR', Path(self.temp.name)),
-            patch.object(recovery.updater, 'read_status', return_value={}),
+            patch.object(recovery.updater, 'is_running', return_value=False),
             patch.object(recovery.upstreamsvc, 'list_upstreams', return_value=[self.group]),
             patch.object(recovery.wb2api, 'get_status', new=AsyncMock(return_value={'connected': True, 'accounts': [self.account]})),
             patch.object(recovery.wb2api, 'list_auth_accounts', return_value=[{'uid': 'u1', 'file': 'workbuddy-u1.json'}]),
