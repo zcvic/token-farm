@@ -594,3 +594,42 @@
 #     在途占满且无其它成因时 429 + Retry-After」会影响 `/healthz` 的 503 同口径与
 #     现有选号日志，属于行为变更，本轮不取。下游重试放大的事实已记录，留作候选。
 #   · `0bd4cff83f` 抖动测试慢节点 3s：仅测试稳定性，参考仓用例，不适用。
+
+# ── 2026-12-05 同步（misakano 0bd4cff8..855365a1） ─────────────
+#   · 已取 `fbe2a357ea7` 的「空 model 回落 auto」半边：OpenAI 兼容客户端只配一个
+#     模型时常省略 model，空串直发上游会被判 400 model_unavailable。落点
+#     upstream/internal/server/handler.go（peek 后补 `"auto"` 并重写出站 body），
+#     回归 upstream/internal/server/handler_empty_model_test.go。同提交的「上游中途
+#     断流记 502」半边本地早已有（IsTruncatedStreamError → st.status=502），不重复取。
+#
+# 未同步评估（misakano，2026-12-05，checked 0bd4cff8..855365a1）
+#   · 连接池按凭据隔离系列 `7b59e7381f` / `5dd3410c9e` / `688887ddb8` /
+#     `8c6af7066c` / `855365a11c`：参考仓新增 internal/upstream/connpool.go，按
+#     sha256(realm\0UID) 派生 per-credential Transport，并接进 clientFor / proxypool
+#     与配置开关。本仓 upstream/ 是精简分支：出站走按路由名共享的
+#     TransportFor(name)（transport.go 已做禁 h2 / ResponseHeaderTimeout 加固），
+#     没有 per-credential 分池与 conn_pool_* 配置项。整段引入要改 clientFor、
+#     代理池重置与配置装配，属于身份隔离的独立排期项，本轮不取。
+#   · 会话 MRU 候选列表 / Demote 系列 `5206488f68` / `0f32cce7fd` / `ae87a1334f` /
+#     `ca1139253c`：本仓 internal/session 只有单条 {uid,lastActive} 绑定 + redisstore
+#     镜像，没有 MRU 候选列表、暖号降级与 Demote 语义；照搬会改选号/粘性行为
+#     （属二档灰度项），本轮记录不取。
+#   · 认证债务快照 / 审计 / 探针 `71073db348` / `b175e3b474`（测试 `ff00bd9cc8` /
+#     `9ec7c6913c`）：本仓 pool 没有 AuthSummary，server 没有 /healthz/auth、
+#     /healthz/proxy，也没有 internal/alert.Monitor；整套观测面不存在，测试随之不适用。
+#   · 按模型首字节超时 `eeffd92f21`：本仓 transport.go 已有全局 ResponseHeaderTimeout
+#     （transport_test.go 已钉住「头到达后不掐长流」）。按模型覆盖要新增配置字段并
+#     在 clientFor 选 transport 时下发，收益是单模型慢首字节的精细控制，本轮不取。
+#   · 额度扫描系列 `62d49e14c8` / `8d52355f1f` / `91878219b1` / `19efd8f089` /
+#     `0f67373a17`：依赖 internal/quotascan、internal/pool/quota_scan.go 与内嵌
+#     internal/panel 的扫描视图；本仓没有 quotascan 子系统，面板 UI 能力按约定不移植。
+#   · 任务历史 `30bae32369` / `9fb34fdf72`：依赖 internal/taskhist 与面板任务历史页，
+#     本仓没有对应落盘结构与页面，不取。
+#   · 工具调用流缺末帧 usage 记 interrupted `b749db666f`：本仓 chatStatsReader 只跟踪
+#     usage / errorFrame，没有 SawToolCalls；该判定还挂在 reqlog.Outcome 与
+#     continue.go（本仓均无）。要取需先补工具调用跟踪与 reqlog，收益是观测口径，
+#     本轮不取。
+#   · refresh token 已失效走退避 `87a4c336fa`：改动落在 balance_401.go 的
+#     noteBalanceAuthFailure / authHeal 退避表，本仓没有 balance_401.go、authHealAt
+#     与该路径，无法直接套用。
+#   · `9585d08698` docs(readme) 裸模型名固定走 cn 域：纯文档，自动跳过。

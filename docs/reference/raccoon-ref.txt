@@ -303,6 +303,16 @@
 #     `a761050cc9` / `7bf00a4347` / `a6c34814f2` / `ebc4a920be` / `b97e8f32f9` /
 #     `fe4a07437b`：Web i18n / 统计页 / launchd 安装脚本，均不适用。
 
+# 未同步评估（coding2api，2026-12-05，checked f876679a..7c683caf）
+#   · `06a9127cb8` / `2eb8c01cbe` / `e17313e548` / `7c683caf27` / `2f1d5de835`：
+#     Qwen Code 渠道的 OAuth 端点、设备码兜底、凭证转换收敛与 `_json_object` 去重。
+#     本仓小浣熊适配器走「本机客户端导入 + 手工 token」，没有 Qwen Code 设备码 / 网页
+#     登录链路，也没有 qwen_code provider，不适用。
+#   · `e2d4f4cbdd` / `571987ac64` / `0f0e3b17ad` / `366f62effd`：Copilot 渠道的额度
+#     快照、BLOCKED 宽子串判定、模型类型恒为 chat、只登记 chat 出口模型。本仓没有
+#     Copilot provider（小浣熊是自有协议），不适用。
+#   · `c67fb471f9` / `3cfa09d4fa`：web 渠道图标与文档口径，产品面不同，不适用。
+
 # 候选（记录理由，留待后续）
 #   · **v2→v1 默认顺序**（pi-provider-xhx 0.4.0）：它实测 v2 对非官方客户端有风控闸门
 #     （429 / 200108）、v1 没有，于是整条链路改走 v1 非流式再合成流。本仓不翻默认：

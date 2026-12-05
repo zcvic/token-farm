@@ -23,8 +23,8 @@
       "ref": "docs/reference/workbuddy-panel-ref.txt",
       "repo": "https://github.com/misakano7545/workbuddy2api-panel",
       "branch": "main",
-      "anchor": "ede604514dd8161b825a742d8e49303983d05444",
-      "checked": "0bd4cff83f87149301ea9a4889b5c722b849da1a",
+      "anchor": "fbe2a357ea70843218bad81b25e164356979c7fc",
+      "checked": "855365a11c88cd0d8be07ea707d2be48af533de9",
       "adapter": "upstream",
       "tests": [
         "server/tests/test_docs_packaging.py"
@@ -121,7 +121,7 @@
       "repo": "https://github.com/Kilo-Org/kilocode",
       "branch": "main",
       "anchor": "bfdec5496922452222223c01b4cc6c89305b0279",
-      "checked": "9d2c774fb3bc94430f6613821d98b6c2d07ca24a",
+      "checked": "e3367fab90f70bffce231688c47b033e52f4fbcf",
       "adapter": "server/platforms/kilo",
       "tests": [
         "server/tests/test_platform_kilo_adapter.py"
@@ -157,7 +157,7 @@
       "repo": "https://github.com/yyydsz/doubao2api",
       "branch": "main",
       "anchor": "cdfce2f44d3ef4760fad9641c19dae6cc163fc77",
-      "checked": "ec9103516ccafb0886d8fc98c67aecf0580b2163",
+      "checked": "5a3293447f69b294a1c811c557c16bd351aea653",
       "adapter": "server/platforms/doubao",
       "tests": [
         "server/tests/test_platform_doubao_adapter.py"
@@ -241,7 +241,7 @@
       "repo": "https://github.com/RobbsLuo/Coding2API",
       "branch": "main",
       "anchor": "de712f4f8d8cda725e24956142439dab572f6ad6",
-      "checked": "f876679a4b0851def25a6725692f6ef8aa61db90",
+      "checked": "7c683caf276801b4f542e92832fc891e20644795",
       "adapter": "server/platforms/raccoon",
       "tests": [
         "server/tests/test_platform_raccoon_adapter.py"
