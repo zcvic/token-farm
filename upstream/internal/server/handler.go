@@ -689,6 +689,19 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		Model  string `json:"model"`
 	}
 	_ = json.Unmarshal(body, &peek)
+	if strings.TrimSpace(peek.Model) == "" {
+		// OpenAI 兼容客户端在只配了一个模型时经常省略 model。空串直发上游会被
+		// 判成 model_unavailable（400），把一个无害的省略变成请求失败。回落上游
+		// 的 "auto" 路由；显式点名模型的请求不受影响。
+		peek.Model = "auto"
+		var obj map[string]any
+		if json.Unmarshal(body, &obj) == nil {
+			obj["model"] = "auto"
+			if nb, merr := json.Marshal(obj); merr == nil {
+				body = nb
+			}
+		}
+	}
 
 	// realm 前缀解析（D6）：model 名可能带 "[realm:]" 前缀。剥出 realm + bareModel，
 	// bareModel 用于选号/粘性/账本/出站 body 重写（前缀是网关侧路由协议，上游只认裸名）。
