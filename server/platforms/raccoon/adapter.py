@@ -110,6 +110,8 @@ class RaccoonAdapter(PlatformAdapter):
 
     def __init__(self) -> None:
         self._locks: dict[str, asyncio.Lock] = {}
+        # 签到串行锁：与 token 刷新锁分开，否则 checkin 里再取 token 会自锁。
+        self._checkin_locks: dict[str, asyncio.Lock] = {}
         self._last_used: dict[str, float] = {}
         # uid -> (access token 到期时刻, access token)。refresh token 永远以
         # 磁盘为准：它是一次性的，内存副本轮换后立刻过期。
@@ -128,6 +130,12 @@ class RaccoonAdapter(PlatformAdapter):
         lock = self._locks.get(account_id)
         if lock is None:
             lock = self._locks[account_id] = asyncio.Lock()
+        return lock
+
+    def _checkin_lock(self, account_id: str) -> asyncio.Lock:
+        lock = self._checkin_locks.get(account_id)
+        if lock is None:
+            lock = self._checkin_locks[account_id] = asyncio.Lock()
         return lock
 
     def _require(self, account_id: object) -> dict:
@@ -432,55 +440,188 @@ class RaccoonAdapter(PlatformAdapter):
         }))
 
     # ── 签到 / 余额 ───────────────────────────────────────
-    async def checkin(self, account_id: str) -> dict:
-        """每日积分：领取桌面端发放，再按账单核对今天到账的正向积分。
+    @staticmethod
+    def _cached_checkin(account: dict) -> dict | None:
+        """今天已经成功签到过：返回可直接复用的结果（不再打上游）。
 
-        安装版客户端用 `POST /api/web/desktop/v1/login/points/grant` 领取；
-        老版本读 `GET /api/web/office/v3/setting_info` 触发（`client` 已做
-        降级）。领取后查 `bills(type=income)`，只汇总 `points > 0` 且属于今天
-        （北京时间，01:30 宽限）的条目。
+        上游的发放本身幂等，但重复调用会让「本次到账」反复出现，也会把同一天
+        的同一笔收入重复写进签到流水。今天的成功结果只记一次，之后一律按
+        `already` + `earned_credit=0` 返回。
         """
-        account = self._require(account_id)
-        uid = str(account.get('uid') or '')
-        proxy = self._proxy_for(account)
-        timeout = self._timeout('credits_timeout', C.BALANCE_TIMEOUT)
-        access = await self._token_for(account, proxy=proxy)
+        checkin = account.get('checkin')
+        if not isinstance(checkin, dict):
+            return None
+        if str(checkin.get('last_result') or '') not in ('ok', 'already'):
+            return None
+        last_at = int(checkin.get('last_at') or 0)
+        if last_at <= 0:
+            return None
+        # 只认「今天这笔 daily_grant 真的到账」的记录。凌晨宽限窗口里退回
+        # 昨天发放而写成 ok 的旧状态（checked_day=昨天）不能挡掉今天的签到。
+        if str(checkin.get('checked_day') or '') != client.beijing_date():
+            return None
+        reward = int(checkin.get('reward') or 0)
+        if reward <= 0:
+            return None
+        return {
+            'ok': True,
+            'checked_in': True,
+            'already': True,
+            'credits': 0,
+            'earned_credit': 0,
+            'message': '今日已签到',
+            'uid': str(account.get('uid') or ''),
+            'realm': store.REALM,
+            'reward': reward,
+            'continuous_days': checkin.get('continuous_days'),
+            'bills_scanned': int(checkin.get('bills_scanned') or 0),
+        }
 
+    async def _grant_and_bills(self, account: dict, access: str, *,
+                               proxy: str | None,
+                               timeout: float) -> tuple[dict, list[dict]]:
+        """领取一次每日积分，再读账单核对；账单延迟时短暂重查一次。"""
         grant = await client.claim_daily_grant(
             account, access, proxy=proxy, timeout=timeout)
         items = await client.bills(
             access, limit=50, kind='income', proxy=proxy, timeout=timeout)
-        reward = client.daily_reward(items)
-        granted = bool(grant.get('granted') or grant.get('popups')
-                       or grant.get('toast'))
+        # 只认**今天**的发放：凌晨宽限窗口里「昨天那笔」也会让 `daily_reward > 0`，
+        # 若本次真的触发了发放、今天的账单只是还没出现，不能因为看到昨天的就
+        # 跳过重查。
+        if client.reward_day(items) == client.beijing_now().date():
+            return grant, items
         # 上游「发放」与「账单入账」之间有延迟：本次确实发了分、账单却还没
         # 出现时，短暂等待后重查一次，避免刚领取就报「今天还没有积分到账」。
-        if reward <= 0:
-            await asyncio.sleep(1.0)
-            try:
-                retry_items = await client.bills(
-                    access, limit=50, kind='income', proxy=proxy,
-                    timeout=timeout)
-            except PlatformError:
-                retry_items = []
-            if retry_items:
-                items = retry_items
-                reward = client.daily_reward(items)
+        await asyncio.sleep(1.0)
+        try:
+            retry = await client.bills(
+                access, limit=50, kind='income', proxy=proxy,
+                timeout=timeout)
+        except PlatformError:
+            retry = []
+        return grant, (retry or items)
+
+    async def _relogin_hint(self, account: dict, access: str, *,
+                            proxy: str | None, timeout: float) -> str:
+        """会话是否需要重新登录（需要时给出可操作的一句话，否则空串）。
+
+        每日积分只在**当天第一次网页登录**时补发。会话被上游判为不可信时，
+        再点多少次签到都不会发分——这时必须告诉用户「去网页重新登录」，否则
+        用户只会看到一个「今天没有积分到账」然后反复重试。
+
+        读会话状态失败不算失败：这只是给失败提示补一句原因，不能反过来把
+        整个签到打挂。
+        """
+        try:
+            info = await client.session_info(
+                access, proxy=proxy, timeout=timeout)
+        except (PlatformError, OSError, ValueError):
+            return ''
+        try:
+            return client.session_needs_relogin(info)
+        except Exception:  # noqa: BLE001 —— 提示失败不能影响签到结论
+            return ''
+
+    async def checkin(self, account_id: str) -> dict:
+        """每日积分：领取桌面端发放，再按账单核对今天的 `daily_grant`。
+
+        安装版客户端用 `POST /api/web/desktop/v1/login/points/grant` 领取；
+        老版本读 `GET /api/web/office/v3/setting_info` 触发（`client` 已做
+        降级）。领取后查 `bills(type=income)`，**只认 `biz_type=daily_grant`**
+        的正向条目（登录奖励 `reward_grant`、补签 `daily_makeup:*` 都不算
+        签到），按 `grant_at`（缺省 `created_at`）归到北京时间当天，01:30 前
+        对前一天宽限。
+
+        三种结果要分得清：**本次拿到的**（上游说本次发了分 / 账单落账就在刚才）
+        → 记收入；**今天早些时候已经发过**（桌面端自己登录时发的那 300 分）
+        → 同样记收入，但只记一次；**今天压根没发** → 失败并说明要在客户端登录。
+        同一笔发放不论是谁触发的，都按「发放日」只记一次收入（`checked_day`），
+        重复点签到不会再重复记账。
+        """
+        account = self._require(account_id)
+        uid = str(account.get('uid') or '')
+        # 同一账号的签到必须串行：否则两个并发调用会在「今天已签」落盘前
+        # 各自领取一次，把同一笔收入重复写进流水。
+        async with self._checkin_lock(uid):
+            fresh = store.read_account(uid) or account
+            return await self._checkin_locked(fresh)
+
+    async def _checkin_locked(self, account: dict) -> dict:
+        uid = str(account.get('uid') or '')
+        cached = self._cached_checkin(account)
+        if cached is not None:
+            return cached
+
+        proxy = self._proxy_for(account)
+        timeout = self._timeout('credits_timeout', C.BALANCE_TIMEOUT)
+        access = await self._token_for(account, proxy=proxy)
+        started = time.time()
+        try:
+            grant, items = await self._grant_and_bills(
+                account, access, proxy=proxy, timeout=timeout)
+        except PlatformError as exc:
+            if exc.status != 401:
+                raise
+            # access token 刚过期：refresh token 是一次性的，强制轮换一次再重试。
+            access = await self._token_for(account, proxy=proxy, force=True)
+            started = time.time()
+            grant, items = await self._grant_and_bills(
+                account, access, proxy=proxy, timeout=timeout)
+
+        reward = client.daily_reward(items)
+        # 统计到的是哪一天的发放（宽限窗口里可能是昨天）。
+        counted_day = client.reward_day(items)
+        # 「本次触发」的三种证据，按可信度从高到低：
+        #   ① 上游明说这次请求发了分（`granted`）；
+        #   ② 弹窗里带了积分（弹窗只在真发分时出现）；
+        #   ③ 账单落账就在刚才这一两分钟内。
+        # 只有「今天早些时候已经发过」（桌面端自己登录时发的那 300 分）才算
+        # `already` —— 上游没有领取接口时，签到本来就不负责发分，只负责核对。
+        popup_points = 0
+        for popup in grant.get('popups') or []:
+            if isinstance(popup, dict):
+                try:
+                    popup_points += int(float(popup.get('points') or 0))
+                except (TypeError, ValueError):
+                    continue
+        fresh_grant = bool(grant.get('granted')) or popup_points > 0
+        if not fresh_grant and counted_day:
+            row = client.daily_grant_on(items, counted_day)
+            created = client.bill_created_at(row) if row else 0.0
+            fresh_grant = bool(
+                created and
+                created >= started - client.CLAIMED_WINDOW_SECONDS)
         if reward <= 0:
             # 账单仍未入账，但领取提示里带了本次发放的积分：以提示为准。
-            for popup in grant.get('popups') or []:
-                if isinstance(popup, dict):
-                    try:
-                        reward += int(float(popup.get('points') or 0))
-                    except (TypeError, ValueError):
-                        continue
+            if popup_points > 0:
+                reward = popup_points
+                counted_day = counted_day or client.beijing_now().date()
+                fresh_grant = True
         ok = reward > 0
         # 上游在 00:00 会主动发放；用户点「签到」时积分可能已经在账上，
-        # 只有本次领取接口回 `granted` / 弹了提示才算「本次发放」。
-        already = ok and not granted
+        # 只有本次真的触发了发放才算「本次发放」。
+        already = ok and not fresh_grant
+        continuous_days = client.streak_days(items) or None
+        # 同一笔发放只记一次收入：发放日已经在账上就记 0。上游的 `granted`
+        # 只说明「这次请求有没有触发发放」，不决定「今天有没有赚到这 300 分」
+        # —— 桌面端自己登录时发的分同样要进账。
+        checkin_state = account.get('checkin')
+        recorded_day = str(checkin_state.get('checked_day') or '') \
+            if isinstance(checkin_state, dict) else ''
+        day_key = counted_day.isoformat() if counted_day else ''
+        earned = 0 if (day_key and recorded_day == day_key) else reward
         message = (str(grant.get('toast') or '')
                    or ('今日已签到' if already else
-                       ('签到成功' if ok else '今天还没有积分到账')))
+                       ('签到成功' if ok else
+                        '今日每日积分尚未发放（需当天登录小浣熊客户端）')))
+        if not ok:
+            # 「今天没到账」有两种截然不同的原因：上游还没发（等一等就好），
+            # 与这个会话已经不被上游信任（再点多少次都不会发，必须网页重登）。
+            # 只有会话状态接口知道后者，读不到就保持上面那句中性提示。
+            relogin = await self._relogin_hint(account, access, proxy=proxy,
+                                                timeout=timeout)
+            if relogin:
+                message = f'{relogin}；今日每日积分尚未发放'
 
         try:
             store.patch_account(uid, {
@@ -488,8 +629,14 @@ class RaccoonAdapter(PlatformAdapter):
                     'last_at': int(time.time()),
                     'last_result': 'already' if already else (
                         'ok' if ok else 'error'),
-                    'continuous_days': None,
+                    'continuous_days': continuous_days,
                     'reward': reward,
+                    # 实际统计到的发放日；宽限窗口里可能是昨天，用于避免把
+                    # 「昨天已发」误当成「今天已签」而跳过后面的签到。
+                    # 这一轮没查到发放时**保留**上一次记下的日子：那笔发放的
+                    # 收入已经记过了，清掉会让当天再查一次时重复入账。
+                    'checked_day': day_key if ok else recorded_day,
+                    'bills_scanned': len(items),
                 },
                 'loginState': '正常',
             })
@@ -501,12 +648,13 @@ class RaccoonAdapter(PlatformAdapter):
             'checked_in': ok,
             'already': already,
             'credits': 0,
-            'earned_credit': reward,
+            # 同一笔发放只记一次收入：重复点签到不再重复入账。
+            'earned_credit': earned,
             'message': message,
             'uid': uid,
             'realm': store.REALM,
             'reward': reward,
-            'continuous_days': None,
+            'continuous_days': continuous_days,
             'bills_scanned': len(items),
         }
 
@@ -565,12 +713,18 @@ class RaccoonAdapter(PlatformAdapter):
             access, proxy=proxy,
             timeout=self._timeout('credits_timeout', C.BALANCE_TIMEOUT))
         expiries: list[dict] = []
+        checkin_credits: int | None = None
         try:
             items = await client.bills(
                 access, limit=100, kind='income', proxy=proxy,
                 timeout=self._timeout('credits_timeout', C.BILLS_TIMEOUT))
             expiries = client.expire_packs(
                 items, remaining=data.get('daily_points'))
+            # 今日签到到账（只认 `daily_grant`）：界面在余额后标注「签到 N」，
+            # 与 Trae / Qoder / CodeArts 的同一口径。
+            today_reward = client.daily_reward(items)
+            if today_reward > 0:
+                checkin_credits = today_reward
         except PlatformError:
             # 余额已经拿到；账单只是「有效期明细」，失败不能把整次查询打挂。
             expiries = []
@@ -588,6 +742,11 @@ class RaccoonAdapter(PlatformAdapter):
             'topup_points': data.get('topup_points'),
             'expires': expiries,
             'next_expire_at': expiries[0]['expire_at'] if expiries else None,
+            'checkin_credits': checkin_credits,
+            # 每日积分已经算在 available_points 里（不是独立奖池），界面按
+            # CodeArts 的同一口径标注「今日签到」。
+            'checked_in': checkin_credits is not None,
+            'checkin_included': True,
             'source': 'points/v1/balance+bills',
         }
         self._credits[uid] = (

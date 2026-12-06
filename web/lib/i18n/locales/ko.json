@@ -2666,6 +2666,7 @@
     "creditsCheckin": "체크인 크레딧",
     "creditsCheckinToday": "오늘의 체크인",
     "creditsCheckinShort": "체크인 {n}",
+    "creditsCheckinStreak": "연속 {n}일",
     "creditsExpiry": "크레딧 만료",
     "creditsExpireAt": "{date} 만료",
     "creditsPack": "권익 패키지",

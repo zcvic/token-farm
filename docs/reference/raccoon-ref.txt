@@ -157,11 +157,29 @@
 #     GET /api/web/office/v3/setting_info，服务端同样会发放，响应
 #     data.point_grant_popups / data.point_grant_toast 是提示。
 #     → client.claim_daily_grant（自动降级）
-#   · 签到判定：先领取，再查 bills(type=income)；只汇总 points > 0 且 created_at 属于
-#     北京时间当天的条目。01:30 前（凌晨宽限）今天与前一天都算：今天已有到账只算
-#     今天，今天为 0 才退回前一天——旧实现把目标日期整体改成前一天，会漏掉今天
-#     00:00 刚发的分（见下方 2026-12-02 真机）。
-#     → client.bill_is_today / daily_reward、adapter.checkin
+#   · 签到判定：先领取，再查 bills(type=income)；**只认 biz_type=daily_grant**
+#     且 points > 0 的条目（reward_grant 是登录奖励 / 新人礼包，daily_makeup:*
+#     是补签，都不是当天签到，不能算）。归属日优先 grant_at（每日积分固定为当天
+#     00:00），缺字段才退回 created_at。01:30 前（凌晨宽限）今天与前一天都算：
+#     今天已有到账只算今天，今天为 0 才退回前一天——旧实现把目标日期整体改成
+#     前一天，会漏掉今天 00:00 刚发的分（见下方 2026-12-02 真机）。
+#     **同一笔发放只记一次收入**：桌面端当天登录时发的 300 分，本端 09:00 跑
+#     每日签到时上游已回 granted=false（旧口径因此一律记 0，小浣熊的每日积分
+#     在收支里从来不出现，看着像「签到没完成」）。正确口径是按**发放日**记一次：
+#     发放日已在账上就记 0，同一天再点不重复入账。
+#     连签天数用同一批 daily_grant 按自然日回溯（统计时保留已过期条目，否则 7 天
+#     有效期会把连签截断）。同一天已成功过的账号直接复用上次结果，不再领取，
+#     earned_credit 记 0（避免重复写收入流水）；领取 / 账单返回 401 时强制轮换
+#     一次 access token 再重试。
+#     → client.bill_is_today / daily_grants / daily_reward / streak_days、
+#       adapter.checkin
+#   · 会话是否还需重登：GET /api/web/auth/v1/user_info 的 data.trusted_device
+#     是唯一可读信号。device_bind_state=suspicious（needs_relogin=true，或
+#     reason=device_session_mismatch）= 会话绑在另一台设备上，本端再点多少次
+#     都不会发每日积分，只能网页重登后重新导入；device_bind_state=unbound
+#     （needs_bind=true）只是差一次绑定，不该让用户重登。字段缺失时不猜。
+#     签到失败时用它把「上游还没发」与「会话已不可信」分开说清。
+#     → client.session_info / session_needs_relogin、adapter._relogin_hint
 #   · 计费口径：每笔请求扣 1 积分（与 token 无关）；每日 00:00 发 300 分（7 天有效）。
 #   · 真机样本（2026-11-30）：balance: available_points=6900、daily_points=900、
 #     reward_points=6000、monthly/topup=0；bills: daily_grant +300

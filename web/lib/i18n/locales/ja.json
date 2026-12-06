@@ -2666,6 +2666,7 @@
     "creditsCheckin": "チェックイン分",
     "creditsCheckinToday": "本日のチェックイン",
     "creditsCheckinShort": "チェックイン {n}",
+    "creditsCheckinStreak": "連続 {n} 日",
     "creditsExpiry": "クレジットの有効期限",
     "creditsExpireAt": "{date} まで",
     "creditsPack": "権益パック",

@@ -34,6 +34,8 @@ ENTITLEMENT_PATH = '/entitlement_info'
 BALANCE_PATH = '/balance'
 BILLS_PATH = '/bills'
 SETTING_INFO_PATH = '/setting_info'
+#: 网页会话状态（只读）：会话是否还被上游信任，只有这里能读到。
+USER_INFO_PATH = '/user_info'
 #: 桌面端登录时领取每日积分（1.2.x 客户端的真实入口）。
 GRANT_PATH = '/login/points/grant'
 

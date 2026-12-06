@@ -2693,6 +2693,7 @@
     "creditsCheckin": "Check-in credits",
     "creditsCheckinToday": "Today's check-in",
     "creditsCheckinShort": "check-in {n}",
+    "creditsCheckinStreak": "streak {n}d",
     "creditsExpiry": "Credit expiry",
     "creditsExpireAt": "expires {date}",
     "creditsPack": "Credit pack",

@@ -397,6 +397,75 @@ class RaccoonProtocolTest(unittest.TestCase):
                       'created_at': _bill_time('2026-09-01')}]
         self.assertEqual(client.daily_reward(only_prev, now), 300)
 
+    def test_daily_reward_only_counts_daily_grant(self) -> None:
+        """登录奖励 / 补签不是每日签到，不能算进今天到账。"""
+        now = datetime(2026, 9, 1, 12, 0, tzinfo=_BEIJING).timestamp()
+        items = [
+            {'points': 300, 'biz_type': 'daily_grant',
+             'grant_at': '2026-09-01T00:00:00+08:00'},
+            {'points': 3000, 'biz_type': 'reward_grant',
+             'grant_at': '2026-09-01T09:00:00+08:00'},
+            {'points': 300,
+             'biz_type': 'daily_makeup:u:20260831:free:300:grant',
+             'grant_at': '2026-09-01T09:00:00+08:00'},
+        ]
+        self.assertEqual(client.daily_reward(items, now), 300)
+
+    def test_streak_days_counts_consecutive_daily_grants(self) -> None:
+        now = datetime(2026, 9, 3, 12, 0, tzinfo=_BEIJING).timestamp()
+
+        def grant(day: str) -> dict:
+            return {'points': 300, 'biz_type': 'daily_grant',
+                    'grant_at': _bill_time(day)}
+
+        items = [
+            grant('2026-09-03'), grant('2026-09-02'), grant('2026-09-01'),
+            {'points': 3000, 'biz_type': 'reward_grant',
+             'grant_at': _bill_time('2026-08-31')},
+        ]
+        self.assertEqual(client.streak_days(items, now), 3)
+        # 断一天就从今天往回数到断点，不能跨过空缺继续累计。
+        broken = [items[0], items[2], items[3]]
+        self.assertEqual(client.streak_days(broken, now), 1)
+
+    def test_reward_day_marks_actual_grant_day(self) -> None:
+        now = datetime(2026, 9, 2, 1, 0, tzinfo=_BEIJING).timestamp()
+
+        def grant(day: str) -> dict:
+            return {'points': 300, 'biz_type': 'daily_grant',
+                    'grant_at': _bill_time(day)}
+
+        # 宽限窗口里只有前一天的发放：统计到的是 09-01，不能标成今天，
+        # 否则当天后续的签到会被「今日已签」误跳过。
+        self.assertEqual(
+            client.reward_day([grant('2026-09-01')], now).isoformat(),
+            '2026-09-01')
+        self.assertEqual(
+            client.reward_day([grant('2026-09-02')], now).isoformat(),
+            '2026-09-02')
+        self.assertIsNone(client.reward_day([], now))
+
+    def test_session_needs_relogin_only_when_session_untrusted(self) -> None:
+        # 读不到会话状态时不要猜：保持中性，让签到按「上游还没发」处理。
+        self.assertEqual(client.session_needs_relogin({}), '')
+        self.assertEqual(client.session_needs_relogin({
+            'trusted_device': {'device_bind_state': 'bound',
+                               'trusted': True}}), '')
+        # 只差一次绑定（unbound）不是重登场景。
+        self.assertEqual(client.session_needs_relogin({
+            'trusted_device': {'device_bind_state': 'unbound',
+                               'needs_bind': True}}), '')
+        # 会话被绑到另一台设备：必须重登，提示里要带可操作的说法。
+        untrusted = client.session_needs_relogin({
+            'trusted_device': {'device_bind_state': 'suspicious',
+                               'trusted': False, 'needs_relogin': True,
+                               'reason': 'device_session_mismatch'}})
+        self.assertIn('重新登录', untrusted)
+        self.assertIn('device_session_mismatch', untrusted)
+        # 没有具体状态、但明确 trusted=false：同样按不可信处理。
+        self.assertIn('重新登录', client.session_needs_relogin({
+            'trusted_device': {'trusted': False}}))
+
     def test_dump_tool_writes_bodies_without_credentials(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.dict(os.environ, {'WB_RACCOON_DUMP_DIR': tmp}):
@@ -840,26 +909,218 @@ class RaccoonAdapterTest(unittest.TestCase):
         self.assertIn('300', out['message'])
         self.assertEqual(store.read_account('rc_1')['checkin']['reward'], 300)
 
-    def test_checkin_without_grant_popup_is_already(self) -> None:
+    def test_checkin_without_grant_popup_records_today_income_once(self) -> None:
+        """桌面端当天已发过分（上游说本次没发）时，这 300 分仍要记一次收入。
+
+        每日签到默认 09:00 跑，那时上游早就发过分了（`granted=false`）。旧口径
+        把这种情况一律记 0，于是小浣熊的每日积分在收支里从来不出现——看起来
+        就是「签到没完成」。正确口径：按**发放日**记一次，同一天再点不再记。
+        """
         self._seed()
         day = self._today_or_grace_day()
 
         async def fake_grant(account, access, **kwargs):
-            return {'ok': True, 'popups': [], 'toast': None}
+            return {'ok': True, 'granted': False, 'popups': [], 'toast': None}
 
         async def fake_bills(access, **kwargs):
-            return [{'points': 300, 'created_at': f'{day} 00:05:00'}]
+            return [{'points': 300, 'biz_type': 'daily_grant',
+                     'grant_at': f'{day} 00:00:00',
+                     'created_at': f'{day} 00:05:00'}]
 
         with mock.patch.object(self.adapter, '_token_for',
                                new=self._fake_token), \
                 mock.patch.object(client, 'claim_daily_grant',
                                   new=fake_grant), \
                 mock.patch.object(client, 'bills', new=fake_bills):
+            first = asyncio.run(self.adapter.checkin('rc_1'))
+            second = asyncio.run(self.adapter.checkin('rc_1'))
+        self.assertTrue(first['ok'])
+        self.assertTrue(first['already'], '本次没触发发放，应算「今日已签到」')
+        self.assertEqual(first['reward'], 300)
+        self.assertEqual(first['earned_credit'], 300, '今天这 300 分要记一次')
+        # 同一天再点：还是「已签到」，但不再重复记收入。
+        self.assertTrue(second['already'])
+        self.assertEqual(second['earned_credit'], 0)
+        self.assertEqual(store.read_account('rc_1')['checkin']['last_result'],
+                         'already')
+
+    def test_checkin_ignores_reward_grant_and_makeup(self) -> None:
+        """账单里的登录奖励 / 补签不是每日签到，不能算「今天已签」。"""
+        self._seed()
+        day = self._today_or_grace_day()
+
+        async def fake_grant(account, access, **kwargs):
+            return {'ok': True, 'granted': False, 'popups': [], 'toast': None}
+
+        async def fake_bills(access, **kwargs):
+            return [
+                {'points': 3000, 'biz_type': 'reward_grant',
+                 'grant_at': f'{day} 09:00:00'},
+                {'points': 300,
+                 'biz_type': 'daily_makeup:u:20261201:free:300:grant',
+                 'grant_at': f'{day} 09:00:00'},
+            ]
+
+        async def fake_session(access, **kwargs):
+            return {}
+
+        with mock.patch.object(self.adapter, '_token_for',
+                               new=self._fake_token), \
+                mock.patch.object(client, 'claim_daily_grant',
+                                  new=fake_grant), \
+                mock.patch.object(client, 'bills', new=fake_bills), \
+                mock.patch.object(client, 'session_info',
+                                  new=fake_session), \
+                mock.patch('server.platforms.raccoon.adapter.asyncio.sleep',
+                           new=mock.AsyncMock()):
+            out = asyncio.run(self.adapter.checkin('rc_1'))
+        self.assertFalse(out['ok'])
+        self.assertEqual(out['reward'], 0)
+        self.assertEqual(out['earned_credit'], 0)
+
+    def test_checkin_failure_names_relogin_when_session_untrusted(self) -> None:
+        """会话不被上游信任时，失败提示要告诉用户去网页重新登录。"""
+        self._seed()
+        day = self._today_or_grace_day()
+
+        async def fake_grant(account, access, **kwargs):
+            return {'ok': True, 'granted': False, 'popups': [], 'toast': None}
+
+        async def fake_bills(access, **kwargs):
+            return [{'points': 3000, 'biz_type': 'reward_grant',
+                     'grant_at': f'{day} 09:00:00'}]
+
+        async def fake_session(access, **kwargs):
+            return {'trusted_device': {
+                'device_bind_state': 'suspicious', 'trusted': False,
+                'needs_relogin': True, 'reason': 'device_session_mismatch'}}
+
+        with mock.patch.object(self.adapter, '_token_for',
+                               new=self._fake_token), \
+                mock.patch.object(client, 'claim_daily_grant',
+                                  new=fake_grant), \
+                mock.patch.object(client, 'bills', new=fake_bills), \
+                mock.patch.object(client, 'session_info',
+                                  new=fake_session), \
+                mock.patch('server.platforms.raccoon.adapter.asyncio.sleep',
+                           new=mock.AsyncMock()):
+            out = asyncio.run(self.adapter.checkin('rc_1'))
+        self.assertFalse(out['ok'])
+        self.assertIn('重新登录', out['message'])
+
+    def test_checkin_failure_stays_neutral_when_session_is_fine(self) -> None:
+        """会话没问题时不要提「重新登录」——那会把用户引向错误的操作。"""
+        self._seed()
+        day = self._today_or_grace_day()
+
+        async def fake_grant(account, access, **kwargs):
+            return {'ok': True, 'granted': False, 'popups': [], 'toast': None}
+
+        async def fake_bills(access, **kwargs):
+            return []
+
+        async def fake_session(access, **kwargs):
+            return {'trusted_device': {'device_bind_state': 'bound',
+                                       'trusted': True}}
+
+        with mock.patch.object(self.adapter, '_token_for',
+                               new=self._fake_token), \
+                mock.patch.object(client, 'claim_daily_grant',
+                                  new=fake_grant), \
+                mock.patch.object(client, 'bills', new=fake_bills), \
+                mock.patch.object(client, 'session_info',
+                                  new=fake_session), \
+                mock.patch('server.platforms.raccoon.adapter.asyncio.sleep',
+                           new=mock.AsyncMock()):
+            out = asyncio.run(self.adapter.checkin('rc_1'))
+        self.assertFalse(out['ok'])
+        self.assertNotIn('重新登录', out['message'])
+
+    def test_checkin_skips_upstream_when_today_already_succeeded(self) -> None:
+        self._seed()
+        store.patch_account('rc_1', {'checkin': {
+            'last_at': int(time.time()),
+            'last_result': 'ok',
+            'continuous_days': 4,
+            'reward': 300,
+            'checked_day': client.beijing_date(),
+            'bills_scanned': 3,
+        }})
+
+        async def boom(*args, **kwargs):
+            raise AssertionError('今天已签到，不应再打上游')
+
+        with mock.patch.object(client, 'claim_daily_grant', new=boom), \
+                mock.patch.object(client, 'bills', new=boom):
             out = asyncio.run(self.adapter.checkin('rc_1'))
         self.assertTrue(out['ok'])
         self.assertTrue(out['already'])
-        self.assertEqual(store.read_account('rc_1')['checkin']['last_result'],
-                         'already')
+        self.assertEqual(out['earned_credit'], 0)
+        self.assertEqual(out['reward'], 300)
+        self.assertEqual(out['continuous_days'], 4)
+
+    def test_checkin_retries_once_on_401(self) -> None:
+        self._seed()
+        day = self._today_or_grace_day()
+        tokens: list[bool] = []
+
+        async def fake_token(_account, *, force=False, **_kwargs):
+            tokens.append(bool(force))
+            return 'access-new' if force else 'access-old'
+
+        calls: list[str] = []
+
+        async def fake_grant(account, access, **kwargs):
+            calls.append(access)
+            if access == 'access-old':
+                raise PlatformError('expired', status=401,
+                                    code='auth_expired')
+            return {'ok': True, 'granted': True, 'popups': [], 'toast': ''}
+
+        async def fake_bills(access, **kwargs):
+            return [{'points': 300, 'biz_type': 'daily_grant',
+                     'grant_at': f'{day} 00:00:00'}]
+
+        with mock.patch.object(self.adapter, '_token_for', new=fake_token), \
+                mock.patch.object(client, 'claim_daily_grant',
+                                  new=fake_grant), \
+                mock.patch.object(client, 'bills', new=fake_bills):
+            out = asyncio.run(self.adapter.checkin('rc_1'))
+        self.assertTrue(out['ok'])
+        self.assertFalse(out['already'])
+        self.assertEqual(out['earned_credit'], 300)
+        self.assertEqual(calls, ['access-old', 'access-new'])
+        self.assertEqual(tokens, [False, True])
+
+    def test_concurrent_checkin_only_grants_once(self) -> None:
+        self._seed()
+        day = client.beijing_date()
+        claims = 0
+
+        async def fake_grant(account, access, **kwargs):
+            nonlocal claims
+            claims += 1
+            await asyncio.sleep(0.05)
+            return {'ok': True, 'granted': True, 'popups': [], 'toast': ''}
+
+        async def fake_bills(access, **kwargs):
+            return [{'points': 300, 'biz_type': 'daily_grant',
+                     'grant_at': f'{day} 00:00:00'}]
+
+        async def run():
+            with mock.patch.object(self.adapter, '_token_for',
+                                   new=self._fake_token), \
+                    mock.patch.object(client, 'claim_daily_grant',
+                                      new=fake_grant), \
+                    mock.patch.object(client, 'bills', new=fake_bills):
+                return await asyncio.gather(
+                    self.adapter.checkin('rc_1'),
+                    self.adapter.checkin('rc_1'))
+
+        first, second = asyncio.run(run())
+        self.assertEqual(claims, 1, '并发签到只应领取一次')
+        self.assertEqual(sorted([first['earned_credit'],
+                                 second['earned_credit']]), [0, 300])
 
     def test_credits_reads_balance_and_caches(self) -> None:
         self._seed()
@@ -927,6 +1188,34 @@ class RaccoonAdapterTest(unittest.TestCase):
                          int(now + 1 * day))
         self.assertEqual(out['source'], 'points/v1/balance+bills')
         self.assertEqual(calls[0].get('kind'), 'income')
+
+    def test_credits_reports_today_checkin_credits(self) -> None:
+        """余额后标注「今日签到 N」：只认 `daily_grant`，不含登录奖励。"""
+        self._seed()
+        day = client.beijing_date()
+
+        async def fake_balance(access, **kwargs):
+            return {'available_points': 898, 'daily_points': 898,
+                    'monthly_points': 0, 'reward_points': 6000,
+                    'topup_points': 0, 'raw': {}}
+
+        async def fake_bills(access, **kwargs):
+            return [
+                {'points': 300, 'biz_type': 'daily_grant',
+                 'grant_at': f'{day} 00:00:00',
+                 'expire_at': '2026-12-08T23:59:59+08:00'},
+                {'points': 3000, 'biz_type': 'reward_grant',
+                 'grant_at': f'{day} 09:00:00'},
+            ]
+
+        with mock.patch.object(self.adapter, '_token_for',
+                               new=self._fake_token), \
+                mock.patch.object(client, 'balance', new=fake_balance), \
+                mock.patch.object(client, 'bills', new=fake_bills):
+            out = asyncio.run(self.adapter.credits('rc_1'))
+        self.assertEqual(out['checkin_credits'], 300)
+        self.assertTrue(out['checked_in'])
+        self.assertTrue(out['checkin_included'])
 
     # ── 冷却 ──────────────────────────────────────────────
     def test_risk_control_cools_for_long_cooldown_and_drops_from_selection(

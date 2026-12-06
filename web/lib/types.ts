@@ -2367,6 +2367,22 @@ export interface PlatformAccount {
   /** 冷却剩余秒数（0 = 未冷却） */
   cool_remaining_sec: number;
   cooling_reason: string;
+  /**
+   * 上次签到的本地状态。各平台字段不完全一致（按需读取）：
+   * 小浣熊额外给出 `checked_day`（实际统计到的发放日）与 `bills_scanned`。
+   */
+  checkin?: {
+    last_at?: number;
+    last_result?: string;
+    continuous_days?: number | null;
+    reward?: number | string | null;
+    checked_day?: string;
+    bills_scanned?: number;
+    /** MiniMax：连签天数 */
+    streak?: number | null;
+    /** CodeArts：签到活动明细 */
+    campaigns?: unknown[];
+  } | null;
 }
 
 /** 平台模型（`/api/platforms/{name}/models` 的一项，形状与 OpenAI 的 model 一致）。 */

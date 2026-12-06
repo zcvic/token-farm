@@ -494,6 +494,8 @@ def public_account(account: dict) -> dict:
             'last_result': str(checkin.get('last_result') or ''),
             'continuous_days': checkin.get('continuous_days'),
             'reward': checkin.get('reward'),
+            'checked_day': str(checkin.get('checked_day') or ''),
+            'bills_scanned': int(checkin.get('bills_scanned') or 0),
         },
         'balance': {
             'state': str(balance.get('state') or ''),

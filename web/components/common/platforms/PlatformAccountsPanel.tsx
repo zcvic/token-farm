@@ -855,16 +855,21 @@ export function PlatformAccountsPanel({
   }
 
   function announceCheckin(result: PlatformCheckinResult) {
+    // 「今日已签到」不等于「这次没拿到分」：小浣熊的每日积分由桌面端登录时
+    // 就发好了，本端签到只是核对——核对到账时仍要把这笔收益告诉用户，
+    // 否则界面上只剩一句「已签到」，看着像什么都没发生。
+    const earned = result.earned_credit > 0 ? result.earned_credit : 0;
     if (result.already) {
-      notify.info(t('platforms.checkinAlready'));
+      notify.info(t('platforms.checkinAlready'),
+        earned > 0 ? t('platforms.checkinEarned', {n: earned}) : undefined);
       return;
     }
     if (!result.ok) {
       notify.warn(t('platforms.checkinFailed'), result.message);
       return;
     }
-    notify.ok(result.earned_credit > 0
-      ? t('platforms.checkinEarned', {n: result.earned_credit})
+    notify.ok(earned > 0
+      ? t('platforms.checkinEarned', {n: earned})
       : t('platforms.checkinOk'));
   }
 
@@ -1485,6 +1490,9 @@ export function PlatformAccountsPanel({
                   // 单位同样按这一条自己的 `unit` 定：分版本平台里国内版（积分）
                   // 与国际版（美元）会出现在同一个接口结果里，不能用整列口径压过去。
                   const creditUnitHere = creditUnitWithFallback(credits[a.uid], creditUnitOf);
+                  // 连签天数：后端按自然日回溯算好（小浣熊 / 豆包 / 灵犀），
+                  // MiniMax 的字段叫 `streak`。没有这个字段的平台不显示。
+                  const streakDays = a.checkin?.continuous_days ?? a.checkin?.streak ?? null;
                   return (
                     <TableRow key={a.uid} className="border-b border-border/40">
                       <TableCell className="pl-4">
@@ -1597,6 +1605,11 @@ export function PlatformAccountsPanel({
                                     })}
                                   </span>
                                 )}
+                              {typeof streakDays === 'number' && streakDays > 0 && (
+                                <span className="ml-1 text-[10px] text-muted-foreground">
+                                  · {t('platforms.creditsCheckinStreak', {n: streakDays})}
+                                </span>
+                              )}
                             </span>
                             {/* 到期倒计时与 WorkBuddy 账号页**同一个组件**：
                                 「多少分 · 还有几天到期」，悬停给出逐包明细与合计。

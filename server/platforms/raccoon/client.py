@@ -19,7 +19,7 @@ import json
 import os
 import time
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, AsyncIterator
 
 import httpx
@@ -32,7 +32,10 @@ __all__ = [
     'refresh', 'probe', 'parse_catalog', 'fetch_catalog',
     'chat_body', 'chat', 'open_chat', 'iter_chunks', 'synthesize_stream',
     'sse_to_completion', 'balance', 'entitlement', 'bills',
-    'claim_daily_grant', 'daily_reward', 'expire_packs', 'bill_is_today',
+    'claim_daily_grant', 'daily_reward', 'daily_grants', 'daily_grant_on',
+    'reward_day', 'streak_days', 'expire_packs', 'bill_is_today',
+    'bill_grant_time', 'bill_biz_type', 'bill_created_at',
+    'session_info', 'session_needs_relogin',
     'beijing_date', 'is_risk_control', 'is_stream_unavailable',
 ]
 
@@ -354,6 +357,65 @@ async def probe(token: str, *, proxy: str | None = None,
         return {'state': 'invalid' if exc.status == 401 else 'unknown',
                 'models': 0, 'message': exc.message}
     return {'state': 'ok', 'models': len(models), 'message': ''}
+
+
+async def session_info(token: str, *, proxy: str | None = None,
+                       timeout: float = C.BALANCE_TIMEOUT) -> dict:
+    """`GET /api/web/auth/v1/user_info` → 会话状态（只读、幂等）。
+
+    每日积分只在**当天第一次网页登录**时补发，所以「今天没到账」有两种截然
+    不同的原因：① 上游还没发（等一等就好）；② 这个会话已经不被上游信任，
+    再点多少次签到都不会发——用户必须去网页重新登录。
+
+    只有这个接口会说会话是否可信（`data.trusted_device`），别的接口都读不到。
+    读不到就当「不知道」，不据此下结论。
+    """
+    try:
+        response = await _request(
+            'GET', C.AUTH_BASE + C.USER_INFO_PATH, token=token,
+            headers=_headers({}, token), proxy=proxy, timeout=timeout)
+    except httpx.HTTPError as exc:
+        raise _network_error(exc) from exc
+    payload = _json(response)
+    error = classify(response.status_code, payload, '查询小浣熊会话状态失败')
+    if error is not None:
+        raise error
+    body = payload if isinstance(payload, dict) else {}
+    data = body.get('data') if isinstance(body.get('data'), dict) else body
+    return data if isinstance(data, dict) else {}
+
+
+def session_needs_relogin(info: object) -> str:
+    """会话是否需要重新登录 → 可操作的原因（不需要时返回空串）。
+
+    上游把两种「设备对不上」分得很清楚，不能合并判定：
+
+    * `device_bind_state=suspicious` / `needs_relogin=true` —— 会话绑在**另一台**
+      设备上，本地再点多少次都不会发分，只能去网页重新登录后重新导入；
+    * `device_bind_state=unbound` / `needs_bind=true` —— 只差一次绑定，绑定后
+      就会恢复，不该让用户重登。
+
+    字段缺失时不猜：读不到就返回空串，让签到按「上游还没发」处理。
+    """
+    if not isinstance(info, dict):
+        return ''
+    device = info.get('trusted_device')
+    if not isinstance(device, dict):
+        return ''
+    state = str(device.get('device_bind_state') or '').strip()
+    needs = False
+    if device.get('needs_relogin') is True or state == 'suspicious':
+        needs = True
+    elif state == 'unbound' or device.get('needs_bind') is True:
+        needs = False
+    else:
+        needs = device.get('trusted') is False
+    if not needs:
+        return ''
+    detail = '、'.join(str(part) for part in (state, device.get('reason'))
+                       if part)
+    suffix = f'（上游 {detail}）' if detail else ''
+    return '会话已不被上游信任，需在网页端重新登录后重新导入凭据' + suffix
 
 
 # ── 模型目录 ────────────────────────────────────────────────
@@ -1071,30 +1133,165 @@ def bill_is_today(bill: dict, now: float | None = None,
     return False
 
 
-def daily_reward(items: list[dict], now: float | None = None) -> int:
-    """当天正向积分之和（只算 `points > 0` 的条目）。
+DAILY_BIZ_TYPE = 'daily_grant'
 
-    今天已有到账时只算今天；今天为 0 且在凌晨宽限窗口内时，退回前一天的
-    发放。两者不叠加，避免把跨日的两笔都算成「今天」。
+#: 判定「本次触发的发放」的时间窗（秒）。流水 `created_at` 落在
+#: [本次调用开始 - 该窗, 现在] 内即视为「这一笔是本次拿到的」。
+#: 参考实现用 90 秒；这里放宽到 120 秒，容得下「领取 + 查账单」的往返。
+CLAIMED_WINDOW_SECONDS = 120
+
+
+def bill_biz_type(bill: dict) -> str:
+    """账单的业务类型（`biz_type`，兼容驼峰）。"""
+    return str(bill.get('biz_type') or bill.get('bizType') or '').strip()
+
+
+def bill_grant_time(bill: dict) -> float:
+    """账单的「发放时刻」：优先 `grant_at`，没有再退回 `created_at`。
+
+    每日积分固定挂在 `grant_at=当天 00:00` 上；`created_at` 是真正入账时刻，
+    懒触发时可能是下午 17:21（真机 2026-12-02）。判定「哪一天的发放」用
+    `grant_at` 更稳，缺字段的老账单才退回 `created_at`。
+    """
+    return (parse_bill_time(bill.get('grant_at') or bill.get('grantAt'))
+            or parse_bill_time(bill.get('created_at') or bill.get('createdAt')))
+
+
+def bill_day(bill: dict) -> date | None:
+    stamp = bill_grant_time(bill)
+    if stamp <= 0:
+        return None
+    return datetime.fromtimestamp(stamp, tz=_BEIJING).date()
+
+
+def bill_created_at(bill: dict) -> float:
+    """账单的入账时刻（`created_at`）。"""
+    return parse_bill_time(bill.get('created_at') or bill.get('createdAt'))
+
+
+def daily_grant_on(items: list[dict], day: date,
+                   now: float | None = None) -> dict | None:
+    """某一天的每日发放账单：取点数最大的一条（同日可能既有正常发放又有补发）。"""
+    best: dict | None = None
+    for item in daily_grants(items, now):
+        if bill_day(item) != day:
+            continue
+        if best is None or _point(item.get('points')) > _point(best.get('points')):
+            best = item
+    return best
+
+
+def _has_biz_type(items: list[dict]) -> bool:
+    return any(bill_biz_type(item) for item in items if isinstance(item, dict))
+
+
+def daily_grants(items: list[dict], now: float | None = None, *,
+                 include_expired: bool = False) -> list[dict]:
+    """挑出「每日签到发放」的正向账单。
+
+    只认 `biz_type=daily_grant`：登录奖励 / 新人礼包（`reward_grant`）不是签到，
+    补签（`daily_makeup:*`）不是当天发放，都不能算进来。个别老接口 / 旧测试数据
+    完全没有 `biz_type` 时，退回「所有正向条目」，保持旧口径。
+
+    `include_expired=False` 会丢掉已经过期的发放（当天到账的不会过期）；统计
+    连签时传 True，否则 7 天前的记录一到期，连签会被误判从 7 天开始。
+    """
+    current = time.time() if now is None else float(now)
+    strict = _has_biz_type(items)
+    out: list[dict] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if _point(item.get('points')) <= 0:
+            continue
+        if strict and bill_biz_type(item) != DAILY_BIZ_TYPE:
+            continue
+        if not include_expired:
+            expire_at = parse_bill_time(
+                item.get('expire_at') or item.get('expireAt'))
+            if 0 < expire_at <= current:
+                continue
+        out.append(item)
+    return out
+
+
+def reward_day(items: list[dict], now: float | None = None) -> date | None:
+    """`daily_reward` 实际统计到的是哪一天：今天优先，宽限窗口内退回昨天。
+
+    用来区分「今天真的到账」和「凌晨宽限里看到的昨天发放」——后者不能写成
+    今天的已签状态，否则当天后续的签到会被误跳过。
+    """
+    current = beijing_now(now)
+    today = current.date()
+    prev = today - timedelta(days=1)
+    grace = (current.hour * 60 + current.minute) < 90
+    seen_today = False
+    seen_prev = False
+    for item in daily_grants(items, now):
+        day = bill_day(item)
+        if day == today:
+            seen_today = True
+        elif grace and day == prev:
+            seen_prev = True
+    if seen_today:
+        return today
+    if seen_prev:
+        return prev
+    return None
+
+
+def daily_reward(items: list[dict], now: float | None = None) -> int:
+    """当天「每日签到」发放的积分之和。
+
+    只算 `biz_type=daily_grant` 的正向条目；今天已有到账时只算今天，今天为 0
+    且在凌晨宽限窗口内时退回前一天的发放。两者不叠加，避免把跨日的两笔都算成
+    「今天」。
     """
     current = beijing_now(now)
     today = current.date()
     grace = (current.hour * 60 + current.minute) < 90
     today_sum = 0
     grace_sum = 0
-    for item in items:
-        points = _point(item.get('points'))
-        if points <= 0:
+    for item in daily_grants(items, now):
+        day = bill_day(item)
+        if day is None:
             continue
-        stamp = parse_bill_time(item.get('created_at') or item.get('createdAt'))
-        if stamp <= 0:
-            continue
-        day = datetime.fromtimestamp(stamp, tz=_BEIJING).date()
         if day == today:
-            today_sum += points
+            today_sum += _point(item.get('points'))
         elif grace and day == (current - timedelta(days=1)).date():
-            grace_sum += points
+            grace_sum += _point(item.get('points'))
     return today_sum or grace_sum
+
+
+def streak_days(items: list[dict], now: float | None = None,
+                grace_minutes: int = 90) -> int:
+    """连续签到天数（从今天或宽限窗口内的前一天往回数）。
+
+    用 `daily_grant` 的 `grant_at` 归档，同一天多笔只算一天。今天还没有到账
+    但在 01:30 宽限窗口内时从昨天算起；没有可识别的发放记录返回 0。
+    """
+    current = beijing_now(now)
+    today = current.date()
+    days: set[date] = set()
+    for item in daily_grants(items, now, include_expired=True):
+        day = bill_day(item)
+        if day is not None:
+            days.add(day)
+    if not days:
+        return 0
+    anchor = today
+    if anchor not in days:
+        prev = today - timedelta(days=1)
+        if (current.hour * 60 + current.minute) < grace_minutes and prev in days:
+            anchor = prev
+        else:
+            return 0
+    count = 0
+    day = anchor
+    while day in days:
+        count += 1
+        day -= timedelta(days=1)
+    return count
 
 
 def expire_packs(items: list[dict], *, remaining: object = None,

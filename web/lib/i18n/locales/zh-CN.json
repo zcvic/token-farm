@@ -2417,6 +2417,7 @@
     "creditsCheckin": "签到奖池",
     "creditsCheckinToday": "今日签到",
     "creditsCheckinShort": "签到 {n}",
+    "creditsCheckinStreak": "连签 {n} 天",
     "creditsExpiry": "积分到期",
     "creditsExpireAt": "到期 {date}",
     "creditsPack": "权益包",

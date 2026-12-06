@@ -2666,6 +2666,7 @@
     "creditsCheckin": "簽到獎池",
     "creditsCheckinToday": "今日簽到",
     "creditsCheckinShort": "簽到 {n}",
+    "creditsCheckinStreak": "連簽 {n} 天",
     "creditsExpiry": "積分到期",
     "creditsExpireAt": "到期 {date}",
     "creditsPack": "權益包",
