@@ -5,7 +5,8 @@
 #         python server/platforms/qoder/tools/vendor_qoder.py --source /path/to/qoder2api-hub
 #         python server/platforms/qoder/tools/vendor_qoder.py --check
 #
-# 本地对上游只保留两处逻辑补丁：账号权重、明文导出（落点见 _vendor/README.md）。
+# 本地对上游只保留三处逻辑补丁：账号权重、明文导出、embedded.py 的
+# SYSTEM_PROMPT = None（落点见 _vendor/README.md）。
 # 重新 vendor 后必须重新应用，server/tests/test_qoder_vendor.py 守着它们。
 # 来源 / 锚点 / 测试见 docs/reference/refs.json 的 `sources.qoder`。
 
@@ -142,6 +143,34 @@
 #   · 1.10.5 排队与限流收尾：RateLimited 不再落到通用 502 —— 返回 429 + Retry-After
 #     + 可读原因；排队「fast」模式改为立即 503 + Retry-After 让客户端自己重试，
 #     不再在 200 流里塞错误块。记录仍写 usage / error 表，模型与状态码不变。
+#   · 活动资格只按上游明确证据推断（1.10.6，issue #179）：
+#       - `achievementCompleted` 非 bool（缺失 / null）时保留 None，不再 `bool(...)`
+#         折成 False —— 缺证据 ≠ 新人任务未完成；
+#       - `campaign_needs_achievement(c)` 是唯一判定入口：CLAIMED / CLAIMABLE 一律
+#         不算门槛；有 `unavailable_reason` 时只认 ACHIEVEMENT_NOT_COMPLETED；没有
+#         原因时才看 `claim_status == ACHIEVEMENT_NOT_COMPLETED` 或「有
+#         required_achievement_key 且 achievement_completed 显式为 False」；
+#       - 聚合行把「活动没出现在该账号列表」拆成 not_listed（查询成功但上游未展示）
+#         与 query_failed（查询失败），都不再说「无资格(不在定向)」；
+#       - 全部账号都没有任务时 `fetch_tasks_view` 回 `msg`，区分「查询失败」「部分
+#         账号查询失败」「都没有上游返回的活动」，并附桌面端登录指引
+#         （CAMPAIGN_DESKTOP_LOGIN_HINT：网页注册 ≠ 激活桌面端新人权益）。
+#     协议含义：`showCampaign=false` / 列表为空**不是**资格判定，只能陈述为「上游
+#     本次未展示」；国际版若同时 machine_headers=omitted，只提示 UMID 组件缺失，
+#     不再反推「不在定向 / IP 被风控」。
+#   · 区域与主机选择（本轮随 1.10.6 复核，本仓副本早于参考仓已有且更严）：
+#       REALM_CONFIGS 决定 openapi / gateway / website / domain（cn =
+#       openapi.qoder.com.cn + gateway.qoder.com.cn；intl = openapi.qoder.sh +
+#       api3.qoder.sh，api2/api1 为官方故障切换）；openapi_candidates 给出候选
+#       顺序（QD_<REALM>_OPENAPI → cfg.openapi → intl 的 center.qoder.sh →
+#       openapi.<domain> → website），调用方只在**连接失败或 404/405/410** 时换
+#       下一个基址，业务 4xx（401/403/429）不换 —— 那说明地址对、只是这次被拒。
+#       VPC 专属实例直接短路成单一专属域，绝不把企业凭据先送公网。
+#       detect_realm_from_domain 由域名反推区域（qoder.sh / qoder.com → intl，
+#       qoder.com.cn → cn），老凭证没有 realm 字段时靠它，未知区域收敛到 cn。
+#       国际版 /sash/api/v1/me/daily-check-in/* 实测 404：签到能力改为运行时探测
+#       （404/405/410 记 mark_openapi_missing，TTL 6h 后允许重探），返回
+#       unavailable=True + http=404 而不是抛异常；403 单独归「出口/WAF 拦截」。
 
 # 有意偏离
 #   · 面板 / 看板（dashboard.html、i18n/、qoder_admin.py 的 UI 路由、赞助入口、
@@ -169,3 +198,35 @@
 #     浏览器面板仍只能读元数据；落点在该分支，另增一行 import hmac。
 #   · embedded.py：上游 1.9.13 移除了 DEFAULT_SYSTEM_PROMPT 常量，初始化处改为
 #     proxy.SYSTEM_PROMPT = None（与上游默认一致，默认行为不变）。
+
+# 2026-12-06 同步（qoder f915fc9f..1b83bac0）
+#   · 已取 `27a3ca4a821` 活动资格三态：只把 qoder_accounts.py / qoder_tasks.py 两个
+#     文件的差异并进现有副本（`git merge-file` 三方合并，基线与新版都取自上游），
+#     不是整目录 re-vendor —— 因为本仓副本相对该基线只有**导入改写 + 账号权重**
+#     两处差异，而全量 re-vendor 会连带覆盖 26 个未改动文件、冲掉
+#     qoder_proxy.py 的明文导出补丁，风险与收益不成比例。
+#     落点：qoder_accounts.py 新增 CAMPAIGN_DESKTOP_LOGIN_HINT /
+#     campaign_needs_achievement，achievement_completed 改为「非 bool 即 None」，
+#     签到结论改用 campaign_needs_achievement；qoder_tasks.py 的 gated /
+#     _campaign_state_cn / aggregate_campaign_rows（新增 diagnostics、
+#     not_listed / query_failed）/ fetch_tasks_view 的 msg 同步。
+#     三方合并后账号权重补丁仍在（test_qoder_vendor 19 项原样通过）。
+#     `_vendor/__init__.py` 与 README 的 commit 推进到 27a3ca4a821（VERSION 仍是
+#     1.10.5：该提交没有改 VERSION，1.10.6 是下一条发版提交）。
+#   · 新增回归（server/tests/test_qoder_vendor.py）：CampaignEligibilityTest（缺字段
+#     ≠ 未完成 / 明确原因 / 可领已领 / 其它原因优先）、CampaignAggregateTest
+#     （not_listed 与 query_failed 分列，不再出现「无资格」）、RealmOpenapiHostTest
+#     （cn → openapi.qoder.com.cn、intl → openapi.qoder.sh、域名反推 realm、未知
+#     realm 收敛 cn、intl 旧签到端点 404 返回 unavailable 而非抛错）——
+#     后一组补的是本仓「零覆盖」的缺口，参考仓 COD-84/COD-85 的等价回归。
+
+# 未同步评估（qoder，2026-12-06，checked f915fc9f..1b83bac0）
+#   · `1b83bac0dee` chore(release) 1.10.6：只改 CHANGELOG 与 qoder_proxy.py 的
+#     VERSION 常量。VERSION 在本仓只用于自更新检查与 UA 串，而 embedded.py 不跑
+#     自更新，改它没有任何行为差异；版本线由本仓自己的发版记录管理，不跟。
+#   · 同批的 dashboard.html / i18n / docs/accounts.md / docs/troubleshooting.md /
+#     _diag_campaign.py / _test_*.py：面板 UI、文档与诊断脚本，按约定不移植
+#     （_diag_campaign.py 与 _test_qoder.py 也不在 vendor 清单里）。
+#   · 参考仓 COD-84/COD-85 的「业务端点按凭证 realm 选 openapi 主机」：本仓副本
+#     早已覆盖且更强（候选回退 / VPC 短路 / 404 能力缓存），本轮只补测试，见上。
+

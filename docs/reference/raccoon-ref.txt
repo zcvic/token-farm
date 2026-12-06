@@ -331,6 +331,46 @@
 #     Copilot provider（小浣熊是自有协议），不适用。
 #   · `c67fb471f9` / `3cfa09d4fa`：web 渠道图标与文档口径，产品面不同，不适用。
 
+# 未同步评估（coding2api，2026-12-06，checked 7c683caf..25bde875）
+#   · `25bde87511e` COD-85「本仓缺 intl 签到回归测试」：参考仓用 respx 断言
+#     intl 凭证的 campaigns / claim 打到 openapi.qoder.sh、cn 打到
+#     openapi.qoder.com.cn、区域缺失/未知回落。本仓**取了它要钉的行为**，但按本地
+#     形态重写（不引入 respx，改用 unittest.mock 拦 qoder_accounts.http_json），
+#     落在 server/tests/test_qoder_vendor.py 的 RealmOpenapiHostTest。理由：本仓
+#     Qoder 适配层是内置网关 + vendor 副本，主机选择在 qoder_accounts 里，不在
+#     coding2api 的 src/provider/qoder/。
+#   · `bc14adf67e1` COD-84「业务端点按凭证 realm 选 openapi 主机」：本仓副本早已
+#     覆盖且更强（openapi_candidates 候选回退、VPC 专属域短路、
+#     404/405/410 能力缓存 + mark_openapi_missing TTL 6h、detect_realm_from_domain
+#     反推区域），无需移植代码；缺的只是测试，随上一条补齐。协议事实记在
+#     qoder-ref.txt 的「区域与主机选择」。
+#   · `95f176b607a` COD-92 `anthropic/<channel>/<model>` 合成模型列表：本仓
+#     Anthropic 模型发现走**同一路径按 anthropic-version 头分流**
+#     （server/routers/gateway.py 的 /v1/models，注释写明不能再注册第二个
+#     /v1/models —— FastAPI 先注册者赢），且本仓模型名带区域维度
+#     （qodercn/ / qodercom/），合成 id 只带平台会丢区域语义。新增独立路由属于
+#     新功能而非修复，不取。
+#   · `cbd7584a53` COD-91 登录限流新增跨 IP 用户名维度：本仓 server/security.py
+#     已有跨 IP 的按用户名计数（_user_fail，5 次 / 600s），且刻意只拦「自己也失败
+#     过的来源 IP」以防匿名者远程锁定管理员（test_auth_bypass.py 守着），另有参考仓
+#     没有的全局跨 IP 限速。参考仓口径是 20 次 / 600s 且无条件拦，直接照搬会把
+#     本地明确保护住的属性放开，属安全取舍变更，不取。
+#   · `74e089dc3ae` COD-89 日志按渠道/账号筛选：本仓 request_logs 已有
+#     platform / channel / account / account_expected 四列与 /api/logs 的
+#     platform+account 过滤，前端筛选区也已存在。差异只在参考仓为两列建了索引，
+#     本仓明细表只有 idx_logs_ts —— 加索引会拖慢每条日志写入，留作候选。
+#   · `5cd6265512b` COD-88 Vite `vite:preloadError` 自动 reload：本仓前端是
+#     Next.js，没有 Vite 事件；已有 app/error.tsx 错误边界覆盖同类场景。
+#   · `16e1dba3438` COD-87 发布镜像多架构 / `dd716ab53d2` COD-86 发布自动带
+#     CHANGELOG：本仓 .github/workflows/release.yml 已做 amd64+arm64 与
+#     「从 CHANGELOG 抽段落 → gh release create --notes-file」；参考仓的
+#     publish.yml 在本仓不存在。
+#   · `e67e737a471` / `c3fb3b9c2f4` / `3898fee1c1d`（ProviderIcon / Layout 的
+#     React+Vite 组件与用例）、`413c43b3465`（SECURITY.md 的 doctor 命令）、
+#     `aa21dcd1ccc`（注释里的渠道数）、`66c0cdda268`（NOTICE 失效链接溯源）：
+#     参考仓自身的前端/文档/政策文件，本仓无对应物或已有等价载体
+#     （溯源在 refs.json + 本目录各 *-ref.txt）。
+
 # 候选（记录理由，留待后续）
 #   · **v2→v1 默认顺序**（pi-provider-xhx 0.4.0）：它实测 v2 对非官方客户端有风控闸门
 #     （429 / 200108）、v1 没有，于是整条链路改走 v1 非流式再合成流。本仓不翻默认：

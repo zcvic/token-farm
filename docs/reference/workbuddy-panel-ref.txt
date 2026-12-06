@@ -633,3 +633,60 @@
 #     noteBalanceAuthFailure / authHeal 退避表，本仓没有 balance_401.go、authHealAt
 #     与该路径，无法直接套用。
 #   · `9585d08698` docs(readme) 裸模型名固定走 cn 域：纯文档，自动跳过。
+
+# ── 2026-12-06 同步（misakano 855365a1..7dc9491c） ─────────────
+#   · 已取 `903d109044` pattern 引用 NUL 码位按「编不过」丢弃（issue #333）：客户端
+#     工具 schema 里的 `^[^\x{0000}]*$` / `^[^\x00]*$` / `^[^\u0000]*$` 译完能编译，
+#     正好落在 #276「译完编不过就丢」的另一侧，于是原样出站，上游回 400 code=11133
+#     整包拒收（请求级、不罚号）。落点 upstream/internal/upstream/schema_normalize.go：
+#     新增 nulPattern（\x{0+} / \x00 / \u0{4} / \u{0+}）与裸 NUL 字节判据，与 #276
+#     同口径丢掉这条 pattern；回归 payload_test.go
+#     TestNormalizeToolPatternsDropsNulCodePoint（4 个丢弃形态 + 2 个必须保留的对照）。
+#   · 已取 `bc595ff073` 删掉账号设备头注入器：2026-10-28 5.9.3 真机 40 个出站头逐一
+#     比对 + app.asar 反编译双重确认，客户端在任何路径都不发 X-Machine-ID /
+#     X-Session-ID（asar 里 X-Machine-ID 命中 0 次，X-Session-ID 只作为常量表条目
+#     存在、从不出现在出站头；设备标识在 /v2/report 的 body 里）。落点
+#     upstream/internal/upstream/headers.go：删 deriveAccountStableID /
+#     injectAccountStableHeaders 与 CommonHeaders 调用点；删 machine_session_id_test.go；
+#     新增 client_identity_test.go TestNoAccountStableDeviceHeaders，钉住四条出站头族
+#     （common / chat / billing / refresh）一条都不许带。
+#     本地偏离：Python 面板直连腾讯那条路（server/services/realm.py
+#     device_fingerprint_headers → realm.headers / tencent._hdr，扫码登录 / 签到 /
+#     积分 / 注册 / trial / 探测）**仍发**这两个头。那是 upstream
+#     (ithtelab/workbuddy-manager) 的口径（`7d20b98b92f` 引入，该仓 HEAD 3f47e8d2bf
+#     仍在发），本轮 upstream 源无新提交、按「不越过参考源自造改动」不动。于是本仓
+#     现状是「Go 网关不发、面板直连发」，是否统一要面板侧独立验证：面板那几个调用面
+#     是 web 语义的 billing/注册流，不在 misakano 那份桌面端抓包里。
+#   · 已取 `4a14e2d33a` 的补签硬地板半边：官方成长中心 canMakeup 的下界是
+#     max(月初, launch_date, 2026-06-17)。本地早已有 launch_date + makeup_dates
+#     判据（upstream/internal/upstream/growth_bonus.go HeatmapBrokenDates），本轮补上
+#     2026-06-17 常量；同提交的其它三块见下「未同步评估」。
+
+# 未同步评估（misakano，2026-12-06，checked 855365a1..7dc9491c）
+#   · `4a14e2d33a` 剩余两块：
+#       - 「到站领奖成功后也开一次盲盒」未取。本地早已把开盒限定在 idle
+#         （travelOpenBoxes 只在 idle 分支调用；traveling 开盒会覆盖未领取的旅行
+#         记录这一点本地注释已写明），缺的是「领奖成功 = 回到 idle，可再开一轮」。
+#         取它要把 travelClaim 改成返回 bool 并改本地 travel_test 的两条断言口径，
+#         收益是一次额外的盲盒（经济收益，非正确性），本轮记录不取。
+#       - 活动码自动发现（panel campaignDiscoverCode + upstream/campaign.go）：本仓
+#         没有 internal/panel，也没有 upstream/campaign.go，活动任务走 Python 面板
+#         另一套流程，没有落点。
+#   · `465a64c960` / `df9917a165b` / `281f3907486` / `7dc9491cfb`：autobot 维护机器人
+#     （.github/autobot*、scripts/autobot.py 的流式探活预算/重试与 issue 材料），本仓
+#     没有该机器人，不适用。
+#   · `0dfa41e5cc5` / `a15023252b` / `3bf66f0bb5`：Go 内嵌面板 UI（日志页 CSV 导出、
+#     日志页合并、域名积分），面板 UI 能力按约定不移植。
+#   · `ab954e6245` 代理首轮探测先于周期探测：本仓 cmd/server/main.go 没有参考仓
+#     「Run 把节点置 checking 与 CheckAll 并发」的结构（代理池在 Python 侧是另一套），
+#     不适用。
+#   · `874c25c809` / `bdfb799fa4` 裸名域偏好 `models.bare_realm` 三档（issue #320）：
+#     新增 internal/server/realmroute.go + config 字段 + 两域目录容量快照，让裸模型名
+#     在 cn/global 之间择优。本仓 internal/server/resolve_model.go 只做 `cn:` / `global:`
+#     前缀剥离，选号虽有 realm 过滤，但没有「裸名按目录已知 + 可接号数择优」这一层，
+#     且依赖 global_models 目录快照与 internal/livecfg 热加载（本仓均无）。属选号行为
+#     变更（改变流量在两域间的分布），需单独灰度，本轮不取。
+#   · `b329a014a9` + `585185cd1b`：参考仓先加入 tiff→png 转码层再自行 revert（实测本侧
+#     上游不拒收 tiff/svg），净剩 `hint.go` 一条 svg 11133 的格式提示文案。本地没有
+#     转码层也不需要，纯文案不取。
+

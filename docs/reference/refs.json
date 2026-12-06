@@ -23,8 +23,8 @@
       "ref": "docs/reference/workbuddy-panel-ref.txt",
       "repo": "https://github.com/misakano7545/workbuddy2api-panel",
       "branch": "main",
-      "anchor": "fbe2a357ea70843218bad81b25e164356979c7fc",
-      "checked": "855365a11c88cd0d8be07ea707d2be48af533de9",
+      "anchor": "bc595ff073e6ee0d0e3595278781c9df06b6092d",
+      "checked": "7dc9491cfbddd1e3e3c8cfbfadad7bebf2e5c70a",
       "adapter": "upstream",
       "tests": [
         "server/tests/test_docs_packaging.py"
@@ -42,7 +42,7 @@
       "repo": "https://github.com/shuishuipingan/trae2api-hub",
       "branch": "main",
       "anchor": "f7b75787680c7aded6b277aee05ddfc7fbac4ba8",
-      "checked": "f7b75787680c7aded6b277aee05ddfc7fbac4ba8",
+      "checked": "99315a68ff22b593c1dfc4d8fd4508eb0c1ebc03",
       "adapter": "server/platforms/trae",
       "tests": [
         "server/tests/test_platform_trae_adapter.py",
@@ -63,8 +63,8 @@
       "ref": "docs/reference/qoder-ref.txt",
       "repo": "https://github.com/shuishuipingan/qoder2api-hub",
       "branch": "main",
-      "anchor": "f915fc9fa82a82215c393b1f50decfb8b1caf043",
-      "checked": "f915fc9fa82a82215c393b1f50decfb8b1caf043",
+      "anchor": "27a3ca4a82109317ca182dabd8669bc2a22cac01",
+      "checked": "1b83bac0dee188e7404067491f330d7d375b9da7",
       "adapter": "server/platforms/qoder",
       "tests": [
         "server/tests/test_platform_qoder_adapter.py",
@@ -121,7 +121,7 @@
       "repo": "https://github.com/Kilo-Org/kilocode",
       "branch": "main",
       "anchor": "bfdec5496922452222223c01b4cc6c89305b0279",
-      "checked": "e3367fab90f70bffce231688c47b033e52f4fbcf",
+      "checked": "3865681e8c84c2b985ebcfb0edbd7e4600a64428",
       "adapter": "server/platforms/kilo",
       "tests": [
         "server/tests/test_platform_kilo_adapter.py"
@@ -135,7 +135,7 @@
       "repo": "https://github.com/xingluoyuankong/loomy2api",
       "branch": "main",
       "anchor": "04ee2e20712c29d9e01da15fb43fe2e99b1a7277",
-      "checked": "04ee2e20712c29d9e01da15fb43fe2e99b1a7277",
+      "checked": "82b07f107ddea62d6bbb72e9485c73f90513a047",
       "adapter": "server/platforms/loomy",
       "tests": [
         "server/tests/test_platform_loomy_adapter.py"
@@ -241,7 +241,7 @@
       "repo": "https://github.com/RobbsLuo/Coding2API",
       "branch": "main",
       "anchor": "de712f4f8d8cda725e24956142439dab572f6ad6",
-      "checked": "7c683caf276801b4f542e92832fc891e20644795",
+      "checked": "25bde87511ec0ec790511d6863921d34781f3448",
       "adapter": "server/platforms/raccoon",
       "tests": [
         "server/tests/test_platform_raccoon_adapter.py"

@@ -93,6 +93,22 @@
 #   · `9d2c774fb3` release v7.8.43 与其余 changeset / JetBrains 修复：发版与 IDE
 #     插件运行时，不移植。
 
+# 未同步评估（2026-12-06，checked e3367fab..3865681e）
+#   · `136168ccc5` 及随后 15 条 UTS-only 收尾（fd005d5d67 / 64aa9ff5d0 /
+#     5bceef7b34 / 335de20287 / a70d91675e / b4934c6e75 / 4421f86325 /
+#     f643445780 / f5f5902b68 / 282cf82349 / cfdc402cf8 / b4c0109e97 /
+#     2b205dde4f / 0b27e107e3 / b8dc14ae16）：把官方 CLI 的受管账户整体切到
+#     UTS 作用域令牌，删掉 managed-account seam、legacy device-auth / cloud token /
+#     Provider/Gateway 客户端路径与 legacyAccount 迁移，并把 profile、generate_image、
+#     模型目录与 auto-routing 全部改成 UTS 取址。与本仓的关系同 2026-12-04 的
+#     `3b5519efae`：本仓只用 device-auth 换来的 API key 直连 `api.kilo.ai` /
+#     `ai-gateway`，不实现 UTS 受管账户、没有 legacy 凭据要退休，且这批改动是
+#     CLI 内部账户模型重构（删文件为主），不改变上游协议形状。不跟。
+#   · `de0898fad3` / `13c0268f26` / `15ee0ba1b8` / `287c4b2773` / `4046da2472`：
+#     GitHub Actions 的 workflow 表达式 env 传递、STS App token、仓库变量读取与
+#     失效工作流清理，CI 面，不适用。
+#   · `3865681e8c`：上述 UTS-only 分支的合并提交，无独立内容。
+
 # 实测记录（2026-11）
 #   · GET  https://ai-gateway.kilo.ai/api/v1/models      → 200（OpenRouter schema）
 #   · GET  https://api.kilo.ai/api/profile（无效 token） → 401

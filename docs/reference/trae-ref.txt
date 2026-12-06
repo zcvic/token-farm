@@ -90,3 +90,20 @@
 #     part，gateway.normalize_chat_images() 也已归一 `input_image` 与 Anthropic
 #     的 `source` 形态。
 #   · 版本号与 CHANGELOG 部分：参考仓自己的发布提交。
+
+# 未同步评估（trae，2026-12-06，checked f7b75787..99315a68）
+#   · 实时模型目录 `8b5da3d9024` / `c4d8c28aebd` / `8366f9819ef`：参考仓新增
+#     GET /api/remote/v1/models?functions=chat_v3,builder_v3,builder 拉官方实时目录
+#     （失败回落快照），并隐藏不可调用模型、隔离按账号的目录诊断。该接口只服务它
+#     自己的看板与 /v1/models 展示；本地目录是静态 catalog.py（2026-12-03 快照 +
+#     倍率），没有运行期探测需求，可见性由平台配置控制。协议事实记录在此：将来要接，
+#     最小落点是 constants.py 加 PATH_REMOTE_MODELS、client.py 加 async
+#     fetch_remote_models()（host 轮转在 404/405 继续——本地 _request_hosts 对 ≥400
+#     一律抛，要单独放行），本轮没有使用方，不取。
+#   · 签到徽章 / 确认态 `b062c08b5d1` / `093ec0864a0` / `e53e972a2fb`：改的是参考仓
+#     看板的签到 UI 与它的上游缓存口径，本地签到在 Python 面板另一套，不适用。
+#   · `a48efad4bbb` / `aa811dd78dd`：CI 夹具时钟与 OAuth state 随机性，测试稳定性，
+#     不适用。
+#   · `41dd126bbb3` / `90cf36a8a79` / `f681738b71a` 合并提交、`99315a68ff2` 发版提交：
+#     本仓版本线独立，不跟。
+

@@ -40,9 +40,10 @@
 #   · 业务码级失效：HTTP 200 + code=100002（desc 含「登录已失效」）视为
 #     login_expired，但**不清 session**，交给下一次真实请求 / 手工刷新 →
 #     client.login_expired + adapter.py。
-#   · 流式与超时语义：SSE 里扫 usage、断流时按协议收尾、首块超时换号。本地按
-#     token-farm 的通道实现（raw_stream 原样透传 + 本地扫 usage），不移植它的
-#     failover 状态机（选号 / 重试在 adapter）。
+#   · 流式与超时语义：SSE 里扫 usage、断流时按协议收尾。本地按 token-farm 的通道
+#     实现（raw_stream 原样透传 + 本地扫 usage），没有「首块超时换号」——本地开流
+#     用 httpx 的 connect + idle 两段超时（默认 120s idle），首块等满 idle 预算；
+#     参考仓 2026-12-06 加过 20s 首字节探测又自行回退（见文末未同步评估）。
 #   · 微信开放平台「网站应用」扫码：build_auth_url / fetch_login_qr（从授权页 HTML
 #     抠 uuid）/ poll_login（长轮询 l/qrconnect，errno 408/404/405/403/402）/
 #     qr_image_url / parse_callback；bind/auth → bind/skip 换 session，bind=0 表示
@@ -90,7 +91,9 @@
 #     config.http_client 决定。连接复用交给 httpx 的连接池，不另建一套。
 #   · 429 退避（2026-11-26 线上回仓）：参考仓把 429 当模型级繁忙，首次退避 8s、
 #     第二次直接停、不再换号。本仓库的冷却按账号且默认 0，也没有模型级冷却
-#     存储，因此不移植；429 仍按账号冷却设置处理，未开启时换下一个号。
+#     存储，因此不移植。本地实际行为：cooldown_429 开启（>0）时冻结命中号并换
+#     下一个；**未开启时直接抛 429 给客户端**（不换号）——换号只在 401/403/404/406
+#     与冷却成功时发生。
 #   · usage.py 的用量台账与积分倍率记账：token-farm 有自己的 request_logs /
 #     usage_daily。
 #   · Dockerfile / docker-compose / 启动停止脚本 / 自更新 / CI：发布链由本仓库管理。
@@ -103,3 +106,30 @@
 #     SSE）。
 #   · 微信 qrconnect 取码 / 长轮询与参考仓一致（uuid 能从授权页 HTML 的 fordevtool
 #     变量里取到，408 = 等待扫码）。
+
+# 未同步评估（loomy，2026-12-06，checked 04ee2e20..82b07f10）
+#   · `daf802e8e07` 首字节探测 20s failover（先加）与 `82b07f107dd` 两段式开流
+#     （其中前者的 20s 首块探测被自行回退）。最终形态：响应头用短时限
+#     （stream_first_chunk_timeout，默认 20s）等，头不到 = 池化连接已死 → 换号；
+#     头一到，首块改用稳态 stream_idle_timeout（120s）耐心等——32K prompt 的首字在
+#     好账号上也常 >30s，20s 探测会把慢 prefill 砍成 502（参考仓自己实测后撤回）；
+#     直通式流式路（chat / Anthropic）发头后每 15s 一条 `: ping` 注释保活。
+#     本地不取的理由：
+#       - 这套针对参考仓手写的 httpc 连接池（池化连接 60s keepalive 可能被中间设备
+#         静默丢弃）。本地走 httpx 复用池，keepalive_expiry 默认 5s，窗口小得多；
+#         且 httpx 不能按 phase 改 socket 超时，只能 asyncio.wait_for 包 send 或拆
+#         client/池，属于连接层重构（与「httpc.py 不引入」同一条偏离）。
+#       - 本地轮换只认 PlatformError 的 401/403/404/406（429/5xx 仅在冷却开启时），
+#         连接级异常直接抛 502、不换号；要接需把「开流失败」单独分类成可换号错误，
+#         是行为变更且缺 32K 慢 prefill 的真实病例，本轮不取。
+#       - `: ping` 心跳需要平台层在首块到达前发注释帧；本仓 SSE 侧
+#         （server/platforms/sse.py、wbforward）已能识别并透传注释帧，本地 idle
+#         预算由面板可调（默认 60s），优先级低于上面的 failover，留作候选。
+#   · 同提交的「Responses 真流式」：本地 responses 路由本来就逐帧流式
+#     （server/routers/responses.py），参考仓改的是它自己 server.py 的聚合→流式，
+#     没有落点。
+#   · `_estimate_tokens` 估算校准：本地 anthropic.py 的 count_tokens 是**刻意高估**
+#     （宁可多算防超限），参考仓校的是它自己的用量记账，口径不同，不取。
+#   · tests/test_httpc_pool.py / test_true_stream.py / support.py：参考仓连接池与
+#     server.py 的用例，本仓没有对应实现，不适用。
+
