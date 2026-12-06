@@ -114,3 +114,37 @@ func TestRPCUAForRealmShape(t *testing.T) {
 		t.Errorf("userAgent(global) = %q want %q", got, want)
 	}
 }
+
+// TestNoAccountStableDeviceHeaders 客户端从不发 X-Machine-ID / X-Session-ID（2026-10-28
+// 5.9.3 真机 40 个出站头逐一比对 + app.asar 反编译双重确认，见 CommonHeaders 注释）：
+// 四条出站头族一条都不许带。设备标识在 /v2/report 的 body 里（本仓没有 desktop.go，
+// 活跃上报不带设备标识），不是头。
+//
+// 为什么单独钉这条：上游 ithtelab/workbuddy-manager#514 报的是「某个域忘了注入」，
+// 并建议把注入补进 BillingHeaders——照着补就是给全路径发客户端从不发的头。旧实现
+// 按 uid 派生两个 36 hex 塞进 CommonHeaders（chat/refresh 全覆盖），misakano
+// bc595ff073 已整体删除；谁再往任一头族补回来，这里立刻红。
+func TestNoAccountStableDeviceHeaders(t *testing.T) {
+	c := New()
+	acct := &auth.Auth{AccessToken: "at", UID: "u1"}
+	builders := []struct {
+		name string
+		set  func(*http.Request)
+	}{
+		{"CommonHeaders", func(r *http.Request) { c.CommonHeaders(r, acct) }},
+		{"ChatHeaders", func(r *http.Request) { c.ChatHeaders(r, acct, "", ChatMeta{}) }},
+		{"BillingHeaders", func(r *http.Request) { c.BillingHeaders(r, acct) }},
+		{"RefreshHeaders", func(r *http.Request) { c.RefreshHeaders(r, acct) }},
+	}
+	for _, b := range builders {
+		t.Run(b.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "https://www.workbuddy.cn/v2/report", nil)
+			b.set(req)
+			for _, h := range []string{"X-Machine-ID", "X-Session-ID"} {
+				if got := req.Header.Get(h); got != "" {
+					t.Errorf("%s 发出了客户端从不发的 %s=%q", b.name, h, got)
+				}
+			}
+		})
+	}
+}
