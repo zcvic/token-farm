@@ -282,6 +282,9 @@ def _campaign_task_row(account, camp, summary):
               "id": c["campaign_id"],
               "action_type": c.get("action_type", ""),
               "claim_status": c.get("claim_status", ""),
+              "required_achievement_key": c.get("required_achievement_key", ""),
+              "achievement_completed": c.get("achievement_completed"),
+              "unavailable_reason": c.get("unavailable_reason", ""),
               # #25：行里必须带上奖励类型 —— 否则下游「Credits 类」判定永远看到
               # 空串，会把券类活动也算进每日签到行（券类另有独立行）。
               "benefit_kind": str((c.get("benefit") or {}).get("kind") or ""),
@@ -345,10 +348,8 @@ def _campaign_task_row(account, camp, summary):
     claimable = [c for c in daily_items
                  if c["claim_status"] == "CLAIMABLE" and _is_claimable_now(c)]
     claimed = [c for c in daily_items if c["claim_status"] == "CLAIMED"]
-    # 成就门控活动（如 CN 新人「奶茶免单卡」需先完成 sites_first_use）：
-    # 服务端状态 ACHIEVEMENT_NOT_COMPLETED —— 显示成就要求，不能直接领取
-    gated = [c for c in daily_items
-             if c["claim_status"] == "ACHIEVEMENT_NOT_COMPLETED"]
+    # 只按上游明确的成就门槛提示，缺字段不等于新人任务未完成。
+    gated = [c for c in daily_items if qoder_accounts.campaign_needs_achievement(c)]
     if claimable:
         amount = sum(c["benefit_amount"] or 0 for c in claimable)
         keys = "、".join(c["title"] for c in claimable)
@@ -395,25 +396,16 @@ def _campaign_task_row(account, camp, summary):
             "reward_credit": sum(c["benefit_amount"] or 0 for c in gated),
             "reward_energy": 0,
         }
-    desc = ("当前账号暂无可参与的官方活动（每日 100 为定向下发：常见原因——账号未在"
-            "活动定向内、虚拟机环境、试用资格已用尽/冻结；详见 docs/accounts.md「官方活动规则」）")
     if camp.get("show_campaign"):
-        desc = "活动进行中，当前账号暂无可领取项"
+        desc = "活动进行中，当前账号暂无可领取项。"
     else:
-        # issue: 国际版签不到到时**必须给出原因**，否则只看到「没有活动」。
-        # 服务端以 showCampaign=false 隐藏列表，最常见的两块：机器身份 / 定向。
-        _mh = str(camp.get("machine_headers") or "")
-        _id = str(camp.get("identity") or "derived")
-        if _mh == "omitted":
-            desc = ("活动列表被上游隐藏（showCampaign=false）：当前**没有可用的原生"
-                    "机器身份**（identity=%s，机器头=omitted）。国际版需要官方桌面端"
-                    "同款设备身份，请安装 UMID 组件后重试："
-                    "`python _install_umid.py --platform linux`（或挂载 umid/ 目录），"
-                    "见 docs/accounts.md。" % _id)
-        else:
-            desc = ("活动列表被上游隐藏（showCampaign=false，identity=%s）：账号可能不在"
-                    "活动定向内，或当前出口 IP 被风控。详见 docs/accounts.md「官方活动规则」。"
-                    % _id)
+        desc = "上游未展示活动（showCampaign=false），仅凭此状态无法判断账号资格。"
+        # 只展示已知限制，不能用身份缺失反推出上游为何没展示活动。
+        if account.realm == "intl" and camp.get("machine_headers") == "omitted":
+            desc += ("本次未发送原生机器身份（identity=%s，machine_headers=omitted）；"
+                     "国际版请检查 UMID 组件（可运行 python _install_umid.py，Docker 可检查组件挂载）。"
+                     % (camp.get("identity") or "unknown"))
+    desc += qoder_accounts.CAMPAIGN_DESKTOP_LOGIN_HINT
     return {
         "task_code": "daily_checkin",
         "name": "每日签到（每日领取 Credits）",
@@ -465,10 +457,10 @@ def _extra_campaign_rows(account, camp):
         elif status_raw == "CLAIMABLE":
             row_status = "completed"
             desc = "可领取：%s —— 点「一键签到」自动领取" % reward_text
-        elif reason == "REDEMPTION_CODE_OUT_OF_STOCK" or status_raw == "NOT_ELIGIBLE"                 and not need:
+        elif reason == "REDEMPTION_CODE_OUT_OF_STOCK":
             row_status = "not_accepted"
             desc = ("今日名额已发完（每日 10:00 刷新，次日再来）：%s" % reward_text)
-        elif reason == "ACHIEVEMENT_NOT_COMPLETED"                 or c.get("achievement_completed") is False:
+        elif qoder_accounts.campaign_needs_achievement(c):
             row_status = "not_accepted"
             desc = "需先在官方桌面端完成新人任务（成就 %s）后可领：%s" % (
                 need or "?", reward_text)
@@ -542,10 +534,10 @@ def campaign_link(c):
     return str((c or {}).get("detail_url") or "").strip()
 
 
-def _campaign_state_cn(status, reason, achievement_ok):
-    """把活动状态归一成中文分类（与官方前端状态机一致）。"""
-    st = str(status or "").upper()
-    rs = str(reason or "").upper()
+def _campaign_state_cn(c):
+    """把活动状态归一成面板分类。"""
+    st = str(c.get("claim_status") or "").upper()
+    rs = str(c.get("unavailable_reason") or "").upper()
     if st == "CLAIMABLE":
         return "claimable"
     if st == "CLAIMED":
@@ -556,25 +548,24 @@ def _campaign_state_cn(status, reason, achievement_ok):
         return "inactive"
     if rs == "RISK_BLOCKED":
         return "risk_blocked"
-    if rs == "ACHIEVEMENT_NOT_COMPLETED" or achievement_ok is False:
+    if qoder_accounts.campaign_needs_achievement(c):
         return "task_required"
     return "ineligible"
 
 
-def aggregate_campaign_rows(accounts, gap=0.0):
+def aggregate_campaign_rows(accounts, gap=0.0, *, diagnostics=None):
     """uid=all：把全部账号的活动**按活动聚合成行**，并给出每账号资格明细。
 
-    现场反馈：只显示"某个账号"的活动会让人以为没资格的活动不存在；这里对每个
-    活动列出哪几个账号可领/已领/名额发完/需先完成任务/**无资格（不在定向内）**，
-    批量领取时仍然只对"服务端判定可领"的账号发起（逐个账号独立判断，只有上游
-    真的返回 SAME_PERSON_ALREADY_CLAIMED 才退避）。
+    按账号区分可领、已领、名额发完和任务门槛；没返回活动与查询失败单列，
+    均不推断资格。批量领取仍然只对上游判定可领的活动发起。
 
     返回 (rows, codes)：rows 为任务行；codes 为各账号已领取的兑换码明细。
     """
-    merged = {}          # campaign_key -> {"c": 样例活动, "by": {状态: [账号名]}}
+    merged = {}          # campaign_key -> 样例活动、按状态分组、已返回的账号索引
     codes = []
+    checked = []
     total = len(accounts)
-    for acc in accounts:
+    for idx, acc in enumerate(accounts):
         try:
             st = acc.campaigns()
         except Exception:
@@ -585,28 +576,31 @@ def aggregate_campaign_rows(accounts, gap=0.0):
                               "realm": acc.realm, "campaign_id": cid,
                               "campaign": cid, "code": code,
                               "url": (acc.campaign_status or {}).get("campaign_url") or ""})
-        if not st.get("ok"):
+        ok = bool(st.get("ok"))
+        name = _acct_name(acc)
+        checked.append((name, ok))
+        if not ok:
             continue
         for c in st.get("campaigns") or []:
             key = c["campaign_key"] or c["campaign_id"]
-            slot = merged.setdefault(key, {"c": c, "by": {}})
-            state = _campaign_state_cn(c.get("claim_status"),
-                                       c.get("unavailable_reason"),
-                                       c.get("achievement_completed"))
-            slot["by"].setdefault(state, []).append(_acct_name(acc))
-    # 活动没出现在某账号列表里 = 该账号不在定向内（无资格）——如实标注
-    for key, slot in merged.items():
-        listed = [n for names in slot["by"].values() for n in names]
-        missing = [a for a in (_acct_name(x) for x in accounts) if a not in listed]
-        if missing:
-            slot["by"]["no_eligibility"] = missing
+            slot = merged.setdefault(key, {"c": c, "by": {}, "seen": set()})
+            if idx not in slot["seen"]:
+                slot["seen"].add(idx)
+                slot["by"].setdefault(_campaign_state_cn(c), []).append(name)
+    if diagnostics is not None:
+        diagnostics["queries_ok"] = sum(ok for _, ok in checked)
+    for slot in merged.values():
+        for idx, (name, ok) in enumerate(checked):
+            if idx not in slot["seen"]:
+                state = "not_listed" if ok else "query_failed"
+                slot["by"].setdefault(state, []).append(name)
 
     ORDER = ("claimable", "claimed", "out_of_stock", "task_required",
-             "risk_blocked", "inactive", "ineligible", "no_eligibility")
+             "risk_blocked", "inactive", "ineligible", "not_listed", "query_failed")
     LABEL = {"claimable": "可领", "claimed": "已领", "out_of_stock": "名额发完",
              "task_required": "需先完成任务", "risk_blocked": "风控拦截",
              "inactive": "活动已结束", "ineligible": "暂不可领",
-             "no_eligibility": "无资格(不在定向)"}
+             "not_listed": "上游未展示", "query_failed": "查询失败"}
     rows = []
     for key, slot in merged.items():
         c = slot["c"]
@@ -673,7 +667,8 @@ def fetch_tasks_view(pool, realm=None, uid=None):
     if not uid or uid == "all":
         # 全部账号：按"活动"聚合，逐个账号标注资格（可查看谁有资格/谁没有），
         # 批量领取仍由 run_batch_checkin 逐账号判断（只对服务端判定可领的账号发起）
-        tasks, codes = aggregate_campaign_rows(eligible)
+        diagnostics = {}
+        tasks, codes = aggregate_campaign_rows(eligible, diagnostics=diagnostics)
         energy = 0
         unknown_uids = []
         for a in eligible:
@@ -692,8 +687,19 @@ def fetch_tasks_view(pool, realm=None, uid=None):
         if unknown_uids:
             # 只在真的出现未知时追加（健康路径的载荷保持原样）
             summary["credits_unknown_accounts"] = unknown_uids
-        return {"tasks": tasks, "summary": summary, "account": None,
+        view = {"tasks": tasks, "summary": summary, "account": None,
                 "accounts": acct_list, "mode": "all"}
+        if not tasks:
+            queries_ok = diagnostics["queries_ok"]
+            if not queries_ok:
+                view["msg"] = "活动状态查询失败，请稍后重试或查看运行日志。"
+            else:
+                view["msg"] = ("查询成功的账号均未返回活动。" if queries_ok < len(eligible)
+                               else "这些账号当前都没有上游返回的活动。")
+                if queries_ok < len(eligible):
+                    view["msg"] += "部分账号查询失败。"
+                view["msg"] += qoder_accounts.CAMPAIGN_DESKTOP_LOGIN_HINT
+        return view
     acc = None
     if uid:
         target = pool.get(uid)

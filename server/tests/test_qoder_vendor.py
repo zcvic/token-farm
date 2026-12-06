@@ -187,6 +187,200 @@ class IdentityGuardTest(unittest.TestCase):
         self.assertEqual(twice, once)
 
 
+class CampaignEligibilityTest(unittest.TestCase):
+    """活动资格只按上游明确证据推断（1.10.6 起，issue #179）。
+
+    上游 `achievementCompleted` 缺失时，旧代码 `bool(...)` 会把它当成 False，
+    等于把「上游没给证据」误报成「新人任务未完成」；活动没出现在列表里也被
+    写成「无资格(不在定向)」。本组用例钉住两条口径：
+      · 缺字段 / 非 bool → None，不推断门槛；
+      · 未展示（查询成功但没列出）与查询失败分开陈述，都不说「无资格」。
+    """
+
+    def test_missing_achievement_field_is_not_a_prerequisite(self) -> None:
+        # 上游没给 achievementCompleted：不能推断「需先完成任务」
+        self.assertFalse(qoder_accounts.campaign_needs_achievement({
+            'claim_status': 'NOT_ELIGIBLE',
+            'required_achievement_key': 'sites_first_use',
+            'achievement_completed': None,
+            'unavailable_reason': '',
+        }))
+
+    def test_explicit_achievement_reason_is_a_prerequisite(self) -> None:
+        self.assertTrue(qoder_accounts.campaign_needs_achievement({
+            'claim_status': 'NOT_ELIGIBLE',
+            'achievement_completed': None,
+            'unavailable_reason': 'ACHIEVEMENT_NOT_COMPLETED',
+        }))
+        self.assertTrue(qoder_accounts.campaign_needs_achievement({
+            'claim_status': 'ACHIEVEMENT_NOT_COMPLETED',
+        }))
+        self.assertTrue(qoder_accounts.campaign_needs_achievement({
+            'claim_status': 'NOT_ELIGIBLE',
+            'required_achievement_key': 'sites_first_use',
+            'achievement_completed': False,
+        }))
+
+    def test_claimable_or_claimed_never_needs_achievement(self) -> None:
+        for status in ('CLAIMABLE', 'CLAIMED'):
+            with self.subTest(status=status):
+                self.assertFalse(qoder_accounts.campaign_needs_achievement({
+                    'claim_status': status,
+                    'achievement_completed': False,
+                    'unavailable_reason': 'ACHIEVEMENT_NOT_COMPLETED',
+                }))
+
+    def test_other_reason_wins_over_missing_evidence(self) -> None:
+        # 有明确原因但不是成就门槛 → 不是任务未完成
+        self.assertFalse(qoder_accounts.campaign_needs_achievement({
+            'claim_status': 'NOT_ELIGIBLE',
+            'achievement_completed': None,
+            'unavailable_reason': 'RISK_BLOCKED',
+        }))
+
+
+class CampaignAggregateTest(unittest.TestCase):
+    """聚合行：未展示 / 查询失败分开标注，不推断资格。"""
+
+    class _FakeAccount(object):
+        def __init__(self, uid, status, nickname=''):
+            self.uid = uid
+            self.nickname = nickname
+            self.realm = 'cn'
+            self.campaign_codes = {}
+            self.campaign_status = None
+            self._status = status
+
+        def campaigns(self, force=False):
+            return self._status
+
+    def test_not_listed_and_query_failed_are_separate(self) -> None:
+        from server.platforms.qoder._vendor import qoder_tasks
+
+        campaign = {
+            'campaign_id': 'act-1', 'campaign_key': 'act-1',
+            'action_type': 'CLAIM_BENEFIT',
+            'claim_status': 'CLAIMABLE',
+            'benefit': {'kind': 'CREDITS', 'amount': 100},
+            'achievement_completed': None,
+            'unavailable_reason': '',
+        }
+        accounts = [
+            self._FakeAccount('u-listed', {'ok': True, 'campaigns': [campaign]},
+                              'listed'),
+            self._FakeAccount('u-empty', {'ok': True, 'campaigns': []}, 'empty'),
+            self._FakeAccount('u-failed', {'ok': False}, 'failed'),
+        ]
+        diagnostics = {}
+        rows, _codes = qoder_tasks.aggregate_campaign_rows(
+            accounts, diagnostics=diagnostics)
+
+        self.assertEqual(diagnostics.get('queries_ok'), 2)
+        self.assertEqual(len(rows), 1)
+        desc = rows[0]['description']
+        self.assertIn('上游未展示 1/3：empty', desc)
+        self.assertIn('查询失败 1/3：failed', desc)
+        self.assertNotIn('无资格', desc)
+
+
+class RealmOpenapiHostTest(unittest.TestCase):
+    """业务端点按凭证 realm 选 openapi 主机（COD-84 / COD-85 的口径）。
+
+    本仓 vendor 的 `openapi_candidates` 比参考实现更严（env → cfg → 区域兜底 →
+    openapi.<domain> → website，VPC 直接短路），但此前没有任何用例钉住「intl
+    凭证不会打到国内主机」。这里 patch `http_json` 记录实际请求主机，离线断言。
+    """
+
+    def setUp(self) -> None:
+        self._env = {k: os.environ.get(k) for k in
+                     ('QD_NATIVE_IDENTITY', 'QD_MACHINE_IDENTITY_CACHE',
+                      'QD_MACHINE_IDENTITY_VOTE')}
+        os.environ['QD_NATIVE_IDENTITY'] = '0'
+        os.environ['QD_MACHINE_IDENTITY_CACHE'] = 'off'
+        os.environ['QD_MACHINE_IDENTITY_VOTE'] = '0'
+        self._missing = dict(qoder_accounts._OPENAPI_404)
+        qoder_accounts._OPENAPI_404.clear()
+        self._patchers = []
+
+    def tearDown(self) -> None:
+        for patcher in self._patchers:
+            patcher.stop()
+        qoder_accounts._OPENAPI_404.clear()
+        qoder_accounts._OPENAPI_404.update(self._missing)
+        for key, value in self._env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    def _account(self, realm: str, domain: str = '') -> object:
+        return qoder_accounts.Account({
+            'uid': 'u-1', 'realm': realm, 'domain': domain,
+            'accessToken': 'token', 'refreshToken': 'refresh',
+            'expiresAt': 4102444800,
+        })
+
+    def _patch_http(self, payload):
+        import unittest.mock as mock
+        seen = []
+
+        def fake(url, *args, **kwargs):
+            seen.append(url)
+            return payload
+
+        patcher = mock.patch.object(qoder_accounts, 'http_json', fake)
+        patcher.start()
+        self._patchers.append(patcher)
+        return seen
+
+    def test_cn_account_hits_cn_openapi(self) -> None:
+        seen = self._patch_http({'campaigns': [], 'showCampaign': True})
+        self._account('cn').campaigns(force=True)
+        self.assertTrue(seen)
+        self.assertTrue(all('openapi.qoder.com.cn' in u for u in seen), seen)
+
+    def test_intl_account_hits_intl_openapi(self) -> None:
+        seen = self._patch_http({'campaigns': [], 'showCampaign': True})
+        self._account('intl', 'qoder.com').campaigns(force=True)
+        self.assertTrue(seen)
+        self.assertTrue(all('openapi.qoder.sh' in u for u in seen), seen)
+
+    def test_realm_inferred_from_domain(self) -> None:
+        # 老凭证没有 realm 字段时按 domain 反推，不能默认落到国内
+        account = qoder_accounts.Account({
+            'uid': 'u-2', 'domain': 'qoder.sh',
+            'accessToken': 'token', 'refreshToken': 'refresh',
+            'expiresAt': 4102444800,
+        })
+        self.assertEqual(account.realm, 'intl')
+
+    def test_unknown_realm_falls_back_to_cn(self) -> None:
+        account = qoder_accounts.Account({
+            'uid': 'u-3', 'realm': 'unknown',
+            'accessToken': 'token', 'refreshToken': 'refresh',
+            'expiresAt': 4102444800,
+        })
+        self.assertEqual(account.realm, 'cn')
+        seen = self._patch_http({'campaigns': [], 'showCampaign': True})
+        account.campaigns(force=True)
+        self.assertTrue(all('openapi.qoder.com.cn' in u for u in seen), seen)
+
+    def test_intl_legacy_checkin_404_is_reported_not_raised(self) -> None:
+        import unittest.mock as mock
+        import urllib.error
+
+        def fake(url, *args, **kwargs):
+            raise urllib.error.HTTPError(url, 404, 'Not Found', {}, None)
+
+        patcher = mock.patch.object(qoder_accounts, 'http_json', fake)
+        patcher.start()
+        self._patchers.append(patcher)
+        ok, status = self._account('intl', 'qoder.com').checkin_status()
+        self.assertFalse(ok)
+        self.assertTrue(status.get('unavailable'))
+        self.assertEqual(status.get('http'), 404)
+
+
 class ExportPatchTest(unittest.TestCase):
     """上游 1.10.2 起 HTTP 导出默认拒发明文；本地只给 API Key 调用方放开。"""
 

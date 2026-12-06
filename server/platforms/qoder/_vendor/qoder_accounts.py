@@ -1278,6 +1278,25 @@ def campaign_label(c):
     return str(c.get("title_zh") or "").strip() or         str(c.get("campaign_key") or c.get("campaign_id") or "")
 
 
+CAMPAIGN_DESKTOP_LOGIN_HINT = (
+    "若仅在网页注册且从未登录，请用同一账号登录最新版 Qoder 官方桌面端，"
+    "确认新人权益与活动后再刷新；实际资格和积分以上游为准。"
+)
+
+
+def campaign_needs_achievement(c):
+    """Only infer a prerequisite from explicit upstream evidence."""
+    reason = str(c.get("unavailable_reason") or "").upper()
+    status = str(c.get("claim_status") or "").upper()
+    if status in ("CLAIMED", "CLAIMABLE"):
+        return False
+    if reason:
+        return reason == "ACHIEVEMENT_NOT_COMPLETED"
+    return (status == "ACHIEVEMENT_NOT_COMPLETED"
+            or (bool(str(c.get("required_achievement_key") or "").strip())
+                and c.get("achievement_completed") is False))
+
+
 # 活动领取失败码 -> 中文说明（与官方 growth-page/activity-iframe 前端一致）
 _CAMPAIGN_FAILURE_CN = {
     "REDEMPTION_CODE_OUT_OF_STOCK": "今日名额已发完（每日 10:00 刷新，次日再来）",
@@ -3175,6 +3194,7 @@ class Account(object):
                 button = button or str(zh.get("buttonText") or en.get("buttonText") or "")
                 if title_zh and desc_zh and detail:
                     break
+            achievement_completed = c.get("achievementCompleted")
             items.append({
                 "title_zh": title_zh,
                 "title_en": title_en,
@@ -3193,7 +3213,8 @@ class Account(object):
                 },
                 "required_achievement_key": str(
                     c.get("requiredAchievementKey") or ""),
-                "achievement_completed": bool(c.get("achievementCompleted")),
+                "achievement_completed": (achievement_completed
+                                          if isinstance(achievement_completed, bool) else None),
                 "unavailable_reason": str(c.get("unavailableReason") or ""),
                 "placements": placements if isinstance(placements, list) else [],
             })
@@ -3406,12 +3427,10 @@ class Account(object):
                 #   ACHIEVEMENT_NOT_COMPLETED=locked）
                 if reason == "REDEMPTION_CODE_OUT_OF_STOCK":
                     pending.append(c)
-                elif reason == "ACHIEVEMENT_NOT_COMPLETED":
+                elif campaign_needs_achievement(c):
                     locked.append(c)
                 elif reason in _CAMPAIGN_FAILURE_CN:
                     errors.append("%s: %s（%s）" % (cname, _CAMPAIGN_FAILURE_CN[reason], reason))
-                elif c.get("achievement_completed") is False:
-                    locked.append(c)
                 continue
             if c["action_type"] and c["action_type"] != "CLAIM_BENEFIT":
                 continue      # VIEW_DETAILS 类活动无需（也不能）领取
@@ -3485,7 +3504,7 @@ class Account(object):
                           for c in locked),
                 ", ".join(c["campaign_key"] or c["campaign_id"] for c in locked)))
         else:
-            msg = "当前账号暂无可领取的官方活动"
+            msg = "当前账号暂无可领取的官方活动。" + CAMPAIGN_DESKTOP_LOGIN_HINT
         # 有待补货/待完成任务的活动时，把它们附在结论里（一键签到日志要能看到）
         extra = ""
         if pending:
