@@ -35,6 +35,10 @@ const (
 	claimCompensationPath = "/billing/meter/claim-compensation"
 )
 
+// makeupLaunchFloor 官方成长中心活动起始日（AllTasksPage.canMakeup 的硬地板）：
+// 任何补签日期都不得早于这天，与 launch_date 取大（misakano 4a14e2d33a）。
+const makeupLaunchFloor = "2026-06-17"
+
 // GrowthMakeupCards 补签卡余额（streak 响应的 makeup_cards 段）。
 type GrowthMakeupCards struct {
 	Balance int `json:"balance"` // 可用补签卡数
@@ -173,6 +177,10 @@ func (c *Client) HeatmapBrokenDates(a *auth.Auth, launchDate string, makeupDates
 	start := monthStart
 	if launch > start {
 		start = launch // 字符串比较即日期比较（同为 2006-01-02 定长）
+	}
+	// 官方 canMakeup 的硬地板：launch_date 异常（偏晚/缺失已被上面挡掉）也不会往上限之外补。
+	if makeupLaunchFloor > start {
+		start = makeupLaunchFloor
 	}
 	var out []string
 	for _, cell := range resp.Cells {

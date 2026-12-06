@@ -301,6 +301,27 @@ func TestHeatmapBrokenDatesLaunchDateFloor(t *testing.T) {
 	}
 }
 
+// TestHeatmapBrokenDatesMakeupLaunchFloor 官方 canMakeup 硬地板 2026-06-17：
+// 当月 1 号早于地板时（今天是 2026-06 这种边界），地板之前的日子不算漏签。
+func TestHeatmapBrokenDatesMakeupLaunchFloor(t *testing.T) {
+	srv := heatmapServer(t, `{"code":0,"data":{"today":{"date":"2026-06-20"},"cells":[`+
+		`{"date":"2026-06-10","score":0},`+ // 硬地板前：不算
+		`{"date":"2026-06-16","score":0},`+ // 硬地板前一天：不算
+		`{"date":"2026-06-17","score":0},`+ // 硬地板当天：算
+		`{"date":"2026-06-19","score":0}`+ // 算
+		`]}}`)
+
+	c := &Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+	got, err := c.HeatmapBrokenDates(&auth.Auth{UID: "u1", AccessToken: "at"}, "2026-01-01", nil)
+	if err != nil {
+		t.Fatalf("HeatmapBrokenDates: %v", err)
+	}
+	want := []string{"2026-06-17", "2026-06-19"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("got=%v want %v（活动开始前的 0 分不补）", got, want)
+	}
+}
+
 // TestHeatmapBrokenDatesExcludesMadeUp 已补签日期即使 heatmap 仍显示 0 分也不再补。
 func TestHeatmapBrokenDatesExcludesMadeUp(t *testing.T) {
 	srv := heatmapServer(t, `{"code":0,"data":{"today":{"date":"2026-11-14"},"cells":[`+
