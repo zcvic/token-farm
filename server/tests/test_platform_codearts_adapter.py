@@ -600,6 +600,15 @@ class ChatProtocolTest(unittest.TestCase):
         self.assertEqual(len(chat_id), 32)
         int(chat_id, 16)
 
+    def test_chat_id_for_is_stable_per_conversation(self) -> None:
+        first = client.chat_id_for('messages:abc')
+        self.assertEqual(first, client.chat_id_for('messages:abc'))
+        self.assertEqual(len(first), 32)
+        int(first, 16)
+        self.assertNotEqual(first, client.chat_id_for('messages:def'))
+        # 没有会话键时才退回随机：两次调用必须不同。
+        self.assertNotEqual(client.chat_id_for(''), client.chat_id_for(''))
+
     def test_session_id_is_derived_from_chat_id(self) -> None:
         chat_id = 'b' * 32
         self.assertEqual(client.session_id_for(chat_id),
@@ -1046,6 +1055,77 @@ class CodeArtsAdapterTest(_DbCase):
         self.assertEqual(seen['payload']['model'], 'GLM-5.2')
         self.assertFalse(seen['benefit'])
         self.assertTrue(response.closed)
+
+    def test_same_conversation_reuses_upstream_chat_id(self) -> None:
+        self._seed()
+        seen: list[str] = []
+        _, opener = self._fake_stream(['data: {"text": "ok"}',
+                                       'data: {"text": "[DONE]"}'])
+
+        async def fake_open(cred, payload, **kwargs):
+            seen.append(kwargs['chat_id'])
+            return await opener()
+
+        async def fake_token(account, *, proxy=None, force=False):
+            return client.Credential('AK', 'SK', 'ST')
+
+        async def call(text: str) -> None:
+            with mock.patch.object(client, 'open_chat', new=fake_open), \
+                    mock.patch.object(self.adapter, '_token_for',
+                                      new=fake_token):
+                chat = await self.adapter.chat(
+                    'glm-5.2',
+                    {'messages': [{'role': 'user', 'content': text}],
+                     'stream': True})
+                [chunk async for chunk in chat.stream]
+                await chat.aclose()
+
+        async def run() -> None:
+            await call('same conversation')
+            await call('same conversation')
+            await call('another conversation')
+
+        asyncio.run(run())
+        # 同一段对话的两轮必须复用同一个 chat_id（= 同一个上游会话槽）；
+        # 换了对话才允许新开一个。
+        self.assertEqual(len(seen), 3)
+        self.assertEqual(seen[0], seen[1])
+        self.assertNotEqual(seen[0], seen[2])
+
+    def test_queue_limit_waits_and_retries_before_failing(self) -> None:
+        self._seed()
+        attempts: list[int] = []
+        _, opener = self._fake_stream(['data: {"text": "ok"}',
+                                       'data: {"text": "[DONE]"}'])
+
+        async def fake_open(cred, payload, **kwargs):
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise PlatformError(
+                    'TM.00001041 并发会话数已达上限(3个)，请关闭部分会话后重试。',
+                    status=429, code='upstream_error')
+            return await opener()
+
+        async def fake_token(account, *, proxy=None, force=False):
+            return client.Credential('AK', 'SK', 'ST')
+
+        async def run() -> None:
+            with mock.patch.object(client, 'open_chat', new=fake_open), \
+                    mock.patch.object(self.adapter, '_token_for',
+                                      new=fake_token), \
+                    mock.patch('server.platforms.codearts.adapter.'
+                               'QUEUE_RETRY_DELAY', 0):
+                chat = await self.adapter.chat(
+                    'glm-5.2',
+                    {'messages': [{'role': 'user', 'content': 'hi'}],
+                     'stream': True})
+                [chunk async for chunk in chat.stream]
+                await chat.aclose()
+
+        asyncio.run(run())
+        # 单账号排队已满时，先等一轮再重扫，而不是立刻回 429。
+        self.assertEqual(len(attempts), 2)
+        self.assertFalse(store.is_cooling(store.read_account('ca_1')))
 
     def test_benefit_model_sends_maas_type(self) -> None:
         self._seed()

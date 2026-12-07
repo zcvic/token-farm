@@ -118,7 +118,7 @@ __all__ = [
     'checkin_state',
     'fetch_credit_package', 'parse_credit_package',
     'build_chat_body', 'open_chat', 'iter_events', 'aggregate', 'checkin',
-    'canonical_model', 'session_id_for', 'new_chat_id',
+    'canonical_model', 'session_id_for', 'new_chat_id', 'chat_id_for',
 ]
 
 # ── 通用 ────────────────────────────────────────────────────
@@ -802,6 +802,23 @@ def canonical_model(model: str, known: dict[str, str] | None = None) -> str:
 def new_chat_id() -> str:
     """`chat_id` 必须是 32 位十六进制（UUID 去连字符），否则上游报参数错误。"""
     return uuid.uuid4().hex
+
+
+def chat_id_for(key: object) -> str:
+    """由**跨请求稳定**的会话键派生 `chat_id`（32 位 hex）。
+
+    上游按账号限 3 个并发会话槽，槽位释放有延迟（参考实现实测 >15s）。如果
+    每个请求都 `new_chat_id()`，同一段对话的每一轮都会新开一个会话，几轮就
+    占满槽位并开始返回 `TM.00001041`。因此同一会话必须复用同一个 `chat_id`。
+
+    没有会话键（例如单轮请求、body 里没有可用的会话标识）时才退回随机 ID：
+    这种请求本来就不需要跨轮复用，也不会在短时间内反复打同一个账号。
+    """
+    text = str(key or '').strip()
+    if not text:
+        return new_chat_id()
+    import hashlib
+    return hashlib.sha256(text.encode('utf-8', 'ignore')).hexdigest()[:32]
 
 
 def session_id_for(chat_id: str) -> str:

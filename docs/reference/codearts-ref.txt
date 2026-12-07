@@ -191,6 +191,18 @@
 #     InferHub.002002009 / not registered / 4004.200 / benefit not found /
 #     tm.000010051 / 无权调用该模型 → 400（模型或权限，不是账号故障）；
 #     InferHub.001001005 / request param is invalid → 400；其余 → 502。
+#   · 上游每账号只有 **3 个并发会话槽**（`TM.00001041 并发会话数已达上限`），
+#     槽位按 `Chat-Id` / `Session-Id` 归属，释放有延迟（参考实现实测 >15s）。
+#     所以 chat_id 必须**按会话稳定复用**：同一段对话的每一轮都用同一个
+#     32 hex，而不是每请求 `uuid4`。参考实现从 conversation_id / X-Session-Id
+#     / 首条 user 消息哈希派生；本仓用 `session_affinity.affinity_key` 的会话键
+#     哈希成 32 hex（`client.chat_id_for`）。每请求新开 chat_id 会让几轮对话
+#     就占满 3 个槽，表现为「串行请求也频繁 00001041」。
+#     → client.chat_id_for / adapter._chat_once
+#   · 所有候选账号都回排队已满时，先等一轮（`QUEUE_RETRY_DELAY`，有界
+#     `QUEUE_WAIT_ROUNDS`）再重扫，而不是立刻把 429 甩给客户端；有其它账号
+#     可换时仍然先换号。单账号并发上限保持 ≤2（`max_in_flight`，默认 2）。
+#     → adapter._chat_accounts / platforms/limiter.py
 #   · 平台级错误（2026-12-02）：
 #     · APIG 网关「接口不存在/未发布」（InferHub.APIG.0101.404）是平台抖动，
 #       与账号无关：换号重试，不冷却账号、不把模型标成不可用；

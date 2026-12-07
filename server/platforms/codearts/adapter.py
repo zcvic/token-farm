@@ -35,6 +35,13 @@ SETTING_MODELS_ATTEMPT = 'platforms.codearts.models_attempt'
 # 积分耗尽 / 每日额度用尽：等次日发放或充值，冻 10 分钟足够让批量任务改投。
 CREDITS_COOLDOWN_SECONDS = 600
 
+# 上游账号级并发会话槽只有 3 个，且槽位释放有延迟（参考实现实测 >15s）。
+# 所有候选账号都回 `TM.00001041` 时，先等一轮再重扫——比立刻把 429 甩给
+# 客户端更接近官方客户端的行为（官方会排队重试）。轮数是**有界**的，避免
+# 把请求无限期挂住。两轮 ≈ 16s。
+QUEUE_RETRY_DELAY = 8.0
+QUEUE_WAIT_ROUNDS = 2
+
 
 # ── 小工具 ──────────────────────────────────────────────────
 def _pick(raw: dict, *keys: str) -> str:
@@ -1002,7 +1009,11 @@ class CodeArtsAdapter(PlatformAdapter):
     async def _chat_accounts(self, model: str, body: dict) -> PlatformChat:
         wrapper_model = f'{self.model_prefix}{model}'
         runtime = runtime_settings.load(self.name)
-        affinity = affinity_key(body) if runtime['session_affinity'] else ''
+        # 会话键同时用于两件事：选号亲和，以及派生稳定的上游 chat_id。即使
+        # 面板关掉了「会话亲和」，chat_id 也必须按会话稳定复用——否则同一段
+        # 对话每一轮都会新开一个上游会话，几轮就占满 3 个并发会话槽。
+        chat_key = affinity_key(body)
+        affinity = chat_key if runtime['session_affinity'] else ''
         if affinity:
             self._affinity.set_ttl(runtime['session_affinity_ttl'])
 
@@ -1014,78 +1025,87 @@ class CodeArtsAdapter(PlatformAdapter):
                 status=503, code='no_account')
 
         last_error: PlatformError | None = None
-        for account in candidates[:runtime['max_accounts_try']]:
-            uid = str(account.get('uid') or '')
-            lease = None
-            release: Callable[[], None] = _noop
-            try:
-                proxy = self._proxy_for(account)
-                lease = await self._limiter.acquire(uid)
-                if lease is False:
-                    lease = None
-                    last_error = PlatformError(
-                        f'CodeArts 账号并发已满（单账号上限 '
-                        f'{self._limiter.limit()}）', status=429,
-                        code='account_busy')
-                    continue
-                release = _lease_releaser(self._limiter, lease)
+        # 先按候选账号轮换；所有候选都回排队已满时，等一轮再重扫（有界）。
+        for round_index in range(QUEUE_WAIT_ROUNDS + 1):
+            for account in candidates[:runtime['max_accounts_try']]:
+                uid = str(account.get('uid') or '')
+                lease = None
+                release: Callable[[], None] = _noop
                 try:
-                    result = await self._chat_once(
-                        account, model, body, wrapper_model,
-                        proxy=proxy, runtime=runtime, affinity=affinity)
+                    proxy = self._proxy_for(account)
+                    lease = await self._limiter.acquire(uid)
+                    if lease is False:
+                        lease = None
+                        last_error = PlatformError(
+                            f'CodeArts 账号并发已满（单账号上限 '
+                            f'{self._limiter.limit()}）', status=429,
+                            code='account_busy')
+                        continue
+                    release = _lease_releaser(self._limiter, lease)
+                    try:
+                        result = await self._chat_once(
+                            account, model, body, wrapper_model,
+                            proxy=proxy, runtime=runtime, chat_key=chat_key)
+                    except PlatformError as exc:
+                        if exc.status != 401:
+                            raise
+                        # STS 凭据失效：换一份再试一次（同一账号，不消耗选号次数）。
+                        self._drop_token(uid)
+                        result = await self._chat_once(
+                            account, model, body, wrapper_model,
+                            proxy=proxy, runtime=runtime, chat_key=chat_key,
+                            force_token=True)
                 except PlatformError as exc:
-                    if exc.status != 401:
-                        raise
-                    # STS 凭据失效：换一份再试一次（同一账号，不消耗选号次数）。
-                    self._drop_token(uid)
-                    result = await self._chat_once(
-                        account, model, body, wrapper_model,
-                        proxy=proxy, runtime=runtime, affinity=affinity,
-                        force_token=True)
-            except PlatformError as exc:
-                release()
-                last_error = exc
-                if affinity and (exc.status in (401, 403, 429)
-                                 or exc.status >= 500):
-                    self._affinity.unbind(affinity)
-                if C.is_waf_block(exc.message):
-                    # 显式 WAF 拦截是本次请求的终点：上游已明确拒绝，换号只会
-                    # 再被拦一次。直接返回上游失败，不轮转、不处罚账号。
-                    raise
-                if exc.status == 401:
-                    self._mark_expired(uid, exc.message)
-                    continue
-                if C.is_gateway_transient(exc.message):
-                    # APIG / WAF 平台抖动与账号无关；换号重试，但不冷却账号。
-                    continue
-                if self._cool_down(uid, exc):
-                    continue
-                if (exc.status in (403, 429)
-                        or C.is_queue_limit(exc.message)):
-                    # 403 = 该账号不能做这件事；429 / 队列已满 = 换个号即可。
-                    continue
-                raise
-            except BaseException:
-                release()
-                raise
-
-            self._last_used[uid] = time.time()
-            if affinity:
-                self._affinity.bind(affinity, uid)
-            if result.stream is None and result.raw_stream is None:
-                release()
-                return result
-            inner = result.closer
-
-            async def closer(inner=inner, release=release) -> None:
-                try:
-                    if inner is not None:
-                        await inner()
-                finally:
                     release()
+                    last_error = exc
+                    if affinity and (exc.status in (401, 403, 429)
+                                     or exc.status >= 500):
+                        self._affinity.unbind(affinity)
+                    if C.is_waf_block(exc.message):
+                        # 显式 WAF 拦截是本次请求的终点：上游已明确拒绝，换号只会
+                        # 再被拦一次。直接返回上游失败，不轮转、不处罚账号。
+                        raise
+                    if exc.status == 401:
+                        self._mark_expired(uid, exc.message)
+                        continue
+                    if C.is_gateway_transient(exc.message):
+                        # APIG / WAF 平台抖动与账号无关；换号重试，但不冷却账号。
+                        continue
+                    if self._cool_down(uid, exc):
+                        continue
+                    if (exc.status in (403, 429)
+                            or C.is_queue_limit(exc.message)):
+                        # 403 = 该账号不能做这件事；429 / 队列已满 = 换个号即可。
+                        continue
+                    raise
+                except BaseException:
+                    release()
+                    raise
 
-            result.closer = closer
-            return result
+                self._last_used[uid] = time.time()
+                if affinity:
+                    self._affinity.bind(affinity, uid)
+                if result.stream is None and result.raw_stream is None:
+                    release()
+                    return result
+                inner = result.closer
+
+                async def closer(inner=inner, release=release) -> None:
+                    try:
+                        if inner is not None:
+                            await inner()
+                    finally:
+                        release()
+
+                result.closer = closer
+                return result
+
+            if (round_index >= QUEUE_WAIT_ROUNDS
+                    or last_error is None
+                    or not C.is_queue_limit(last_error.message)):
+                break
+            # 会话槽释放有延迟：同一批账号立刻重扫只会再撞一次，先等一轮。
+            await asyncio.sleep(QUEUE_RETRY_DELAY)
 
         if affinity:
             self._affinity.unbind(affinity)
@@ -1102,13 +1122,14 @@ class CodeArtsAdapter(PlatformAdapter):
 
     async def _chat_once(self, account: dict, model: str, body: dict,
                          wrapper_model: str, *, proxy: str | None,
-                         runtime: dict, affinity: str = '',
+                         runtime: dict, chat_key: str = '',
                          force_token: bool = False) -> PlatformChat:
         uid = str(account.get('uid') or '')
         cred = await self._token_for(account, proxy=proxy, force=force_token)
         upstream = self.upstream_model(model)
         benefit = catalog.is_benefit(uid, upstream)
-        chat_id = client.new_chat_id()
+        # 同一会话复用同一个上游 chat_id（= 会话槽），见 client.chat_id_for。
+        chat_id = client.chat_id_for(chat_key)
         # 上游**永远**走流式（`/api/v2/chat/completions` 的 SSE 是唯一稳定
         # 出口）；客户端要非流式时在本地聚合，不要向上去要一份 JSON。
         want_stream = bool(body.get('stream'))
