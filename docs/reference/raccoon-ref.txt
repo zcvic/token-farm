@@ -151,12 +151,17 @@
 #     （登录奖励 / 新人礼包）没有 expire_at，不过期。`daily_points` 与发放总额的差值
 #     就是已消耗部分，按最早到期先扣（FIFO）后得到每个到期时刻真正还能花的金额。
 #     → client.expire_packs、adapter.credits 的 expires / next_expire_at
-#   · 每日积分入口（安装版 1.2.x）：
+#   · 每日积分入口（安装版 1.2.x）：**两个入口都要打，不是新旧替代关系**。
 #       POST /api/web/desktop/v1/login/points/grant
-#     响应 data.{granted,popup}。老版本没有该接口（400/404）时退回
-#     GET /api/web/office/v3/setting_info，服务端同样会发放，响应
-#     data.point_grant_popups / data.point_grant_toast 是提示。
-#     → client.claim_daily_grant（自动降级）
+#     响应 data.{granted,popup}。真机（2026-12-07 个人版 1.2.7）单独调它恒为
+#     {"granted":false,"popup":null}，**不发放**；紧接着
+#       GET /api/web/office/v3/setting_info
+#     立刻入账 300 分（bills created_at=调用时刻、grant_at=当天 00:00），响应
+#     data.point_grant_popups=[{source:"daily",points:300,expire_at:...}]。
+#     也就是说 setting_info 才是个人版真正的**懒发放入口**，grant 只是官方
+#     客户端的「本次是否发过」信号。已发过时 setting_info 连读三次都回
+#     popups=[]、available_points 不变，幂等，可以每次签到都读。
+#     → client.claim_daily_grant（先 grant，granted=false 时再读 setting_info）
 #   · 签到判定：先领取，再查 bills(type=income)；**只认 biz_type=daily_grant**
 #     且 points > 0 的条目（reward_grant 是登录奖励 / 新人礼包，daily_makeup:*
 #     是补签，都不是当天签到，不能算）。归属日优先 grant_at（每日积分固定为当天

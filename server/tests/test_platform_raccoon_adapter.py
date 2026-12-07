@@ -316,6 +316,71 @@ class RaccoonProtocolTest(unittest.TestCase):
         self.assertEqual(seen['headers']['X-Client-Version'],
                          C.CLIENT_VERSION)
 
+    def test_claim_daily_grant_still_reads_setting_info_when_granted_false(
+            self) -> None:
+        """个人版 grant 恒回 `granted=false`，真正的懒发放在 setting_info。
+
+        真机（2026-12-07）：单独调 grant 拿不到分，紧接着读 setting_info 立刻
+        入账 300 分并回 `point_grant_popups`。旧实现只在 grant 报错时才读
+        setting_info，正常路径永远碰不到发放入口，签到长期报「尚未发放」。
+        """
+        urls: list[str] = []
+
+        async def fake_request(method, url, **kwargs):
+            urls.append(url)
+            if url.endswith('/login/points/grant'):
+                return httpx.Response(200, json={
+                    'code': 0, 'data': {'granted': False, 'popup': None}})
+            return httpx.Response(200, json={
+                'code': 0,
+                'data': {'point_grant_popups': [
+                    {'source': 'daily', 'points': 300,
+                     'expire_at': '2026-12-13T23:59:59+08:00'}]},
+            })
+
+        with mock.patch.object(client, '_request', new=fake_request):
+            out = asyncio.run(client.claim_daily_grant(
+                {'uid': 'rc_1', 'deviceId': 'dev-1'}, 'tok'))
+        self.assertTrue(out['granted'])
+        self.assertEqual(out['source'], 'office/setting_info')
+        self.assertEqual(out['popups'][0]['points'], 300)
+        self.assertTrue(any(url.endswith('/office/v3/setting_info')
+                            for url in urls))
+
+    def test_setting_info_popup_ignores_non_daily_sources(self) -> None:
+        """月会员 / 新人礼包弹窗不是每日签到，不能算成今天已领。"""
+
+        async def fake_request(method, url, **kwargs):
+            if url.endswith('/login/points/grant'):
+                return httpx.Response(200, json={
+                    'code': 0, 'data': {'granted': False, 'popup': None}})
+            return httpx.Response(200, json={
+                'code': 0,
+                'data': {'point_grant_popups': [
+                    {'source': 'monthly', 'points': 10000},
+                    {'source': 'newUser', 'points': 3000}]},
+            })
+
+        with mock.patch.object(client, '_request', new=fake_request):
+            out = asyncio.run(client.claim_daily_grant({}, 'tok'))
+        self.assertFalse(out['granted'])
+        self.assertEqual(out['popups'], [])
+
+    def test_claim_daily_grant_keeps_desktop_when_both_empty(self) -> None:
+        """两边都没发分时保留 grant 的结论，不要谎报本次发放。"""
+
+        async def fake_request(method, url, **kwargs):
+            if url.endswith('/login/points/grant'):
+                return httpx.Response(200, json={
+                    'code': 0, 'data': {'granted': False, 'popup': None}})
+            return httpx.Response(200, json={
+                'code': 0, 'data': {'point_grant_popups': []}})
+
+        with mock.patch.object(client, '_request', new=fake_request):
+            out = asyncio.run(client.claim_daily_grant({}, 'tok'))
+        self.assertFalse(out['granted'])
+        self.assertEqual(out['source'], 'desktop/grant')
+
     def test_chat_carries_bound_device_headers(self) -> None:
         """模型调用必须声明设备：缺了就是「未绑定设备的陌生会话」，判风控。"""
         seen: list[dict] = []

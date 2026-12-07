@@ -969,13 +969,51 @@ async def claim_daily_grant(account: dict, token: str, *,
                             timeout: float = C.BALANCE_TIMEOUT) -> dict:
     """领取每日积分（桌面端）。
 
-    安装版 1.2.x 用 `POST /api/web/desktop/v1/login/points/grant`，响应
-    `data.{granted,popup}`；老版本 / 其它渠道没有这个接口时，退回读一次
-    `GET /api/web/office/v3/setting_info` 触发发放（响应
-    `data.point_grant_popups` / `data.point_grant_toast`）。
+    两个入口**都要试**，它们不是「新旧版本」的替代关系：
+
+      · `POST /api/web/desktop/v1/login/points/grant` —— 官方 1.2.x 客户端在
+        登录后调用，只在当天**第一次**真的发分时回 `granted=true`；
+      · `GET /api/web/office/v3/setting_info` —— 读一次设置就会触发服务端
+        **懒发放**，刚发的那笔在响应 `data.point_grant_popups` 里。
+
+    真机（2026-12-07，个人版 1.2.7）：单独调 grant 恒为
+    `{"granted":false,"popup":null}`，紧接着读 setting_info 立刻入账 300 分并
+    回 `point_grant_popups=[{"source":"daily","points":300}]`。旧实现只在 grant
+    报错时才退回 setting_info，正常路径永远碰不到真正的发放入口，签到因此长期
+    报「今日每日积分尚未发放（需当天登录小浣熊客户端）」。
 
     返回统一形状 `{ok, granted, popups, toast, source}`：`granted` 表示**本次
     调用**真的发了分（已发过是 false），`popups` 只作界面提示。
+    """
+    grant = await _grant_via_desktop(
+        account, token, proxy=proxy, timeout=timeout)
+    if grant is None:
+        # 接口不存在 / 参数不认（老版本差异）：只剩 setting_info 一条路。
+        return await _grant_via_setting_info(
+            account, token, proxy=proxy, timeout=timeout)
+    if grant['granted'] or grant['popups']:
+        return grant
+    # grant 没发分是个人版的常态，**不能**据此判定「今天已经领过」：
+    # setting_info 才是懒发放入口，必须再读一次。
+    try:
+        fallback = await _grant_via_setting_info(
+            account, token, proxy=proxy, timeout=timeout)
+    except PlatformError as exc:
+        # 鉴权 / 限流 / 上游故障说明账号本身有问题，如实上报；
+        # 其它错误不影响「grant 说没发分」这个结论，交给账单判定。
+        if exc.status >= 500 or exc.status in (401, 402, 403, 429):
+            raise
+        return grant
+    return fallback if fallback['granted'] else grant
+
+
+async def _grant_via_desktop(account: dict, token: str, *,
+                             proxy: str | None = None,
+                             timeout: float = C.BALANCE_TIMEOUT) -> dict | None:
+    """`POST /api/web/desktop/v1/login/points/grant`。
+
+    返回统一形状；接口不存在 / 参数不认时返回 `None`（交给 setting_info），
+    鉴权 / 限流 / 上游故障直接抛。
     """
     try:
         response = await _request(
@@ -988,11 +1026,10 @@ async def claim_daily_grant(account: dict, token: str, *,
     error = classify(response.status_code, payload, '领取小浣熊每日积分失败')
     if error is not None:
         # 鉴权 / 限流 / 上游故障必须如实上报；只有「接口不存在 / 参数不认」
-        # 这类老版本差异才值得退回 setting_info。
+        # 这类老版本差异才值得交给 setting_info。
         if error.status >= 500 or error.status in (401, 402, 403, 429):
             raise error
-        return await _grant_via_setting_info(
-            account, token, proxy=proxy, timeout=timeout)
+        return None
     body = payload if isinstance(payload, dict) else {}
     data = body.get('data') if isinstance(body.get('data'), dict) else {}
     popup = data.get('popup')
@@ -1015,7 +1052,12 @@ async def claim_daily_grant(account: dict, token: str, *,
 async def _grant_via_setting_info(account: dict, token: str, *,
                                   proxy: str | None = None,
                                   timeout: float = C.BALANCE_TIMEOUT) -> dict:
-    """旧版入口：读 `setting_info` 让服务端发放当天积分。"""
+    """读一次 `setting_info`，让服务端懒发放当天积分。
+
+    这是**个人版真正的发放入口**（不是老版本兜底）：刚发的分出现在
+    `data.point_grant_popups`，已发过则是空数组——实测连续读三次结果稳定，
+    不会重复发放，可以放心每次签到都读一次。
+    """
     try:
         response = await _request(
             'GET', C.OFFICE_BASE + C.SETTING_INFO_PATH, token=token,
@@ -1033,10 +1075,19 @@ async def _grant_via_setting_info(account: dict, token: str, *,
     popups = [item for item in popups if isinstance(item, dict)] \
         if isinstance(popups, list) else []
     toast = data.get('point_grant_toast')
+    # 弹窗来源不只有每日积分：`monthly` / `newUser` / `oldUser` 等也会出现在
+    # 这里（官方客户端的 `pointGrant.sources` 就是这一组）。只把 `daily`
+    # 当成「本次发的是每日积分」，否则月会员奖励到账时会被误记成签到。
+    daily = [item for item in popups
+             if str(item.get('source') or '').strip() == 'daily']
+    # 老版本 / 部分账号的弹窗不带 `source`：没有来源字段时按每日积分算，
+    # 保持旧口径（这些版本本来也只有每日积分会走这个入口）。
+    if not daily and popups and not any(item.get('source') for item in popups):
+        daily = popups
     return {
         'ok': True,
-        'granted': bool(popups or toast),
-        'popups': popups,
+        'granted': bool(daily or toast),
+        'popups': daily,
         'toast': toast,
         'source': 'office/setting_info',
     }

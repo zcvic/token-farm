@@ -2201,11 +2201,14 @@ API，协议事实来自其网页 / 桌面客户端共用的私有后端，核�
   没有 `expire_at`，不过期。`daily_points` 是会过期那一池的剩余数，与发放总额的差值就是已消耗
   部分；按最早到期先扣（FIFO）后得到每个到期时刻真正还能花的金额，写进
   `credits()` 的 `expires` / `next_expire_at`。
-- **每日积分入口**：安装版 1.2.x 用
-  `POST /api/web/desktop/v1/login/points/grant`（响应 `data.{granted,popup}`）；
-  老版本没有该接口时自动退回 `GET /api/web/office/v3/setting_info`（响应
-  `data.point_grant_popups` / `data.point_grant_toast` 是提示）。`checkin` 先
-  领取、再查 `bills(type=income)`，**只认 `biz_type=daily_grant`** 且
+- **每日积分入口**：**两个入口都要打，不是新旧替代**。安装版 1.2.x 的
+  `POST /api/web/desktop/v1/login/points/grant`（响应 `data.{granted,popup}`）
+  在个人版上恒回 `granted=false`、不发放；真正懒发放的是
+  `GET /api/web/office/v3/setting_info`（响应 `data.point_grant_popups` /
+  `data.point_grant_toast`）。真机 2026-12-07：单独调 grant 拿不到分，紧接着
+  读 setting_info 立刻入账 300 分；已发过时连读三次都是空数组且余额不变，幂等。
+  `checkin` 先打 grant、没发分再读 setting_info，然后查 `bills(type=income)`，
+  **只认 `biz_type=daily_grant`** 且
   `points > 0` 的条目：`reward_grant`（登录奖励 / 新人礼包）与
   `daily_makeup:*`（补签）都不是当天签到，不能算。归属日优先 `grant_at`
   （每日积分固定为当天 00:00），缺字段才退回 `created_at`。01:30 前（凌晨

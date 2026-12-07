@@ -480,7 +480,7 @@ class RaccoonAdapter(PlatformAdapter):
     async def _grant_and_bills(self, account: dict, access: str, *,
                                proxy: str | None,
                                timeout: float) -> tuple[dict, list[dict]]:
-        """领取一次每日积分，再读账单核对；账单延迟时短暂重查一次。"""
+        """触发一次每日积分发放，再读账单核对；账单延迟时短暂重查一次。"""
         grant = await client.claim_daily_grant(
             account, access, proxy=proxy, timeout=timeout)
         items = await client.bills(
@@ -523,11 +523,13 @@ class RaccoonAdapter(PlatformAdapter):
             return ''
 
     async def checkin(self, account_id: str) -> dict:
-        """每日积分：领取桌面端发放，再按账单核对今天的 `daily_grant`。
+        """每日积分：触发上游发放，再按账单核对今天的 `daily_grant`。
 
-        安装版客户端用 `POST /api/web/desktop/v1/login/points/grant` 领取；
-        老版本读 `GET /api/web/office/v3/setting_info` 触发（`client` 已做
-        降级）。领取后查 `bills(type=income)`，**只认 `biz_type=daily_grant`**
+        两个入口**都要打**（`client.claim_daily_grant` 已串好）：桌面端
+        `POST /api/web/desktop/v1/login/points/grant`，以及真正懒发放的
+        `GET /api/web/office/v3/setting_info`。个人版 grant 恒回
+        `granted=false`，只打 grant 永远拿不到分。领取后查
+        `bills(type=income)`，**只认 `biz_type=daily_grant`**
         的正向条目（登录奖励 `reward_grant`、补签 `daily_makeup:*` 都不算
         签到），按 `grant_at`（缺省 `created_at`）归到北京时间当天，01:30 前
         对前一天宽限。
@@ -576,7 +578,7 @@ class RaccoonAdapter(PlatformAdapter):
         #   ② 弹窗里带了积分（弹窗只在真发分时出现）；
         #   ③ 账单落账就在刚才这一两分钟内。
         # 只有「今天早些时候已经发过」（桌面端自己登录时发的那 300 分）才算
-        # `already` —— 上游没有领取接口时，签到本来就不负责发分，只负责核对。
+        # `already` —— 上游在当天第一次登录时就发好了分，签到只负责核对。
         popup_points = 0
         for popup in grant.get('popups') or []:
             if isinstance(popup, dict):
