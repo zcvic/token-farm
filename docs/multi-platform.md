@@ -1618,16 +1618,20 @@ Trae 事件 → OpenAI chunk：
   实际比例会偏离配置值。
 - **失败切换**：一次请求最多尝试 3 个成员（含首选）。切换的条件是「换一个成员
   可能成功」：401/402/403/404/408/409/425/429 与 ≥500，以及虽然常是 4xx、但
-  换成员有意义的错误码（`unsupported_model` / `model_not_found` / `quota_exceeded`
-  / `login_expired` / `no_account` 等）。请求本身的问题（`invalid_request` /
-  上下文超长 / 不支持的参数以及其他 4xx）原样抛出——换个平台也一样会失败，
-  只会把真实原因换成笼统的「全部失败」。流式一旦产出首帧就不再切换。失败过的
-  成员进入短冷却（15 秒起、按连续失败次数指数退避、封顶 10 分钟；429 优先采用
-  上游的 `retry_after`；402 额度耗尽从 120 秒起，短退避只会白撞），冷却期内不再
-  参与选路。**全部成员都失败时按失败原因决定状态码**：全 429 → 429
-  `combo_rate_limited`（带 `Retry-After`），全 402 → 402 `combo_quota_exhausted`，
-  全 404 / 全是「模型不认识」（含 Loomy / DuMate 的 400 `unsupported_model`）→
-  404 `combo_model_not_found`（配置问题，重试不会好），其余才是 503
+  换成员有意义的错误码（`unsupported_model` / `model_not_found` /
+  `model_unavailable` / `quota_exceeded` / `login_expired` / `no_account` 等）。
+  请求本身的问题（`invalid_request` / 上下文超长 / 不支持的参数以及其他 4xx）
+  原样抛出——换个平台也一样会失败，只会把真实原因换成笼统的「全部失败」。
+  成员把错误**返回**成非 2xx 的 `PlatformChat`（WorkBuddy 反代与直连一样原样
+  透传上游错误体）时同样按失败处理：可切换的照常冷却并换成员，请求级错误则把
+  上游错误体原样交给客户端（`gateway_hint` 不会丢）。流式一旦产出首帧就不再
+  切换。失败过的成员进入短冷却（15 秒起、按连续失败次数指数退避、封顶 10
+  分钟；429 优先采用上游的 `retry_after`；402 额度耗尽从 120 秒起，短退避只会
+  白撞），冷却期内不再参与选路。**全部成员都失败时按失败原因决定状态码**：
+  全 429 → 429 `combo_rate_limited`（带 `Retry-After`），全 402 → 402
+  `combo_quota_exhausted`，全 404 / 全是「模型不认识」（含 Loomy / DuMate 的
+  400 `unsupported_model` 与上游新版的 400 `model_unavailable`）→ 404
+  `combo_model_not_found`（配置问题，重试不会好），其余才是 503
   `combo_all_failed`。一律回 503 会让客户端把「额度用完了」当成「网关抽风」而
   立即重试。**全 401/403 仍然回 503**：那是成员侧的账号坏了，不是调用方的密钥
   无效，对客户端说 403 会让人去改一个没写错的 token。`error.type` 与状态码
@@ -1725,6 +1729,12 @@ WorkBuddy 在网关里的形态与平台适配器不同：它没有自己的账�
 3. **记账只做一次**。鉴权（密钥 / IP / 版本 / 白名单 / 限流）在 `_authorize` 做，
    记账在 `_platform_chat` 做；成员适配器**不记账、不鉴权**。否则一次请求会出现
    两条日志、配额窗口被双倍消耗。
+
+上游 4xx/5xx 在成员路径上**不抛异常**：状态码、错误体与 `Retry-After` 原样
+放进 `PlatformChat` 返回，与直连的透传语义一致。组合层据 `status >= 400` 判定
+成员失败——可切换的换成员并把 `Retry-After` 带进冷却，请求级的错误体原样交给
+客户端。这一条必须成立：若错误被当成成功返回，组合会清冷却、写粘性绑定，于是
+单账号平台被限流后会一直命中同一个成员，永远不会切换。
 
 另外两处细节：
 
@@ -2379,6 +2389,14 @@ token 的寿命上游不回，无法当判据。
 
 - `chat_id` 必须 32 位 hex；`Session-Id` = `sha256("codearts-session:"+chatID)`
   取前 32 hex。
+- **`chat_id` 按会话稳定复用**：上游每账号只有 3 个并发会话槽，槽位释放有
+  延迟（实测 >15s）。每请求新开 `chat_id` 会让同一段对话的每一轮都占一个槽，
+  几轮后串行请求也开始报 `TM.00001041`。适配器用会话键（`affinity_key`，
+  来自 `prompt_cache_key` / 会话 id / 首条 user 消息）哈希成 32 hex
+  （`client.chat_id_for`），同一对话跨轮复用；没有会话键时才随机。
+- **排队已满时先等再重扫**：所有候选账号都回 `TM.00001041` 时，按
+  `QUEUE_RETRY_DELAY` / `QUEUE_WAIT_ROUNDS` 有界等待后重试，而不是立刻 429；
+  有其它账号可换时仍然先换号。单账号在途上限保持 ≤2（`max_in_flight`，默认 2）。
 - **上游永远走流式**：客户端要非流式时在适配器本地聚合（`client.aggregate`），
   不向上游要 JSON。
 - SSE 逐行 `data:` JSON（也兼容 `event:` + `data:`、裸 JSON 行）。
