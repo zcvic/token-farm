@@ -18,6 +18,7 @@ import asyncio
 import importlib
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -28,7 +29,7 @@ from server import config, db  # noqa: E402
 from server.platforms.base import PlatformChat, PlatformError  # noqa: E402
 from server.platforms.combo import adapter as combo_adapter  # noqa: E402
 from server.routers import platforms as platforms_router  # noqa: E402
-from server.services import combo, metrics  # noqa: E402
+from server.services import combo, metrics, session_affinity  # noqa: E402
 
 # 包 __init__ 把 `adapter` 这个名字导出成了实例（同名遮蔽子模块），
 # 打补丁要拿到**模块**本身，所以按完整路径取一次。
@@ -220,6 +221,86 @@ class ComboChatTest(unittest.TestCase):
         self.assertEqual(p1.calls, ['m1'])
         self.assertEqual(p2.calls, ['m2'])
         self.assertEqual(outcome.model, 'p2/m2')
+
+    def test_switches_when_member_returns_error_status(self) -> None:
+        """成员**返回** 429（而不是抛异常）也必须切换。
+
+        WorkBuddy 反代把上游 4xx/5xx 原样包进 `PlatformChat(status=...)`。
+        组合原先只看 `outcome.model`，于是 429 被当成成功：清冷却、写绑定、
+        把错误直接回给客户端，永远不会换到其它成员。单账号平台被限流后
+        「一直打同一个平台」就是这么来的。
+        """
+        p1 = _FakeAdapter(PlatformChat(
+            status=429,
+            payload={'error': {'message': '限流', 'code': 'rate_limit_exceeded'}},
+            retry_after=120))
+        p2 = _FakeAdapter(PlatformChat(payload={'ok': True}))
+        outcome = self._run({'p1': p1, 'p2': p2})
+        self.assertEqual(p1.calls, ['m1'])
+        self.assertEqual(p2.calls, ['m2'], '返回 429 的成员必须被跳过')
+        self.assertEqual(outcome.model, 'p2/m2')
+        # 失败成员进入冷却，且优先采用成员带回的 Retry-After。
+        until, streak = combo_adapter._cooldowns[('fast', 'p1/m1')]
+        self.assertEqual(streak, 1)
+        self.assertGreater(until - time.monotonic(), 60,
+                           '429 的 Retry-After 应当进入冷却，而不是按默认 30 秒')
+
+    def test_bound_member_error_status_switches_and_keeps_binding(self) -> None:
+        """粘住的成员返回 429：本次切走、进入冷却，但绑定保留。
+
+        与 429 抛异常的语义一致（见模块 docstring）：一次限流不该把整段
+        对话永久搬到另一个平台。但**本次请求**必须换成员，不能把 429 回给
+        客户端——这正是原 bug 的表现。
+        """
+        p1 = _FakeAdapter(PlatformChat(payload={'ok': True}),
+                          PlatformChat(status=429,
+                                       payload={'error': {'message': '限流',
+                                                          'code': 'rate_limit_exceeded'}}))
+        p2 = _FakeAdapter(PlatformChat(payload={'ok': True}),
+                          PlatformChat(payload={'ok': True}))
+        body = {'prompt_cache_key': 'conv-rate-limited'}
+        first = self._run({'p1': p1, 'p2': p2}, body=body)
+        self.assertEqual(first.model, 'p1/m1')
+        second = self._run({'p1': p1, 'p2': p2}, body=body)
+        self.assertEqual(second.model, 'p2/m2')
+        self.assertEqual(p1.calls, ['m1', 'm1'])
+        self.assertEqual(p2.calls, ['m2'])
+        # 429 不是确定性故障：绑定仍指向 p1，冷却结束后会回去。
+        bound = combo_adapter._affinity.peek(
+            combo_adapter._binding('fast', session_affinity.affinity_key(body)))
+        self.assertEqual(bound, 'p1/m1')
+
+    def test_switches_on_returned_model_unavailable(self) -> None:
+        """上游新版的 400 `model_unavailable`（11102）是**成员级**配置问题。
+
+        换一个成员可能就有这个模型；当成「请求写错了」原样抛出会让组合在某个
+        成员目录变化后一直 400。
+        """
+        p1 = _FakeAdapter(PlatformChat(
+            status=400,
+            payload={'error': {'message': 'model not found',
+                               'code': 'model_unavailable'}}))
+        p2 = _FakeAdapter(PlatformChat(payload={'ok': True}))
+        outcome = self._run({'p1': p1, 'p2': p2})
+        self.assertEqual(p2.calls, ['m2'])
+        self.assertEqual(outcome.model, 'p2/m2')
+
+    def test_non_switchable_error_outcome_is_returned_verbatim(self) -> None:
+        """请求本身不合法：不切换，原样把成员返回的错误体交给客户端。
+
+        重新拼一个 PlatformError 会丢掉上游的 `gateway_hint`——成员「返回」
+        错误而不是「抛」错误时，错误体本来就完整，没有理由再包一层。
+        """
+        err = PlatformChat(status=400, payload={'error': {
+            'message': '参数不对', 'code': 'invalid_request',
+            'gateway_hint': 'fix the request body'}})
+        p1 = _FakeAdapter(err)
+        p2 = _FakeAdapter(PlatformChat(payload={'ok': True}))
+        outcome = self._run({'p1': p1, 'p2': p2})
+        self.assertIs(outcome, err)
+        self.assertEqual(p2.calls, [], '请求级错误不该换成员')
+        self.assertEqual(outcome.payload['error']['gateway_hint'],
+                         'fix the request body')
 
     def test_switches_on_quota_exhausted(self) -> None:
         """成员积分用完是组合最典型的分摊场景：必须换一个成员，而不是整组失败。"""

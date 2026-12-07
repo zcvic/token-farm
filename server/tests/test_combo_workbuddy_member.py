@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import sys
 import tempfile
@@ -26,10 +27,12 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from server import config, db, platforms, upstreamsvc  # noqa: E402
-from server.platforms.base import ChatContext  # noqa: E402
+from server.platforms.base import ChatContext, PlatformChat  # noqa: E402
 from server.routers import gateway  # noqa: E402
 from server.routers import platforms as platforms_router  # noqa: E402
 from server.services import modelcatalog, wbforward  # noqa: E402
+
+combo_module = importlib.import_module('server.platforms.combo.adapter')
 
 
 def _combo_member_platform() -> object:
@@ -303,6 +306,119 @@ class ComboWorkBuddyChatTest(_DbCase):
                          '首字延迟由适配器在流结束时回填')
         self.assertEqual(record.call_args.kwargs['usage'],
                          {'prompt_tokens': 2, 'completion_tokens': 3})
+
+    def test_member_rate_limit_fails_over_to_other_platform(self) -> None:
+        """单账号平台限流后必须切到组合里的其它平台。
+
+        回归的是「网关一直打同一个平台」：WorkBuddy 成员把上游 429 包在
+        `ForwardOutcome` 里正常返回，组合若把它当成功，就会清冷却、写绑定、
+        把 429 回给客户端，另一个健康的成员一次都不会被调用。
+        """
+        db.set_setting('model_combos', [{
+            'name': 'fast',
+            'enabled': True,
+            'members': [
+                {'platform': 'workbuddy', 'model': 'glm-5.2',
+                 'weight': 1, 'enabled': True},
+                {'platform': 'trae', 'model': 'deepseek-V3',
+                 'weight': 1, 'enabled': True},
+            ],
+        }])
+        key = _key()
+        calls: list[str] = []
+
+        class _OtherMember:
+            routable = True
+            realm_aware = False
+
+            async def chat(self, model, body, ctx=None):
+                calls.append(model)
+                return PlatformChat(payload={'id': 'x', 'choices': []},
+                                   model=f'trae/{model}')
+
+        other = _OtherMember()
+
+        async def fake_forward(**kwargs):
+            return wbforward.ForwardOutcome(
+                status=429,
+                payload={'error': {'message': '限流',
+                                   'code': 'rate_limit_exceeded'}},
+                headers={'Retry-After': '60'},
+                error_text='{"error": ...}')
+
+        def fake_platform(name):
+            if name == 'workbuddy':
+                return platforms.get('workbuddy')
+            return other if name == 'trae' else None
+
+        with mock.patch.object(upstreamsvc, 'resolve_for_key',
+                               return_value={'base_url': 'http://up'}), \
+                mock.patch.object(wbforward, 'forward', fake_forward), \
+                mock.patch.object(combo_module, 'get_platform', fake_platform), \
+                mock.patch.object(gateway, '_record') as record:
+            resp = asyncio.run(gateway._platform_chat(
+                adapter=platforms.get('combo'), bare_model='fast',
+                body={'model': 'combo/fast', 'messages': []}, key=key,
+                ip='10.0.0.7', requested_model='combo/fast', ua=None,
+                stream=False, effort=None, ctx=self._ctx(key)))
+
+        self.assertEqual(resp.status_code, 200, '不能把成员的 429 原样回给客户端')
+        self.assertEqual(calls, ['deepseek-V3'], '必须切到另一个平台')
+        record.assert_called_once()
+        self.assertEqual(record.call_args.args[3], 'trae/deepseek-V3')
+        self.assertEqual(record.call_args.args[4], 200)
+
+
+class WorkBuddyErrorOutcomeTest(unittest.TestCase):
+    """成员把上游错误**返回**（不抛异常）时，状态码与重试提示必须完整。
+
+    组合靠这两个字段判断「这个成员失败了、要不要切走、冷却多久」。适配器
+    若在这里把 429 吞成 200（或丢掉 Retry-After），组合就会继续把请求派给
+    同一个限流账号——单账号平台的表现就是「永远不切换」。
+    """
+
+    def test_error_status_and_retry_after_are_exposed(self) -> None:
+        adapter = _combo_member_platform()
+
+        async def fake_forward(**kwargs):
+            return wbforward.ForwardOutcome(
+                status=429,
+                payload={'error': {'message': '限流',
+                                   'code': 'rate_limit_exceeded'}},
+                headers={'Retry-After': '120'},
+                error_text='{"error": ...}')
+
+        with mock.patch.object(upstreamsvc, 'resolve_for_key',
+                               return_value={'base_url': 'http://up'}), \
+                mock.patch.object(wbforward, 'forward', fake_forward):
+            chat = asyncio.run(adapter.chat(
+                'glm-5.2', {'model': 'glm-5.2'},
+                ChatContext(key=_key(), ip='10.0.0.7')))
+
+        self.assertEqual(chat.status, 429, '错误状态码不能被吞成 200')
+        self.assertEqual(chat.retry_after, 120)
+        self.assertEqual(chat.payload['error']['code'], 'rate_limit_exceeded')
+
+    def test_bad_retry_after_is_ignored(self) -> None:
+        adapter = _combo_member_platform()
+
+        async def fake_forward(**kwargs):
+            return wbforward.ForwardOutcome(
+                status=503,
+                payload={'error': {'message': '上游挂了',
+                                   'code': 'no_healthy_account'}},
+                headers={'Retry-After': 'later'},
+                error_text='...')
+
+        with mock.patch.object(upstreamsvc, 'resolve_for_key',
+                               return_value={'base_url': 'http://up'}), \
+                mock.patch.object(wbforward, 'forward', fake_forward):
+            chat = asyncio.run(adapter.chat(
+                'glm-5.2', {'model': 'glm-5.2'},
+                ChatContext(key=_key(), ip='10.0.0.7')))
+
+        self.assertEqual(chat.status, 503)
+        self.assertIsNone(chat.retry_after, '非法 Retry-After 不该变成 0 秒冷却')
 
 
 class SaveCombosTest(_DbCase):
