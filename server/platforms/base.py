@@ -133,6 +133,9 @@ class PlatformChat:
     closer: Callable[[], Awaitable[None]] | None = None
     model: str = ''
     error: str | None = None
+    # 成员**返回**的错误结果（而不是抛异常）也要带上重试提示：组合的冷却会
+    # 优先采用它，避免「上游要求等 10 分钟」被当成 30 秒后再撞一次。
+    retry_after: int | None = None
     # 上游实际用的账号（仅用于日志展示，不对外暴露）
     account_hint: str = ''
     # 本次调用实际走向的版本（db 口径：`cn` / `global`）。

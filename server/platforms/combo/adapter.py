@@ -81,6 +81,10 @@ _NO_SWITCH_CODES = frozenset({
 _MODEL_MISSING_CODES = frozenset({
     'unsupported_model',
     'model_not_found',
+    # 上游新版本把 11102 / 14401（模型不存在）归请求级，回 400
+    # `model_unavailable`。它对**这个成员**是确定性的，但换一个成员可能就有
+    # 这个模型，所以必须当作可切换，而不是「请求写错了」原样抛出。
+    'model_unavailable',
 })
 _SWITCHABLE_CODES = frozenset({
     *_MODEL_MISSING_CODES,
@@ -116,6 +120,39 @@ def _switchable(exc: PlatformError) -> bool:
     if exc.code in _SWITCHABLE_CODES:
         return True
     return exc.status in _SWITCHABLE_STATUS or exc.status >= 500
+
+
+def _outcome_failure(outcome: PlatformChat) -> PlatformError | None:
+    """成员**返回**的错误状态码 → 一次可切换的失败。
+
+    适配器契约要求失败抛 `PlatformError`，但 WorkBuddy 成员走的是与直连相同的
+    反代路径：上游 4xx/5xx 被 `wbforward` 原样包进 `PlatformChat(status=...)`
+    返回，而不是抛异常。组合原先只看 `outcome.model`，于是 429 / 503 被当成
+    成功——清冷却、写粘性绑定、把错误直接回给客户端，**永远不会换成员**。
+    单账号平台被限流后一直撞同一个平台，根因就在这里。
+
+    只在 `status >= 400` 时判定：`error` 非空但状态是 200 的是「有正文的
+    半截流」（例如 Trae 的截断响应），不能当失败丢掉。
+    """
+    if outcome.status < 400:
+        return None
+    payload = outcome.payload if isinstance(outcome.payload, dict) else None
+    err = payload.get('error') if payload else None
+    message = ''
+    code = ''
+    if isinstance(err, dict):
+        message = str(err.get('message') or err.get('msg') or '').strip()
+        code = str(err.get('code') or err.get('type') or '').strip()
+    elif isinstance(err, str):
+        message = err.strip()
+    if not message:
+        message = str(outcome.error or '').strip()
+    if not message:
+        message = f'成员返回 HTTP {outcome.status}'
+    return PlatformError(message, status=outcome.status,
+                         code=code or 'upstream_error',
+                         retry_after=outcome.retry_after,
+                         payload=outcome.payload)
 
 
 def _aggregate_failure(errors: list[PlatformError]) -> tuple[int, str]:
@@ -438,63 +475,83 @@ class ComboAdapter(PlatformAdapter):
             # 第一个成员已经发出的请求被第二个成员的模型名污染（流式场景下请求
             # 对象在生成器里还被引用着）。
             member_body = self.chat_body(member['model'], body)
+            outcome: PlatformChat | None = None
             try:
                 # `ctx` 原样透传：WorkBuddy 成员要靠它拿到调用方的密钥与来源 IP
                 # （分组绑定 / 粘性会话都在这两条上）。真实平台忽略这个参数。
                 outcome = await adapter.chat(member['model'], member_body, member_ctx)
             except PlatformError as exc:
-                failures.append(f'{key}: {exc.message}')
-                errors.append(exc)
-                metrics.note_route(combo=route_label, member=key, ok=False)
-                if not _switchable(exc):
-                    # 请求本身的问题：换平台也一样失败，把原始状态码与错误码
-                    # 透给客户端，它才知道该改哪里。
-                    raise
-                streak = self._cool(combo_name, member, exc)
-                member_key = combo_svc.member_key(member)
-                bound_now = any(
-                    self._affinity.peek(self._binding(combo_name, candidate))
-                    == member_key
-                    for candidate in candidates)
-                if bound_now and (exc.status in _PERMANENT_STATUS
-                                  or streak >= _BREAK_AFTER):
-                    # 绑定的成员确定不可用 / 连续多次失败：解除绑定，
-                    # 本次若切到别的成员并成功，就改绑过去。
-                    for candidate in candidates:
-                        self._affinity.unbind(
-                            self._binding(combo_name, candidate))
-                    had_pin = False
-                # 成员失败是**运维要看的**事件（不是调试细节）：一行里带齐
-                # 成员、状态码、错误码、连续失败次数与本次冷却，才能回答
-                # 「为什么这个组合一直落到同一个成员 / 为什么它被跳过了」。
-                until, _ = self._cooldowns.get(
-                    (combo_name, member_key), (0.0, 0))
-                logger.warning(
-                    'combo %s: 成员 %s 失败（status=%s code=%s），连续第 %s 次，'
-                    '冷却 %ss', combo_name, key, exc.status, exc.code, streak,
-                    max(0, int(until - time.monotonic())))
-                continue
-            # 成员适配器不一定填 model（WorkBuddy 那条老路径没有）。补成真实
-            # 去向，网关记账才能记出「这次到底走了哪个平台」。
-            if not outcome.model:
-                outcome.model = key
-            metrics.note_route(combo=route_label, member=key, ok=True)
-            self._recover(combo_name, member)
-            if candidates:
-                same = (had_pin and pinned is not None
-                        and combo_svc.member_key(member)
-                        == combo_svc.member_key(pinned))
-                if not had_pin:
-                    # 新会话（或绑定已判定失效）：把本次成功的成员记到
-                    # 所有候选键上，后续任何一条兜底路径都能命中。
-                    for candidate in candidates:
-                        self._bind(combo_name, candidate, member)
-                elif same and hit_key:
-                    # 已建立绑定：只续期**命中过的那个键**。显式键每轮都变时
-                    # 不要顺手写入新键，否则绑定表会被随机键撑爆。
-                    self._bind(combo_name, hit_key, member)
-                # 已建立绑定 + 临时故障切换：保留原绑定。
-            return outcome
+                failure = exc
+            else:
+                # 成员把上游错误**返回**成 `PlatformChat(status>=400)`（WorkBuddy
+                # 反代就是这样），组合必须把它补成失败，否则会被当成成功：清
+                # 冷却、写绑定、错误直接回给客户端，永远不会切到其它成员。
+                failure = _outcome_failure(outcome)
+                if failure is None:
+                    # 成员适配器不一定填 model（WorkBuddy 那条老路径没有）。补成
+                    # 真实去向，网关记账才能记出「这次到底走了哪个平台」。
+                    if not outcome.model:
+                        outcome.model = key
+                    metrics.note_route(combo=route_label, member=key, ok=True)
+                    self._recover(combo_name, member)
+                    if candidates:
+                        same = (had_pin and pinned is not None
+                                and combo_svc.member_key(member)
+                                == combo_svc.member_key(pinned))
+                        if not had_pin:
+                            # 新会话（或绑定已判定失效）：把本次成功的成员记到
+                            # 所有候选键上，后续任何一条兜底路径都能命中。
+                            for candidate in candidates:
+                                self._bind(combo_name, candidate, member)
+                        elif same and hit_key:
+                            # 已建立绑定：只续期**命中过的那个键**。显式键每轮
+                            # 都变时不要顺手写入新键，否则绑定表会被随机键撑爆。
+                            self._bind(combo_name, hit_key, member)
+                        # 已建立绑定 + 临时故障切换：保留原绑定。
+                    return outcome
+
+            # ── 成员失败：可切换的记冷却并继续，请求级错误原样交出 ──
+            failures.append(f'{key}: {failure.message}')
+            errors.append(failure)
+            metrics.note_route(combo=route_label, member=key, ok=False)
+            if not _switchable(failure):
+                if outcome is not None:
+                    # 错误是成员**返回**的（不是抛的）：上游错误体、状态码与
+                    # `gateway_hint` 都还在 `outcome` 里。原样回给客户端，比
+                    # 重新拼一个错误体更接近直连体验（hint 不会丢）。
+                    if not outcome.model:
+                        outcome.model = key
+                    return outcome
+                # 请求本身的问题：换平台也一样失败，把原始状态码与错误码
+                # 透给客户端，它才知道该改哪里。
+                raise failure
+            if outcome is not None:
+                # 防御：错误结果理论上不带流；真带了也不能留着占上游连接。
+                await outcome.aclose()
+            streak = self._cool(combo_name, member, failure)
+            member_key = combo_svc.member_key(member)
+            bound_now = any(
+                self._affinity.peek(self._binding(combo_name, candidate))
+                == member_key
+                for candidate in candidates)
+            if bound_now and (failure.status in _PERMANENT_STATUS
+                              or streak >= _BREAK_AFTER):
+                # 绑定的成员确定不可用 / 连续多次失败：解除绑定，
+                # 本次若切到别的成员并成功，就改绑过去。
+                for candidate in candidates:
+                    self._affinity.unbind(
+                        self._binding(combo_name, candidate))
+                had_pin = False
+            # 成员失败是**运维要看的**事件（不是调试细节）：一行里带齐
+            # 成员、状态码、错误码、连续失败次数与本次冷却，才能回答
+            # 「为什么这个组合一直落到同一个成员 / 为什么它被跳过了」。
+            until, _ = self._cooldowns.get(
+                (combo_name, member_key), (0.0, 0))
+            logger.warning(
+                'combo %s: 成员 %s 失败（status=%s code=%s），连续第 %s 次，'
+                '冷却 %ss', combo_name, key, failure.status, failure.code,
+                streak, max(0, int(until - time.monotonic())))
+            continue
 
         # 全部失败（或一个候选都没有）。状态码按**失败原因**决定，而不是一律
         # 503：成员全都没额度（402）时回 503 会让客户端以为「稍后重试就好」，

@@ -31,6 +31,20 @@ from ..base import (ChatContext, PlatformAdapter, PlatformChat, PlatformError)
 _DEFAULT_PATH = '/v1/chat/completions'
 
 
+def _retry_after(headers: dict[str, str]) -> int | None:
+    """上游 429 的 `Retry-After` → 秒数；取不到 / 非法返回 None。
+
+    组合的成员冷却优先采用这个值。不带的话，上游要求「10 分钟后再来」会被
+    组合按默认 30 秒处理，冷却一过又去撞同一个限流账号。
+    """
+    raw = headers.get('Retry-After') or headers.get('retry-after') or ''
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
 class WorkBuddyMemberAdapter(PlatformAdapter):
     name = 'workbuddy'
     label = 'WorkBuddy'
@@ -137,6 +151,12 @@ class WorkBuddyMemberAdapter(PlatformAdapter):
         `model` 是成员里写的模型名（`glm-5.2` / `global:gpt-5.6-sol`），已经由
         组合适配器剥掉平台名。它会覆盖 body 里的 `model`——那里是外层的组合名
         （`combo/fast`），上游不认识。
+
+        上游 4xx/5xx **不在这里抛异常**：直连路径本来就是原样透传错误体，成员
+        调用要保持同一种形状（状态码 / `gateway_hint` / `Retry-After` 都不能
+        在适配器里被重新拼掉）。组合层会把 `status >= 400` 当成成员失败并切换
+        （见 `combo/adapter._outcome_failure`）——这不是「错误当成功」，而是
+        「错误按原样交给组合判定」。
         """
         if ctx is None:
             # 只该由组合调用；直接调用没有 key/ip，无法确定分组与粘性会话。
@@ -177,6 +197,7 @@ class WorkBuddyMemberAdapter(PlatformAdapter):
             usage=outcome.usage,
             model=str(model).strip(),
             error=outcome.error_text,
+            retry_after=_retry_after(outcome.headers),
         )
         if outcome.stream is None:
             return chat
