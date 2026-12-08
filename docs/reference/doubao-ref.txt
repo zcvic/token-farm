@@ -123,3 +123,28 @@
 #     （`modeSelectData.menuConfV2.mode_list`）才是模型清单的真正来源——不是接口
 #     下发。参考仓据此维护 `model_aliases`，本仓把它固化成
 #     `constants.DEFAULT_MODELS`。
+
+# 未同步评估（doubao，2026-12-08，checked 2c2890a371）
+#   · `2c2890a371` 是参考仓一次约 1.3 万行的功能合并（Responses API / 通用
+#     tool+MCP 桥 / 视觉 / 代理 / 优先池 / 额度故障切换 / 面板）。其中与本仓协议层
+#     相关的只有三条事实，记录备查：
+#       - 视觉：豆包上游不接受 OpenAI 的 `image_url`，图片要先上传到豆包 ImageX，
+#         再以 `block_type=10052` 的 attachment_block 引用（`type:1`、identifier、
+#         image.uri、image_ori.{width,height,format}、parse_state / review_state /
+#         upload_status / progress）；单请求 ≤10 张、单张 ≤15 MiB，接受
+#         png / jpeg / gif / webp。ImageX 上传是带 HMAC / MD5 / CRC32 的 TOS 风格签名。
+#       - 工具调用：上游没有原生 function calling，模型把调用写成
+#         `<doubao_tool_call>…</doubao_tool_call>` 文本，参考仓在网关里解析成
+#         OpenAI tool_calls（并兼容 Responses / Anthropic / MCP 工具定义）。
+#       - 额度：HTTP 200 正文可能是官方「免费额度已用完」横幅；参考仓先按严格
+#         横幅正则筛候选，再调可信额度接口确认，按
+#         `data.<section>.window_limit_groups[].window_limits[]` 里适用于对话的
+#         窗口（window_limit_section / incentive_quota_section + monthly_quota /
+#         doubao_activity_reward_quota）判断是否全部耗尽，冷却时长取最早一个已
+#         核验窗口的 end_time（上限 7 天）；无法核验只做短时内存冷却，绝不写
+#         持久化长冷却。
+#   · 本仓不取实现：doubao 适配层是纯文本转发（chat.py 明确不解析 tools / 图片），
+#     视觉要新增 ImageX 上传与签名子系统，工具桥要在网关内解析并执行 / 回传调用，
+#     与本仓「下游客户端执行工具」的边界冲突；Responses API / Anthropic / 代理 /
+#     优先池 / 面板在本仓是统一网关的另一套实现。等真正需要豆包看图或工具调用时
+#     再按上面三条事实单独接。

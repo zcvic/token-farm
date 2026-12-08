@@ -690,3 +690,26 @@
 #     上游不拒收 tiff/svg），净剩 `hint.go` 一条 svg 11133 的格式提示文案。本地没有
 #     转码层也不需要，纯文案不取。
 
+# 未同步评估（misakano，2026-12-08，checked 1b1bcbc5d6）
+#   · `70eec8f13f` + `1b1bcbc5d6` 账号池鉴权状态筛选 / 导出状态清单：改的是参考仓 Go
+#     内嵌面板（internal/panel/app.js + index.html），tag 取服务端 auth_state 枚举、
+#     筛选与 CSV 都在浏览器本地生成。本地面板是 Python + Next.js，UI 能力按约定不
+#     移植；账号状态已由 /accounts 列表 API 给出，导出账号已有 /accounts/export
+#     （JSON 文件），不需要再对齐一套 CSV 列序。不取。
+#   · `c5d2f3b7d7` 请求事件标落域 + 单模型测试：落域标签是 Go 面板事件表的渲染；
+#     单模型测试的服务端语义（选号发一条最小对话、绕调度冷却、成败不回写池状态、
+#     跨域组合先报 realm_mismatch）本仓已有 POST /accounts/probe-models：按
+#     账号×模型直接探，逐条回 ok/rate/credit/auth/no_model，6004 不计罚，且支持
+#     批量组合（60 组上限）。能力已覆盖，不另立 /panel/api/models/test。
+#   · `b519cebea9` identity 档下工具描述也洗身份句与品牌词：该修复的前提是参考仓有
+#     `sanitize_brand_scope=identity` 这一分档（sanitizeTools 曾按 brandGlobal 收窄）。
+#     本仓只有 features.sanitize_blacklist_fingerprints 一个总开关，sanitizeTools 直接
+#     走 sanitizeText，工具描述与正文恒同口径，已等价于修复后的「恒开」语义，无落点。
+#   · `824955576f` 旧目录账号迁移只跑一次：改动落在 cmd/server/config.go 的
+#     migrateLegacyAuths 与 legacy-auths-migrated 标记。本仓 cmd/server 没有这段迁移
+#     （账号目录由 Python 面板管理，auth_dir 只做读取），无落点。
+#   · `18c5c38bc1` 托盘菜单加「打开账号目录」：本仓 cmd/server 没有 Windows 托盘实现
+#     （desktop_windows.go / desktop_other.go 均不存在），不适用。
+#   · `38ba72a6cc` autobot 分片时间预算 / 并发开关：参考仓维护机器人
+#     （.github/workflows/autobot.yml + scripts/autobot.py），本仓没有该机器人，不适用。
+

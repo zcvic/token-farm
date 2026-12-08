@@ -114,3 +114,13 @@
 #   · GET  https://api.kilo.ai/api/profile（无效 token） → 401
 #   · POST https://api.kilo.ai/api/device-auth/codes     → 200
 #         {code, user_code, device_code, verificationUrl, expiresIn: 599}
+
+# 未同步评估（2026-12-08，checked adfd3dff）
+#   · `e3dedc5ab6` release v7.8.44：43 个文件全是各 package 版本号、bun.lock、
+#     CHANGELOG 与 changeset 清理，不改变 `api.kilo.ai` 的协议形状。本仓版本线独立，
+#     不跟发版提交。
+#   · `8bcf55bda2` feat(vscode): respect organization policies in Core v1 clients
+#     (#16877)：官方 CLI / VS Code 扩展读取组织策略（受管审批提示、可选遥测、
+#     OTLP 导出等）的权限模型，176 个文件以 Core 客户端为主。本仓只用 device-auth
+#     换来的 API key 直连 `api.kilo.ai` / `ai-gateway`，不实现组织策略、受管账户或
+#     遥测上报，无落点。

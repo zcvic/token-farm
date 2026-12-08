@@ -24,7 +24,7 @@
       "repo": "https://github.com/misakano7545/workbuddy2api-panel",
       "branch": "main",
       "anchor": "bc595ff073e6ee0d0e3595278781c9df06b6092d",
-      "checked": "7dc9491cfbddd1e3e3c8cfbfadad7bebf2e5c70a",
+      "checked": "1b1bcbc5d6571bdc1d14a7495f5feded799507cb",
       "adapter": "upstream",
       "tests": [
         "server/tests/test_docs_packaging.py"
@@ -42,7 +42,7 @@
       "repo": "https://github.com/shuishuipingan/trae2api-hub",
       "branch": "main",
       "anchor": "f7b75787680c7aded6b277aee05ddfc7fbac4ba8",
-      "checked": "99315a68ff22b593c1dfc4d8fd4508eb0c1ebc03",
+      "checked": "f34ece19720407525738a2537fb012eadedb170f",
       "adapter": "server/platforms/trae",
       "tests": [
         "server/tests/test_platform_trae_adapter.py",
@@ -63,8 +63,8 @@
       "ref": "docs/reference/qoder-ref.txt",
       "repo": "https://github.com/shuishuipingan/qoder2api-hub",
       "branch": "main",
-      "anchor": "27a3ca4a82109317ca182dabd8669bc2a22cac01",
-      "checked": "1b83bac0dee188e7404067491f330d7d375b9da7",
+      "anchor": "fa0feafd120e1e247b9acfe53da9351d09836f24",
+      "checked": "fbe96b93448465a2c0ed3205542ab2b0c1da55f9",
       "adapter": "server/platforms/qoder",
       "tests": [
         "server/tests/test_platform_qoder_adapter.py",
@@ -94,8 +94,8 @@
       "ref": "docs/reference/dumate-ref.txt",
       "repo": "https://github.com/wearetheone777/dumate2api",
       "branch": "main",
-      "anchor": "db5c43483334618139464cc467bd28cf7a678004",
-      "checked": "301671bc559a873ff19e8325be98e26a59ed4d15",
+      "anchor": "b96266a07daa51f6c40e4260a8d783ccb5c96b70",
+      "checked": "80733c0a9e38c1ef35d3e4d6943d75b7881f6818",
       "adapter": "server/platforms/dumate",
       "tests": [
         "server/tests/test_platform_dumate_adapter.py"
@@ -121,7 +121,7 @@
       "repo": "https://github.com/Kilo-Org/kilocode",
       "branch": "main",
       "anchor": "bfdec5496922452222223c01b4cc6c89305b0279",
-      "checked": "3865681e8c84c2b985ebcfb0edbd7e4600a64428",
+      "checked": "adfd3dff53336d2e521435aac6b3070fb9a9f441",
       "adapter": "server/platforms/kilo",
       "tests": [
         "server/tests/test_platform_kilo_adapter.py"
@@ -157,7 +157,7 @@
       "repo": "https://github.com/yyydsz/doubao2api",
       "branch": "main",
       "anchor": "cdfce2f44d3ef4760fad9641c19dae6cc163fc77",
-      "checked": "5a3293447f69b294a1c811c557c16bd351aea653",
+      "checked": "2c2890a371b400f8a50e8198ab11403cf8606aa5",
       "adapter": "server/platforms/doubao",
       "tests": [
         "server/tests/test_platform_doubao_adapter.py"
@@ -241,7 +241,7 @@
       "repo": "https://github.com/RobbsLuo/Coding2API",
       "branch": "main",
       "anchor": "de712f4f8d8cda725e24956142439dab572f6ad6",
-      "checked": "25bde87511ec0ec790511d6863921d34781f3448",
+      "checked": "ab634f649f79d56f3452ed8c84eefee6f06f1004",
       "adapter": "server/platforms/raccoon",
       "tests": [
         "server/tests/test_platform_raccoon_adapter.py"

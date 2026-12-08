@@ -141,8 +141,20 @@
 #     EMPTY_UPSTREAM_STREAM_MESSAGE；chat / Anthropic / Responses 三条流共用同一判定
 #     （chunks_seen == 0 即失败），不再把「成功但零输出」当正常结束。
 #   · 1.10.5 排队与限流收尾：RateLimited 不再落到通用 502 —— 返回 429 + Retry-After
-#     + 可读原因；排队「fast」模式改为立即 503 + Retry-After 让客户端自己重试，
-#     不再在 200 流里塞错误块。记录仍写 usage / error 表，模型与状态码不变。
+#     + 可读原因。记录仍写 usage / error 表，模型与状态码不变。
+#   · 1.10.7 排队语义改「首帧前一律失败可见」（issue #181）：排队 / 限流信号在
+#     **任何字节写出之前**到达时，三条协议（chat / Anthropic / Responses）一律
+#     直接 503 + Retry-After，不再先发 200 再在流内等（实测等满 ~190s 才把原因
+#     写进流里，而 AI SDK 类客户端不渲染流内错误，用户只看到「没有文本」）。
+#     「visible / fast」两档只对**流已建立之后**才出现的排队信号生效；
+#     `visible_queue_acquire` / `_queue_notice` / `_queue_error_frame` 已删除。
+#     新增 `PRESTREAM_GRACE_SECS`（QD_PRESTREAM_GRACE_SECS，默认 25s）：首字节前
+#     的心跳不再提交响应头，快失败（排队 / 额度 / 模型拒绝）因此仍能走 HTTP 状态码；
+#     超过 grace 才视为上游只是慢（长上下文首字 40–70s），提交并保活。
+#   · 1.10.7 空轮次判定不再要求声明工具：`_sse_guard_empty_tool_turn` 去掉
+#     `allowed_names` 前置返回，`aggregate_stream` 的 empty-turn 判定同样不再看
+#     allowed_names——既无可见正文也无可执行调用（reasoning-only / 纯空）一律算失败
+#     （finish=length / content_filter 除外），不再回一个空 stop。
 #   · 活动资格只按上游明确证据推断（1.10.6，issue #179）：
 #       - `achievementCompleted` 非 bool（缺失 / null）时保留 None，不再 `bool(...)`
 #         折成 False —— 缺证据 ≠ 新人任务未完成；
@@ -229,4 +241,21 @@
 #     （_diag_campaign.py 与 _test_qoder.py 也不在 vendor 清单里）。
 #   · 参考仓 COD-84/COD-85 的「业务端点按凭证 realm 选 openapi 主机」：本仓副本
 #     早已覆盖且更强（候选回退 / VPC 短路 / 404 能力缓存），本轮只补测试，见上。
+
+# 2026-12-08 同步（qoder 1b83bac0..fbe96b9344）
+#   · 已取 `fa0feafd12`（1.10.7）的排队 / 空轮次修复，只并 qoder_proxy.py 一个文件
+#     （`git merge-file` 三方合并：基线 1b83bac0de、新版 fa0feafd12、本侧带账号权重
+#     + 明文导出补丁）。合并后唯一的文本冲突是 VERSION 常量，取上游 1.10.7。
+#     落点：删掉 visible_queue_acquire / QUEUE_MSG_WAIT_ZH / QUEUE_MSG_FAIL_ZH /
+#     _queue_notice / _queue_error_frame，三个 UpstreamQueued 分支统一改成
+#     record_error + 503 + Retry-After；新增 PRESTREAM_GRACE_SECS 并让首字节前的
+#     心跳直接返回；信封级排队不再区分 fast/visible，未提交即失败；两处
+#     empty-turn 判定去掉 allowed_names 条件。
+#   · 未取 `fbe96b9344` chore(release) 1.10.7：只改 CHANGELOG；VERSION 已在上面
+#     那次合并里顺带对齐，本仓不跟版本线。
+#   · 行为差异提示：本仓 embedded.py 不注入 QD_QUEUE_WAIT_MODE，默认 visible 仍
+#     生效，但只影响「流已建立之后」的排队信号；首字节前的排队现在一律是 503，
+#     这是上游有意为之（issue #181），不是本仓的额外收紧。
+#   · 未移植同提交的 docs/*.md 与 tests/_test_*.py：文档与参考仓自带测试不在
+#     vendor 清单里；本仓对应回归放在 server/tests/test_qoder_vendor.py。
 

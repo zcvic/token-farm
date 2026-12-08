@@ -215,10 +215,31 @@
 #   · 不做批量注册、验证码绕过、风控规避；仅限本人及亲属授权账号。
 #   · 不引入参考仓的 HTTP 服务与面板，也不把它的账号目录格式搬过来。
 #   · 桌面端模型清单三级降级：本仓 catalog.py 已有等价链路（桌面 opencode.json →
-#     进程缓存 → 包内 catalog.json），且 22 个模型 id 与上游一致；不重复造一层。
+#     进程缓存 → 包内 catalog.json），快照已跟到 2026-12-07 的 33 条；不重复造一层。
 #   · 积分钱包分池与实测倍率探针：前者是参考仓面板的数据面（本仓积分口径已
 #     独立）；后者要真机打两次付费请求解斜率，不适合随包跑。
 #   · 参考仓的 qoder / workbuddy 四通道运行时增强（缓存作用域 / 路由组 / 风控页 /
 #     会话键 / 图片预算）、面板、端口统一（9080/9081）、Docker 与发版说明：本仓是
 #     单镜像 + 自有面板，端口与部署形态都不同；图片预算已在
 #     `server/routers/gateway.py` 的 Anthropic 图片归一里覆盖。
+
+# 2026-12-08 同步（dumate2api db5c434833..80733c0a9e）
+#   · 已取 `88e6a38016` growth-plan 网关层裸 403 换域重试：`www.dumate.cn` 上
+#     growth-plan 的 tasks / draw/status 固定回 403 `{"error":"forbidden"}`
+#     （无 logId / code / message，不是业务层返回），同一 Cookie 换
+#     `dumate.baidu.com` 全部 200——两个域是同一套接口的两条入口。本仓落点
+#     `server/platforms/dumate/client.py`：`_web_json` 在生产主域遇到「裸 403」
+#     时换 `C.WEB_BASE_FALLBACK` 重试一次；业务 403 / 401 / 5xx / 网络错误都不换域，
+#     换域后 Referer / Origin 跟随实际候选域，POST 保留 body。测试
+#     `test_platform_dumate_adapter.py` 的 DumateWebFallbackTest（裸 403 换域 /
+#     业务 403 不换域 / POST body 保留）。
+#   · 已取 `b96266a07d` 的模型清单部分：客户端 2026-12-07 默认目录 22 → 33 条，
+#     新增 gpt-5-6-sol / gpt-5-6-terra / gpt-6-1-sol / gpt-6-2-astra / gpt-6-astra /
+#     gpt-6-sol / minimax-m4，下线 glm-5；同时把 glm-53 / glm-53-flash / glm-54 /
+#     kimi-k31 / dm-auto-model/text.L1 / ernie-v55-flash-preview 的 reasoning 标成
+#     true。本仓 `catalog.json` 与 `C.CATALOG_AS_OF` 已同步到 2026-12-07。
+#   · 未取 `b96266a07d` 的其余部分：thinking.levels → variants 解析只服务参考仓
+#     面板的档位展示，本仓 reasoning.py 按后端白名单（deepseek-v4.1-flash 一族）
+#     处理档位，参考仓自己也注明「客户端档位词表是另一族后端，本模块刻意不碰」；
+#     真实积分倍率排序 / 仪表盘临期积分表 / 千问余额根因诊断 / 星探计划 CLI 都是
+#     参考仓自己的面板、数据面与工具，本仓没有对应运行时，不取。

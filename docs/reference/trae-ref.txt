@@ -107,3 +107,31 @@
 #   · `41dd126bbb3` / `90cf36a8a79` / `f681738b71a` 合并提交、`99315a68ff2` 发版提交：
 #     本仓版本线独立，不跟。
 
+# 未同步评估（trae，2026-12-08，checked f34ece1972）
+#   · CN SOLO 全量走 CN 通道 `7bece54c5e` + `f34ece1972`：SOLO 是消费级 CN 传输，
+#     不只 agent-only 两个模型；显式 X-Realm / Key 绑定区域与 raw chat、
+#     /v1/responses 同口径，不再静默改用 CN。本仓 adapter._channel / _model_realm
+#     已按目录把 SOLO 归到 CN，别名（`-solo`、显示名、Seed-Code 等）解析到同一
+#     分组，已覆盖该语义。
+#   · SOLO 流式工具调用 `7bece54c5e`：上游 tool_calls 是增量帧（首帧 id/name，
+#     后续 arguments 片段），必须聚合到 finish 才能下发；整轮没有 finish_reason /
+#     `[DONE]` 视为截断（502），工具帧不完整（finish 非 stop/tool_calls、
+#     arguments 非法 JSON）整轮判失败，不能把半截调用包装成 tool_calls 交给客户端。
+#     本仓 chat.translate 已有 strict_stream_end / degenerate_call_error 同口径守卫。
+#   · SOLO 业务错误保留 `f34ece1972`：4008 配额、4015/4019 风控是终态，保留业务码
+#     与 HTTP 类（含 Retry-After 语义），不压成通用 502；流内 error 帧走同一判定。
+#     本仓 client._http_error + adapter._is_quota_terminal/_is_risk_control 已实现。
+#   · SOLO 用量畸形容错 `bf78554000`：prompt/completion/total 非整数只影响记账
+#     （记为 usage_missing），不能把已生成正文变成半截断流；socket 重置仍要补一帧
+#     终止事件。本仓 chat.StreamState 对 usage 缺失已有兜底。
+#   · SOLO 图片预算可配置 `ec69374b26`：`TRAE_SOLO_MAX_IMAGE_BYTES` /
+#     `TRAE_SOLO_MAX_TOTAL_IMAGE_BYTES`（decoded 字节，默认 5 / 10 MiB），单张不得
+#     超合计；非正数 / 非整数直接拒绝启动。本仓 client._solo_image_part 已按同一
+#     5 / 10 MiB 前置校验并跨消息累计，配置项目前是常量，需要时再加环境变量。
+#   · `/health` 自检 `3ef439f449`：只有 `service == "trae2api-hub"` 且 `accounts`
+#     是 int 才判定为本网关；同机其它反代（wb-proxy / mimo-api-proxy）也回
+#     accounts 字段，不能当作「已在运行」。端口占用分 self / foreign / absent
+#     三种，foreign 时不启动并报占用者。本仓是 Python 面板，没有第二份实例
+#     自检的需求，不移植。
+#   · 版本号 `f34ece1972` 提到 1.9.0：本仓版本线独立，不跟。
+

@@ -391,3 +391,39 @@
 # 同类实现（阅读用，不引入代码）
 #   · 官方网页 / 桌面客户端的 /api/web/llm/v2 与 /api/web/points/v1 是协议原始来源；
 #     版本号与客户端头按官方客户端抄。
+
+# 2026-12-08 同步（raccoon/coding2api 25bde87511..ab634f649f）
+#   · 已取 `13745aa8f4`：200109 账号级风控的冷却下界由 4h 收紧到 3h。2026-12-07
+#     同出口实测：一个账号命中 200109 后 2h33m 仍回同一码（冷却重计），另一个
+#     3h21m 已恢复；2.5h 不够，取 3h。仍按命中次数翻倍、封顶 24h，200108 的
+#     12h 起步不变。落点 server/platforms/raccoon/constants.py
+#     （RISK_CONTROL_COOLDOWN_UNOFFICIAL）。
+#   · 协议事实（`94c9e68b93`，不取实现）：出站 tools 里含 NUL 码位或编不过的正则
+#     （含超大重复次数 / 超深嵌套）时，上游会把**整个 tools 数组**判成 11133/11129，
+#     整请求失败且与账号无关。修法是出站前只删 `pattern` 字段：`properties` /
+#     `$defs` / `definitions` 下的键是属性名（`properties.pattern` 是用户数据，不能
+#     删），`enum` / `const` / `default` / `examples` 下是字面值不递归。本仓 Python
+#     网关没有统一的 schema 清洗钩子（Go 侧 upstream/internal/upstream/
+#     schema_normalize.go 是另一套运行时），留作候选，不只为 raccoon 单独挂。
+#   · `3a3c96b22d` CodeBuddy 11133（图片 / 工具格式被拒）分类：本仓
+#     client.classify 已把任何 4xx / code!=0 归 400 bad_request（请求级、不冷却、
+#     不换号），语义已覆盖；参考仓额外的图片 mime 白名单不取——本仓 raccoon
+#     适配层是纯文本转发，不解析图片。
+#   · `ef65109243` previous_response_id 服务端拼回历史：本仓 /v1/responses 不做
+#     服务端会话存储，客户端每次带完整 input；属新功能，不取。
+#   · `c35a0c44fb` /v1beta/openai/models、`34f023c925` /v1/responses/compact 可读
+#     400、`33e38a51c4` /anthropic 前缀别名、`d6bac7728c` /v1/alpha/search：
+#     参考仓网关的兼容别名 / 检索端点，本仓没有对应路由；OpenAI / Anthropic /
+#     Responses 兼容面按本地自己的路径提供，属新功能，不取。
+#   · `fafa2d2358` 按账号单测模型：本仓 /accounts/probe-models 已覆盖（账号×模型
+#     直接探、绕调度冷却、6004 不计罚）。
+#   · `f6faebd703` 协议样本 fixture：本仓各平台已有自己的离线用例，不重复引入。
+#   · 其余 stats / webapp / watchdog / deploy / docs 类（`5bb79c890e` /
+#     `85234f1a20` / `2f09dcd64b` / `4625f662ae` / `0e225663f9` / `ad4437dda2` /
+#     `2624ca2d0b` / `3e54b958ff` / `74ac72989b` / `ffb9884b6a` / `4c47494101` /
+#     `faaf5ad522` / `322e64e20a` / `f03b1ea125` / `24bae6ebeb` / `cc36e4215f` /
+#     `86a59b9fc5` / `21e21ad630` / `d4df1be92c` / `f15ed0aee4` / `6fdec9dd11` /
+#     `df86cefd5e` / `ea41c75351` / `81017a0eb7` / `bbef1405b3` / `77d6ba2116` /
+#     `8b78a7708a` / `f191fbee18` / `2fe48ea526` / `64077fc759`）：参考仓自己的
+#     统计口径、Web UI、日志页、watchdog / launchd、部署文档与 provider 目录，
+#     本仓没有对应运行时或已有等价实现，不适用。
