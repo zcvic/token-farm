@@ -84,12 +84,14 @@ DEFAULT_MODEL = 'sn-sensenova-6-8-flash-lite'
 #   · 200109「检测到异常调用或非官方客户端访问，账号已临时限制使用」
 # 时长依据（Coding2API `dbb3b728e7`，2026-11-30，n=36）：200108 一簇 ≤60min、
 # 主体 4~12h、中位 388min、最长 870min，无一超过 24h → 12h 起步；
-# 200109 上游只说「几小时后自动解除」，取保守下沿 4h。
+# 200109 上游只说「几小时后自动解除」，下界由 4h 收紧到 3h（Coding2API
+# `13745aa8f4`，2026-12-07 同出口实测：一账号命中后 2h33m 仍回同一码、冷却重计，
+# 另一账号 3h21m 已恢复；2.5h 不够，取 3h）。
 # zhlcba/dsh-raccoon-connect 0.2.6 独立得出同一结论：200108 必须归为不可重试
 # 的账号级错误，不能按状态码 429 当模型限流。
 RISK_CONTROL_CODES = {200108, 200109}
 RISK_CONTROL_COOLDOWN = 12 * 60 * 60
-RISK_CONTROL_COOLDOWN_UNOFFICIAL = 4 * 60 * 60
+RISK_CONTROL_COOLDOWN_UNOFFICIAL = 3 * 60 * 60
 # 兼容旧名字：此前只有 200108 一个码。
 RATE_LIMIT_CODES = RISK_CONTROL_CODES
 
