@@ -40,14 +40,14 @@ def _selected_proxy(proxy: str | None) -> str:
     return str(proxy).strip()
 
 
-def _web_headers(cookie: str) -> dict[str, str]:
+def _web_headers(cookie: str, base: str = C.WEB_BASE) -> dict[str, str]:
     return {
         'Cookie': cookie,
         'Accept': 'application/json, text/plain, */*',
         'Accept-Language': 'zh-CN,zh;q=0.9',
         'X-Dumate-Client-Type': C.CLIENT_TYPE,
-        'Referer': C.WEB_BASE + '/app',
-        'Origin': C.WEB_BASE,
+        'Referer': base + '/app',
+        'Origin': base,
         'User-Agent': C.UA,
     }
 
@@ -138,27 +138,57 @@ def _raise_web(payload: object, status: int, what: str) -> None:
             code='web_biz_failed', payload=payload)
 
 
+_PRODUCTION_WEB_BASES = frozenset({'https://www.dumate.cn', 'https://dumate.cn'})
+
+
+def _web_bases() -> list[str]:
+    """网页接口的候选 base：生产主域遇网关层裸 403 时追加 dumate.baidu.com。"""
+    base = C.WEB_BASE.rstrip('/')
+    bases = [base]
+    if base in _PRODUCTION_WEB_BASES and C.WEB_BASE_FALLBACK not in bases:
+        bases.append(C.WEB_BASE_FALLBACK)
+    return bases
+
+
+def _bare_forbidden(payload: object, status: int) -> bool:
+    """网关层裸 403：只有 `{"error":"forbidden"}`，没有业务 code / message。"""
+    return (status == 403 and isinstance(payload, dict)
+            and payload.get('error') == 'forbidden'
+            and payload.get('code') is None
+            and not payload.get('message') and not payload.get('msg'))
+
+
 async def _web_json(method: str, path: str, cookie: str, *,
                     proxy: str | None = None,
                     timeout: float = C.API_TIMEOUT,
                     body: dict | None = None) -> dict:
-    """网页接口的一次 JSON 调用（固定主域）。"""
-    async with config.http_client(
-            httpx.Timeout(timeout, connect=10),
-            proxy=_selected_proxy(proxy), lane='dumate') as client:
-        response = await client.request(
-            method, C.WEB_BASE + path, headers=_web_headers(cookie),
-            json=body if body is not None else None)
-    text = response.text
-    try:
-        payload = json.loads(text) if text else {}
-    except ValueError as exc:
-        raise PlatformError(
-            f'{path} 返回非 JSON（HTTP {response.status_code}）',
-            status=502, code='bad_upstream',
-            payload=text[:300]) from exc
-    _raise_web(payload, response.status_code, path)
-    return payload if isinstance(payload, dict) else {}
+    """网页接口的一次 JSON 调用。
+
+    生产主域遇网关层裸 403（growth-plan 的 tasks / draw/status 实测）时换
+    dumate.baidu.com 重试一次；业务 403 / 401 / 5xx / 网络错误都不换域。换域后
+    Referer / Origin 跟随实际候选域，POST 保留 body。
+    """
+    bases = _web_bases()
+    for index, base in enumerate(bases):
+        async with config.http_client(
+                httpx.Timeout(timeout, connect=10),
+                proxy=_selected_proxy(proxy), lane='dumate') as client:
+            response = await client.request(
+                method, base + path, headers=_web_headers(cookie, base),
+                json=body if body is not None else None)
+        text = response.text
+        try:
+            payload = json.loads(text) if text else {}
+        except ValueError as exc:
+            raise PlatformError(
+                f'{path} 返回非 JSON（HTTP {response.status_code}）',
+                status=502, code='bad_upstream',
+                payload=text[:300]) from exc
+        if index < len(bases) - 1 and _bare_forbidden(payload, response.status_code):
+            continue
+        _raise_web(payload, response.status_code, path)
+        return payload if isinstance(payload, dict) else {}
+    return {}
 
 
 # ── token ───────────────────────────────────────────────────

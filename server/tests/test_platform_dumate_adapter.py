@@ -118,15 +118,17 @@ class DumateCatalogTest(unittest.TestCase):
         self.assertTrue(all(m['type'] == 'chat' for m in models))
 
     def test_default_catalog_tracks_installed_app_models(self) -> None:
-        """内置快照按安装版 1.0.99.581 / 线上 /models 刷新过的五个新模型。"""
+        """内置快照按 2026-12-07 客户端默认目录刷新（dumate2api b96266a07d）。"""
         ids = {m['id'] for m in catalog.default_models()}
-        for model_id in ('doubao-seed-2-1-lite', 'ernie-v55-flash-preview',
-                         'glm-5', 'glm-54', 'qwen4-max'):
+        for model_id in ('gpt-5-6-sol', 'gpt-6-sol', 'minimax-m4',
+                         'glm-54', 'qwen4-max'):
             with self.subTest(model=model_id):
                 self.assertIn(model_id, ids)
+        # 新目录已下线 glm-5；旧快照留着它只会让兜底列表多一个不可用项。
+        self.assertNotIn('glm-5', ids)
         self.assertNotIn('tmp1-model-text', ids,
                          '临时重复条目不应进内置目录')
-        self.assertEqual(C.CATALOG_AS_OF, '2026-11-30')
+        self.assertEqual(C.CATALOG_AS_OF, '2026-12-07')
 
     def test_source_path_uses_env_override(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -140,6 +142,70 @@ class DumateCatalogTest(unittest.TestCase):
                                  {'DUMATE_OPENCODE_CONFIG': str(path)}):
                 self.assertEqual(catalog.source_path(), path)
                 self.assertEqual(len(catalog.read_desktop_models()), 1)
+
+
+class DumateWebFallbackTest(unittest.TestCase):
+    """网页接口：生产主域网关层裸 403 → dumate.baidu.com 重试一次。"""
+
+    def _run(self, handler, seen, *, method: str = 'GET',
+             path: str = C.TASKS_PATH, body: dict | None = None):
+        def record(request):
+            seen.append(request)
+            return handler(request)
+
+        def factory(timeout, **kwargs):
+            return httpx.AsyncClient(transport=httpx.MockTransport(record))
+
+        with mock.patch.object(config, 'http_client', new=factory):
+            return asyncio.run(client._web_json(
+                method, path, _COOKIE, body=body))
+
+    def test_bare_forbidden_retries_fallback_host(self) -> None:
+        seen: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.host == 'www.dumate.cn':
+                return httpx.Response(403, json={'error': 'forbidden'})
+            # 换域后 Referer / Origin 跟随实际候选域。
+            self.assertEqual(request.headers['Referer'],
+                             'https://dumate.baidu.com/app')
+            self.assertEqual(request.headers['Origin'],
+                             'https://dumate.baidu.com')
+            return httpx.Response(200, json={'code': 0,
+                                             'result': {'groups': []}})
+
+        payload = self._run(handler, seen)
+        self.assertEqual(payload['code'], 0)
+        self.assertEqual([r.url.host for r in seen],
+                         ['www.dumate.cn', 'dumate.baidu.com'])
+
+    def test_business_403_is_not_retried(self) -> None:
+        seen: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(403, json={'code': 40301,
+                                             'message': '没有权限'})
+
+        with self.assertRaises(PlatformError) as caught:
+            self._run(handler, seen)
+        self.assertEqual(caught.exception.status, 403)
+        self.assertEqual(len(seen), 1, '业务 403 不应换域重试')
+
+    def test_post_body_survives_fallback(self) -> None:
+        seen: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.host == 'www.dumate.cn':
+                return httpx.Response(403, json={'error': 'forbidden'})
+            return httpx.Response(200, json={'code': 0, 'result': {}})
+
+        body = {'task_id': 1, 'source': 'web'}
+        payload = self._run(handler, seen, method='POST',
+                            path=C.TASK_COMPLETE_PATH, body=body)
+        self.assertEqual(payload['code'], 0)
+        for request in seen:
+            self.assertEqual(json.loads(request.content), body,
+                             '换域后 POST body 必须保留')
 
 
 class DumateDesktopTest(unittest.TestCase):

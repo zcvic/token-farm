@@ -26,6 +26,10 @@ WEB_HOSTS = (
     'https://dumate.baidu.com',
     'https://console.bce.baidu.com',
 )
+# 网页接口的生产主域。growth-plan 的 tasks / draw/status 在 www.dumate.cn 上会回
+# 裸 403 `{"error":"forbidden"}`（网关层，无 code/message），同一 Cookie 换
+# dumate.baidu.com 全部 200；主域遇到这种裸 403 时换域重试一次（见 client._web_json）。
+WEB_BASE_FALLBACK = 'https://dumate.baidu.com'
 
 TOKEN_PATH = '/api/dumate/app/token/get'
 USER_INFO_PATH = '/api/dumate/user/info'
@@ -187,4 +191,4 @@ def _load_catalog() -> list[dict]:
 
 
 CATALOG = _load_catalog()
-CATALOG_AS_OF = '2026-11-30'
+CATALOG_AS_OF = '2026-12-07'
