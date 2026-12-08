@@ -77,7 +77,7 @@ from .qoder_accounts import (get_realm_config, gateway_candidates,
                             local_vm_status)
 from pathlib import Path
 
-VERSION = "1.10.5"
+VERSION = "1.10.7"
 
 CURRENT_REALM = os.environ.get("QD_PROXY_DEFAULT_REALM", "cn")
 
@@ -6785,12 +6785,12 @@ def _sse_guard_unstructured_tool_echo(frames, allowed_names=None):
 def _sse_guard_empty_tool_turn(frames, allowed_names=None, audit=None):
     """No visible answer and no executable call is not successful completion.
 
-    Only tool-enabled requests opt in. Ordinary code examples are valid visible
-    answers and are never interpreted or executed as tools.
+    Ordinary code examples are valid visible answers and are never interpreted or
+    executed as tools, so a real answer is never touched. issue #181: the guard no
+    longer requires declared tools - an upstream turn with neither an answer nor an
+    executable call used to be reported as a successful stop, which clients such as
+    ZCode can only show as no text, no tool calls and no usage.
     """
-    if not allowed_names:
-        yield from frames
-        return
     visible, has_call, reasoning_chars, finish, seen = False, False, 0, None, False
     content_chars = 0
     content_prefix = ""
@@ -7771,6 +7771,12 @@ TRANSIENT_MAX_RETRIES = 2          # 同账号额外重试次数（1s、2s 退�
 QUEUE_MAX_ROUNDS = int(os.environ.get("QD_QUEUE_MAX_ROUNDS") or 3)
 QUEUE_WAIT_MAX_SECS = int(os.environ.get("QD_QUEUE_WAIT_MAX_SECS") or 180)
 QUEUE_WAIT_BUDGET_SECS = int(os.environ.get("QD_QUEUE_WAIT_BUDGET_SECS") or 600)
+# issue #181: grace window before the first byte. No heartbeat and no committed
+# response header inside it, so fast failures (queue / quota / model rejection)
+# can still be reported as an HTTP status every client can display. Past it the
+# upstream is merely slow (40-70 s first byte on long context) and the stream is
+# committed so proxies do not drop the idle connection.
+PRESTREAM_GRACE_SECS = float(os.environ.get("QD_PRESTREAM_GRACE_SECS") or 25)
 QUEUE_WAIT_JITTER_SECS = float(os.environ.get("QD_QUEUE_WAIT_JITTER") or 2.0)
 
 # issue #87：排队「可见」还是「快速失败」——
@@ -7896,7 +7902,6 @@ def queue_mode():
     return QUEUE_MODE
 
 
-QUEUE_MSG_WAIT_ZH = "上游模型排队中（10605 / RESOURCE_LIMIT）：已等待 %d 秒，仍在队列中"
 def _is_empty_upstream(holder):
     """True only when aggregate_stream saw no upstream chunk at all (issue #178).
 
@@ -7930,43 +7935,6 @@ EMPTY_UPSTREAM_STREAM_MESSAGE = (
     "上游没有返回任何内容（空流），本轮未完成。请稍后重试；若持续出现，"
     "请核对账号额度、模型与网关运行日志中的上游错误。")
 
-QUEUE_MSG_FAIL_ZH = ("上游模型排队超时（已等待 %d 秒，上限 %d 秒）：请稍后重试，"
-                     "请按建议退避；持续排队原因未确认，不应无限重试或据此判定账号正常/风控。")
-
-
-def visible_queue_acquire(seed_exc, reopen, emit, budget_secs=None, started=None):
-    """visible 模式（issue #87）：在**已建立的流**里等待排队并持续报告进度。
-
-    - emit("queue", info)   ：每轮发一次排队状态（客户端可见「已等待 Ns」）
-    - emit("timeout", info) ：超出预算，info 里有中文原因
-    - emit("error", info)   ：排队后重试遇到其它错误
-    返回 reopen() 的结果；超预算或失败返回 None（调用方负责收尾）。
-    """
-    budget = int(QUEUE_WAIT_BUDGET_SECS if budget_secs is None else budget_secs)
-    start = (time.time() - float(getattr(seed_exc, "waited", 0) or 0)
-             if started is None else started)
-    exc = seed_exc
-    while True:
-        waited = int(max(0, time.time() - start))
-        emit("queue", {"queued": True, "waited_seconds": waited,
-                       "wait_seconds": int(exc.retry_after),
-                       "budget_seconds": budget,
-                       "message": QUEUE_MSG_WAIT_ZH % waited})
-        if time.time() + exc.retry_after > start + budget:
-            emit("timeout", {"waited_seconds": waited, "budget_seconds": budget,
-                             "code": "upstream_queued",
-                             "message": QUEUE_MSG_FAIL_ZH % (waited, budget)})
-            return None
-        time.sleep(min(int(exc.retry_after), 60) + 1
-                   + random.uniform(0, QUEUE_WAIT_JITTER_SECS))
-        try:
-            return reopen()
-        except UpstreamQueued as exc2:
-            exc = exc2
-        except Exception as exc3:
-            emit("error", {"message": "排队等待后重试失败：%s" % str(exc3)[:160],
-                           "code": "upstream_queued_retry_failed"})
-            return None
 
 
 class UpstreamQueued(UpstreamStatus):
@@ -10360,7 +10328,7 @@ def aggregate_stream(resp, model, resp_id=None, holder=None, allowed_names=None,
             finish = "tool_calls"
     elif finish in ("tool_calls", "function_call"):
         raise EmptyToolEcho(0, "missing_tool_call")
-    if (allowed_names and not tool_calls_map and not message.get("content", "").strip()
+    if (not tool_calls_map and not message.get("content", "").strip()
             and finish not in ("length", "content_filter")):
         raise EmptyToolEcho(0, "reasoning_only" if reasoning else "empty_tool_turn")
     out = {
@@ -11676,73 +11644,18 @@ class Handler(BaseHTTPRequestHandler):
             pass
         self._chunked = False
 
-    def _queue_notice(self, flavor, info):
-        """排队提示帧（issue #87 visible 模式）。
+    def _wait_for_upstream_retry(self, seconds):
+        """重开上游前的退避等待（瞬时错误，issue #178）。
 
-        先用 SSE 注释心跳保活，再发一条**客户端可读**的排队状态：
-        chat 走 `qoder_queue` 字段；responses 走 `response.qoder_queue` 事件；
-        anthropic 走 `ping` 事件（带 qoder_queue 附加字段，客户端会忽略未知键）。
-        """
-        self._sse_write(b": ping\n\n")
-        body = json.dumps(info, ensure_ascii=False)
-        if flavor == "anthropic":
-            self._sse_write(("event: ping\ndata: "
-                             + json.dumps({"type": "ping", "qoder_queue": info},
-                                          ensure_ascii=False) + "\n\n").encode("utf-8"))
-        elif flavor == "responses":
-            self._sse_write(("event: response.qoder_queue\ndata: "
-                             + json.dumps({"type": "response.qoder_queue",
-                                           "sequence_number": 0,
-                                           "qoder_queue": info},
-                                          ensure_ascii=False) + "\n\n").encode("utf-8"))
-        else:
-            self._sse_write(("data: " + json.dumps(
-                {"id": "chatcmpl-qoder-queue",
-                 "object": "chat.completion.chunk",
-                 "created": int(time.time()),
-                 "model": info.get("model") or "",
-                 "choices": [{"index": 0, "delta": {"content": ""},
-                              "finish_reason": None}],
-                 "qoder_queue": info}, ensure_ascii=False) + "\n\n").encode("utf-8"))
-
-    def _queue_error_frame(self, flavor, message, waited, budget):
-        """排队超预算（visible 模式）：给明确的中文错误，而不是静默断开。"""
-        info = {"message": message, "waited_seconds": int(waited),
-                "budget_seconds": int(budget), "code": "upstream_queued"}
-        if flavor == "anthropic":
-            self._sse_write(("event: error\ndata: " + json.dumps(
-                {"type": "error", "error": {"type": "overloaded_error",
-                                            "message": message},
-                 "qoder_queue": info}, ensure_ascii=False) + "\n\n").encode("utf-8"))
-        elif flavor == "responses":
-            self._sse_write(("event: response.failed\ndata: " + json.dumps(
-                {"type": "response.failed",
-                 "response": {"status": "failed",
-                              "error": {"code": "upstream_queued",
-                                        "message": message}},
-                 "qoder_queue": info}, ensure_ascii=False) + "\n\n").encode("utf-8"))
-        else:
-            self._sse_write(("data: " + json.dumps(
-                {"error": {"message": message, "type": "upstream_queued",
-                           "code": 503}, "qoder_queue": info},
-                ensure_ascii=False) + "\n\n").encode("utf-8"))
-            self._sse_write(b"data: [DONE]\n\n")
-
-    def _wait_for_upstream_retry(self, seconds, info=None):
-        """重开上游前的等待（issue #178）。
-
-        info 为 None：还没向客户端提交响应，静默等一小段（瞬时错误的退避）。
-        info 非空：可见模式的排队等待——先把流开起来发一条排队提示，等待期间
-        每 5 秒发一次心跳，避免客户端/中间代理因空闲把连接掐断。
-        返回 False 表示等待期间客户端已断开，此时不应再发上游请求。
+        还没提交响应时静默等待，保住 HTTP 状态码这条所有客户端都能显示的通道；
+        已经提交（心跳保活先开了流）则每 5 秒发一次心跳，避免客户端或中间代理
+        按空闲掐断连接。返回 False 表示等待期间客户端已断开，此时不应再发上游请求。
         """
         try:
             seconds = max(0.0, float(seconds))
         except (TypeError, ValueError):
             seconds = 0.0
         try:
-            if info is not None:
-                self._queue_notice("chat", info)
             if not getattr(self, "_chunked", False):
                 time.sleep(seconds)
                 return True
@@ -14120,39 +14033,20 @@ class Handler(BaseHTTPRequestHandler):
                          key_id=self._key_id_for_usage())
             return self._rate_limited(exc)
         except UpstreamQueued as exc:
-            # issue #99：这个入口以前没接 #87 的排队分支，10605 排队会零等待
-            # 直接 503 且丢掉 Retry-After。此刻**还没写过任何字节**
-            # （_sse_begin 尚未调用），所以流内等待不存在「重复 message_start」
-            # 的顾虑——docstring 里那条能力差异只适用于 aggregate_stream 之后。
+            # issue #181: a queue signal that arrives before any output is answered
+            # with 503 + Retry-After right away. The previous visible mode committed a
+            # 200 first and then waited out the budget (measured ~190 s); the timeout
+            # reason could only be written into the stream, and AI SDK clients such as
+            # ZCode do not render in-stream errors, so users saw "model returned no
+            # text". Queue signals after the stream is established still follow the mode.
             _msg, _et = friendly_upstream_error(503, exc.detail)
-            if not want_stream or queue_mode() != "visible":
-                return self._error(503, _msg, _et, retry_after=exc.retry_after)
-            self._sse_begin()
-            _q0 = time.time()
+            record_error(model, 503, exc.detail,
+                         elapsed_ms=int((time.time() - t_start) * 1000),
+                         stream=want_stream,
+                         account=account.uid if account else None,
+                         key_id=self._key_id_for_usage())
+            return self._error(503, _msg, _et, retry_after=exc.retry_after)
 
-            def _emit_q(kind, info):
-                info = dict(info or {})
-                info["model"] = model
-                if kind == "queue":
-                    self._queue_notice("anthropic", info)
-                else:
-                    self._queue_error_frame(
-                        "anthropic", info.get("message") or _msg,
-                        info.get("waited_seconds") or int(time.time() - _q0),
-                        info.get("budget_seconds") or QUEUE_WAIT_BUDGET_SECS)
-
-            _got = visible_queue_acquire(
-                exc,
-                lambda: open_upstream(chat_req, session_key=session_key,
-                                      target_realm=req_realm,
-                                      usage_ctx=usage_ctx),
-                _emit_q, started=_q0)
-            if _got is None:
-                self._sse_end()
-                return
-            upstream, account, _ = _got
-            self.realm_used = usage_ctx.get("realm") or req_realm
-            self.realm_reason = usage_ctx.get("realm_reason") or ""
         except UpstreamStatus as exc:
             # issue #59：PayloadTooLarge(413) 等本地拦下的错误——明确状态码，
             # 不进账号冷却/重试链路（上游根本没收到这个请求）。
@@ -14779,37 +14673,20 @@ class Handler(BaseHTTPRequestHandler):
             self.realm_used = usage_ctx.get("realm") or req_realm
             self.realm_reason = usage_ctx.get("realm_reason") or ""
         except UpstreamQueued as exc:
-            # issue #87：排队——visible 在流内等待并持续报告进度；
-            # fast / 非流式直接 503 + Retry-After + 中文原因。
+            # issue #181: a queue signal that arrives before any output is answered
+            # with 503 + Retry-After right away. The previous visible mode committed a
+            # 200 first and then waited out the budget (measured ~190 s); the timeout
+            # reason could only be written into the stream, and AI SDK clients such as
+            # ZCode do not render in-stream errors, so users saw "model returned no
+            # text". Queue signals after the stream is established still follow the mode.
             _msg, _et = friendly_upstream_error(503, exc.detail)
-            if not want_stream or queue_mode() != "visible":
-                return self._error(503, _msg, _et, retry_after=exc.retry_after)
-            self._sse_begin()
-            _q0 = time.time()
+            record_error(model, 503, exc.detail,
+                         elapsed_ms=int((time.time() - t_start) * 1000),
+                         stream=want_stream,
+                         account=account.uid if account else None,
+                         key_id=self._key_id_for_usage())
+            return self._error(503, _msg, _et, retry_after=exc.retry_after)
 
-            def _emit_q(kind, info):
-                info = dict(info or {})
-                info["model"] = chat_req.get("model") or ""
-                if kind == "queue":
-                    self._queue_notice("responses", info)
-                else:
-                    self._queue_error_frame(
-                        "responses", info.get("message") or _msg,
-                        info.get("waited_seconds") or int(time.time() - _q0),
-                        info.get("budget_seconds") or QUEUE_WAIT_BUDGET_SECS)
-
-            _got = visible_queue_acquire(
-                exc,
-                lambda: open_upstream(chat_req, session_key=session_key,
-                                      target_realm=req_realm,
-                                      usage_ctx=usage_ctx),
-                _emit_q, started=_q0)
-            if _got is None:
-                self._sse_end()
-                return
-            upstream, account, _ = _got
-            self.realm_used = usage_ctx.get("realm") or req_realm
-            self.realm_reason = usage_ctx.get("realm_reason") or ""
         except RateLimited as exc:
             t = time.time() - t_start
             record_error(model, 429, exc.detail[:200],
@@ -15412,37 +15289,20 @@ class Handler(BaseHTTPRequestHandler):
             self.realm_used = usage_ctx.get("realm") or req_realm
             self.realm_reason = usage_ctx.get("realm_reason") or ""
         except UpstreamQueued as exc:
-            # issue #87：排队——visible 在流内等待并持续报告进度；
-            # fast / 非流式给 503 + Retry-After + 中文原因。
+            # issue #181: a queue signal that arrives before any output is answered
+            # with 503 + Retry-After right away. The previous visible mode committed a
+            # 200 first and then waited out the budget (measured ~190 s); the timeout
+            # reason could only be written into the stream, and AI SDK clients such as
+            # ZCode do not render in-stream errors, so users saw "model returned no
+            # text". Queue signals after the stream is established still follow the mode.
             _msg, _et = friendly_upstream_error(503, exc.detail)
-            if not want_stream or queue_mode() != "visible":
-                return self._error(503, _msg, _et, retry_after=exc.retry_after)
-            self._sse_begin()
-            _q0 = time.time()
+            record_error(model, 503, exc.detail,
+                         elapsed_ms=int((time.time() - t_start) * 1000),
+                         stream=want_stream,
+                         account=account.uid if account else None,
+                         key_id=self._key_id_for_usage())
+            return self._error(503, _msg, _et, retry_after=exc.retry_after)
 
-            def _emit_q(kind, info):
-                info = dict(info or {})
-                info["model"] = model
-                if kind == "queue":
-                    self._queue_notice("chat", info)
-                else:
-                    self._queue_error_frame(
-                        "chat", info.get("message") or _msg,
-                        info.get("waited_seconds") or int(time.time() - _q0),
-                        info.get("budget_seconds") or QUEUE_WAIT_BUDGET_SECS)
-
-            _got = visible_queue_acquire(
-                exc,
-                lambda: open_upstream(payload, session_key=session_key,
-                                      target_realm=req_realm,
-                                      usage_ctx=usage_ctx),
-                _emit_q, started=_q0)
-            if _got is None:
-                self._sse_end()
-                return
-            upstream, account, _ = _got
-            self.realm_used = usage_ctx.get("realm") or req_realm
-            self.realm_reason = usage_ctx.get("realm_reason") or ""
         except RateLimited as exc:
             record_error(model, 429, exc.detail[:200],
                          elapsed_ms=int((time.time() - t_start) * 1000),
@@ -15509,10 +15369,13 @@ class Handler(BaseHTTPRequestHandler):
                         committed = True
 
                 def _heartbeat(data):
-                    # 上游迟迟不吐首帧时照常发心跳保活（长上下文首字可达 40–70 秒），
-                    # 此时才提交流。上游的应答帧——数据或错误——通常远早于第一次
-                    # 心跳到达，所以早到的失败仍然能用 HTTP 错误状态码返回。
+                    # issue #181: inside the grace window send nothing and commit
+                    # nothing. Failures (queue / quota / model rejection) arrive within
+                    # seconds, and only an HTTP status is visible to every client. Past
+                    # the window the upstream is merely slow, so commit and keep alive.
                     if not committed:
+                        if (time.time() - t_start) < PRESTREAM_GRACE_SECS:
+                            return
                         _commit()
                     self._sse_write(data)
                 # 流内信封重试（同上：200 建流后信封投 418 的形态），仅在
@@ -15520,7 +15383,7 @@ class Handler(BaseHTTPRequestHandler):
                 attempts = 0
                 cur = upstream
                 pump_exc = None
-                fast_queue, fast_wait = False, 0
+                queue_fail, queue_wait = False, 0
                 # issue #83: cross-realm failover at most once per request
                 _switched71 = False
                 try:
@@ -15547,11 +15410,11 @@ class Handler(BaseHTTPRequestHandler):
                         except UpstreamStatus as exc:
                             _handle_envelope_account_cooldown(account, exc, model=model, session_key=session_key)
                             _q_wait = _envelope_queue_wait(exc)
-                            if (_q_wait > 0 and queue_mode() == "fast"
-                                    and not committed and not emitted):
-                                # fast 的口径是“不等，立即给可重试错误 + Retry-After”，
-                                # 对先 200 建流、再投递排队信封的形态同样适用。
-                                pump_exc, fast_queue, fast_wait = exc, True, _q_wait
+                            if _q_wait > 0 and not emitted:
+                                # issue #181: no long wait while nothing has been sent.
+                                # Uncommitted -> 503 + Retry-After; already committed by
+                                # a keepalive -> write the error frame immediately.
+                                pump_exc, queue_fail, queue_wait = exc, True, _q_wait
                                 break
                             if should_retry_envelope(exc, emitted, attempts, usage_ctx=usage_ctx):
                                 attempts += 1
@@ -15561,18 +15424,10 @@ class Handler(BaseHTTPRequestHandler):
                                        min(attempts + 1, _queue_budget()),
                                        _queue_budget()),
                                     level="WARN", tag="chat")
-                                # 排队要按 retryAfterSeconds 等：可见模式下先把流开起来并
-                                # 告知客户端，等待期间持续发心跳（否则空闲连接会被掐断）。
-                                _notice = None
-                                if _q_wait > 0 and queue_mode() == "visible":
-                                    _notice = {"queued": True, "waited_seconds": int(time.time() - t_start),
-                                               "wait_seconds": int(_q_wait),
-                                               "budget_seconds": QUEUE_WAIT_BUDGET_SECS,
-                                               "message": QUEUE_MSG_WAIT_ZH % int(time.time() - t_start)}
-                                if _notice is not None:
-                                    _commit()
+                                # Non-queue transient error: nothing has been sent yet,
+                                # so a silent backoff keeps the HTTP status channel open.
                                 if not self._wait_for_upstream_retry(
-                                        _envelope_retry_wait(exc, attempts), info=_notice):
+                                        _envelope_retry_wait(exc, attempts)):
                                     record_error(model, 499, "client disconnected while waiting in queue",
                                                  elapsed_ms=int((time.time() - t_start) * 1000),
                                                  stream=True, account=account.uid if account else None,
@@ -15635,14 +15490,14 @@ class Handler(BaseHTTPRequestHandler):
                             pass
                 if pump_exc is not None:
                     exc = pump_exc
-                    if fast_queue and not committed:
+                    if queue_fail and not committed:
                         # 与 HTTP 层排队一致：503 + Retry-After + 中文原因，客户端自己重试
                         record_error(model, 503, exc.detail,
                                      elapsed_ms=int((time.time() - t_start) * 1000), stream=True,
                                      account=account.uid if account else None,
                                      key_id=self._key_id_for_usage())
                         _msg, _et = friendly_upstream_error(503, exc.detail)
-                        return self._error(503, _msg, _et, retry_after=int(fast_wait))
+                        return self._error(503, _msg, _et, retry_after=int(queue_wait))
                     # issue #100：同上——RateLimited 没有 .status
                     _cst = _exc_http_status(exc, 429)
                     wall = int((time.time() - t_start) * 1000)

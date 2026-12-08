@@ -439,5 +439,52 @@ class VendorManifestTest(unittest.TestCase):
             self.assertIn(name, manifest)
 
 
+class EmptyTurnGuardTest(unittest.TestCase):
+    """1.10.7（issue #181）：空轮次判定不再要求声明工具。
+
+    上游只回 reasoning、或什么都不回，以前在「请求没声明 tools」时会被当成
+    成功 stop 交给客户端，表现是「没有文本、没有工具调用、没有 usage」。
+    """
+
+    def _frames(self, delta: dict, finish: str = 'stop') -> list[bytes]:
+        import json as _json
+        payload = {'choices': [{'delta': delta, 'finish_reason': finish}]}
+        return [('data: ' + _json.dumps(payload) + '\n\n').encode('utf-8')]
+
+    def test_reasoning_only_turn_fails_without_declared_tools(self) -> None:
+        from server.platforms.qoder._vendor import qoder_proxy
+        with self.assertRaises(qoder_proxy.EmptyToolEcho):
+            list(qoder_proxy._sse_guard_empty_tool_turn(
+                self._frames({'reasoning_content': 'thinking...'})))
+
+    def test_visible_content_still_passes(self) -> None:
+        from server.platforms.qoder._vendor import qoder_proxy
+        frames = self._frames({'content': 'hello'})
+        self.assertEqual(list(qoder_proxy._sse_guard_empty_tool_turn(frames)), frames)
+
+    def test_length_finish_is_not_treated_as_empty(self) -> None:
+        from server.platforms.qoder._vendor import qoder_proxy
+        frames = self._frames({}, finish='length')
+        self.assertEqual(list(qoder_proxy._sse_guard_empty_tool_turn(frames)), frames)
+
+
+class PrestreamGraceTest(unittest.TestCase):
+    """1.10.7（issue #181）：首字节前的心跳不再提交响应头。
+
+    排队 / 额度 / 模型拒绝都在几秒内到达，只有 HTTP 状态码是所有客户端都能显示的；
+    流内错误块 AI SDK 类客户端不渲染。超过 grace 才视为「上游只是慢」并提交保活。
+    """
+
+    def test_grace_defaults_to_25_seconds(self) -> None:
+        from server.platforms.qoder._vendor import qoder_proxy
+        self.assertEqual(qoder_proxy.PRESTREAM_GRACE_SECS, 25.0)
+
+    def test_visible_queue_helpers_are_gone(self) -> None:
+        from server.platforms.qoder._vendor import qoder_proxy
+        for name in ('visible_queue_acquire', '_queue_notice',
+                     '_queue_error_frame', 'QUEUE_MSG_WAIT_ZH'):
+            self.assertFalse(hasattr(qoder_proxy, name), name)
+
+
 if __name__ == '__main__':
     unittest.main()
