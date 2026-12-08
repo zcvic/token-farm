@@ -204,9 +204,10 @@ token 锁，同一把锁不可重入会死锁。所有写接口由路由记审�
 - 对外模型 id 统一加 `dumate/` 前缀（如 `dumate/model-text`）。
 - 模型清单优先读本机客户端 `qianfan_desk_xdg/<account>/config/opencode/opencode.json`
   ，其次读缓存，最后回落到包内 `catalog.json` 快照。
-- 内置快照按安装版 `1.0.99.581` 与线上 `/models`（48 条）刷新（`asOf=2026-11-30`），
-  新增 `doubao-seed-2-1-lite` / `ernie-v55-flash-preview` / `glm-5` / `glm-54` /
-  `qwen4-max`；临时条目 `tmp1-model-text` 与 `model-text` 重复，不收进目录。
+- 内置快照按 2026-12-07 客户端默认目录刷新（`asOf=2026-12-07`，33 条）：新增
+  `gpt-5-6-sol` / `gpt-5-6-terra` / `gpt-6-1-sol` / `gpt-6-2-astra` / `gpt-6-astra` /
+  `gpt-6-sol` / `minimax-m4`，下线已不可用的 `glm-5`；临时条目 `tmp1-model-text`
+  与 `model-text` 重复，不收进目录。
 - 上游只认 `max_tokens`：`max_completion_tokens` 会先收敛成单一 `max_tokens`
   （两值不等取较大者），再按模型实测上限钳制。
 - 思考档位只对同一后端的白名单模型生效，见 `server/platforms/dumate/reasoning.py`。
