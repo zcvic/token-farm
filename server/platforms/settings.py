@@ -295,6 +295,8 @@ _MOBOOK = _NATIVE_POOL
 _TABBIT = _NATIVE_POOL
 # AStudio 是原生选号 / 在线目录 / 签到 / 积分余额；没有「保底积分」选号。
 _ASTUDIO = _NATIVE_POOL
+# Meoo 是原生选号 / 在线目录 / 签到 / 积分余额；没有「保底积分」选号。
+_MEOO = _NATIVE_POOL
 # 组合是虚拟平台，没有自己的账号 / 目录，但**会话粘性**直接决定它会不会把
 # 同一段对话拆到多个成员平台（缓存作废，上下文被反复重读）。它与 Trae /
 # Loomy 用同一组开关，运维可以关掉或调整时长，而不必改代码 / 重启。
@@ -319,6 +321,7 @@ _BY_PLATFORM: dict[str, frozenset[str]] = {
     'mobook': _MOBOOK,
     'tabbit': _TABBIT,
     'astudio': _ASTUDIO,
+    'meoo': _MEOO,
     'combo': _COMBO,
 }
 

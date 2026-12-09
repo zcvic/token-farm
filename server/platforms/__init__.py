@@ -77,6 +77,10 @@
     模型名以 `astudio/` 为前缀。两种凭据：模型凭据（JWT）走 OpenAI Responses
     网关，网页会话 Cookie 管积分与每日登录积分；签到以「每日登录赠送」流水
     为唯一判据，没有流水就不算成功。
+  · Meoo（meoo）—— 原生实现（秒悟），单区域平台，模型名以 `meoo/` 为前缀。
+    个人 AK 管身份 / 积分，项目 AK 管 OpenAI 兼容网关（缺则用个人 AK 现场开通），
+    网页 Cookie（可选）管每日登录积分；设备授权拿不到 Cookie，没有就明确说
+    签到不可用。
   · 组合（combo）—— **虚拟平台**：没有账号，只把 `combo/<name>` 按权重
     分发给上面这些真实平台。因此不在界面里露出（`ui_visible=False`）。
 """
@@ -107,6 +111,7 @@ from .bailu import adapter as bailu_adapter
 from .mobook import adapter as mobook_adapter
 from .tabbit import adapter as tabbit_adapter
 from .astudio import adapter as astudio_adapter
+from .meoo import adapter as meoo_adapter
 from .combo import adapter as combo_adapter
 
 # 注册内置平台。放在 import 之后而不是模块顶层逐个 register，是为了让
@@ -131,6 +136,7 @@ register(bailu_adapter)
 register(mobook_adapter)
 register(tabbit_adapter)
 register(astudio_adapter)
+register(meoo_adapter)
 register(combo_adapter)
 
 __all__ = [
