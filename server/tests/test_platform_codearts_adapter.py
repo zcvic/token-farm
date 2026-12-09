@@ -789,6 +789,27 @@ class ChatProtocolTest(unittest.TestCase):
         self.assertEqual(model.status, 400)
         self.assertIsNone(client.classify(200, {'text': 'ok'}))
 
+    def test_classify_maps_new_param_error_codes_to_400(self) -> None:
+        """001001014 工具类型 / 001001028 top_p=0 也是请求问题，不是账号故障。
+
+        参考仓 bc261fc330：这两类业务码以 406 结尾，旧口径会落到 502 并被当成
+        上游故障轮转、冷却账号。
+        """
+        for payload in (
+            {'error_code': 'InferHub.001001014.406',
+             'error_msg': 'Tool type is invalid'},
+            {'error_code': 'InferHub.001001028.406',
+             'error_msg': 'top_p cannot be zero'},
+            {'error_code': 'InferHub.001001005.400',
+             'error_msg': 'The request param is invalid'},
+        ):
+            with self.subTest(code=payload['error_code']):
+                err = client.classify(200, payload)
+                self.assertIsNotNone(err)
+                self.assertEqual(err.status, 400)
+                self.assertTrue(C.is_bad_request(payload['error_code']))
+                self.assertFalse(C.is_model_error(payload['error_msg']))
+
     def test_gateway_transient_and_waf_classification(self) -> None:
         apig = 'InferHub.APIG.0101.404 The API does not exist or has not been published'
         self.assertTrue(C.is_gateway_transient(apig))
@@ -994,6 +1015,33 @@ class CodeArtsAdapterTest(_DbCase):
             self.adapter._assert_known_model('some-new-model')
         self.assertEqual(ctx.exception.code, 'model_not_found')
         self.adapter._assert_known_model('glm-5.2')
+
+    def test_request_params_validated_before_upstream(self) -> None:
+        """max_tokens 超模型上限 / top_p=0 在本地就返回 400（参考仓 bc261fc330）。"""
+        self._seed()
+        catalog.cache_put('ca_1', [
+            {'id': 'GLM-5.2', 'max_tokens': 65536}])
+        # 上限之内：放行。
+        self.adapter._assert_request_params('GLM-5.2', {'max_tokens': 65536})
+        self.adapter._assert_request_params('glm-5.2', {'max_completion_tokens': 1024})
+        for body in ({'max_tokens': 65537}, {'max_completion_tokens': 70000}):
+            with self.subTest(body=body), self.assertRaises(PlatformError) as ctx:
+                self.adapter._assert_request_params('GLM-5.2', body)
+            self.assertEqual(ctx.exception.status, 400)
+            self.assertEqual(ctx.exception.code, 'invalid_request')
+            self.assertIn('65536', ctx.exception.message)
+        # 目录里没有该模型 / 没有 max_tokens：保持透传，不拿猜测值拦客户端。
+        self.adapter._assert_request_params('some-unlisted-model',
+                                            {'max_tokens': 100000})
+        catalog.cache_put('ca_1', [{'id': 'GLM-5.2'}])
+        self.adapter._assert_request_params('GLM-5.2', {'max_tokens': 100000})
+        # top_p 必须大于 0 且不超过 1。
+        for value in (0, -0.1, 1.1):
+            with self.subTest(top_p=value), self.assertRaises(PlatformError) as ctx:
+                self.adapter._assert_request_params('GLM-5.2', {'top_p': value})
+            self.assertEqual(ctx.exception.status, 400)
+        self.adapter._assert_request_params('GLM-5.2', {'top_p': 1})
+        self.adapter._assert_request_params('GLM-5.2', {'top_p': 0.5})
 
     def test_upstream_model_normalizes_case_and_alias(self) -> None:
         self.assertEqual(self.adapter.upstream_model('default'), C.DEFAULT_MODEL)

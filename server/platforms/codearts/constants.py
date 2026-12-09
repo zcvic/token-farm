@@ -149,7 +149,11 @@ MODEL_ERROR_MARKERS = (
     'tm.000010051', '无权调用该模型',
 )
 # 请求参数无效（客户端问题）。
-BAD_REQUEST_MARKERS = ('inferhub.001001005', 'request param is invalid')
+BAD_REQUEST_MARKERS = (
+    'inferhub.001001005', 'request param is invalid',
+    'inferhub.001001014', 'tool type is invalid',
+    'inferhub.001001028', 'top_p cannot be zero',
+)
 # 上游该账号排队已满（TPM / 并发会话 / 429）：换一个号即可，不冷却账号。
 QUEUE_LIMIT_MARKERS = (
     'tm.00001041', '并发会话', 'inferhub.modelarts.81111.429', 'tpm limit',

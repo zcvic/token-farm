@@ -1006,6 +1006,29 @@ class CodeArtsAdapter(PlatformAdapter):
             raise PlatformError(f'CodeArts 没有模型 {text}', status=400,
                                 code='model_not_found')
 
+    def _assert_request_params(self, model: str, body: dict) -> None:
+        """选号前校验请求参数，避免把客户端错误打给上游再连累账号健康。
+
+        参考仓 bc261fc330：`max_tokens` 超过模型目录声明的输出上限时，上游以
+        `InferHub.001001005 request param is invalid` 拒绝（issue #9 实测
+        DeepSeek-V4.1-Flash >64K 必现）；`top_p` 为 0 会触发
+        `InferHub.001001028`。这两类都是请求形状问题，换号结果相同，应在本地
+        快速失败并给可读 400。
+        """
+        limit = catalog.max_output_tokens(model)
+        if limit > 0:
+            for key in ('max_tokens', 'max_completion_tokens'):
+                value = _num(body.get(key))
+                if value is not None and int(value) > limit:
+                    raise PlatformError(
+                        f'max_tokens {int(value)} 超过模型 {model} 的输出上限 '
+                        f'{limit}', status=400, code='invalid_request')
+        top_p = _num(body.get('top_p'))
+        if top_p is not None and not (0 < top_p <= 1):
+            raise PlatformError(
+                f'top_p 必须大于 0 且不超过 1（当前 {top_p}）', status=400,
+                code='invalid_request')
+
     async def _chat_accounts(self, model: str, body: dict) -> PlatformChat:
         wrapper_model = f'{self.model_prefix}{model}'
         runtime = runtime_settings.load(self.name)
@@ -1018,6 +1041,7 @@ class CodeArtsAdapter(PlatformAdapter):
             self._affinity.set_ttl(runtime['session_affinity_ttl'])
 
         self._assert_known_model(model)
+        self._assert_request_params(model, body)
         candidates = self._candidates(affinity)
         if not candidates:
             raise PlatformError(

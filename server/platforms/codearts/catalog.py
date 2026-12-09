@@ -178,6 +178,19 @@ def has_live_catalog() -> bool:
     return False
 
 
+def max_output_tokens(model: str) -> int:
+    """模型目录里声明的最大输出 token 上限（多个账号取最大）。
+
+    只读进程内缓存，不联网。没有声明时返回 0，调用方应保持透传。
+    """
+    key = str(model or '').strip().lower()
+    limit = 0
+    for item in all_models():
+        if str(item.get('id') or '').strip().lower() == key:
+            limit = max(limit, int(_num(item.get('max_tokens')) or 0))
+    return limit
+
+
 # ── 来源退避 ────────────────────────────────────────────────
 def src_blocked(uid: str, source: str) -> bool:
     until = _src_fail.get((str(uid or ''), source)) or 0.0
