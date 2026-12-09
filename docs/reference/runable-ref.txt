@@ -1,0 +1,71 @@
+# Runable 协议事实 —— 本仓库 Runable 适配层的参考
+#
+# 参考范围：ddfc1991/magpie-runable-auth 的 index.mjs（协议实现）与 README.md
+#           （模型表、额度与限制说明）。该仓库是 OpenCode 插件形态，本项目只取
+#           协议事实，在 server/platforms/runable/ 里用 httpx + 标准库原生重写，
+#           不引入插件运行时、不复制源码。
+# 来源 / 锚点 / 测试见 docs/reference/refs.json 的 `sources.runable`。
+
+# 协议事实（已落地）
+#   · 凭证：runable.com 的**网页会话 token**（登录后从发往 api.runable.com 的
+#     请求里读 `Authorization` 头，或从 Cookies 里取那串长 token）。
+#     没有 OAuth、没有 refresh token：会话过期只能重新登录拿新 token。
+#     导入阶段不联网（没有非计费的校验接口），失效由第一次对话的 401 判定。
+#     → server/platforms/runable/store.py + adapter.import_account / refresh_account
+#   · 对话：POST https://api.runable.com/api/chat/text
+#     头：Authorization: Bearer <token>、Accept: text/event-stream、
+#         Origin: https://runable.com、Referer: https://runable.com/、
+#         User-Agent: Mozilla/5.0 (Linux; Android 14) MagpieRunable/1.1.0、
+#         x-runable-device: dweb/a69d4f72ddd711c660237adaf5c76287ac5473f5
+#     体：{id, trigger:"submit-message", modelId, message:{id, role:"user",
+#         parts:[{type:"text", text:"<压平后的整段文本>"}]}}
+#     **不是** OpenAI 兼容接口：没有 messages 数组，也没有标准 responses/chunks。
+#     → client.open_chat + chat.build_request
+#   · 响应：自定义 SSE 事件，逐行 `data: {json}`：
+#       {"type":"text-delta","delta":"…"}
+#       {"type":"reasoning-delta","delta":"…"}
+#       {"type":"finish"} / {"type":"abort"}
+#       {"type":"error","errorText":"…"}
+#     解析器同时容忍 `text_delta` / `textDelta` 与 `error` / `message` 字段别写，
+#     以及 JSON 被上游拆成多行（累积到空行再解析）。
+#     → client.iter_events + chat.StreamTranslator
+#   · 消息压平：单条 user 直接取文本；多轮拼
+#       [system]\n…、[user]\n…、[assistant]\n…，
+#       tool 角色写 `[tool result for call <id>]`，assistant 的 tool_calls 写成
+#       `[model called tools: name(args); …]`。
+#     → chat.flatten_messages
+#   · 长度上限：上游约 7800～8000 字符（超过直接 400）。本实现取 7800：
+#     工具说明最多占 40%，正文超预算时保留头部 400 字 + 截断标记 + 最新尾部，
+#     最后再硬截到 7800。参考实现同样是「保留头尾、丢中间」。
+#     → constants.MAX_PROMPT_CHARS / INSTRUCTION_CAP_RATIO / TRUNCATE_HEAD_CHARS
+#   · 模型：只有三个免费 Claude 模型：
+#       anthropic/claude-sonnet-5.5（默认）、anthropic/claude-sonnet-5.0、
+#       anthropic/claude-haiku-5.5。
+#     Opus / Fable 是付费档，**故意不收录**：模型名不在白名单时适配器直接 400，
+#     不把请求发到上游白跑一次。上游没有模型列表接口（/api/models 404），目录是
+#     内置快照。
+#     → constants.FREE_MODELS / adapter._canonical_model / catalog
+#   · 额度：**没有公开的额度 / 用量接口**（/api/credits、/api/usage 等均 404，
+#     SSE 里也不带积分）。真实剩余积分只能看 runable.com 网页，所以 `usage()`
+#     如实返回「上游不提供」，不伪造 0。
+#     → adapter.usage
+#   · 错误映射（与参考实现同一口径）：
+#       401 会话过期   → 冻 6 小时 + 标记「登录已失效」
+#       402 额度耗尽   → 冻 1 小时
+#       403 被拒       → 冻 10 分钟
+#       429 限流       → 冻 60 秒（保留 retry-after）
+#       400 请求写错   → 直接上抛，不换号（含非免费模型）
+#       5xx / 链路错误 → 只换号，不冷却、不归因到账号
+#     → client.response_error + adapter._cooldown / _chat_accounts
+#   · usage：上游不返回 token 数，按「字符 ÷ 1.7」估算（与豆包同一口径）。
+#     → constants.CHARS_PER_TOKEN + chat.StreamTranslator.usage_dict
+
+# 有意不跟
+#   · 不引入参考仓库的插件 / 工具运行时：只重写协议，账号池与网关仍在本项目内。
+#   · 不做「工具调用边流正文边解析」：参考实现会先输出工具 JSON 正文、再补
+#     tool_calls，客户端可能把 JSON 当正文执行一遍。本实现带 tools 时**缓冲正文**，
+#     收尾解析：命中工具调用就只发 tool_calls，没命中才一次性发正文。
+#     → chat.StreamTranslator(buffer_tools=True)
+#   · 不探测额度：没有非计费且稳定的额度端点；「刷新」只更新时间戳，不消耗额度。
+#   · 不实现图片 / 附件上行：本轮未实测，宁可明确不支持，也不把图片悄悄丢掉。
+#   · 不做自动签到：Runable 没有签到概念（每日积分由使用 / 订阅决定）。

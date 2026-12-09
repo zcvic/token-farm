@@ -349,6 +349,20 @@
         "server/tests/test_platform_accio_adapter.py"
       ],
       "note": "0.2.1-rc.5 在 npm 上不存在，版本线是主版本 + 日期后缀；另以本机桌面客户端 0.39.3 的 app.asar 静态阅读校正版本、域名与请求字段"
+    },
+    "runable": {
+      "ref": "docs/reference/runable-ref.txt",
+      "repo": "https://github.com/ddfc1991/magpie-runable-auth",
+      "branch": "master",
+      "anchor": "e54762adb88f8d5fe6406e7a50d8bf8b2bfcaec9",
+      "checked": "e54762adb88f8d5fe6406e7a50d8bf8b2bfcaec9",
+      "adapter": "server/platforms/runable",
+      "tests": [
+        "server/tests/test_platform_runable_adapter.py"
+      ],
+      "watch": [
+        "index.mjs"
+      ]
     }
   }
 }

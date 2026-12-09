@@ -51,6 +51,12 @@ refresh，模型目录在线拉取，对话是标准 OpenAI Chat Completions；�
 对话是 Gemini 风格信封——`token` 放在请求体、工具参数分片到达需要跨帧合并。
 它**没有签到端点**，积分只有每日 / 每月 / 推荐三个只读桶。
 
+最新接入的是 **Runable**（`runable/` 前缀，详见 §20）：单区域平台，凭证是
+runable.com 的**网页会话 token**（手工粘贴，没有 refresh、没有网页登录）。
+对话是自定义 SSE，请求体只有一条**压平后的文本**（不是 `messages` 数组），
+适配器内部翻译成 OpenAI chunk；只有三个免费 Claude 模型，上游没有额度查询
+接口，usage 按字符 ÷ 1.7 估算。
+
 ---
 
 ## 1. 目标与非目标
@@ -2995,3 +3001,113 @@ legacy 门禁。响应信封是 `{success, code, message, data}`，`success !== 
   与「粘回调链接」。
 - **写死离线模型快照**、**跨区借用目录**、**改写 system prompt 绕风控**、
   **force-model 静默改写**：都会让用户看到一个上游并不支持的模型 / 请求。
+
+## 20. Runable
+
+原生实现，包在 `server/platforms/runable/`，只用 httpx + 标准库。Runable
+（runable.com）没有开放平台 API，协议事实来自社区插件
+`ddfc1991/magpie-runable-auth`（MIT）的 `index.mjs` 与 `README.md`，只取协议、
+不引入插件运行时。已核对范围与「有意不跟」见 `docs/reference/runable-ref.txt`。
+
+### 20.1 单区域与模型
+
+Runable 是**单区域**平台（`realm_aware=False`），模型名以 `runable/` 为前缀，
+账号与统计统一 `realm='cn'`。上游模型 id 本身含斜杠，因此对外名字有两层斜杠：
+
+| 对外模型名 | 上游 `modelId` |
+| --- | --- |
+| `runable/anthropic/claude-sonnet-5.5` | `anthropic/claude-sonnet-5.5`（默认） |
+| `runable/anthropic/claude-sonnet-5.0` | `anthropic/claude-sonnet-5.0` |
+| `runable/anthropic/claude-haiku-5.5` | `anthropic/claude-haiku-5.5` |
+
+网关只剥一层平台前缀，内层 `/` 原样保留。三个短名也可以直接写
+（`runable/claude-sonnet-5.0`），由适配器补成完整 id。Opus / Fable 是付费档，
+**故意不收录**：模型名不在免费白名单时适配器直接回 400，不把请求发到上游白跑
+一次积分。
+
+上游没有模型列表接口（`/api/models` 404），所以目录是内置快照；`/v1/models`
+与密钥白名单校验都直接用这三条，不联网、不缓存。
+
+### 20.2 凭据与导入
+
+| 字段 | 说明 |
+| --- | --- |
+| `token` | runable.com 的**网页会话 token**；`access_token` / `session_token` / `authorization` 都按同一字段处理 |
+| `expiresAt` | 可选；不填不影响使用，401 时会被标记「登录已失效」 |
+
+- 登录 runable.com 后，从浏览器开发者工具里发往 `api.runable.com` 的请求复制
+  `Authorization` 头（`Bearer <token>`）或 Cookies 里的那串长 token 即可；
+- 没有 refresh token、没有网页登录：会话过期只能重新登录换 token；
+- 导入阶段**不联网**：凡是非计费的校验接口上游都不提供，探活靠第一次对话的
+  401；「刷新」只更新时间戳，不偷偷消耗一次对话；
+- 同一串 token 重复导入命中同一个 `rn_…` uid（token 哈希派生），覆盖而不是新增；
+- 文件权限按高敏处理；接口只回 `token_preview` 尾部，明文永不下发浏览器。
+
+### 20.3 请求与 SSE
+
+Runable **不是 OpenAI 兼容接口**，对话端点是自定义事件流：
+
+```
+POST https://api.runable.com/api/chat/text
+Authorization: Bearer <token>
+Accept: text/event-stream
+Origin: https://runable.com
+Referer: https://runable.com/
+User-Agent: Mozilla/5.0 (Linux; Android 14) MagpieRunable/1.1.0
+x-runable-device: dweb/a69d4f72ddd711c660237adaf5c76287ac5473f5
+```
+
+请求体只有一条压平后的文本，不是 `messages` 数组：
+
+```json
+{"id":"<uuid>","trigger":"submit-message","modelId":"anthropic/claude-sonnet-5.5",
+ "message":{"id":"<uuid>","role":"user","parts":[{"type":"text","text":"…"}]}}
+```
+
+响应事件：`text-delta` / `reasoning-delta` / `finish` / `abort` / `error`。
+适配器内部翻译成 OpenAI `chat.completion.chunk`，流式由网关补 `data: [DONE]`；
+非流式聚合成 `chat.completion`。上游不返回 usage，按「字符 ÷ 1.7」估算（与豆包
+同一口径），这是估算值，不能拿去对账。
+
+### 20.4 压平、截断与工具调用
+
+- 单条 user 消息直接取文本；多轮拼 `[system]\n…`、`[user]\n…`、
+  `[assistant]\n…`，tool 角色写 `[tool result for call <id>]`；
+- 上游约 7800～8000 字符硬上限，超过直接 400。本实现取 **7800**：工具说明最多
+  占 40%；正文超预算时保留头部 400 字 + 截断标记 + 最新尾部，最后硬截到 7800；
+- Runable 没有原生 function calling。带 `tools` 时把工具清单写进提示词，约定
+  模型只输出一段 JSON；收尾解析成 OpenAI `tool_calls`（兼容 ```json 代码块与
+  正文前缀）；
+- **带 tools 时正文先缓冲**：参考实现边流正文边解析，客户端会先看到工具 JSON、
+  再收到 `tool_calls`。本实现收尾再判定：命中工具调用就只发 `tool_calls`，
+  没命中才一次性发正文。代价是这类请求没有逐字流式，换来客户端不会把工具 JSON
+  当正文执行。
+
+### 20.5 调度与失败分级
+
+与其它原生平台同一套选号：权重 SWRR + LRU、会话亲和、单账号并发闸门、
+`max_accounts_try`。冷却时长是**固定值**（不开放 `cooldown_*` 设置）：
+
+| 失败 | 处理 |
+| --- | --- |
+| `401` 会话过期 | 换号 + 冻 **6 小时**，账号标记「登录已失效」 |
+| `402` 额度耗尽 | 换号 + 冻 **1 小时** |
+| `403` 被拒 | 换号 + 冻 **10 分钟** |
+| `429` 限流 | 换号 + 冻 **60 秒**（保留 `retry-after`） |
+| `400` / 模型不在白名单 | 不换号，原样回给调用方 |
+| `5xx` / 网络错误 | 只换号，不冷却、不归因到账号 |
+
+### 20.6 额度
+
+上游**没有公开的额度 / 用量接口**（`/api/credits`、`/api/usage` 等均 404，SSE
+里也不带积分）。真实剩余积分只能看 runable.com 网页；账号页的「额度」如实返回
+「上游不提供」，不伪造 0。因此平台设置里没有 `catalog_*` / `credits_*`，避免
+出现「保存成功但行为不变」的假开关。
+
+### 20.7 有意不跟
+
+- **图片 / 附件上行**：本轮未实测，明确报不支持，不把图片悄悄丢掉；
+- **自动签到**：Runable 没有签到概念；
+- **探测额度**：没有稳定且不计费的端点，刷新不消耗额度；
+- **插件运行时 / 源码副本**：只按协议事实原生重写；
+- **边流正文边解析工具 JSON**：见 §20.4 的缓冲取舍。

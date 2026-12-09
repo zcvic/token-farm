@@ -26,6 +26,7 @@
 | `codearts-ref.txt` | `server/platforms/codearts/` | 华为云 CodeArts |
 | `autoclaw-ref.txt` | `server/platforms/autoclaw/` | AutoClaw（智谱 / Z.ai） |
 | `accio-ref.txt` | `server/platforms/accio/` | Accio（阿里国际站） |
+| `runable-ref.txt` | `server/platforms/runable/` | Runable |
 | `workbuddy-panel-ref.txt` | 面板上游 `workbuddy-manager` | 协议事实与有意偏离 |
 
 ## 约定
