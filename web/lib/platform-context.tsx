@@ -94,9 +94,10 @@ export function PlatformProvider({children}: {children: React.ReactNode}) {
     setLoading(true);
     try {
       const {platforms: list} = await platformApi.list();
-      // Discovery / Kilo / Cline 仍能通过网关前缀与组合使用，只是不进
-      // 右上角下拉。过滤放在取数处：下方「已保存平台不在清单里」的回落
-      // 逻辑因此也会把上一版选中它们的会话退回 WorkBuddy。
+      // Kilo / Cline 仍能通过网关前缀与组合使用，只是不进右上角下拉；
+      // Discovery（书生·端砚）已取消默认隐藏，会正常露出。过滤放在取数处：
+      // 下方「已保存平台不在清单里」的回落逻辑因此也会把上一版选中它们的
+      // 会话退回 WorkBuddy。
       setPlatforms(filterSwitchablePlatforms(list ?? []));
       setError('');
       setLoaded(true);

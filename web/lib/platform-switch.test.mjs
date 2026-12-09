@@ -6,7 +6,7 @@
  * 或走 Python 包装：`python -m unittest server.tests.test_platform_switch`
  *
  * 为什么值得单独测：平台清单来自后端注册表，过滤写错**不会报错**——
- * Discovery / Kilo / Cline 又出现在下拉里，或者一个正常平台被误伤消失。
+ * Kilo / Cline 又出现在下拉里，或者一个正常平台被误伤消失。
  */
 import {
   filterSwitchablePlatforms,
@@ -29,7 +29,7 @@ function check(name, got, want) {
 
 /* ── 单个平台判定 ─────────────────────────────────────────────── */
 
-check('Discovery 被隐藏', isSwitchHidden('discovery'), true);
+check('Discovery 不隐藏', isSwitchHidden('discovery'), false);
 check('Kilo 被隐藏', isSwitchHidden('kilo'), true);
 check('Cline 被隐藏', isSwitchHidden('cline'), true);
 check('大小写与空白不影响', isSwitchHidden('  Kilo '), true);
@@ -40,8 +40,8 @@ check('DuMate 不隐藏', isSwitchHidden('dumate'), false);
 check('MiniMax 不隐藏', isSwitchHidden('minimax'), false);
 check('Qoder 不隐藏', isSwitchHidden('qoder'), false);
 check('空值不隐藏', isSwitchHidden(undefined), false);
-check('隐藏集合只包含三者', [...SWITCH_HIDDEN_PLATFORMS],
-  ['discovery', 'kilo', 'cline']);
+check('隐藏集合只包含 Kilo / Cline', [...SWITCH_HIDDEN_PLATFORMS],
+  ['kilo', 'cline']);
 
 /* ── 清单过滤 ─────────────────────────────────────────────────── */
 
@@ -57,7 +57,7 @@ const names = (rows) => rows.map((row) => row.name);
 
 check('过滤后只剩可见平台',
   names(filterSwitchablePlatforms(platforms)),
-  ['trae', 'loomy', 'dumate']);
+  ['trae', 'discovery', 'loomy', 'dumate']);
 check('保持后端给出的顺序',
   names(filterSwitchablePlatforms([{name: 'dumate'}, {name: 'trae'}, {name: 'kilo'}])),
   ['dumate', 'trae']);

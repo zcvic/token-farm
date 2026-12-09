@@ -1,10 +1,10 @@
 /**
  * 顶部「平台切换」的下拉清单（纯函数）。
  *
- * Discovery / Kilo / Cline 的适配器仍然注册着：账号页、模型目录、网关前缀
- * （`discovery/…`、`kilo/…`、`cline/…`）与组合都还能用。这里藏掉的只是
+ * Kilo / Cline 的适配器仍然注册着：账号页、模型目录、网关前缀
+ * （`kilo/…`、`cline/…`）与组合都还能用。这里藏掉的只是
  * **右上角下拉里的入口**——不让用户以为它们是本面板主推的平台，也避免
- * 误切过去后落到一个空账号页。
+ * 误切过去后落到一个空账号页。Discovery（书生·端砚）已取消默认隐藏。
  *
  * ⚠️ 本模块**不得引入任何运行时 import**（只有类型 import，编译后被抹掉），
  * 原因同 `platform-account-list.ts`：测试用 Node 的 type stripping 直接
@@ -13,7 +13,6 @@
 
 /** 不在平台切换里露出的平台名（小写）。 */
 export const SWITCH_HIDDEN_PLATFORMS: readonly string[] = [
-  'discovery',
   'kilo',
   'cline',
 ];

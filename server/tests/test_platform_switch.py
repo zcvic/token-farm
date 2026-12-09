@@ -1,8 +1,9 @@
 """平台切换（前端逻辑，用 Node 执行）。
 
-Discovery / Kilo / Cline 已注册、能路由、能进组合，但**不该出现在右上角的
-平台下拉里**。这层过滤写错不会报错：三个平台又出现在下拉里，或者一个正常
-平台被误伤消失。所以用行为测试跑真实实现，而不是在 Python 里复制一份名单。
+Kilo / Cline 已注册、能路由、能进组合，但**不该出现在右上角的平台下拉里**；
+Discovery（书生·端砚）已取消默认隐藏，应正常露出。这层过滤写错不会报错：
+Kilo / Cline 又出现在下拉里、Discovery 被误藏，或者一个正常平台被误伤消失。
+所以用行为测试跑真实实现，而不是在 Python 里复制一份名单。
 
 没有 Node（或版本太旧）时**跳过**而不是失败。
 """
@@ -46,7 +47,7 @@ class PlatformSwitchBehaviourTest(unittest.TestCase):
     @unittest.skipUnless(_NODE, '未安装 node，跳过前端逻辑测试')
     @unittest.skipUnless(_MAJOR is not None and _MAJOR >= _MIN_MAJOR,
                          f'需要 node ≥ {_MIN_MAJOR}（type stripping），当前 {_MAJOR}')
-    def test_switch_hides_discovery_kilo_cline(self) -> None:
+    def test_switch_hides_kilo_cline(self) -> None:
         self.assertTrue(_SCRIPT.is_file(), f'缺少测试脚本: {_SCRIPT}')
 
         def run_once() -> subprocess.CompletedProcess:
@@ -84,7 +85,7 @@ class PlatformSwitchWiringTest(unittest.TestCase):
     """前端接线：平台清单必须经过过滤再交给下拉。
 
     这条是「不报错的错」：不接线时过滤函数本身全绿，但下拉里照样能看到
-    Discovery / Kilo / Cline。
+    Kilo / Cline。
     """
 
     def test_platform_context_filters_switch_options(self) -> None:
