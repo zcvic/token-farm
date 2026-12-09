@@ -59,6 +59,24 @@ runable.com 的**网页会话 token**（手工粘贴，没有 refresh、没有�
 适配器内部翻译成 OpenAI chunk；只有三个免费 Claude 模型，上游没有额度查询
 接口，usage 按字符 ÷ 1.7 估算。
 
+再往后的五个签到平台都是「原生重写 + 共享骨架」：`server/platforms/keystore.py`
+（账号文件存储）、`gateway.py`（选号 / 冷却 / 会话亲和）、`openai_gateway.py`
+（OpenAI 兼容请求层）承担公共部分，每个平台的 `client.py` 只拼地址与请求头、
+`adapter.py` 只声明差异。
+
+- **白鹿 BAILU**（`bailu/` 前缀，详见 §21）：API Key（`sk-…`）走 `bailucode.com`
+  OpenAI 兼容网关，门户 Cookie 查积分（`addonTokens ÷ 1000`）与每日签到；签到
+  可能弹 Cap 人机验证，没有 ticket 时只尝试领取并如实报告，不伪造成功。
+- **墨宝 MoBook**（`mobook/` 前缀，§22）：API Key 走墨宝模型网关，网页 Cookie
+  （`_tk` / `_uid` + 签名）查墨点与签到。
+- **Tabbit**（`tabbit/` 前缀，§23）：`token` Cookie（RS256 JWT）走自定义三步
+  SSE；积分只有周期用量百分比，签到场景固定 `desktop_pet`。
+- **讯飞星辰 AStudio**（`astudio/` 前缀，§24）：模型凭据走 OpenAI Responses
+  网关，网页 Cookie 查积分；签到以「每日登录赠送」流水为唯一判据。
+- **秒悟 Meoo**（`meoo/` 前缀，§25）：个人 AK 管身份 / 积分，项目 AK 走 OpenAI
+  兼容网关（可现场开通），网页 Cookie 管每日登录积分；网关单请求体 1 MiB 上限，
+  客户端按字节预算裁剪。
+
 ---
 
 ## 1. 目标与非目标
@@ -3146,3 +3164,44 @@ x-runable-device: dweb/a69d4f72ddd711c660237adaf5c76287ac5473f5
 - **探测额度**：没有稳定且不计费的端点，刷新不消耗额度；
 - **插件运行时 / 源码副本**：只按协议事实原生重写；
 - **边流正文边解析工具 JSON**：见 §20.4 的缓冲取舍。
+
+## 21. 白鹿（BAILU）
+
+原生实现，包在 `server/platforms/bailu/`，只用 httpx + 标准库。协议事实来自社区
+插件 `magpie-community/plugins` 的 `packages/bailucode`（MIT），只取协议、不引入
+插件运行时。核对范围与「有意不跟」见 `docs/reference/bailu-ref.txt`。
+
+### 21.1 单区域与模型
+
+单区域（`realm_aware=False`），模型名前缀 `bailu/`。对话走 OpenAI 兼容网关
+`https://bailucode.com/openapi/v1`，目录来自 `GET /models`，拉不到时退回内置种子。
+默认模型 `bailu-2.9-preview`。
+
+### 21.2 凭据与导入
+
+| 字段 | 说明 |
+| --- | --- |
+| `apiKey` | `sk-…`，调模型网关 |
+| `cookie` | 门户会话 Cookie，查积分与签到 |
+
+- 两种凭据互相独立，可以只给一个；`supports_cookie_import` / `supports_key_import`
+  都打开，手工导入时整段 Cookie 按 `{cookie}`、裸 Key 按 `{key}` 提交；
+- 同一凭据重复导入命中同一个 `bl_…` uid，覆盖而不是新增；
+- 明文只落盘，接口只回 `token_preview` / `console_token_preview`。
+
+### 21.3 积分与签到
+
+- 余额：读门户页 `GET https://bailucode.com/auth/` 内嵌的 `var S = {...}`，取
+  `planRemain` 与 `addonTokens`，`addonTokens ÷ 1000 = 积分`；
+- 签到：`POST https://bailucode.com/api/auth`，`{action:"claim_daily_checkin"}`，
+  可选带 `captcha_ticket`；
+- **人机验证如实报告**：没有 ticket 时照常尝试领取，被拒就返回「需人机验证」，
+  绝不伪造签到成功；
+- 302 会话过期、403 Cloudflare 验证页都按掉登录 / 验证处理。
+
+### 21.4 有意不跟
+
+- 不求解人机验证；
+- 不写死签到奖励：金额以门户接口返回为准；
+- 不引入插件运行时。
+

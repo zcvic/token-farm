@@ -28,6 +28,7 @@
 | `autoclaw-ref.txt` | `server/platforms/autoclaw/` | AutoClaw（智谱 / Z.ai） |
 | `accio-ref.txt` | `server/platforms/accio/` | Accio（阿里国际站） |
 | `runable-ref.txt` | `server/platforms/runable/` | Runable |
+| `bailu-ref.txt` | `server/platforms/bailu/` | 白鹿 BAILU |
 | `workbuddy-panel-ref.txt` | 面板上游 `workbuddy-manager` | 协议事实与有意偏离 |
 
 ## 约定

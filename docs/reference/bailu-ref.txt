@@ -1,0 +1,39 @@
+# BAILU（白鹿）协议事实 —— 本仓库 BAILU 适配层的参考
+#
+# 参考范围：magpie-community/plugins 的 packages/bailucode（src/*.mjs 与
+#           README.md）。该包是 OpenCode 插件形态，本项目只取协议事实，在
+#           server/platforms/bailu/ 里用 httpx + 标准库原生重写，不引入插件
+#           运行时、不复制源码。
+# 来源 / 锚点 / 测试见 docs/reference/refs.json 的 `sources.bailu`。
+
+# 协议事实（已落地）
+#   · 两种凭据，互相独立：
+#       - API Key（`sk-…`）：调模型网关，对话与模型目录。
+#       - 门户会话 Cookie：积分余额与每日签到，登录 bailucode.com 后整段粘贴。
+#     → store.py（key_fields = apiKey / cookie）
+#   · 对话 / 目录：OpenAI 兼容网关
+#       BASE_URL = https://bailucode.com/openapi/v1
+#       GET  /models
+#       POST /chat/completions   Authorization: Bearer sk-…
+#     → client.chat / open_chat / fetch_models
+#   · 余额：门户页 https://bailucode.com/auth/ 内嵌 `var S = {...}`，从中读
+#     `planRemain` 与 `addonTokens`；`addonTokens ÷ 1000 = 积分`。
+#     302 = 会话过期，403 = Cloudflare 拦截，都按掉登录处理；页面结构变化时
+#     明确报「未找到 var S」而不是猜。
+#     → client.fetch_portal + ADDON_TOKENS_PER_CREDIT
+#   · 签到：POST https://bailucode.com/api/auth
+#       {action:"claim_daily_checkin"}，可选带 `captcha_ticket`。
+#     上游要求门户 Cookie，且可能弹 Cap 人机验证。**本实现不绕过验证**：
+#     没有 ticket 就照常尝试领取，被拒时如实返回「需人机验证」，不伪造成功。
+#     另外支持两个额外领取动作（claim_anthropic_promo / claim_openclaw_promo），
+#     走 /api/api_keys。
+#     → client.claim + CLAIM_ACTIONS + adapter.checkin
+#   · 错误映射：401 / 302 会话过期 → 掉登录；403 验证页 → captcha；其余按
+#     上游原话上抛，不猜码。
+#     → client.response_error + adapter.checkin
+
+# 有意不跟
+#   · 不引入参考包的插件运行时：账号池、选号与网关都在本项目内。
+#   · 不实现人机验证求解：没有 ticket 时只做「尝试 + 如实报告」，绝不为凑
+#     签到成功而伪造结果。
+#   · 不把签到奖励写死：金额以门户接口返回为准，接口没给就记 0。
