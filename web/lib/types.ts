@@ -2245,6 +2245,13 @@ export interface PlatformInfo {
    */
   supports_cookie_import?: boolean;
   /**
+   * 能否把一段**裸凭据**（API Key / token）直接粘进来导入：为 true 时前端在
+   * 「手工导入」里把裸串按 `{key: '...'}` 提交。与 `supports_cookie_import`
+   * 并列——前者管整段 Cookie，后者管裸 token。
+   * 缺省时前端退回兼容名单（旧后端没有这个字段）。
+   */
+  supports_key_import?: boolean;
+  /**
    * 账号是否分国内版 / 国际版（Trae）。
    *
    * 为 true 时前端显示右上角的版本切换，并按账号 / 模型的 `realm` 过滤；
@@ -2346,6 +2353,12 @@ export interface PlatformAccount {
   has_console_token?: boolean;
   /** 控制台 Token 的脱敏预览（与 `token_preview` 同一口径） */
   console_token_preview?: string;
+  /** 是否有网页 Cookie（签到 / 每日登录积分）。白鹿 / 墨宝 / Tabbit / Meoo 等。 */
+  has_cookie?: boolean;
+  /** 是否有项目 AK（Meoo 调模型网关的凭证）。 */
+  has_project_ak?: boolean;
+  /** 项目 AK 的脱敏预览（与 `token_preview` 同一口径） */
+  project_ak_preview?: string;
   /** desktop = 一键导入自本机客户端（刷新后会回写 IDE）；web = 网页登录；manual = 手工粘贴 */
   source: 'desktop' | 'web' | 'manual';
   createdAt: number;

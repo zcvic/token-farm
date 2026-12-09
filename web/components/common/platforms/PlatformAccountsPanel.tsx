@@ -152,6 +152,63 @@ function creditNum(value: number | null | undefined,
 }
 
 /**
+ * 手工导入弹窗的说明 / 占位文案：平台 → i18n 键后缀。
+ *
+ * 以前是一长串三元表达式，每加一个平台就多一层缩进；改成查表后新增平台只加
+ * 一行，`t()` 的参数是运行时拼出来的键，取不到会退回通用文案。
+ */
+const IMPORT_DESC_SUFFIX: Record<string, string> = {
+  loomy: 'Loomy',
+  dumate: 'Dumate',
+  doubao: 'Doubao',
+  lingxi: 'Lingxi',
+  raccoon: 'Raccoon',
+  codearts: 'Codearts',
+  autoclaw: 'Autoclaw',
+  accio: 'Accio',
+  discovery: 'Discovery',
+  bailu: 'Bailu',
+  mobook: 'MoBook',
+  tabbit: 'Tabbit',
+  astudio: 'AStudio',
+  meoo: 'Meoo',
+};
+
+const IMPORT_PLACEHOLDER_SUFFIX = IMPORT_DESC_SUFFIX;
+
+/** 空账号态说明的平台 → i18n 键后缀（`platforms.noAccountsDesc<suffix>`）。 */
+const NO_ACCOUNTS_SUFFIX: Record<string, string> = {
+  dumate: 'Dumate',
+  doubao: 'Doubao',
+  lingxi: 'Lingxi',
+  raccoon: 'Raccoon',
+  codearts: 'Codearts',
+  autoclaw: 'Autoclaw',
+  accio: 'Accio',
+  bailu: 'Bailu',
+  mobook: 'MoBook',
+  tabbit: 'Tabbit',
+  astudio: 'AStudio',
+  meoo: 'Meoo',
+};
+
+/** 积分来源说明的平台 → i18n 键后缀（`platforms.creditsHint<suffix>`）。 */
+const CREDITS_HINT_SUFFIX: Record<string, string> = {
+  qoder: 'Qoder',
+  trae: 'Trae',
+  loomy: 'Loomy',
+  kilo: 'Kilo',
+  codearts: 'Codearts',
+  autoclaw: 'Autoclaw',
+  accio: 'Accio',
+  bailu: 'Bailu',
+  mobook: 'MoBook',
+  tabbit: 'Tabbit',
+  astudio: 'AStudio',
+  meoo: 'Meoo',
+};
+
+/**
  * 非 WorkBuddy 平台的账号管理（原「多平台」页里的账号部分）。
  *
  * 这个组件连页面外壳一起渲染：PageHeader（标题 / 说明 / 操作按钮）+ 账号列表。
@@ -200,6 +257,14 @@ export function PlatformAccountsPanel({
    */
   const supportsCookieImport = info?.supports_cookie_import
     ?? (platform === 'dumate' || platform === 'doubao' || platform === 'lingxi');
+  /**
+   * 能否把一段**裸凭据**（API Key / token）直接粘进来导入。
+   *
+   * 由后端能力位下发（`supports_key_import`），前端不按平台名硬编码：裸串按
+   * `{key: '...'}` 提交，后端各平台都把 `key` 当主凭据别名。整段 Cookie 仍走
+   * 上面的 `supportsCookieImport` 分支。
+   */
+  const supportsKeyImport = !!info?.supports_key_import;
   const realmScope = platformRealmOf(realm);
   const scopedAccounts = useMemo(
     () => (realmAware ? filterByPlatformRealm(accounts, realm) : accounts),
@@ -746,6 +811,10 @@ export function PlatformAccountsPanel({
         // 自己清洗（refresh token 只支持 JSON 字段，因为两段裸 token 无法
         // 无歧义分开）。
         body = {access_token: raw};
+      } else if (supportsKeyImport && !looksLikeJson) {
+        // 单段裸凭据（API Key / Bearer token）的平台：按 `{key}` 提交，后端各
+        // 平台都把 `key` 当主凭据别名。整段 Cookie 已在上面的分支按 Cookie 处理。
+        body = {key: raw};
       } else {
         notify.err(t('platforms.importInvalid'));
         return;
@@ -957,21 +1026,9 @@ export function PlatformAccountsPanel({
   const busyAny = busy !== '';
   // 积分来源按平台区分：Trae 走权益接口，Qoder 走内置网关的余额快照。
   // 以前这里只有一句写死「Trae 权益接口」的文案，Qoder 页会显示错误的说明。
-  const creditsHint = platform === 'qoder'
-    ? t('platforms.creditsHintQoder')
-    : platform === 'trae'
-      ? t('platforms.creditsHintTrae')
-      : platform === 'loomy'
-        ? t('platforms.creditsHintLoomy')
-        : platform === 'kilo'
-          ? t('platforms.creditsHintKilo')
-          : platform === 'codearts'
-            ? t('platforms.creditsHintCodearts')
-            : platform === 'autoclaw'
-              ? t('platforms.creditsHintAutoclaw')
-              : platform === 'accio'
-                ? t('platforms.creditsHintAccio')
-                : t('platforms.creditsHint');
+  const creditsHint = t(CREDITS_HINT_SUFFIX[platform]
+    ? `platforms.creditsHint${CREDITS_HINT_SUFFIX[platform]}`
+    : 'platforms.creditsHint');
 
   /**
    * 余额单位：Kilo 的余额是美元（`unit='usd'`），Trae 国际版也是。
@@ -1400,21 +1457,9 @@ export function PlatformAccountsPanel({
           <EmptyState
             icon={KeyRound}
             title={t('platforms.noAccounts')}
-            description={platform === 'dumate'
-              ? t('platforms.noAccountsDescDumate')
-              : platform === 'doubao'
-                ? t('platforms.noAccountsDescDoubao')
-                : platform === 'lingxi'
-                  ? t('platforms.noAccountsDescLingxi')
-                  : platform === 'raccoon'
-                    ? t('platforms.noAccountsDescRaccoon')
-                    : platform === 'codearts'
-                      ? t('platforms.noAccountsDescCodearts')
-                      : platform === 'autoclaw'
-                        ? t('platforms.noAccountsDescAutoclaw')
-                        : platform === 'accio'
-                          ? t('platforms.noAccountsDescAccio')
-                          : t('platforms.noAccountsDesc')}
+            description={t(NO_ACCOUNTS_SUFFIX[platform]
+              ? `platforms.noAccountsDesc${NO_ACCOUNTS_SUFFIX[platform]}`
+              : 'platforms.noAccountsDesc')}
             className="flex flex-col items-center justify-center p-8 text-center"
           >
             {/* 空态里给的是**这个平台真正能用**的入口：没有本机客户端可导入的
@@ -1501,6 +1546,13 @@ export function PlatformAccountsPanel({
                   // 连签天数：后端按自然日回溯算好（小浣熊 / 豆包 / 灵犀），
                   // MiniMax 的字段叫 `streak`。没有这个字段的平台不显示。
                   const streakDays = a.checkin?.continuous_days ?? a.checkin?.streak ?? null;
+                  // 凭证列：双凭据平台（端砚 / 白鹿 / 墨宝 / AStudio / Meoo）可能
+                  // 只有「另一个」凭据。`token_preview` 是主凭据的尾部几位，
+                  // 主凭据缺失时退回控制台 Token / 项目 AK 的预览。
+                  const hasCredential = a.has_token || a.has_console_token
+                    || a.has_project_ak;
+                  const credentialText = a.token_preview || a.console_token_preview
+                    || a.project_ak_preview || '';
                   return (
                     <TableRow key={a.uid} className="border-b border-border/40">
                       <TableCell className="pl-4">
@@ -1631,12 +1683,12 @@ export function PlatformAccountsPanel({
                         <div className="flex flex-wrap items-center gap-1">
                           <span className={cn(
                             'font-mono text-[11px]',
-                            (a.has_token || a.has_console_token)
+                            hasCredential
                               ? 'text-muted-foreground'
                               : 'text-amber-600 dark:text-amber-400',
                           )}>
-                            {(a.has_token || a.has_console_token)
-                              ? a.token_preview
+                            {hasCredential
+                              ? credentialText
                               : t('platforms.tokenMissing')}
                           </span>
                           {a.has_refresh_token && (
@@ -2400,25 +2452,9 @@ export function PlatformAccountsPanel({
           <DialogHeader>
             <DialogTitle>{t('platforms.importTitle')}</DialogTitle>
             <DialogDescription>
-              {platform === 'loomy'
-                ? t('platforms.importDescLoomy')
-                : platform === 'dumate'
-                  ? t('platforms.importDescDumate')
-                  : platform === 'doubao'
-                    ? t('platforms.importDescDoubao')
-                    : platform === 'lingxi'
-                      ? t('platforms.importDescLingxi')
-                      : platform === 'raccoon'
-                        ? t('platforms.importDescRaccoon')
-                        : platform === 'codearts'
-                          ? t('platforms.importDescCodearts')
-                          : platform === 'autoclaw'
-                            ? t('platforms.importDescAutoclaw')
-                            : platform === 'accio'
-                              ? t('platforms.importDescAccio')
-                              : platform === 'discovery'
-                                ? t('platforms.importDescDiscovery')
-                                : t('platforms.importDesc')}
+              {t(IMPORT_DESC_SUFFIX[platform]
+                ? `platforms.importDesc${IMPORT_DESC_SUFFIX[platform]}`
+                : 'platforms.importDesc')}
             </DialogDescription>
           </DialogHeader>
           <DialogBody className="max-h-[min(640px,calc(100dvh-12rem))]">
@@ -2431,25 +2467,9 @@ export function PlatformAccountsPanel({
               <Textarea
                 value={importText}
                 onChange={(e) => setImportText(e.target.value)}
-                placeholder={platform === 'loomy'
-                  ? t('platforms.importPlaceholderLoomy')
-                  : platform === 'dumate'
-                    ? t('platforms.importPlaceholderDumate')
-                    : platform === 'doubao'
-                      ? t('platforms.importPlaceholderDoubao')
-                      : platform === 'lingxi'
-                        ? t('platforms.importPlaceholderLingxi')
-                        : platform === 'raccoon'
-                          ? t('platforms.importPlaceholderRaccoon')
-                          : platform === 'codearts'
-                            ? t('platforms.importPlaceholderCodearts')
-                            : platform === 'autoclaw'
-                              ? t('platforms.importPlaceholderAutoclaw')
-                              : platform === 'accio'
-                                ? t('platforms.importPlaceholderAccio')
-                                : platform === 'discovery'
-                                  ? t('platforms.importPlaceholderDiscovery')
-                                  : t('platforms.importPlaceholder')}
+                placeholder={t(IMPORT_PLACEHOLDER_SUFFIX[platform]
+                  ? `platforms.importPlaceholder${IMPORT_PLACEHOLDER_SUFFIX[platform]}`
+                  : 'platforms.importPlaceholder')}
                 className="field-sizing-fixed min-h-40 overflow-auto font-mono text-[11px]"
                 spellCheck={false}
                 autoFocus
