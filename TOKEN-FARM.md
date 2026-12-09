@@ -5,8 +5,9 @@
 **MiniMax Code**、**Discovery（Intern TokenPlan）**、**Kilo**、**Cline**、
 **豆包（Doubao）**、**WPS 灵犀（Lingxi）**、**商汤小浣熊（Raccoon）**、
 **华为云 CodeArts 码道（CodeArts Agent）**、**AutoClaw（智谱 / Z.ai）**、
-**Accio（阿里国际站 AI 电商工作台）** 与 **Runable** 十六类账号，统一对外
-提供 OpenAI 兼容接口。
+**Accio（阿里国际站 AI 电商工作台）**、**Runable**、**白鹿（BAILU）**、
+**墨宝（MoBook）**、**Tabbit**、**讯飞星辰（AStudio）** 与 **秒悟（Meoo）**
+二十一类账号，统一对外提供 OpenAI 兼容接口。
 
 本项目派生自 [`workbuddy-manager`](https://github.com/ithtelab/workbuddy-manager)
 （MIT）。上游的全部能力都保留且行为不变 —— 账号池、扫码纳管、签到保活、密钥分发、
@@ -14,7 +15,7 @@ IP / 模型白名单、用量与日志。在此之上新增：
 
 | 新增 | 位置 | 说明 |
 |---|---|---|
-| 平台适配层 | `server/platforms/` | 以 `Platform` 契约为边界，WorkBuddy 仍委托给 `workbuddy2api`，Trae / Loomy / DuMate / MiniMax Code / Discovery / Kilo / Cline / 豆包 / 灵犀 / 小浣熊 / CodeArts / AutoClaw / Accio / Runable 为原生实现，Qoder 用内置网关 |
+| 平台适配层 | `server/platforms/` | 以 `Platform` 契约为边界，WorkBuddy 仍委托给 `workbuddy2api`，Trae / Loomy / DuMate / MiniMax Code / Discovery / Kilo / Cline / 豆包 / 灵犀 / 小浣熊 / CodeArts / AutoClaw / Accio / Runable / 白鹿 / 墨宝 / Tabbit / AStudio / Meoo 为原生实现（后五者共用 `keystore.py` / `gateway.py` / `openai_gateway.py` 骨架），Qoder 用内置网关 |
 | Trae 适配器 | `server/platforms/trae/` | 账号存储 / 令牌刷新 / 签到 / 额度 / 模型 / 对话（SSE → OpenAI chunk） |
 | Qoder 适配器 | `server/platforms/qoder/` | 账号 / 签到 / 额度 / 模型 / 对话；协议层内置在 `_vendor/`，无需额外部署 |
 | Loomy 适配器 | `server/platforms/loomy/` | 账号 / 微信扫码登录（含手机号补绑）/ 手机验证码登录 / 本机会话导入 / 签到 / 积分 / 模型 / 对话；账号服务与 OpenAI 兼容网关均为原生实现，无额外部署 |
@@ -30,7 +31,12 @@ IP / 模型白名单、用量与日志。在此之上新增：
 | AutoClaw 适配器 | `server/platforms/autoclaw/` | 账号（access JWT + 一次性 refresh + 持久化设备号）/ token 轮换（先落盘再使用）/ 双区（`autoclawcn/`、`autoclawcom/`）/ 国内短信验证码登录 + 国际 OAuth「打开授权页 + 粘回调」/ 按区域独立的在线模型目录 / 签到（任务列表判断，无任务不算失败）/ 积分钱包与流水 / 对话（OpenAI 兼容 SSE，空流报错）；`810000` 只冷却单模型 |
 | Accio 适配器 | `server/platforms/accio/` | 账号（OAuth 2.0 + PKCE(S256) 回环登录，access + refresh + 秒级 `expiresAt` 归一化）/ 双区（`acciocn/`、`acciocom/`，仅登录页域名不同）/ 手工导入（含 `ac_token` Cookie 解包）/ 在线模型目录（`/api/llm/config/v2`，倍率拼进展示名）/ 积分三桶（每日 / 每月 / 推荐，`/api/entitlement/*`）/ 对话（Gemini 风格帧 → OpenAI chunk，工具参数跨帧合并）；**无签到端点**，402 冷至次日 24:00、429 冷 1 小时 |
 | Runable 适配器 | `server/platforms/runable/` | 账号（runable.com 网页会话 token，手工粘贴，无 refresh / 无网页登录）/ 消息压平（多轮 → `[system]` / `[user]` / `[assistant]` 单条文本）/ 7800 字符截断 / 自定义 SSE（`text-delta` / `reasoning-delta` / `finish` / `error` → OpenAI chunk）/ 内置三个免费 Claude 模型（付费档本地 400）/ 工具调用按提示词 + JSON 解析模拟（带 tools 时缓冲正文）；单区域前缀 `runable/`，无签到、无额度接口，usage 按字符 ÷1.7 估算 |
-| 网关分流 | `server/routers/gateway.py` | 模型名带 `traecn/` / `traecom/` / `qodercn/` / `qodercom/` / `loomy/` / `dumate/` / `minimaxcn/` / `minimaxcom/` / `discovery/` / `kilo/` / `cline/` / `doubao/` / `lingxi/` / `raccoon/` / `codearts/` / `autoclawcn/` / `autoclawcom/` / `acciocn/` / `acciocom/` / `runable/` 前缀走对应平台（旧式 `trae/` / `qoder/` / `minimax/` / `autoclaw/` / `accio/` 继续兼容），其余保持原样走 WorkBuddy |
+| 白鹿适配器 | `server/platforms/bailu/` | 账号（API Key `sk-…` + 门户 Cookie，可只给一种）/ OpenAI 兼容网关 `bailucode.com/openapi/v1` / 门户 `var S` 积分（`addonTokens ÷ 1000`）/ 每日签到（`/api/auth` `claim_daily_checkin`，人机验证被拒时如实报告）/ 模型目录 → 内置种子；单区域前缀 `bailu/` |
+| 墨宝适配器 | `server/platforms/mobook/` | 账号（API Key + 网页 Cookie `_tk` / `_uid`，可只给一种）/ OpenAI 兼容模型网关 / 网页接口签名（`MD5(排序 key+value + APP_SECRET).toUpperCase()`）/ 墨点余额 / 签到状态与领取；单区域前缀 `mobook/` |
+| Tabbit 适配器 | `server/platforms/tabbit/` | 账号（`token` Cookie，RS256 JWT；两站账号库独立，先 `.com` 后 `.ai`）/ 自定义三步 SSE（rooms → runs → join）翻译 OpenAI chunk / 周期用量百分比（`usage_percentage`）/ 签到场景 `desktop_pet`（`signed` / `already_signed` 才算成功）/ 403 code 492 判付费墙；单区域前缀 `tabbit/` |
+| AStudio 适配器 | `server/platforms/astudio/` | 账号（模型凭据 + 网页会话 Cookie，可只给一种）/ OpenAI **Responses** 网关 / 积分余额 `totalBalance` / 会员与每日登录配置 / 签到以「每日登录赠送」流水为唯一判据（弹窗 complete 后轮询）/ 只有模型凭据的账号 `checkin_eligible=False`；单区域前缀 `astudio/` |
+| Meoo 适配器 | `server/platforms/meoo/` | 账号（个人 AK + 项目 AK + 可选网页 Cookie）/ 个人 AK 查身份与积分（`availableBalance`）/ 项目 AK 自动开通并落盘 / OpenAI 兼容网关，请求体 1 MiB 上限按字节预算裁剪 / 每日登录积分需网页 Cookie（设备授权拿不到）；单区域前缀 `meoo/` |
+| 网关分流 | `server/routers/gateway.py` | 模型名带 `traecn/` / `traecom/` / `qodercn/` / `qodercom/` / `loomy/` / `dumate/` / `minimaxcn/` / `minimaxcom/` / `discovery/` / `kilo/` / `cline/` / `doubao/` / `lingxi/` / `raccoon/` / `codearts/` / `autoclawcn/` / `autoclawcom/` / `acciocn/` / `acciocom/` / `runable/` / `bailu/` / `mobook/` / `tabbit/` / `astudio/` / `meoo/` 前缀走对应平台（旧式 `trae/` / `qoder/` / `minimax/` / `autoclaw/` / `accio/` 继续兼容），其余保持原样走 WorkBuddy |
 | 多平台接口 | `server/routers/platforms.py` | `/api/platforms/*`：账号、导入、刷新、签到、额度、模型 |
 | 多平台页面 | `web/app/(main)/accounts/page.tsx`、`models/page.tsx` | 顶部平台下拉切换；账号 / 模型页随平台更换数据源，分版本的平台（Trae / Qoder / MiniMax Code）再按国内版 / 国际版过滤，统计与日志按平台过滤 |
 | 设计文档 | [`docs/multi-platform.md`](docs/multi-platform.md) | 契约、路由、凭据安全、已知限制 |
@@ -350,6 +356,11 @@ MANAGER_REPO = os.environ.get('WB_MANAGER_REPO') or 'zcvic/token-farm'
 | `autoclaw-ref` | [AutoClawProxyAPI](https://github.com/VVVVVILK/AutoClawProxyAPI)（MIT）、[opencode-autoclaw-auth](https://github.com/hubo1989/opencode-autoclaw-auth)（MIT）、[AutoClaw2api](https://github.com/hj01857655/AutoClaw2api)、[autoclaw2api](https://github.com/ZFXing-lite/autoclaw2api)、[autoclaw-switch](https://github.com/apmengzi/autoclaw-switch)（MIT） | AutoClaw 双区协议事实来源，**原生重写**、无副本 | 对照双区基址 / `X-Auth-Sign` / 短信与 OAuth 登录 / 目录 / 对话 / 签到，改 `server/platforms/autoclaw/` |
 | `accio-ref` | `dsh-providers-hub`（MIT，DSH 插件包）、本机桌面客户端 0.39.3（`app.asar` 静态阅读） | Accio 双站协议事实来源，**原生重写**、无副本 | 对照双区登录页 / OAuth PKCE / `generateContent` 信封 / 目录倍率 / 积分三桶，改 `server/platforms/accio/` |
 | `runable-ref` | [magpie-runable-auth](https://github.com/ddfc1991/magpie-runable-auth)（MIT） | Runable 协议事实来源，**原生重写**、无副本 | 对照会话 token / 压平请求体 / 自定义 SSE / 免费模型白名单 / 冷却口径，改 `server/platforms/runable/` |
+| `bailu-ref` | [magpie-community/plugins](https://github.com/magpie-community/plugins) 的 `packages/bailucode`（MIT） | 白鹿协议事实来源，**原生重写**、无副本 | 对照网关 / 门户 `var S` 积分 / `claim_daily_checkin` 与人机验证口径，改 `server/platforms/bailu/` |
+| `mobook-ref` | 同上 `packages/mobook`（MIT） | 墨宝协议事实来源，**原生重写**、无副本 | 对照模型网关 / 网页签名 / 墨点与签到，改 `server/platforms/mobook/` |
+| `tabbit-ref` | 同上 `packages/tabbit`（MIT） | Tabbit 协议事实来源，**原生重写**、无副本 | 对照 `token` JWT / 三步 SSE / 周期用量 / 签到场景，改 `server/platforms/tabbit/` |
+| `astudio-ref` | 同上 `packages/astudio`（MIT） | 讯飞星辰协议事实来源，**原生重写**、无副本 | 对照 Responses 网关 / 账号面信封 / 流水式签到判据，改 `server/platforms/astudio/` |
+| `meoo-ref` | 同上 `packages/meoo`（MIT） | 秒悟协议事实来源，**原生重写**、无副本 | 对照个人 / 项目 AK / 项目开通 / 1 MiB 请求体预算 / 每日登录积分，改 `server/platforms/meoo/` |
 
 上游 Go 源码（workbuddy2api）已经并入本仓库的 `upstream/`，日常直接在这里改，
 不再从外部仓库 fetch / merge。面板侧新能力的参考来源是
