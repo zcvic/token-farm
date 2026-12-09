@@ -175,6 +175,11 @@ class GatewayPassthroughTest(unittest.TestCase):
         #   · platforms/accio/protocol.py：与上一条互补的**请求侧**翻译——历史里
         #     的 assistant `tool_calls` 要改写成 Gemini 的 `functionCall`。它只
         #     构造上行请求体，不碰转发路径。
+        #   · platforms/runable/chat.py：Runable 的对话端点只有一条压平文本，
+        #     **没有原生 function calling**。带 tools 时适配器把工具清单写进
+        #     提示词，收尾再把模型输出的 JSON 解析成 `tool_calls`；这是模拟层，
+        #     不是转发路径，且只作用于 `runable/` 前缀。解析不出就原样透传正文，
+        #     不会改写上游返回。
         allow = {'routers/anthropic.py', 'routers/responses.py', 'services/tencent.py',
                  'platforms/trae/chat.py', 'platforms/trae/client.py',
                  'platforms/trae/text_tools.py',
@@ -182,7 +187,8 @@ class GatewayPassthroughTest(unittest.TestCase):
                  'platforms/cline/client.py',
                  'platforms/lingxi/chat.py', 'platforms/lingxi/adapter.py',
                  'platforms/raccoon/client.py', 'platforms/codearts/client.py',
-                 'platforms/accio/chat.py', 'platforms/accio/protocol.py'}
+                 'platforms/accio/chat.py', 'platforms/accio/protocol.py',
+                 'platforms/runable/chat.py'}
         root = Path(__file__).resolve().parents[2] / 'server'
         # Qoder 的内置网关是**第三方源码副本**（vendor 自 qoder2api-hub），它的
         # `tool_calls` 处理属于 Qoder 私有协议 ↔ OpenAI 的翻译层，与 trae/chat.py
