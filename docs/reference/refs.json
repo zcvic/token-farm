@@ -422,6 +422,20 @@
       "watch": [
         "packages/tabbit/**"
       ]
+    },
+    "astudio": {
+      "ref": "docs/reference/astudio-ref.txt",
+      "repo": "https://github.com/magpie-community/plugins",
+      "branch": "main",
+      "anchor": "d9faa1bb75ac03e16d14c3e63770b9b3b6cc61ac",
+      "checked": "d9faa1bb75ac03e16d14c3e63770b9b3b6cc61ac",
+      "adapter": "server/platforms/astudio",
+      "tests": [
+        "server/tests/test_platform_astudio_adapter.py"
+      ],
+      "watch": [
+        "packages/astudio/**"
+      ]
     }
   }
 }

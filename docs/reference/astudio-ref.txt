@@ -1,0 +1,42 @@
+# AStudio（讯飞星辰）协议事实 —— 本仓库 AStudio 适配层的参考
+#
+# 参考范围：magpie-community/plugins 的 packages/astudio（src/*.mjs 与
+#           README.md）。该包是 OpenCode 插件形态，本项目只取协议事实，在
+#           server/platforms/astudio/ 里用 httpx + 标准库原生重写，不引入插件
+#           运行时、不复制源码。
+# 来源 / 锚点 / 测试见 docs/reference/refs.json 的 `sources.astudio`。
+
+# 协议事实（已落地）
+#   · 两种凭据，互相独立：
+#       - 模型凭据（`Bearer` 令牌）：调模型网关，对话与模型目录。
+#       - 网页会话 Cookie（`ssoSessionId` + `account_id` + `token`）：积分与
+#         每日登录积分（签到）。
+#     → store.py + adapter.import_account
+#   · 对话：OpenAI **Responses** 协议
+#       MODEL_GATEWAY_BASE = https://astronstudio-api-volces-prod.xf-yun.com/model-gateway/v1
+#       POST /responses   Authorization: Bearer <modelBearerToken>
+#     目录：GET https://astronstudio-api-volces-prod.xf-yun.com/api/v1/model-manager/models
+#     → client.chat / open_chat / fetch_models
+#   · 账号面：https://agent.xfyun.cn/xingchen-studio/，请求头
+#       clientType: 21（Windows）/ studioVersion: 3.5.5
+#     信封统一为 `{flag:true, code:0, data:...}`，非此形状按失败处理。
+#     → client._studio_call
+#   · 积分余额：GET points/balance → `totalBalance`
+#   · 会员：GET membership/me、GET membership/plan-config（`dailyLoginEnabled`）
+#   · 积分流水：GET points/details?direction=CREDIT…，其中
+#       `reason == "每日登录赠送"` 且按北京时间 `cstStamp` 落在今天，才算当日
+#       已领。
+#   · 签到（每日登录赠送）：GET client-popups/pending 找到弹窗，再
+#       POST client-popups/complete {popupId, instanceKey}，弹窗类型
+#       `DAILY_REWARD_DIALOG`。
+#     **判据是流水，不是弹窗**：complete 之后轮询 points/details，流水不出现
+#     就不算成功（可能延迟 / 风控），绝不因为接口 200 就记成功。
+#     → client.pending_popups / complete_popup / point_details + adapter.checkin
+#   · 只有模型凭据、没有网页会话的账号：`checkin_eligible = False`，签到与
+#     积分查询都不可用（模型网关不提供余额）。
+#     → adapter.checkin_eligible / credits
+
+# 有意不跟
+#   · 不引入参考包的插件运行时：账号池、选号与网关都在本项目内。
+#   · 不用弹窗返回当作签到成功：唯一判据是「每日登录赠送」流水。
+#   · 不猜测延迟：流水轮询有固定退避与上限，超时即报未到账，由用户稍后重试。

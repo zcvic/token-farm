@@ -3273,3 +3273,41 @@ token 里没有站点时先试 `.com` 再试 `.ai`。目录来自
   `sign_in_result` 为 `signed` / `already_signed` 才算成功，其余按上游原话返回；
 - 403 的 `code == 492` 是付费墙，不是掉登录。
 
+## 24. 讯飞星辰（AStudio）
+
+原生实现，包在 `server/platforms/astudio/`。协议事实来自社区插件
+`magpie-community/plugins` 的 `packages/astudio`（MIT），见
+`docs/reference/astudio-ref.txt`。
+
+### 24.1 单区域与模型
+
+单区域，模型名前缀 `astudio/`。对话走 OpenAI **Responses** 协议：
+
+```
+POST https://astronstudio-api-volces-prod.xf-yun.com/model-gateway/v1/responses
+Authorization: Bearer <modelBearerToken>
+```
+
+目录来自 `/api/v1/model-manager/models`，默认模型 `astronclaw-auto`。
+
+### 24.2 凭据与导入
+
+| 字段 | 说明 |
+| --- | --- |
+| `modelBearerToken` | 模型凭据，调 Responses 网关 |
+| `cookie` | 网页会话 Cookie（`ssoSessionId` + `account_id` + `token`），积分与签到 |
+
+账号面在 `https://agent.xfyun.cn/xingchen-studio/`，请求头
+`clientType: 21` / `studioVersion: 3.5.5`，信封统一 `{flag:true, code:0}`。
+
+### 24.3 积分与签到
+
+- 余额：`GET points/balance` → `totalBalance`；
+- 会员：`membership/me`、`membership/plan-config`（`dailyLoginEnabled`）；
+- 流水：`points/details?direction=CREDIT…`，`reason == "每日登录赠送"` 且
+  `cstStamp` 落在今天才算当日已领；
+- 签到：`client-popups/pending` 找 `DAILY_REWARD_DIALOG`，再
+  `client-popups/complete {popupId, instanceKey}`；**以流水为唯一判据**，complete
+  之后流水不出现就不算成功；
+- 只有模型凭据、没有网页会话的账号 `checkin_eligible=False`。
+
