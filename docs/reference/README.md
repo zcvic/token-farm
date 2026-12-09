@@ -30,6 +30,7 @@
 | `runable-ref.txt` | `server/platforms/runable/` | Runable |
 | `bailu-ref.txt` | `server/platforms/bailu/` | 白鹿 BAILU |
 | `mobook-ref.txt` | `server/platforms/mobook/` | 墨宝 MoBook |
+| `tabbit-ref.txt` | `server/platforms/tabbit/` | Tabbit |
 | `workbuddy-panel-ref.txt` | 面板上游 `workbuddy-manager` | 协议事实与有意偏离 |
 
 ## 约定

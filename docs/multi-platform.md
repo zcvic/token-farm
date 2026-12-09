@@ -3239,3 +3239,37 @@ x-runable-device: dweb/a69d4f72ddd711c660237adaf5c76287ac5473f5
 - 不换算墨点单位（`unit='credits'`，上游给多少是多少）；
 - 不引入插件运行时。
 
+## 23. Tabbit
+
+原生实现，包在 `server/platforms/tabbit/`。协议事实来自社区插件
+`magpie-community/plugins` 的 `packages/tabbit`（MIT），见
+`docs/reference/tabbit-ref.txt`。
+
+### 23.1 站点与模型
+
+单区域，但两站账号库独立：
+
+```
+https://web.tabbit.com   （默认）
+https://web.tabbit.ai
+```
+
+token 里没有站点时先试 `.com` 再试 `.ai`。目录来自
+`GET /proxy/v1/model_config/models?a=0&scene=chat`，`display_name` 即模型 id。
+
+### 23.2 凭据与对话
+
+- 凭证是登录后的 `token` cookie（RS256 JWT，`sub` / `id` 即 uid），没有 refresh；
+- 对话是自定义三步 SSE：`POST /api/v3/chat/rooms` → `/runs` → `/join`，头部带
+  固定 `DEVICE_HASH`；适配器把自定义帧翻译成 OpenAI chunk。
+
+### 23.3 积分与签到
+
+- 用量：`GET /api/commerce/quota/v1/usage?user_id=<uid>` 返回
+  `usage_percentage`；**没有绝对积分**，前端按剩余百分比展示
+  （`unit='credits'`、`limit=100`、`remain=100-used_percent`）；
+- 签到场景固定 `desktop_pet`：
+  `GET/POST /api/commerce/activity/v1/sign-in[/status]?scene_codes=desktop_pet`，
+  `sign_in_result` 为 `signed` / `already_signed` 才算成功，其余按上游原话返回；
+- 403 的 `code == 492` 是付费墙，不是掉登录。
+

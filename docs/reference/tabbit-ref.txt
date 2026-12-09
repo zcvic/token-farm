@@ -1,0 +1,46 @@
+# Tabbit 协议事实 —— 本仓库 Tabbit 适配层的参考
+#
+# 参考范围：magpie-community/plugins 的 packages/tabbit（src/*.mjs 与
+#           README.md）。该包是 OpenCode 插件形态，本项目只取协议事实，在
+#           server/platforms/tabbit/ 里用 httpx + 标准库原生重写，不引入插件
+#           运行时、不复制源码。
+# 来源 / 锚点 / 测试见 docs/reference/refs.json 的 `sources.tabbit`。
+
+# 协议事实（已落地）
+#   · 凭证：登录后的 `token` cookie，内容是 RS256 JWT，`sub` / `id` 即 uid。
+#     没有 OAuth、没有 refresh token，过期只能重新登录。
+#     → store.py（从 JWT 里解析 uid / 过期时间）
+#   · 站点：单区域平台，但两站账号库独立（账号里的 `site`）：
+#       https://web.tabbit.com（默认）
+#       https://web.tabbit.ai
+#     导入时 token 里没有站点，先试 `.com` 再试 `.ai`。
+#     → constants.SITES + adapter / client
+#   · 模型目录：GET /proxy/v1/model_config/models?a=0&scene=chat
+#     `display_name` 即模型 id。
+#     → client.fetch_models
+#   · 对话：自定义三步 SSE（不是 OpenAI 协议）
+#       POST /api/v3/chat/rooms
+#       POST /api/v3/chat/rooms/<room>/runs
+#       POST /api/v3/chat/rooms/<room>/join
+#     请求头带固定 `DEVICE_HASH`；响应为自定义 SSE 帧，由 client 解析后再
+#     翻译成 OpenAI `response.*` / `chat.completion.chunk`。
+#     → client.open_chat + adapter 的流式翻译
+#   · 用量：GET /api/commerce/quota/v1/usage?user_id=<uid>
+#     返回 `usage_percentage`（周期用量百分比），**没有绝对积分**。前端按
+#     `unit='credits'`、`limit=100`、`remain=100-used_percent` 展示。
+#     → adapter.credits
+#   · 签到（场景只支持 `desktop_pet`）：
+#       GET  /api/commerce/activity/v1/sign-in/status?scene_codes=desktop_pet
+#       POST /api/commerce/activity/v1/sign-in?scene_codes=desktop_pet
+#     `sign_in_result` 为 `signed` / `already_signed` 视为成功，其余一律按
+#     上游原话返回失败，不把未知状态当成功。
+#     → client.signin_status / signin + adapter.checkin
+#   · 错误映射：401 掉登录；403 的 `code == 492` 是**付费墙**，不是掉登录。
+#     → client.response_error + constants.PAYWALL_CODE
+#   · 输入长度：上游对单轮 prompt 有约 18000 字符上限，超了就裁剪。
+#     → constants.PROMPT_LIMIT
+
+# 有意不跟
+#   · 不引入参考包的插件运行时：账号池、选号与网关都在本项目内。
+#   · 不把周期用量百分比伪装成绝对积分：只按剩余百分比展示，避免误导。
+#   · 不自动切站写入：账号属于哪个站由导入时探测决定，之后固定。
