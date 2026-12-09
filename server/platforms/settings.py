@@ -286,6 +286,9 @@ _RUNABLE = frozenset({
     'request_timeout', 'idle_timeout', 'max_accounts_try',
     'session_affinity', 'session_affinity_ttl',
 })
+# BAILU 是原生选号 / 在线目录 / 签到 / 积分，与 Loomy 同一组策略；没有
+# 「保底积分」选号实现，也没有桌面端回写。签到 / 积分走门户 Cookie。
+_BAILU = _NATIVE_POOL
 # 组合是虚拟平台，没有自己的账号 / 目录，但**会话粘性**直接决定它会不会把
 # 同一段对话拆到多个成员平台（缓存作废，上下文被反复重读）。它与 Trae /
 # Loomy 用同一组开关，运维可以关掉或调整时长，而不必改代码 / 重启。
@@ -306,6 +309,7 @@ _BY_PLATFORM: dict[str, frozenset[str]] = {
     'autoclaw': _AUTOCLAW,
     'accio': _ACCIO,
     'runable': _RUNABLE,
+    'bailu': _BAILU,
     'combo': _COMBO,
 }
 

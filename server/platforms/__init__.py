@@ -64,6 +64,9 @@
     前缀。凭证是网页会话 token（手工粘贴，没有 refresh、没有网页登录）；
     对话是自定义 SSE（`/api/chat/text`，多轮压平成一条文本），适配器内部翻译
     成 OpenAI chunk。只有三个免费 Claude 模型，没有额度查询接口。
+  · BAILU（bailu）—— 原生实现（白鹿），单区域平台，模型名以 `bailu/` 为
+    前缀。凭证是 OpenAI 兼容 API Key（对话 / 目录）与门户登录 Cookie（积分 /
+    签到）；签到需 Cap 人机验证，无 ticket 被拒时如实上报，不伪造成功。
   · 组合（combo）—— **虚拟平台**：没有账号，只把 `combo/<name>` 按权重
     分发给上面这些真实平台。因此不在界面里露出（`ui_visible=False`）。
 """
@@ -90,6 +93,7 @@ from .codearts import adapter as codearts_adapter
 from .autoclaw import adapter as autoclaw_adapter
 from .accio import adapter as accio_adapter
 from .runable import adapter as runable_adapter
+from .bailu import adapter as bailu_adapter
 from .combo import adapter as combo_adapter
 
 # 注册内置平台。放在 import 之后而不是模块顶层逐个 register，是为了让
@@ -110,6 +114,7 @@ register(codearts_adapter)
 register(autoclaw_adapter)
 register(accio_adapter)
 register(runable_adapter)
+register(bailu_adapter)
 register(combo_adapter)
 
 __all__ = [
