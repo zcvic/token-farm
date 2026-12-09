@@ -732,11 +732,12 @@ export function PlatformAccountsPanel({
       if (supportsCookieImport && raw.includes('=')) {
         body = {cookie: raw};
       } else if ((platform === 'raccoon' || platform === 'autoclaw'
-                  || platform === 'accio')
+                  || platform === 'accio' || platform === 'runable')
                  && !looksLikeJson) {
-        // 小浣熊 / AutoClaw / Accio 的凭证都是单段 opaque token：裸 token /
-        // `Bearer ...` / 整段 Cookie 都按 access token 提交，后端会自己清洗
-        // （refresh token 只支持 JSON 字段，因为两段裸 token 无法无歧义分开）。
+        // 小浣熊 / AutoClaw / Accio / Runable 的凭证都是单段 opaque token：
+        // 裸 token / `Bearer ...` / 整段 Cookie 都按 access token 提交，后端会
+        // 自己清洗（refresh token 只支持 JSON 字段，因为两段裸 token 无法
+        // 无歧义分开）。
         body = {access_token: raw};
       } else {
         notify.err(t('platforms.importInvalid'));

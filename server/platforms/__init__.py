@@ -60,6 +60,10 @@
     （打开授权页 + 本机回环 / 粘回调）；凭证是 access + refresh token，
     设备指纹 `utdid` 必须持久化。对话是 Gemini 风格 SSE，适配器内部翻译成
     OpenAI chunk。**没有签到**：每日积分由登录触发服务端发放。
+  · Runable —— 原生实现（runable.com），单区域平台，模型名以 `runable/` 为
+    前缀。凭证是网页会话 token（手工粘贴，没有 refresh、没有网页登录）；
+    对话是自定义 SSE（`/api/chat/text`，多轮压平成一条文本），适配器内部翻译
+    成 OpenAI chunk。只有三个免费 Claude 模型，没有额度查询接口。
   · 组合（combo）—— **虚拟平台**：没有账号，只把 `combo/<name>` 按权重
     分发给上面这些真实平台。因此不在界面里露出（`ui_visible=False`）。
 """
@@ -85,6 +89,7 @@ from .raccoon import adapter as raccoon_adapter
 from .codearts import adapter as codearts_adapter
 from .autoclaw import adapter as autoclaw_adapter
 from .accio import adapter as accio_adapter
+from .runable import adapter as runable_adapter
 from .combo import adapter as combo_adapter
 
 # 注册内置平台。放在 import 之后而不是模块顶层逐个 register，是为了让
@@ -104,6 +109,7 @@ register(raccoon_adapter)
 register(codearts_adapter)
 register(autoclaw_adapter)
 register(accio_adapter)
+register(runable_adapter)
 register(combo_adapter)
 
 __all__ = [

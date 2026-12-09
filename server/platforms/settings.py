@@ -277,6 +277,15 @@ _ACCIO = frozenset({
     'catalog_ttl', 'catalog_retry_ttl', 'catalog_timeout',
     'credits_ttl', 'credits_timeout',
 })
+# Runable 是原生选号 / 权重 SWRR / 会话亲和 / 固定冷却，但**没有在线模型目录**
+# （只有三个内置免费模型），也没有额度查询接口（上游 `/api/credits` 等全 404）。
+# 因此不含 `catalog_*` / `credits_*`：放出来就是「保存成功但行为不变」的假开关。
+# 冷却同样固定（401 → 6h、402 → 1h、403 → 10min、429 → 60s），不放出
+# `cooldown_*`。
+_RUNABLE = frozenset({
+    'request_timeout', 'idle_timeout', 'max_accounts_try',
+    'session_affinity', 'session_affinity_ttl',
+})
 # 组合是虚拟平台，没有自己的账号 / 目录，但**会话粘性**直接决定它会不会把
 # 同一段对话拆到多个成员平台（缓存作废，上下文被反复重读）。它与 Trae /
 # Loomy 用同一组开关，运维可以关掉或调整时长，而不必改代码 / 重启。
@@ -296,6 +305,7 @@ _BY_PLATFORM: dict[str, frozenset[str]] = {
     'codearts': _CODEARTS,
     'autoclaw': _AUTOCLAW,
     'accio': _ACCIO,
+    'runable': _RUNABLE,
     'combo': _COMBO,
 }
 
