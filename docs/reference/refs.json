@@ -5,8 +5,8 @@
       "ref": "docs/reference/workbuddy-panel-ref.txt",
       "repo": "https://github.com/ithtelab/workbuddy-manager",
       "branch": "main",
-      "anchor": "80b9a740f4db4047bbea2613be35df5419c35c39",
-      "checked": "3f47e8d2bf54ab2efcf91f85d7d8175d2c88412a",
+      "anchor": "0e93b68d409c484657b66a9194f9d929c84959ce",
+      "checked": "e17bf83cb64ed220d57ffe2a7ff0d2770158911d",
       "adapter": "upstream",
       "tests": [
         "server/tests/test_docs_packaging.py"
@@ -23,8 +23,8 @@
       "ref": "docs/reference/workbuddy-panel-ref.txt",
       "repo": "https://github.com/misakano7545/workbuddy2api-panel",
       "branch": "main",
-      "anchor": "bc595ff073e6ee0d0e3595278781c9df06b6092d",
-      "checked": "1b1bcbc5d6571bdc1d14a7495f5feded799507cb",
+      "anchor": "9f2939a7d30a0aa9ae26419c2de8fe4b1ec6763c",
+      "checked": "399ed3c99504648ed7f1573e026ed7cb4c91164d",
       "adapter": "upstream",
       "tests": [
         "server/tests/test_docs_packaging.py"
@@ -121,7 +121,7 @@
       "repo": "https://github.com/Kilo-Org/kilocode",
       "branch": "main",
       "anchor": "bfdec5496922452222223c01b4cc6c89305b0279",
-      "checked": "adfd3dff53336d2e521435aac6b3070fb9a9f441",
+      "checked": "d9a6c776f53262ee6d15362eb640cf3e5865b510",
       "adapter": "server/platforms/kilo",
       "tests": [
         "server/tests/test_platform_kilo_adapter.py"
@@ -145,8 +145,8 @@
       "ref": "docs/reference/codearts-ref.txt",
       "repo": "https://github.com/HITZY2002/codearts2api",
       "branch": "main",
-      "anchor": "cd9817d1e2e99ffefdeeb3befe1bc804dfe39392",
-      "checked": "cd9817d1e2e99ffefdeeb3befe1bc804dfe39392",
+      "anchor": "bc261fc330321adfc1e008fe92f8f34ecfecb9f1",
+      "checked": "4047d1ff7eaf7f6850b06c6e581fe367b7687a89",
       "adapter": "server/platforms/codearts",
       "tests": [
         "server/tests/test_platform_codearts_adapter.py"
@@ -218,7 +218,7 @@
       "repo": "https://github.com/flying-dragon-ai/pi-provider-xhx",
       "branch": "main",
       "anchor": "0c47fcc80d004ec9f8229f3baba2ef76326fc5a0",
-      "checked": "721749dc001628646dbdbce11e7fe6380fe2bd37",
+      "checked": "6fda93d1372f34581d526d625f650f0aa6ba0973",
       "adapter": "server/platforms/raccoon",
       "tests": [
         "server/tests/test_platform_raccoon_adapter.py"
@@ -241,7 +241,7 @@
       "repo": "https://github.com/RobbsLuo/Coding2API",
       "branch": "main",
       "anchor": "de712f4f8d8cda725e24956142439dab572f6ad6",
-      "checked": "ab634f649f79d56f3452ed8c84eefee6f06f1004",
+      "checked": "5945ea6bfa2f05ee3f3c7da346236ce15b4a4e6c",
       "adapter": "server/platforms/raccoon",
       "tests": [
         "server/tests/test_platform_raccoon_adapter.py"

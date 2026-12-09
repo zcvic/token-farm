@@ -190,7 +190,15 @@
 #   · 错误映射：429 / tm.00001041 / tpm / 并发会话 → 429；
 #     InferHub.002002009 / not registered / 4004.200 / benefit not found /
 #     tm.000010051 / 无权调用该模型 → 400（模型或权限，不是账号故障）；
-#     InferHub.001001005 / request param is invalid → 400；其余 → 502。
+#     InferHub.001001005 / request param is invalid / InferHub.001001014 /
+#     tool type is invalid / InferHub.001001028 / top_p cannot be zero → 400；
+#     其余 → 502。
+#     （2026-12-09 补：001001014 与 001001028 的业务码以 406 结尾，旧口径会落到
+#     502 并冷却账号；参考仓 bc261fc330 把它们并入参数错误。同一提交还要求选号前
+#     按目录 `max_tokens` 校验请求：超过模型输出上限（实测 DeepSeek-V4.1-Flash
+#     64K）上游必回 001001005，本仓在 `_assert_request_params` 里本地报 400；
+#     `top_p` 必须 >0 且 ≤1，0 值上游回 001001028。目录里没有该模型或没声明
+#     max_tokens 时保持透传，不拿猜测值拦客户端。）
 #   · 上游每账号只有 **3 个并发会话槽**（`TM.00001041 并发会话数已达上限`），
 #     槽位按 `Chat-Id` / `Session-Id` 归属，释放有延迟（参考实现实测 >15s）。
 #     所以 chat_id 必须**按会话稳定复用**：同一段对话的每一轮都用同一个

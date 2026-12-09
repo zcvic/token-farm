@@ -89,6 +89,13 @@
 
 # ── 请求 / 响应协议 ───────────────────────────────────────────
 #   · 一个 data: 行里塞了多个 JSON 时拆分（sse.go 流式 + Aggregate 两条路径）。
+#   · 空 choices 的纯 usage 帧补一个 `{"index":0,"delta":{}}` 的空 choice：规范允许
+#     `"choices":[]`，但严格客户端（Google Antigravity 等）见到空数组就整轮报
+#     "no choices in chunk"。只补空 delta、不带 finish_reason（空值也像终态，会被
+#     按该字段计收尾的客户端/日志当成第二个终态）。落点 normalizeFrame。
+#     （misakano `9f2939a7d3`，同一提交里的统计层别名归并与面板「连坐暂停一键解除」
+#     依赖 internal/usage、internal/panel、internal/server/restrict.go，本仓无对应
+#     目录，不取。）
 #   · 上游断流补截断终态 finish_reason=length（流式 + Aggregate 同口径）；截断终态不
 #     盖掉 error（errorSent：error 透传帧后不再补 finish_reason=length /
 #     upstream_truncated）。
