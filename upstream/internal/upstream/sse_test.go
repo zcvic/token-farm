@@ -642,6 +642,9 @@ func TestNormalizeFrame(t *testing.T) {
 				map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"},
 			}},
 			`{"choices":[{"delta":{},"finish_reason":"stop","index":0}],"created":1,"id":"x","object":"chat.completion.chunk","usage":null}`},
+		{"empty choices gets one empty delta choice",
+			map[string]any{"id": "x", "choices": []any{}, "usage": map[string]any{"total_tokens": 7}},
+			`{"choices":[{"delta":{},"index":0}],"id":"x","object":"chat.completion.chunk","usage":{"total_tokens":7}}`},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
