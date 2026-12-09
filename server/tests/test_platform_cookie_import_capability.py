@@ -53,6 +53,27 @@ class CookieImportCapabilityTest(unittest.TestCase):
                 self.assertFalse(self.items[name].get('supports_cookie_import'),
                                  name)
 
+    def test_dual_credential_platforms_advertise_cookie_import(self) -> None:
+        # 白鹿 / 墨宝 / Tabbit / AStudio / Meoo 的网页 Cookie 是可选第二凭据，
+        # 面板要能把整段 Cookie 直接粘进来。
+        for name in ('bailu', 'mobook', 'tabbit', 'astudio', 'meoo'):
+            with self.subTest(platform=name):
+                self.assertTrue(self.items[name].get('supports_cookie_import'),
+                                name)
+
+    def test_key_import_is_opt_in(self) -> None:
+        # 单段裸凭据的平台按 `{key}` 提交；能力位默认关闭，避免普通平台把
+        # 一段无关文本当成 token。
+        self.assertIs(PlatformAdapter.supports_key_import, False)
+        for name in ('bailu', 'mobook', 'tabbit', 'astudio', 'meoo'):
+            with self.subTest(platform=name):
+                self.assertTrue(self.items[name].get('supports_key_import'),
+                                name)
+        for name in ('trae', 'qoder', 'loomy'):
+            with self.subTest(platform=name):
+                self.assertFalse(self.items[name].get('supports_key_import'),
+                                 name)
+
     def test_virtual_platforms_do_not_advertise_cookie_import(self) -> None:
         for name in ('combo', 'workbuddy'):
             if name in self.items:
