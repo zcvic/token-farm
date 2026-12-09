@@ -118,6 +118,9 @@ def list_platforms(user: dict = Depends(security.current_user)) -> dict:
             # 字段，前端会退回自己的兼容名单。
             'supports_cookie_import': bool(
                 getattr(adapter, 'supports_cookie_import', False)),
+            # 能否直接把一段裸凭据（API Key / token）粘进来导入（按 `{key}` 提交）。
+            'supports_key_import': bool(
+                getattr(adapter, 'supports_key_import', False)),
             # 账号是否分国内版 / 国际版（Trae / Qoder）：前端据此显示版本切换并按版本过滤
             'supports_realm': bool(getattr(adapter, 'realm_aware', False)),
             # 能否维护「积分消耗倍率」表（Trae：面板导入 / 导出 JSON）

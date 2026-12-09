@@ -186,6 +186,11 @@ class PlatformAdapter(ABC):
     # 由后端声明而不是前端按平台名硬编码：新增 Cookie 类平台时只改适配器，
     # 前端（尤其是已经打包出去的静态产物）不用跟着改。
     supports_cookie_import: bool = False
+    # 能否把一段**裸凭据**（不带 `key=` 的 API Key / token）直接粘进来导入：
+    # 为 True 时前端在「手工导入」里把裸串按 `{key: '...'}` 提交，后端各平台的
+    # `import_account` 都把 `key` 当主凭据别名。与 `supports_cookie_import`
+    # 并列——前者管「整段 Cookie」，后者管「裸 token」。
+    supports_key_import: bool = False
     # 账号是否分「国内版 / 国际版」（Trae）。为 True 时前端会露出右上角的版本
     # 切换，并按账号的 realm 过滤列表、把当前版本传给导入 / 登录接口。
     realm_aware: bool = False
