@@ -1,16 +1,23 @@
-"""Discovery（Intern TokenPlan）平台适配器。
+"""Discovery（Intern TokenPlan / 书生·端砚）平台适配器。
 
 与 Loomy / DuMate 同构：本文件只负责**策略**，协议在 `client.py`。
 
   · 选号（权重 SWRR + LRU + 会话粘性）与单账号并发闸门；
   · API Key 的探活（上游没有余额接口，只能问「还能不能调」）；
+  · 控制台 Token 的墨点余额 / 免费墨点签到；
   · 模型目录缓存（在线 → 内置快照）；
   · 流式（原始字节透传）/ 非流式两条出口的最后一步。
 
 Discovery 是**单区域**平台（`realm_aware=False`），账号与模型统一 `realm='cn'`。
 
-凭证是 **API Key**（约 6 个月有效），没有 refresh token：`refresh_account`
-做的是「拿 Key 探一次活」，不是续期；Key 失效只能去控制台换一把。
+账号可以持有两种互相独立的凭据：
+
+  · **API Key**（约 6 个月有效）：对话 / 模型目录。没有 refresh token，
+    `refresh_account` 做的是「拿 Key 探一次活」；
+  · **控制台 Token**（`uaa-token` cookie 的值）：墨点余额与免费墨点签到。
+    它也不是 OAuth token，过期后要重新登录控制台再粘一次。
+
+只绑了控制台 Token 的账号不参与对话选号（选号要求 `apiKey`），但照常签到。
 
 ## 关于 `force-model`
 
@@ -145,19 +152,23 @@ def _scan_sse(pending: bytes, usage: dict) -> tuple[bytes, bool, str]:
 
 class DiscoveryAdapter(PlatformAdapter):
     name = 'discovery'
-    label = 'Discovery（Intern TokenPlan）'
-    # 上游没有签到。
-    supports_checkin = False
-    # 凭证是一把 API Key，没有网页登录流程。
+    label = 'Discovery（Intern TokenPlan / 书生·端砚）'
+    # 签到走控制台 Token 的免费墨点领取；只有 API Key 的账号跳过（见
+    # `checkin_eligible`）。
+    supports_checkin = True
+    # 两种凭据都没有网页登录流程（控制台登录要浏览器，这里只收粘贴的 token）。
     supports_web_login = False
     # 单区域平台。
     realm_aware = False
 
     def __init__(self) -> None:
         self._locks: dict[str, asyncio.Lock] = {}
+        self._checkin_locks: dict[str, asyncio.Lock] = {}
         self._last_used: dict[str, float] = {}
         # uid -> (过期时刻, 探针结果)：探活结果只缓存在内存，落盘的是摘要。
         self._probes: dict[str, tuple[float, dict]] = {}
+        # uid -> (过期时刻, 墨点快照)：与 Trae 的 60 秒缓存同一口径。
+        self._credits: dict[str, tuple[float, dict]] = {}
         self._limiter = AccountLimiter(self.name)
         self._swrr: dict[str, float] = {}
         self._affinity = SessionAffinity()
@@ -188,6 +199,27 @@ class DiscoveryAdapter(PlatformAdapter):
     def _key_of(account: dict) -> str:
         return str(account.get('apiKey') or '').strip()
 
+    @staticmethod
+    def _token_of(account: dict) -> str:
+        return str(account.get('uaaToken') or '').strip()
+
+    def checkin_eligible(self, account: dict) -> bool:
+        """只有绑了控制台 Token 的账号才有签到可做。
+
+        批量签到传进来的是 `public_account`（已脱敏，没有 `uaaToken` 明文），
+        所以既要认明文，也要认 `has_console_token`。纯 API Key 账号据此跳过：
+        把「这个号没绑 token」记成失败会让每日任务天天报错，而它本来就不该参与。
+        """
+        if self._token_of(account):
+            return True
+        return account.get('has_console_token') is True
+
+    def _checkin_lock(self, uid: str) -> asyncio.Lock:
+        lock = self._checkin_locks.get(uid)
+        if lock is None:
+            lock = self._checkin_locks[uid] = asyncio.Lock()
+        return lock
+
     # ── 账号 ──────────────────────────────────────────────
     def list_accounts(self) -> list[dict]:
         return [store.public_account(a) for a in store.list_accounts()]
@@ -197,11 +229,17 @@ class DiscoveryAdapter(PlatformAdapter):
         return store.list_accounts()
 
     def import_account(self, payload: dict) -> dict:
-        """导入账号：粘贴 Intern TokenPlan 的 API Key。
+        """导入账号：粘贴 API Key、控制台 Token，或两者一起。
 
-        接受 `{account: {...}}` 与扁平对象两种形状；`api_key` / `apiKey` /
-        `key` / `token` 都按 Key 处理。导入阶段**不联网**，探活在
-        `refresh_account` 或第一次对话时发生。
+        接受 `{account: {...}}` 与扁平对象两种形状：
+
+          · `api_key` / `apiKey` / `key` / `token` / `secret` → API Key；
+          · `uaa_token` / `uaaToken` / `console_token` / `consoleToken` /
+            `cookie` → 控制台 Token（整段 Cookie 也行，只取 `uaa-token`）。
+
+        两种凭据可以只给一种：只有控制台 Token 的账号照常签到，只是不参与
+        对话。导入阶段**不联网**，探活 / 会话校验在 `refresh_account` 或第一
+        次对话 / 查询时发生。
         """
         if not isinstance(payload, dict):
             raise PlatformError('账号必须是 JSON 对象', status=400,
@@ -211,12 +249,15 @@ class DiscoveryAdapter(PlatformAdapter):
 
         api_key = store.normalize_key(
             _pick(raw, 'apiKey', 'api_key', 'key', 'token', 'secret'))
-        if not api_key:
-            raise PlatformError('需要提供 API Key', status=400,
-                                code='invalid_account')
+        console = store.normalize_console_token(
+            _pick(raw, 'uaaToken', 'uaa_token', 'consoleToken',
+                  'console_token', 'cookie'))
+        if not api_key and not console:
+            raise PlatformError('需要提供 API Key 或控制台 Token（uaa-token）',
+                                status=400, code='invalid_account')
         try:
-            uid = _pick(raw, 'uid') or store.derive_uid(api_key)
-            uid = store.safe_id(uid)
+            uid = store.safe_id(
+                _pick(raw, 'uid') or self._resolve_uid(api_key, console))
         except ValueError as exc:
             raise PlatformError(str(exc), status=400,
                                 code='invalid_account') from exc
@@ -228,13 +269,17 @@ class DiscoveryAdapter(PlatformAdapter):
             days = _num(raw.get('valid_days') or raw.get('validDays'))
             if days and days > 0:
                 expires = time.time() + days * 86400
-        if not expires and str(old.get('apiKey') or '') == api_key:
+        # 只补控制台 Token 时不要抹掉原有 API Key 的有效期；换了一把新 Key
+        # 才按新 Key 自己的有效期走（没填就是空）。
+        if not expires and old and (not api_key
+                                    or str(old.get('apiKey') or '') == api_key):
             expires = store.epoch_from_iso(old.get('expiredAt'))
 
         account = {
             **old,
             'uid': uid,
-            'apiKey': api_key,
+            'apiKey': api_key or str(old.get('apiKey') or ''),
+            'uaaToken': console or str(old.get('uaaToken') or ''),
             'expiredAt': store.iso_from_epoch(expires) if expires else '',
             'name': _pick(raw, 'name') or str(old.get('name') or ''),
             'nickname': _pick(raw, 'nickname', 'displayName')
@@ -248,56 +293,210 @@ class DiscoveryAdapter(PlatformAdapter):
             'loginState': '正常',
         }
         self._probes.pop(uid, None)
+        self._credits.pop(uid, None)
         return store.public_account(store.save_account(account))
 
+    @staticmethod
+    def _resolve_uid(api_key: str, console: str) -> str:
+        """把新凭据落到已存在的同一条账号上，避免重复导入变成两个号。
+
+        先按 API Key 找，再按控制台 Token 找；都没有才由新凭据派生。
+        """
+        for account in store.list_accounts():
+            existing = str(account.get('uid') or '')
+            if not existing:
+                continue
+            if api_key and str(account.get('apiKey') or '') == api_key:
+                return existing
+            if console and str(account.get('uaaToken') or '') == console:
+                return existing
+        return store.derive_uid(api_key or console)
+
     def delete_account(self, account_id: str) -> bool:
-        self._probes.pop(str(account_id or ''), None)
+        uid = str(account_id or '')
+        self._probes.pop(uid, None)
+        self._credits.pop(uid, None)
+        self._checkin_locks.pop(uid, None)
         return store.delete_account(account_id)
 
     async def refresh_account(self, account_id: str, *,
                               force: bool = False) -> dict:
-        """用 Key 探一次活（不是续期）：上游没有 refresh token。"""
+        """探活 / 校验凭据（不是续期）：两种凭据都没有 refresh token。"""
         account = self._require(account_id)
         uid = str(account.get('uid') or '')
         api_key = self._key_of(account)
-        if not api_key:
-            raise PlatformError('Discovery 账号缺少 API Key', status=401,
-                                code='login_expired')
+        console = self._token_of(account)
+        if not api_key and not console:
+            raise PlatformError('Discovery 账号缺少 API Key / 控制台 Token',
+                                status=401, code='login_expired')
         proxy = self._proxy_for(account)
-        out = await client.probe(api_key, proxy=proxy,
-                                 timeout=runtime_settings.credits_timeout(self.name))
-        state = str(out.get('state') or 'unknown')
+        timeout = runtime_settings.credits_timeout(self.name)
         patch: dict[str, Any] = {
-            'quota': {'state': state, 'at': int(time.time()),
-                      'message': str(out.get('message') or '')[:200]},
             'refreshedAt': store.iso_from_epoch(time.time()),
         }
-        if state == 'invalid':
-            patch['loginState'] = '登录已失效'
-            patch['lastRefreshError'] = str(out.get('message') or 'API Key 无效')[:200]
-        elif state in ('ok', 'quota_exhausted', 'rate_limited'):
-            patch['loginState'] = '正常'
-            patch['lastRefreshError'] = ''
-        else:
-            patch['lastRefreshError'] = str(out.get('message') or '')[:200]
+
+        key_invalid = False
+        if api_key:
+            out = await client.probe(api_key, proxy=proxy, timeout=timeout)
+            state = str(out.get('state') or 'unknown')
+            patch['quota'] = {'state': state, 'at': int(time.time()),
+                              'message': str(out.get('message') or '')[:200]}
+            if state == 'invalid':
+                key_invalid = True
+                patch['loginState'] = '登录已失效'
+                patch['lastRefreshError'] = str(
+                    out.get('message') or 'API Key 无效')[:200]
+            elif state in ('ok', 'quota_exhausted', 'rate_limited'):
+                patch['loginState'] = '正常'
+                patch['lastRefreshError'] = ''
+            else:
+                patch['lastRefreshError'] = str(out.get('message') or '')[:200]
+            self._probes[uid] = (
+                time.time() + runtime_settings.credits_ttl(self.name), out)
+
+        console_invalid = False
+        if console:
+            try:
+                user = await client.validate_console_token(
+                    console, proxy=proxy, timeout=timeout)
+            except PlatformError as exc:
+                console_invalid = exc.status == 401
+                patch['consoleState'] = 'expired' if console_invalid else 'error'
+                patch['consoleError'] = exc.message[:200]
+                if not api_key:
+                    patch['loginState'] = '登录已失效'
+                    patch['lastRefreshError'] = exc.message[:200]
+            else:
+                patch['consoleState'] = 'ok'
+                patch['consoleError'] = ''
+                # 控制台会话有效时顺手补昵称 / 手机号，账号页更好认。
+                if isinstance(user, dict):
+                    nickname = _pick(user, 'name', 'nickname', 'username')
+                    if nickname and not str(account.get('nickname') or ''):
+                        patch['nickname'] = nickname
+                    phone = _pick(user, 'phone')
+                    if phone and not str(account.get('name') or ''):
+                        patch['name'] = phone
+
         saved = store.patch_account(uid, patch)
-        self._probes[uid] = (time.time() + runtime_settings.credits_ttl(self.name),
-                             out)
-        if state == 'invalid':
-            raise PlatformError(str(out.get('message') or 'API Key 无效'),
-                                status=401, code='login_expired')
+        if key_invalid:
+            raise PlatformError(
+                str((patch.get('quota') or {}).get('message')
+                    or 'API Key 无效'), status=401, code='login_expired')
+        if console_invalid and not api_key:
+            raise PlatformError(
+                str(patch.get('consoleError') or '控制台 Token 已失效'),
+                status=401, code='login_expired')
         return store.public_account(saved)
 
     # ── 任务 ──────────────────────────────────────────────
     async def checkin(self, account_id: str) -> dict:
-        raise PlatformError('Discovery 没有签到', status=400,
-                            code='checkin_unsupported')
+        """领取当月免费墨点（控制台 `POST /users/free-grant`，幂等）。
+
+        只有绑了控制台 Token 的账号能做；纯 API Key 账号直接说明原因（批量
+        签到会先按 `checkin_eligible` 跳过它们，不会走到这里）。
+
+        上游不返回本次发放的数量，所以 `earned_credit` 恒为 0——把「余额涨了
+        多少」当成签到收益会在同时对话时误记。界面能看到的结论是「已确认
+        领取 / 尚未开放 / 未绑定手机号」。
+        """
+        account = self._require(account_id)
+        uid = str(account.get('uid') or '')
+        console = self._token_of(account)
+        if not console:
+            raise PlatformError(
+                '该账号没有绑定控制台 Token（uaa-token），无法签到',
+                status=400, code='no_console_token')
+
+        async with self._checkin_lock(uid):
+            fresh = store.read_account(uid) or account
+            cached = self._cached_checkin(fresh)
+            if cached is not None:
+                return cached
+            proxy = self._proxy_for(account)
+            timeout = runtime_settings.credits_timeout(self.name)
+            try:
+                data = await client.claim_free_grant(
+                    console, proxy=proxy, timeout=timeout)
+            except PlatformError as exc:
+                patch: dict[str, Any] = {
+                    'checkin': {
+                        'last_at': int(time.time()),
+                        'last_result': 'error',
+                        'reward': 0,
+                        'message': exc.message[:200],
+                    },
+                }
+                if exc.status == 401:
+                    patch['loginState'] = '登录已失效'
+                    patch['consoleState'] = 'expired'
+                try:
+                    store.patch_account(uid, patch)
+                except (FileNotFoundError, ValueError, OSError):
+                    pass
+                raise
+
+            received = data.get('has_received')
+            ok = received is not False
+            message = ('已领取本月免费墨点' if ok
+                       else '本月免费墨点尚未开放领取')
+            day = time.strftime('%Y-%m-%d')
+            try:
+                store.patch_account(uid, {
+                    'checkin': {
+                        'last_at': int(time.time()),
+                        'last_result': 'ok' if ok else 'pending',
+                        'reward': 0,
+                        'checked_day': day if ok else '',
+                        'message': message,
+                    },
+                    'consoleState': 'ok' if ok else 'pending',
+                })
+            except (FileNotFoundError, ValueError, OSError):
+                pass
+            if ok:
+                # 墨点余额 / 签到标记变了，丢掉旧的积分快照，下一次查询重新读。
+                self._credits.pop(uid, None)
+            return {
+                'ok': ok,
+                'checked_in': ok,
+                # 上游幂等、不区分「本次领取」与「本月早已领过」，只报结论。
+                'already': False,
+                'credits': 0,
+                'earned_credit': 0,
+                'reward': 0,
+                'message': message,
+                'uid': uid,
+                'realm': store.REALM,
+            }
+
+    def _cached_checkin(self, account: dict) -> dict | None:
+        """今天已经成功签过：直接返回，不再打上游。"""
+        state = account.get('checkin')
+        if not isinstance(state, dict):
+            return None
+        if str(state.get('last_result') or '') != 'ok':
+            return None
+        if str(state.get('checked_day') or '') != time.strftime('%Y-%m-%d'):
+            return None
+        return {
+            'ok': True,
+            'checked_in': True,
+            'already': True,
+            'credits': 0,
+            'earned_credit': 0,
+            'reward': 0,
+            'message': '今日已签到（本月免费墨点已领取）',
+            'uid': str(account.get('uid') or ''),
+            'realm': store.REALM,
+        }
 
     async def usage(self, account_id: str) -> dict:
-        """额度 / 用量快照：只有「还能不能调」，没有数字余额。"""
+        """额度 / 用量快照：有控制台 Token 时给墨点窗口，否则只报探针状态。"""
         account = self._require(account_id)
         uid = str(account.get('uid') or '')
         api_key = self._key_of(account)
+        console = self._token_of(account)
         out: dict[str, Any] = {
             'uid': uid,
             'realm': store.REALM,
@@ -305,25 +504,118 @@ class DiscoveryAdapter(PlatformAdapter):
             'entitlement': None,
             'errors': [],
         }
-        probe = await self._probe(account, force=True)
-        state = str(probe.get('state') or 'unknown')
-        out['session_usage'] = {
-            'state': state,
-            'message': str(probe.get('message') or ''),
-            'at': int(time.time()),
-            'models': len(probe.get('models') or []),
+
+        if console:
+            try:
+                data = await client.fetch_credits(
+                    console, proxy=self._proxy_for(account),
+                    timeout=runtime_settings.credits_timeout(self.name))
+            except PlatformError as exc:
+                out['errors'].append({'endpoint': 'credits/balance',
+                                      'code': exc.code,
+                                      'message': exc.message})
+            else:
+                balance = data.get('balance') or {}
+                out['session_usage'] = {
+                    'available': balance.get('available'),
+                    'active_packages': balance.get('active_packages'),
+                    'windows': balance.get('windows') or {},
+                    'rpm_limit': balance.get('rpm_limit'),
+                    'tpm_limit': balance.get('tpm_limit'),
+                    'at': int(time.time()),
+                }
+                out['entitlement'] = {
+                    'quota_known': balance.get('available') is not None,
+                    'remaining': balance.get('available'),
+                }
+                out['errors'].extend(data.get('errors') or [])
+
+        if not console or out['session_usage'] is None:
+            if not api_key:
+                return out
+            probe = await self._probe(account, force=True)
+            state = str(probe.get('state') or 'unknown')
+            out['session_usage'] = {
+                'state': state,
+                'message': str(probe.get('message') or ''),
+                'at': int(time.time()),
+                'models': len(probe.get('models') or []),
+            }
+            out['entitlement'] = {
+                'quota_known': state == 'ok',
+                'exhausted': state == 'quota_exhausted',
+                'rate_limited': state == 'rate_limited',
+                'api_key': store.mask_key(api_key),
+            }
+            if state in ('invalid', 'unknown'):
+                out['errors'].append({
+                    'endpoint': 'models',
+                    'code': 'login_expired' if state == 'invalid'
+                    else 'probe_failed',
+                    'message': str(probe.get('message') or '')})
+        return out
+
+    async def credits(self, account_id: str) -> dict:
+        """墨点余额 + 墨点包（控制台 Token）；默认按 `credits_ttl` 缓存。"""
+        account = self._require(account_id)
+        uid = str(account.get('uid') or '')
+        console = self._token_of(account)
+        if not console:
+            raise PlatformError(
+                '该账号没有绑定控制台 Token（uaa-token），无法查询墨点',
+                status=400, code='no_console_token')
+        cached = self._credits.get(uid)
+        if cached and cached[0] > time.time():
+            return cached[1]
+
+        data = await client.fetch_credits(
+            console, proxy=self._proxy_for(account),
+            timeout=runtime_settings.credits_timeout(self.name))
+        balance = data.get('balance') or {}
+        available = balance.get('available')
+        packs = data.get('packages') or []
+        expires = []
+        for pack in packs:
+            at = store.epoch_from_time(pack.get('end_at'))
+            if at <= 0:
+                continue
+            expires.append({'amount': pack.get('remaining') or 0,
+                            'expire_at': int(at),
+                            'label': str(pack.get('label') or '')})
+        expires.sort(key=lambda item: item['expire_at'])
+        state = account.get('checkin')
+        checked_in = (isinstance(state, dict)
+                      and str(state.get('checked_day') or '')
+                      == time.strftime('%Y-%m-%d'))
+        out = {
+            'uid': uid,
+            'realm': store.REALM,
+            'credits': int(available) if available is not None else None,
+            'remain': available,
+            'limit': None,
+            'used': None,
+            'unit': 'credits',
+            'expires': expires,
+            'next_expire_at': expires[0]['expire_at'] if expires else None,
+            # 免费墨点是月度幂等领取，上游不返回本次数量；不虚构「今日 +N」。
+            'checkin_credits': None,
+            'checked_in': checked_in,
+            'checkin_included': True,
+            'source': 'tokenplan/credits/balance+packages',
         }
-        out['entitlement'] = {
-            'quota_known': state == 'ok',
-            'exhausted': state == 'quota_exhausted',
-            'rate_limited': state == 'rate_limited',
-            'api_key': store.mask_key(api_key),
-        }
-        if state in ('invalid', 'unknown'):
-            out['errors'].append({'endpoint': 'models',
-                                  'code': 'login_expired' if state == 'invalid'
-                                  else 'probe_failed',
-                                  'message': str(probe.get('message') or '')})
+        if data.get('errors'):
+            out['errors'] = data['errors']
+        self._credits[uid] = (
+            time.time() + runtime_settings.credits_ttl(self.name), out)
+        try:
+            store.patch_account(uid, {'balance': {
+                'state': 'ok' if available is not None else 'unknown',
+                'at': int(time.time()),
+                'message': '',
+                'remaining': available,
+            }})
+        except (FileNotFoundError, ValueError, OSError):
+            pass
         return out
 
     async def _probe(self, account: dict, *, force: bool = False) -> dict:

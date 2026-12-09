@@ -2,15 +2,18 @@
 
 位置：`<DATA_DIR>/platforms/discovery/accounts/<uid>.json`
 
-凭证是**一把 API Key**（Intern TokenPlan 发放，约 6 个月有效），没有 refresh
-token：到期或吊销后只能去控制台重新签发一把。
+凭证有两种，彼此独立、都没有 refresh token：
+
+  · **API Key**（Intern TokenPlan 发放，约 6 个月有效）：管对话与模型目录；
+  · **控制台 Token**（网页登录态 `uaa-token` cookie 的值）：管墨点余额与
+    免费墨点签到。它不是 OAuth token，过期后要重新登录控制台再粘一次。
 
 因此：
 
-  · API Key 必须明文落盘（上游要原样放进 `Authorization: Bearer`），文件权限
-    按高敏处理；
+  · 两种凭据都必须明文落盘（上游要原样放进 `Authorization: Bearer`），文件
+    权限按高敏处理；
   · 对外结构一律走 `public_account`，只回尾部几位与长度，不回明文；
-  · 同一把 Key 重复导入命中同一个 `uid`（由 Key 哈希派生），覆盖而不是新增。
+  · 同一把 Key / 同一个控制台 Token 重复导入命中同一个 `uid`，覆盖而不是新增。
 
 写入与其它平台一致：文件锁 + 临时文件 + `os.replace` 原子替换。
 """
@@ -71,11 +74,29 @@ def normalize_key(raw: object) -> str:
     return text.strip().strip('"').strip("'").strip()
 
 
-def derive_uid(api_key: object) -> str:
-    """由 Key 派生稳定 uid：同一把 Key 重复导入覆盖同一条账号。"""
-    key = normalize_key(api_key)
+def normalize_console_token(raw: object) -> str:
+    """清洗控制台 Token：整段 Cookie / `uaa-token=…` / `Bearer …` 都能认。
+
+    用户从 DevTools 复制到的往往是整条 Cookie（`uaa-token=eyJ…; other=…`），
+    也可能只复制了值。这里只取 `uaa-token` 那一项；认不出时按裸 token 处理。
+    """
+    text = str(raw or '').strip()
+    if not text:
+        return ''
+    match = re.search(r'(?:^|[;\s])uaa[-_]token\s*=\s*([^;\s]+)', text, re.I)
+    if match:
+        return match.group(1).strip().strip('"').strip("'")
+    text = re.sub(r'^cookie:\s*', '', text, flags=re.I)
+    text = re.sub(r'^uaa[-_]token\s*=\s*', '', text, flags=re.I)
+    text = re.sub(r'^bearer\s+', '', text, flags=re.I)
+    return text.strip().strip('"').strip("'").strip()
+
+
+def derive_uid(credential: object) -> str:
+    """由凭据派生稳定 uid：同一把 Key / Token 重复导入覆盖同一条账号。"""
+    key = normalize_console_token(normalize_key(credential))
     if not key:
-        raise ValueError('缺少 API Key')
+        raise ValueError('缺少凭据')
     return 'dc_' + hashlib.sha256(key.encode('utf-8')).hexdigest()[:24]
 
 
@@ -113,6 +134,26 @@ def epoch_from_iso(value: object) -> float:
     return parsed.timestamp()
 
 
+def epoch_from_time(value: object) -> float:
+    """控制台的时间字段：ISO 字符串，或秒 / 毫秒时间戳（数字或纯数字串）。"""
+    if isinstance(value, bool) or value is None:
+        return 0.0
+    if isinstance(value, (int, float)):
+        seconds = float(value)
+        if seconds <= 0:
+            return 0.0
+        return seconds / 1000 if seconds > 1e12 else seconds
+    text = str(value).strip()
+    if not text:
+        return 0.0
+    if re.fullmatch(r'\d+(?:\.\d+)?', text):
+        seconds = float(text)
+        if seconds <= 0:
+            return 0.0
+        return seconds / 1000 if seconds > 1e12 else seconds
+    return epoch_from_iso(text)
+
+
 # ── 调度字段 ────────────────────────────────────────────────
 def weight_of(account: dict) -> float:
     try:
@@ -144,9 +185,10 @@ def is_disabled(account: dict) -> bool:
 
 
 def is_checkin_only(account: dict) -> bool:
-    """「仅签到」位：Discovery 没有签到，但保留同一个位用于「只探活不用」。
+    """「仅签到」位：不参与推理选号（不消耗额度），签到与探活照常。
 
-    语义与其它平台一致：不参与推理选号（不消耗额度），探活照常。
+    只绑了控制台 Token、没有 API Key 的账号天然只在签到池里（选号要求
+    `apiKey`），这个开关给「有 Key 但暂时只想领墨点」的账号用。
     """
     return bool(account.get('checkinOnly'))
 
@@ -363,7 +405,9 @@ def public_account(account: dict) -> dict:
     cool_until = cooling_until(account, now)
     cool_remaining = max(0, int(cool_until - now)) if cool_until else 0
     key = str(account.get('apiKey') or '')
+    console = str(account.get('uaaToken') or '')
     quota = account.get('quota') if isinstance(account.get('quota'), dict) else {}
+    checkin = account.get('checkin') if isinstance(account.get('checkin'), dict) else None
     source = str(account.get('source') or '')
     if source not in ('manual', 'desktop', 'web'):
         source = 'manual'
@@ -388,9 +432,16 @@ def public_account(account: dict) -> dict:
         # API Key 有明确的有效期（导入时可填），到期就得去控制台换一把。
         'expiredAt': str(account.get('expiredAt') or ''),
         'refreshExpiredAt': '',
+        # `has_token` 只表示**对话凭据**（API Key）齐不齐：调度只看它，否则
+        # 只绑了控制台 Token 的账号会被判成「可调度」，选号后才发现没法对话。
+        # 控制台 Token 的存在由 `has_console_token` 单独表达（够签到 / 查墨点）。
         'has_token': bool(key),
         'has_refresh_token': False,
-        'token_preview': mask_key(key),
+        'token_preview': mask_key(key or console),
+        'has_api_key': bool(key),
+        # 控制台 Token 只用于墨点 / 签到，脱敏后单独回一份。
+        'has_console_token': bool(console),
+        'console_token_preview': mask_key(console),
         'source': source,
         'createdAt': int(account.get('createdAt') or 0),
         'updatedAt': int(account.get('updatedAt') or 0),
@@ -403,5 +454,6 @@ def public_account(account: dict) -> dict:
             'at': int(quota.get('at') or 0),
             'message': str(quota.get('message') or ''),
         },
+        'checkin': checkin,
         'login_state': str(account.get('loginState') or ''),
     }

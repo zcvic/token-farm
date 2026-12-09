@@ -2340,6 +2340,12 @@ export interface PlatformAccount {
   has_token: boolean;
   has_refresh_token: boolean;
   token_preview: string;
+  /** 是否有对话凭据（API Key）。Discovery 可以只绑控制台 Token，只签到不对话。 */
+  has_api_key?: boolean;
+  /** 是否有控制台 Token（墨点余额 / 免费墨点领取）。Discovery 专属。 */
+  has_console_token?: boolean;
+  /** 控制台 Token 的脱敏预览（与 `token_preview` 同一口径） */
+  console_token_preview?: string;
   /** desktop = 一键导入自本机客户端（刷新后会回写 IDE）；web = 网页登录；manual = 手工粘贴 */
   source: 'desktop' | 'web' | 'manual';
   createdAt: number;

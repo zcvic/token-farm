@@ -1013,6 +1013,11 @@ async def checkin_all(name: str,
     # 临时冻结的账号不参与批量任务：这就是「冻结」与「只冷却调度」的区别，
     # 界面文案也按这个口径写给用户。
     accounts = [a for a in adapter.list_accounts() if not a.get('disabled')]
+    # 平台可以声明「哪些账号根本没得签」（Discovery：纯 API Key 账号没有控制台
+    # Token）。把它们记成失败会让每日任务天天报错，所以直接跳过。
+    eligible = getattr(adapter, 'checkin_eligible', None)
+    if callable(eligible):
+        accounts = [a for a in accounts if eligible(a)]
     semaphore = asyncio.Semaphore(pace['checkin_concurrency'])
     pacer = checkinpacing.StartPacer(pace['checkin_delay_min'],
                                      pace['checkin_delay_max'])

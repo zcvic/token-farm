@@ -2503,6 +2503,8 @@
     "noAccountsDescAccio": "點「網頁登入」前先在右上角選國內版 / 國際版：兩站的登入頁網域不同，登入前無法自動判斷，選錯只會回到錯誤頁。授權完成後帳號會自動加入。也可以點「手動匯入」貼上 access token / refresh token。加入後任何 OpenAI 相容用戶端都能用 acciocn/<模型名稱>（國內）或 acciocom/<模型名稱>（國際）呼叫。",
     "importDescAccio": "貼上 Accio 帳號 JSON：realm（cn / global）+ access_token 即可；有 refresh_token 時會自動續期。也接受 accessToken / refreshToken 駝峰寫法、`Bearer ...` 以及整段 Cookie（會取出 ac_token）。",
     "importPlaceholderAccio": "{\"realm\": \"cn\", \"access_token\": \"...\", \"refresh_token\": \"...\"}",
+    "importDescDiscovery": "貼上書生·端硯帳號：API Key（`api_key`，用於對話）與控制台 Token（`uaa_token`，網頁登入後的 `uaa-token` Cookie，用於墨點餘額與簽到）可以只給一個，也可以一起給；也接受 {\"api_key\": \"...\", \"uaa_token\": \"...\"} 與整段 Cookie。同一憑證重複匯入會覆蓋同一個帳號。",
+    "importPlaceholderDiscovery": "{\"api_key\": \"sk-...\", \"uaa_token\": \"...\"}（也可直接貼上整段 Cookie）",
     "creditsHintAutoclaw": "餘額來自 AutoClaw 錢包介面（唯讀查詢）；簽到收入按簽到前後的餘額差額計算",
     "creditsHintAccio": "餘額來自 Accio 權益介面的每日 / 每月 / 推薦三類積分（唯讀）；每日積分由登入觸發伺服器發放，沒有簽到按鈕。",
     "loginCallbackHintAccio": "在瀏覽器裡完成授權後，網址列會停在 http://127.0.0.1:<連接埠>/auth/callback...（打不開也正常），複製完整連結；後端會取出其中的 code 完成兌換。只複製到 code= 就夠。",

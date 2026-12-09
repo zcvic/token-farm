@@ -731,6 +731,13 @@ export function PlatformAccountsPanel({
       // 这个形状）。能力位来自后端，新增同类平台不用改这里。
       if (supportsCookieImport && raw.includes('=')) {
         body = {cookie: raw};
+      } else if (platform === 'discovery' && !looksLikeJson) {
+        // 端砚两种凭据：整段控制台 Cookie（含 `uaa-token=`）按控制台 Token
+        // 提交，其余裸串按 API Key。只拿到裸 uaa-token 值时用 JSON
+        // `{"uaa_token": "..."}`，避免和 API Key 混淆。
+        body = /uaa[-_]?token/i.test(raw) || raw.includes(';')
+          ? {cookie: raw}
+          : {api_key: raw};
       } else if ((platform === 'raccoon' || platform === 'autoclaw'
                   || platform === 'accio' || platform === 'runable')
                  && !looksLikeJson) {
@@ -1624,9 +1631,13 @@ export function PlatformAccountsPanel({
                         <div className="flex flex-wrap items-center gap-1">
                           <span className={cn(
                             'font-mono text-[11px]',
-                            a.has_token ? 'text-muted-foreground' : 'text-amber-600 dark:text-amber-400',
+                            (a.has_token || a.has_console_token)
+                              ? 'text-muted-foreground'
+                              : 'text-amber-600 dark:text-amber-400',
                           )}>
-                            {a.has_token ? a.token_preview : t('platforms.tokenMissing')}
+                            {(a.has_token || a.has_console_token)
+                              ? a.token_preview
+                              : t('platforms.tokenMissing')}
                           </span>
                           {a.has_refresh_token && (
                             <Badge variant="outline" className="rounded-md text-[10px]">
@@ -1737,7 +1748,9 @@ export function PlatformAccountsPanel({
                                   }
                                 />
                               )}
-                              {supportsCheckin && !a.disabled && (
+                              {supportsCheckin && !a.disabled
+                                && (a.has_console_token === undefined
+                                    || a.has_console_token) && (
                                 <Button
                                   variant="ghost"
                                   size="icon"
@@ -2403,7 +2416,9 @@ export function PlatformAccountsPanel({
                             ? t('platforms.importDescAutoclaw')
                             : platform === 'accio'
                               ? t('platforms.importDescAccio')
-                              : t('platforms.importDesc')}
+                              : platform === 'discovery'
+                                ? t('platforms.importDescDiscovery')
+                                : t('platforms.importDesc')}
             </DialogDescription>
           </DialogHeader>
           <DialogBody className="max-h-[min(640px,calc(100dvh-12rem))]">
@@ -2432,7 +2447,9 @@ export function PlatformAccountsPanel({
                               ? t('platforms.importPlaceholderAutoclaw')
                               : platform === 'accio'
                                 ? t('platforms.importPlaceholderAccio')
-                                : t('platforms.importPlaceholder')}
+                                : platform === 'discovery'
+                                  ? t('platforms.importPlaceholderDiscovery')
+                                  : t('platforms.importPlaceholder')}
                 className="field-sizing-fixed min-h-40 overflow-auto font-mono text-[11px]"
                 spellCheck={false}
                 autoFocus

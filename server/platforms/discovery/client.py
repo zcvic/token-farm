@@ -1,19 +1,29 @@
-"""Discovery 上游协议层（API Key + Bearer）。
+"""Discovery 上游协议层（API Key + 控制台 Token）。
 
 边界与其它平台一致：本模块只做「协议翻译」，不含选号、冷却、会话粘性；
 那些策略在 `adapter.py`。
 
-两条链路共用同一个 base（`discovery-api.intern-ai.org.cn`）：
+两条链路：
 
-  · `GET /v1/models` —— 模型目录，同时是**额度探针**（200 = 还有额度，
-    429 `quota_exceeded` = 耗尽，429 `rate_limit_exceeded` = 仅限流）；
-  · `POST /v1/chat/completions` —— OpenAI 兼容对话，流式原样透传。
+  · **API 链路**（`discovery-api.intern-ai.org.cn`，API Key）：
+      - `GET /v1/models` —— 模型目录，同时是**额度探针**（200 = 还有额度，
+        429 `quota_exceeded` = 耗尽，429 `rate_limit_exceeded` = 仅限流）；
+      - `POST /v1/chat/completions` —— OpenAI 兼容对话，流式原样透传。
+  · **控制台链路**（`discovery.intern-ai.org.cn/api/tokenplan/v1`，uaa-token）：
+      - `GET /credits/balance` —— 墨点余额、5h/7d 窗口、限速；
+      - `GET /credits/packages` —— 墨点包与到期时间；
+      - `POST /users/free-grant` —— 领取当月免费墨点（幂等）；
+      - `GET /users/validate` —— 控制台会话是否还有效。
+
+控制台接口认 `Authorization: Bearer <uaa-token>`，但要求浏览器形状的
+`origin` / `referer` / `sec-fetch-*` / `sec-ch-ua` 头，缺了会被 WAF 拒。
 
 代理口径与项目其余部分一致：`None` = 用全局代理，`''` = 强制直连
 （`trust_env=False`，不读环境代理）。
 """
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
@@ -24,7 +34,9 @@ from ..base import PlatformError
 from . import constants as C
 
 __all__ = ['probe', 'fetch_models', 'chat', 'open_chat', 'parse_error',
-           'normalize_body', 'is_transient_rejection']
+           'normalize_body', 'is_transient_rejection',
+           'fetch_credits', 'claim_free_grant', 'validate_console_token',
+           'parse_balance', 'parse_packages']
 
 
 # ── 请求方言归一 ────────────────────────────────────────────
@@ -304,6 +316,220 @@ async def fetch_models(api_key: str, *, proxy: str | None = None,
     if response.status_code >= 400:
         raise _response_error(response, response.text, payload)
     return parse_models(payload)
+
+
+# ── 控制台（墨点 / 签到）────────────────────────────────────
+def _console_headers(token: str) -> dict[str, str]:
+    return {
+        'Authorization': f'Bearer {token}',
+        'Accept': 'application/json',
+        'Accept-Language': 'zh-CN',
+        'Origin': C.CONSOLE_URL,
+        'Referer': C.CONSOLE_REFERER,
+        'Sec-Fetch-Site': 'same-origin',
+        'Sec-Fetch-Mode': 'cors',
+        'Sec-Fetch-Dest': 'empty',
+        'Sec-CH-UA': '"Chromium";v="152", "Not;A=Brand";v="24", '
+                     '"Google Chrome";v="152"',
+        'Sec-CH-UA-Mobile': '?0',
+        'Sec-CH-UA-Platform': '"Windows"',
+        'User-Agent': C.CONSOLE_UA,
+    }
+
+
+def _console_error(response: httpx.Response, payload: object,
+                   text: str) -> PlatformError:
+    message = _error_text(payload, text[:200] or f'HTTP {response.status_code}')
+    code = payload.get('code') if isinstance(payload, dict) else None
+    if response.status_code in (401, 403) or code == C.CODE_NOT_AUTH:
+        return PlatformError(message, status=401, code='login_expired',
+                             payload=payload)
+    if code == C.CODE_PHONE_REQUIRED:
+        return PlatformError(message or '控制台账号未绑定手机号', status=400,
+                             code='ineligible', payload=payload)
+    return PlatformError(message, status=400, code='console_error',
+                         payload=payload)
+
+
+def _console_data(payload: object, what: str) -> dict:
+    """控制台统一信封 `{code, msg, data}`；非 0 code 当错误。"""
+    if not isinstance(payload, dict):
+        raise PlatformError(f'{what} 响应不是 JSON 对象', status=502,
+                            code='bad_upstream', payload=payload)
+    code = payload.get('code')
+    if isinstance(code, (int, float)) and code != 0:
+        message = str(payload.get('msg') or f'{what} 返回 code {code}')
+        if code == C.CODE_NOT_AUTH:
+            raise PlatformError(message, status=401, code='login_expired',
+                                payload=payload)
+        raise PlatformError(message, status=400,
+                            code='ineligible' if code == C.CODE_PHONE_REQUIRED
+                            else 'console_error',
+                            payload=payload)
+    data = payload.get('data')
+    return data if isinstance(data, dict) else {}
+
+
+async def _console_call(method: str, path: str, token: str, *,
+                        proxy: str | None,
+                        timeout: float = C.CONSOLE_TIMEOUT,
+                        body: dict | None = None,
+                        what: str = '') -> dict:
+    key = str(token or '').strip()
+    if not key:
+        raise PlatformError('缺少控制台 Token（uaa-token）', status=401,
+                            code='login_expired')
+    label = what or path
+    headers = _console_headers(key)
+    if body is not None:
+        headers['Content-Type'] = 'application/json'
+    try:
+        async with config.http_client(
+                httpx.Timeout(timeout, connect=10),
+                proxy=_selected_proxy(proxy), lane='discovery') as client:
+            response = await client.request(
+                method, C.CONSOLE_URL + path,
+                headers=headers,
+                content=None if body is None else json.dumps(
+                    body, ensure_ascii=False).encode('utf-8'))
+    except httpx.HTTPError as exc:
+        raise PlatformError(f'连接 Discovery 控制台失败：{exc}', status=502,
+                            code='network_error') from exc
+    text = response.text
+    payload = _json(response)
+    if response.status_code >= 400:
+        raise _console_error(response, payload, text)
+    return _console_data(payload, label)
+
+
+def parse_balance(raw: object) -> dict:
+    """`credits/balance` 的 `data` → 归一化后的余额 / 窗口 / 限速。"""
+    data = raw if isinstance(raw, dict) else {}
+    windows: dict[str, dict] = {}
+    usage = data.get('usage_windows')
+    if isinstance(usage, dict):
+        for key in ('5h', '7d'):
+            row = usage.get(key)
+            if not isinstance(row, dict) or row.get('enabled') is False:
+                continue
+            limit = _num_or_none(row.get('limit_credits'))
+            remaining = _num_or_none(row.get('remaining_credits'))
+            used = _num_or_none(row.get('used_credits'))
+            if used is None and limit is not None and remaining is not None:
+                used = max(0.0, limit - remaining)
+            if limit is None or used is None:
+                continue
+            windows[key] = {
+                'limit': limit,
+                'remaining': remaining,
+                'used': used,
+                'next_recover_at': str(row.get('next_recover_at') or ''),
+            }
+    return {
+        'available': _num_or_none(data.get('available_credits')),
+        'active_packages': int(_num_or_none(data.get('active_package_count')) or 0),
+        'rpm_limit': _num_or_none(data.get('rpm_limit')),
+        'tpm_limit': _num_or_none(data.get('tpm_limit')),
+        'windows': windows,
+    }
+
+
+def parse_packages(raw: object) -> list[dict]:
+    """`credits/packages` 的 `data` → 还能用的墨点包（按到期时间升序）。"""
+    data = raw if isinstance(raw, dict) else {}
+    rows = data.get('packages')
+    if not isinstance(rows, list):
+        rows = data.get('items') if isinstance(data.get('items'), list) else []
+    out: list[dict] = []
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict):
+            continue
+        status = str(row.get('status') or '').strip().lower()
+        if status and status not in ('available', 'unused'):
+            continue
+        remaining = _num_or_none(row.get('remaining_credits'))
+        if remaining is None or remaining <= 0:
+            continue
+        total = _num_or_none(row.get('total_credits'))
+        cycle = row.get('current_cycle')
+        end_at = ''
+        if isinstance(cycle, dict):
+            end_at = str(cycle.get('end_at') or '')
+        out.append({
+            'label': str(row.get('remark') or row.get('remark_en')
+                         or f'墨点包{index + 1}'),
+            'remaining': remaining,
+            'total': total,
+            'end_at': end_at,
+        })
+    out.sort(key=lambda pack: pack.get('end_at') or '9999')
+    return out
+
+
+def _num_or_none(value: object) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+async def fetch_credits(token: str, *, proxy: str | None = None,
+                        timeout: float = C.CONSOLE_TIMEOUT) -> dict:
+    """墨点余额 + 墨点包 + 会话信息（三个接口并行，单点失败不拖垮整次）。"""
+    results = await asyncio.gather(
+        _console_call('GET', C.CREDITS_BALANCE_PATH, token,
+                      proxy=proxy, timeout=timeout, what='墨点余额'),
+        _console_call('GET', C.CREDITS_PACKAGES_PATH, token,
+                      proxy=proxy, timeout=timeout, what='墨点包'),
+        _console_call('GET', C.USERS_VALIDATE_PATH, token,
+                      proxy=proxy, timeout=timeout, what='会话校验'),
+        return_exceptions=True,
+    )
+    balance_res, packages_res, user_res = results
+    if isinstance(balance_res, BaseException):
+        raise balance_res
+    errors: list[dict] = []
+    packages: list[dict] = []
+    user: dict = {}
+    if isinstance(packages_res, BaseException):
+        errors.append({'endpoint': 'credits/packages',
+                       'code': getattr(packages_res, 'code', 'unknown'),
+                       'message': str(getattr(packages_res, 'message',
+                                              packages_res))})
+    else:
+        packages = parse_packages(packages_res)
+    if isinstance(user_res, BaseException):
+        errors.append({'endpoint': 'users/validate',
+                       'code': getattr(user_res, 'code', 'unknown'),
+                       'message': str(getattr(user_res, 'message', user_res))})
+    elif isinstance(user_res, dict):
+        user = user_res
+    return {'balance': parse_balance(balance_res),
+            'packages': packages, 'user': user, 'errors': errors}
+
+
+async def claim_free_grant(token: str, *, proxy: str | None = None,
+                           timeout: float = C.CONSOLE_TIMEOUT) -> dict:
+    """领取当月免费墨点（幂等）；返回 `{has_received}`。"""
+    data = await _console_call('POST', C.FREE_GRANT_PATH, token,
+                               proxy=proxy, timeout=timeout,
+                               what='免费墨点')
+    return {'has_received': data.get('has_received')}
+
+
+async def validate_console_token(token: str, *, proxy: str | None = None,
+                                 timeout: float = C.CONSOLE_TIMEOUT) -> dict:
+    """控制台会话校验；返回用户信息（`name` / `phone` / `email`…）。"""
+    return await _console_call('GET', C.USERS_VALIDATE_PATH, token,
+                               proxy=proxy, timeout=timeout,
+                               what='会话校验')
 
 
 # ── 对话 ────────────────────────────────────────────────────
