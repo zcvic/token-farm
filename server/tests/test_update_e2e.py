@@ -295,6 +295,10 @@ class UpdateEndToEndTest(unittest.TestCase):
 
         def update_with_failing_pip(rep):
             mod.run = fake_run
+            # 同 _run_with_pip：这条断言的是系统 Python 的两次尝试
+            # （先带 --break-system-packages 再不带），跑测试的解释器是 venv 时
+            # 只会尝试一次，必须把判定钉死。
+            mod._in_venv = lambda: False
             return orig_update(rep)
 
         mod.update_manager = update_with_failing_pip
@@ -338,6 +342,11 @@ class UpdateEndToEndTest(unittest.TestCase):
         def update_with_fake_pip(rep):
             mod.run = fake_run
             mod._system_site_writable = lambda: writable
+            # 这几条测的是**系统 Python** 的安装路径。跑测试的解释器本身可能是
+            # venv（文档就让人建 .venv），那时 _in_venv() 为真，会走另一条分支：
+            # 不加 --user、只尝试一次。把它钉成 False，用例才真的在测要测的东西，
+            # 也不会因为「用 venv 跑测试」而整组变红。
+            mod._in_venv = lambda: False
             return orig_update(rep)
 
         mod.update_manager = update_with_fake_pip
