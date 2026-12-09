@@ -520,11 +520,11 @@ class DiscoveryAdapterTest(unittest.TestCase):
                          '拉不到新目录时要继续用上一份真实目录，而不是内置快照')
 
     # ── 额度 / 能力 ───────────────────────────────────────
-    def test_credits_is_unsupported(self) -> None:
+    def test_credits_requires_console_token(self) -> None:
         self._seed()
         with self.assertRaises(PlatformError) as ctx:
             asyncio.run(self.adapter.credits('dc_1'))
-        self.assertEqual(ctx.exception.code, 'credits_unsupported')
+        self.assertEqual(ctx.exception.code, 'no_console_token')
 
     def test_usage_reports_probe_state_without_raising(self) -> None:
         self._seed()
@@ -539,16 +539,212 @@ class DiscoveryAdapterTest(unittest.TestCase):
         self.assertTrue(out['entitlement']['exhausted'])
         self.assertEqual(out['uid'], 'dc_1')
 
-    def test_checkin_is_unsupported(self) -> None:
+    def test_checkin_requires_console_token(self) -> None:
         self._seed()
         with self.assertRaises(PlatformError) as ctx:
             asyncio.run(self.adapter.checkin('dc_1'))
-        self.assertEqual(ctx.exception.code, 'checkin_unsupported')
+        self.assertEqual(ctx.exception.code, 'no_console_token')
+
+    def test_checkin_eligible_needs_console_token(self) -> None:
+        self.assertFalse(self.adapter.checkin_eligible({'apiKey': _KEY}))
+        self.assertTrue(self.adapter.checkin_eligible({'uaaToken': 'uaa-x'}))
+        # 批量签到拿的是脱敏后的 public_account：没有明文，只有能力位。
+        self.assertTrue(self.adapter.checkin_eligible({'has_console_token': True}))
+        self.assertFalse(self.adapter.checkin_eligible({'has_console_token': False}))
 
     def test_no_web_login(self) -> None:
         self.assertFalse(self.adapter.supports_web_login)
-        self.assertFalse(self.adapter.supports_checkin)
+        self.assertTrue(self.adapter.supports_checkin)
         self.assertFalse(self.adapter.realm_aware)
+
+    # ── 控制台：墨点余额 / 免费墨点签到 ───────────────────
+    @staticmethod
+    def _ok(data: object) -> httpx.Response:
+        return httpx.Response(200, json={'code': 0, 'data': data})
+
+    def _console_http(self, routes: dict, seen: list | None = None):
+        """把控制台三件套打桩到 `httpx.MockTransport`（离线）。"""
+        def reply(request: httpx.Request) -> httpx.Response:
+            if seen is not None:
+                seen.append((request.method, request.url.path,
+                             dict(request.headers)))
+            handler = routes.get(request.url.path)
+            if handler is None:
+                return httpx.Response(404, json={'code': 404, 'msg': 'no route'})
+            return handler(request)
+        return mock.patch.object(
+            config, 'http_client',
+            lambda *a, **k: httpx.AsyncClient(
+                transport=httpx.MockTransport(reply)))
+
+    def test_import_binds_console_token_and_merges(self) -> None:
+        first = self.adapter.import_account(
+            {'api_key': f'Bearer {_KEY}', 'uaa_token': 'uaa-token-1'})
+        uid = first['uid']
+        self.assertTrue(first['has_api_key'])
+        self.assertTrue(first['has_console_token'])
+        self.assertTrue(first['has_token'])
+        # 同一把 API Key 再导入、只换控制台 Token：命中同一条账号。
+        second = self.adapter.import_account(
+            {'api_key': _KEY, 'uaa_token': 'uaa-token-2'})
+        self.assertEqual(second['uid'], uid)
+        self.assertEqual(store.read_account(uid)['uaaToken'], 'uaa-token-2')
+
+        # 只给控制台 Token 也能建号：能签到 / 看墨点，但不参与对话。
+        console_only = self.adapter.import_account({'uaa_token': 'uaa-only'})
+        self.assertNotEqual(console_only['uid'], uid)
+        self.assertFalse(console_only['has_api_key'])
+        self.assertTrue(console_only['has_console_token'])
+        self.assertFalse(console_only['has_token'])
+        self.assertFalse(console_only['token_preview'].startswith('uaa-only'))
+
+    def test_import_accepts_cookie_shaped_console_token(self) -> None:
+        public = self.adapter.import_account(
+            {'cookie': 'uaa-token=uaa-from-cookie; other=1'})
+        self.assertTrue(public['has_console_token'])
+        self.assertEqual(store.read_account(public['uid'])['uaaToken'],
+                         'uaa-from-cookie')
+
+    def test_reimport_console_token_keeps_api_key_expiry(self) -> None:
+        first = self.adapter.import_account(
+            {'api_key': _KEY, 'uaa_token': 'uaa-keep', 'valid_days': 30})
+        uid = first['uid']
+        before = store.read_account(uid)['expiredAt']
+        self.assertTrue(before)
+        # 只重贴控制台 Token（不带 Key）也要落到同一个号，且不抹掉 Key 的有效期。
+        again = self.adapter.import_account({'uaa_token': 'uaa-keep'})
+        self.assertEqual(again['uid'], uid)
+        saved = store.read_account(uid)
+        self.assertEqual(saved['expiredAt'], before)
+        self.assertEqual(saved['apiKey'], _KEY)
+
+    def test_credits_reads_console_balance_and_packages(self) -> None:
+        self._seed(uaaToken='uaa-token-1')
+        end_iso = '2099-02-01T00:00:00Z'
+        end_ts = 4102444800
+        routes = {
+            C.CREDITS_BALANCE_PATH: lambda r: self._ok({
+                'available_credits': '1500.5',
+                'active_package_count': 2,
+                'rpm_limit': 60,
+                'tpm_limit': 120000,
+                'usage_windows': {
+                    '5h': {'enabled': True, 'limit_credits': 100,
+                           'remaining_credits': 40, 'used_credits': '60',
+                           'next_recover_at': end_iso},
+                    '7d': {'enabled': False, 'limit_credits': 999},
+                    '30d': {'enabled': True, 'limit_credits': 999},
+                },
+            }),
+            C.CREDITS_PACKAGES_PATH: lambda r: self._ok({'packages': [
+                {'remaining_credits': '200.25', 'total_credits': 500,
+                 'status': 'available', 'remark': '新用户福利',
+                 'current_cycle': {'end_at': end_iso}},
+                {'remaining_credits': 50, 'total_credits': 50,
+                 'status': 'unused', 'remark_en': 'Monthly',
+                 'current_cycle': {'end_at': end_ts}},
+                {'remaining_credits': 0, 'status': 'available'},
+                {'remaining_credits': 10, 'status': 'expired'},
+            ]}),
+            C.USERS_VALIDATE_PATH: lambda r: self._ok(
+                {'name': '张三', 'phone': '13800000000'}),
+        }
+        seen: list = []
+        with self._console_http(routes, seen):
+            out = asyncio.run(self.adapter.credits('dc_1'))
+
+        self.assertEqual(out['credits'], 1500)
+        self.assertEqual(out['remain'], 1500.5)
+        self.assertEqual(out['unit'], 'credits')
+        self.assertEqual([e['label'] for e in out['expires']],
+                         ['新用户福利', 'Monthly'])
+        self.assertEqual(out['expires'][0]['expire_at'],
+                         int(store.epoch_from_time(end_iso)))
+        self.assertEqual(out['expires'][1]['expire_at'], float(end_ts))
+        self.assertEqual(out['next_expire_at'], out['expires'][0]['expire_at'])
+        self.assertFalse(out['checked_in'])
+
+        # 请求形状：控制台认 Bearer + 浏览器头，不认 Cookie。
+        auth = [h for method, path, h in seen
+                if path == C.CREDITS_BALANCE_PATH][0]
+        self.assertEqual(auth['authorization'], 'Bearer uaa-token-1')
+        self.assertEqual(auth['origin'], C.CONSOLE_URL)
+        self.assertIn('sec-ch-ua', auth)
+
+        # 第二次命中内存缓存，不再打上游。
+        again_seen: list = []
+        with self._console_http(routes, again_seen):
+            cached = asyncio.run(self.adapter.credits('dc_1'))
+        self.assertEqual(again_seen, [])
+        self.assertEqual(cached['credits'], 1500)
+
+    def test_parse_balance_skips_incomplete_windows(self) -> None:
+        parsed = client.parse_balance({'usage_windows': {
+            '5h': {'enabled': True, 'limit_credits': 100,
+                   'remaining_credits': 30},
+            '7d': {'enabled': True, 'limit_credits': 1000},
+        }})
+        self.assertEqual(parsed['windows']['5h']['used'], 70.0)
+        self.assertNotIn('7d', parsed['windows'])
+
+    def test_checkin_claims_once_and_caches_today(self) -> None:
+        self._seed(uaaToken='uaa-token-2')
+        seen: list = []
+        routes = {
+            C.FREE_GRANT_PATH: lambda r: self._ok({'has_received': True}),
+        }
+        with self._console_http(routes, seen):
+            out = asyncio.run(self.adapter.checkin('dc_1'))
+        self.assertTrue(out['ok'])
+        self.assertTrue(out['checked_in'])
+        self.assertEqual(out['earned_credit'], 0)
+        self.assertEqual(len(seen), 1)
+        saved = store.read_account('dc_1')
+        self.assertEqual(saved['checkin']['checked_day'],
+                         time.strftime('%Y-%m-%d'))
+
+        again_seen: list = []
+        with self._console_http(routes, again_seen):
+            again = asyncio.run(self.adapter.checkin('dc_1'))
+        self.assertTrue(again['already'])
+        self.assertEqual(again_seen, [], '今日已签到不该再打上游')
+
+    def test_checkin_reports_not_open_yet(self) -> None:
+        self._seed(uaaToken='uaa-token-3')
+        routes = {
+            C.FREE_GRANT_PATH: lambda r: self._ok({'has_received': False}),
+        }
+        with self._console_http(routes):
+            out = asyncio.run(self.adapter.checkin('dc_1'))
+        self.assertFalse(out['ok'])
+        self.assertFalse(out['checked_in'])
+        self.assertEqual(out['earned_credit'], 0)
+        self.assertFalse(store.read_account('dc_1')['checkin']['checked_day'])
+
+    def test_checkin_maps_phone_required_as_ineligible(self) -> None:
+        self._seed(uaaToken='uaa-token-4')
+        routes = {
+            C.FREE_GRANT_PATH: lambda r: httpx.Response(
+                200, json={'code': C.CODE_PHONE_REQUIRED,
+                           'msg': '请先绑定手机号'}),
+        }
+        with self._console_http(routes):
+            with self.assertRaises(PlatformError) as ctx:
+                asyncio.run(self.adapter.checkin('dc_1'))
+        self.assertEqual(ctx.exception.code, 'ineligible')
+
+    def test_console_rejects_expired_token_as_401(self) -> None:
+        self._seed(uaaToken='uaa-expired')
+        routes = {
+            C.CREDITS_BALANCE_PATH: lambda r: httpx.Response(
+                200, json={'code': C.CODE_NOT_AUTH,
+                           'msg': 'request is not authenticated'}),
+        }
+        with self._console_http(routes):
+            with self.assertRaises(PlatformError) as ctx:
+                asyncio.run(self.adapter.credits('dc_1'))
+        self.assertEqual(ctx.exception.status, 401)
+        self.assertEqual(ctx.exception.code, 'login_expired')
 
 
 if __name__ == '__main__':
