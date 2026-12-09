@@ -18,6 +18,7 @@
 | `dumate-ref.txt` | `server/platforms/dumate/` | 百度 DuMate |
 | `minimax-ref.txt` | `server/platforms/minimax/` | MiniMax Code |
 | `discovery-ref.txt` | `server/platforms/discovery/` | Intern TokenPlan |
+| `inkstone-ref.txt` | `server/platforms/discovery/` | 书生·端砚控制台（墨点 / 签到） |
 | `kilo-ref.txt` | `server/platforms/kilo/` | Kilo 官方客户端 |
 | `cline-ref.txt` | `server/platforms/cline/` | Cline |
 | `doubao-ref.txt` | `server/platforms/doubao/` | 豆包 |

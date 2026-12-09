@@ -1,0 +1,77 @@
+书生·端砚（Intern InkStone / TokenPlan）参考源
+==============================================
+
+来源：magpie-community/plugins（MIT）
+      https://github.com/magpie-community/plugins
+      包：packages/inkstone（npm `@magpie-community/opencode-inkstone-auth`）
+      锚点：a6bdd38200650db48e203a04e07c5c2e7f8ccef1（2026-12-09）
+      只借鉴协议事实，原生重写；不复制源码、不引入运行时。
+
+为什么与 Discovery 合并
+-----------------------
+
+端砚与现有 Discovery 使用同一个上游数据面
+（`https://discovery-api.intern-ai.org.cn`，API Key），只是多了一套网页
+控制台：`https://discovery.intern-ai.org.cn/api/tokenplan/v1/*`。两者不是
+两个平台，因此不新增 `inkstone/` 前缀，而是在 `server/platforms/discovery/`
+里同时维护两种凭据。
+
+两种凭据
+--------
+
+1. API Key（约 6 个月有效）
+   - `Authorization: Bearer <api_key>`
+   - 对话：`POST /v1/chat/completions`
+   - 目录 / 额度探针：`GET /v1/models`
+
+2. 控制台 Token（网页登录态 `uaa-token` cookie 的值）
+   - 请求头仍是 `Authorization: Bearer <uaa-token>`（额度接口**不认**
+     `Cookie:` 头；`/keys` 管理接口才只认 cookie，本次不接入）。
+   - 必须带浏览器形状的头：`origin`、`referer`（`/token-plan/home`）、
+     `sec-fetch-site/mode/dest`、`sec-ch-ua*`、Chrome UA；缺了会被 WAF 拒。
+   - 没有 refresh token，过期后重新登录控制台复制。
+
+控制台接口
+----------
+
+- `GET /api/tokenplan/v1/credits/balance`
+  - `data.available_credits`
+  - `data.active_package_count`
+  - `data.rpm_limit` / `data.tpm_limit`
+  - `data.usage_windows['5h' | '7d']`：
+    `enabled` / `limit_credits` / `remaining_credits` / `used_credits` /
+    `next_recover_at`
+- `GET /api/tokenplan/v1/credits/packages?status=all&page=1&page_size=50`
+  - `data.packages[]`：`remaining_credits` / `total_credits` / `status`
+    （`available` / `unused`）/ `remark` / `remark_en` /
+    `current_cycle.end_at`
+- `GET /api/tokenplan/v1/users/validate`
+  - `data`：`name` / `phone` / `email` 等
+- `POST /api/tokenplan/v1/users/free-grant`
+  - 幂等领取当月免费墨点；`data.has_received` 为 true = 已领取，
+    false = 本月尚未开放。
+  - 未绑定手机号回 `code = -15900`。
+- 公共模型元数据（免登录）：
+  `GET /api/tokenplan/v1/public/models?page=1&page_size=50`
+  - 本仓库暂未用它替换聊天目录；`/v1/models`（Key 能实际调用）才是权威清单。
+
+统一信封与错误
+--------------
+
+- 成功：HTTP 200 + `{code: 0, msg, data}`。
+- HTTP 200 但 `code != 0` 也是错误。
+- `-10002`：请求未认证（控制台 Token 失效）→ 本仓库映射 401 `login_expired`。
+- `-15900`：未绑定手机号 → 404/400 语义的 `ineligible`，签到不重试。
+
+本仓库的落点
+------------
+
+- `server/platforms/discovery/constants.py`：控制台地址 / 路径 / 浏览器头。
+- `server/platforms/discovery/client.py`：控制台 `credits/balance`、
+  `credits/packages`、`users/validate`、`users/free-grant`。
+- `server/platforms/discovery/adapter.py`：`credits()`、`checkin()`、
+  `checkin_eligible()`、`refresh_account()` 的两种凭据探活。
+- `server/platforms/discovery/store.py`：`apiKey` + `uaaToken` 存储 / 脱敏 /
+  uid 派生（先按已有 Key，再按已有 Token 命中同一账号）。
+- `server/tests/test_platform_discovery_adapter.py`：控制台接口全部用
+  `httpx.MockTransport` 打桩，测试禁网。

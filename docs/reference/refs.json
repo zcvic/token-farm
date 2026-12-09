@@ -363,6 +363,23 @@
       "watch": [
         "index.mjs"
       ]
+    },
+    "inkstone": {
+      "ref": "docs/reference/inkstone-ref.txt",
+      "repo": "https://github.com/magpie-community/plugins",
+      "branch": "main",
+      "anchor": "a6bdd38200650db48e203a04e07c5c2e7f8ccef1",
+      "checked": "a6bdd38200650db48e203a04e07c5c2e7f8ccef1",
+      "adapter": "server/platforms/discovery",
+      "tests": [
+        "server/tests/test_platform_discovery_adapter.py"
+      ],
+      "watch": [
+        "packages/inkstone/lib/protocol.mjs",
+        "packages/inkstone/lib/quota.mjs",
+        "packages/inkstone/lib/models.mjs",
+        "packages/inkstone/index.mjs"
+      ]
     }
   }
 }

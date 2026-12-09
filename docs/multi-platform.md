@@ -15,8 +15,10 @@
 
 最新一批是三个「OpenAI 兼容直连 + 账号池」平台，都不引入第三方运行时：
 
-- **Discovery**（Intern TokenPlan，`discovery/` 前缀）：凭证是 API Key，没有
-  refresh；额度只能靠 `GET /v1/models` 探针判断。
+- **Discovery**（Intern TokenPlan / 书生·端砚，`discovery/` 前缀）：对话凭证
+  是 API Key，没有 refresh；额度除了 `GET /v1/models` 探针，还能用网页登录态
+  的 **控制台 Token**（`uaa-token`）查墨点余额、5h/7d 窗口与墨点包，并领取
+  每月免费墨点。
 - **Kilo**（`kilo/` 前缀）：官方设备授权码登录拿一年期 token，对话走
   `ai-gateway.kilo.ai/api/v1`（OpenRouter schema）。
 - **Cline**（`cline/` 前缀）：WorkOS 设备授权码换一次性 refresh token；免费档
@@ -764,7 +766,8 @@ DuMate 的每日签到奖励由服务端 00:00 自动发放，手动签到时 `h
   `realm='cn'`。
 - `minimaxcn/<model>` / `minimaxcom/<model>` 走 MiniMax Code（国内站 /
   国际站）；旧式 `minimax/<model>` 不带区域提示，按目录 / 账号推断。
-- `discovery/<model>` 走 Discovery（Intern TokenPlan，单区域，账号是 API Key）。
+- `discovery/<model>` 走 Discovery（Intern TokenPlan / 书生·端砚，单区域，对话
+  用 API Key，墨点余额 / 签到用控制台 Token）。
 - `kilo/<model>` 走 Kilo（单区域，模型名本身含 `kilo-auto/…` 这类斜杠，前缀
   仍然只剥一层：`kilo/kilo-auto/free` → 上游 `kilo-auto/free`）。
 - `cline/<model>` 走 Cline（单区域，模型名含 `cline-free/…`、`openai/…` 这类
@@ -877,7 +880,9 @@ Cline 的合并规则是「免费档优先」：`recommended` 的 `free` 分组�
 没余额时用户最该先看到能用的那几条）。Kilo 的目录是 OpenRouter schema，
 `pricing` 是按 token 的字符串价，只用来判断「是不是免费」，不做金额换算。
 Discovery 的目录是 OpenAI schema，`/v1/models` 同时承担**额度探针**的角色
-（见 §6.3），所以拉目录本身就要用一把真 Key。
+（见 §6.3），所以拉目录本身就要用一把真 Key。另有免登录的
+`/api/tokenplan/v1/public/models` 提供上下文、输入类型与墨点单价，但本仓库
+目前的聊天目录仍以 `/v1/models` 为准（Key 能调用的才是可用的）。
 
 #### 豆包的目录
 
@@ -1018,7 +1023,7 @@ data/platforms/trae/accounts/<uid>.json
 | Loomy | `platforms/loomy/` | `s_` | `session` |
 | DuMate | `platforms/dumate/` | `dm_` | `cookie`（BDUSS 为核心） |
 | MiniMax Code | `platforms/minimax/` | `mm_` | `token` / `refreshToken` |
-| Discovery | `platforms/discovery/` | `dc_` | `apiKey` |
+| Discovery | `platforms/discovery/` | `dc_` | `apiKey`（对话）+ `uaaToken`（控制台：墨点 / 签到），可只给一种 |
 | Kilo | `platforms/kilo/` | `kl_` | `token`（一年期，无 refresh） |
 | Cline | `platforms/cline/` | `cl_` | `refreshToken`（+ 缓存的 `token`） |
 | 豆包 | `platforms/doubao/` | `db_` | `cookie`（`sessionid` 为稳定标识） |
@@ -1127,10 +1132,11 @@ access token、不能刷新，也没有 userId，导入时按 token 摘要生成
 - **Kilo**：token 是一年期、**没有 refresh token**，续不了；过期只能重新登录。
   按小时去读资料 / 余额既没有意义，也只是多打上游。账号页的「过期时间」直接
   显示 token 的 `expiredAt`（按一年期推算），到期前重新登录即可。
-- **Discovery**：凭证是 API Key（约 6 个月），没有刷新语义。巡检里的「续期」
-  只能是探活，而探活就是一次 `/v1/models`——它同时还是**额度探针**，按小时
-  对整池 Key 打一轮会让已经耗尽的账号反复被计入限流。失效与耗尽都由对话的
-  401 / 402 触发，不需要定时任务。
+- **Discovery**：两种凭据都约定期 / 无 refresh。巡检里的「续期」只能是探活：
+  API Key 走 `/v1/models`，控制台 Token 走 `users/validate`。前者同时还是
+  **额度探针**，按小时对整池 Key 打一轮会让已经耗尽的账号反复被计入限流；
+  失效与耗尽都由对话的 401 / 402 触发，不需要定时任务。控制台 Token 的失效
+  也会在查墨点 / 签到时按 401 暴露。
 - **豆包**：凭证是网页 Cookie，没有 refresh token，也拿不到可靠的过期时间
   （失效只能从上游 401 得知）。巡检只能探活，而探活要打额度接口；失效同样由
   401 触发重新抓取 Cookie，不需要定时任务。
@@ -1189,7 +1195,7 @@ Cline 是同一个问题、同一个做法：access token 约 10 分钟且由适
 
 | 平台 | 签到 | 余额接口 | 续期 | 说明 |
 | --- | --- | --- | --- | --- |
-| Discovery | 无 | 无 | 无 | 额度只能用 `/v1/models` 探针：200 有额度、429 `quota_exceeded` 耗尽 |
+| Discovery | 有（每月免费墨点，幂等领取） | 有（墨点余额 + 5h/7d 窗口 + 墨点包） | 无 | 对话仍用 API Key；余额 / 签到用控制台 Token（`uaa-token`），没有它时只保留 `/v1/models` 探针三态 |
 | Kilo | 无 | 有（**美元**） | 无 | token 一年期、不可刷新；余额走 `/api/profile/balance` |
 | Cline | 无 | 无 | 有（refresh token） | 余额不足由 402 `insufficient_credits` 表达 |
 | 豆包 | 有 | 有（额度汇总） | 无 | Cookie 无 refresh；额度来自 `window_limits` 汇总，401 换号、429/5xx 按设置冷却 |
@@ -1203,6 +1209,35 @@ Discovery 的「额度」在界面上是**三态**，不是数字：`ok` / `rate
 耗尽的账号被反复重打，所以适配器把它映射成 **402** 并冻 1 小时；`rate_limit_exceeded`
 仍按 429 + `retry-after` 处理。这条区分是整个 Discovery 适配里最容易被「顺手
 简化」掉的地方。
+
+书生·端砚与 Discovery 是**同一个上游**（`discovery-api.intern-ai.org.cn`），
+所以不新增平台前缀，而是在同一个适配器里补两种凭据：
+
+- **API Key**（约 6 个月）：对话与 `/v1/models`，`Authorization: Bearer`。
+- **控制台 Token**（网页登录态 `uaa-token` cookie 的值）：只用于
+  `https://discovery.intern-ai.org.cn/api/tokenplan/v1/*`，包括
+  `credits/balance`（`available_credits`、`usage_windows['5h'|'7d']`、RPM/TPM）、
+  `credits/packages`（墨点包名 / 剩余 / `current_cycle.end_at`）、
+  `users/validate` 与 `users/free-grant`。
+
+两者可以只给一种，也可以一起导入（`{"api_key": "...", "uaa_token": "..."}`，
+整段 Cookie 也认）。同一把 Key / 同一个 Token 重复导入命中同一条账号；给已有
+账号补另一种凭据时，同时带上原有凭据即可，不要只粘一段新 Token——离线阶段
+没有把控制台身份映射到 API Key 的办法。
+
+控制台接口认 `Authorization: Bearer <uaa-token>`（不是 `Cookie` 头），且要求
+浏览器形状的 `origin` / `referer` / `sec-fetch-*` / `sec-ch-ua` 头，缺了会被
+WAF 拒。错误映射有两层：HTTP 401/403 与业务码 `-10002` 都按「控制台登录失效」
+（401）；`-15900` 表示未绑定手机号，签到按 `ineligible` 返回，不当作网络错误。
+免费墨点领取是**幂等**的：`data.has_received` 为 true 即已领取，false 表示本月
+尚未开放；上游不返回本次发放数量，所以适配器把 `earned_credit` 固定为 0，不
+虚构「今日 +N」。签到成功按自然日记 `checked_day`，当天再次点击直接返回「今日
+已签到」，不再打上游；批量签到按 `checkin_eligible` 跳过没有控制台 Token 的
+纯 API Key 账号。
+
+只绑控制台 Token 的账号可以查墨点 / 签到，但 `has_token=false`（对话需要
+API Key），不会进入推理选号。`has_api_key` / `has_console_token` 分别表达两种
+凭据是否存在，账号页据此显示，而不是靠猜。
 
 Cline 的免费档有两处硬约束，都写在 `client.py` 里：`deepseek/` / `cline-free/` /
 `cline-pass/` 前缀**只认流式**（非流式会被回 500 `empty response content`），
