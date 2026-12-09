@@ -1,0 +1,38 @@
+# MoBook（墨宝）协议事实 —— 本仓库 MoBook 适配层的参考
+#
+# 参考范围：magpie-community/plugins 的 packages/mobook（src/*.mjs 与
+#           README.md）。该包是 OpenCode 插件形态，本项目只取协议事实，在
+#           server/platforms/mobook/ 里用 httpx + 标准库原生重写，不引入插件
+#           运行时、不复制源码。
+# 来源 / 锚点 / 测试见 docs/reference/refs.json 的 `sources.mobook`。
+
+# 协议事实（已落地）
+#   · 两种凭据，互相独立：
+#       - API Key：调模型网关（OpenAI 兼容对话 + 模型目录）。
+#       - 网页 Cookie（`_tk` + `_uid`）：墨点积分与每日签到。
+#     → store.py（key_fields = apiKey / cookie）
+#   · 对话 / 目录：OpenAI 兼容网关
+#       MODEL_GATEWAY = https://model-gateway.shuwenda.com/v1
+#       GET  /models
+#       POST /chat/completions   Authorization: Bearer <apiKey>
+#     → client.chat / open_chat / fetch_models
+#   · 网页接口：https://api-gateway.shuwenda.com，Cookie 鉴权，所有请求带
+#     `appKey` 与签名 `sign`：
+#       sign = MD5(按 key 排序后的 "key+value" 串接 + APP_SECRET).toUpperCase()
+#     固定参数：APP_KEY / APP_SECRET / VERSION='1.0.0' / APP_ID=40 /
+#     ORG_ID=1000 / DOMAIN_ID=1000 / DESKTOP_APP_ID=200。
+#     → client._signed + constants
+#   · 余额：GET /point/getUserPointAccount
+#   · 签到状态：GET /activity/getUserCheckinActivity
+#   · 签到领取：POST /activity/dailyCheckin
+#   · 账号信息：GET /user/getUserById
+#   · API Key 配置：GET /organization/getApiKeyConfigDetail
+#   · 模型展示：GET /modelgw/v1/model-show
+#     → client.*（字段名按上游原样保留）
+#   · 错误映射：401 / 403 掉登录；其余按上游 `message` / `msg` 原话返回。
+#     → client.response_error
+
+# 有意不跟
+#   · 不引入参考包的插件运行时：账号池、选号与网关都在本项目内。
+#   · 不把墨点余额换算成别的单位：上游给多少就是多少（`unit='credits'`）。
+#   · 不伪造签到结果：上游没发奖励就按失败记录，不写今日已签。

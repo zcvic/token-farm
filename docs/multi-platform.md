@@ -3205,3 +3205,37 @@ x-runable-device: dweb/a69d4f72ddd711c660237adaf5c76287ac5473f5
 - 不写死签到奖励：金额以门户接口返回为准；
 - 不引入插件运行时。
 
+## 22. 墨宝（MoBook）
+
+原生实现，包在 `server/platforms/mobook/`。协议事实来自社区插件
+`magpie-community/plugins` 的 `packages/mobook`（MIT），见
+`docs/reference/mobook-ref.txt`。
+
+### 22.1 单区域与模型
+
+单区域，模型名前缀 `mobook/`。对话走 OpenAI 兼容网关
+`https://model-gateway.shuwenda.com/v1`，默认模型 `deepseek-v3`。
+
+### 22.2 凭据与导入
+
+| 字段 | 说明 |
+| --- | --- |
+| `apiKey` | 调模型网关 |
+| `cookie` | 网页 Cookie（`_tk` / `_uid`），墨点积分与签到 |
+
+- 网页接口在 `https://api-gateway.shuwenda.com`，每个请求带 `appKey` 与
+  `MD5(排序 key+value + APP_SECRET).toUpperCase()` 签名；
+- 整段 Cookie / 裸 Key 都支持（两个能力位都打开）。
+
+### 22.3 积分与签到
+
+- 余额：`GET /point/getUserPointAccount`；
+- 签到状态：`GET /activity/getUserCheckinActivity`；
+- 签到领取：`POST /activity/dailyCheckin`；
+- 上游没发奖励就按失败记录，不写今日已签。
+
+### 22.4 有意不跟
+
+- 不换算墨点单位（`unit='credits'`，上游给多少是多少）；
+- 不引入插件运行时。
+
