@@ -1,0 +1,440 @@
+"""AStudio 上游协议层（Responses 对话 + 网页 Cookie 积分 / 签到）。
+
+边界与其它平台一致：本模块只做「协议翻译」，不含选号、冷却、会话粘性；那些
+策略在 `adapter.py`。
+
+两条链路：
+
+  · **模型网关**（`.../model-gateway/v1/responses`，Bearer）：OpenAI Responses
+    协议。本仓库的网关只认 Chat 形状，所以这里把 Chat 请求翻成 Responses、
+    再把 Responses 的 SSE 翻回 OpenAI chunk。
+  · **账号面**（`agent.xfyun.cn/xingchen-studio/`，Cookie）：积分余额、会员、
+    每日登录积分（签到）。信封 `flag:true && code:0` 取 `data`。
+"""
+from __future__ import annotations
+
+import json
+import time
+from typing import Any, AsyncIterator
+from urllib.parse import urlencode
+
+import httpx
+
+from ... import config
+from .. import openai_gateway as gw
+from ..base import PlatformError
+from . import catalog, constants as C
+
+__all__ = ['chat', 'open_chat', 'fetch_models', 'fetch_balance',
+           'fetch_membership', 'fetch_plan_config', 'read_daily_grant',
+           'read_popups', 'complete_popup']
+
+
+# ── 模型网关（Responses）───────────────────────────────────
+def _model_key(auth: object) -> str:
+    return str((auth or {}).get('key') or '').strip()
+
+
+def _model_headers(token: str) -> dict[str, str]:
+    return {
+        'Authorization': f'Bearer {token}',
+        'Accept': 'text/event-stream',
+        'Content-Type': 'application/json',
+        'User-Agent': C.UA,
+    }
+
+
+def _text_of(content: object) -> str:
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ''
+    parts: list[str] = []
+    for part in content:
+        if isinstance(part, str):
+            parts.append(part)
+        elif isinstance(part, dict):
+            if part.get('type') == 'text' or isinstance(part.get('text'), str):
+                parts.append(str(part.get('text') or ''))
+            elif part.get('type') in ('image_url', 'image'):
+                parts.append('[image]')
+    return '\n'.join(parts)
+
+
+def responses_body(payload: dict) -> dict:
+    """Chat 请求体 → Responses 请求体（只翻文本，工具不翻）。"""
+    body: dict[str, Any] = {'model': str(payload.get('model') or '')}
+    instructions: list[str] = []
+    inputs: list[dict] = []
+    for message in payload.get('messages') or []:
+        if not isinstance(message, dict):
+            continue
+        role = message.get('role')
+        text = _text_of(message.get('content'))
+        if role in ('system', 'developer'):
+            if text:
+                instructions.append(text)
+            continue
+        inputs.append({
+            'role': 'assistant' if role == 'assistant' else 'user',
+            'content': [{'type': 'input_text', 'text': text}],
+        })
+    if instructions:
+        body['instructions'] = '\n\n'.join(instructions)
+    body['input'] = inputs
+    if payload.get('temperature') is not None:
+        body['temperature'] = payload['temperature']
+    if payload.get('top_p') is not None:
+        body['top_p'] = payload['top_p']
+    if payload.get('max_tokens'):
+        body['max_output_tokens'] = payload['max_tokens']
+    # 上游始终走 SSE；非流式由调用方把事件收齐。
+    body['stream'] = True
+    return body
+
+
+async def fetch_models(auth: object, *, proxy: str | None = None,
+                       timeout: float = C.MODELS_TIMEOUT) -> list[dict]:
+    key = _model_key(auth)
+    if not key:
+        raise PlatformError('AStudio 账号缺少模型凭据', status=401,
+                            code='login_expired')
+    try:
+        async with config.http_client(
+                httpx.Timeout(timeout, connect=10),
+                proxy=gw.selected_proxy(proxy), lane='astudio') as client:
+            response = await client.get(
+                C.MODEL_MANAGER_URL,
+                headers={'authorization': f'Bearer {key}',
+                         'accept': 'application/json',
+                         'User-Agent': C.UA})
+    except httpx.HTTPError as exc:
+        raise gw.network_error('AStudio 模型目录', exc) from exc
+    payload = gw.json_or_none(response)
+    if response.status_code in (401, 403):
+        raise PlatformError('AStudio 拒绝了这份模型凭据', status=401,
+                            code='login_expired', payload=payload)
+    if response.status_code >= 400:
+        raise gw.response_error(response, response.text, payload)
+    return catalog.from_catalog(payload)
+
+
+async def _open_responses(auth: object, payload: dict, *, proxy: str | None,
+                          idle_timeout: float) -> httpx.Response:
+    key = _model_key(auth)
+    if not key:
+        raise PlatformError('AStudio 账号缺少模型凭据', status=401,
+                            code='login_expired')
+    return await gw.open_stream(
+        C.MODEL_GATEWAY_BASE + C.RESPONSES_PATH,
+        headers=_model_headers(key), body=responses_body(payload),
+        proxy=proxy, idle_timeout=idle_timeout, lane='astudio',
+        label='AStudio')
+
+
+async def _events(response: httpx.Response) -> AsyncIterator[dict]:
+    buffer = ''
+    async for chunk in response.aiter_bytes():
+        buffer += chunk.decode('utf-8', 'replace')
+        while '\n' in buffer:
+            line, buffer = buffer.split('\n', 1)
+            line = line.rstrip('\r')
+            if not line.startswith('data:'):
+                continue
+            data = line[5:].strip()
+            if not data or data == '[DONE]':
+                continue
+            try:
+                obj = json.loads(data)
+            except ValueError:
+                continue
+            if isinstance(obj, dict):
+                yield obj
+
+
+def _chat_usage(usage: object) -> dict:
+    if not isinstance(usage, dict):
+        return {}
+    prompt = int(usage.get('input_tokens') or 0)
+    completion = int(usage.get('output_tokens') or 0)
+    return {'prompt_tokens': prompt, 'completion_tokens': completion,
+            'total_tokens': prompt + completion}
+
+
+def _error_text(obj: dict) -> str:
+    error = obj.get('error')
+    if isinstance(error, dict):
+        return str(error.get('message') or error.get('code') or '')
+    if isinstance(error, str):
+        return error
+    if obj.get('type') == 'response.failed':
+        resp = obj.get('response') if isinstance(obj.get('response'), dict) else {}
+        err = resp.get('error') if isinstance(resp.get('error'), dict) else {}
+        return str(err.get('message') or '')
+    return str(obj.get('message') or '')
+
+
+async def _collect(response: httpx.Response) -> tuple[str, str, dict, str, str]:
+    text = ''
+    reasoning = ''
+    usage: dict = {}
+    finish = 'stop'
+    error = ''
+    async for obj in _events(response):
+        kind = str(obj.get('type') or '')
+        if kind == 'response.output_text.delta':
+            text += str(obj.get('delta') or '')
+        elif kind in ('response.reasoning_summary_text.delta',
+                      'response.reasoning_text.delta'):
+            reasoning += str(obj.get('delta') or '')
+        elif kind in ('response.completed', 'response.incomplete'):
+            resp = obj.get('response') if isinstance(obj.get('response'), dict) else {}
+            usage = _chat_usage(resp.get('usage'))
+            finish = 'length' if kind == 'response.incomplete' else 'stop'
+        elif kind in ('response.failed', 'error'):
+            error = _error_text(obj) or 'AStudio 回复失败'
+    return text, reasoning, usage, finish, error
+
+
+def _chunk_id() -> str:
+    return f'chatcmpl-astudio-{int(time.time() * 1000):x}'
+
+
+def _chunk(model: str, delta: dict, *, finish: str | None = None,
+           usage: dict | None = None) -> bytes:
+    chunk: dict[str, Any] = {
+        'id': _chunk_id(),
+        'object': 'chat.completion.chunk',
+        'created': int(time.time()),
+        'model': model,
+        'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish}],
+    }
+    if usage:
+        chunk['usage'] = usage
+    return f'data: {json.dumps(chunk, ensure_ascii=False)}\n\n'.encode('utf-8')
+
+
+def _error_frame(message: str) -> bytes:
+    return (f'data: {json.dumps({"error": {"message": message, "type": "astudio_error"}}, ensure_ascii=False)}\n\n'
+            ).encode('utf-8')
+
+
+class _AStudioStream:
+    def __init__(self, response: httpx.Response, model: str) -> None:
+        self._response = response
+        self._model = model
+        self._closed = False
+
+    async def aiter_bytes(self) -> AsyncIterator[bytes]:
+        text = ''
+        try:
+            yield _chunk(self._model, {'role': 'assistant', 'content': ''})
+            async for obj in _events(self._response):
+                kind = str(obj.get('type') or '')
+                if kind == 'response.output_text.delta':
+                    value = str(obj.get('delta') or '')
+                    if value:
+                        text += value
+                        yield _chunk(self._model, {'content': value})
+                elif kind in ('response.reasoning_summary_text.delta',
+                              'response.reasoning_text.delta'):
+                    value = str(obj.get('delta') or '')
+                    if value:
+                        yield _chunk(self._model, {'reasoning_content': value})
+                elif kind in ('response.completed', 'response.incomplete'):
+                    resp = obj.get('response') if isinstance(obj.get('response'), dict) else {}
+                    usage = _chat_usage(resp.get('usage'))
+                    finish = 'length' if kind == 'response.incomplete' else 'stop'
+                    yield _chunk(self._model, {}, finish=finish, usage=usage or None)
+                    yield b'data: [DONE]\n\n'
+                    return
+                elif kind in ('response.failed', 'error'):
+                    yield _error_frame(_error_text(obj) or 'AStudio 回复失败')
+                    yield b'data: [DONE]\n\n'
+                    return
+        except Exception as exc:  # noqa: BLE001 —— 流已开始，只能以事件报错
+            yield _error_frame(str(exc) or 'AStudio 流中断')
+            yield b'data: [DONE]\n\n'
+        finally:
+            await self.aclose()
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            await self._response.aclose()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+async def open_chat(auth: object, payload: dict, *, proxy: str | None = None,
+                    idle_timeout: float = C.STREAM_TIMEOUT) -> _AStudioStream:
+    response = await _open_responses(auth, payload, proxy=proxy,
+                                     idle_timeout=idle_timeout)
+    return _AStudioStream(response, str(payload.get('model') or ''))
+
+
+async def chat(auth: object, payload: dict, *, proxy: str | None = None,
+               timeout: float = C.STREAM_TIMEOUT) -> dict:
+    response = await _open_responses(auth, payload, proxy=proxy,
+                                     idle_timeout=max(timeout,
+                                                      C.STREAM_TIMEOUT))
+    try:
+        text, reasoning, usage, finish, error = await _collect(response)
+    finally:
+        try:
+            await response.aclose()
+        except Exception:  # noqa: BLE001
+            pass
+    if error:
+        raise PlatformError(error, status=502, code='upstream_error')
+    return {
+        'id': _chunk_id(),
+        'object': 'chat.completion',
+        'created': int(time.time()),
+        'model': str(payload.get('model') or ''),
+        'choices': [{
+            'index': 0,
+            'message': {'role': 'assistant', 'content': text,
+                        **({'reasoning_content': reasoning} if reasoning else {})},
+            'finish_reason': finish,
+        }],
+        'usage': usage,
+    }
+
+
+# ── 账号面（积分 / 签到）────────────────────────────────────
+def _cookie(session: dict) -> str:
+    parts: list[str] = []
+    sso = str(session.get('ssoSessionId') or '').strip()
+    if sso:
+        parts.extend([f'ssoSessionId={sso}', f'sso_sessionid={sso}'])
+    account = str(session.get('accountId') or '').strip()
+    if account:
+        parts.append(f'account_id={account}')
+    token = str(session.get('token') or '').strip()
+    if token:
+        parts.append(f'token={token}')
+    return '; '.join(parts)
+
+
+async def _studio_json(path: str, session: dict, *, method: str = 'GET',
+                       body: dict | None = None, proxy: str | None = None,
+                       timeout: float = C.REQUEST_TIMEOUT) -> object:
+    cookie = _cookie(session)
+    if not cookie:
+        raise PlatformError('AStudio 账号缺少网页会话', status=400,
+                            code='no_cookie')
+    headers = {
+        'accept': 'application/json',
+        'clientType': C.CLIENT_TYPE,
+        'studioVersion': C.STUDIO_VERSION,
+        'cookie': cookie,
+        'User-Agent': C.UA,
+    }
+    if body is not None:
+        headers['content-type'] = 'application/json'
+    url = C.STUDIO_API_BASE + path
+    try:
+        async with config.http_client(
+                httpx.Timeout(timeout, connect=10),
+                proxy=gw.selected_proxy(proxy), lane='astudio') as client:
+            if method == 'GET':
+                response = await client.get(url, headers=headers)
+            else:
+                response = await client.post(
+                    url, headers=headers,
+                    content=json.dumps(body or {}, ensure_ascii=False).encode('utf-8'))
+    except httpx.HTTPError as exc:
+        raise gw.network_error('AStudio 账号面', exc) from exc
+    if response.status_code in (401, 403):
+        raise PlatformError('AStudio 会话已失效，请重新登录', status=401,
+                            code='login_expired')
+    payload = gw.json_or_none(response)
+    envelope = payload if isinstance(payload, dict) else {}
+    code = envelope.get('code')
+    if (response.status_code >= 400 or envelope.get('flag') is False
+            or (code is not None and code != 0)):
+        if code == 80000 or '重新登录' in str(envelope.get('desc') or ''):
+            raise PlatformError('AStudio 会话已失效，请重新登录', status=401,
+                                code='login_expired')
+        desc = str(envelope.get('desc') or '')
+        raise PlatformError(
+            f'AStudio {path} 失败（HTTP {response.status_code}'
+            + (f'：{desc}' if desc else '') + '）',
+            status=502 if response.status_code >= 500 else 400,
+            code='upstream_error', payload=payload)
+    return envelope.get('data')
+
+
+async def fetch_balance(session: dict, *, proxy: str | None = None,
+                        timeout: float = C.REQUEST_TIMEOUT) -> dict:
+    data = await _studio_json(C.POINTS_BALANCE_PATH, session, proxy=proxy,
+                              timeout=timeout)
+    return data if isinstance(data, dict) else {}
+
+
+async def fetch_membership(session: dict, *, proxy: str | None = None,
+                           timeout: float = C.REQUEST_TIMEOUT) -> dict:
+    data = await _studio_json(C.MEMBERSHIP_ME_PATH, session, proxy=proxy,
+                              timeout=timeout)
+    return data if isinstance(data, dict) else {}
+
+
+async def fetch_plan_config(session: dict, *, proxy: str | None = None,
+                            timeout: float = C.REQUEST_TIMEOUT) -> dict:
+    data = await _studio_json(C.PLAN_CONFIG_PATH, session, proxy=proxy,
+                              timeout=timeout)
+    return data if isinstance(data, dict) else {}
+
+
+def cst_stamp(seconds: float) -> str:
+    """北京时间墙上时间 `YYYY-MM-DD HH:mm:ss`（服务端按 +08:00 解释）。"""
+    ms = seconds * 1000 + 8 * 3600 * 1000
+    tm = time.gmtime(ms / 1000)
+    return time.strftime('%Y-%m-%d %H:%M:%S', tm)
+
+
+def _cst_day_start(seconds: float) -> float:
+    return (int((seconds * 1000 + 8 * 3600 * 1000) // 86400000)
+            * 86400000 / 1000 - 8 * 3600)
+
+
+async def read_daily_grant(session: dict, *, proxy: str | None = None,
+                           timeout: float = C.REQUEST_TIMEOUT) -> dict | None:
+    now = time.time()
+    query = urlencode({
+        'pageNum': 1,
+        'pageSize': 50,
+        'direction': 'CREDIT',
+        'startTime': cst_stamp(_cst_day_start(now)),
+        'endTime': cst_stamp(now),
+    })
+    data = await _studio_json(f'{C.POINTS_DETAILS_PATH}?{query}', session,
+                              proxy=proxy, timeout=timeout)
+    items = data.get('items') if isinstance(data, dict) else None
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        if (item.get('direction') == 'CREDIT'
+                and item.get('operation') == 'GRANT'
+                and item.get('reason') == C.DAILY_GRANT_REASON):
+            return item
+    return None
+
+
+async def read_popups(session: dict, *, proxy: str | None = None,
+                      timeout: float = C.REQUEST_TIMEOUT) -> list:
+    data = await _studio_json(C.POPUPS_PENDING_PATH, session, proxy=proxy,
+                              timeout=timeout)
+    return data if isinstance(data, list) else []
+
+
+async def complete_popup(session: dict, popup: dict, *, proxy: str | None = None,
+                         timeout: float = C.REQUEST_TIMEOUT) -> object:
+    return await _studio_json(
+        C.POPUPS_COMPLETE_PATH, session, method='POST',
+        body={'popupId': popup.get('popupId'),
+              'instanceKey': popup.get('instanceKey')},
+        proxy=proxy, timeout=timeout)

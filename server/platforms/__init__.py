@@ -73,6 +73,10 @@
   · Tabbit（tabbit）—— 原生实现，单区域平台，模型名以 `tabbit/` 为前缀。
     凭证是网页登录的 `token` cookie；对话是三步自定义 SSE（建会话 → 排队 →
     join），由客户端翻译成 OpenAI chunk；签到是桌面宠物活动。
+  · AStudio（astudio）—— 原生实现（讯飞星辰 Astron Studio），单区域平台，
+    模型名以 `astudio/` 为前缀。两种凭据：模型凭据（JWT）走 OpenAI Responses
+    网关，网页会话 Cookie 管积分与每日登录积分；签到以「每日登录赠送」流水
+    为唯一判据，没有流水就不算成功。
   · 组合（combo）—— **虚拟平台**：没有账号，只把 `combo/<name>` 按权重
     分发给上面这些真实平台。因此不在界面里露出（`ui_visible=False`）。
 """
@@ -102,6 +106,7 @@ from .runable import adapter as runable_adapter
 from .bailu import adapter as bailu_adapter
 from .mobook import adapter as mobook_adapter
 from .tabbit import adapter as tabbit_adapter
+from .astudio import adapter as astudio_adapter
 from .combo import adapter as combo_adapter
 
 # 注册内置平台。放在 import 之后而不是模块顶层逐个 register，是为了让
@@ -125,6 +130,7 @@ register(runable_adapter)
 register(bailu_adapter)
 register(mobook_adapter)
 register(tabbit_adapter)
+register(astudio_adapter)
 register(combo_adapter)
 
 __all__ = [
