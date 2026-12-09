@@ -169,24 +169,32 @@ class GatewayErrorContractHTTPTest(unittest.TestCase):
 
     # 与 RetryAfterParseTest 同口径：按 UTC+8 构造，不随机器时区漂移
     _CST = datetime.timezone(datetime.timedelta(hours=8))
-    _RESET_IN = datetime.datetime.now(_CST) + datetime.timedelta(hours=2)
     _BODY_11102 = json.dumps({'error': {
         'code': 'no_healthy_account',
         'gateway_hint': 'upstream has no such model on this backend; switch model or retry on another account',
         'message': json.dumps({'code': 11102, 'msg': 'model [nope] service info not found',
                                'requestId': 'req-11102'}),
     }}, ensure_ascii=False)
-    _BODY_6004 = json.dumps({'error': {
-        'code': 'rate_limit_exceeded',
-        'gateway_hint': 'rate limited by upstream; retry after reset',
-        # 上游的真实响应体里中文是**原样 UTF-8**（不是 \u 转义），这里必须照抄，
-        # 否则解析逻辑看起来"能用"、实际只对测试样例有效。
-        'message': json.dumps({'code': 6004,
-                               'msg': '您的使用量已超出频率限制，将在 '
-                                      + _RESET_IN.strftime('%Y-%m-%d %H:%M:%S')
-                                      + ' UTC+8 重置，您也可以切换其他模型继续使用。'},
-                              ensure_ascii=False),
-    }}, ensure_ascii=False)
+
+    def _body_6004(self) -> str:
+        """上游 429 响应体，重置墙钟按**调用时刻**现算 +2 小时。
+
+        不能在类定义时就把墙钟定死：整套用例导入到执行要几分钟，这段时间会
+        把「还剩 2 小时」耗成 1 小时 56 分，断言 `> 7000` 秒就随机器快慢飘红
+        （实测本地只剩 6991 秒）。现算才能钉住「按墙钟换算 Retry-After」这件事。
+        """
+        reset = datetime.datetime.now(self._CST) + datetime.timedelta(hours=2)
+        return json.dumps({'error': {
+            'code': 'rate_limit_exceeded',
+            'gateway_hint': 'rate limited by upstream; retry after reset',
+            # 上游的真实响应体里中文是**原样 UTF-8**（不是 \u 转义），这里必须照抄，
+            # 否则解析逻辑看起来"能用"、实际只对测试样例有效。
+            'message': json.dumps({'code': 6004,
+                                   'msg': '您的使用量已超出频率限制，将在 '
+                                          + reset.strftime('%Y-%m-%d %H:%M:%S')
+                                          + ' UTC+8 重置，您也可以切换其他模型继续使用。'},
+                                  ensure_ascii=False),
+        }}, ensure_ascii=False)
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -306,7 +314,7 @@ class GatewayErrorContractHTTPTest(unittest.TestCase):
         self.assertEqual(r.json()['error']['code'], 'model_not_found')
 
     def test_upstream_429_nonstream_carries_retry_after(self) -> None:
-        r = self._post(self._body(), 429, self._BODY_6004)
+        r = self._post(self._body(), 429, self._body_6004())
         self.assertEqual(r.status_code, 429)
         self.assertIn('retry-after', {k.lower() for k in r.headers},
                       '上游已经给了重置墙钟，网关必须把它变成标准的 Retry-After')
@@ -320,7 +328,7 @@ class GatewayErrorContractHTTPTest(unittest.TestCase):
         self.assertEqual(r.json()['error']['code'], 'model_not_found')
 
     def test_upstream_429_stream_carries_retry_after(self) -> None:
-        r = self._post(self._body(stream=True), 429, self._BODY_6004)
+        r = self._post(self._body(stream=True), 429, self._body_6004())
         self.assertEqual(r.status_code, 429)
         self.assertGreater(int(r.headers['retry-after']), 7000)
 
