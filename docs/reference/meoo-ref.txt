@@ -1,0 +1,61 @@
+# Meoo（秒悟）协议事实 —— 本仓库 Meoo 适配层的参考
+#
+# 参考范围：magpie-community/plugins 的 packages/meoo（src/meoo.mjs、
+#           src/credential.mjs、src/checkin-cookie.mjs、src/body-shrink.mjs 与
+#           index.mjs）。该包是 OpenCode 插件形态，本项目只取协议事实，在
+#           server/platforms/meoo/ 里用 httpx + 标准库原生重写，不引入插件
+#           运行时、不复制源码。
+# 来源 / 锚点 / 测试见 docs/reference/refs.json 的 `sources.meoo`。
+
+# 协议事实（已落地）
+#   · 三条链路、三段凭据：
+#       - 个人 AK（`meoo_ak_…`）：CLI 兼容通道，管身份与积分，也是派生 uid 的
+#         主凭据。
+#       - 项目 AK：OpenAI 兼容模型网关，管对话与模型目录；缺失时可用个人 AK
+#         现场开通并落盘。
+#       - 网页 Cookie（可选）：每日登录积分（签到）。**设备授权拿不到 Cookie**，
+#         没有就明确说签到不可用，绝不伪造。
+#     → store.py（key_fields = apiKey / projectAk）+ adapter._auth
+#   · 模型网关：ORIGIN = https://meoo.com
+#       GATEWAY = https://api.meoo.host/meoo-ai/compatible-mode/v1
+#       GET  /models（两种形状：`{data:[{id,name}]}` 或 `{models:["id"]}`）
+#       POST /chat/completions   Authorization: Bearer <projectAk>
+#     请求头 `X-Meoo-Client: cli`，UA 固定 Chrome/147。
+#     → client.chat / open_chat / fetch_models + catalog.from_gateway
+#   · 请求体硬上限：网关单请求体 1 MiB，超了 413。`fit_body` 先按字节预算
+#     （900 KiB）裁剪最长文本、保留 system 与最后一条消息；仍 413 时压一半重试。
+#     → client.fit_body + constants.MAX_BODY_BYTES
+#   · CLI 兼容通道：https://meoo.com/open/v1/cli-compat
+#       GET  account/identity          身份
+#       GET  account/points            → data.account.availableBalance
+#       GET  projects?page=1&page_size=20   本人 + service_access.enabled +
+#                                          ak_status=active 的已开通项目
+#       POST projects {name,type:"create-desktop"} → data.url_id
+#       POST projects/<id>/cloud       开通云服务（409 = 已开通）
+#       GET  projects/<id>/cloud/environment → data.meooProjectApiKey（异步，退避
+#                                          重试）
+#     `QUOTA_EXCEEDED` 时只读复用已有项目，绝不删除或改动远端。
+#     → client.fetch_identity / fetch_points / ensure_project_ak
+#   · 签到（网页 Cookie）：GET /api/mc/entitlement/init
+#       data.dailyLoginGranted / dailyLoginGrantAmount / dailyLoginSkipReason /
+#       dailyLoginBalanceAfter；`ALREADY_GRANTED_TODAY` = 今天已领。
+#     401 / 403 / 3xx 重定向登录页 = Cookie 失效。
+#     → client.daily_login + constants.SKIP_ALREADY
+#   · 积分批次（网页 Cookie）：GET /api/mc/entitlement/get
+#       data.userPointInfo.activeGrants[].sourceType
+#         （DAILY_LOGIN = 登录赠送 7 天 / SUBSCRIPTION = 本周期）
+#       grantDetails[].remainingAmount / expiresDate（北京时间无时区，按
+#         +08:00 解析，否则「哪天过期」会差 8 小时）。
+#     → client.point_grants + _cn_epoch
+#   · 模型种子（上游目录拉不到时兜底，积分费率口径）：qwen3.8-flash /
+#     qwen3.8-max / qwen3.7-max / qwen3.7-plus / deepseek-v4.1-flash-1017 /
+#     deepseek-v4-pro-0813 / deepseek-v4-flash-0731 / glm-5.2 /
+#     glm-5.2-fast-preview。
+#     → constants.SEED_MODELS
+
+# 有意不跟
+#   · 不引入参考包的插件运行时：账号池、选号与网关都在本项目内。
+#   · 不做设备授权：设备授权不返回网页 Cookie，签到的唯一凭据只能手工粘贴。
+#   · 不把「弹窗没给」当失败也不当成功：一切以 `dailyLoginGranted` /
+#     `dailyLoginSkipReason` 为准，其余明确报「上游未发放」。
+#   · 不在额度满时清理远端项目：只读复用，宁可报错也不动用户数据。

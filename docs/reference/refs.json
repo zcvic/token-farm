@@ -436,6 +436,20 @@
       "watch": [
         "packages/astudio/**"
       ]
+    },
+    "meoo": {
+      "ref": "docs/reference/meoo-ref.txt",
+      "repo": "https://github.com/magpie-community/plugins",
+      "branch": "main",
+      "anchor": "d9faa1bb75ac03e16d14c3e63770b9b3b6cc61ac",
+      "checked": "d9faa1bb75ac03e16d14c3e63770b9b3b6cc61ac",
+      "adapter": "server/platforms/meoo",
+      "tests": [
+        "server/tests/test_platform_meoo_adapter.py"
+      ],
+      "watch": [
+        "packages/meoo/**"
+      ]
     }
   }
 }

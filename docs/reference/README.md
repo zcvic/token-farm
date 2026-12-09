@@ -32,6 +32,7 @@
 | `mobook-ref.txt` | `server/platforms/mobook/` | 墨宝 MoBook |
 | `tabbit-ref.txt` | `server/platforms/tabbit/` | Tabbit |
 | `astudio-ref.txt` | `server/platforms/astudio/` | 讯飞星辰 AStudio |
+| `meoo-ref.txt` | `server/platforms/meoo/` | 秒悟 Meoo |
 | `workbuddy-panel-ref.txt` | 面板上游 `workbuddy-manager` | 协议事实与有意偏离 |
 
 ## 约定

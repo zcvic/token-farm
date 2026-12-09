@@ -3311,3 +3311,38 @@ Authorization: Bearer <modelBearerToken>
   之后流水不出现就不算成功；
 - 只有模型凭据、没有网页会话的账号 `checkin_eligible=False`。
 
+## 25. 秒悟（Meoo）
+
+原生实现，包在 `server/platforms/meoo/`。协议事实来自社区插件
+`magpie-community/plugins` 的 `packages/meoo`（MIT），见
+`docs/reference/meoo-ref.txt`。
+
+### 25.1 单区域与模型
+
+单区域，模型名前缀 `meoo/`。对话走 OpenAI 兼容网关
+`https://api.meoo.host/meoo-ai/compatible-mode/v1`，请求头 `X-Meoo-Client: cli`。
+目录 `GET /models` 有两种形状（`{data:[…]}` / `{models:[…]}`），两种都吃；拉不到
+时退回 `qwen3.8-flash` 等内置种子。
+
+### 25.2 三段凭据
+
+| 字段 | 说明 |
+| --- | --- |
+| `apiKey` | 个人 AK（`meoo_ak_…`），身份与积分，派生 uid 的主凭据 |
+| `projectAk` | 项目 AK，调模型网关；缺失时用个人 AK 现场开通并落盘 |
+| `cookie` | 网页 Cookie（可选），**只有它能签到**；设备授权拿不到 |
+
+项目 AK 开通：`GET projects` 复用已开通项目（本人 + `service_access.enabled` +
+`ak_status=active`）→ `POST projects` 建项目 → `POST projects/<id>/cloud`
+（409 = 已开通）→ `GET projects/<id>/cloud/environment` 异步取
+`meooProjectApiKey`。`QUOTA_EXCEEDED` 时只读复用，绝不改动远端。
+
+### 25.3 请求体预算与签到
+
+- 网关单请求体 **1 MiB** 硬上限（超限 413）。`fit_body` 按 900 KiB 预算裁剪最长
+  文本、保留 system 与最后一条消息；仍 413 时压一半重试一次；
+- 签到：`GET /api/mc/entitlement/init`（Cookie）→ `dailyLoginGranted` /
+  `dailyLoginSkipReason`（`ALREADY_GRANTED_TODAY` = 今日已领）；Cookie 为空直接
+  `unsupported`，绝不请求；
+- 积分批次：`GET /api/mc/entitlement/get`，按 `sourceType`（`DAILY_LOGIN` /
+  `SUBSCRIPTION`）与 `expiresDate`（北京时间无时区，按 `+08:00` 解析）展示到期。
