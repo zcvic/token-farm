@@ -67,6 +67,9 @@
   · BAILU（bailu）—— 原生实现（白鹿），单区域平台，模型名以 `bailu/` 为
     前缀。凭证是 OpenAI 兼容 API Key（对话 / 目录）与门户登录 Cookie（积分 /
     签到）；签到需 Cap 人机验证，无 ticket 被拒时如实上报，不伪造成功。
+  · MoBook（mobook）—— 原生实现（墨宝），单区域平台，模型名以 `mobook/`
+    为前缀。凭证是 OpenAI 兼容 API Key（对话 / 目录）与网页 Cookie（`_tk` +
+    `_uid`，墨滴积分 / 签到）；网页接口按 `appKey + MD5 签名` 鉴权。
   · 组合（combo）—— **虚拟平台**：没有账号，只把 `combo/<name>` 按权重
     分发给上面这些真实平台。因此不在界面里露出（`ui_visible=False`）。
 """
@@ -94,6 +97,7 @@ from .autoclaw import adapter as autoclaw_adapter
 from .accio import adapter as accio_adapter
 from .runable import adapter as runable_adapter
 from .bailu import adapter as bailu_adapter
+from .mobook import adapter as mobook_adapter
 from .combo import adapter as combo_adapter
 
 # 注册内置平台。放在 import 之后而不是模块顶层逐个 register，是为了让
@@ -115,6 +119,7 @@ register(autoclaw_adapter)
 register(accio_adapter)
 register(runable_adapter)
 register(bailu_adapter)
+register(mobook_adapter)
 register(combo_adapter)
 
 __all__ = [
