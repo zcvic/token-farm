@@ -38,16 +38,37 @@ def extract_run_block(marker: str) -> str:
 
 
 def _posix(p: Path) -> str:
-    """把 Windows 路径转成 Git Bash 认的 /c/... 形式。
+    """把 Windows 路径转成 bash 认的形式。
 
     为什么必须转：直接把带反斜杠的 Windows 路径交给 bash，那些反斜杠会被当作
     转义符，`[ -f ... ]` 判断随之失败 —— 实测会让「有产物」场景误报成「未复用」，
     看起来像 Dockerfile 的 bug，其实只是验证脚本自己的路径问题。
+
+    Git Bash 与 WSL 的挂载点不同（`/c/...` vs `/mnt/c/...`），要分别处理：
+    Windows 上 `bash` 可能是任意一种，猜错会让三个场景全部走错分支。
     """
     s = str(p).replace(chr(92), '/')
     if len(s) > 1 and s[1] == ':':
-        s = '/' + s[0].lower() + s[2:]
+        prefix = '/mnt/' if _is_wsl() else '/'
+        s = prefix + s[0].lower() + s[2:]
     return s
+
+
+_WSL: bool | None = None
+
+
+def _is_wsl() -> bool:
+    """`bash` 是不是 WSL（内核名带 microsoft）。只探一次。"""
+    global _WSL
+    if _WSL is None:
+        try:
+            r = subprocess.run(['bash', '-c', 'uname -r'], capture_output=True,
+                               text=True, encoding='utf-8', errors='replace',
+                               timeout=30)
+            _WSL = 'microsoft' in (r.stdout or '').lower()
+        except (OSError, subprocess.SubprocessError):
+            _WSL = False
+    return _WSL
 
 
 def run_case(label: str, setup, shell: str) -> tuple[int, str]:
@@ -57,7 +78,10 @@ def run_case(label: str, setup, shell: str) -> tuple[int, str]:
         s = (shell.replace('/src', _posix(tmp / 'src'))
                   .replace('/dist', _posix(tmp / 'dist'))
                   .replace('/build', _posix(tmp / 'build')))
+        # 显式按 UTF-8 解：RUN 块里有中文提示，Windows 上默认按 GBK 解会让
+        # stdout 变成 None，随后 `r.stdout + r.stderr` 直接抛 TypeError。
         r = subprocess.run(['bash', '-c', s], capture_output=True, text=True,
+                           encoding='utf-8', errors='replace',
                            env={**os.environ, 'NPM_REGISTRY': ''})
         return r.returncode, (r.stdout + r.stderr)
     finally:

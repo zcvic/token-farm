@@ -743,8 +743,9 @@ class DockerAssetsTest(unittest.TestCase):
         if not shutil.which('bash'):
             self.skipTest('本环境没有 bash')
         r = subprocess.run(
-            [sys.executable, str(_ROOT / 'dev' / 'check_dockerfile_build.py')],
+            [sys.executable, '-X', 'utf8', str(_ROOT / 'dev' / 'check_dockerfile_build.py')],
             capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=180,
+            env=dict(os.environ, PYTHONUTF8='1'),
         )
         self.assertEqual(r.returncode, 0,
                          '前端阶段分支判定不正确：' + r.stdout + r.stderr)
@@ -884,7 +885,11 @@ class EntrypointPermissionsTest(unittest.TestCase):
                                encoding='utf-8', errors='replace', timeout=60)
         if probe.returncode != 0 or 'ok' not in (probe.stdout or ''):
             self.skipTest(f'本机的 sh 不可用（{probe.stderr.strip()[:80]}），跳过语法检查')
-        proc = subprocess.run([sh, '-n', str(self.script)],
+        # 用相对文件名 + cwd 而不是绝对路径：Windows 上的 sh 可能是 Git Bash，
+        # 也可能是 WSL 转发器，两者对 `D:\...` 的解释各不相同（WSL 只认
+        # /mnt/d/...，Git Bash 认 /d/...）。交给子进程自己去解析 cwd 最稳。
+        proc = subprocess.run([sh, '-n', self.script.name],
+                              cwd=str(self.script.parent),
                               capture_output=True, text=True, encoding='utf-8',
                               errors='replace', timeout=60)
         self.assertEqual(proc.returncode, 0, f'入口脚本语法错误：{proc.stderr}')

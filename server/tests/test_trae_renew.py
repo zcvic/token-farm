@@ -128,6 +128,16 @@ class TraeRenewTest(unittest.TestCase):
 class RefreshAllPlatformsTest(unittest.TestCase):
     """「立即执行一次」必须同时刷 WorkBuddy 与平台账号。"""
 
+    #: 只保留本组用例真的打了桩的三段。真实清单里还有 Cline / 小浣熊 /
+    #: CodeArts / AutoClaw / Accio —— 它们会去读 `data/platforms/` 下的真实
+    #: 账号并发网络请求，让「刷了几个」随开发机上的账号数量变化，CI（干净
+    #: 检出）与本地（有账号）跑出不同结果。把清单钉死，用例才测的是合并逻辑。
+    _RENEWERS = (
+        ('trae', 'Trae', renew.refresh_trae_all),
+        ('qoder', 'Qoder', renew.refresh_qoder_all),
+        ('minimax', 'MiniMax Code', renew.refresh_minimax_all),
+    )
+
     def test_merges_workbuddy_and_trae(self) -> None:
         adapter = _FakeAdapter([{'uid': 't1', 'has_refresh_token': True,
                                  'expiredAt': _iso(60)}])
@@ -136,6 +146,7 @@ class RefreshAllPlatformsTest(unittest.TestCase):
             return {'checked': 2, 'renewed': 2, 'failed': 0, 'skipped': 0}
 
         with mock.patch.object(renew, 'refresh_all', fake_main), \
+             mock.patch.object(renew, '_PLATFORM_RENEWERS', self._RENEWERS), \
              mock.patch.object(renew, '_trae_adapter', lambda: adapter), \
              mock.patch.object(renew, '_qoder_adapter', lambda: None), \
              mock.patch.object(renew, '_minimax_adapter', lambda: None), \
@@ -160,6 +171,7 @@ class RefreshAllPlatformsTest(unittest.TestCase):
             raise RuntimeError('平台层炸了')
 
         with mock.patch.object(renew, 'refresh_all', fake_main), \
+             mock.patch.object(renew, '_PLATFORM_RENEWERS', self._RENEWERS), \
              mock.patch.object(renew, '_trae_adapter', boom), \
              mock.patch.object(renew, '_qoder_adapter', lambda: None), \
              mock.patch.object(renew, '_minimax_adapter', lambda: None):
