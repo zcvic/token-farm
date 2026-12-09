@@ -1258,6 +1258,10 @@ class RaccoonAdapterTest(unittest.TestCase):
         """余额后标注「今日签到 N」：只认 `daily_grant`，不含登录奖励。"""
         self._seed()
         day = client.beijing_date()
+        # 到期时间不能写死：`daily_grants` 会把 `expire_at` 已过的条目当过期
+        # 丢掉，写死某天就会在第二天起把它当成「今天没签到」而失败（时间炸弹）。
+        # 这里按「明天 23:59:59」现算，保证在当天任何时刻都还没过期。
+        expire = client.beijing_date(time.time() + 86400) + 'T23:59:59+08:00'
 
         async def fake_balance(access, **kwargs):
             return {'available_points': 898, 'daily_points': 898,
@@ -1268,7 +1272,7 @@ class RaccoonAdapterTest(unittest.TestCase):
             return [
                 {'points': 300, 'biz_type': 'daily_grant',
                  'grant_at': f'{day} 00:00:00',
-                 'expire_at': '2026-12-08T23:59:59+08:00'},
+                 'expire_at': expire},
                 {'points': 3000, 'biz_type': 'reward_grant',
                  'grant_at': f'{day} 09:00:00'},
             ]
