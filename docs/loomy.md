@@ -209,15 +209,23 @@ Loomy 没有 refresh token，所以「刷新」的语义是**用保存的手机�
 
 ## 4. 积分 / 签到 / 用量
 
-- **积分**（账号页那一列）：`GET /points/records` 的 `availableBalance`，默认
-  60 秒缓存；查不到就是错误，不会显示成 0。
+- **积分**（账号页那一列 / `credits()`）：`GET /points/records`，默认 60 秒缓存；
+  查不到就是错误，不会显示成 0。余额口径照客户端 `auth/points-summary`：
+  可用 = **永久余额 + 当日额度**。上游 v1 `points/records` 只给 `balance`
+  （永久）与 `dailyBalance`（当日），两者相加才是「可用」；老响应若带
+  `availableBalance` / `totalBalance` 则优先采用它们。
 - **签到**：`POST /points/first-login`，每天首次登录发奖，重复调用幂等返回
-  `alreadyProcessed`。`earned_credit` 用签到前后的 `availableBalance` 差额计算，
-  与「签到记录 / 积分收入」共用同一口径。
-- **用量弹窗**：余额 + 最近流水（`points/records`，最多 3 页 × 100 条）。
+  `alreadyProcessed`。`earned_credit` 用签到前后的可用余额差额计算，与「签到
+  记录 / 积分收入」共用同一口径。
+- **用量弹窗**（`usage()`）：两块数据，各自容错——
+  - **余额 + 最近流水**：`points/records`（最多 3 页 × 100 条）；
+  - **7 日消耗统计**：`GET /points/usage?timezone=…`。响应必须恰好 7 个连续
+    日历桶、以 `today` 收尾，且 `total` / `current` / `yesterday` 三个汇总字段
+    都在并与桶求和一致，否则当成「暂无统计」（`daily_usage=null`），绝不把
+    截断 / 错位的图当完整数据。
 
-注意 `points/records` 只认 **camelCase** 的 `pageNo` / `pageSize`；写成 snake_case
-会被静默忽略（永远只回 20 条）。
+注意 `points/records` 只认 **camelCase** 的 `pageNo` / `pageSize` / `recordType`；
+写成 snake_case 会被静默忽略（永远只回 20 条）。
 
 ### 平台任务（账号页「任务」标签）
 
@@ -230,6 +238,9 @@ Loomy 客户端里除对话之外的福利动作，都在账号页的「任务�
 | 绑定邀请码 | `POST /points/activation` | body `{inviteCode, deviceId?}`，成功码 `code=000000` |
 | 每日签到 | `POST /points/first-login` | 与账号页「签到」同一接口，返回自己名下的 `invitationCodes` |
 | 兑换兑换码 | `POST /points/redemption-codes/redeem` | body `{code}`，成功后积分直接到账 |
+| 我的邀请码 | `GET /invitation-codes` | 只读列表；与签到响应里的 `invitationCodes` 同源 |
+| 新手任务 | `GET /onboarding/tasks` | 只读清单（`data.tasks` + `earned` / `total`） |
+| 领取新手任务 | `POST /onboarding/tasks/complete` | body `{key}`；需求见下 |
 
 绑定邀请码是**一次性**的：已经是 `activated=true` 的账号在服务端直接返回 409
 （`already_activated`），前端对应地把输入框和按钮置灰，并显示已绑定的那一个
@@ -238,14 +249,43 @@ Loomy 客户端里除对话之外的福利动作，都在账号页的「任务�
 签到响应的 `invitationCodes`（`inviteCode` / `status` / `usedCount` /
 `maxUses`）会随签到结果写进账号文件的 `taskCache`，所以重开页面就能看到
 「我的邀请码」，不必再点一次签到。`taskCache` 只是**展示用缓存**，真实状态
-仍以 `GET /points/activation` 为准。
+仍以 `GET /points/activation` 为准。任务页初次加载会并发拉 `points/activation`
+/ `onboarding/tasks` / `invitation-codes` 三个只读端点，任一失败只影响它自己那
+一块（写进对应字段的 `error`），不会拖垮整页。
+
+#### 新手任务（onboarding）
+
+客户端的新手任务共 8 项，奖励与 key 取自官方 `native-points-client.js`：
+
+| key | 奖励 | 说明 |
+| --- | --- | --- |
+| `first_message` | 500 | 发送第一条消息（需服务端证据） |
+| `pick_skill` | 1000 | 选择并使用一个技能（需服务端证据） |
+| `generate_ppt` | 1500 | 生成一份 PPT（需服务端证据） |
+| `set_schedule` | 1000 | 设置一个定时任务 |
+| `install_skill` | 1500 | 安装一个技能 |
+| `configure_remote` | 1000 | 配置远程连接 |
+| `create_soul` | 1500 | 创建一个 Soul |
+| `share_soul` | 2000 | 分享一个 Soul |
+
+`first_message` / `pick_skill` / `generate_ppt` 属于**服务端核实**任务：发奖要由
+loomy-core 记录到本账号真的做过（发消息 / 选技能 / 出 PPT），客户端只在对应运行
+结束后才调 `complete`。token-farm 无法制造这些证据，也**不做**腾讯验证码，所以
+面板上这三项只展示、不提供可点的领取按钮。
+
+其余任务点「领取」会直接 `POST /onboarding/tasks/complete {key}`：成功则积分到账
+（返回 `alreadyCompleted` / `balance`）；上游要奖励安全验证（`rewardVerification`
+/ 验证码）或证据不足时，把上游 `code` / 描述**原样上抛**（`onboarding_failed`），
+前端如实显示原因，绝不谎报成功。领取成功会清掉该账号的积分缓存，下次查询拿到新值。
 
 HTTP 接口（`server/routers/platforms.py`）：
 
-- `GET  /api/platforms/loomy/accounts/{uid}/tasks` —— 只读状态（登录用户）；
+- `GET  /api/platforms/loomy/accounts/{uid}/tasks` —— 只读状态（登录用户）：
+  激活情况 + 签到缓存 + 邀请码列表 + 新手任务清单；
 - `POST /api/platforms/loomy/accounts/{uid}/tasks/{action}` —— 执行
-  `checkin` / `bind_invite` / `redeem`（管理员）。`checkin` 与 `/checkin`
-  共用同一把账号锁，不会重复入账。
+  `checkin` / `bind_invite` / `redeem` / `complete_task`（管理员）。
+  `checkin` 与 `/checkin` 共用同一把账号锁，不会重复入账；`complete_task`
+  的 body 用 `{task_id}`（也认 `{key}`）。
 
 ---
 
@@ -302,12 +342,12 @@ HTTP 接口（`server/routers/platforms.py`）：
 - **没有 refresh token**：只有 session 的账号不能续期。想要自动续期，请用
   「手机号 + 密码」导入；微信扫码与短信验证码得到的账号同样没有密码，只能
   重新扫码 / 重新收码。
-- **业务码级登录失效**：上游可能 HTTP 200 但返回 `code=100002` 或 desc 含
-  「登录已失效」（实测 `/models`、`/points/records`、`/chat/completions`
-  都是这个形状，连流式请求也回 JSON 而不是 SSE）。适配器把它统一归成
-  401 `login_expired`，**但不清空本地会话**：凭据是否还有效由下一次真实请求
-  说话。对话路径会在 401 / 403 时用保存的密码自动重登一次；积分 / 签到
-  不自动重登，只报「登录已失效」，点「刷新」即可。
+- **业务码级登录失效**：上游可能 HTTP 200 但返回 `code=100002` / `020002`
+  或 desc 含「登录已失效」（实测 `/models`、`/points/records`、
+  `/chat/completions` 都是这个形状，连流式请求也回 JSON 而不是 SSE）。适配器
+  把两者都统一归成 401 `login_expired`，**但不清空本地会话**：凭据是否还有效
+  由下一次真实请求说话。对话路径会在 401 / 403 时用保存的密码自动重登一次；
+  积分 / 签到不自动重登，只报「登录已失效」，点「刷新」即可。
 - **对话 401 / 403**：自动用保存的密码换一次新会话并重试；没有密码则换下一个
   账号，全部失败后返回明确错误。
 - **上游要求 `traceparent` 头**：缺失时上游会挂起不回包。适配器已按客户端格式
@@ -319,6 +359,10 @@ HTTP 接口（`server/routers/platforms.py`）：
   的，可能返回「登录会话不存在」；二维码会话与 Trae 的回调服务一样要求单进程
   部署。
 - **签到收入为 0**：当天重复签到是幂等的（`already=true`），不是失败。
+- **新手任务不能全部领取**：`first_message` / `pick_skill` / `generate_ppt` 需
+  loomy-core 记录到本账号真实操作过才发奖，且上游可能要求腾讯验证码；token-farm
+  既不能造证据也不做验证码，所以这三项只读展示。其余任务点「领取」直接打上游，
+  若上游要验证 / 证据不足会把原因原样显示，属预期行为而非缺陷。
 
 参考实现：[`xingluoyuankong/loomy2api`](https://github.com/xingluoyuankong/loomy2api)
 （MIT）。本仓库只重写了与 token-farm 契约相关的部分，未引入其 HTTP 服务、面板

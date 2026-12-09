@@ -1078,8 +1078,9 @@ async def task_status(name: str, account_id: str,
 async def run_task(name: str, account_id: str, action: str,
                    body: dict | None = Body(None),
                    user: dict = Depends(security.require_admin)) -> dict:
-    """执行任务动作：`checkin` / `bind_invite` / `redeem`。
+    """执行任务动作：`checkin` / `bind_invite` / `redeem` / `complete_task`。
 
+    `complete_task` 是「领取某个新手任务奖励」（Loomy），body 用 `{task_id}`。
     `checkin` 与 `/checkin` 共用同一把账号锁：两路并发命中同一个号时，
     后到的一路会读到「今日已签到」、收入记 0，不会重复入账。
     """

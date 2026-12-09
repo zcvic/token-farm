@@ -169,28 +169,41 @@ export function PlatformTasksPanel({
         notify.ok(t('platforms.tasks.redeemDone'), task.desc || undefined);
         setRedeem('');
       } else if (action === 'complete_task') {
-        // `new_count` 只算本次真正点亮的；`done_count` 还包含「此前已完成」
-        // 和 410121（次数已发放），拿它报「完成 N 项」会把旧账算进这一轮。
-        const done = task.new_count ?? task.done_count ?? 0;
-        const failed = task.fail_count ?? 0;
-        const skipped = task.skipped_count ?? 0;
-        setLastRun(task);
-        if (failed > 0) {
-          notify.warn(
-            t('platforms.tasks.growthResult', {done, failed}),
-            task.results?.find((r) => !r.ok && !r.skipped)?.error
-              || task.message
-              || undefined,
-          );
-        } else if (done === 0 && skipped > 0) {
-          notify.info(t('platforms.tasks.growthNoAuto'), task.message || undefined);
+        // Loomy 是「按任务逐条领取」：返回 `task_id`，没有批量统计字段。
+        if (task.task_id) {
+          const label = t(`platforms.tasks.onboardingTask_${task.task_id}`);
+          if (task.already_completed) {
+            notify.info(t('platforms.tasks.onboardingAlready'));
+          } else {
+            notify.ok(
+              t('platforms.tasks.onboardingClaimed', {task: label}),
+              task.desc || undefined,
+            );
+          }
         } else {
-          notify.ok(
-            t('platforms.tasks.growthResult', {done, failed: 0}),
-            skipped > 0
-              ? t('platforms.tasks.growthSkippedCount', {n: skipped})
-              : task.message || undefined,
-          );
+          // `new_count` 只算本次真正点亮的；`done_count` 还包含「此前已完成」
+          // 和 410121（次数已发放），拿它报「完成 N 项」会把旧账算进这一轮。
+          const done = task.new_count ?? task.done_count ?? 0;
+          const failed = task.fail_count ?? 0;
+          const skipped = task.skipped_count ?? 0;
+          setLastRun(task);
+          if (failed > 0) {
+            notify.warn(
+              t('platforms.tasks.growthResult', {done, failed}),
+              task.results?.find((r) => !r.ok && !r.skipped)?.error
+                || task.message
+                || undefined,
+            );
+          } else if (done === 0 && skipped > 0) {
+            notify.info(t('platforms.tasks.growthNoAuto'), task.message || undefined);
+          } else {
+            notify.ok(
+              t('platforms.tasks.growthResult', {done, failed: 0}),
+              skipped > 0
+                ? t('platforms.tasks.growthSkippedCount', {n: skipped})
+                : task.message || undefined,
+            );
+          }
         }
       } else if (action === 'draw') {
         setDrawResult(task);
@@ -231,7 +244,8 @@ export function PlatformTasksPanel({
         }
       }
       // DuMate / 灵犀的写接口只回动作结果（不含整页快照），统一重读一次；
-      // Loomy / AutoClaw 的动作返回里带着最新状态，直接合并省一次往返。
+      // Loomy / AutoClaw 的签到 / 绑定 / 兑换返回里带着最新状态，直接合并省
+      // 一次往返；Loomy 的 complete_task 是例外，下面单独重读。
       if (structured && !isAutoclaw) {
         // 完成任务的返回里已经带了刷新后的任务列表：先落屏，再后台重读
         // 抽奖/邀请（完成任务会奖励抽奖次数，那一半不在这个响应里）。
@@ -247,6 +261,9 @@ export function PlatformTasksPanel({
         void load(uid);
       } else if (task.uid) {
         setStatus((prev) => ({...(prev || {uid}), ...task} as PlatformTaskStatus));
+        // Loomy 领取新手任务只回动作结果（不含刷新后的任务清单），重读一次
+        // 让面板显示真实状态；其余动作（签到 / 绑定 / 兑换）返回里已带最新快照。
+        if (action === 'complete_task') void load(uid);
       } else {
         void load(uid);
       }
@@ -286,6 +303,7 @@ export function PlatformTasksPanel({
 
   const checkin = status?.checkin;
   const codes: PlatformInviteCode[] = status?.invite_codes ?? [];
+  const onboarding = status?.onboarding ?? null;
   // ── DuMate 任务面板的数据切片 ──────────────────────────
   const allTasks: PlatformTaskItem[] = status?.tasks ?? [];
   // 上游正常会给分组；万一只回了扁平任务，也别把整段显示成"暂无任务"。
@@ -522,7 +540,11 @@ export function PlatformTasksPanel({
             </Badge>
           )}
         </div>
-        {codes.length ? (
+        {status?.invite_error ? (
+          <div className="px-3.5 py-6 text-center text-[11px] text-muted-foreground">
+            {status.invite_error.error || t('platforms.tasks.codesEmpty')}
+          </div>
+        ) : codes.length ? (
           <div className="divide-y divide-border/40">
             {codes.map((item, i) => {
               const code = String(item.inviteCode || '');
@@ -624,6 +646,106 @@ export function PlatformTasksPanel({
             {isAdmin ? t('platforms.tasks.redeemDesc') : t('platforms.tasks.adminOnly')}
           </p>
         </div>
+      </section>
+
+      {/* ── 新手任务 ───────────────────────────────────── */}
+      <section className="overflow-hidden rounded-[20px] bg-muted">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 px-3.5 py-3">
+          <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
+            <ListChecks className="h-3.5 w-3.5" />
+            <h3 className="text-xs font-medium text-foreground">
+              {t('platforms.tasks.onboardingTitle')}
+            </h3>
+            {onboarding && !onboarding.error && onboarding.tasks.length > 0 && (
+              <span className="text-[10px] tabular-nums">
+                {t('platforms.tasks.onboardingProgress', {
+                  earned: onboarding.earned ?? 0,
+                  total: onboarding.total ?? 0,
+                })}
+              </span>
+            )}
+          </div>
+        </div>
+        {onboarding?.error ? (
+          <div className="px-3.5 py-6 text-center text-[11px] text-muted-foreground">
+            {onboarding.error}
+          </div>
+        ) : !onboarding || onboarding.tasks.length === 0 ? (
+          <div className="px-3.5 py-6 text-center text-[11px] text-muted-foreground">
+            {t('platforms.tasks.onboardingEmpty')}
+          </div>
+        ) : (
+          <div className="divide-y divide-border/40">
+            {onboarding.tasks.map((task) => {
+              const label = t(`platforms.tasks.onboardingTask_${task.key}`);
+              const done = task.done;
+              return (
+                <div
+                  key={task.key}
+                  className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2"
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    {done ? (
+                      <Check className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+                    ) : (
+                      <Trophy className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                    )}
+                    <span
+                      className={cn(
+                        'truncate text-xs',
+                        done && 'text-muted-foreground line-through',
+                      )}
+                    >
+                      {label}
+                    </span>
+                    <Badge
+                      variant="secondary"
+                      className="rounded-md px-1.5 text-[10px] tabular-nums"
+                    >
+                      +{task.reward}
+                    </Badge>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2">
+                    {done ? (
+                      <span className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                        {t('platforms.tasks.onboardingDone')}
+                      </span>
+                    ) : task.server_verified ? (
+                      // 需 loomy-core 证据的任务：这里给不了，也不做腾讯验证码。
+                      <span className="text-[10px] text-muted-foreground">
+                        {t('platforms.tasks.onboardingNeedClient')}
+                      </span>
+                    ) : (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-7 rounded-full px-2.5 text-[11px]"
+                        disabled={!isAdmin || busy !== ''}
+                        title={
+                          isAdmin
+                            ? t('platforms.tasks.onboardingClaimDesc')
+                            : t('platforms.tasks.adminOnly')
+                        }
+                        onClick={() =>
+                          void runAction(
+                            'complete_task',
+                            {task_id: task.key},
+                            `complete_task:${task.key}`,
+                          )
+                        }
+                      >
+                        {busy === `complete_task:${task.key}` ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : null}
+                        {t('platforms.tasks.onboardingClaim')}
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </section>
         </>
       ) : (

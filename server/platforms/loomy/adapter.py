@@ -17,6 +17,7 @@ reasoning 上、正文为空。官方客户端因此**始终**把输出上限设
 from __future__ import annotations
 
 import asyncio
+import datetime
 import json
 import re
 import time
@@ -33,6 +34,25 @@ from . import client, constants as C, desktop, store
 # 模型目录缓存：与 Trae 同构，存 `{fetched_at, models}`。
 SETTING_MODELS = 'platforms.loomy.models'
 SETTING_MODELS_ATTEMPT = 'platforms.loomy.models_attempt'
+
+#: 新手任务（`onboarding/tasks`）的 key 与奖励积分，与官方客户端
+#: `native-points-client.js` 的 `rewards` 表一致。顺序即界面展示顺序。
+ONBOARDING_TASKS: tuple[tuple[str, int], ...] = (
+    ('first_message', 500),
+    ('pick_skill', 1000),
+    ('generate_ppt', 1500),
+    ('set_schedule', 1000),
+    ('install_skill', 1500),
+    ('configure_remote', 1000),
+    ('create_soul', 1500),
+    ('share_soul', 2000),
+)
+#: 新手任务总奖励（客户端 `total` 缺省时的兜底）。
+ONBOARDING_TOTAL = sum(points for _key, points in ONBOARDING_TASKS)
+#: 需要在 loomy-core 侧「真的做过」才发奖的任务：面板上只给提示，不能
+#: 直接领（客户端同样只在这些运行结束后才发 `completeTask`）。
+ONBOARDING_SERVER_VERIFIED = frozenset(
+    {'first_message', 'pick_skill', 'generate_ppt'})
 
 
 # ── 小工具 ──────────────────────────────────────────────────
@@ -96,17 +116,158 @@ def _quota_fields(data: object) -> dict:
 
 
 def _points_of(data: object) -> float | None:
-    """主余额：可用 > 总余额 > 当前余额。
+    """主余额（客户端「可用」口径）。
+
+    优先级：`availableBalance`（v2 / 部分老响应）→ `totalBalance` →
+    **`balance` + `dailyBalance`**（v1 `points/records` 的实际形状：永久余额
+    + 当日额度，客户端把两者相加当作可用）→ 单取 `balance` / `dailyBalance`。
 
     **不读** `currentBalance`：那是签到响应的字段，与 `points/records` 的
     `availableBalance` 不是同一口径，两者相减会算出假的「本次收入」。
     """
     data = data if isinstance(data, dict) else {}
-    for key in ('availableBalance', 'totalBalance', 'balance'):
-        value = _num(data.get(key))
-        if value is not None:
-            return value
+    available = _num(data.get('availableBalance'))
+    if available is not None:
+        return available
+    total = _num(data.get('totalBalance'))
+    if total is not None:
+        return total
+    balance = _num(data.get('balance'))
+    daily = _num(data.get('dailyBalance'))
+    if balance is not None and daily is not None:
+        return balance + daily
+    if balance is not None:
+        return balance
+    if daily is not None:
+        return daily
     return None
+
+
+def _onboarding_view(data: object) -> dict:
+    """`onboarding/tasks` 的 `data` → 面板要的任务列表。
+
+    官方客户端只在 `data.tasks` 里回**已声明**的 key（`Object.hasOwn`），且
+    值都是 bool；未知 key 忽略。`earned` 与客户端一致，按本地奖励表对已完成
+    的 key 求和（上游即使给了也不用，避免把未知 key 的奖励算进来）；`total`
+    上游没给时用官方总量 10000。`server_verified` 的任务不能直接领（需
+    loomy-core 证据），面板据此禁用按钮并给提示。
+
+    `data` 可以是完整信封 `{code, data: {...}}`，也可以已经是内层 `data`。
+    """
+    if not isinstance(data, dict):
+        data = {}
+    inner = data.get('data') if isinstance(data.get('data'), dict) else data
+    raw = inner.get('tasks') if isinstance(inner.get('tasks'), dict) else {}
+    items: list[dict] = []
+    earned = 0
+    for key, points in ONBOARDING_TASKS:
+        if key not in raw:
+            continue
+        done = raw.get(key) is True
+        if done:
+            earned += points
+        items.append({
+            'key': key,
+            'done': done,
+            'reward': points,
+            'server_verified': key in ONBOARDING_SERVER_VERIFIED,
+        })
+    upstream_total = _num(inner.get('total'))
+    return {
+        'tasks': items,
+        # `earned` 永远按奖励表自算，和客户端 `NativePointsClient` 一致：上游
+        # 即使给了也以本地奖励表为准，避免把未知 key 的奖励算进来。
+        'earned': earned,
+        # 客户端 `total ?? 10000`；只有真的有清单时才展示进度（见前端）。
+        'total': (int(upstream_total) if upstream_total is not None
+                  else int(ONBOARDING_TOTAL)),
+    }
+
+
+def _usage_view(payload: object) -> dict | None:
+    """`points/usage` 响应 → 7 日统计视图（不自洽时返回 None）。
+
+    严格照客户端 `normalizePointsUsage` 的口径：必须恰好 7 个日历桶、日期按
+    天连续并以 `today` 收尾、`total` / `current` / `yesterday` 与桶求和一致。
+    任何一项对不上就返回 None——宁可显示「暂无统计」，也不把截断 / 错位的图
+    当成完整数据。
+    """
+    if not isinstance(payload, dict):
+        return None
+    data = payload.get('data') if isinstance(payload.get('data'), dict) else None
+    if data is None and ('days' in payload or 'total' in payload):
+        data = payload
+    if not isinstance(data, dict):
+        return None
+    days = data.get('days')
+    if not isinstance(days, list) or len(days) != 7:
+        return None
+    clean: list[dict] = []
+    for item in days:
+        if not isinstance(item, dict):
+            return None
+        date = str(item.get('date') or '')
+        points = _num(item.get('points'))
+        if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', date) or points is None \
+                or points < 0 or not float(points).is_integer():
+            return None
+        clean.append({'date': date, 'points': points})
+    # 7 个桶必须是连续日历日（客户端按 `today` 倒推，逐桶比对）。
+    try:
+        stamps = [datetime.date.fromisoformat(day['date']) for day in clean]
+    except ValueError:
+        return None
+    if any(b - a != datetime.timedelta(days=1)
+           for a, b in zip(stamps, stamps[1:])):
+        return None
+    today = data.get('today')
+    if not isinstance(today, str) or today != clean[6]['date']:
+        return None
+    total = sum(day['points'] for day in clean)
+    current = clean[6]['points']
+    yesterday = clean[5]['points']
+    # 三个汇总字段必须都在（客户端要求），且逐个核对；缺一个或对不上都说明
+    # 这一份响应不完整，不能画成完整图。
+    for key, expected in (('total', total), ('current', current),
+                          ('yesterday', yesterday)):
+        raw = data.get(key)
+        if raw is None or _num(raw) != expected:
+            return None
+    return {
+        'days': clean,
+        'today': today,
+        'timezone': str(data.get('timezone') or 'Asia/Shanghai'),
+        'total': total,
+        'current': current,
+        'yesterday': yesterday,
+        'average': total / 7,
+        'today_share': (current / total) if total else 0.0,
+        'change_percent': (((current - yesterday) / yesterday) * 100
+                           if yesterday else None),
+    }
+
+
+def _invitation_list(data: object) -> list[dict]:
+    """`invitation-codes` 的 `data.list` → 邀请码列表（宽松：坏条目跳过）。"""
+    data = data if isinstance(data, dict) else {}
+    rows = data.get('list')
+    if not isinstance(rows, list):
+        return []
+    out: list[dict] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        code = str(row.get('inviteCode') or '').strip()
+        if not code:
+            continue
+        status = row.get('status')
+        out.append({
+            'inviteCode': code,
+            'status': str(status) if status is not None else '',
+            'usedCount': row.get('usedCount'),
+            'maxUses': row.get('maxUses'),
+        })
+    return out
 
 
 def _multiplier_of(item: dict) -> float | None:
@@ -615,40 +776,120 @@ class LoomyAdapter(PlatformAdapter):
             'invite_codes': data.get('invitationCodes') or [],
         }
 
-    # ── 任务面板（激活状态 / 邀请码 / 兑换码）──────────────
+    # ── 任务面板（激活状态 / 邀请码 / 兑换码 / 新手任务）────
     async def task_status(self, account_id: str) -> dict:
-        """任务面板的**只读**状态：激活情况 + 上次同步的签到 / 邀请码缓存。
+        """任务面板的**只读**状态。
 
-        刻意不在这里调 `points/first-login`：那是一次真实的签到写操作，
-        打开一个页面不该顺手替用户领奖。签到由 `run_task('checkin')` 显式触发。
+        四块：激活情况、上次同步的签到缓存、邀请码列表、新手任务清单。新手
+        任务与邀请码都走**只读**端点（`onboarding/tasks` / `invitation-codes`），
+        不会顺手签到或领奖——那些都是 `run_task` 的显式动作。
+
+        三个上游请求（激活 / 新手任务 / 邀请码）并发发出，各自容错：某个端点
+        失败只影响它自己那一块（写进对应字段的 `error`），不拖垮整页。
         """
         account = self._require(account_id)
         uid = str(account.get('uid') or '')
         cached = account.get('taskCache') if isinstance(
             account.get('taskCache'), dict) else {}
-
-        activation: dict[str, Any]
+        # 没有可用会话（且重登失败）时不拖垮整页：三块上游数据都记成同一条
+        # 错误，缓存里的签到 / 邀请码照常展示。打开页面不该替用户重登或领奖。
+        session_error: PlatformError | None = None
         try:
-            activation = self._activation_view(await self._query_activation(account))
+            account = await self._ensure_session(account)
         except PlatformError as exc:
-            activation = {'error': exc.message, 'code': exc.code}
+            session_error = exc
+        session = str(account.get('session') or '')
+        proxy = self._proxy_for(account)
+        timeout = runtime_settings.credits_timeout(self.name)
+
+        if session_error is not None:
+            activation = onboarding = invitations = session_error
+        else:
+            activation, onboarding, invitations = await asyncio.gather(
+                self._safe_points_call(client.query_activation, session,
+                                       proxy=proxy, timeout=timeout),
+                self._safe_points_call(client.fetch_onboarding, session,
+                                       proxy=proxy, timeout=timeout),
+                self._safe_points_call(client.fetch_invitations, session,
+                                       proxy=proxy, timeout=timeout),
+                return_exceptions=True,
+            )
+            activation = self._coerce_result(activation, 'points/activation')
+            onboarding = self._coerce_result(onboarding, 'onboarding/tasks')
+            invitations = self._coerce_result(invitations, 'invitation-codes')
+
+        activation_view: dict[str, Any]
+        if isinstance(activation, PlatformError):
+            activation_view = {'error': activation.message,
+                               'code': activation.code}
+        else:
+            activation_view = self._activation_view(activation)
+
+        onboarding_view: dict[str, Any]
+        if isinstance(onboarding, PlatformError):
+            onboarding_view = {'error': onboarding.message,
+                               'code': onboarding.code, 'tasks': [],
+                               'earned': 0, 'total': 0}
+        else:
+            onboarding_view = _onboarding_view(onboarding)
+
+        if isinstance(invitations, PlatformError):
+            codes = [c for c in (cached.get('inviteCodes') or [])
+                     if isinstance(c, dict)]
+            invite_error = {'error': invitations.message,
+                            'code': invitations.code}
+        else:
+            data = (invitations.get('data')
+                    if isinstance(invitations.get('data'), dict) else {})
+            codes = _invitation_list(data)
+            invite_error = None
+            # 只读接口拿到的邀请码顺手写回缓存，下次离线也能展示。
+            if codes:
+                try:
+                    store.save_account({**self._require(account_id),
+                                        'taskCache': {**cached,
+                                                      'inviteCodes': codes}})
+                except Exception:  # noqa: BLE001 —— 缓存写不进不影响本次结果
+                    pass
 
         checkin = cached.get('checkin') if isinstance(
             cached.get('checkin'), dict) else None
-        codes = cached.get('inviteCodes')
         return {
             'uid': uid,
             'nickname': str(account.get('nickname') or ''),
             'realm': 'cn',
-            'activation': activation,
+            'activation': activation_view,
             'checkin': checkin,
-            'invite_codes': [c for c in codes if isinstance(c, dict)]
-            if isinstance(codes, list) else [],
+            'invite_codes': codes,
+            'invite_error': invite_error,
+            'onboarding': onboarding_view,
             'synced_at': int(cached.get('syncedAt') or 0),
         }
 
+    async def _safe_points_call(self, func, session: str, **kwargs):
+        """调一个积分域只读端点；登录失效 / 网络异常都归成 `PlatformError`，
+        方便调用方按「这一块取不到」统一处理。"""
+        payload = await func(session, **kwargs)
+        if client.login_expired(payload):
+            raise PlatformError(client._error_text(payload, '登录已失效'),
+                                status=401, code='login_expired',
+                                payload=payload)
+        return payload
+
+    @staticmethod
+    def _coerce_result(result: object, endpoint: str) -> object:
+        """`asyncio.gather(return_exceptions=True)` 的结果归一：把非
+        `PlatformError` 的异常包成 `PlatformError`，调用方只处理一种类型。"""
+        if isinstance(result, PlatformError):
+            return result
+        if isinstance(result, BaseException):
+            return PlatformError(f'{endpoint} 请求失败：{result}', status=502,
+                                 code='upstream_error')
+        return result
+
     async def run_task(self, account_id: str, action: str, **params) -> dict:
-        """执行任务动作：`checkin`（签到 + 同步邀请码）/ `bind_invite` / `redeem`。"""
+        """执行任务动作：`checkin`（签到 + 同步邀请码）/ `bind_invite` /
+        `redeem` / `complete_task`（领取新手任务）。"""
         action = str(action or '').strip().lower()
         if action in ('checkin', 'sync'):
             return await self._task_checkin(account_id)
@@ -658,6 +899,10 @@ class LoomyAdapter(PlatformAdapter):
         if action in ('redeem', 'redeem_code'):
             return await self._redeem(
                 account_id, str(params.get('code') or ''))
+        if action in ('complete_task', 'onboarding'):
+            return await self._complete_onboarding(
+                account_id, str(params.get('task_id')
+                                or params.get('key') or ''))
         raise PlatformError(f'不支持的任务动作 {action!r}', status=400,
                             code='task_unsupported')
 
@@ -808,24 +1053,75 @@ class LoomyAdapter(PlatformAdapter):
             'data': payload.get('data') or {},
         }
 
+    async def _complete_onboarding(self, account_id: str, key: str) -> dict:
+        """领取单个新手任务奖励：`POST /onboarding/tasks/complete`。
+
+        **只做「尽力而为」**：上游要核对 loomy-core 记录的运行证据，可能还要求
+        奖励安全验证（腾讯验证码）。本仓库不能完成验证，所以：
+        - 已完成 / 已领过：上游回 `alreadyCompleted`，如实回传；
+        - 需验证 / 证据不足：把上游 `code` / 描述原样上抛，前端展示真实原因，
+          绝不谎报成功。
+        """
+        value = str(key or '').strip()
+        if not value:
+            raise PlatformError('请指定要领取的任务', status=400,
+                                code='missing_task_key')
+        if value not in {k for k, _ in ONBOARDING_TASKS}:
+            raise PlatformError(f'未知的新手任务 {value!r}', status=400,
+                                code='task_unknown')
+        account = await self._ensure_session(self._require(account_id))
+        payload = await client.complete_onboarding(
+            str(account.get('session') or ''), value,
+            proxy=self._proxy_for(account),
+            timeout=runtime_settings.credits_timeout(self.name))
+        if client.login_expired(payload):
+            raise PlatformError(client._error_text(payload, '登录已失效'),
+                                status=401, code='login_expired',
+                                payload=payload)
+        biz = payload.get('code')
+        ok = biz in (None, '', 0, '0', '000000', 200, '200')
+        desc = str(payload.get('desc') or payload.get('message') or '')
+        if not ok:
+            # 上游拒绝（需验证 / 证据不足 / 已领过）——如实上抛，不伪造成功。
+            raise PlatformError(desc or '领取新手任务失败', status=400,
+                                code='onboarding_failed', payload=payload)
+        data = payload.get('data') if isinstance(payload.get('data'), dict) else {}
+        self._credits.pop(str(account.get('uid') or ''), None)
+        return {
+            'ok': True,
+            'uid': str(account.get('uid') or ''),
+            'account': str(account.get('uid') or ''),
+            'task_id': value,
+            'desc': desc,
+            'already_completed': bool(data.get('alreadyCompleted')),
+            'balance': data.get('balance'),
+            'data': data,
+        }
+
     async def usage(self, account_id: str) -> dict:
-        """额度 / 用量快照（用量弹窗展示）。"""
+        """额度 / 用量快照（用量弹窗展示）。
+
+        两块数据：`session_usage` 是最近流水（`points/records` 分页）；
+        `daily_usage` 是 7 日消耗统计（`points/usage`）。两块各自容错——某一块
+        取不到只记进 `errors`，不影响另一块。
+        """
         account = self._require(account_id)
         uid = str(account.get('uid') or '')
         account = await self._ensure_session(account)
         proxy = self._proxy_for(account)
         timeout = runtime_settings.credits_timeout(self.name)
+        session = str(account.get('session') or '')
         out: dict[str, Any] = {
             'uid': uid,
             'realm': 'cn',
             'session_usage': None,
+            'daily_usage': None,
             'entitlement': None,
             'errors': [],
         }
         try:
             data = await client.fetch_points_breakdown(
-                str(account.get('session') or ''), proxy=proxy,
-                timeout=timeout, max_pages=3)
+                session, proxy=proxy, timeout=timeout, max_pages=3)
             out['session_usage'] = data
             out['entitlement'] = {
                 key: data.get(key)
@@ -833,6 +1129,17 @@ class LoomyAdapter(PlatformAdapter):
             }
         except PlatformError as exc:
             out['errors'].append({'endpoint': 'points', 'code': exc.code,
+                                  'message': exc.message})
+        try:
+            payload = await client.fetch_points_usage(
+                session, proxy=proxy, timeout=timeout)
+            if client.login_expired(payload):
+                raise PlatformError(client._error_text(payload, '登录已失效'),
+                                    status=401, code='login_expired',
+                                    payload=payload)
+            out['daily_usage'] = _usage_view(payload)
+        except PlatformError as exc:
+            out['errors'].append({'endpoint': 'points/usage', 'code': exc.code,
                                   'message': exc.message})
         return out
 
@@ -875,6 +1182,11 @@ class LoomyAdapter(PlatformAdapter):
             'expires': [],
             'next_expire_at': None,
             'source': 'points',
+            # 客户端总览口径：永久余额 + 当日额度 = 可用（`auth/points-summary`）。
+            # `available` 就是上面算好的 `points`；`permanent` / `daily` 与之
+            # 同源，前端可直接展示「永久 / 每日」两段而不必再算一次。
+            'permanent': _num(data.get('balance')),
+            'daily': _num(data.get('dailyBalance')),
             **_quota_fields(data),
         }
         if client.login_expired(payload):

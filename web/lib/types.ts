@@ -2460,6 +2460,27 @@ export interface PlatformUsage {
   realm: string;
   session_usage: Record<string, unknown> | null;
   entitlement: Record<string, unknown> | null;
+  /**
+   * Loomy：近 7 日消耗统计（`GET /points/usage`）。
+   * 上游返回不自洽（桶数不是 7 / 求和对不上）时为 null。
+   */
+  daily_usage?: {
+    days: {date: string; points: number}[];
+    today: string;
+    timezone: string;
+    /** 7 日合计 */
+    total: number;
+    /** 今日消耗 */
+    current: number;
+    /** 昨日消耗 */
+    yesterday: number;
+    /** 日均 */
+    average: number;
+    /** 今日占 7 日比例（0~1） */
+    today_share: number;
+    /** 今日较昨日涨跌幅（%）；昨日为 0 时为 null */
+    change_percent: number | null;
+  } | null;
   /** DuMate：对话消耗（按会话记账，来自 `/points/records/usage`） */
   consumed?: {
     /** 今日消耗积分（正数） */
@@ -2761,6 +2782,13 @@ export interface PlatformCredits {
   next_expire_at?: number | null;
   /** 主数字来源：entitlement / entitlement+checkin / checkin */
   source?: string;
+  /**
+   * Loomy：永久余额与当日额度（客户端「可用」= 两者之和）。
+   * 上游只回 `balance` + `dailyBalance` 时，`credits` 已是两者相加，
+   * 这两个字段给界面分别展示。
+   */
+  permanent?: number | null;
+  daily?: number | null;
   /** 数值单位：`usd`（Kilo / Trae 国际版的美元余额），其余为 `credits`（积分） */
   unit?: 'usd' | 'credits';
   realm?: string;
@@ -2930,6 +2958,30 @@ export interface PlatformTaskCheckin {
   biz_date?: string;
 }
 
+/** Loomy 新手任务的一项（`onboarding/tasks` 的 `data.tasks` 展开）。 */
+export interface PlatformOnboardingTask {
+  /** 上游 key：`first_message` / `pick_skill` / … */
+  key: string;
+  /** 是否已完成 */
+  done: boolean;
+  /** 完成可得积分 */
+  reward: number;
+  /** 需服务端核实证据（loomy-core），本仓库不能直接领 */
+  server_verified?: boolean;
+}
+
+/** Loomy 新手任务清单（`GET /onboarding/tasks`）。 */
+export interface PlatformOnboarding {
+  tasks: PlatformOnboardingTask[];
+  /** 已获得积分 */
+  earned?: number;
+  /** 总奖励积分 */
+  total?: number;
+  /** 读取失败时的原因（此时 `tasks` 为空） */
+  error?: string;
+  code?: string;
+}
+
 /** `GET /api/platforms/{name}/accounts/{uid}/tasks`：任务面板状态。 */
 export interface PlatformTaskStatus {
   uid: string;
@@ -2944,6 +2996,10 @@ export interface PlatformTaskStatus {
   invite_entry?: PlatformInviteEntry | null;
   /** 上次同步时刻（epoch 秒） */
   synced_at: number;
+  /** Loomy：邀请码列表读取失败时的原因（null = 正常） */
+  invite_error?: {error?: string; code?: string} | null;
+  /** Loomy：新手任务清单（`onboarding/tasks` 只读快照） */
+  onboarding?: PlatformOnboarding | null;
   /** DuMate：成长任务（扁平列表，便于统计进度） */
   tasks?: PlatformTaskItem[];
   /** DuMate：按分组展示的成长任务 */
@@ -3049,6 +3105,12 @@ export interface PlatformTaskResult extends Partial<PlatformTaskStatus> {
   task_total?: number;
   task_done?: number;
   auto_pending?: number;
+  /** Loomy：领取的新手任务 key */
+  task_id?: string;
+  /** Loomy：该任务此前已领过 */
+  already_completed?: boolean;
+  /** Loomy：领取后余额 */
+  balance?: number | null;
 }
 
 /** 批量签到里每个账号的结局。 */

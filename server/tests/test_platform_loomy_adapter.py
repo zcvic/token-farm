@@ -638,6 +638,134 @@ class LoomyAdapterTest(unittest.TestCase):
         self.assertEqual(out['unit'], 'credits')
         self.assertEqual(out['daily_quota'], 1000)
 
+    def test_credits_sums_permanent_and_daily_on_v1(self) -> None:
+        """v1 `points/records` 只给 `balance` + `dailyBalance`（无 availableBalance）：
+        客户端的「可用」是两者之和，不能只取 balance 漏掉当日额度。"""
+        self._seed()
+        payload = {'data': {'balance': 100, 'dailyBalance': 50}}
+        with mock.patch.object(client, 'fetch_points',
+                               new=mock.AsyncMock(return_value=payload)):
+            out = asyncio.run(self.adapter.credits('u-1'))
+        self.assertEqual(out['credits'], 150)
+        self.assertEqual(out['remain'], 150)
+        self.assertEqual(out['permanent'], 100)
+        self.assertEqual(out['daily'], 50)
+
+    def test_usage_includes_seven_day_stats(self) -> None:
+        self._seed()
+        breakdown = {'available': 100, 'daily_quota': 1000,
+                     'daily_consumed': 20, 'cycle': '2026-12-08'}
+        days = [{'date': f'2026-12-0{i}', 'points': i} for i in range(1, 8)]
+        usage_payload = {'code': '000000', 'data': {
+            'days': days, 'today': '2026-12-07', 'timezone': 'Asia/Shanghai',
+            'total': sum(range(1, 8)), 'current': 7, 'yesterday': 6}}
+        with mock.patch.object(
+                client, 'fetch_points_breakdown',
+                new=mock.AsyncMock(return_value=breakdown)), \
+                mock.patch.object(
+                    client, 'fetch_points_usage',
+                    new=mock.AsyncMock(return_value=usage_payload)):
+            out = asyncio.run(self.adapter.usage('u-1'))
+        self.assertEqual(out['session_usage'], breakdown)
+        self.assertIsNotNone(out['daily_usage'])
+        self.assertEqual(out['daily_usage']['total'], 28)
+        self.assertEqual(out['daily_usage']['current'], 7)
+        self.assertEqual(len(out['daily_usage']['days']), 7)
+
+    def test_usage_rejects_inconsistent_days(self) -> None:
+        """7 日统计不自洽（桶数与 total 对不上）→ 返回 None，展示「暂无统计」。"""
+        self._seed()
+        usage_payload = {'code': '000000', 'data': {
+            'days': [{'date': '2026-12-07', 'points': 5}],
+            'total': 5, 'current': 5, 'yesterday': 0}}
+        with mock.patch.object(
+                client, 'fetch_points_breakdown',
+                new=mock.AsyncMock(return_value={})), \
+                mock.patch.object(
+                    client, 'fetch_points_usage',
+                    new=mock.AsyncMock(return_value=usage_payload)):
+            out = asyncio.run(self.adapter.usage('u-1'))
+        self.assertIsNone(out['daily_usage'])
+
+    def test_usage_rejects_non_contiguous_dates(self) -> None:
+        """日期不连续（缺一天 / 错位）也是坏数据，不能画成完整图。"""
+        self._seed()
+        days = [{'date': '2026-12-01', 'points': 0},
+                {'date': '2026-12-02', 'points': 0},
+                {'date': '2026-12-03', 'points': 0},
+                {'date': '2026-12-04', 'points': 0},
+                {'date': '2026-12-05', 'points': 0},
+                {'date': '2026-12-06', 'points': 0},
+                {'date': '2026-12-08', 'points': 0}]  # 跳过 12-07
+        with mock.patch.object(
+                client, 'fetch_points_breakdown',
+                new=mock.AsyncMock(return_value={})), \
+                mock.patch.object(
+                    client, 'fetch_points_usage',
+                    new=mock.AsyncMock(return_value={'data': {
+                        'days': days, 'today': '2026-12-08',
+                        'total': 0, 'current': 0, 'yesterday': 0}})):
+            out = asyncio.run(self.adapter.usage('u-1'))
+        self.assertIsNone(out['daily_usage'])
+
+    def test_usage_rejects_summary_mismatch(self) -> None:
+        """上游 `total` 与桶求和矛盾时同样丢弃，不采用任何一个数字。"""
+        self._seed()
+        days = [{'date': f'2026-12-0{i}', 'points': 1} for i in range(1, 8)]
+        with mock.patch.object(
+                client, 'fetch_points_breakdown',
+                new=mock.AsyncMock(return_value={})), \
+                mock.patch.object(
+                    client, 'fetch_points_usage',
+                    new=mock.AsyncMock(return_value={'data': {
+                        'days': days, 'today': '2026-12-07',
+                        'total': 99, 'current': 1, 'yesterday': 1}})):
+            out = asyncio.run(self.adapter.usage('u-1'))
+        self.assertIsNone(out['daily_usage'])
+
+    def test_usage_requires_today_and_summary_fields(self) -> None:
+        """`today` 缺失或汇总字段不全 → 同样当成坏数据（客户端要求全都在）。"""
+        from server.platforms.loomy.adapter import _usage_view
+
+        days = [{'date': f'2026-12-0{i}', 'points': 1} for i in range(1, 8)]
+        self.assertIsNone(_usage_view({'data': {
+            'days': days, 'total': 7, 'current': 1, 'yesterday': 1}}))
+        self.assertIsNone(_usage_view({'data': {
+            'days': days, 'today': '2026-12-07', 'current': 1,
+            'yesterday': 1}}))
+        self.assertIsNotNone(_usage_view({'data': {
+            'days': days, 'today': '2026-12-07',
+            'total': 7, 'current': 1, 'yesterday': 1}}))
+
+    def test_usage_bare_data_is_accepted(self) -> None:
+        """协议层拆过信封时，直接传内层 `data` 也要能用。"""
+        from server.platforms.loomy.adapter import _usage_view
+
+        days = [{'date': f'2026-12-0{i}', 'points': 0} for i in range(1, 8)]
+        view = _usage_view({'days': days, 'today': '2026-12-07',
+                            'total': 0, 'current': 0, 'yesterday': 0})
+        self.assertIsNotNone(view)
+        self.assertEqual(view['total'], 0)
+        self.assertIsNone(view['change_percent'])
+
+    def test_usage_isolates_endpoint_errors(self) -> None:
+        self._seed()
+        with mock.patch.object(
+                client, 'fetch_points_breakdown',
+                new=mock.AsyncMock(side_effect=PlatformError(
+                    '炸了', status=500, code='bad_upstream'))), \
+                mock.patch.object(
+                    client, 'fetch_points_usage',
+                    new=mock.AsyncMock(return_value={'data': {
+                        'days': [{'date': f'2026-12-0{i}', 'points': 0}
+                                 for i in range(1, 8)],
+                        'today': '2026-12-07',
+                        'total': 0, 'current': 0, 'yesterday': 0}})):
+            out = asyncio.run(self.adapter.usage('u-1'))
+        self.assertIsNone(out['session_usage'])
+        self.assertIsNotNone(out['daily_usage'])
+        self.assertEqual(out['errors'][0]['endpoint'], 'points')
+
     def test_credits_reports_expired_session(self) -> None:
         self._seed()
         payload = {'code': '100002', 'desc': '登录已失效', 'data': {}}
@@ -743,19 +871,36 @@ class LoomyTaskTest(unittest.TestCase):
         view = {'code': '000000',
                 'data': {'activated': True, 'appliedInvitationCode': 'ABC'}}
         with mock.patch.object(client, 'query_activation',
-                               new=mock.AsyncMock(return_value=view)):
+                               new=mock.AsyncMock(return_value=view)), \
+                mock.patch.object(
+                    client, 'fetch_onboarding',
+                    new=mock.AsyncMock(return_value={'data': {
+                        'tasks': {'first_message': True}}})), \
+                mock.patch.object(
+                    client, 'fetch_invitations',
+                    new=mock.AsyncMock(side_effect=PlatformError(
+                        '炸了', status=500, code='bad_upstream'))):
             out = asyncio.run(self.adapter.task_status('u-1'))
         self.assertTrue(out['activation']['activated'])
         self.assertEqual(out['activation']['applied_invitation_code'], 'ABC')
+        # 邀请码端点失败 → 回落到缓存里的那一份，不会把界面清空。
         self.assertEqual(out['invite_codes'], [{'inviteCode': 'MINE'}])
         self.assertEqual(out['checkin'], {'ok': True, 'balance': 7})
         self.assertEqual(out['synced_at'], 100)
+        self.assertEqual(out['onboarding']['tasks'][0]['key'], 'first_message')
+        self.assertTrue(out['onboarding']['tasks'][0]['done'])
 
     def test_task_status_does_not_checkin(self) -> None:
         """打开任务页绝不能顺手领奖——那是写操作。"""
         self._seed()
         with mock.patch.object(client, 'query_activation',
                                new=mock.AsyncMock(return_value={'data': {}})), \
+                mock.patch.object(
+                    client, 'fetch_onboarding',
+                    new=mock.AsyncMock(return_value={'data': {}})), \
+                mock.patch.object(
+                    client, 'fetch_invitations',
+                    new=mock.AsyncMock(return_value={'data': {}})), \
                 mock.patch.object(client, 'first_login',
                                   new=mock.AsyncMock()) as first_login:
             asyncio.run(self.adapter.task_status('u-1'))
@@ -766,10 +911,69 @@ class LoomyTaskTest(unittest.TestCase):
         with mock.patch.object(
                 client, 'query_activation',
                 new=mock.AsyncMock(side_effect=PlatformError(
-                    '上游炸了', status=500, code='bad_upstream'))):
+                    '上游炸了', status=500, code='bad_upstream'))), \
+                mock.patch.object(
+                    client, 'fetch_onboarding',
+                    new=mock.AsyncMock(return_value={'data': {}})), \
+                mock.patch.object(
+                    client, 'fetch_invitations',
+                    new=mock.AsyncMock(return_value={'data': {}})):
             out = asyncio.run(self.adapter.task_status('u-1'))
         self.assertEqual(out['activation']['code'], 'bad_upstream')
         self.assertIn('上游炸了', out['activation']['error'])
+
+    def test_task_status_onboarding_error_is_isolated(self) -> None:
+        """新手任务端点失败只影响它自己那一块，激活 / 邀请码照常返回。"""
+        self._seed()
+        with mock.patch.object(
+                client, 'query_activation',
+                new=mock.AsyncMock(return_value={'data': {
+                    'activated': True}})), \
+                mock.patch.object(
+                    client, 'fetch_onboarding',
+                    new=mock.AsyncMock(side_effect=PlatformError(
+                        '炸了', status=500, code='bad_upstream'))), \
+                mock.patch.object(
+                    client, 'fetch_invitations',
+                    new=mock.AsyncMock(return_value={'data': {'list': [
+                        {'inviteCode': 'C1', 'status': 1,
+                         'usedCount': 2, 'maxUses': 5}]}})):
+            out = asyncio.run(self.adapter.task_status('u-1'))
+        self.assertEqual(out['onboarding']['code'], 'bad_upstream')
+        self.assertEqual(out['onboarding']['tasks'], [])
+        self.assertTrue(out['activation']['activated'])
+        self.assertEqual(out['invite_codes'][0]['inviteCode'], 'C1')
+
+    def test_task_status_invitations_error_falls_back_to_cache(self) -> None:
+        self._seed(taskCache={'inviteCodes': [{'inviteCode': 'CACHED'}]})
+        with mock.patch.object(client, 'query_activation',
+                               new=mock.AsyncMock(return_value={'data': {}})), \
+                mock.patch.object(client, 'fetch_onboarding',
+                                  new=mock.AsyncMock(return_value={'data': {}})), \
+                mock.patch.object(
+                    client, 'fetch_invitations',
+                    new=mock.AsyncMock(side_effect=PlatformError(
+                        '炸了', status=500, code='bad_upstream'))):
+            out = asyncio.run(self.adapter.task_status('u-1'))
+        self.assertEqual(out['invite_codes'], [{'inviteCode': 'CACHED'}])
+        self.assertEqual(out['invite_error']['code'], 'bad_upstream')
+
+    def test_task_status_survives_relogin_failure(self) -> None:
+        """没有会话、重登也失败时，整页不该 500：缓存照常展示，错误写进各块。"""
+        self._seed(session='', taskCache={
+            'syncedAt': 7, 'checkin': {'ok': True, 'balance': 3},
+            'inviteCodes': [{'inviteCode': 'CACHED'}]})
+        with mock.patch.object(
+                self.adapter, '_ensure_session',
+                new=mock.AsyncMock(side_effect=PlatformError(
+                    '登录失败', status=401, code='login_failed'))):
+            out = asyncio.run(self.adapter.task_status('u-1'))
+        self.assertEqual(out['activation']['code'], 'login_failed')
+        self.assertEqual(out['onboarding']['code'], 'login_failed')
+        self.assertEqual(out['invite_error']['code'], 'login_failed')
+        self.assertEqual(out['invite_codes'], [{'inviteCode': 'CACHED'}])
+        self.assertEqual(out['checkin'], {'ok': True, 'balance': 3})
+        self.assertEqual(out['synced_at'], 7)
 
     # ── 绑定邀请码 ────────────────────────────────────────
     def test_bind_invite_success_returns_activation(self) -> None:
@@ -882,6 +1086,112 @@ class LoomyTaskTest(unittest.TestCase):
                                                   code='USED'))
         self.assertEqual(ctx.exception.code, 'redeem_failed')
         self.assertIn('兑换码已使用', ctx.exception.message)
+
+    # ── 新手任务 ──────────────────────────────────────────
+    def test_complete_task_success(self) -> None:
+        self._seed()
+        complete = mock.AsyncMock(return_value={
+            'code': '000000', 'desc': '领取成功',
+            'data': {'alreadyCompleted': False, 'balance': 200}})
+        with mock.patch.object(client, 'complete_onboarding', new=complete):
+            out = asyncio.run(self.adapter.run_task(
+                'u-1', 'complete_task', task_id='pick_skill'))
+        self.assertTrue(out['ok'])
+        self.assertEqual(out['task_id'], 'pick_skill')
+        self.assertFalse(out['already_completed'])
+        self.assertEqual(out['balance'], 200)
+        # key 必须原样上报给上游
+        self.assertEqual(complete.await_args.args[1], 'pick_skill')
+
+    def test_complete_task_accepts_key_alias(self) -> None:
+        self._seed()
+        complete = mock.AsyncMock(return_value={'code': '000000',
+                                                'data': {}})
+        with mock.patch.object(client, 'complete_onboarding', new=complete):
+            out = asyncio.run(self.adapter.run_task(
+                'u-1', 'complete_task', key='generate_ppt'))
+        self.assertEqual(out['task_id'], 'generate_ppt')
+        self.assertEqual(complete.await_args.args[1], 'generate_ppt')
+
+    def test_complete_task_already_completed(self) -> None:
+        self._seed()
+        with mock.patch.object(
+                client, 'complete_onboarding',
+                new=mock.AsyncMock(return_value={
+                    'code': '000000',
+                    'data': {'alreadyCompleted': True}})):
+            out = asyncio.run(self.adapter.run_task(
+                'u-1', 'complete_task', task_id='first_message'))
+        self.assertTrue(out['already_completed'])
+
+    def test_complete_task_upstream_rejection_raises(self) -> None:
+        """需验证 / 证据不足时如实上抛，绝不伪造成功。"""
+        self._seed()
+        with mock.patch.object(
+                client, 'complete_onboarding',
+                new=mock.AsyncMock(return_value={
+                    'code': '200047', 'desc': '任务证据尚未就绪'})):
+            with self.assertRaises(PlatformError) as ctx:
+                asyncio.run(self.adapter.run_task(
+                    'u-1', 'complete_task', task_id='generate_ppt'))
+        self.assertEqual(ctx.exception.code, 'onboarding_failed')
+        self.assertIn('任务证据尚未就绪', ctx.exception.message)
+
+    def test_complete_task_session_expired_is_401(self) -> None:
+        self._seed()
+        with mock.patch.object(
+                client, 'complete_onboarding',
+                new=mock.AsyncMock(return_value={
+                    'code': '100002', 'desc': '登录已失效'})):
+            with self.assertRaises(PlatformError) as ctx:
+                asyncio.run(self.adapter.run_task(
+                    'u-1', 'complete_task', task_id='first_message'))
+        self.assertEqual(ctx.exception.status, 401)
+        self.assertEqual(ctx.exception.code, 'login_expired')
+
+    def test_complete_task_rejects_unknown_key(self) -> None:
+        self._seed()
+        with self.assertRaises(PlatformError) as ctx:
+            asyncio.run(self.adapter.run_task(
+                'u-1', 'complete_task', task_id='not_a_task'))
+        self.assertEqual(ctx.exception.code, 'task_unknown')
+
+    def test_complete_task_requires_key(self) -> None:
+        self._seed()
+        with self.assertRaises(PlatformError) as ctx:
+            asyncio.run(self.adapter.run_task('u-1', 'complete_task'))
+        self.assertEqual(ctx.exception.code, 'missing_task_key')
+
+    def test_onboarding_view_lists_declared_tasks_only(self) -> None:
+        """上游只回已声明的 key；未知 key 忽略，奖励 / 进度按官方奖励表算。"""
+        from server.platforms.loomy.adapter import _onboarding_view
+
+        payload = {'code': '000000', 'data': {
+            'tasks': {'first_message': True, 'set_schedule': False,
+                      'mystery_task': True},
+        }}
+        view = _onboarding_view(payload)
+        keys = [item['key'] for item in view['tasks']]
+        self.assertEqual(keys, ['first_message', 'set_schedule'])
+        self.assertNotIn('mystery_task', keys)
+        self.assertEqual(view['tasks'][0]['reward'], 500)
+        self.assertTrue(view['tasks'][0]['server_verified'])
+        # 其余任务由客户端本地动作触发，可以在这里直接点「领取」。
+        self.assertFalse(view['tasks'][1]['server_verified'])
+        self.assertEqual(view['tasks'][1]['reward'], 1000)
+        self.assertEqual(view['earned'], 500)
+        self.assertEqual(view['total'], 10000)
+
+    def test_onboarding_view_handles_inner_data_and_empty(self) -> None:
+        from server.platforms.loomy.adapter import _onboarding_view
+
+        # 直接传内层 data 也可以（协议层已拆信封时）。
+        view = _onboarding_view({'tasks': {'set_schedule': True}})
+        self.assertEqual(view['tasks'][0]['key'], 'set_schedule')
+        self.assertEqual(view['earned'], 1000)
+        # 上游回了任务清单 → 空清单的 total 仍是官方总量（不是 0）。
+        self.assertEqual(_onboarding_view({})['tasks'], [])
+        self.assertEqual(_onboarding_view({})['earned'], 0)
 
     # ── 签到 + 缓存 ───────────────────────────────────────
     def test_task_checkin_caches_invite_codes(self) -> None:
@@ -1044,6 +1354,82 @@ class LoomyClientTest(unittest.TestCase):
             with self.assertRaises(PlatformError) as ctx:
                 asyncio.run(client.fetch_points_breakdown('s'))
         self.assertEqual(ctx.exception.code, 'login_expired')
+
+    def test_login_expired_covers_020002(self) -> None:
+        """官方客户端把 100002 / 020002 都归成 401；两者都要认。"""
+        self.assertTrue(client.login_expired({'code': '100002'}))
+        self.assertTrue(client.login_expired({'code': '020002'}))
+        self.assertFalse(client.login_expired({'code': '000000'}))
+
+    def test_fetch_onboarding_is_get_tasks(self) -> None:
+        seen: dict = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen['method'] = request.method
+            seen['path'] = request.url.path
+            return httpx.Response(
+                200, headers={'content-type': 'application/json'},
+                json={'code': '000000',
+                      'data': {'tasks': {'first_message': True},
+                               'earned': 500, 'total': 10000}})
+
+        with mock.patch.object(config, 'http_client',
+                               self._mock_http(handler)):
+            out = asyncio.run(client.fetch_onboarding('s'))
+        self.assertEqual(seen['method'], 'GET')
+        self.assertTrue(seen['path'].endswith('/onboarding/tasks'))
+        self.assertTrue(out['data']['tasks']['first_message'])
+
+    def test_complete_onboarding_posts_key(self) -> None:
+        seen: dict = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen['method'] = request.method
+            seen['path'] = request.url.path
+            seen['body'] = json.loads(request.content.decode('utf-8'))
+            return httpx.Response(
+                200, headers={'content-type': 'application/json'},
+                json={'code': '000000', 'data': {'alreadyCompleted': False}})
+
+        with mock.patch.object(config, 'http_client',
+                               self._mock_http(handler)):
+            out = asyncio.run(client.complete_onboarding('s', 'pick_skill'))
+        self.assertEqual(seen['method'], 'POST')
+        self.assertTrue(seen['path'].endswith('/onboarding/tasks/complete'))
+        self.assertEqual(seen['body'], {'key': 'pick_skill'})
+        self.assertFalse(out['data']['alreadyCompleted'])
+
+    def test_fetch_invitations_is_get(self) -> None:
+        seen: dict = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen['method'] = request.method
+            seen['path'] = request.url.path
+            return httpx.Response(
+                200, headers={'content-type': 'application/json'},
+                json={'code': '000000', 'data': {'list': []}})
+
+        with mock.patch.object(config, 'http_client',
+                               self._mock_http(handler)):
+            asyncio.run(client.fetch_invitations('s'))
+        self.assertEqual(seen['method'], 'GET')
+        self.assertTrue(seen['path'].endswith('/invitation-codes'))
+
+    def test_fetch_points_usage_passes_timezone(self) -> None:
+        seen: dict = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen['path'] = request.url.path
+            seen['query'] = request.url.params.get('timezone')
+            return httpx.Response(
+                200, headers={'content-type': 'application/json'},
+                json={'code': '000000', 'data': {'days': []}})
+
+        with mock.patch.object(config, 'http_client',
+                               self._mock_http(handler)):
+            asyncio.run(client.fetch_points_usage('s', timezone='Asia/Shanghai'))
+        self.assertTrue(seen['path'].endswith('/points/usage'))
+        self.assertEqual(seen['query'], 'Asia/Shanghai')
 
     # ── 邀请码 / 兑换码（协议形状）─────────────────────────
     def test_query_activation_is_get(self) -> None:

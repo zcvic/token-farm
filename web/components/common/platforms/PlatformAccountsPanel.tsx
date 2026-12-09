@@ -1941,6 +1941,22 @@ export function PlatformAccountsPanel({
                             ? ` · ${t('platforms.checkinAlready')}`
                             : ''}
                         </span>
+                        {typeof usageCredit?.permanent === 'number' && (
+                          <>
+                            <span>{t('platforms.tasks.permanent')}</span>
+                            <span className="text-right tabular-nums text-foreground">
+                              {creditNum(usageCredit.permanent, usageUnit)}
+                            </span>
+                          </>
+                        )}
+                        {typeof usageCredit?.daily === 'number' && (
+                          <>
+                            <span>{t('platforms.tasks.daily')}</span>
+                            <span className="text-right tabular-nums text-foreground">
+                              {creditNum(usageCredit.daily, usageUnit)}
+                            </span>
+                          </>
+                        )}
                       </div>
                       {usageExpiries.length > 0 && (
                         <div className="mt-2 border-t border-border/60 pt-2">
@@ -2030,8 +2046,69 @@ export function PlatformAccountsPanel({
                       </p>
                     </div>
                   )}
+                  {usage.daily_usage && (
+                    <div className="rounded-[12px] border border-border/60 bg-muted/30 px-3 py-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1 text-xs text-muted-foreground">
+                          <Activity className="h-3.5 w-3.5" />
+                          {t('platforms.usageWeekTitle')}
+                        </div>
+                        <span className="text-[10px] text-muted-foreground">
+                          {usage.daily_usage.timezone}
+                        </span>
+                      </div>
+                      <div className="mt-1.5 grid grid-cols-3 gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+                        <span>{t('platforms.usageWeekToday')}</span>
+                        <span className="col-span-2 text-right tabular-nums text-foreground">
+                          {creditNum(usage.daily_usage.current)}
+                          {usage.daily_usage.change_percent == null
+                            ? ''
+                            : ` · ${usage.daily_usage.change_percent > 0 ? '+' : ''}${usage.daily_usage.change_percent.toFixed(1)}%`}
+                        </span>
+                        <span>{t('platforms.usageWeekTotal')}</span>
+                        <span className="col-span-2 text-right tabular-nums text-foreground">
+                          {creditNum(usage.daily_usage.total)}
+                        </span>
+                        <span>{t('platforms.usageWeekAverage')}</span>
+                        <span className="col-span-2 text-right tabular-nums text-foreground">
+                          {creditNum(Math.round(usage.daily_usage.average * 10) / 10)}
+                        </span>
+                      </div>
+                      <div className="mt-2 flex items-end gap-1 border-t border-border/60 pt-2">
+                        {usage.daily_usage.days.map((day) => {
+                          const peak = Math.max(
+                            ...usage.daily_usage!.days.map((d) => d.points),
+                            1,
+                          );
+                          const h = Math.max(2, Math.round((day.points / peak) * 32));
+                          const isToday = day.date === usage.daily_usage!.today;
+                          return (
+                            <div
+                              key={day.date}
+                              className="flex flex-1 flex-col items-center gap-1"
+                              title={`${day.date} · ${creditNum(day.points)}`}
+                            >
+                              <div
+                                className={`w-full rounded-sm ${
+                                  isToday ? 'bg-primary' : 'bg-primary/35'
+                                }`}
+                                style={{height: `${h}px`}}
+                              />
+                              <span className="text-[9px] tabular-nums text-muted-foreground">
+                                {day.date.slice(5)}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                      <p className="mt-2 text-[10px] leading-4 text-muted-foreground">
+                        {t('platforms.usageWeekNote')}
+                      </p>
+                    </div>
+                  )}
                   {usage.session_usage === null && usage.entitlement === null
-                    && typeof usageCredit?.credits !== 'number' && !usage.consumed && (
+                    && typeof usageCredit?.credits !== 'number' && !usage.consumed
+                    && !usage.daily_usage && (
                     <p className="text-xs text-muted-foreground">{t('platforms.usageEmpty')}</p>
                   )}
                   {!!usage.errors?.length && (

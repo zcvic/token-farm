@@ -21,6 +21,7 @@ import json
 import time
 import uuid
 from typing import Any, Optional
+from urllib.parse import quote as _quote
 
 import httpx
 
@@ -36,6 +37,8 @@ __all__ = [
     'bind_send_msg_sync', 'bind_check_code_sync', 'query_base_info_sync',
     'fetch_models', 'fetch_points', 'fetch_points_breakdown', 'first_login',
     'query_activation', 'bind_invite_code', 'redeem_code',
+    'fetch_invitations', 'fetch_points_usage', 'fetch_onboarding',
+    'complete_onboarding',
     'chat', 'open_chat', 'login_expired', 'model_headers', 'parse_expire_at',
 ]
 
@@ -80,15 +83,16 @@ def _biz_ok(code: object) -> bool:
 
 
 def login_expired(payload: object) -> bool:
-    """面板级登录失效：HTTP 200 但业务码 100002 / 描述含「登录已失效」。
+    """面板级登录失效：HTTP 200 但业务码 100002 / 020002 / 描述含「登录已失效」。
 
-    这**不等于**会话作废（签到等端点可能仍可用），调用方只做提示，不据此
-    清 session。
+    `020002` 与 `100002` 同一语义（官方 `NativeBusinessClient` 把两者都归成
+    401）。这**不等于**会话作废（签到等端点可能仍可用），调用方只做提示，
+    不据此清 session。
     """
     if not isinstance(payload, dict):
         return False
     code = payload.get('code')
-    if str(code) in ('100002',):
+    if str(code) in ('100002', '020002'):
         return True
     desc = str(payload.get('desc') or payload.get('message') or '')
     return '登录已失效' in desc
@@ -533,8 +537,8 @@ async def fetch_models(session: str, *, proxy: str | None = None,
 async def fetch_points(session: str, *, proxy: str | None = None,
                        timeout: float = 30, page_no: int = 1,
                        page_size: int = 1) -> dict:
-    """`/points/records`：上游只认 camelCase 的 `pageNo`/`pageSize`。"""
-    params = (f'record_type=all&pageNo={int(page_no)}'
+    """`/points/records`：上游只认 camelCase 的 `pageNo`/`pageSize`/`recordType`。"""
+    params = (f'recordType=all&pageNo={int(page_no)}'
               f'&pageSize={int(page_size)}')
     async with config.http_client(
             httpx.Timeout(timeout, connect=10),
@@ -719,6 +723,63 @@ async def redeem_code(session: str, code: str, *, proxy: str | None = None,
         raise PlatformError('请填写兑换码', status=400, code='missing_redeem_code')
     return await _points_json(session, 'points/redemption-codes/redeem',
                               method='POST', body={'code': value},
+                              proxy=proxy, timeout=timeout)
+
+
+async def fetch_invitations(session: str, *, proxy: str | None = None,
+                            timeout: float = 30) -> dict:
+    """自己名下的邀请码列表：`GET /invitation-codes`。
+
+    与签到响应里顺带下发的 `invitationCodes` 是同一份数据，但这个端点**只读**
+    （不发奖励），适合任务页初次加载时展示「我的邀请码」。响应形状
+    `{code, data: {list: [{inviteCode, status, usedCount, maxUses}]}}`。
+    """
+    return await _points_json(session, 'invitation-codes', proxy=proxy,
+                              timeout=timeout)
+
+
+async def fetch_points_usage(session: str, *, timezone: str = 'Asia/Shanghai',
+                             proxy: str | None = None,
+                             timeout: float = 30) -> dict:
+    """每日积分消耗统计：`GET /points/usage?timezone=…`。
+
+    客户端校验响应里必须带**恰好 7 个**日历桶（含零消耗日）、且 `total` /
+    `current` / `yesterday` 与桶一致。这里只做透传，归一化交给适配器，避免
+    在协议层复制一遍「响应是否自洽」的判断。
+    """
+    zone = str(timezone or 'Asia/Shanghai').strip() or 'Asia/Shanghai'
+    return await _points_json(
+        session, f'points/usage?timezone={_quote(zone)}', proxy=proxy,
+        timeout=timeout)
+
+
+async def fetch_onboarding(session: str, *, proxy: str | None = None,
+                           timeout: float = 30) -> dict:
+    """新手任务清单：`GET /onboarding/tasks`。
+
+    响应形状 `{code, data: {tasks: {first_message: bool, …}, earned, total}}`。
+    每个任务的「是否已完成」由服务端根据 loomy-core 记录的运行证据判断；
+    本仓库只读展示，领取见 `complete_onboarding`。
+    """
+    return await _points_json(session, 'onboarding/tasks', proxy=proxy,
+                              timeout=timeout)
+
+
+async def complete_onboarding(session: str, key: str, *,
+                              proxy: str | None = None,
+                              timeout: float = 30) -> dict:
+    """领取单个新手任务奖励：`POST /onboarding/tasks/complete` body `{key}`。
+
+    上游会核对 loomy-core 记录的证据，并可能要求奖励安全验证
+    （`rewardVerification` / 腾讯验证码）。本仓库不能完成验证，所以失败时把
+    上游原因原样上抛，由调用方如实展示（见 docs/loomy.md）。
+    """
+    value = str(key or '').strip()
+    if not value:
+        raise PlatformError('请指定要领取的任务', status=400,
+                            code='missing_task_key')
+    return await _points_json(session, 'onboarding/tasks/complete',
+                              method='POST', body={'key': value},
                               proxy=proxy, timeout=timeout)
 
 

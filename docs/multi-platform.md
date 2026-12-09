@@ -639,14 +639,14 @@ Trae 的账号按 `realm`（`cn` / `intl`）分成两池，前端沿用 WorkBudd
 ### 4.1 平台任务（可选能力）
 
 「任务」指该平台客户端里除对话之外的成长 / 福利动作——Loomy 是签到、绑定
-邀请码、兑换兑换码。与 `checkin` 的分工：`checkin` 是每日固定动作，调度器会
-自己跑；任务由用户**显式**触发，且需要按账号返回状态。
+邀请码、兑换兑换码、领取新手任务。与 `checkin` 的分工：`checkin` 是每日固定动作，
+调度器会自己跑；任务由用户**显式**触发，且需要按账号返回状态。
 
 | 成员 | 说明 |
 | --- | --- |
 | `supports_tasks()` | 返回 `True` 时 `/api/platforms` 带 `supports_tasks`，账号页出现「任务」分段 |
-| `task_status(id)` | **只读**：激活情况 + 最近一次同步的缓存。不得在这里替用户签到 |
-| `run_task(id, action, **params)` | 执行 `checkin` / `bind_invite` / `redeem` 等动作 |
+| `task_status(id)` | **只读**：激活情况 + 最近一次同步的缓存。不得在这里替用户签到 / 领奖 |
+| `run_task(id, action, **params)` | 执行 `checkin` / `bind_invite` / `redeem` / `complete_task` 等动作 |
 
 默认实现全部回 400（`tasks_unsupported`）。路由（`server/routers/platforms.py`）：
 
@@ -656,6 +656,25 @@ Trae 的账号按 `realm`（`cn` / `intl`）分成两池，前端沿用 WorkBudd
 任务里的 `checkin` 与账号页的 `/checkin` 共用同一把「平台 + 账号」锁，避免
 手动签到与批量签到同时命中同一个号、把当天的奖励记两遍。写操作一律审计
 （`run_platform_task`）。
+
+#### Loomy 的任务体系
+
+Loomy 复用同一组契约，动作来自官方客户端的积分域：
+
+| 动作 | 上游 | 说明 |
+| --- | --- | --- |
+| `checkin` | `POST /points/first-login` | 与账号页签到同一实现 |
+| `bind_invite` | `POST /points/activation` | `{inviteCode, deviceId?}`，一次性 |
+| `redeem` | `POST /points/redemption-codes/redeem` | `{code}`，成功后积分到账 |
+| `complete_task` | `POST /onboarding/tasks/complete` | `{key}` 领取单个新手任务奖励 |
+
+`task_status` 并发拉激活状态 / 新手任务 / 邀请码三路只读端点，各自容错：
+失败写进对应字段的 `error`（邀请码回落上一次缓存，错误进 `invite_error`）。
+新手任务清单来自 `GET /onboarding/tasks`，奖励表与 key 与官方
+`native-points-client.js` 一致；`first_message` / `pick_skill` / `generate_ppt`
+需 loomy-core 记录到真实运行证据，面板上只展示、不提供领取按钮——本仓库既
+造不出证据，也不代替用户过腾讯验证码。其余任务直接打上游，需验证 / 证据不足
+时把上游原因原样上抛（`onboarding_failed`），不伪造成功。
 
 #### DuMate 的任务体系
 
