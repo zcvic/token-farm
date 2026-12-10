@@ -1,6 +1,6 @@
 """从本机小浣熊客户端导入已登录的会话（**只读**）。
 
-桌面客户端（v1.2.x，`@raccoonoffice-desktop`）把登录态明文写在用户目录：
+桌面客户端（v1.2.x / v1.3.x，`@raccoonoffice-desktop`）把登录态明文写在用户目录：
 
     %USERPROFILE%\\.office-raccoon\\agent\\config\\auth.json
 

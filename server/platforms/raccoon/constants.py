@@ -9,8 +9,16 @@
     `POST /api/web/llm/v2/chat/completions`，OpenAI Chat Completions 形状；
   · 积分接口 `GET /api/web/points/v1/balance`，账单 `GET .../bills`
     （`type=income` 只看发放；发放条目带 `expire_at`，每日 300 分 7 天有效）；
-  · 每日积分由桌面端 `POST /api/web/desktop/v1/login/points/grant` 领取，
-    旧版读 `GET /api/web/office/v3/setting_info` 也会触发发放。
+  · 每日积分有两套入口：
+      ① 登录发放：`POST /api/web/desktop/v1/login/points/grant`，桌面端登录后
+         调用；读 `GET /api/web/office/v3/setting_info` 也可能触发懒发放
+         （`data.point_grant_popups`）。1.2.x 的签到走这条；
+      ② 显式领取（1.3.0 新增）：`setting_info` 回 `data.daily_point_claim`，
+         `enabled && status=claimable` 时调
+         `POST /api/web/points/v2/daily-claim/prepare` 拿 `claim_token`，再调
+         `POST /api/web/points/v2/daily-claim`（body 带 `captcha_param`）。
+         验证码是阿里云验证码 2.0 的 **popup 滑块**，无头环境无法自动完成，
+         因此本项目只在账号上显式带了 `captchaParam` 时才尝试。
 
 这里只放地址、稳定常量与离线兜底；协议解析在 `client.py`，账号存储策略在
 `store.py`，选号 / 冷却在 `adapter.py`。
@@ -38,6 +46,26 @@ SETTING_INFO_PATH = '/setting_info'
 USER_INFO_PATH = '/user_info'
 #: 桌面端登录时领取每日积分（1.2.x 客户端的真实入口）。
 GRANT_PATH = '/login/points/grant'
+#: 1.3.0 的显式领取：先 prepare 拿 `claim_token`，再带验证码 claim。
+DAILY_CLAIM_PREPARE_PATH = '/daily-claim/prepare'
+DAILY_CLAIM_PATH = '/daily-claim'
+
+#: 显式领取用的阿里云验证码 2.0 参数（客户端渲染器里写死，`popup` 滑块）。
+#: 仅作记录：`captcha_param` 必须由前端完成验证后产出，服务端无法伪造。
+DAILY_CLAIM_CAPTCHA_SCENE = '1pkmy0x3'
+DAILY_CLAIM_CAPTCHA_PREFIX = 'hk1r5l'
+#: `daily-claim` 的业务错误码（客户端 `account.dailyClaim.errors` 同一套）。
+#: 值是我们内部用的稳定错误码，`already_claimed` 由适配器当成「今天已领」。
+DAILY_CLAIM_CODES: dict[int, str] = {
+    1000201: 'captcha_invalid',
+    1000202: 'captcha_unavailable',
+    1000203: 'claim_expired',
+    1000204: 'already_claimed',
+    1000205: 'claim_processing',
+    1000206: 'claim_failed',
+    1000207: 'claim_expired',
+    1000208: 'claim_busy',
+}
 
 # 浏览器的 UA 是上游风控的判据之一：非浏览器 / 非官方客户端更容易被
 # 200108 拦。这里用 Windows Chrome 的常见值，与参考实现一致。
@@ -45,11 +73,12 @@ USER_AGENT = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
               'AppleWebKit/537.36 (KHTML, like Gecko) '
               'Chrome/131.0.0.0 Safari/537.36')
 
-# 桌面端接口（每日积分触发等）会校验客户端头。安装版 1.2.7 的领取接口按
-# UA 归一出 `desktop-windows`，版本号直接透传 `v1.2.7`；`X-Client-Device-ID`
-# 优先用客户端自己的 `clientDeviceId`（见 desktop.read_device_id）。
+# 桌面端接口（每日积分触发 / 显式领取等）会校验客户端头。安装版 1.3.0 的
+# 领取接口按 UA 归一出 `desktop-windows`，版本号直接透传 `v1.3.0`；
+# `X-Client-Device-ID` 优先用客户端自己的 `clientDeviceId`
+# （见 desktop.read_device_id）。版本号只是声明，上游不按它做严格校验。
 CLIENT_PLATFORM = 'desktop-windows'
-CLIENT_VERSION = 'v1.2.7'
+CLIENT_VERSION = 'v1.3.0'
 # 日志 / host_client_info 里的完整平台标识，仅作记录。
 CLIENT_HOST_PLATFORM = 'desktop-windows-x64'
 RACCOON_LANGUAGE = 'zh'

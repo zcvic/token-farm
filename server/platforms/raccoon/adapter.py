@@ -5,7 +5,7 @@
   · 选号（权重 SWRR + LRU + 会话粘性）与单账号并发闸门；
   · JWT 刷新（refresh token **一次性轮换**，先落盘再使用，账号级锁串行）；
   · 模型目录缓存（在线拉取，失败时退回内置快照）；
-  · 每日积分（触发桌面端 `setting_info`，再按账单核对到账）；
+  · 每日积分（1.2.x 登录发放 / 懒发放 + 1.3.0 显式领取，再按账单核对到账）；
   · 流式（OpenAI chunk）/ 非流式两条出口的最后一步。
 
 小浣熊是**单区域**平台（`realm_aware=False`），账号与模型统一 `realm='cn'`。
@@ -97,7 +97,8 @@ def _lease_releaser(limiter: AccountLimiter, lease) -> Callable[[], None]:
 class RaccoonAdapter(PlatformAdapter):
     name = 'raccoon'
     label = '商汤小浣熊（Raccoon）'
-    # 每日积分：读一次桌面端 setting_info 触发发放，再按账单核对。
+    # 每日积分：登录发放 / setting_info 懒发放，1.3.0 另需客户端过验证码领取；
+    # 拿到状态后统一按账单核对。
     supports_checkin = True
     # 登录是网页 OAuth / 桌面客户端授权码，适配层不内置回环回调；面板支持
     # 手工粘贴与「导入本机客户端」。
@@ -107,6 +108,7 @@ class RaccoonAdapter(PlatformAdapter):
     supports_cookie_import = False
     # 单区域平台。
     realm_aware = False
+    homepage = 'https://xiaohuanxiong.com'
 
     def __init__(self) -> None:
         self._locks: dict[str, asyncio.Lock] = {}
@@ -475,6 +477,9 @@ class RaccoonAdapter(PlatformAdapter):
             'reward': reward,
             'continuous_days': checkin.get('continuous_days'),
             'bills_scanned': int(checkin.get('bills_scanned') or 0),
+            # 今天已签的缓存结果同样带上显式领取状态，界面不会因为走了缓存
+            # 就丢掉 `claimed` 这个结论。
+            'claim_status': str(checkin.get('claim_status') or ''),
         }
 
     async def _grant_and_bills(self, account: dict, access: str, *,
@@ -489,6 +494,13 @@ class RaccoonAdapter(PlatformAdapter):
         # 若本次真的触发了发放、今天的账单只是还没出现，不能因为看到昨天的就
         # 跳过重查。
         if client.reward_day(items) == client.beijing_now().date():
+            return grant, items
+        # 1.3.0 的显式领取还没完成时，账单里本来就不会有今天这笔，等一秒再查
+        # 没有意义（只会拖慢一次注定为空的签到）。
+        claim = grant.get('daily_claim')
+        claim = claim if isinstance(claim, dict) else {}
+        if claim.get('enabled') is True \
+                and str(claim.get('status') or '') == 'claimable':
             return grant, items
         # 上游「发放」与「账单入账」之间有延迟：本次确实发了分、账单却还没
         # 出现时，短暂等待后重查一次，避免刚领取就报「今天还没有积分到账」。
@@ -522,6 +534,47 @@ class RaccoonAdapter(PlatformAdapter):
         except Exception:  # noqa: BLE001 —— 提示失败不能影响签到结论
             return ''
 
+    async def _try_daily_claim(self, account: dict, access: str, *,
+                               proxy: str | None, timeout: float) -> dict:
+        """v1.3.0 的显式领取（`v2/daily-claim`，需要阿里云滑块验证码）。
+
+        `captcha_param` 只能由前端完成验证后产出，无头环境拿不到。只有账号上
+        显式保存了 `captchaParam`（人工在有效期内填进去的逃生口）才尝试；没有
+        就直接交给调用方报「需要人工领取」，**不要**用空验证码硬打——上游会回
+        `claim_busy`（503），既拿不到分还会给账号添一次失败记录。
+
+        返回 `{ok, attempted, points, message}`；鉴权 / 风控等真正的错误照常
+        抛出，只有「验证码 / 系统繁忙 / 今天已领」这三类在本地消化。
+        """
+        captcha = str(account.get('captchaParam')
+                      or account.get('captcha_param') or '').strip()
+        if not captcha:
+            return {'ok': False, 'attempted': False, 'points': 0,
+                    'message': ''}
+        try:
+            prep = await client.daily_claim_prepare(
+                account, access, proxy=proxy, timeout=timeout)
+            result = await client.daily_claim(
+                account, access, prep.get('claim_token') or '', captcha,
+                proxy=proxy, timeout=timeout)
+        except PlatformError as exc:
+            if exc.code == 'daily_claim_already_claimed':
+                return {'ok': True, 'attempted': True, 'points': 0,
+                        'message': ''}
+            if exc.code == 'daily_claim_captcha_invalid':
+                return {'ok': False, 'attempted': True, 'points': 0,
+                        'message': '每日积分领取验证码无效或已过期，请重新验证'}
+            if exc.code in ('daily_claim_captcha_unavailable',
+                            'daily_claim_claim_busy',
+                            'daily_claim_claim_processing',
+                            'daily_claim_claim_expired'):
+                return {'ok': False, 'attempted': True, 'points': 0,
+                        'message': '小浣熊每日领取暂时不可用，请稍后重试'}
+            raise
+        return {'ok': True, 'attempted': True,
+                'points': int(result.get('granted_points') or 0),
+                'message': ''}
+
     async def checkin(self, account_id: str) -> dict:
         """每日积分：触发上游发放，再按账单核对今天的 `daily_grant`。
 
@@ -536,9 +589,14 @@ class RaccoonAdapter(PlatformAdapter):
 
         三种结果要分得清：**本次拿到的**（上游说本次发了分 / 账单落账就在刚才）
         → 记收入；**今天早些时候已经发过**（桌面端自己登录时发的那 300 分）
-        → 同样记收入，但只记一次；**今天压根没发** → 失败并说明要在客户端登录。
+        → 同样记收入，但只记一次；**今天压根没发** → 失败并说明原因。
         同一笔发放不论是谁触发的，都按「发放日」只记一次收入（`checked_day`），
         重复点签到不会再重复记账。
+
+        1.3.0 起 `setting_info` 还会回 `daily_point_claim`：`enabled && claimable`
+        表示今天需要在小浣熊客户端点「领取」并过阿里云滑块（无头环境做不到），
+        这时失败提示必须指向「客户端领取」而不是「去登录」；`claimed` 则是今天
+        已领，照常按账单核对。详见 `_try_daily_claim`。
         """
         account = self._require(account_id)
         uid = str(account.get('uid') or '')
@@ -573,6 +631,55 @@ class RaccoonAdapter(PlatformAdapter):
         reward = client.daily_reward(items)
         # 统计到的是哪一天的发放（宽限窗口里可能是昨天）。
         counted_day = client.reward_day(items)
+        today = client.beijing_now().date()
+        # 1.3.0 起每日积分多了一条「显式领取」链路：`setting_info` 回
+        # `daily_point_claim`，只有 `enabled && status=claimable` 才说明今天
+        # 还没领；`claimed` 是已领（登录发放或显式领取都算），`enabled=false`
+        # 只是没有这个入口，不能当成「今天没发」。
+        claim = grant.get('daily_claim')
+        claim = claim if isinstance(claim, dict) else {}
+        claim_enabled = claim.get('enabled') is True
+        # `enabled=false` 时 `status` 没有意义（老账号会回 status=claimed /
+        # points=0 的占位值），对外统一报空串，别让界面显示成「今天已领」。
+        claim_status = ''
+        claim_points = 0
+        if claim_enabled:
+            claim_status = str(claim.get('status') or '').strip()
+            claim_points = int(claim.get('points') or 0)
+        claim_error = ''
+        fresh_grant = False
+        # 今天的发放已经在账上就不用再领（宽限窗口里只到账昨天那笔时要领）。
+        pending_claim = claim_enabled and claim_status == 'claimable' \
+            and not (reward > 0 and counted_day == today)
+        if pending_claim:
+            outcome = await self._try_daily_claim(
+                account, access, proxy=proxy, timeout=timeout)
+            if outcome.get('ok'):
+                claim_status = 'claimed'
+                points = int(outcome.get('points') or 0)
+                # 领取成功但账单可能还没落：先按领取响应记账，再顺手重读一次
+                # 账单（连签 / 到期包都要它）。`already_claimed`（1000204）没有
+                # 领取金额，但今天的分可能刚由客户端领到，也要重读一次才能对账。
+                if points > 0 or reward <= 0:
+                    try:
+                        items = await client.bills(
+                            access, limit=50, kind='income',
+                            proxy=proxy, timeout=timeout) or items
+                    except PlatformError:
+                        pass
+                    bill_day = client.reward_day(items)
+                    bill_reward = client.daily_reward(items)
+                    if bill_reward > 0 and bill_day == today:
+                        reward = bill_reward
+                        counted_day = bill_day
+                    elif points > 0:
+                        reward = points
+                        counted_day = today
+                # 只有真的拿到了分才算「本次发放」；`already_claimed` 是今天
+                # 早些时候已经领过，交给下面的账单时间戳判定成 `already`。
+                fresh_grant = points > 0
+            else:
+                claim_error = str(outcome.get('message') or '')
         # 「本次触发」的三种证据，按可信度从高到低：
         #   ① 上游明说这次请求发了分（`granted`）；
         #   ② 弹窗里带了积分（弹窗只在真发分时出现）；
@@ -586,7 +693,8 @@ class RaccoonAdapter(PlatformAdapter):
                     popup_points += int(float(popup.get('points') or 0))
                 except (TypeError, ValueError):
                     continue
-        fresh_grant = bool(grant.get('granted')) or popup_points > 0
+        fresh_grant = fresh_grant or bool(grant.get('granted')) \
+            or popup_points > 0
         if not fresh_grant and counted_day:
             row = client.daily_grant_on(items, counted_day)
             created = client.bill_created_at(row) if row else 0.0
@@ -597,9 +705,20 @@ class RaccoonAdapter(PlatformAdapter):
             # 账单仍未入账，但领取提示里带了本次发放的积分：以提示为准。
             if popup_points > 0:
                 reward = popup_points
-                counted_day = counted_day or client.beijing_now().date()
+                counted_day = counted_day or today
                 fresh_grant = True
         ok = reward > 0
+        if claim_enabled and claim_status == 'claimable':
+            if counted_day == today:
+                # 今天确实到账了（哪怕上游还标着 claimable）：按已领记，避免
+                # 界面同时显示「已签到」和「待领取」。
+                claim_status = 'claimed'
+            else:
+                # 显式领取没完成（没验证码 / 验证失败）= 今天确实没领到。
+                # `status` 是权威信号：宽限窗口里看到的昨天那笔不能算今天已签。
+                ok = False
+                reward = 0
+                counted_day = None
         # 上游在 00:00 会主动发放；用户点「签到」时积分可能已经在账上，
         # 只有本次真的触发了发放才算「本次发放」。
         already = ok and not fresh_grant
@@ -612,11 +731,22 @@ class RaccoonAdapter(PlatformAdapter):
             if isinstance(checkin_state, dict) else ''
         day_key = counted_day.isoformat() if counted_day else ''
         earned = 0 if (day_key and recorded_day == day_key) else reward
-        message = (str(grant.get('toast') or '')
-                   or ('今日已签到' if already else
-                       ('签到成功' if ok else
-                        '今日每日积分尚未发放（需当天登录小浣熊客户端）')))
-        if not ok:
+        if claim_error and not ok:
+            message = claim_error
+        elif claim_enabled and claim_status == 'claimable' and not ok:
+            # 新链路里「没到账」的原因不是没登录，而是今天需要人工点「领取」
+            # 并过阿里云滑块；再提示「去登录客户端」只会让用户做无效操作。
+            message = ('今日积分需要在小浣熊客户端点「领取」并完成验证码'
+                       f'（约 {claim_points or 300} 分）')
+        elif claim_enabled and claim_status == 'claimed' and not ok:
+            message = '今日积分已在客户端领取，但账单尚未入账（稍后重试）'
+        else:
+            message = (str(grant.get('toast') or '')
+                       or ('今日已签到' if already else
+                           ('签到成功' if ok else
+                            '今日每日积分尚未发放（需当天登录小浣熊客户端）')))
+        if not ok and not claim_error and not (
+                claim_enabled and claim_status in ('claimable', 'claimed')):
             # 「今天没到账」有两种截然不同的原因：上游还没发（等一等就好），
             # 与这个会话已经不被上游信任（再点多少次都不会发，必须网页重登）。
             # 只有会话状态接口知道后者，读不到就保持上面那句中性提示。
@@ -639,6 +769,9 @@ class RaccoonAdapter(PlatformAdapter):
                     # 收入已经记过了，清掉会让当天再查一次时重复入账。
                     'checked_day': day_key if ok else recorded_day,
                     'bills_scanned': len(items),
+                    # 1.3.0 显式领取状态（claimable / claimed / 空）。
+                    'claim_status': claim_status,
+                    'claim_points': claim_points,
                 },
                 'loginState': '正常',
             })
@@ -658,6 +791,7 @@ class RaccoonAdapter(PlatformAdapter):
             'reward': reward,
             'continuous_days': continuous_days,
             'bills_scanned': len(items),
+            'claim_status': claim_status,
         }
 
     async def usage(self, account_id: str) -> dict:

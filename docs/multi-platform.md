@@ -2289,33 +2289,50 @@ API，协议事实来自其网页 / 桌面客户端共用的私有后端，核�
   没有 `expire_at`，不过期。`daily_points` 是会过期那一池的剩余数，与发放总额的差值就是已消耗
   部分；按最早到期先扣（FIFO）后得到每个到期时刻真正还能花的金额，写进
   `credits()` 的 `expires` / `next_expire_at`。
-- **每日积分入口**：**两个入口都要打，不是新旧替代**。安装版 1.2.x 的
-  `POST /api/web/desktop/v1/login/points/grant`（响应 `data.{granted,popup}`）
-  在个人版上恒回 `granted=false`、不发放；真正懒发放的是
-  `GET /api/web/office/v3/setting_info`（响应 `data.point_grant_popups` /
-  `data.point_grant_toast`）。真机 2026-12-07：单独调 grant 拿不到分，紧接着
-  读 setting_info 立刻入账 300 分；已发过时连读三次都是空数组且余额不变，幂等。
-  `checkin` 先打 grant、没发分再读 setting_info，然后查 `bills(type=income)`，
-  **只认 `biz_type=daily_grant`** 且
-  `points > 0` 的条目：`reward_grant`（登录奖励 / 新人礼包）与
-  `daily_makeup:*`（补签）都不是当天签到，不能算。归属日优先 `grant_at`
-  （每日积分固定为当天 00:00），缺字段才退回 `created_at`。01:30 前（凌晨
-  宽限）**今天与前一天都算**：今天
-  已有到账就只算今天，今天为 0 才退回前一天——旧实现把目标日期整体改成前一天，
-  会漏掉今天 00:00 刚发的分（真机 2026-12-01 的 `daily_grant` 就是
-  `created_at=00:00:00`），凌晨签到因此误报「今天还没有积分到账」。
-  **同一笔发放只记一次收入**：上游在当天第一次登录时就发好了那 300 分，
-  每日 09:00 跑签到时上游已回 `granted=false`——旧口径把它一律记 0，于是
-  小浣熊的每日积分在收支里从来不出现，看着像「签到没完成」。现在按**发放日**
-  记一次：发放日已在账上就记 0，同一天再点不重复入账。连签天数用同一批
-  `daily_grant` 按自然日回溯；今天已经成功过的账号直接复用上次结果，不再打
-  上游。领取 / 账单返回 401 时强制轮换一次 access token 重试。
+- **每日积分入口**：1.3.0 起有三条路径，签到仍然先走登录发放，再按
+  `daily_point_claim` 决定要不要显式领取，最后用账单核对。
+  - **登录发放（老链路，仍是首选）**：`POST /api/web/desktop/v1/login/points/grant`
+    （响应 `data.{granted,popup}`）+ `GET /api/web/office/v3/setting_info`
+    （响应 `data.point_grant_popups` / `data.point_grant_toast`）。1.2.x 个人版
+    上 grant 恒回 `granted=false`、不发放，真正懒发放的是 setting_info；真机
+    2026-12-07 / 2026-12-10 都是读完 setting_info 后立刻入账 300 分，已发过时
+    连读是空数组且余额不变，幂等。
+  - **显式领取（1.3.0 新增）**：`setting_info` 回
+    `data.daily_point_claim={enabled,status,points,business_date}`，只有
+    `enabled===true && status==="claimable"` 才表示今天还没领；`claimed` 是已领
+    （登录发放或显式领取都算），`enabled=false` 只是没有这个入口，**不能**当成
+    「今天没发」。真要领取需先 `POST /api/web/points/v2/daily-claim/prepare`
+    拿 `claim_token`，再带阿里云滑块产出的 `captcha_param` 调
+    `POST /api/web/points/v2/daily-claim`（成功回
+    `{status:"claimed",granted_points,available_points,expire_at}`）。滑块无头
+    环境拿不到，所以只在账号上显式存了 `captchaParam`（人工逃生口）时才尝试；
+    否则如实提示「需要客户端人工领取」，**不空打**上游——空验证码会回
+    `1000208 claim_busy`，既拿不到分还多一次失败记录。错误码 1000201~1000208，
+    其中 `1000204 already_claimed` 当「今天已领」处理，不记失败。
+  - **账单核对**：`checkin` 先打 grant、没发分再读 setting_info，然后查
+    `bills(type=income)`，
+    **只认 `biz_type=daily_grant`** 且
+    `points > 0` 的条目：`reward_grant`（登录奖励 / 新人礼包）与
+    `daily_makeup:*`（补签）都不是当天签到，不能算。归属日优先 `grant_at`
+    （每日积分固定为当天 00:00），缺字段才退回 `created_at`。01:30 前（凌晨
+    宽限）**今天与前一天都算**：今天
+    已有到账就只算今天，今天为 0 才退回前一天——旧实现把目标日期整体改成前一天，
+    会漏掉今天 00:00 刚发的分（真机 2026-12-01 的 `daily_grant` 就是
+    `created_at=00:00:00`），凌晨签到因此误报「今天还没有积分到账」。
+    **同一笔发放只记一次收入**：上游在当天第一次登录时就发好了那 300 分，
+    每日 09:00 跑签到时上游已回 `granted=false`——旧口径把它一律记 0，于是
+    小浣熊的每日积分在收支里从来不出现，看着像「签到没完成」。现在按**发放日**
+    记一次：发放日已在账上就记 0，同一天再点不重复入账。连签天数用同一批
+    `daily_grant` 按自然日回溯；今天已经成功过的账号直接复用上次结果，不再打
+    上游。领取 / 账单返回 401 时强制轮换一次 access token 重试。
 - **签到失败会区分两种原因**：每日积分只在**当天第一次网页登录**时补发。
   「今天没到账」既可能是上游还没发（等一会就好），也可能是这个会话已经不被
   上游信任（再点多少次都不会发，必须去网页重新登录后重新导入）。签到失败时
   读一次会话状态（`GET /api/web/auth/v1/user_info`）把两者分开：会话绑在
   另一台设备上时提示「需在网页端重新登录后重新导入凭据」，读不到会话状态
-  时保持中性提示，不误导用户。
+  时保持中性提示，不误导用户。1.3.0 的 `claimable` / `claimed` 两种情况不再
+  提示「去登录客户端」：前者是「需要客户端点领取并过验证码」，后者是「已领但
+  账单尚未入账（稍后重试）」。
 - **排查用抓包**：设 `WB_RACCOON_DUMP_DIR=<目录>` 会把上游请求（方法 / URL /
   请求体）与响应（状态码 / 响应体）、以及对话原始 SSE 落盘；**不写任何请求头
   或凭据**（Authorization / Bearer token 不会进文件）。默认关闭，单文件超过

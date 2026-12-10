@@ -11,7 +11,9 @@
   · 对话是标准 OpenAI Chat Completions：流式真增量 SSE、末尾 `data: [DONE]`，
     思考在 `choices[].delta.reasoning_content`；
   · `reasoning_effort` 只做半套校验（垃圾值也可能 200），默认不往下传；
-  · 积分是「每请求扣 1 分」而不是按 token 计费。
+  · 积分是「每请求扣 1 分」而不是按 token 计费；
+  · 每日积分：1.2.x 走登录发放 / setting_info 懒发放，1.3.0 另有
+    `points/v2/daily-claim` 显式领取（需要前端阿里云滑块验证码）。
 """
 from __future__ import annotations
 
@@ -32,7 +34,9 @@ __all__ = [
     'refresh', 'probe', 'parse_catalog', 'fetch_catalog',
     'chat_body', 'chat', 'open_chat', 'iter_chunks', 'synthesize_stream',
     'sse_to_completion', 'balance', 'entitlement', 'bills',
-    'claim_daily_grant', 'daily_reward', 'daily_grants', 'daily_grant_on',
+    'claim_daily_grant', 'setting_info', 'daily_claim_state',
+    'daily_claim_prepare', 'daily_claim',
+    'daily_reward', 'daily_grants', 'daily_grant_on',
     'reward_day', 'streak_days', 'expire_packs', 'bill_is_today',
     'bill_grant_time', 'bill_biz_type', 'bill_created_at',
     'session_info', 'session_needs_relogin',
@@ -967,14 +971,15 @@ async def entitlement(token: str, *, proxy: str | None = None,
 async def claim_daily_grant(account: dict, token: str, *,
                             proxy: str | None = None,
                             timeout: float = C.BALANCE_TIMEOUT) -> dict:
-    """领取每日积分（桌面端）。
+    """触发 / 核对每日积分（桌面端登录发放）。
 
     两个入口**都要试**，它们不是「新旧版本」的替代关系：
 
-      · `POST /api/web/desktop/v1/login/points/grant` —— 官方 1.2.x 客户端在
-        登录后调用，只在当天**第一次**真的发分时回 `granted=true`；
+      · `POST /api/web/desktop/v1/login/points/grant` —— 官方客户端在登录后
+        调用，只在当天**第一次**真的发分时回 `granted=true`；
       · `GET /api/web/office/v3/setting_info` —— 读一次设置就会触发服务端
-        **懒发放**，刚发的那笔在响应 `data.point_grant_popups` 里。
+        **懒发放**，刚发的那笔在响应 `data.point_grant_popups` 里，同时回
+        `data.daily_point_claim`（1.3.0 的显式领取状态）。
 
     真机（2026-12-07，个人版 1.2.7）：单独调 grant 恒为
     `{"granted":false,"popup":null}`，紧接着读 setting_info 立刻入账 300 分并
@@ -982,8 +987,15 @@ async def claim_daily_grant(account: dict, token: str, *,
     报错时才退回 setting_info，正常路径永远碰不到真正的发放入口，签到因此长期
     报「今日每日积分尚未发放（需当天登录小浣熊客户端）」。
 
-    返回统一形状 `{ok, granted, popups, toast, source}`：`granted` 表示**本次
-    调用**真的发了分（已发过是 false），`popups` 只作界面提示。
+    真机（2026-12-10，个人版 1.3.0）：账号已领过时 grant 仍回 `granted=false`，
+    setting_info 的 `point_grant_popups` 为空数组、`daily_point_claim` 为
+    `{"enabled":true,"status":"claimed","points":300}`。**`enabled=false` 不等于
+    已发放**，`status` 才说明今天领没领，所以统一在 `daily_claim` 里带出去，
+    由适配器判断。
+
+    返回统一形状 `{ok, granted, popups, toast, source, daily_claim,
+    available_points}`：`granted` 表示**本次调用**真的发了分（已发过是 false），
+    `popups` 只作界面提示，`daily_claim` 是显式领取状态（没有该字段时为空）。
     """
     grant = await _grant_via_desktop(
         account, token, proxy=proxy, timeout=timeout)
@@ -1004,7 +1016,15 @@ async def claim_daily_grant(account: dict, token: str, *,
         if exc.status >= 500 or exc.status in (401, 402, 403, 429):
             raise
         return grant
-    return fallback if fallback['granted'] else grant
+    if fallback['granted']:
+        return fallback
+    # grant 说没发分、setting_info 也没发：保留 grant 的结论，但补上显式领取
+    # 状态（`claimable` 时调用方要报「需要客户端验证领取」）。
+    return {
+        **grant,
+        'daily_claim': fallback['daily_claim'],
+        'available_points': fallback['available_points'],
+    }
 
 
 async def _grant_via_desktop(account: dict, token: str, *,
@@ -1046,13 +1066,42 @@ async def _grant_via_desktop(account: dict, token: str, *,
         'toast': data.get('point_grant_toast') or (
             popup.get('toast') if isinstance(popup, dict) else None),
         'source': 'desktop/grant',
+        # 登录发放入口不返回显式领取状态；只有 setting_info 有。
+        'daily_claim': {},
+        'available_points': None,
     }
 
 
-async def _grant_via_setting_info(account: dict, token: str, *,
-                                  proxy: str | None = None,
-                                  timeout: float = C.BALANCE_TIMEOUT) -> dict:
-    """读一次 `setting_info`，让服务端懒发放当天积分。
+def _ms_date(value: object) -> str:
+    """毫秒 / 秒时间戳 → 北京时间 `YYYY-MM-DD`（认不出返回空串）。"""
+    stamp = parse_bill_time(value)
+    if stamp <= 0:
+        return ''
+    return datetime.fromtimestamp(stamp, tz=_BEIJING).strftime('%Y-%m-%d')
+
+
+def daily_claim_state(data: object) -> dict:
+    """把 `setting_info.data.daily_point_claim` 归一成稳定形状。
+
+    客户端只在 `enabled === true && status === "claimable"` 时显示「领取」按钮：
+    `claimed` 表示当天已领（无论是登录发放还是显式领取），`enabled=false` 表示
+    这个账号 / 版本没有显式领取入口，**不能**当成「今天没发」。
+    """
+    raw = data.get('daily_point_claim') if isinstance(data, dict) else None
+    raw = raw if isinstance(raw, dict) else {}
+    return {
+        'enabled': raw.get('enabled') is True,
+        'status': str(raw.get('status') or '').strip(),
+        'points': _point(raw.get('points')),
+        'business_date': _ms_date(raw.get('business_date_timestamp')),
+        'raw': raw,
+    }
+
+
+async def setting_info(account: dict, token: str, *,
+                       proxy: str | None = None,
+                       timeout: float = C.BALANCE_TIMEOUT) -> dict:
+    """读一次 `setting_info`：触发懒发放，并带回显式领取状态。
 
     这是**个人版真正的发放入口**（不是老版本兜底）：刚发的分出现在
     `data.point_grant_popups`，已发过则是空数组——实测连续读三次结果稳定，
@@ -1084,13 +1133,132 @@ async def _grant_via_setting_info(account: dict, token: str, *,
     # 保持旧口径（这些版本本来也只有每日积分会走这个入口）。
     if not daily and popups and not any(item.get('source') for item in popups):
         daily = popups
+    available = data.get('available_points')
     return {
         'ok': True,
         'granted': bool(daily or toast),
         'popups': daily,
         'toast': toast,
         'source': 'office/setting_info',
+        'daily_claim': daily_claim_state(data),
+        'available_points': None if available in (None, '')
+        else _point(available),
     }
+
+
+async def _grant_via_setting_info(account: dict, token: str, *,
+                                  proxy: str | None = None,
+                                  timeout: float = C.BALANCE_TIMEOUT) -> dict:
+    """兼容旧调用方的别名：读 `setting_info` 触发懒发放。"""
+    return await setting_info(account, token, proxy=proxy, timeout=timeout)
+
+
+async def daily_claim_prepare(account: dict, token: str, *,
+                              proxy: str | None = None,
+                              timeout: float = C.BALANCE_TIMEOUT) -> dict:
+    """`POST /api/web/points/v2/daily-claim/prepare`（1.3.0 显式领取第一步）。
+
+    返回 `{claim_token, points, business_date, registered_at}`。`claim_token`
+    有效期很短，拿到后要立刻 `daily_claim`。
+    """
+    try:
+        response = await _request(
+            'POST', C.POINTS_V2_BASE + C.DAILY_CLAIM_PREPARE_PATH,
+            token=token, body={},
+            headers=_headers(account, token, desktop=True),
+            proxy=proxy, timeout=timeout)
+    except httpx.HTTPError as exc:
+        raise _network_error(exc) from exc
+    payload = _json(response)
+    error = _daily_claim_error(payload, '准备小浣熊每日领取失败')
+    if error is None:
+        error = classify(response.status_code, payload,
+                         '准备小浣熊每日领取失败')
+    if error is not None:
+        raise error
+    body = payload if isinstance(payload, dict) else {}
+    data = body.get('data') if isinstance(body.get('data'), dict) else {}
+    claim_token = str(data.get('claim_token') or '').strip()
+    if not claim_token:
+        raise PlatformError('小浣熊每日领取未返回 claim_token', status=502,
+                            code='bad_upstream', payload=payload)
+    return {
+        'claim_token': claim_token,
+        'points': _point(data.get('points')),
+        'business_date': str(data.get('business_date') or ''),
+        'registered_at': str(data.get('registered_at') or ''),
+        'raw': data,
+    }
+
+
+async def daily_claim(account: dict, token: str, claim_token: str,
+                      captcha_param: str, *,
+                      proxy: str | None = None,
+                      timeout: float = C.BALANCE_TIMEOUT) -> dict:
+    """`POST /api/web/points/v2/daily-claim`：带验证码真正领取。
+
+    `captcha_param` 是阿里云验证码 2.0（popup 滑块）验证通过后的 token，
+    只能由前端产出——无头环境拿不到，所以调用方必须有明确的来源才该调用。
+    成功回 `{status:"claimed", granted_points, available_points, expire_at}`；
+    `already_claimed`（1000204）由适配器当成「今天已领」，不当失败。
+    """
+    claim_token = str(claim_token or '').strip()
+    captcha_param = str(captcha_param or '').strip()
+    if not claim_token or not captcha_param:
+        raise PlatformError('小浣熊每日领取缺少 claim_token / 验证码',
+                            status=400, code='daily_claim_captcha_required')
+    try:
+        response = await _request(
+            'POST', C.POINTS_V2_BASE + C.DAILY_CLAIM_PATH, token=token,
+            body={'claim_token': claim_token,
+                  'captcha_param': captcha_param},
+            headers=_headers(account, token, desktop=True),
+            proxy=proxy, timeout=timeout)
+    except httpx.HTTPError as exc:
+        raise _network_error(exc) from exc
+    payload = _json(response)
+    error = _daily_claim_error(payload, '领取小浣熊每日积分失败')
+    if error is None:
+        error = classify(response.status_code, payload,
+                         '领取小浣熊每日积分失败')
+    if error is not None:
+        raise error
+    body = payload if isinstance(payload, dict) else {}
+    data = body.get('data') if isinstance(body.get('data'), dict) else {}
+    status = str(data.get('status') or '').strip()
+    if status != 'claimed':
+        # 客户端同样把「不是 claimed」当成未确认结果，宁可报错也不要记账。
+        raise PlatformError(
+            f'小浣熊每日领取结果未确认（status={status or "empty"}）',
+            status=502, code='bad_upstream', payload=payload)
+    return {
+        'ok': True,
+        'status': status,
+        'granted_points': _point(data.get('granted_points')),
+        'available_points': _point(data.get('available_points')),
+        'expire_at': str(data.get('expire_at') or ''),
+        'raw': data,
+    }
+
+
+def _daily_claim_error(payload: object, fallback: str) -> PlatformError | None:
+    """把 `daily-claim` 的业务错误码翻成稳定的内部错误码。
+
+    `classify` 只能看到 HTTP 400，分不清「验证码错」「今天已领」「系统繁忙」；
+    这三者对签到结论完全不同（重试 / 成功 / 稍后重试），必须先按业务码分开。
+    """
+    code = _code_of(payload)
+    if code not in C.DAILY_CLAIM_CODES:
+        return None
+    name = C.DAILY_CLAIM_CODES[code]
+    if name in ('already_claimed', 'claim_expired'):
+        status = 409
+    elif name in ('claim_busy', 'claim_processing'):
+        status = 503
+    else:
+        status = 400
+    return PlatformError(_message_of(payload) or fallback, status=status,
+                         code=f'daily_claim_{name}', payload=payload)
 
 
 async def bills(token: str, *, limit: int = 20, kind: str = 'all',

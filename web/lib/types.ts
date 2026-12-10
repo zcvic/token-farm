@@ -2397,6 +2397,10 @@ export interface PlatformAccount {
     reward?: number | string | null;
     checked_day?: string;
     bills_scanned?: number;
+    /** 小浣熊 1.3.0：`claimable` = 今天还需在客户端过验证码领取；`claimed` = 已领 */
+    claim_status?: string;
+    /** 小浣熊 1.3.0：本次可领取 / 已领取的积分数 */
+    claim_points?: number;
     /** MiniMax：连签天数 */
     streak?: number | null;
     /** CodeArts：签到活动明细 */
@@ -2852,6 +2856,8 @@ export interface PlatformCheckinResult {
   upstream_code?: number | string | null;
   /** 豆包：被拒时回查到的只读签到面板（今日是否已签 / 连签 / 待领额度） */
   status?: PlatformCheckinStatus | null;
+  /** 小浣熊 1.3.0：`claimable` / `claimed`（空串 = 账号没有显式领取入口） */
+  claim_status?: string;
   /** Loomy：签到响应里下发的「自己名下的邀请码」 */
   invite_codes?: PlatformInviteCode[];
 }

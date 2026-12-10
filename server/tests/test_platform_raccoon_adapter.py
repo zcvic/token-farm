@@ -6,7 +6,8 @@
   · refresh token 是**一次性**的：刷新结果必须**先落盘再使用**；
   · 未知模型上游会静默回落默认模型并 200，必须本地按目录拒绝；
   · v2 流式失败要退回 v1 非流式，再由 `synthesize_stream` 合成 SSE；
-  · 签到没有独立领取接口，靠桌面端 `setting_info` 触发后核对账单；
+  · 签到：1.2.x 靠桌面端 `setting_info` 触发后核对账单；1.3.0 另有
+    `points/v2/daily-claim` 显式领取（需要前端阿里云滑块验证码）；
   · 积分只按「北京时间当天、points > 0」的条目汇总（01:30 前今天/前一天都算）。
 """
 from __future__ import annotations
@@ -380,6 +381,106 @@ class RaccoonProtocolTest(unittest.TestCase):
             out = asyncio.run(client.claim_daily_grant({}, 'tok'))
         self.assertFalse(out['granted'])
         self.assertEqual(out['source'], 'desktop/grant')
+
+    def test_setting_info_parses_daily_point_claim_state(self) -> None:
+        """1.3.0 的 `daily_point_claim` 要原样归一出来（真机 2026-12-10）。"""
+
+        async def fake_request(method, url, **kwargs):
+            return httpx.Response(200, json={
+                'code': 0,
+                'data': {
+                    'daily_point_claim': {
+                        'enabled': True, 'status': 'claimed', 'points': 300,
+                        'business_date_timestamp': 1796832000000},
+                    'point_grant_popups': [],
+                    'available_points': 1200,
+                },
+            })
+
+        with mock.patch.object(client, '_request', new=fake_request):
+            out = asyncio.run(client.setting_info({}, 'tok'))
+        self.assertFalse(out['granted'])
+        self.assertEqual(out['popups'], [])
+        self.assertEqual(out['available_points'], 1200)
+        self.assertEqual(out['daily_claim'], {
+            'enabled': True,
+            'status': 'claimed',
+            'points': 300,
+            'business_date': '2026-12-10',
+            'raw': {'enabled': True, 'status': 'claimed', 'points': 300,
+                    'business_date_timestamp': 1796832000000},
+        })
+
+    def test_setting_info_without_daily_claim_is_neutral(self) -> None:
+        """老账号没有 `daily_point_claim`：不能凭空造出「今天没领」。"""
+
+        async def fake_request(method, url, **kwargs):
+            return httpx.Response(200, json={
+                'code': 0, 'data': {'point_grant_popups': [
+                    {'source': 'daily', 'points': 300}]}})
+
+        with mock.patch.object(client, '_request', new=fake_request):
+            out = asyncio.run(client.setting_info({}, 'tok'))
+        self.assertTrue(out['granted'])
+        self.assertFalse(out['daily_claim']['enabled'])
+        self.assertEqual(out['daily_claim']['status'], '')
+
+    def test_daily_claim_sends_token_and_captcha(self) -> None:
+        seen: dict = {}
+
+        async def fake_request(method, url, **kwargs):
+            seen.update(method=method, url=url, body=kwargs.get('body'))
+            return httpx.Response(200, json={
+                'code': 0,
+                'data': {'status': 'claimed', 'granted_points': 300,
+                         'available_points': 1500,
+                         'expire_at': '2026-12-16 23:59:59'},
+            })
+
+        with mock.patch.object(client, '_request', new=fake_request):
+            out = asyncio.run(client.daily_claim(
+                {}, 'tok', 'claim-1', 'captcha-1'))
+        self.assertEqual(seen['method'], 'POST')
+        self.assertTrue(seen['url'].endswith('/points/v2/daily-claim'))
+        self.assertEqual(seen['body'],
+                         {'claim_token': 'claim-1',
+                          'captcha_param': 'captcha-1'})
+        self.assertEqual(out['granted_points'], 300)
+        self.assertEqual(out['available_points'], 1500)
+
+    def test_daily_claim_maps_business_codes(self) -> None:
+        """验证码错 / 今天已领 / 系统繁忙必须分开，不能都当 400。"""
+        cases = {
+            1000201: ('daily_claim_captcha_invalid', 400),
+            1000204: ('daily_claim_already_claimed', 409),
+            1000205: ('daily_claim_claim_processing', 503),
+            1000208: ('daily_claim_claim_busy', 503),
+        }
+        for code, (expected, status) in cases.items():
+            async def fake_request(method, url, _code=code, **kwargs):
+                return httpx.Response(400, json={
+                    'code': _code, 'message': 'boom'})
+
+            with mock.patch.object(client, '_request', new=fake_request):
+                with self.assertRaises(PlatformError) as ctx:
+                    asyncio.run(client.daily_claim(
+                        {}, 'tok', 'claim-1', 'captcha-1'))
+            self.assertEqual(ctx.exception.code, expected)
+            self.assertEqual(ctx.exception.status, status)
+
+    def test_daily_claim_rejects_missing_captcha_locally(self) -> None:
+        """没有验证码就不要打上游（上游会按 claim_busy 503 限流）。"""
+        calls: list[str] = []
+
+        async def fake_request(method, url, **kwargs):
+            calls.append(url)
+            return httpx.Response(200, json={'code': 0, 'data': {}})
+
+        with mock.patch.object(client, '_request', new=fake_request):
+            with self.assertRaises(PlatformError) as ctx:
+                asyncio.run(client.daily_claim({}, 'tok', 'claim-1', ''))
+        self.assertEqual(ctx.exception.code, 'daily_claim_captcha_required')
+        self.assertEqual(calls, [])
 
     def test_chat_carries_bound_device_headers(self) -> None:
         """模型调用必须声明设备：缺了就是「未绑定设备的陌生会话」，判风控。"""
@@ -1186,6 +1287,260 @@ class RaccoonAdapterTest(unittest.TestCase):
         self.assertEqual(claims, 1, '并发签到只应领取一次')
         self.assertEqual(sorted([first['earned_credit'],
                                  second['earned_credit']]), [0, 300])
+
+    def test_checkin_reports_client_claim_when_daily_claim_is_claimable(
+            self) -> None:
+        """1.3.0：`enabled + claimable` 表示今天还没领，且只能客户端过验证码。
+
+        旧实现会报「今日每日积分尚未发放（需当天登录小浣熊客户端）」，但真机
+        上登录发放已经改成显式领取——再让用户去登录是无效操作。
+        """
+        self._seed()
+
+        async def fake_grant(account, access, **kwargs):
+            return {'ok': True, 'granted': False, 'popups': [], 'toast': None,
+                    'daily_claim': {'enabled': True, 'status': 'claimable',
+                                    'points': 300, 'business_date': ''}}
+
+        async def fake_bills(access, **kwargs):
+            return []
+
+        async def boom_session(*args, **kwargs):
+            raise AssertionError('显式领取未完成时不该再去查会话状态')
+
+        with mock.patch.object(self.adapter, '_token_for',
+                               new=self._fake_token), \
+                mock.patch.object(client, 'claim_daily_grant',
+                                  new=fake_grant), \
+                mock.patch.object(client, 'bills', new=fake_bills), \
+                mock.patch.object(client, 'session_info', new=boom_session):
+            out = asyncio.run(self.adapter.checkin('rc_1'))
+        self.assertFalse(out['ok'])
+        self.assertEqual(out['reward'], 0)
+        self.assertEqual(out['earned_credit'], 0)
+        self.assertEqual(out['claim_status'], 'claimable')
+        self.assertIn('领取', out['message'])
+        self.assertIn('300', out['message'])
+        state = store.read_account('rc_1')['checkin']
+        self.assertEqual(state['claim_status'], 'claimable')
+        self.assertEqual(state['last_result'], 'error')
+
+    def test_checkin_accepts_claimed_daily_points_from_bills(self) -> None:
+        """`status=claimed` + 账单有今天的 daily_grant = 今天已签（不重复记账）。"""
+        self._seed()
+        day = self._today_or_grace_day()
+
+        async def fake_grant(account, access, **kwargs):
+            return {'ok': True, 'granted': False, 'popups': [], 'toast': None,
+                    'daily_claim': {'enabled': True, 'status': 'claimed',
+                                    'points': 300, 'business_date': day}}
+
+        async def fake_bills(access, **kwargs):
+            return [{'points': 300, 'biz_type': 'daily_grant',
+                     'grant_at': f'{day} 00:00:00',
+                     'created_at': f'{day} 12:39:24'}]
+
+        with mock.patch.object(self.adapter, '_token_for',
+                               new=self._fake_token), \
+                mock.patch.object(client, 'claim_daily_grant',
+                                  new=fake_grant), \
+                mock.patch.object(client, 'bills', new=fake_bills):
+            out = asyncio.run(self.adapter.checkin('rc_1'))
+        self.assertTrue(out['ok'])
+        self.assertTrue(out['already'])
+        self.assertEqual(out['reward'], 300)
+        self.assertEqual(out['earned_credit'], 300)
+        self.assertEqual(out['claim_status'], 'claimed')
+
+    def test_checkin_reports_claimed_but_missing_bill(self) -> None:
+        """`claimed` 但账单还没落：说清是「已领待入账」，不要叫用户重登。"""
+        self._seed()
+
+        async def fake_grant(account, access, **kwargs):
+            return {'ok': True, 'granted': False, 'popups': [], 'toast': None,
+                    'daily_claim': {'enabled': True, 'status': 'claimed',
+                                    'points': 300, 'business_date': ''}}
+
+        async def fake_bills(access, **kwargs):
+            return []
+
+        async def boom_session(*args, **kwargs):
+            raise AssertionError('已领待入账时不该再去查会话状态')
+
+        with mock.patch.object(self.adapter, '_token_for',
+                               new=self._fake_token), \
+                mock.patch.object(client, 'claim_daily_grant',
+                                  new=fake_grant), \
+                mock.patch.object(client, 'bills', new=fake_bills), \
+                mock.patch.object(client, 'session_info', new=boom_session), \
+                mock.patch('server.platforms.raccoon.adapter.asyncio.sleep',
+                           new=mock.AsyncMock()):
+            out = asyncio.run(self.adapter.checkin('rc_1'))
+        self.assertFalse(out['ok'])
+        self.assertIn('账单尚未入账', out['message'])
+        self.assertEqual(out['claim_status'], 'claimed')
+
+    def test_checkin_normalizes_claimable_when_points_already_landed(
+            self) -> None:
+        """上游还标着 claimable、但今天的分已到账：按已签记，别显示「待领取」。"""
+        self._seed()
+        day = self._today_or_grace_day()
+
+        async def fake_grant(account, access, **kwargs):
+            return {'ok': True, 'granted': True, 'popups': [], 'toast': None,
+                    'daily_claim': {'enabled': True, 'status': 'claimable',
+                                    'points': 300, 'business_date': day}}
+
+        async def fake_bills(access, **kwargs):
+            return [{'points': 300, 'biz_type': 'daily_grant',
+                     'grant_at': f'{day} 00:00:00'}]
+
+        with mock.patch.object(self.adapter, '_token_for',
+                               new=self._fake_token), \
+                mock.patch.object(client, 'claim_daily_grant',
+                                  new=fake_grant), \
+                mock.patch.object(client, 'bills', new=fake_bills):
+            out = asyncio.run(self.adapter.checkin('rc_1'))
+        self.assertTrue(out['ok'])
+        self.assertEqual(out['claim_status'], 'claimed')
+
+    def test_checkin_claims_when_captcha_param_is_available(self) -> None:
+        """账号上带了 `captchaParam` 时走完整的 prepare → claim 链路。"""
+        self._seed(captchaParam='captcha-1')
+
+        async def fake_grant(account, access, **kwargs):
+            return {'ok': True, 'granted': False, 'popups': [], 'toast': None,
+                    'daily_claim': {'enabled': True, 'status': 'claimable',
+                                    'points': 300, 'business_date': ''}}
+
+        async def fake_bills(access, **kwargs):
+            return []
+
+        async def fake_prepare(account, access, **kwargs):
+            return {'claim_token': 'claim-1', 'points': 300}
+
+        async def fake_claim(account, access, claim_token, captcha, **kwargs):
+            self.assertEqual((claim_token, captcha), ('claim-1', 'captcha-1'))
+            return {'ok': True, 'status': 'claimed', 'granted_points': 300,
+                    'available_points': 1500}
+
+        with mock.patch.object(self.adapter, '_token_for',
+                               new=self._fake_token), \
+                mock.patch.object(client, 'claim_daily_grant',
+                                  new=fake_grant), \
+                mock.patch.object(client, 'bills', new=fake_bills), \
+                mock.patch.object(client, 'daily_claim_prepare',
+                                  new=fake_prepare), \
+                mock.patch.object(client, 'daily_claim', new=fake_claim):
+            out = asyncio.run(self.adapter.checkin('rc_1'))
+        self.assertTrue(out['ok'])
+        self.assertFalse(out['already'], '本次真的领取了')
+        self.assertEqual(out['reward'], 300)
+        self.assertEqual(out['earned_credit'], 300)
+        self.assertEqual(out['claim_status'], 'claimed')
+
+    def test_checkin_reports_captcha_error_without_marking_success(self) -> None:
+        """验证码错是「需要重新验证」，不是「今天没发」，更不能记成已签。"""
+        self._seed(captchaParam='expired')
+
+        async def fake_grant(account, access, **kwargs):
+            return {'ok': True, 'granted': False, 'popups': [], 'toast': None,
+                    'daily_claim': {'enabled': True, 'status': 'claimable',
+                                    'points': 300, 'business_date': ''}}
+
+        async def fake_bills(access, **kwargs):
+            return []
+
+        async def fake_prepare(account, access, **kwargs):
+            return {'claim_token': 'claim-1', 'points': 300}
+
+        async def fake_claim(*args, **kwargs):
+            raise PlatformError('验证失败', status=400,
+                                code='daily_claim_captcha_invalid')
+
+        with mock.patch.object(self.adapter, '_token_for',
+                               new=self._fake_token), \
+                mock.patch.object(client, 'claim_daily_grant',
+                                  new=fake_grant), \
+                mock.patch.object(client, 'bills', new=fake_bills), \
+                mock.patch.object(client, 'daily_claim_prepare',
+                                  new=fake_prepare), \
+                mock.patch.object(client, 'daily_claim', new=fake_claim):
+            out = asyncio.run(self.adapter.checkin('rc_1'))
+        self.assertFalse(out['ok'])
+        self.assertEqual(out['earned_credit'], 0)
+        self.assertIn('验证码', out['message'])
+        self.assertEqual(store.read_account('rc_1')['checkin']['last_result'],
+                         'error')
+
+    def test_checkin_treats_already_claimed_as_today_claimed(self) -> None:
+        """`already_claimed`（1000204）= 今天已领：按账单核对成 `already`，不报错。"""
+        self._seed(captchaParam='captcha-1')
+        day = self._today_or_grace_day()
+
+        async def fake_grant(account, access, **kwargs):
+            return {'ok': True, 'granted': False, 'popups': [], 'toast': None,
+                    'daily_claim': {'enabled': True, 'status': 'claimable',
+                                    'points': 300, 'business_date': day}}
+
+        async def fake_bills(access, **kwargs):
+            return [{'points': 300, 'biz_type': 'daily_grant',
+                     'grant_at': f'{day} 00:00:00',
+                     'created_at': f'{day} 12:39:24'}]
+
+        async def fake_prepare(account, access, **kwargs):
+            return {'claim_token': 'claim-1', 'points': 300}
+
+        async def fake_claim(*args, **kwargs):
+            raise PlatformError('今天已领取', status=409,
+                                code='daily_claim_already_claimed')
+
+        with mock.patch.object(self.adapter, '_token_for',
+                               new=self._fake_token), \
+                mock.patch.object(client, 'claim_daily_grant',
+                                  new=fake_grant), \
+                mock.patch.object(client, 'bills', new=fake_bills), \
+                mock.patch.object(client, 'daily_claim_prepare',
+                                  new=fake_prepare), \
+                mock.patch.object(client, 'daily_claim', new=fake_claim):
+            out = asyncio.run(self.adapter.checkin('rc_1'))
+        self.assertTrue(out['ok'], '今天已领不是失败')
+        self.assertTrue(out['already'])
+        self.assertEqual(out['reward'], 300)
+        self.assertEqual(out['earned_credit'], 300)
+        self.assertEqual(out['claim_status'], 'claimed')
+
+    def test_checkin_keeps_legacy_flow_when_daily_claim_is_disabled(
+            self) -> None:
+        """`enabled=false` 只是没有显式领取入口，不能当成「今天没发」。"""
+        self._seed()
+
+        async def fake_grant(account, access, **kwargs):
+            return {'ok': True, 'granted': False, 'popups': [], 'toast': None,
+                    'daily_claim': {'enabled': False, 'status': '',
+                                    'points': 0, 'business_date': ''}}
+
+        async def fake_bills(access, **kwargs):
+            return []
+
+        async def fake_session(access, **kwargs):
+            return {'trusted_device': {'device_bind_state': 'bound',
+                                       'trusted': True}}
+
+        with mock.patch.object(self.adapter, '_token_for',
+                               new=self._fake_token), \
+                mock.patch.object(client, 'claim_daily_grant',
+                                  new=fake_grant), \
+                mock.patch.object(client, 'bills', new=fake_bills), \
+                mock.patch.object(client, 'session_info',
+                                  new=fake_session), \
+                mock.patch('server.platforms.raccoon.adapter.asyncio.sleep',
+                           new=mock.AsyncMock()):
+            out = asyncio.run(self.adapter.checkin('rc_1'))
+        self.assertFalse(out['ok'])
+        self.assertNotIn('领取', out['message'])
+        self.assertIn('尚未发放', out['message'])
+        self.assertEqual(out['claim_status'], '')
 
     def test_credits_reads_balance_and_caches(self) -> None:
         self._seed()

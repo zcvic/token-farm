@@ -22,7 +22,7 @@
 #   · 目标站点 https://xiaohuanxiong.com（网页 / 桌面客户端共用后端）。
 #   · 鉴权头 `Authorization: Bearer <access_token>`；网页 access 是 JWT，约 3 小时；
 #     refresh 也是 JWT，约 30 天。
-#   · 安装版桌面客户端（1.2.x）`auth.json` 里的 access token 实测 **30 天** 且
+#   · 安装版桌面客户端（1.2.x / 1.3.x）`auth.json` 里的 access token 实测 **30 天** 且
 #     **没有 refresh token**：按「仅 access」账号使用，到期后重新导入。
 #   · 常用头：Content-Type、Accept、User-Agent（Chrome 131 Windows）、X-Org-Code
 #     （个人版空串）、X-Raccoon-Language: zh。桌面端接口（每日积分触发）另要
@@ -30,7 +30,7 @@
 #     **聊天也带设备头族**：设备绑定成功后上游按设备认会话，聊天不声明自己属于
 #     那台设备，就成了「已绑定设备 + 一个不带设备标识的陌生会话在调模型」——正是
 #     200108 / 200109 要抓的形态。聊天改用与桌面领取接口同一套 `X-Client-*`
-#     （`desktop-windows` / `v1.2.7` / `device_id_for(account)`）并补
+#     （`desktop-windows` / `v1.3.0` / `device_id_for(account)`）并补
 #     `Accept-Language`；本仓 UA 是 Chrome/131，正好是 Electron 桌面端的真实形状，
 #     不与平台头冲突。
 #     → constants、client._headers(desktop=True) / _chat_headers
@@ -151,7 +151,8 @@
 #     （登录奖励 / 新人礼包）没有 expire_at，不过期。`daily_points` 与发放总额的差值
 #     就是已消耗部分，按最早到期先扣（FIFO）后得到每个到期时刻真正还能花的金额。
 #     → client.expire_packs、adapter.credits 的 expires / next_expire_at
-#   · 每日积分入口（安装版 1.2.x）：**两个入口都要打，不是新旧替代关系**。
+#   · 每日积分入口（安装版 1.2.x 起，1.3.0 另加显式领取）：
+#     **登录发放的两个入口都要打，不是新旧替代关系**。
 #       POST /api/web/desktop/v1/login/points/grant
 #     响应 data.{granted,popup}。真机（2026-12-07 个人版 1.2.7）单独调它恒为
 #     {"granted":false,"popup":null}，**不发放**；紧接着
@@ -208,21 +209,73 @@
 #       GET /api/web/office/v3/setting_info →
 #       data.daily_point_claim={enabled:false,status:"claimed",points:0,
 #       business_date_timestamp:1796140800000}（=2026-12-02 00:00:00+08:00）、
-#       data.point_grant_popups=[]。客户端只把
+#       data.point_grant_popups=[]。
+#       该字段只描述「办公侧显式领取」：客户端仅把
 #       `enabled===true && status==="claimable"` 当作「可领」，`claimed` 表示当天
-#       已领；个人版 `enabled=false`，该字段是办公侧每日领取入口，**不等于**桌面端
+#       已领；`enabled=false` 是「这个账号没有显式领取入口」，**不等于**桌面端
 #       登录发放，不能单独当作「今天已到账」的权威信号。
 #       GET /api/web/points/v1/tasks → new_user_task_states:
 #       register_pack=completed、desktop_login=completed、mobile_login=unfinished。
-#       POST /api/web/points/v2/daily-claim/prepare → HTTP 404
-#       `404 page not found`（仅企业/网页侧，桌面端不接）。
-#   · 客户端 1.2.7 的领取调用（asar 实证）：`fetchWithAuth` POST 上述 grant，
-#     头只带 `X-Client-Platform`（按 UA 归一 desktop-windows）、
-#     `X-Client-Version=v<clientInfo.version>`（即 v1.2.7），有 orgCode 才带
-#     `X-Org-Code`；**不带请求体**。仅当 `data.granted` 为真才弹 popup 并刷新积分。
+#   · 真机样本（2026-12-10，安装版 1.3.0，个人版）每日领取：
+#       setting_info.data.daily_point_claim={enabled:true,status:"claimed",
+#       points:300,business_date_timestamp:1796832000000}（=2026-12-10 00:00+08）、
+#       point_grant_popups=[]。当天 bills 已有一条 biz_type=daily_grant、points=300、
+#       created_at=12:39:24、grant_at=当天 00:00、expire_at=+6d 23:59:59。
+#       此时 POST /api/web/desktop/v1/login/points/grant 仍回 granted=false。
+#       → 「已领」与「本次没发」必须靠 daily_point_claim.status 区分。
+#   · 1.3.0 显式领取链路（真机 2026-12-10 实测；此前 ref 记的 404 已过时）：
+#       POST /api/web/points/v2/daily-claim/prepare   body {}
+#         → {claim_token:"97be…", business_date:"2026-12-10", points:300,
+#            registered_at:"2026-12-10T12:47:35+08:00"}
+#       POST /api/web/points/v2/daily-claim
+#         body {claim_token, captcha_param}
+#         → 成功 {status:"claimed", granted_points, available_points, expire_at}
+#       验证码是**阿里云验证码 2.0 的 popup 滑块**（SceneId=1pkmy0x3、
+#       prefix=hk1r5l，客户端 asar 里写死），只能由前端完成验证后产出，无头环境
+#       拿不到。空 / 错误 captcha_param 实测：
+#         captcha_param=""      → HTTP 400 code=100000 request_body_error
+#         captcha_param="x"*32  → HTTP 400 code=1000201 captcha_invalid
+#         缺 captcha_param 键    → HTTP 503 code=1000208 claim_busy
+#       业务错误码（客户端 account.dailyClaim.errors 同一套）：
+#         1000201 captcha_invalid      验证码错 → 重新验证
+#         1000202 captcha_unavailable  验证码服务不可用
+#         1000203 / 1000207 expired    claim_token 过期 → 重新 prepare
+#         1000204 already_claimed      今天已领 → 当成成功
+#         1000205 processing           处理中 → 稍后查状态
+#         1000206 failed               领取失败
+#         1000208 claim_busy           系统繁忙 → 稍后重试
+#       → client.daily_claim_state / daily_claim_prepare / daily_claim
+#   · 签到口径（adapter.checkin，1.3.0）：
+#       ① 先 grant + setting_info（老链路照旧），拿到 daily_point_claim；
+#       ② `enabled && claimable` 且账单今天没有发放时，只有在账号上显式保存了
+#          `captchaParam`（人工逃生口）才 prepare → claim；否则**不空打**上游
+#          （会 503），直接报「需要在客户端领取并完成验证码」；
+#       ③ `claimed` + 账单有今天的 daily_grant = 今天已签（earned 只记一次）；
+#       ④ `enabled=false` 完全走老口径（popups / bills），不能被当成「今天没发」。
+#       结果里多带 `claim_status`，并落盘到账号 `checkin.claim_status`。
+#     → 回归：test_setting_info_parses_daily_point_claim_state、
+#       test_daily_claim_maps_business_codes、
+#       test_daily_claim_rejects_missing_captcha_locally、
+#       test_checkin_reports_client_claim_when_daily_claim_is_claimable、
+#       test_checkin_accepts_claimed_daily_points_from_bills、
+#       test_checkin_reports_claimed_but_missing_bill、
+#       test_checkin_normalizes_claimable_when_points_already_landed、
+#       test_checkin_claims_when_captcha_param_is_available、
+#       test_checkin_reports_captcha_error_without_marking_success、
+#       test_checkin_treats_already_claimed_as_today_claimed、
+#       test_checkin_keeps_legacy_flow_when_daily_claim_is_disabled。
+#   · 客户端 1.3.0 的领取调用（asar 实证）：
+#       ① 登录发放：`fetchWithAuth` POST /api/web/desktop/v1/login/points/grant，
+#          头只带 X-Client-Platform（按 UA 归一 desktop-windows）、
+#          X-Client-Version=v<clientInfo.version>（1.3.0 即 v1.3.0）、有 orgCode
+#          才带 X-Org-Code；**不带请求体**。仅当 data.granted 为真才弹 popup。
+#       ② 显式领取：daily_point_claim 为 enabled && claimable 时用户点「领取」→
+#          初始化阿里云滑块 → 验证通过拿 captcha_param → prepare → claim；
+#          客户端只在 status==="claimed" 且 granted_points / available_points 都是
+#          数字时认账，否则按「结果未确认」重试（52462 chunk 的状态机）。
 
 # 账号导入
-#   · 桌面客户端登录态（安装版 1.2.x）：
+#   · 桌面客户端登录态（安装版 1.2.x / 1.3.x）：
 #       %USERPROFILE%\.office-raccoon\agent\config\auth.json
 #     旧版 / 独立运行时：
 #       %USERPROFILE%\.box-agent\config\auth.json
@@ -244,7 +297,7 @@
 #   · 绑定端点 POST /api/web/auth/v1/devices_current_bind（**复数 + 下划线**；猜的
 #     /device*、/bind* 路径一律 404）。body：
 #       {client_device_id_source:"unknown", client_device_id:<uuid>,
-#        client_platform:"desktop-windows", client_version:"v1.2.7",
+#        client_platform:"desktop-windows", client_version:"v1.3.0",
 #        device_name:"…", os:"windows", os_version:"10.0.19045",
 #        application:"desktop", push_permission:"unknown"}
 #     **服务端生成 device_id**；客户端只提供稳定的 `client_device_id`。绑定是幂等
@@ -274,15 +327,17 @@
 
 # 客户端指纹
 #   · host_client_info: name=@raccoon/office-desktop、
-#     platform=desktop-windows-x64、version=v1.2.7、channel=official；
-#     clientInfo.version=1.2.7（2026-12-02 本机安装版实测 ProductVersion 1.2.7.0）。
+#     platform=desktop-windows-x64、version=v1.3.0、channel=official；
+#     clientInfo.version=1.3.0（2026-12-10 本机安装版实测：asar package.json
+#     1.3.0，内置 box-agent-runtime 1.0.7；旧记录为 1.2.7）。
 #   · 领取接口按 UA 归一 `X-Client-Platform=desktop-windows`，版本头
-#     `X-Client-Version=v1.2.7`；普通对话同样带这一套（见「上游与鉴权」）。
+#     `X-Client-Version=v1.3.0`；普通对话同样带这一套（见「上游与鉴权」）。
+#     版本头只是声明，上游不按它做严格校验（1.2.7 / 1.3.0 都可通）。
 #     → constants.CLIENT_PLATFORM / CLIENT_VERSION
 #   · 第三方实现 pi-provider-xhx 的 `identityHeaders()` 还在每个请求上带
 #     `x-client-name: @raccoon/office-desktop`、`x-client-channel: official`，并把
 #     `x-client-platform` 写成 `desktop-windows-x64`；它抄的是 1.1.0 包的常量。
-#     本仓以 1.2.7 真机领取请求为准：只带 Platform=desktop-windows、Version=v1.2.7
+#     本仓以真机领取请求为准：只带 Platform=desktop-windows、Version=v1.3.0
 #     （+ Device-ID / Org-Code），**不凭空补 name / channel**，也不把 Platform 改成
 #     x64 形态——头集混搭比少两个头更像伪造。
 

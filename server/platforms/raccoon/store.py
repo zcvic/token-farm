@@ -496,6 +496,10 @@ def public_account(account: dict) -> dict:
             'reward': checkin.get('reward'),
             'checked_day': str(checkin.get('checked_day') or ''),
             'bills_scanned': int(checkin.get('bills_scanned') or 0),
+            # 1.3.0 显式领取状态：`claimable` = 今天还没领（要客户端过验证码），
+            # `claimed` = 今天已领，空串 = 账号没有这个入口。
+            'claim_status': str(checkin.get('claim_status') or ''),
+            'claim_points': int(checkin.get('claim_points') or 0),
         },
         'balance': {
             'state': str(balance.get('state') or ''),

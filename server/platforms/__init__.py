@@ -42,8 +42,9 @@
     模型名以 `raccoon/` 为前缀。凭证是 JWT（网页版 access + **一次性
     refresh**；安装版客户端只有约 30 天的 access，按「仅 access」账号用），
     对话是 OpenAI Chat Completions；目录在线拉取，签到走桌面端领取接口
-    `desktop/v1/login/points/grant`（老版本退回 `setting_info`）后按积分账单
-    核对，到期明细按发放账单 FIFO 折算。
+    `desktop/v1/login/points/grant` + `setting_info` 懒发放（1.3.0 还有需要
+    客户端验证码的 `points/v2/daily-claim` 显式领取）后按积分账单核对，
+    到期明细按发放账单 FIFO 折算。
   · 华为云 CodeArts 码道（codearts）—— 原生实现（snap-access.cn-north-4），
     单区域平台，模型名以 `codearts/` 为前缀。凭证是 STS 临时 AK/SK +
     `security_token`（每个请求做 `SDK-HMAC-SHA256` 签名），`refresh_token`
