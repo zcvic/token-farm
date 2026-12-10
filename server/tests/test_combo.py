@@ -521,6 +521,75 @@ class ComboChatTest(unittest.TestCase):
                          '前两个都故障时，健康的第三个成员仍应被尝试')
         self.assertEqual(p3.calls, ['m3'])
 
+    def test_local_failures_do_not_consume_attempt_budget(self) -> None:
+        """没账号 / 并发满的成员不占上游尝试预算。
+
+        现场：一个组合按权重挂了 minimax（没导入账号）、dumate（被限流）、
+        raccoon（没导入账号）与 trae（健康）。前三个在本地就失败、根本没出网，
+        但旧逻辑把「尝试 3 个成员」按**成员个数**算，于是 trae 永远轮不到，
+        整个组合一直回「全部失败：没有可用的 MiniMax 账号…」——而它明明还有
+        一个健康成员。本地失败不花积分，跳过它的代价是零，不该挤掉别人的额度。
+        """
+        p1 = _FakeAdapter(PlatformError('没有可用的 MiniMax Code 账号（cn 站点）',
+                                        status=503, code='no_account'))
+        p2 = _FakeAdapter(PlatformError('user_rate_limit_exceeded. 用户级限流',
+                                        status=429, code='rate_limited',
+                                        retry_after=233))
+        p3 = _FakeAdapter(PlatformError('没有可用的小浣熊账号', status=503,
+                                        code='no_account'))
+        p4 = _FakeAdapter(PlatformChat(payload={'ok': True}))
+        raw = [_combo(members=[_member('p1', 'm1', 3), _member('p2', 'm2', 2),
+                               _member('p3', 'm3', 1), _member('p4', 'm4', 1)])]
+        outcome = self._run({'p1': p1, 'p2': p2, 'p3': p3, 'p4': p4}, raw=raw)
+        self.assertEqual(outcome.model, 'p4/m4',
+                         '本地失败的成员不该挤掉后面健康成员的上游预算')
+        self.assertEqual(p4.calls, ['m4'])
+
+    def test_upstream_failures_still_capped_at_max_attempts(self) -> None:
+        """真正出网的失败仍然只试 MAX_ATTEMPTS 次：本地失败豁免不能变成无限重试。"""
+        fakes = {f'p{i}': _FakeAdapter(PlatformError('挂了', status=503,
+                                                     code='platform_error'))
+                 for i in range(1, 6)}
+        raw = [_combo(members=[_member(f'p{i}', f'm{i}') for i in range(1, 6)])]
+        with self.assertRaises(PlatformError):
+            self._run(fakes, raw=raw)
+        self.assertEqual(sum(len(f.calls) for f in fakes.values()),
+                         combo_module.MAX_ATTEMPTS,
+                         '每个出网的失败都占预算，总尝试次数仍受上限约束')
+
+    def test_local_only_failures_carry_no_retry_after(self) -> None:
+        """全是「没账号」时不该带 Retry-After：等 15 秒回来还是同一个错。"""
+        p1 = _FakeAdapter(PlatformError('没有可用的 MiniMax Code 账号（cn 站点）',
+                                        status=503, code='no_account'))
+        p2 = _FakeAdapter(PlatformError('没有可用的小浣熊账号', status=503,
+                                        code='no_account'))
+        with self.assertRaises(PlatformError) as ctx:
+            self._run({'p1': p1, 'p2': p2})
+        self.assertIsNone(ctx.exception.retry_after,
+                          '本地失败不是「稍等就好」，不该给出等待提示')
+
+    def test_mixed_failure_keeps_upstream_retry_after(self) -> None:
+        """有出网成员失败时，Retry-After 取自它，而不是没账号成员的 15 秒。"""
+        p1 = _FakeAdapter(PlatformError('没有可用的小浣熊账号', status=503,
+                                        code='no_account'))
+        p2 = _FakeAdapter(PlatformError('限流', status=429, code='rate_limited',
+                                        retry_after=233))
+        with self.assertRaises(PlatformError) as ctx:
+            self._run({'p1': p1, 'p2': p2})
+        self.assertGreater(ctx.exception.retry_after, 200,
+                           '应按真正需要等待的成员给 Retry-After')
+
+    def test_account_busy_keeps_retry_after(self) -> None:
+        """并发已满是「等一下就空出来」，与没账号不同：仍该给等待提示。"""
+        p1 = _FakeAdapter(PlatformError('账号并发已满', status=429,
+                                        code='account_busy'))
+        p2 = _FakeAdapter(PlatformError('账号并发已满', status=429,
+                                        code='account_busy'))
+        with self.assertRaises(PlatformError) as ctx:
+            self._run({'p1': p1, 'p2': p2})
+        self.assertIsNotNone(ctx.exception.retry_after,
+                             '并发腾出来后重试是对的，不该吞掉等待提示')
+
     def test_cooldown_skips_failing_member_for_other_sessions(self) -> None:
         p1 = _FakeAdapter(PlatformError('挂了', status=503, code='platform_error'))
         p2 = _FakeAdapter(*[PlatformChat(payload={'ok': True}) for _ in range(3)])

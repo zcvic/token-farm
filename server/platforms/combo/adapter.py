@@ -16,9 +16,12 @@
 
 ## 失败切换
 
-一次请求最多尝试 3 个成员（含首选）。组合的意义是分摊积分，不是无限重试：
+一次请求最多**真正打到上游 3 次**（含首选）。组合的意义是分摊积分，不是无限重试：
 持续 5xx 时把每个成员都试一遍会让一次用户请求变成 N 次上游调用，既慢又可能
-把成员平台一起打挂。不可切换的错误（请求本身有问题，如参数非法 / 上下文超长）
+把成员平台一起打挂。**本地失败（没账号 / 并发已满）不占这 3 次预算**——它们没有
+出网、不花积分，跳过它们的代价是零；否则「前几个成员都没配账号、后面一个健康」的
+组合会永远回「全部失败」。
+不可切换的错误（请求本身有问题，如参数非法 / 上下文超长）
 原样抛出——换一个平台同样会失败，只会把真实原因换成一句笼统的「全部失败」。
 
 失败过的成员会进入**短冷却**：冷却期内选路直接跳过它，不再每轮先撞一次。
@@ -100,8 +103,25 @@ _SWITCHABLE_CODES = frozenset({
 # 402 不在里面：额度会恢复，只是不该在 15 秒后再撞一次（见 `_cool`）。
 _PERMANENT_STATUS = frozenset({401, 403, 404})
 
-# 一次请求最多尝试几个成员（含首选）。
+# 一次请求最多**真正打到上游**几次（含首选）。
+#
+# 只有「发出了上游请求」的失败才占这个预算。成员在本地就失败的（没有可用账号、
+# 并发已满）不占：它们没有出网、不花积分，跳过它们的代价是零。把这类失败也
+# 算进预算会让「前几个成员都没配账号、后面有一个健康」的组合永远回「全部失败」
+# ——最典型的就是 minimax / raccoon 没导入账号、dumate 被限流，而 trae 好好的，
+# 却因为排在前 3 之外从没被试过。
 MAX_ATTEMPTS = 3
+
+# 在**本地**就失败、没有打到上游的错误码：只冷却，不占上面的尝试预算。
+#   · no_account    —— 账号池里没有可用账号（要用户去导入，等不来）；
+#   · account_busy  —— 单账号并发已满（换一个成员立刻就可能空出来）。
+# 它们都没有出网、不花积分，跳过它们的代价是零。
+_FREE_CODES = frozenset({'no_account', 'account_busy'})
+
+# 上面这些里**等一会儿也没用**的：只有用户去导入账号才能恢复。它们的冷却很短，
+# 但绝不能当成「稍后重试就好」回给客户端——那样客户端会每 15 秒空转一次。
+# `account_busy` 不在此列：并发腾出来后重试是对的，它的 Retry-After 有指导意义。
+_NO_RETRY_CODES = frozenset({'no_account'})
 
 # 成员冷却（秒）：连续失败按 2 的幂退避，封顶 10 分钟。
 _COOLDOWN_START = 15.0        # 5xx / 超时 / 网络类
@@ -399,7 +419,7 @@ class ComboAdapter(PlatformAdapter):
             if chosen is not None:
                 for candidate in candidates:
                     self._bind(combo_name, candidate, chosen)
-        attempts = ([chosen] + rest if chosen else rest)[:MAX_ATTEMPTS]
+        attempts = ([chosen] + rest if chosen else rest)
         # 一行说清「这次为什么落到这里」：命中粘性 / 粘性成员在冷却 / 新会话加权。
         # 排障时最常见的两个问题——「流量为什么全在同一个成员」与「某个成员为什么
         # 一直没被选中」——都只能靠这一行回答（后者看 cooling 列表）。
@@ -417,10 +437,20 @@ class ComboAdapter(PlatformAdapter):
 
         failures: list[str] = []
         errors: list[PlatformError] = []
+        # 真正打到上游的次数。只有它受 `MAX_ATTEMPTS` 约束：本地失败（没账号 /
+        # 并发已满）不出网、不花积分，跳过它们不该挤掉后面健康成员的额度。
+        upstream_tries = 0
+        # 本次「本地失败」的成员键：它们的冷却不该被当成 Retry-After 的依据
+        # ——没有账号要用户去导入，等 15 秒回来还是同一个错。
+        no_retry_failed: set[str] = set()
         # 指标里的入口名用对外的完整写法（`combo/fast`），与日志 `model` 列一致，
         # 排查时可以直接对照；`model` 本身是去掉前缀的裸名。
         route_label = f'{self.model_prefix}{combo_name}'
         for member in attempts:
+            if upstream_tries >= MAX_ATTEMPTS:
+                # 上游预算用完了：剩下的成员即便健康也不再试（避免一次用户
+                # 请求变成 N 次上游调用）。
+                break
             key = f'{member["platform"]}/{member["model"]}'
             adapter = get_platform(member['platform'])
             if adapter is None:
@@ -476,6 +506,9 @@ class ComboAdapter(PlatformAdapter):
             # 对象在生成器里还被引用着）。
             member_body = self.chat_body(member['model'], body)
             outcome: PlatformChat | None = None
+            # 先记一次上游尝试；本地失败（没账号 / 并发满）在下面回滚——它没有
+            # 出网，不该占用额度。
+            upstream_tries += 1
             try:
                 # `ctx` 原样透传：WorkBuddy 成员要靠它拿到调用方的密钥与来源 IP
                 # （分组绑定 / 粘性会话都在这两条上）。真实平台忽略这个参数。
@@ -513,6 +546,12 @@ class ComboAdapter(PlatformAdapter):
             # ── 成员失败：可切换的记冷却并继续，请求级错误原样交出 ──
             failures.append(f'{key}: {failure.message}')
             errors.append(failure)
+            member_key = combo_svc.member_key(member)
+            if failure.code in _FREE_CODES:
+                # 本地失败：没有出网，不占上游尝试预算（见 `_FREE_CODES`）。
+                upstream_tries -= 1
+            if failure.code in _NO_RETRY_CODES:
+                no_retry_failed.add(f'{combo_name}\x00{member_key}')
             metrics.note_route(combo=route_label, member=key, ok=False)
             if not _switchable(failure):
                 if outcome is not None:
@@ -529,7 +568,6 @@ class ComboAdapter(PlatformAdapter):
                 # 防御：错误结果理论上不带流；真带了也不能留着占上游连接。
                 await outcome.aclose()
             streak = self._cool(combo_name, member, failure)
-            member_key = combo_svc.member_key(member)
             bound_now = any(
                 self._affinity.peek(self._binding(combo_name, candidate))
                 == member_key
@@ -562,11 +600,15 @@ class ComboAdapter(PlatformAdapter):
         retry_after = None
         if status in (402, 429, 503):
             # 取该组合里**最早**结束的冷却作为等待提示：它是最可能先恢复的成员。
+            # 但**跳过本次「没账号」的成员**：它们要用户去导入，等 15 秒回来
+            # 还是同一个错——回一个短 Retry-After 只会让客户端空转重试。没有可等
+            # 的外部成员时不带 Retry-After，让客户端按自己的退避策略走。
             # 用 `list(...)` 取快照再筛，避免与其它协程改写冷却表时迭代出错。
             waits = [int(until - time.monotonic())
-                     for (name, _member), (until, _streak)
+                     for (name, member_key), (until, _streak)
                      in list(self._cooldowns.items())
-                     if name == combo_name]
+                     if name == combo_name
+                     and f'{name}\x00{member_key}' not in no_retry_failed]
             waits = [w for w in waits if w > 0]
             if waits:
                 retry_after = min(waits)
