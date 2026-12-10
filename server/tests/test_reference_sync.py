@@ -123,6 +123,20 @@ class ReferenceStateTest(unittest.TestCase):
         # 混合改动里只要有一个文件在 watch 内，就必须人看
         self.assertEqual(mod.classify(['README.md', 'packages/kilo-gateway/x.ts'], src), 'review')
 
+    def test_monorepo_sources_are_not_duplicates(self) -> None:
+        """同一个 monorepo 里的多个包各登记一个来源是正常的。
+
+        inkstone / bailu / mobook / tabbit / astudio / meoo 都指向
+        magpie-community/plugins，只靠 watch 区分；把「同仓库」判成重复会让
+        `refs_status check` 永远失败，真实问题反而被淹没。
+        """
+        repo = 'https://github.com/magpie-community/plugins'
+        mod = _load_status_module()
+        a = {'repo': repo, 'branch': 'main', 'watch': ['packages/a/**']}
+        b = {'repo': repo, 'branch': 'main', 'watch': ['packages/b/**']}
+        self.assertNotEqual(mod.dedupe_key(a), mod.dedupe_key(b))
+        self.assertEqual(mod.dedupe_key(a), mod.dedupe_key(dict(a)))
+
 
 if __name__ == '__main__':
     unittest.main()

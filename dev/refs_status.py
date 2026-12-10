@@ -97,6 +97,17 @@ def normalize_url(url: str) -> str:
     return url
 
 
+def dedupe_key(src: dict) -> str:
+    """登记唯一性键：仓库 + 分支 + watch。
+
+    同一个 monorepo 里的多个包各是一个来源（inkstone / bailu / mobook / tabbit /
+    astudio / meoo 都在 magpie-community/plugins），只靠 watch 区分；只按仓库判重
+    会把这种正常布局当成错误。
+    """
+    return (normalize_url(src['repo']) + '#' + src.get('branch', '')
+            + '#' + '|'.join(sorted(src.get('watch') or [])))
+
+
 def remote_for(name: str, src: dict) -> str | None:
     """找已有远端（按 URL 匹配），没有就补一个。"""
     url = normalize_url(src['repo'])
@@ -355,9 +366,11 @@ def check() -> int:
                     errors.append(f'{name}: anchor 不是 checked 的祖先（可能被重写历史）')
         if src.get('fetch') is False and not src.get('note'):
             errors.append(f'{name}: fetch=false 需要在 note 里写明原因')
-        key = normalize_url(src['repo']) + '#' + src.get('branch', '')
+        # 同一个 monorepo 里的多个包各是一个来源（inkstone / bailu / astudio …），
+        # 因此「同仓库」本身不是错误；只有仓库、分支、watch 全一样才是重复登记。
+        key = dedupe_key(src)
         if key in seen:
-            errors.append(f'{name}: 与 {seen[key]} 指向同一个仓库/分支')
+            errors.append(f'{name}: 与 {seen[key]} 是同一个来源（仓库 / 分支 / watch 全同）')
         seen[key] = name
         if not (ROOT / src['ref']).is_file():
             errors.append(f'{name}: ref 文件不存在 {src["ref"]}')
