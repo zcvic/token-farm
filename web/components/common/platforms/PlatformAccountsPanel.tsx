@@ -172,9 +172,85 @@ const IMPORT_DESC_SUFFIX: Record<string, string> = {
   tabbit: 'Tabbit',
   astudio: 'AStudio',
   meoo: 'Meoo',
+  runable: 'Runable',
+  qoder: 'Qoder',
+  kilo: 'Kilo',
+  cline: 'Cline',
+  minimax: 'Minimax',
 };
 
 const IMPORT_PLACEHOLDER_SUFFIX = IMPORT_DESC_SUFFIX;
+
+/**
+ * 分项导入表单的字段 → 文案键。
+ *
+ * `key` 是主凭据（AStudio 的模型 Bearer、白鹿 / 墨宝的 API Key、Meoo 的
+ * 个人 AK），`project_ak` / `cookie` 是可选第二凭据。后端通过
+ * `import_fields` 下发要显示哪些，前端只负责按顺序画框。
+ */
+const IMPORT_FIELD_I18N: Record<string, {label: string; placeholder: string}> = {
+  key: {
+    label: 'platforms.importFieldKey',
+    placeholder: 'platforms.importFieldKeyPlaceholder',
+  },
+  project_ak: {
+    label: 'platforms.importFieldProjectAk',
+    placeholder: 'platforms.importFieldProjectAkPlaceholder',
+  },
+  cookie: {
+    label: 'platforms.importFieldCookie',
+    placeholder: 'platforms.importFieldCookiePlaceholder',
+  },
+};
+
+/**
+ * 个别平台的字段叫法与通用叫法不同时的覆盖表。
+ *
+ * 通用 `key` 写「模型凭据 / API Key」、`cookie` 写「网页 Cookie」，对大多数
+ * 平台够用；但 Meoo 的 `key` 是「个人 AK」、Discovery 的 `cookie` 实际是
+ * 「控制台 Token」（整段 Cookie 也行），照通用叫法会让人以为填错了地方。
+ * 只覆盖真正会误导的字段，其余仍走通用文案。
+ */
+const IMPORT_FIELD_OVERRIDE: Record<
+  string, Record<string, {label: string; placeholder: string}>
+> = {
+  meoo: {
+    key: {
+      label: 'platforms.importFieldMeooKey',
+      placeholder: 'platforms.importFieldMeooKeyPlaceholder',
+    },
+  },
+  discovery: {
+    cookie: {
+      label: 'platforms.importFieldDiscoveryCookie',
+      placeholder: 'platforms.importFieldDiscoveryCookiePlaceholder',
+    },
+  },
+};
+
+/**
+ * 「这个平台要填什么」的平台专属说明：平台 → i18n 键后缀。
+ *
+ * 与 `importDesc`（怎么拿到凭据）分开：这段说的是**哪段凭据管什么**
+ * ——对话要哪个、签到 / 查积分要哪个、哪些可以只填一个。导入弹窗在表单
+ * 与 JSON 两种模式下都显示它。
+ */
+const IMPORT_NEEDS_SUFFIX: Record<string, string> = {
+  trae: 'Trae',
+  qoder: 'Qoder',
+  raccoon: 'Raccoon',
+  kilo: 'Kilo',
+  cline: 'Cline',
+  minimax: 'Minimax',
+  codearts: 'Codearts',
+  autoclaw: 'Autoclaw',
+  accio: 'Accio',
+  discovery: 'Discovery',
+  bailu: 'Bailu',
+  mobook: 'MoBook',
+  astudio: 'AStudio',
+  meoo: 'Meoo',
+};
 
 /** 空账号态说明的平台 → i18n 键后缀（`platforms.noAccountsDesc<suffix>`）。 */
 const NO_ACCOUNTS_SUFFIX: Record<string, string> = {
@@ -190,6 +266,7 @@ const NO_ACCOUNTS_SUFFIX: Record<string, string> = {
   tabbit: 'Tabbit',
   astudio: 'AStudio',
   meoo: 'Meoo',
+  runable: 'Runable',
 };
 
 /** 积分来源说明的平台 → i18n 键后缀（`platforms.creditsHint<suffix>`）。 */
@@ -240,6 +317,18 @@ export function PlatformAccountsPanel({
     [accountsState.values.accounts],
   );
 
+  // ── 手工导入弹窗状态 ──────────────────────────────────
+  //
+  // 放在能力位之前：`useImportForm` / `importReady` 由能力位与本组状态一起
+  // 推导，提前声明可避免引用「后面才初始化」的块级变量。
+  const [importOpen, setImportOpen] = useState(false);
+  const [importText, setImportText] = useState('');
+  /** 分项导入表单：字段别名 → 用户输入（`key` / `project_ak` / `cookie`）。 */
+  const [importDraft, setImportDraft] = useState<Record<string, string>>({});
+  /** 分项表单平台是否切到「整段 JSON / 批量」文本域。 */
+  const [importJsonMode, setImportJsonMode] = useState(false);
+  const [importBusy, setImportBusy] = useState(false);
+
   /**
    * 版本过滤（Trae 这类分国内版 / 国际版的平台）。
    *
@@ -265,6 +354,42 @@ export function PlatformAccountsPanel({
    * 上面的 `supportsCookieImport` 分支。
    */
   const supportsKeyImport = !!info?.supports_key_import;
+  /**
+   * 双凭据平台的「分项导入」字段（由后端能力位下发）。
+   *
+   * 只有声明了两种以上**彼此独立**的凭据才分框；Tabbit 这种 token 与
+   * Cookie 同一个值的平台不会声明，仍走单个文本域。旧后端没有该字段时
+   * 退回文本域，避免把表单渲染成空白。
+   */
+  const importFields = info?.import_fields ?? [];
+  const structuredImport = importFields.length > 1;
+  const useImportForm = structuredImport && !importJsonMode;
+  const importReady = useImportForm
+    ? importFields.some((field) => (importDraft[field] || '').trim())
+    : !!importText.trim();
+
+  /**
+   * 导入弹窗的「打开官网」链接。
+   *
+   * 由后端能力位下发，分版本平台按当前版本选国际版地址（Trae / Qoder /
+   * MiniMax / AutoClaw / Accio）。旧后端没有该字段时不显示按钮。
+   */
+  const homepage = platformRealmOf(realm) === 'intl'
+    ? (info?.homepage_intl || info?.homepage || '')
+    : (info?.homepage || '');
+  /** 平台专属「要填什么」说明；没有就退回通用提示。 */
+  const importNeedsKey = IMPORT_NEEDS_SUFFIX[platform]
+    ? `platforms.importNeeds${IMPORT_NEEDS_SUFFIX[platform]}`
+    : '';
+
+  /** 打开手工导入：分项表单平台重置为表单模式，文本域平台清空内容。 */
+  function openImport() {
+    setImportText('');
+    setImportDraft({});
+    setImportJsonMode(false);
+    setImportOpen(true);
+  }
+
   const realmScope = platformRealmOf(realm);
   const scopedAccounts = useMemo(
     () => (realmAware ? filterByPlatformRealm(accounts, realm) : accounts),
@@ -484,10 +609,6 @@ export function PlatformAccountsPanel({
   useEffect(() => { setPage(1); }, [realm, platform]);
 
   // ── 弹窗状态 ──────────────────────────────────────────
-  const [importOpen, setImportOpen] = useState(false);
-  const [importText, setImportText] = useState('');
-  const [importBusy, setImportBusy] = useState(false);
-
   const [usageFor, setUsageFor] = useState<PlatformAccount | null>(null);
   const [usage, setUsage] = useState<PlatformUsage | null>(null);
   const [usageLoading, setUsageLoading] = useState(false);
@@ -780,49 +901,64 @@ export function PlatformAccountsPanel({
 
   async function submitImport() {
     if (importBusy) return;
-    const raw = importText.trim();
-    if (!raw) {
-      notify.err(t('platforms.importEmpty'));
-      return;
-    }
     let body: unknown;
-    // 以 `{` / `[` 开头却解析失败 = JSON 写坏了，不能当成 token 存进去。
-    const looksLikeJson = raw.startsWith('{') || raw.startsWith('[');
-    try {
-      body = JSON.parse(raw);
-    } catch {
-      // 凭证是整段网页 Cookie 的平台（豆包 / DuMate / 灵犀）：要求用户先包成
-      // JSON 太反人类，直接把整段 Cookie 按 `{cookie: "..."}` 提交（后端认
-      // 这个形状）。能力位来自后端，新增同类平台不用改这里。
-      if (supportsCookieImport && raw.includes('=')) {
-        body = {cookie: raw};
-      } else if (platform === 'discovery' && !looksLikeJson) {
-        // 端砚两种凭据：整段控制台 Cookie（含 `uaa-token=`）按控制台 Token
-        // 提交，其余裸串按 API Key。只拿到裸 uaa-token 值时用 JSON
-        // `{"uaa_token": "..."}`，避免和 API Key 混淆。
-        body = /uaa[-_]?token/i.test(raw) || raw.includes(';')
-          ? {cookie: raw}
-          : {api_key: raw};
-      } else if ((platform === 'raccoon' || platform === 'autoclaw'
-                  || platform === 'accio' || platform === 'runable')
-                 && !looksLikeJson) {
-        // 小浣熊 / AutoClaw / Accio / Runable 的凭证都是单段 opaque token：
-        // 裸 token / `Bearer ...` / 整段 Cookie 都按 access token 提交，后端会
-        // 自己清洗（refresh token 只支持 JSON 字段，因为两段裸 token 无法
-        // 无歧义分开）。
-        body = {access_token: raw};
-      } else if (supportsKeyImport && !looksLikeJson) {
-        // 单段裸凭据（API Key / Bearer token）的平台：按 `{key}` 提交，后端各
-        // 平台都把 `key` 当主凭据别名。整段 Cookie 已在上面的分支按 Cookie 处理。
-        body = {key: raw};
-      } else {
-        notify.err(t('platforms.importInvalid'));
+    if (useImportForm) {
+      // 分项表单：每段凭据一个框，提交 `{key, project_ak, cookie}`。空框不
+      // 提交，后端再按平台规则校验组合（例如 AStudio 可以只给 Cookie）。
+      const fields: Record<string, string> = {};
+      for (const field of importFields) {
+        const value = (importDraft[field] || '').trim();
+        if (value) fields[field] = value;
+      }
+      if (!Object.keys(fields).length) {
+        notify.err(t('platforms.importFieldEmpty'));
         return;
       }
-    }
-    // 同理：粘贴的是 JSON 字符串（带引号的整行 Cookie）时也包一层。
-    if (supportsCookieImport && typeof body === 'string') {
-      body = {cookie: body};
+      body = fields;
+    } else {
+      const raw = importText.trim();
+      if (!raw) {
+        notify.err(t('platforms.importEmpty'));
+        return;
+      }
+      // 以 `{` / `[` 开头却解析失败 = JSON 写坏了，不能当成 token 存进去。
+      const looksLikeJson = raw.startsWith('{') || raw.startsWith('[');
+      try {
+        body = JSON.parse(raw);
+      } catch {
+        // 凭证是整段网页 Cookie 的平台（豆包 / DuMate / 灵犀）：要求用户先包成
+        // JSON 太反人类，直接把整段 Cookie 按 `{cookie: "..."}` 提交（后端认
+        // 这个形状）。能力位来自后端，新增同类平台不用改这里。
+        if (supportsCookieImport && raw.includes('=')) {
+          body = {cookie: raw};
+        } else if (platform === 'discovery' && !looksLikeJson) {
+          // 端砚两种凭据：整段控制台 Cookie（含 `uaa-token=`）按控制台 Token
+          // 提交，其余裸串按 API Key。只拿到裸 uaa-token 值时用 JSON
+          // `{"uaa_token": "..."}`，避免和 API Key 混淆。
+          body = /uaa[-_]?token/i.test(raw) || raw.includes(';')
+            ? {cookie: raw}
+            : {api_key: raw};
+        } else if ((platform === 'raccoon' || platform === 'autoclaw'
+                    || platform === 'accio')
+                   && !looksLikeJson) {
+          // 小浣熊 / AutoClaw / Accio 的凭证都是单段 opaque token：
+          // 裸 token / `Bearer ...` / 整段 Cookie 都按 access token 提交，后端会
+          // 自己清洗（refresh token 只支持 JSON 字段，因为两段裸 token 无法
+          // 无歧义分开）。
+          body = {access_token: raw};
+        } else if (supportsKeyImport && !looksLikeJson) {
+          // 单段裸凭据（API Key / Bearer token）的平台：按 `{key}` 提交，后端各
+          // 平台都把 `key` 当主凭据别名。整段 Cookie 已在上面的分支按 Cookie 处理。
+          body = {key: raw};
+        } else {
+          notify.err(t('platforms.importInvalid'));
+          return;
+        }
+      }
+      // 同理：粘贴的是 JSON 字符串（带引号的整行 Cookie）时也包一层。
+      if (supportsCookieImport && typeof body === 'string') {
+        body = {cookie: body};
+      }
     }
     setImportBusy(true);
     try {
@@ -1120,14 +1256,21 @@ export function PlatformAccountsPanel({
         size="sm"
         className="rounded-full"
         disabled={busyAny}
-        onClick={() => {
-          setImportText('');
-          setImportOpen(true);
-        }}
+        onClick={openImport}
       >
         <FileJson />
         {t('platforms.importManual')}
       </Button>
+      {/* 官网入口：没有账号时用户多半还没登录过平台，先给一个能点开的
+          登录 / 注册页，比让他自己搜平台名更快。地址由后端下发。 */}
+      {homepage && (
+        <Button variant="ghost" size="sm" className="rounded-full" asChild>
+          <a href={homepage} target="_blank" rel="noreferrer noopener">
+            <ExternalLink />
+            {t('platforms.openHomepage')}
+          </a>
+        </Button>
+      )}
     </div>
   ) : null;
 
@@ -1291,11 +1434,23 @@ export function PlatformAccountsPanel({
             label={label}
             supportsExport={supportsExport}
             onSuccess={reloadAll}
-            onPasteImport={() => {
-              setImportText('');
-              setImportOpen(true);
-            }}
+            onPasteImport={openImport}
           />
+          {/* 官网 / 登录页：换凭据前先让用户能打开平台登录，尤其是
+              只有「手工导入」的平台（豆包 / 灵犀 / Runable 没有扫码登录）。 */}
+          {homepage && (
+            <Button variant="ghost" size="sm" className="rounded-full" asChild>
+              <a
+                href={homepage}
+                target="_blank"
+                rel="noreferrer noopener"
+                title={t('platforms.importOpenHomepage')}
+              >
+                <ExternalLink />
+                {t('platforms.openHomepage')}
+              </a>
+            </Button>
+          )}
           {/* 批量签到会改动每个账号的签到状态，仍只对管理员开放。 */}
           {isAdmin && supportsCheckin && (
             <Button
@@ -2456,24 +2611,115 @@ export function PlatformAccountsPanel({
                 ? `platforms.importDesc${IMPORT_DESC_SUFFIX[platform]}`
                 : 'platforms.importDesc')}
             </DialogDescription>
+            {/* 官网入口：用户不必先自己搜平台名、找登录页，再回来粘凭据。
+                地址由后端 `homepage` 下发，分版本平台按当前版本选。 */}
+            {homepage && (
+              <a
+                href={homepage}
+                target="_blank"
+                rel="noreferrer noopener"
+                className="mt-1 inline-flex w-fit items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-medium text-primary transition-colors hover:bg-accent"
+              >
+                <ExternalLink className="size-3.5" />
+                {t('platforms.importOpenHomepage')}
+              </a>
+            )}
           </DialogHeader>
           <DialogBody className="max-h-[min(640px,calc(100dvh-12rem))]">
             <div className="px-6 pb-2">
-              {/* field-sizing-fixed：Textarea 基类带 field-sizing-content，粘贴整段
-                  Cookie / 批量 JSON 时会按内容一直长高（宽度还会被 ScrollArea 内层
-                  display:table 按最长一行撑开），把 DialogBody 顶出弹窗上限，
-                  底部的保存按钮被 overflow-hidden 裁掉、点不到。固定尺寸后
-                  文本区自己滚动，弹窗高度不再随粘贴内容变化。 */}
-              <Textarea
-                value={importText}
-                onChange={(e) => setImportText(e.target.value)}
-                placeholder={t(IMPORT_PLACEHOLDER_SUFFIX[platform]
-                  ? `platforms.importPlaceholder${IMPORT_PLACEHOLDER_SUFFIX[platform]}`
-                  : 'platforms.importPlaceholder')}
-                className="field-sizing-fixed min-h-40 overflow-auto font-mono text-[11px]"
-                spellCheck={false}
-                autoFocus
-              />
+              {/* 「这个平台要填什么」：哪段凭据管对话、哪段管签到 / 积分、
+                  能不能只填一个。分项表单与 JSON 两种模式都显示。 */}
+              {importNeedsKey && (
+                <p className="mb-3 rounded-lg bg-muted px-3 py-2 text-[11px] leading-5 text-muted-foreground">
+                  {t(importNeedsKey)}
+                </p>
+              )}
+              {useImportForm ? (
+                <div className="space-y-3">
+                  {importFields.map((field) => {
+                    const copy = IMPORT_FIELD_OVERRIDE[platform]?.[field]
+                      ?? IMPORT_FIELD_I18N[field];
+                    const label = copy ? t(copy.label) : field;
+                    const placeholder = copy ? t(copy.placeholder) : '';
+                    const value = importDraft[field] || '';
+                    const update = (next: string) => setImportDraft((prev) => ({
+                      ...prev,
+                      [field]: next,
+                    }));
+                    return (
+                      <div key={field} className="space-y-1.5">
+                        <label
+                          htmlFor={`platform-import-${field}`}
+                          className="text-[11px] font-medium text-muted-foreground"
+                        >
+                          {label}
+                        </label>
+                        {field === 'cookie' ? (
+                          /* Cookie 可能较长，用多行框；同样固定尺寸，内容自己滚动。 */
+                          <Textarea
+                            id={`platform-import-${field}`}
+                            value={value}
+                            onChange={(e) => update(e.target.value)}
+                            placeholder={placeholder}
+                            className="field-sizing-fixed min-h-24 overflow-auto font-mono text-[11px]"
+                            spellCheck={false}
+                            autoComplete="off"
+                            autoFocus={field === importFields[0]}
+                          />
+                        ) : (
+                          <Input
+                            id={`platform-import-${field}`}
+                            value={value}
+                            onChange={(e) => update(e.target.value)}
+                            placeholder={placeholder}
+                            className="h-9 font-mono text-[11px]"
+                            spellCheck={false}
+                            autoComplete="off"
+                            autoFocus={field === importFields[0]}
+                          />
+                        )}
+                      </div>
+                    );
+                  })}
+                  <p className="text-[11px] leading-5 text-muted-foreground">
+                    {t('platforms.importFormHint')}
+                  </p>
+                  <button
+                    type="button"
+                    className="text-[11px] text-primary underline-offset-2 hover:underline"
+                    onClick={() => setImportJsonMode(true)}
+                  >
+                    {t('platforms.importSwitchJson')}
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {/* field-sizing-fixed：Textarea 基类带 field-sizing-content，粘贴整段
+                      Cookie / 批量 JSON 时会按内容一直长高（宽度还会被 ScrollArea 内层
+                      display:table 按最长一行撑开），把 DialogBody 顶出弹窗上限，
+                      底部的保存按钮被 overflow-hidden 裁掉、点不到。固定尺寸后
+                      文本区自己滚动，弹窗高度不再随粘贴内容变化。 */}
+                  <Textarea
+                    value={importText}
+                    onChange={(e) => setImportText(e.target.value)}
+                    placeholder={t(IMPORT_PLACEHOLDER_SUFFIX[platform]
+                      ? `platforms.importPlaceholder${IMPORT_PLACEHOLDER_SUFFIX[platform]}`
+                      : 'platforms.importPlaceholder')}
+                    className="field-sizing-fixed min-h-40 overflow-auto font-mono text-[11px]"
+                    spellCheck={false}
+                    autoFocus
+                  />
+                  {structuredImport && (
+                    <button
+                      type="button"
+                      className="text-[11px] text-primary underline-offset-2 hover:underline"
+                      onClick={() => setImportJsonMode(false)}
+                    >
+                      {t('platforms.importSwitchForm')}
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           </DialogBody>
           <DialogFooter>
@@ -2487,7 +2733,7 @@ export function PlatformAccountsPanel({
             </Button>
             <Button
               className="rounded-full"
-              disabled={importBusy || !importText.trim()}
+              disabled={importBusy || !importReady}
               onClick={() => void submitImport()}
             >
               {importBusy ? <Loader2 className="animate-spin" /> : <Plus />}

@@ -2252,6 +2252,22 @@ export interface PlatformInfo {
    */
   supports_key_import?: boolean;
   /**
+   * 手工导入弹窗按「一段凭据一个输入框」渲染时的字段顺序。
+   *
+   * 取值是后端 `import_account` 接受的别名：`key`（模型 Bearer / API Key /
+   * 主凭据）、`cookie`（网页会话）、`project_ak`（项目 AK）。空数组或缺省
+   * 表示仍用整段 JSON / Cookie 文本域。旧后端没有这个字段，前端会自动退回
+   * 文本域，不会把双凭据平台渲染成空表单。
+   */
+  import_fields?: string[];
+  /**
+   * 平台官网 / 登录入口，导入弹窗据此显示「打开官网」按钮。
+   * 缺省（旧后端）时不显示按钮。分版本平台另给 `homepage_intl`。
+   */
+  homepage?: string;
+  /** 分版本平台的国际版官网；当前是国内版时前端仍用 `homepage`。 */
+  homepage_intl?: string;
+  /**
    * 账号是否分国内版 / 国际版（Trae）。
    *
    * 为 true 时前端显示右上角的版本切换，并按账号 / 模型的 `realm` 过滤；
