@@ -10,6 +10,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as _StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
+from starlette.staticfiles import NotModifiedResponse
 
 import json
 import logging
@@ -818,7 +819,15 @@ if config.STATIC_DIR.is_dir():
     def _html_response(path: Path, request: Request):
         # FileResponse 会算 ETag 但不评估条件请求；复用 StaticFiles 让内容未变的
         # HTML 返回 304，省掉整页重传。
-        return html_files.file_response(path, path.stat(), request.scope)
+        response = html_files.file_response(path, path.stat(), request.scope)
+        # Starlette 会处理强/弱 ETag 与列表形式，但**不认通配 `*`**：`If-None-Match: *`
+        # 的语义是「只要这份表示存在就别重传」，而这里的 HTML 文件显然存在。客户端
+        # 和反代都会发这一种（重新验证整页缓存），不补这一条就会整页回 200。
+        if response.status_code == 200:
+            inm = request.headers.get('if-none-match', '')
+            if any(tag.strip() == '*' for tag in inm.split(',')):
+                return NotModifiedResponse(response.headers)
+        return response
 
     if (config.STATIC_DIR / 'favicon.ico').exists():
         @app.get('/favicon.ico', include_in_schema=False)
