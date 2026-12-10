@@ -2696,6 +2696,7 @@
     "weightCleared": "已恢复默认权重",
     "checkinOnlyBadge": "● 仅签到",
     "checkinOnlyHint": "仅签到：不参与对话（不消耗积分），签到与平台任务照常执行；可随时关闭并恢复选号",
+    "checkinOnlyCredentialHint": "该账号只有签到凭据（网页会话 / 控制台 Token），没有对话凭据：只参与签到与积分查询，不参与对话；补上模型凭据后会自动回到选号池。",
     "checkinOnlyEnable": "开启仅签到（不参与消耗，签到与任务照常）",
     "checkinOnlyDisable": "关闭仅签到（恢复正常选号）",
     "checkinOnlyOn": "已开启仅签到：不再参与对话消耗，签到与任务照常",

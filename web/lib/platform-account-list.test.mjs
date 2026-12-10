@@ -88,6 +88,18 @@ check('令牌已过期 → attention',
   platformAvailabilityOf(acct('a', {expiredAt: iso(NOW - 1000)}), NOW), 'attention');
 check('没有 access token → attention',
   platformAvailabilityOf(acct('a', {has_token: false}), NOW), 'attention');
+check('只有网页会话、没有对话凭据 → stopped（仅签到）',
+  platformAvailabilityOf(acct('a', {
+    has_token: false, has_console_token: true,
+  }), NOW), 'stopped');
+check('只有网页 Cookie 的 AStudio / 白鹿账号不显示为过期',
+  platformAvailabilityOf(acct('a', {
+    has_token: false, has_cookie: true, has_console_token: true,
+  }), NOW), 'stopped');
+check('Meoo 只有项目 AK 仍算可对话 → usable',
+  platformAvailabilityOf(acct('a', {
+    has_token: false, has_project_ak: true,
+  }), NOW), 'usable');
 check('刷新失败留痕 → attention',
   platformAvailabilityOf(acct('a', {lastRefreshError: 'refresh failed'}), NOW), 'attention');
 

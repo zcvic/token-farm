@@ -2945,6 +2945,7 @@
     "weightCleared": "已恢復預設權重",
     "checkinOnlyBadge": "● 僅簽到",
     "checkinOnlyHint": "僅簽到：不參與對話（不消耗積分），簽到與平台任務照常執行；可隨時關閉並恢復選號",
+    "checkinOnlyCredentialHint": "該帳號只有簽到憑證（網頁工作階段 / 控制台 Token），沒有對話憑證：只參與簽到與積分查詢，不參與對話；補上模型憑證後會自動回到選號池。",
     "checkinOnlyEnable": "開啟僅簽到（不參與消耗，簽到與任務照常）",
     "checkinOnlyDisable": "關閉僅簽到（恢復正常選號）",
     "checkinOnlyOn": "已開啟僅簽到：不再參與對話消耗，簽到與任務照常",

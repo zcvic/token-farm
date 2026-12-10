@@ -2972,6 +2972,7 @@
     "weightCleared": "Default weight restored",
     "checkinOnlyBadge": "● Check-in only",
     "checkinOnlyHint": "Check-in only: excluded from chat routing (no credit spend), but check-in and platform tasks still run. Toggle off anytime to restore routing.",
+    "checkinOnlyCredentialHint": "No chat credential yet (only a web session / console token): this account can check in and read credits but is not used for chat. Add a model credential to bring it back into routing.",
     "checkinOnlyEnable": "Check-in only (no credit spend; check-in and tasks keep running)",
     "checkinOnlyDisable": "Disable check-in only (restore normal routing)",
     "checkinOnlyOn": "Check-in only enabled: excluded from chat spend, check-in and tasks still run",

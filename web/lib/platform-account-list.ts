@@ -27,6 +27,34 @@ export const PLATFORM_GROUPS: readonly PlatformGroup[] = [
 export type PlatformGroupFilter = PlatformGroup | 'all';
 
 /**
+ * 是否有能跑推理的凭据。
+ *
+ * 双凭据平台（端砚 / 白鹿 / 墨宝 / AStudio / Meoo）存在「只有签到凭据」的
+ * 账号：它们照常签到、查积分，但不能参与对话。`has_token` 只代表第一凭据
+ * （AStudio 的模型 Bearer、Meoo 的个人 AK），而 Meoo 调网关用的是项目 AK，
+ * 所以项目 AK 也算对话凭据。
+ */
+export function platformHasChatCredential(account: PlatformAccount): boolean {
+  return account.has_token || account.has_project_ak === true;
+}
+
+/**
+ * 只有网页会话 / 控制台 Token、没有对话凭据的账号：功能上等同「仅签到」。
+ *
+ * 这类账号导入时并不一定被显式勾成 `checkin_only`（例如只粘贴整段 Cookie
+ * 的 AStudio 账号），如果按「没有 `has_token`」直接判过期，就会出现「刚导入
+ * 就显示已过期，但签到又能成功」的矛盾。
+ */
+export function platformIsCredentialCheckinOnly(
+  account: PlatformAccount,
+): boolean {
+  return (
+    !platformHasChatCredential(account)
+    && (account.has_console_token === true || account.has_cookie === true)
+  );
+}
+
+/**
  * 状态分档。优先级即「谁该被先说明」：
  *
  *   disabled → cooling → 凭据问题 → 正常
@@ -46,14 +74,17 @@ export function platformAvailabilityOf(
 ): PlatformGroup {
   if (account.disabled) return 'stopped';
   // 「仅签到」同样不参与推理调度，归到「已停用」组（但徽章文案不同：
-  // 它不是故障也不是全停，签到与平台任务照常）。
-  if (account.checkin_only) return 'stopped';
+  // 它不是故障也不是全停，签到与平台任务照常）。只有签到凭据的账号
+  // 没有对话能力，语义相同，一并放在这里。
+  if (account.checkin_only || platformIsCredentialCheckinOnly(account)) {
+    return 'stopped';
+  }
   if (account.cooling && account.cooling_until * 1000 > now) return 'cooling';
   const expiryField = account.token_auto_refresh
     ? account.refreshExpiredAt
     : account.expiredAt;
   const expiredAt = Date.parse(expiryField);
-  const tokenBad = !account.has_token
+  const tokenBad = !platformHasChatCredential(account)
     || (Number.isFinite(expiredAt) && expiredAt <= now);
   if (tokenBad || account.lastRefreshError) return 'attention';
   return 'usable';

@@ -82,6 +82,7 @@ import {
   platformExpiryOf,
   platformGroupCounts,
   platformGroupLabelKey,
+  platformIsCredentialCheckinOnly,
   selectPlatformAccounts,
   type PlatformGroupFilter,
   type PlatformSortKey,
@@ -1692,6 +1693,10 @@ export function PlatformAccountsPanel({
                   const expiryMs = platformExpiryOf(a);
                   const expired = Number.isFinite(expiryMs) && expiryMs <= now;
                   const group = platformAvailabilityOf(a, now);
+                  // 「仅签到」有两来源：用户显式勾选，或账号只有网页会话 /
+                  // 控制台 Token 而没有对话凭据（例如只粘 Cookie 的 AStudio）。
+                  const checkinOnlyRow = a.checkin_only
+                    || platformIsCredentialCheckinOnly(a);
                   // 积分到期明细：后端已经筛过一遍，这里按**当前时刻**再筛一次
                   // —— 页面停留期间包会到期 / 被用满，列表不会每分钟重新请求。
                   const creditExpiries = platformCreditExpiries(credits[a.uid], now);
@@ -1741,8 +1746,10 @@ export function PlatformAccountsPanel({
                               group === 'cooling' && 'text-amber-700 dark:text-amber-400',
                             )}
                             title={
-                              a.checkin_only
-                                ? t('platforms.checkinOnlyHint')
+                              checkinOnlyRow
+                                ? (a.checkin_only
+                                  ? t('platforms.checkinOnlyHint')
+                                  : t('platforms.checkinOnlyCredentialHint'))
                                 : group === 'stopped'
                                   ? (a.disabled_reason
                                     ? `${t('platforms.frozenHint')} · ${a.disabled_reason}`
@@ -1759,7 +1766,7 @@ export function PlatformAccountsPanel({
                               : group === 'cooling'
                                 ? t('accounts.badgeCooling')
                                 : group === 'stopped'
-                                  ? (a.checkin_only
+                                  ? (checkinOnlyRow
                                     ? t('platforms.checkinOnlyBadge')
                                     : t('accounts.badgeDisabledByPanel'))
                                   : !a.has_token || expired
