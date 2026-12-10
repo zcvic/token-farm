@@ -3322,7 +3322,7 @@ Authorization: Bearer <modelBearerToken>
 
 | 字段 | 说明 |
 | --- | --- |
-| `modelBearerToken` | 模型凭据，调 Responses 网关 |
+| `modelBearerToken` | 模型凭据，调 Responses 网关（导入别名 `bearer_token` / `bearerToken` / `key`） |
 | `cookie` | 网页会话 Cookie（`ssoSessionId` + `account_id` + `token`），积分与签到 |
 
 账号面在 `https://agent.xfyun.cn/xingchen-studio/`，请求头

@@ -100,8 +100,9 @@ class AStudioAdapter(GatewayAdapter):
         raw = payload.get('account') if isinstance(payload.get('account'), dict) \
             else payload
         model_token = store.normalize_key(
-            _pick(raw, 'modelBearerToken', 'model_bearer_token', 'apiKey',
-                  'api_key', 'key', 'bearer', 'token'))
+            _pick(raw, 'modelBearerToken', 'model_bearer_token', 'bearerToken',
+                  'bearer_token', 'apiKey', 'api_key', 'key', 'bearer',
+                  'token'))
         session_token = _pick(raw, 'sessionToken', 'session_token',
                               'webToken', 'web_token')
         account_id = _pick(raw, 'accountId', 'account_id')

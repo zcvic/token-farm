@@ -245,6 +245,17 @@ class AStudioAdapterTest(unittest.TestCase):
         raw = store.read_account(public['uid'])
         self.assertTrue(self.adapter.checkin_eligible(raw))
 
+    def test_import_accepts_bearer_token_alias(self) -> None:
+        # 管理页的说明与占位符教用户写 {"bearer_token": ...}；不认这个别名
+        # 会把模型凭据悄悄丢掉，只落网页会话，账号因此只能签到、界面还会把
+        # 它标成「已过期」。
+        public = self.adapter.import_account(
+            {'bearer_token': _MODEL_TOKEN, 'cookie': _COOKIE})
+        self.assertTrue(public['has_model_bearer_token'])
+        self.assertTrue(public['has_console_token'])
+        raw = store.read_account(public['uid'])
+        self.assertEqual(raw['modelBearerToken'], _MODEL_TOKEN)
+
     def test_import_model_token_only_is_not_checkin_eligible(self) -> None:
         public = self.adapter.import_account({'modelBearerToken': _MODEL_TOKEN})
         self.assertTrue(public['has_model_bearer_token'])
