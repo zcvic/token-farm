@@ -44,7 +44,9 @@ class BailuAdapter(GatewayAdapter):
     supports_web_login = False
     supports_cookie_import = True
     supports_key_import = True
+    import_fields = ('key', 'cookie')
     realm_aware = False
+    homepage = 'https://bailucode.com'
 
     def __init__(self) -> None:
         super().__init__()

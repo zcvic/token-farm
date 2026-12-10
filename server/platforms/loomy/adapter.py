@@ -422,6 +422,7 @@ class LoomyAdapter(PlatformAdapter):
     supports_web_login = True
     # 单区域平台（讯飞星火国内站）。
     realm_aware = False
+    homepage = 'https://loomy.xunfei.cn'
 
     def supports_tasks(self) -> bool:
         """Loomy 客户端里有「签到 / 绑定邀请码 / 兑换兑换码」这一组任务。"""

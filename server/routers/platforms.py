@@ -121,6 +121,14 @@ def list_platforms(user: dict = Depends(security.current_user)) -> dict:
             # 能否直接把一段裸凭据（API Key / token）粘进来导入（按 `{key}` 提交）。
             'supports_key_import': bool(
                 getattr(adapter, 'supports_key_import', False)),
+            # 手工导入弹窗按「一段凭据一个输入框」渲染时的字段顺序（`key` /
+            # `cookie` / `project_ak`）。空数组 = 仍用整段 JSON / Cookie 文本域。
+            'import_fields': list(
+                getattr(adapter, 'import_fields', ()) or ()),
+            # 平台官网 / 登录入口：导入弹窗显示「打开官网」按钮。
+            # `homepage_intl` 只对分版本平台有意义（Trae / Qoder / MiniMax）。
+            'homepage': str(getattr(adapter, 'homepage', '') or ''),
+            'homepage_intl': str(getattr(adapter, 'homepage_intl', '') or ''),
             # 账号是否分国内版 / 国际版（Trae / Qoder）：前端据此显示版本切换并按版本过滤
             'supports_realm': bool(getattr(adapter, 'realm_aware', False)),
             # 能否维护「积分消耗倍率」表（Trae：面板导入 / 导出 JSON）

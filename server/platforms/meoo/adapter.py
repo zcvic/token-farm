@@ -44,8 +44,11 @@ class MeooAdapter(GatewayAdapter):
     supports_checkin = True
     supports_cookie_import = True
     supports_key_import = True
+    # 个人 AK / 项目 AK / 网页 Cookie 三段凭据，导入弹窗按段分框。
+    import_fields = ('key', 'project_ak', 'cookie')
     supports_web_login = False
     realm_aware = False
+    homepage = 'https://meoo.com'
 
     def __init__(self) -> None:
         super().__init__()

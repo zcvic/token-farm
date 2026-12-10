@@ -64,7 +64,10 @@ class AStudioAdapter(GatewayAdapter):
     supports_web_login = False
     supports_cookie_import = True
     supports_key_import = True
+    # 模型凭据与网页会话是两种独立凭据：导入弹窗分两个输入框。
+    import_fields = ('key', 'cookie')
     realm_aware = False
+    homepage = 'https://agent.xfyun.cn/xingchen-studio/'
 
     def __init__(self) -> None:
         super().__init__()

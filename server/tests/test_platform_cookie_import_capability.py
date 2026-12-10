@@ -61,11 +61,55 @@ class CookieImportCapabilityTest(unittest.TestCase):
                 self.assertTrue(self.items[name].get('supports_cookie_import'),
                                 name)
 
+    def test_dual_credential_platforms_advertise_import_fields(self) -> None:
+        # 面板据此把「一段凭据一个输入框」。值都是 import_account 认的别名；
+        # Tabbit 的 token 与 Cookie 是同一个值，不能拆成两个框。
+        for name in ('bailu', 'mobook', 'astudio', 'discovery'):
+            with self.subTest(platform=name):
+                self.assertEqual(self.items[name].get('import_fields'),
+                                 ['key', 'cookie'], name)
+        self.assertEqual(self.items['meoo'].get('import_fields'),
+                         ['key', 'project_ak', 'cookie'])
+        self.assertEqual(self.items['tabbit'].get('import_fields'), [])
+        self.assertEqual(PlatformAdapter.import_fields, ())
+
+    def test_platforms_advertise_homepage(self) -> None:
+        # 导入弹窗的「打开官网」按钮靠它：漏声明的平台只是少一个按钮，
+        # 但**写成错域名**会把用户带到钓鱼站，所以逐条钉住。
+        expected = {
+            'trae': ('https://www.trae.cn', 'https://www.trae.ai'),
+            'qoder': ('https://qoder.com.cn', 'https://qoder.com'),
+            'minimax': ('https://www.minimaxi.com', 'https://www.minimax.io'),
+            'autoclaw': ('https://autoclaw.zhipuai.cn', 'https://autoclaw.z.ai'),
+            'accio': ('https://www.accio-ai.com', 'https://www.accio.com'),
+            'loomy': ('https://loomy.xunfei.cn', ''),
+            'dumate': ('https://www.dumate.cn', ''),
+            'doubao': ('https://www.doubao.com', ''),
+            'lingxi': ('https://lingxi.wps.cn', ''),
+            'discovery': ('https://discovery.intern-ai.org.cn', ''),
+            'kilo': ('https://kilo.ai', ''),
+            'cline': ('https://cline.bot', ''),
+            'raccoon': ('https://xiaohuanxiong.com', ''),
+            'codearts': ('https://codearts.huaweicloud.com', ''),
+            'runable': ('https://runable.com', ''),
+            'bailu': ('https://bailucode.com', ''),
+            'mobook': ('https://mobook.me/login', ''),
+            'tabbit': ('https://web.tabbit.com', ''),
+            'astudio': ('https://agent.xfyun.cn/xingchen-studio/', ''),
+            'meoo': ('https://meoo.com', ''),
+        }
+        for name, (home, home_intl) in expected.items():
+            with self.subTest(platform=name):
+                self.assertEqual(self.items[name].get('homepage'), home, name)
+                self.assertEqual(self.items[name].get('homepage_intl'),
+                                 home_intl, name)
+        self.assertEqual(PlatformAdapter.homepage, '')
+
     def test_key_import_is_opt_in(self) -> None:
         # 单段裸凭据的平台按 `{key}` 提交；能力位默认关闭，避免普通平台把
         # 一段无关文本当成 token。
         self.assertIs(PlatformAdapter.supports_key_import, False)
-        for name in ('bailu', 'mobook', 'tabbit', 'astudio', 'meoo'):
+        for name in ('bailu', 'mobook', 'tabbit', 'astudio', 'meoo', 'runable'):
             with self.subTest(platform=name):
                 self.assertTrue(self.items[name].get('supports_key_import'),
                                 name)

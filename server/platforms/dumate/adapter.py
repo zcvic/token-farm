@@ -239,6 +239,8 @@ class DumateAdapter(PlatformAdapter):
     supports_cookie_import = True
     # 单区域平台（百度搭子国内站）。
     realm_aware = False
+    # 网页版（Cookie 就从这个域名的登录态里来）；dumate.baidu.com 只是入口页。
+    homepage = 'https://www.dumate.cn'
 
     def supports_tasks(self) -> bool:
         """DuMate 客户端里有成长任务 / 抽奖 / 邀请码。"""

@@ -191,6 +191,17 @@ class PlatformAdapter(ABC):
     # `import_account` 都把 `key` 当主凭据别名。与 `supports_cookie_import`
     # 并列——前者管「整段 Cookie」，后者管「裸 token」。
     supports_key_import: bool = False
+    # 「手工导入」弹窗按「一段凭据一个输入框」展示时列出的字段（按顺序）。
+    # 取值是各平台 `import_account` 接受的别名：`key`（主凭据 / API Key /
+    # 模型 Bearer）、`cookie`（网页会话）、`project_ak`（项目 AK）等。
+    # 为空表示仍用整段 JSON / Cookie 文本域；只有**多种彼此独立**的凭据才
+    # 声明它，像 Tabbit 这种 token 与 Cookie 同一个值的平台不要声明。
+    import_fields: tuple[str, ...] = ()
+    # 平台官网（或登录 / 注册入口）。导入弹窗据此显示「打开官网」按钮：
+    # 用户不必先自己搜平台名再回来粘贴凭据。留空则不显示按钮。
+    # 分版本平台把国际版放在 `homepage_intl`，前端按当前版本选一个。
+    homepage: str = ''
+    homepage_intl: str = ''
     # 账号是否分「国内版 / 国际版」（Trae）。为 True 时前端会露出右上角的版本
     # 切换，并按账号的 realm 过滤列表、把当前版本传给导入 / 登录接口。
     realm_aware: bool = False

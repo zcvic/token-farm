@@ -116,6 +116,7 @@ class DoubaoAdapter(PlatformAdapter):
     supports_cookie_import = True
     # 单区域平台。
     realm_aware = False
+    homepage = 'https://www.doubao.com'
 
     def __init__(self) -> None:
         self._locks: dict[str, asyncio.Lock] = {}

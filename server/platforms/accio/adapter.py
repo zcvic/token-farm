@@ -174,6 +174,8 @@ class AccioAdapter(PlatformAdapter):
     supports_cookie_import = False
     # 国内 / 国际两套登录页域名（网关与 token 通用）。
     realm_aware = True
+    homepage = 'https://www.accio-ai.com'
+    homepage_intl = 'https://www.accio.com'
 
     def __init__(self) -> None:
         self._locks: dict[str, asyncio.Lock] = {}

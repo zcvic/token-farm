@@ -304,6 +304,9 @@ class TraeAdapter(PlatformAdapter):
     supports_web_login = True
     # 账号按 realm（cn / intl）分池，前端据此显示版本切换并按版本过滤。
     realm_aware = True
+    # 导入弹窗的「打开官网」按钮：国内 / 国际两站域名不同。
+    homepage = 'https://www.trae.cn'
+    homepage_intl = 'https://www.trae.ai'
 
     def __init__(self) -> None:
         self._locks: dict[str, asyncio.Lock] = {}

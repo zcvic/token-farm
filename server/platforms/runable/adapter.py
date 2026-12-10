@@ -82,6 +82,7 @@ class RunableAdapter(PlatformAdapter):
     supports_key_import = True
     # 单区域平台。
     realm_aware = False
+    homepage = 'https://runable.com'
 
     def __init__(self) -> None:
         self._last_used: dict[str, float] = {}

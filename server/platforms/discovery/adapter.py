@@ -158,8 +158,11 @@ class DiscoveryAdapter(PlatformAdapter):
     supports_checkin = True
     # 两种凭据都没有网页登录流程（控制台登录要浏览器，这里只收粘贴的 token）。
     supports_web_login = False
+    # API Key 与控制台 Token 是两种独立凭据：导入弹窗分两个输入框。
+    import_fields = ('key', 'cookie')
     # 单区域平台。
     realm_aware = False
+    homepage = 'https://discovery.intern-ai.org.cn'
 
     def __init__(self) -> None:
         self._locks: dict[str, asyncio.Lock] = {}

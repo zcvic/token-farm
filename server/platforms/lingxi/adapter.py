@@ -161,6 +161,7 @@ class LingxiAdapter(PlatformAdapter):
     supports_cookie_import = True
     # 单区域平台。
     realm_aware = False
+    homepage = 'https://lingxi.wps.cn'
 
     def supports_tasks(self) -> bool:
         """灵犀客户端里有任务中心（签到 / 一次性任务）与邀请有礼。"""

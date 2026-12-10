@@ -118,6 +118,7 @@ class CodeArtsAdapter(PlatformAdapter):
     supports_cookie_import = False
     # 单区域（华为云商业版 cn-north-4）。
     realm_aware = False
+    homepage = 'https://codearts.huaweicloud.com'
 
     def __init__(self) -> None:
         self._locks: dict[str, asyncio.Lock] = {}

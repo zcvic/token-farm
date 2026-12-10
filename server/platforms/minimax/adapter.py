@@ -99,6 +99,8 @@ class MinimaxAdapter(PlatformAdapter):
     supports_checkin = True
     supports_web_login = True
     realm_aware = True
+    homepage = 'https://www.minimaxi.com'
+    homepage_intl = 'https://www.minimax.io'
 
     def __init__(self) -> None:
         self._locks: dict[str, asyncio.Lock] = {}

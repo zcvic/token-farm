@@ -316,6 +316,9 @@ registry.register(FooAdapter())
 | `supports_checkin` | 该平台是否有「每日签到」 |
 | `supports_web_login` | 能否在网页里直接发起登录（需要平台实现 `login_start` / `login_poll`） |
 | `supports_tasks()` | **可选**：是否有平台任务面板（签到之外的邀请码 / 兑换码等，见 §4.1） |
+| `supports_cookie_import` / `supports_key_import` | 手工导入是否接受整段网页 Cookie / 单段裸凭据 |
+| `import_fields` | **可选**：手工导入弹窗按「一段凭据一个输入框」展示的字段顺序（`key` / `cookie` / `project_ak`）；为空仍用 JSON 文本域 |
+| `homepage` / `homepage_intl` | **可选**：平台官网 / 登录页。导入弹窗据此显示「打开官网」按钮；分版本平台按当前版本选国际版地址 |
 | `list_accounts()` | 不含明文凭据的账号列表 |
 | `export_accounts()` | **可选**：导出含明文凭据的账号行，只由管理员导出接口调用（默认不支持） |
 | `import_account(payload)` | 导入 / 更新一个账号 |

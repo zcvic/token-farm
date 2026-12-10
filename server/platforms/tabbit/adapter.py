@@ -90,6 +90,8 @@ class TabbitAdapter(GatewayAdapter):
     supports_key_import = True
     supports_web_login = False
     realm_aware = False
+    # 两站（.com / .ai）账号库独立，但界面没有版本切换，默认指 .com。
+    homepage = 'https://web.tabbit.com'
 
     def __init__(self) -> None:
         super().__init__()

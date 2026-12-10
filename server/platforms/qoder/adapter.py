@@ -101,6 +101,8 @@ class QoderAdapter(PlatformAdapter):
     supports_checkin = True
     supports_web_login = True
     realm_aware = True
+    homepage = 'https://qoder.com.cn'
+    homepage_intl = 'https://qoder.com'
     ui_visible = True
     routable = True
 

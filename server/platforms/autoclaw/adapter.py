@@ -123,6 +123,8 @@ class AutoclawAdapter(PlatformAdapter):
     supports_cookie_import = False
     # 国内 / 国际两套账号体系。
     realm_aware = True
+    homepage = 'https://autoclaw.zhipuai.cn'
+    homepage_intl = 'https://autoclaw.z.ai'
 
     def supports_tasks(self) -> bool:
         """客户端里有签到卡与邀请码绑定（任务页据此显示这一块）。"""

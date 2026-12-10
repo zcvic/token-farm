@@ -140,6 +140,7 @@ class KiloAdapter(PlatformAdapter):
     supports_web_login = True
     # 单区域平台。
     realm_aware = False
+    homepage = 'https://kilo.ai'
 
     def __init__(self) -> None:
         self._locks: dict[str, asyncio.Lock] = {}
