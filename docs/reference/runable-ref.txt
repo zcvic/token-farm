@@ -11,7 +11,16 @@
 #     请求里读 `Authorization` 头，或从 Cookies 里取那串长 token）。
 #     没有 OAuth、没有 refresh token：会话过期只能重新登录拿新 token。
 #     导入阶段不联网（没有非计费的校验接口），失效由第一次对话的 401 判定。
-#     → server/platforms/runable/store.py + adapter.import_account / refresh_account
+#     粘贴兼容：裸 token、`Bearer …`、`authorization: …`、整段 Cookie
+#     （`__Secure-better-auth.session_token=…; …`）与 URL 编码的 `%3D` 都认；
+#     整段 Cookie 会先取出会话值，不会因为分号被拆成多个账号。
+#     → server/platforms/runable/store.py（cookie_session_value / split_tokens）
+#       + adapter.import_account / refresh_account
+#   · 没有网页登录（不是没做）：上游 better-auth 只开 Google / Apple / Microsoft
+#     三个 OAuth，回调地址白名单只认 `https://runable.com/` 与自定义 scheme，
+#     `http://127.0.0.1:<port>` 会被 403 INVALID_CALLBACK_URL 拒绝 —— 回环回调
+#     登录走不通，所以 supports_web_login = False，只保留粘贴导入
+#     （supports_key_import = True，面板按 `{key}` 提交）。
 #   · 对话：POST https://api.runable.com/api/chat/text
 #     头：Authorization: Bearer <token>、Accept: text/event-stream、
 #         Origin: https://runable.com、Referer: https://runable.com/、
@@ -67,5 +76,6 @@
 #     收尾解析：命中工具调用就只发 tool_calls，没命中才一次性发正文。
 #     → chat.StreamTranslator(buffer_tools=True)
 #   · 不探测额度：没有非计费且稳定的额度端点；「刷新」只更新时间戳，不消耗额度。
+#   · 不做网页登录：见上（OAuth 回调白名单不认 127.0.0.1），不是没做。
 #   · 不实现图片 / 附件上行：本轮未实测，宁可明确不支持，也不把图片悄悄丢掉。
 #   · 不做自动签到：Runable 没有签到概念（每日积分由使用 / 订阅决定）。

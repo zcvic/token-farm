@@ -23,6 +23,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from ... import config
 from ...services.filelock import file_lock
@@ -61,15 +62,59 @@ def account_path(account_id: object) -> Path:
 
 
 # ── 会话 token ──────────────────────────────────────────────
+# 会话值在浏览器里以 `__Secure-better-auth.session_token=<值>.<签名>` 的 Cookie
+# 形式存在（better-auth 的 bearer 插件就是把它当成同名 Cookie 解析的）。用户在
+# DevTools 里「复制 Cookie」拿到的往往是 `name=值; 其它=…` 整段，甚至 URL 编码
+# 过的 `%3D`——两种都要认，否则存进去的是一串上游不认的字符串，只能在第一次
+# 对话时以 401 暴露出来。
+_COOKIE_KEYS = frozenset({
+    '__secure-better-auth.session_token',
+    'better-auth.session_token',
+    'session_token',
+    'sessiontoken',
+    'runable_session',
+    'session',
+})
+
+
+def cookie_session_value(raw: object) -> str:
+    """从整段 Cookie / `name=value` 里取出会话值；不是 Cookie 形状时返回空串。
+
+    只认上面那几个键名：随便一段带 `=` 的文本（例如 `a,b;c` 这种多 token 列表）
+    不会被误判成 Cookie。
+    """
+    text = str(raw or '').strip()
+    if not text or '=' not in text:
+        return ''
+    for part in re.split(r'[;\n]+', text):
+        name, sep, value = part.partition('=')
+        if not sep:
+            continue
+        # DevTools 复制出来的 Cookie 常把值（甚至整行）裹在引号里：
+        # `"name=value"` / `name="value"` 都要能认。
+        name = name.strip().strip('"').strip("'").strip().lower()
+        if name not in _COOKIE_KEYS:
+            continue
+        value = value.strip().strip('"').strip("'").strip()
+        return unquote(value) if '%' in value else value
+    return ''
+
+
 def split_tokens(raw: object) -> list[str]:
     """把用户粘贴的内容拆成 token 列表（换行 / 空格 / 逗号 / 分号）。
 
     参考实现的输入框一次收多个 token；本项目的账号粒度是「一条账号一个
     token」，所以导入时允许多段输入，但会**逐条**校验，不把整段当成一个 token。
+
+    整段 Cookie（`__Secure-better-auth.session_token=…; 其它=…`）先按 Cookie
+    解析成**一个** token，不会因为分号被拆成多段。
     """
     text = str(raw or '').strip()
-    text = re.sub(r'^authorization\s*:\s*', '', text, flags=re.I)
+    text = re.sub(r'^(?:cookie|authorization)\s*:\s*', '', text, flags=re.I)
     text = re.sub(r'^bearer\s+', '', text, flags=re.I)
+    session = cookie_session_value(text)
+    if session:
+        text = session
     out: list[str] = []
     seen: set[str] = set()
     for part in re.split(r'[\s,;]+', text):

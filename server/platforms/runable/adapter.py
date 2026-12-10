@@ -77,6 +77,9 @@ class RunableAdapter(PlatformAdapter):
     supports_checkin = False
     # 凭证是网页会话 token，没有可自动化的登录流程。
     supports_web_login = False
+    # 凭证是**一段裸凭据**（会话 token / `Bearer …` / 整段 Cookie）：面板「手工
+    # 导入」允许直接粘贴，按 `{key}` 提交（`import_account` 把 `key` 当 token）。
+    supports_key_import = True
     # 单区域平台。
     realm_aware = False
 
@@ -147,8 +150,12 @@ class RunableAdapter(PlatformAdapter):
         """导入账号：粘贴 runable.com 的网页会话 token。
 
         接受 `{account: {...}}` 与扁平对象两种形状；`token` / `access_token` /
-        `session_token` / `apiKey` / `key` 都按 token 处理。导入阶段**不联网**，
-        会话是否仍有效由第一次对话判定（401 → 标记失效）。
+        `session_token` / `apiKey` / `key` / `cookie` 都按 token 处理。导入阶段
+        **不联网**，会话是否仍有效由第一次对话判定（401 → 标记失效）。
+
+        粘贴内容可以是裸 token、`Bearer …`、`authorization: …`，也可以是整段
+        Cookie（`__Secure-better-auth.session_token=…`）——后两种在
+        `store.split_tokens` 里清洗成一条，不会因为分号 / 空格被当成多个号。
 
         一次只收一个 token：本项目的账号粒度是一条账号一个凭据；多号请分多次
         导入，避免把多行粘贴当成一串 token 存进去。
@@ -162,13 +169,16 @@ class RunableAdapter(PlatformAdapter):
         tokens = store.split_tokens(_pick(
             raw, 'token', 'access_token', 'accessToken',
             'session_token', 'sessionToken', 'apiKey', 'api_key',
-            'key', 'secret', 'authorization'))
+            'key', 'secret', 'authorization', 'cookie', 'session'))
         if not tokens:
-            raise PlatformError('需要提供 Runable 会话 token', status=400,
-                                code='invalid_account')
+            raise PlatformError(
+                '需要提供 Runable 会话 token：登录 runable.com 后从发往 '
+                'api.runable.com 的请求里复制 `Authorization: Bearer …`，'
+                '或粘贴整段 Cookie', status=400, code='invalid_account')
         if len(tokens) > 1:
-            raise PlatformError('一次只能导入一个 token；多个账号请分多次导入',
-                                status=400, code='invalid_account')
+            raise PlatformError(
+                f'一次只能导入一个 token（识别到 {len(tokens)} 段）；'
+                '多个账号请分多次导入', status=400, code='invalid_account')
         token = tokens[0]
 
         try:

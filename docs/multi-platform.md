@@ -3102,12 +3102,20 @@ Runable 是**单区域**平台（`realm_aware=False`），模型名以 `runable/
 
 | 字段 | 说明 |
 | --- | --- |
-| `token` | runable.com 的**网页会话 token**；`access_token` / `session_token` / `authorization` 都按同一字段处理 |
+| `token` | runable.com 的**网页会话 token**；`access_token` / `session_token` / `authorization` / `key` / `cookie` / `session` 都按同一字段处理 |
 | `expiresAt` | 可选；不填不影响使用，401 时会被标记「登录已失效」 |
 
 - 登录 runable.com 后，从浏览器开发者工具里发往 `api.runable.com` 的请求复制
   `Authorization` 头（`Bearer <token>`）或 Cookies 里的那串长 token 即可；
-- 没有 refresh token、没有网页登录：会话过期只能重新登录换 token；
+- 粘贴时也接受整段 Cookie（`__Secure-better-auth.session_token=…; 其它=…`）、
+  `authorization: …` 前缀与 URL 编码的 `%3D`：`store.split_tokens` 会先按 Cookie
+  取出会话值，不会因为分号把一段凭据拆成「多个账号」；
+- 没有 refresh token：会话过期只能重新登录换 token。**网页登录做不了**，不是没做
+  ——上游 better-auth 只开 Google / Apple / Microsoft 三个 OAuth，回调地址白名单
+  只认 `https://runable.com/` 与自定义 scheme，`http://127.0.0.1:<port>` 会被 403
+  `INVALID_CALLBACK_URL` 拒绝，回环回调这条路走不通。所以适配器声明
+  `supports_web_login = False`，只提供粘贴导入（`supports_key_import = True`，
+  面板按 `{key}` 提交）；
 - 导入阶段**不联网**：凡是非计费的校验接口上游都不提供，探活靠第一次对话的
   401；「刷新」只更新时间戳，不偷偷消耗一次对话；
 - 同一串 token 重复导入命中同一个 `rn_…` uid（token 哈希派生），覆盖而不是新增；
@@ -3176,6 +3184,9 @@ x-runable-device: dweb/a69d4f72ddd711c660237adaf5c76287ac5473f5
 
 ### 20.7 有意不跟
 
+- **网页登录**：上游 better-auth 只开 Google / Apple / Microsoft 三个 OAuth，回调
+  白名单只认 `https://runable.com/` 与自定义 scheme，`http://127.0.0.1:<port>`
+  会被 403 `INVALID_CALLBACK_URL` 拒绝，回环回调走不通（见 §20.2）；
 - **图片 / 附件上行**：本轮未实测，明确报不支持，不把图片悄悄丢掉；
 - **自动签到**：Runable 没有签到概念；
 - **探测额度**：没有稳定且不计费的端点，刷新不消耗额度；

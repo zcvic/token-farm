@@ -83,6 +83,23 @@ class RunableStoreTest(unittest.TestCase):
         self.assertEqual(store.split_tokens('a,b;c\nd'), ['a', 'b', 'c', 'd'])
         self.assertEqual(store.split_tokens(f'{_TOKEN},{_TOKEN}'), [_TOKEN])
 
+    def test_split_tokens_extracts_session_from_whole_cookie(self) -> None:
+        """DevTools 里「复制 Cookie」拿到的是整段：必须取出会话值，而不是存整行。"""
+        for raw in (
+            f'__Secure-better-auth.session_token={_TOKEN}; theme=dark',
+            f'Cookie: other=1; __Secure-better-auth.session_token={_TOKEN}',
+            f'better-auth.session_token={_TOKEN}',
+            f'"__Secure-better-auth.session_token={_TOKEN}"',
+            f'__Secure-better-auth.session_token="{_TOKEN}"',
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(store.split_tokens(raw), [_TOKEN])
+
+    def test_split_tokens_does_not_mistake_equals_for_cookie(self) -> None:
+        """不是 Cookie 键名的 `=` 不能被吞掉（base64 padding 之类）。"""
+        self.assertEqual(store.split_tokens('abc='), ['abc='])
+        self.assertEqual(store.split_tokens('a,b;c'), ['a', 'b', 'c'])
+
     def test_public_account_hides_token(self) -> None:
         saved = store.save_account({'uid': 'rn_1', 'token': _TOKEN})
         public = store.public_account(saved)
@@ -358,6 +375,19 @@ class RunableAdapterTest(unittest.TestCase):
         second = self.adapter.import_account({'token': _TOKEN, 'name': 'n'})
         self.assertEqual(first['uid'], second['uid'])
         self.assertEqual(len(self.adapter.list_accounts()), 1)
+
+    def test_import_accepts_key_alias(self) -> None:
+        """面板「手工导入」按能力位 `supports_key_import` 提交 `{key}`。"""
+        public = self.adapter.import_account({'key': _TOKEN})
+        self.assertEqual(public['uid'], store.derive_uid(_TOKEN))
+        self.assertTrue(public['has_token'])
+
+    def test_import_accepts_whole_cookie(self) -> None:
+        """用户从 DevTools 复制的常是整段 Cookie，不能因为分号被当成多段。"""
+        public = self.adapter.import_account({
+            'cookie': f'other=1; __Secure-better-auth.session_token={_TOKEN}; x=2'})
+        self.assertEqual(public['uid'], store.derive_uid(_TOKEN))
+        self.assertEqual(store.read_account(public['uid'])['token'], _TOKEN)
 
     # ── 刷新 / 额度 ───────────────────────────────────────
     def test_refresh_does_not_hit_the_network(self) -> None:
@@ -652,6 +682,8 @@ class RunableAdapterTest(unittest.TestCase):
         self.assertFalse(self.adapter.supports_web_login)
         self.assertFalse(self.adapter.supports_checkin)
         self.assertFalse(self.adapter.realm_aware)
+        # 凭证是一段裸凭据，面板可以走 `{key}` 的粘贴导入。
+        self.assertTrue(self.adapter.supports_key_import)
         self.assertTrue(self.adapter.ui_visible)
 
     def test_registered_and_routable(self) -> None:
