@@ -452,5 +452,115 @@ class WiringTest(unittest.TestCase):
                 config.DB_PATH, config.AUTH_DIR = orig
 
 
+class _DeadResp(_Resp):
+    """401 + 12153 的响应：带 text（刷新层要据此判「会话已死」）。"""
+
+    def __init__(self, status: int, payload: object, text: str) -> None:
+        super().__init__(status, payload)
+        self.text = text
+
+
+class RefreshSingleFlightTest(unittest.TestCase):
+    """同账号刷新单飞 + 12153 回读磁盘（upstream 0073）。"""
+
+    def setUp(self) -> None:
+        tencent._REFRESH_INFLIGHT.clear()
+
+    def _auth(self, **kw: object) -> dict:
+        base = {'access_token': 'old-at', 'refresh_token': 'rt-1',
+                'uid': UID, 'enterprise_id': 'ent', 'domain': '',
+                'realm': 'cn', 'device_token': ''}
+        base.update(kw)
+        return base
+
+    def test_concurrent_same_uid_refreshes_once(self) -> None:
+        """两枚并发刷新只送一次 RT：重复送会把一次性 RT 直接作废。"""
+        sent: list[str] = []
+
+        class _SlowClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def post(self, url, **kw):
+                sent.append(str(kw['headers'].get('X-Refresh-Token')))
+                await asyncio.sleep(0.01)
+                return _Resp(200, {'accessToken': 'new-at',
+                                   'refreshToken': 'rt-2'})
+
+        async def run() -> list:
+            return await asyncio.gather(
+                tencent.refresh_token(self._auth()),
+                tencent.refresh_token(self._auth()))
+
+        with mock.patch.object(config, 'http_client',
+                               lambda *a, **kw: _SlowClient()):
+            first, second = asyncio.run(run())
+        self.assertEqual(sent, ['rt-1'])
+        self.assertTrue(first[0])
+        self.assertTrue(second[0])
+        self.assertEqual(first[2]['refresh_token'], 'rt-2')
+        self.assertEqual(second[2], first[2], '等待者应复用同一次刷新的结果')
+
+    def test_12153_retries_with_refresh_token_from_disk(self) -> None:
+        """另一个进程已轮换 RT：回读账号文件采纳新值，再试一次。"""
+        sent: list[str] = []
+        responses: list[_Resp] = [
+            _DeadResp(401, {'code': 12153, 'msg': 'Offline user session not found'},
+                      '{"code":12153,"msg":"Offline user session not found"}'),
+            _Resp(200, {'accessToken': 'new-at', 'refreshToken': 'rt-3'}),
+        ]
+
+        class _SeqClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def post(self, url, **kw):
+                sent.append(str(kw['headers'].get('X-Refresh-Token')))
+                return responses.pop(0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / 'workbuddy-u.json').write_text(json.dumps({
+                'account': {'uid': UID},
+                'auth': {'accessToken': 'disk-at', 'refreshToken': 'rt-disk'},
+            }), encoding='utf-8')
+            auth = self._auth(refresh_token='rt-old', _risk_auth_dir=tmp)
+            from server.services import accountrisk
+            with mock.patch.object(config, 'http_client',
+                                   lambda *a, **kw: _SeqClient()), \
+                    mock.patch.object(accountrisk, 'paused',
+                                      mock.AsyncMock(return_value=False)):
+                ok, message, fields = asyncio.run(tencent.refresh_token(auth))
+        self.assertTrue(ok, message)
+        self.assertEqual(sent, ['rt-old', 'rt-disk'])
+        self.assertEqual(fields['refresh_token'], 'rt-3')
+
+    def test_plain_401_is_not_retried(self) -> None:
+        """纯 401（没有 12153）不是「另一进程已轮换」，不要重试。"""
+        sent: list[str] = []
+
+        class _Client:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def post(self, url, **kw):
+                sent.append(str(kw['headers'].get('X-Refresh-Token')))
+                return _DeadResp(401, {}, 'unauthorized')
+
+        auth = self._auth(_risk_auth_dir='')
+        with mock.patch.object(config, 'http_client', lambda *a, **kw: _Client()):
+            ok, _message, _fields = asyncio.run(tencent.refresh_token(auth))
+        self.assertFalse(ok)
+        self.assertEqual(sent, ['rt-1'])
+
+
 if __name__ == '__main__':
     unittest.main()

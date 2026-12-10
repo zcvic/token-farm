@@ -16,6 +16,7 @@ import tempfile
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -656,12 +657,113 @@ def write_auth_file(account: dict, auth_dir: Path | None = None,
     return target.name, existed
 
 
+# ── 刷新单飞与跨进程兜底 ──────────────────────────────────────
+#
+# WorkBuddy 的 refreshToken 是**一次性轮换**的：同账号并发 refresh 会把同一枚
+# RT 重复送上游，第二条必撞 12153（offline session）→ 整条 RT 链作废、账号
+# 恒 401 只能人工重登。面板有两个刷新入口（单账号按钮 / 续期巡检与「立即执行
+# 一次」），它们可能同时打到同一账号；这里按 uid 把刷新合并成一次，等待者复用
+# 同一个结果。无 uid 的临时 auth 退化为按对象 id 去重。
+_REFRESH_INFLIGHT: dict[str, asyncio.Future] = {}
+
+
+def _refresh_key(auth: dict) -> str:
+    uid = str(auth.get('uid') or '').strip()
+    return uid or f'@{id(auth)}'
+
+
+def _refresh_session_dead(status: int, text: str) -> bool:
+    """401 且带 12153 / Offline user session 才算「会话已死」这种终态。"""
+    if status != 401:
+        return False
+    return '12153' in text or 'offline user session' in text.lower()
+
+
+def _response_body_text(resp: object) -> str:
+    try:
+        return str(getattr(resp, 'text', '') or '')
+    except Exception:  # noqa: BLE001 —— 假响应可能没有 text
+        return ''
+
+
+def _adopt_newer_tokens_from_disk(auth: dict) -> dict | None:
+    """磁盘上的 RT 已被别的进程换新时，采纳它并返回新的 auth 副本。
+
+    覆盖跨进程竞态：Go 网关（单飞只在自己的进程内有效）或另一个面板实例可能
+    先一步轮换了 RT。此时我们手上的 RT 已作废，回读账号文件能拿到新的；读不到 /
+    解析失败 / RT 没变一律返回 None（保持内存态，不误伤）。
+    """
+    uid = str(auth.get('uid') or '').strip()
+    raw_dir = str(auth.get('_risk_auth_dir') or '').strip()
+    if not uid or not raw_dir:
+        return None
+    path = find_auth_file_for_uid(uid, Path(raw_dir))
+    if path is None:
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding='utf-8'))
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(raw, dict):
+        return None
+    disk_auth = raw.get('auth') if isinstance(raw.get('auth'), dict) else {}
+    disk_rt = str(disk_auth.get('refreshToken') or '').strip()
+    if not disk_rt or disk_rt == str(auth.get('refresh_token') or '').strip():
+        return None
+    adopted = dict(auth)
+    adopted['refresh_token'] = disk_rt
+    if disk_auth.get('accessToken'):
+        adopted['access_token'] = str(disk_auth['accessToken'])
+    return adopted
+
+
 async def refresh_token(auth: dict) -> tuple[bool, str, dict]:
+    """刷新入口：同账号单飞；401+12153 时回读磁盘采纳新 RT 重试一次。
+
+    返回值与 `_refresh_token_request` 一致，只是多两层保护：
+      · 同 uid 的并发刷新只发一次请求，其余等待并复用结果（单飞）；
+      · 失败是「会话已死」时，可能只是另一进程已轮换 RT —— 回读账号文件采纳
+        磁盘值再试一次，仍失败才如实报错。
+    """
+    key = _refresh_key(auth)
+    loop = asyncio.get_running_loop()
+    inflight = _REFRESH_INFLIGHT.get(key)
+    if inflight is not None and not inflight.done():
+        return await asyncio.shield(inflight)
+    fut = loop.create_future()
+    _REFRESH_INFLIGHT[key] = fut
+    try:
+        out = await _refresh_token_once(auth)
+    except BaseException as exc:  # noqa: BLE001 —— 异常也传给等待者
+        if not fut.done():
+            fut.set_exception(exc)
+            fut.exception()  # 标记已取回：没有等待者时不留 asyncio 警告
+        raise
+    else:
+        if not fut.done():
+            fut.set_result(out)
+        return out
+    finally:
+        _REFRESH_INFLIGHT.pop(key, None)
+
+
+async def _refresh_token_once(auth: dict) -> tuple[bool, str, dict]:
+    ok, message, fields, session_dead = await _refresh_token_request(auth)
+    if ok or not session_dead:
+        return ok, message, fields
+    adopted = _adopt_newer_tokens_from_disk(auth)
+    if adopted is None:
+        return ok, message, fields
+    ok, message, fields, _dead = await _refresh_token_request(adopted)
+    return ok, message, fields
+
+
+async def _refresh_token_request(auth: dict) -> tuple[bool, str, dict, bool]:
     """用 refreshToken 换新的 accessToken（issue #40）。
 
-    返回 `(是否成功, 说明, 新字段)`；成功时 `新字段` 含
+    返回 `(是否成功, 说明, 新字段, 是否会话已死)`；成功时 `新字段` 含
     `access_token` / `refresh_token` / `expires_at`（后两者可能缺省 = 上游没返回、
-    保持旧值）。
+    保持旧值）。第四个值只给单飞层判断「回读磁盘重试一次」用，公开入口不暴露。
 
     ## 为什么管理端要自己实现这一步
 
@@ -690,9 +792,9 @@ async def refresh_token(auth: dict) -> tuple[bool, str, dict]:
     if '_risk_auth_dir' in auth:
         from . import accountrisk
         if await accountrisk.paused(str(auth.get('uid') or ''), auth['_risk_auth_dir']):
-            return False, '账号已保护性暂停，未发送刷新请求；请先检查账号预警；限时暂停到期自动允许重试，需人工复核时使用预警中的解除暂停', {}
+            return False, '账号已保护性暂停，未发送刷新请求；请先检查账号预警；限时暂停到期自动允许重试，需人工复核时使用预警中的解除暂停', {}, False
     if not refresh:
-        return False, '该账号没有 refreshToken（只能重新扫码或登录）', {}
+        return False, '该账号没有 refreshToken（只能重新扫码或登录）', {}, False
 
     realm = realm_of(auth)
     uid = str(auth.get('uid') or '')
@@ -714,7 +816,7 @@ async def refresh_token(auth: dict) -> tuple[bool, str, dict]:
         async with _account_http_client(auth) as client:
             resp = await client.post(url, headers=headers)
     except Exception as exc:  # noqa: BLE001
-        return False, f'刷新异常: {err_text(exc)}', {}
+        return False, f'刷新异常: {err_text(exc)}', {}, False
 
     if resp.status_code >= 400:
         if resp.status_code == 429:
@@ -723,25 +825,27 @@ async def refresh_token(auth: dict) -> tuple[bool, str, dict]:
                 from . import accountrisk
                 paused = await accountrisk.pause_refresh(str(auth.get('uid') or ''), auth['_risk_auth_dir'], retry_after=_refresh_retry_after(resp))
             return False, ('令牌刷新接口限流（HTTP 429），不是凭证失效；'
-                           + ('已保护性暂停该账号，请查看账号预警' if paused else '请查看账号预警，暂停状态尚未确认')), {}
+                           + ('已保护性暂停该账号，请查看账号预警' if paused else '请查看账号预警，暂停状态尚未确认')), {}, False
         # 12153 / session dead 的典型表现：refreshToken 也失效了，只能重新登录。
         # 说清楚「该重新扫码」比让用户反复点刷新有用。
-        return False, (f'刷新失败（HTTP {resp.status_code}）——'
-                       '若反复失败说明登录态已失效，需重新扫码或登录'), {}
+        return (False, (f'刷新失败（HTTP {resp.status_code}）——'
+                        '若反复失败说明登录态已失效，需重新扫码或登录'), {},
+                _refresh_session_dead(resp.status_code,
+                                      _response_body_text(resp)))
 
     try:
         data = resp.json()
     except Exception:  # noqa: BLE001
-        return False, '刷新响应不是 JSON', {}
+        return False, '刷新响应不是 JSON', {}, False
 
     # 上游可能把结果包在 data 里（与登录接口同风格），两种形态都认
     body = (data.get('data') if isinstance(data, dict)
             and isinstance(data.get('data'), dict) else data)
     if not isinstance(body, dict):
-        return False, '刷新响应格式异常', {}
+        return False, '刷新响应格式异常', {}, False
     new_access = str(body.get('accessToken') or '')
     if not new_access:
-        return False, '刷新响应里没有 accessToken —— 需重新扫码或登录', {}
+        return False, '刷新响应里没有 accessToken —— 需重新扫码或登录', {}, False
 
     out: dict = {'access_token': new_access}
     new_refresh = str(body.get('refreshToken') or '')
@@ -763,8 +867,8 @@ async def refresh_token(auth: dict) -> tuple[bool, str, dict]:
     when = out.get('expires_at')
     if when:
         left = max(0, when - int(time.time()))
-        return True, f'刷新成功，新令牌有效期 {left // 86400} 天', out
-    return True, '刷新成功（上游未返回有效期，沿用原值）', out
+        return True, f'刷新成功，新令牌有效期 {left // 86400} 天', out, False
+    return True, '刷新成功（上游未返回有效期，沿用原值）', out, False
 
 
 # 10001 的两层语义（issue #256）：上游既用它表示「今天已签到」（幂等成功），
