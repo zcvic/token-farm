@@ -720,3 +720,48 @@
 #   · `38ba72a6cc` autobot 分片时间预算 / 并发开关：参考仓维护机器人
 #     （.github/workflows/autobot.yml + scripts/autobot.py），本仓没有该机器人，不适用。
 
+# ── 2026-12-10 同步（upstream e17bf83c..8f1dff78）─────────────
+#   · 已取 `0c5a536a42`（accountlog 回填口径）：
+#       - 上游日志行里**没有 uid** 的请求（目录 / 探测等不计费调用）不再算
+#         「未回填」：`parse_no_account_lines` 单独分流，
+#         `db.mark_no_account_requests` 标记后从「等待回填」里剔除，面板不再
+#         长期挂红。
+#       - 同秒并发请求按 `completion_tokens` 对号：先只在 token 数相等的行里
+#         挑，没有相等的才退回「用量未知」的行；token 数不同且非零的一定是
+#         别的请求，不碰。耗时（`total=` vs `latency_ms`）继续做等距时的
+#         次级判据，仍无法唯一确定就保持不猜。
+#     落点 server/services/accountlog.py、server/db.py，回归
+#     server/tests/test_account_backfill_no_account.py / _tiebreak。
+#   · 已取 `8f1dff78d1`：回填用例的日志锚点按**本机时区**还原。原生日志行的
+#     mtime 只提供日期，行内时钟是本地时区；按固定 UTC 造锚点会在 UTC 机器上
+#     差 8 小时假失败。测试用 `time.mktime` 造锚点，随上一块一起取。
+#   · 已取 `bf18bfdbfe` 的 journal namespace 半边：systemd `LogNamespace=` 的
+#     部署里 `journalctl -u <unit>` 读默认 namespace 是空的，面板先
+#     `systemctl show -p LogNamespace --value` 问出 namespace（300 秒缓存），
+#     再带 `--namespace=<ns>` 读日志。落点 server/services/wb2api.py，回归
+#     server/tests/test_wb2api_journal_namespace.py。
+#     同提交的 `0074-sanitize-injected-identity.patch` 已由本仓
+#     `upstream/internal/upstream/sanitize.go::scrubInjectedIdentity` 覆盖；
+#     i18n 是整文件重排（本仓 web/lib/i18n 结构不同），只取「权重弹窗说明
+#     成本分层优先」这一句文案；`dev/check_release_pack.py` 的 atexit 清理
+#     本仓没有该脚本。
+#   · 已取 `fa4b6c896b` 的 **0073**（refresh 单飞 + 12153 回读磁盘）：RT 是
+#     一次性轮换的，同账号并发刷新会把同一枚 RT 重复送上游，第二条必撞 12153、
+#     整条 RT 链作废。面板的两个刷新入口（单账号按钮 / 续期巡检与「立即执行
+#     一次」）按 uid 单飞，等待者复用同一次结果；401+12153 时回读账号文件，
+#     采纳别的进程（Go 网关 / 另一个面板实例）已轮换的 RT 再试一次。落点
+#     server/services/tencent.py，回归 server/tests/test_token_renew.py。
+#     **有意不取 0072**（BillingHeaders 补设备头）：本仓 `09f5d20b69` 已删掉
+#     设备头注入器，客户端从不发 `X-Machine-ID` / `X-Session-ID`，再补就是
+#     自造指纹，与本仓既有结论冲突。
+#   · 未取 `29c0fab73a`：上游 release 版本号（server/main.py 与 CHANGELOG），
+#     本仓版本以 .version 为准。
+#
+# 未同步评估（misakano / kilo / raccoon，2026-12-10）
+#   · misakano `72685464bf` 面板 CSS 变量、`eb900fff2a` autobot 补丁策略：
+#     前者是本仓没有的 Go 内嵌面板样式表，后者是维护机器人脚本。均不适用。
+#   · kilo 4 条：CI / docs / CLI 组织选择的仓库组织改动，watch 外自动跳过。
+#   · raccoon/coding2api 8 条（COD-144..153）：失败账本 / 失败归因 / minimax
+#     provider。本仓没有对应 provider 与这套统计面（历轮 COD-14x 同判），
+#     不取任何内容。
+

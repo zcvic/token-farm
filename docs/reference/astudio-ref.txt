@@ -36,6 +36,21 @@
 #     积分查询都不可用（模型网关不提供余额）。
 #     → adapter.checkin_eligible / credits
 
+#   · 新计费迁移（插件 0.2.8 / 桌面端 3.6.0 起）：
+#       POST https://astronstudio-api-volces-prod.xf-yun.com/billing-migration/api/migration/start
+#       Authorization: Bearer <modelBearerToken>
+#       Idempotency-Key: <uuid>（同一次重试复用同一个键）
+#       {"user_id": "<uid>"}
+#     没迁过的账号积分页显示有余额，模型网关却对每个**通用积分模型**回 429
+#     「Astron points exhausted」（免费模型照常）。桌面端在每次换发 / 刷新模型
+#     凭据后调一次；插件在**首次用某个凭据前**调，每个凭据每进程一次。
+#     uid 取凭据 JWT 的声明（uid / user_id / sub），**不用手填的 uid**——粘贴
+#     登录时用户可能把手机号填进来。
+#     尽力而为：5 秒内最多 5 次，只重试 408 / 425 / 429 / 5xx 与网络错误；
+#     4xx（除 408/425/429）直接放弃。失败不挡对话请求，只记日志。
+#     → constants.BILLING_MIGRATION_URL / MIGRATION_*，client.migrate_billing /
+#       uid_from_model_token，adapter._chat_once
+#
 # 有意不跟
 #   · 不引入参考包的插件运行时：账号池、选号与网关都在本项目内。
 #   · 不用弹窗返回当作签到成功：唯一判据是「每日登录赠送」流水。
