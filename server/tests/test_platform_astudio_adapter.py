@@ -200,6 +200,100 @@ class AStudioClientTest(unittest.TestCase):
         self.assertEqual(grant['amount'], 30)
 
 
+class _FakeMigrationClient:
+    """按脚本回状态的假 httpx 客户端；记下每次请求。"""
+
+    def __init__(self, statuses: list[int], sink: list[dict]) -> None:
+        self._statuses = statuses
+        self._sink = sink
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def post(self, url, *, headers, content):
+        self._sink.append({'url': url, 'headers': dict(headers),
+                           'body': json.loads(content.decode('utf-8'))})
+        status = self._statuses.pop(0) if self._statuses else 500
+        return _FakeResp(status)
+
+
+class _FakeResp:
+    def __init__(self, status_code: int) -> None:
+        self.status_code = status_code
+
+
+def _jwt(claims: dict) -> str:
+    import base64
+    payload = base64.urlsafe_b64encode(
+        json.dumps(claims).encode('utf-8')).decode('ascii').rstrip('=')
+    return f'header.{payload}.sig'
+
+
+class AStudioBillingMigrationTest(unittest.TestCase):
+    """新计费迁移：请求形状、重试范围、每凭据每进程一次。"""
+
+    def test_uid_from_model_token_prefers_jwt_claim(self) -> None:
+        self.assertEqual(client.uid_from_model_token(_jwt({'uid': 'u-1'})), 'u-1')
+        self.assertEqual(client.uid_from_model_token(_jwt({'sub': 'u-2'})), 'u-2')
+        # 不是 JWT / 没有声明 → 空串，调用方再退回账号 uid。
+        self.assertEqual(client.uid_from_model_token('model.jwt.token'), '')
+        self.assertEqual(client.uid_from_model_token(_jwt({'nope': 1})), '')
+        self.assertEqual(client.uid_from_model_token(''), '')
+
+    def test_posts_bearer_uid_and_idempotency_key(self) -> None:
+        seen: list[dict] = []
+
+        def fake_http(*args, **kwargs):
+            return _FakeMigrationClient([200], seen)
+
+        with mock.patch.object(config, 'http_client', fake_http):
+            ok = asyncio.run(client.migrate_billing('key-1', 'u-1'))
+        self.assertTrue(ok)
+        self.assertEqual(len(seen), 1)
+        req = seen[0]
+        self.assertEqual(req['url'], C.BILLING_MIGRATION_URL)
+        self.assertEqual(req['headers']['Authorization'], 'Bearer key-1')
+        self.assertEqual(req['body'], {'user_id': 'u-1'})
+        self.assertTrue(req['headers']['Idempotency-Key'])
+
+    def test_retries_transient_statuses_only(self) -> None:
+        seen: list[dict] = []
+        statuses = [429, 503, 200]
+
+        def fake_http(*args, **kwargs):
+            return _FakeMigrationClient(statuses, seen)
+
+        with mock.patch.object(config, 'http_client', fake_http):
+            self.assertTrue(asyncio.run(client.migrate_billing('key-1', 'u-1')))
+        self.assertEqual(len(seen), 3)
+        # 重试共用同一个 Idempotency-Key（上游按它去重）。
+        self.assertEqual(len({r['headers']['Idempotency-Key'] for r in seen}), 1)
+
+    def test_400_is_not_retried(self) -> None:
+        seen: list[dict] = []
+
+        def fake_http(*args, **kwargs):
+            return _FakeMigrationClient([400], seen)
+
+        with mock.patch.object(config, 'http_client', fake_http):
+            self.assertFalse(asyncio.run(client.migrate_billing('key-1', 'u-1')))
+        self.assertEqual(len(seen), 1)
+
+    def test_missing_key_or_uid_never_calls_out(self) -> None:
+        seen: list[dict] = []
+
+        def fake_http(*args, **kwargs):
+            return _FakeMigrationClient([200], seen)
+
+        with mock.patch.object(config, 'http_client', fake_http):
+            self.assertFalse(asyncio.run(client.migrate_billing('', 'u-1')))
+            self.assertFalse(asyncio.run(client.migrate_billing('key-1', '')))
+        self.assertEqual(seen, [])
+
+
 class AStudioAdapterTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -415,7 +509,51 @@ class AStudioAdapterTest(unittest.TestCase):
             seen['auth'] = auth
             return {'choices': [{'message': {'content': 'ok'}}], 'usage': {}}
 
-        with mock.patch.object(client, 'chat', new=fake_chat):
+        async def fake_migrate(key, uid, **kwargs):
+            seen.setdefault('migrated', []).append((key, uid))
+            return True
+
+        with mock.patch.object(client, 'chat', new=fake_chat), \
+                mock.patch.object(client, 'migrate_billing', new=fake_migrate):
+            result = asyncio.run(self.adapter.chat(
+                'spark-x2.6', {'messages': [{'role': 'user', 'content': 'hi'}]}))
+        self.assertEqual(seen['auth']['key'], _MODEL_TOKEN)
+        self.assertEqual(seen['migrated'], [(_MODEL_TOKEN, 'as_1')])
+        self.assertEqual(result.payload['choices'][0]['message']['content'],
+                         'ok')
+
+    def test_billing_migration_runs_once_per_credential(self) -> None:
+        """同一个凭据的第一批并发请求共用一次迁移，之后不再发。"""
+        self._seed()
+        calls: list[tuple[str, str]] = []
+
+        async def fake_chat(auth, payload, **kwargs):
+            return {'choices': [{'message': {'content': 'ok'}}], 'usage': {}}
+
+        async def fake_migrate(key, uid, **kwargs):
+            calls.append((key, uid))
+            return True
+
+        with mock.patch.object(client, 'chat', new=fake_chat), \
+                mock.patch.object(client, 'migrate_billing', new=fake_migrate):
+            for _ in range(3):
+                asyncio.run(self.adapter.chat(
+                    'spark-x2.6', {'messages': [{'role': 'user', 'content': 'hi'}]}))
+        self.assertEqual(calls, [(_MODEL_TOKEN, 'as_1')])
+
+    def test_billing_migration_failure_does_not_block_chat(self) -> None:
+        self._seed()
+        seen: dict = {}
+
+        async def fake_chat(auth, payload, **kwargs):
+            seen['auth'] = auth
+            return {'choices': [{'message': {'content': 'ok'}}], 'usage': {}}
+
+        async def fake_migrate(key, uid, **kwargs):
+            return False
+
+        with mock.patch.object(client, 'chat', new=fake_chat), \
+                mock.patch.object(client, 'migrate_billing', new=fake_migrate):
             result = asyncio.run(self.adapter.chat(
                 'spark-x2.6', {'messages': [{'role': 'user', 'content': 'hi'}]}))
         self.assertEqual(seen['auth']['key'], _MODEL_TOKEN)

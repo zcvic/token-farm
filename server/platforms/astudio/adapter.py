@@ -72,6 +72,39 @@ class AStudioAdapter(GatewayAdapter):
     def __init__(self) -> None:
         super().__init__()
         self._credits: dict[str, tuple[float, dict]] = {}
+        # 每个模型凭据每进程只跑一次计费迁移；并发的第一批请求共用同一个结果。
+        self._migrations: dict[str, asyncio.Task] = {}
+
+    # ── 计费迁移 ──────────────────────────────────────────
+    def _migrate_once(self, key: str, uid: str, proxy: str | None) -> asyncio.Task:
+        """取（或建）这个凭据的迁移任务。失败不抛：调用方 await 后忽略结果。"""
+        ident = f'{uid}\n{key}'
+        task = self._migrations.get(ident)
+        if task is None:
+            task = asyncio.ensure_future(
+                client.migrate_billing(key, uid, proxy=proxy))
+            self._migrations[ident] = task
+        return task
+
+    async def _chat_once(self, account: dict, model: str, body: dict,
+                         wrapper_model: str, *, proxy: str | None,
+                         runtime: dict):
+        """首次用某个凭据前跑一遍计费迁移，再交给通用实现。
+
+        不迁的账号积分页显示有余额、模型网关却对通用积分模型回 429
+        （AStudio 桌面端 3.6.0 起在换发 / 刷新凭据后都会迁一次）。迁移是
+        旁路：失败只记日志，绝不挡这次请求。
+        """
+        key = self._credential(account)
+        if key:
+            uid = (client.uid_from_model_token(key)
+                   or str(account.get('uid') or ''))
+            try:
+                await self._migrate_once(key, uid, proxy)
+            except Exception:  # noqa: BLE001 —— 迁移是旁路
+                pass
+        return await super()._chat_once(
+            account, model, body, wrapper_model, proxy=proxy, runtime=runtime)
 
     # ── 凭据 ──────────────────────────────────────────────
     def _auth(self, account: dict) -> dict:

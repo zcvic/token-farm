@@ -24,6 +24,21 @@ MODEL_GATEWAY_BASE = 'https://astronstudio-api-volces-prod.xf-yun.com/model-gate
 RESPONSES_PATH = '/responses'
 MODEL_MANAGER_URL = 'https://astronstudio-api-volces-prod.xf-yun.com/api/v1/model-manager/models'
 
+# 新计费迁移（AStudio 桌面端 3.6.0 起在每次换发 / 刷新模型凭据后调一次）。
+#
+# 没迁过的账号，积分页显示有余额，模型网关却对每个通用积分模型回 429
+# 「Astron points exhausted」（免费模型照常）。请求形如
+#   POST .../billing-migration/api/migration/start
+#   Authorization: Bearer <modelBearerToken>
+#   Idempotency-Key: <uuid>
+#   {"user_id": "<uid>"}
+# 上游是尽力而为：5 秒内最多 5 次，只重试 408/425/429/5xx。
+BILLING_MIGRATION_URL = (
+    'https://astronstudio-api-volces-prod.xf-yun.com/billing-migration/api/migration/start')
+MIGRATION_TIMEOUT = 5.0
+MIGRATION_ATTEMPTS = 5
+MIGRATION_RETRY_STATUS = (408, 425, 429)
+
 # ── 账号面（积分 / 签到）────────────────────────────────────
 STUDIO_API_BASE = 'https://agent.xfyun.cn/xingchen-studio/'
 CLIENT_TYPE = '21'          # 桌面端身份：21 = Windows，22 = macOS

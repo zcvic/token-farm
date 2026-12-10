@@ -13,8 +13,10 @@
 """
 from __future__ import annotations
 
+import base64
 import json
 import time
+import uuid
 from typing import Any, AsyncIterator
 from urllib.parse import urlencode
 
@@ -27,7 +29,8 @@ from . import catalog, constants as C
 
 __all__ = ['chat', 'open_chat', 'fetch_models', 'fetch_balance',
            'fetch_membership', 'fetch_plan_config', 'read_daily_grant',
-           'read_popups', 'complete_popup']
+           'read_popups', 'complete_popup', 'migrate_billing',
+           'uid_from_model_token']
 
 
 # ── 模型网关（Responses）───────────────────────────────────
@@ -42,6 +45,74 @@ def _model_headers(token: str) -> dict[str, str]:
         'Content-Type': 'application/json',
         'User-Agent': C.UA,
     }
+
+
+def uid_from_model_token(token: object) -> str:
+    """模型凭据（HS256 JWT）载荷里的 uid；不是 JWT / 没有该声明返回空串。
+
+    迁移请求要的就是这个 uid。**不能用手填的 uid**：粘贴登录时用户可能把
+    手机号之类当成 uid 填进来，而桌面端从 JWT 里取。
+    """
+    text = str(token or '').strip()
+    if not text:
+        return ''
+    parts = text.split('.')
+    if len(parts) < 2:
+        return ''
+    body = parts[1]
+    try:
+        raw = base64.urlsafe_b64decode(body + '=' * (-len(body) % 4))
+        claims = json.loads(raw.decode('utf-8'))
+    except (ValueError, TypeError, UnicodeDecodeError):
+        return ''
+    if not isinstance(claims, dict):
+        return ''
+    for key in ('uid', 'user_id', 'sub'):
+        value = claims.get(key)
+        if value not in (None, ''):
+            return str(value)
+    return ''
+
+
+async def migrate_billing(key: str, uid: str, *, proxy: str | None = None,
+                          timeout: float = C.MIGRATION_TIMEOUT) -> bool:
+    """把一个模型凭据迁到 AStudio 的新计费（每个凭据每进程一次）。
+
+    桌面端 3.6.0 改了计费，3.5.5 时代签发的凭据不迁移时积分页有余额、模型
+    网关却对通用积分模型回 429。这是**尽力而为**：最多 5 次 / 5 秒，只重试
+    408/425/429/5xx 与网络错误，任何失败都只是返回 False，绝不挡请求。
+    """
+    key = str(key or '').strip()
+    uid = str(uid or '').strip()
+    if not key or not uid:
+        return False
+    headers = {
+        'Accept': 'application/json',
+        'Content-Type': 'application/json',
+        'Authorization': f'Bearer {key}',
+        'Idempotency-Key': str(uuid.uuid4()),
+        'User-Agent': C.UA,
+    }
+    body = json.dumps({'user_id': uid}, ensure_ascii=False).encode('utf-8')
+    deadline = time.monotonic() + max(0.0, timeout)
+    for _ in range(C.MIGRATION_ATTEMPTS):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        try:
+            async with config.http_client(
+                    httpx.Timeout(remaining, connect=min(10.0, remaining)),
+                    proxy=gw.selected_proxy(proxy), lane='astudio') as client:
+                response = await client.post(C.BILLING_MIGRATION_URL,
+                                             headers=headers, content=body)
+        except Exception:  # noqa: BLE001 —— 迁移失败不挡请求
+            continue
+        if 200 <= response.status_code < 300:
+            return True
+        if (response.status_code not in C.MIGRATION_RETRY_STATUS
+                and response.status_code < 500):
+            return False
+    return False
 
 
 def _text_of(content: object) -> str:
