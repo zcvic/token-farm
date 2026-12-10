@@ -60,8 +60,9 @@ token 约 1 小时，进程内缓存并在提前 5 分钟刷新；解析失败�
 
 登录成功后凭据与设备信息一起落盘；探活失败会带「待验证 + 原因」导入，不会把
 "能登录"误判成"已失效"。这些与其他网页登录平台共用
-[`docs/multi-platform.md`](multi-platform.md) §3 的规则。桌面端带的
-`bceAccountId` / `deviceId` 目前只作来源记录，网关请求仍按网页 Cookie 出网。
+[`docs/multi-platform.md`](multi-platform.md) §3 的规则。对话请求会把
+`bceAccountId` / `deviceId` 带进网关身份头（见 §5）：BG-* 这批新模型只认
+`X-Dumate-Prd-Source: personal` + `X-Dumate-Device-Id`，缺了会 400。
 
 ---
 
@@ -204,12 +205,17 @@ token 锁，同一把锁不可重入会死锁。所有写接口由路由记审�
 - 对外模型 id 统一加 `dumate/` 前缀（如 `dumate/model-text`）。
 - 模型清单优先读本机客户端 `qianfan_desk_xdg/<account>/config/opencode/opencode.json`
   ，其次读缓存，最后回落到包内 `catalog.json` 快照。
-- 内置快照按 2026-12-07 客户端默认目录刷新（`asOf=2026-12-07`，33 条）：新增
-  `gpt-5-6-sol` / `gpt-5-6-terra` / `gpt-6-1-sol` / `gpt-6-2-astra` / `gpt-6-astra` /
-  `gpt-6-sol` / `minimax-m4`，下线已不可用的 `glm-5`；临时条目 `tmp1-model-text`
-  与 `model-text` 重复，不收进目录。
+- 内置快照按 2026-12-10 线上 `/models` + 客户端目录刷新（`asOf=2026-12-10`）：
+  新增 `BG-5.6-S` / `BG-5.6-T` / `BG-6-A` / `BG-6-S` / `BG-6.1-S` / `BG-6.2-A` /
+  `BG-6.2-S`，下线已不存在的 `gpt-5-6-*` / `gpt-6-*`；临时条目
+  `tmp1-model-text` 与 `model-text` 重复，不收进目录。
 - 上游只认 `max_tokens`：`max_completion_tokens` 会先收敛成单一 `max_tokens`
   （两值不等取较大者），再按模型实测上限钳制。
+- 对话请求头对齐桌面客户端：`X-Dumate-Prd-Source: personal` +
+  `X-Dumate-Device-Id`（账号里的 `deviceId`；扫码 / 手工账号没有时按 uid 派生
+  稳定的 `1|windows.<sha256>`）+ `X-Dumate-Account-Id`（`bceAccountId`，缺省
+  `global`）。2026-12-10 实测 BG-* 缺设备号或来源头会回 400
+  `required headers invalid: bad request`；旧模型带上无副作用。
 - 思考档位只对同一后端的白名单模型生效，见 `server/platforms/dumate/reasoning.py`。
 
 ---

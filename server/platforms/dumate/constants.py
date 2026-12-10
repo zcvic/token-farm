@@ -94,7 +94,13 @@ CHAT_PATH = '/chat/completions'
 # 与桌面 / 网页客户端一致的来源标记。缺 `X-Dumate-Client-Type` 会被当成
 # 非浏览器来源，部分账号直接被拒。
 CLIENT_TYPE = 'web'
+# 没有账号身份时退回的占位值；桌面导入的账号会改用 auth.json 里的
+# `bceAccountId`（见 adapter `_gateway_identity`）。
 ACCOUNT_ID = 'global'
+# 个人额度来源。BG-* 这一批新模型只认 `personal`：缺这个头（或只带它、
+# 不带设备号）会回 400 `required headers invalid: bad request`。旧模型
+# 带不带都能跑，统一发这一个值，与桌面客户端一致。
+PRD_SOURCE = 'personal'
 
 UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/120.0 Safari/537.36')
@@ -191,4 +197,4 @@ def _load_catalog() -> list[dict]:
 
 
 CATALOG = _load_catalog()
-CATALOG_AS_OF = '2026-12-07'
+CATALOG_AS_OF = '2026-12-10'

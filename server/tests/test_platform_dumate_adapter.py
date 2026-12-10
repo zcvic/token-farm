@@ -118,17 +118,20 @@ class DumateCatalogTest(unittest.TestCase):
         self.assertTrue(all(m['type'] == 'chat' for m in models))
 
     def test_default_catalog_tracks_installed_app_models(self) -> None:
-        """内置快照按 2026-12-07 客户端默认目录刷新（dumate2api b96266a07d）。"""
+        """内置快照按 2026-12-10 客户端 / 线上 `/models` 刷新（BG-* 新目录）。"""
         ids = {m['id'] for m in catalog.default_models()}
-        for model_id in ('gpt-5-6-sol', 'gpt-6-sol', 'minimax-m4',
+        for model_id in ('BG-5.6-S', 'BG-6-A', 'BG-6.1-S', 'minimax-m4',
                          'glm-54', 'qwen4-max'):
             with self.subTest(model=model_id):
                 self.assertIn(model_id, ids)
-        # 新目录已下线 glm-5；旧快照留着它只会让兜底列表多一个不可用项。
+        # 旧目录的 gpt-* 已下线：留着只会让兜底列表多几个 404 的模型。
+        for stale in ('gpt-5-6-sol', 'gpt-6-sol', 'gpt-6-astra'):
+            with self.subTest(model=stale):
+                self.assertNotIn(stale, ids)
         self.assertNotIn('glm-5', ids)
         self.assertNotIn('tmp1-model-text', ids,
                          '临时重复条目不应进内置目录')
-        self.assertEqual(C.CATALOG_AS_OF, '2026-12-07')
+        self.assertEqual(C.CATALOG_AS_OF, '2026-12-10')
 
     def test_source_path_uses_env_override(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -616,6 +619,90 @@ class DumateAdapterTest(unittest.TestCase):
                          '非白名单模型的档位原样透传，不注入 thinking')
         self.assertNotIn('thinking', captured)
         self.assertNotIn('enable_thinking', captured)
+
+    def test_chat_sends_desktop_gateway_identity(self) -> None:
+        """BG-* 只认桌面身份头：账号的 bceAccountId / deviceId 必须随请求发出。"""
+        self._seed(bceAccountId='bce-1', deviceId='1|windows.deadbeef')
+        captured: dict = {}
+
+        async def fake_token(cookie, **kwargs):
+            return {'token': 't', 'expired_at': '2099-01-01T00:00:00Z'}
+
+        async def fake_chat(token, body, **kwargs):
+            captured.update(kwargs)
+            return {'choices': []}
+
+        with mock.patch.object(client, 'fetch_token', new=fake_token), \
+                mock.patch.object(client, 'chat', new=fake_chat):
+            asyncio.run(self.adapter.chat('BG-6-A', {
+                'messages': [{'role': 'user', 'content': 'hi'}]}))
+
+        self.assertEqual(captured['account_id'], 'bce-1')
+        self.assertEqual(captured['device_id'], '1|windows.deadbeef')
+
+    def test_stream_chat_sends_desktop_gateway_identity(self) -> None:
+        self._seed(bceAccountId='bce-2', deviceId='1|windows.cafe')
+        captured: dict = {}
+
+        class _Dummy:
+            async def aclose(self) -> None:
+                pass
+
+            async def aiter_bytes(self):
+                if False:  # pragma: no cover —— 不消费流
+                    yield b''
+
+        async def fake_token(cookie, **kwargs):
+            return {'token': 't', 'expired_at': '2099-01-01T00:00:00Z'}
+
+        async def fake_open(token, body, **kwargs):
+            captured.update(kwargs)
+            return _Dummy()
+
+        with mock.patch.object(client, 'fetch_token', new=fake_token), \
+                mock.patch.object(client, 'open_chat', new=fake_open):
+            asyncio.run(self.adapter.chat('BG-6-A', {
+                'messages': [{'role': 'user', 'content': 'hi'}],
+                'stream': True}))
+
+        self.assertEqual(captured['account_id'], 'bce-2')
+        self.assertEqual(captured['device_id'], '1|windows.cafe')
+
+    def test_gateway_identity_derives_stable_device_id(self) -> None:
+        """扫码 / 手工账号没有设备号：按 uid 派生稳定的 `1|windows.<sha256>`。"""
+        self._seed(uid='dm_probe')
+        captured: dict = {}
+
+        async def fake_token(cookie, **kwargs):
+            return {'token': 't', 'expired_at': '2099-01-01T00:00:00Z'}
+
+        async def fake_chat(token, body, **kwargs):
+            captured.update(kwargs)
+            return {'choices': []}
+
+        with mock.patch.object(client, 'fetch_token', new=fake_token), \
+                mock.patch.object(client, 'chat', new=fake_chat):
+            asyncio.run(self.adapter.chat('model-text', {
+                'messages': [{'role': 'user', 'content': 'hi'}]}))
+            first = captured['device_id']
+            asyncio.run(self.adapter.chat('model-text', {
+                'messages': [{'role': 'user', 'content': 'hi'}]}))
+            second = captured['device_id']
+
+        self.assertRegex(first, r'^1\|windows\.[0-9a-f]{64}$')
+        self.assertEqual(first, second, '同一账号必须始终派生同一个设备号')
+
+    def test_gateway_headers_include_personal_source(self) -> None:
+        headers = client._gateway_headers('tok')
+        self.assertEqual(headers['X-Dumate-Prd-Source'], 'personal')
+        self.assertEqual(headers['X-Dumate-Account-Id'], C.ACCOUNT_ID)
+        self.assertNotIn('X-Dumate-Device-Id', headers)
+
+        headers = client._gateway_headers(
+            'tok', account_id='bce-9', device_id='1|windows.abc')
+        self.assertEqual(headers['X-Dumate-Account-Id'], 'bce-9')
+        self.assertEqual(headers['X-Appbuilder-Dumate-Account-Id'], 'bce-9')
+        self.assertEqual(headers['X-Dumate-Device-Id'], '1|windows.abc')
 
     def test_scan_sse_extracts_usage_and_content(self) -> None:
         usage: dict = {}

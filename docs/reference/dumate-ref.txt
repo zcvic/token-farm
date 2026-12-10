@@ -179,9 +179,15 @@
 #    X-Dumate-Device-Id / X-Dumate-Prd-Source: personal + 桌面 UA。
 #    Account-Id 取 auth.json `accountProfiles[].bceAccountId`，Device-Id 取
 #    `qianfan_desk_xdg\data\sts\device_id.json`（形如
-#    `1|windows.<sha256>`）。本仓网页链路仍用
-#    `X-Dumate-Client-Type: web` + `X-Dumate-Account-Id: global`；桌面头的
-#    bceAccountId / deviceId 只随账号落盘作来源记录，暂不参与出网。
+#    `1|windows.<sha256>`）。
+#    2026-12-10 实测：BG-* 这批新模型（BG-5.6-S / BG-6-A / BG-6.1-S …）
+#    只认 `X-Dumate-Prd-Source: personal` + `X-Dumate-Device-Id`；缺任意一个
+#    都回 400 `required headers invalid: bad request`。旧模型（model-text /
+#    glm-5 / dm-auto-model/*）以前不带这两个头也能跑，带上同样正常。因此本仓
+#    改为**所有对话请求**都发桌面身份头：Account-Id 用账号里的 bceAccountId
+#    （没有则退回 `global`），Device-Id 用账号里的 deviceId；扫码 / 手工粘贴
+#    的账号没有设备号时按 uid 派生稳定的 `1|windows.<sha256>`（网关只校验头
+#    存在与形状）。`X-Dumate-Client-Type: web` 保持不变，实测可用。
 #
 #  ⑥ token
 #    `GET /api/dumate/app/token/get` → `{result:{token, expired_at}}`；
@@ -190,9 +196,12 @@
 #
 #  ⑦ 模型目录
 #    桌面端 opencode.json 的 `provider.QianfanPersonalQuota.models` 与线上
-#    `/models` 一致（本次 48 条，全部 thinking.mode=never）。`tmp1-model-text` 是
-#    `model-text` 的临时重复项，导入时去重；新增的聊天模型：
-#    doubao-seed-2-1-lite / ernie-v55-flash-preview / glm-5 / glm-54 / qwen4-max。
+#    `/models` 一致。2026-12-10 实测线上 58 条，过滤内部路由 / mock / OCR /
+#    向量 / 重排 / 生图后是 34 个对话模型：原先的 gpt-5-6-sol / gpt-6-* 一组
+#    已下线，换成 BG-5.6-S / BG-5.6-T / BG-6-A / BG-6-S / BG-6.1-S /
+#    BG-6.2-A / BG-6.2-S（limit 1050000 / 128000，input text+image）。
+#    `tmp1-model-text` 是 `model-text` 的临时重复项，不收进目录。
+#    内置 `catalog.json` 已按这次线上清单刷新（asOf=2026-12-10）。
 #
 #  ⑧ 桌面凭据文件
 #    `%APPDATA%\qianfan-desktop-app\auth.json` 的 `cookies` 与历史

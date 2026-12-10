@@ -1,6 +1,6 @@
 {
-  "asOf": "2026-12-07",
-  "source": "dumate2api b96266a07d src/dumate-catalog.default.json (client 2026-12-07) + installed opencode.json",
+  "asOf": "2026-12-10",
+  "source": "installed opencode.json QianfanPersonalQuota.models (client 2026-12-10) + live gateway /models (58 entries, 34 chat)",
   "models": [
     {
       "id": "deepseek-v4-flash-0731",
@@ -208,8 +208,8 @@
       ]
     },
     {
-      "id": "gpt-5-6-sol",
-      "name": "gpt-5-6-sol",
+      "id": "BG-5.6-S",
+      "name": "BG-5.6-S",
       "context": 1050000,
       "output": 128000,
       "tool_call": true,
@@ -221,8 +221,8 @@
       ]
     },
     {
-      "id": "gpt-5-6-terra",
-      "name": "gpt-5-6-terra",
+      "id": "BG-5.6-T",
+      "name": "BG-5.6-T",
       "context": 1050000,
       "output": 128000,
       "tool_call": true,
@@ -234,8 +234,8 @@
       ]
     },
     {
-      "id": "gpt-6-1-sol",
-      "name": "gpt-6-1-sol",
+      "id": "BG-6-A",
+      "name": "BG-6-A",
       "context": 1050000,
       "output": 128000,
       "tool_call": true,
@@ -247,8 +247,8 @@
       ]
     },
     {
-      "id": "gpt-6-2-astra",
-      "name": "gpt-6-2-astra",
+      "id": "BG-6-S",
+      "name": "BG-6-S",
       "context": 1050000,
       "output": 128000,
       "tool_call": true,
@@ -260,8 +260,8 @@
       ]
     },
     {
-      "id": "gpt-6-astra",
-      "name": "gpt-6-astra",
+      "id": "BG-6.1-S",
+      "name": "BG-6.1-S",
       "context": 1050000,
       "output": 128000,
       "tool_call": true,
@@ -273,8 +273,21 @@
       ]
     },
     {
-      "id": "gpt-6-sol",
-      "name": "gpt-6-sol",
+      "id": "BG-6.2-A",
+      "name": "BG-6.2-A",
+      "context": 1050000,
+      "output": 128000,
+      "tool_call": true,
+      "reasoning": false,
+      "attachment": true,
+      "input": [
+        "text",
+        "image"
+      ]
+    },
+    {
+      "id": "BG-6.2-S",
+      "name": "BG-6.2-S",
       "context": 1050000,
       "output": 128000,
       "tool_call": true,

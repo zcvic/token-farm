@@ -20,6 +20,7 @@ DuMate 是**单区域**平台（百度搭子国内站），`realm_aware=False`�
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import time
 import uuid
@@ -49,6 +50,23 @@ def _pick(raw: dict, *keys: str) -> str:
         if value not in (None, ''):
             return str(value).strip()
     return ''
+
+
+def _gateway_identity(account: dict) -> tuple[str, str]:
+    """账号 → 网关身份头 `(bceAccountId, deviceId)`。
+
+    桌面导入的账号两者都随账号落盘；扫码 / 手工粘贴的账号没有设备号，按 uid
+    派生一个稳定的 `1|windows.<sha256>`（网关只校验头存在与形状，不要求真机
+    编号）。用 uid 派生而不是每次随机，保证同一账号跨请求一致。
+    """
+    account_id = str(account.get('bceAccountId') or '').strip()
+    device_id = str(account.get('deviceId') or '').strip()
+    if not device_id:
+        uid = str(account.get('uid') or '').strip()
+        if uid:
+            digest = hashlib.sha256(f'dumate:{uid}'.encode('utf-8')).hexdigest()
+            device_id = f'1|windows.{digest}'
+    return account_id, device_id
 
 
 def _without_raw(value: Any) -> Any:
@@ -835,16 +853,19 @@ class DumateAdapter(PlatformAdapter):
             'max_tokens': 128,
         }
         token = await self._token_for(account, proxy=proxy)
+        account_id, device_id = _gateway_identity(account)
         try:
             await client.chat(token, body, proxy=proxy,
-                              timeout=self._session_timeout())
+                              timeout=self._session_timeout(),
+                              account_id=account_id, device_id=device_id)
         except PlatformError as exc:
             if exc.status != 401:
                 raise
             # token 刚好过期：强刷一次再发（与对话链路同口径）。
             token = await self._token_for(account, proxy=proxy, force=True)
             await client.chat(token, body, proxy=proxy,
-                              timeout=self._session_timeout())
+                              timeout=self._session_timeout(),
+                              account_id=account_id, device_id=device_id)
 
     @staticmethod
     def _task_already_granted(exc: PlatformError) -> bool:
@@ -1749,6 +1770,7 @@ class DumateAdapter(PlatformAdapter):
             raise PlatformError('DuMate 账号缺少 Cookie', status=401,
                                 code='login_expired')
         token = await self._token_for(account, proxy=proxy)
+        account_id, device_id = _gateway_identity(account)
 
         payload = self.chat_body(model, body)
         # 上游只认 `max_tokens` 一个键：
@@ -1770,8 +1792,10 @@ class DumateAdapter(PlatformAdapter):
                 payload['max_tokens'] = cap
 
         if not payload.get('stream'):
-            data = await client.chat(token, payload, proxy=proxy,
-                                     timeout=runtime['request_timeout'])
+            data = await client.chat(
+                token, payload, proxy=proxy,
+                timeout=runtime['request_timeout'],
+                account_id=account_id, device_id=device_id)
             usage = data.get('usage') if isinstance(data.get('usage'), dict) else {}
             return PlatformChat(payload=data, usage=usage, model=wrapper_model,
                                 account_hint=uid, realm='cn')
@@ -1779,7 +1803,8 @@ class DumateAdapter(PlatformAdapter):
         started = time.monotonic()
         response = await client.open_chat(
             token, payload, proxy=proxy,
-            idle_timeout=runtime['idle_timeout'])
+            idle_timeout=runtime['idle_timeout'],
+            account_id=account_id, device_id=device_id)
         usage: dict = {}
         chat = PlatformChat(usage=usage, model=wrapper_model,
                             account_hint=uid, realm='cn')

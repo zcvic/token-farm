@@ -52,15 +52,31 @@ def _web_headers(cookie: str, base: str = C.WEB_BASE) -> dict[str, str]:
     }
 
 
-def _gateway_headers(token: str) -> dict[str, str]:
-    return {
+def _gateway_headers(token: str, *, account_id: str = '',
+                    device_id: str = '') -> dict[str, str]:
+    """模型网关请求头。
+
+    `X-Dumate-Prd-Source` + `X-Dumate-Device-Id` 是桌面客户端真实出网必需的一组
+    头：BG-*（QianfanPersonalQuota 新模型）缺任意一个都会 400
+    `required headers invalid: bad request`；旧模型带上也不影响。账号身份
+    （`bceAccountId`）有就发真值，没有退回 `global`。
+    """
+    account = str(account_id or '').strip()
+    headers = {
         'Authorization': f'Bearer {token}',
         'Accept': 'application/json',
         'Content-Type': 'application/json',
         'X-Dumate-Client-Type': C.CLIENT_TYPE,
-        'X-Dumate-Account-Id': C.ACCOUNT_ID,
+        'X-Dumate-Account-Id': account or C.ACCOUNT_ID,
+        'X-Dumate-Prd-Source': C.PRD_SOURCE,
         'User-Agent': C.UA,
     }
+    if account:
+        headers['X-Appbuilder-Dumate-Account-Id'] = account
+    device = str(device_id or '').strip()
+    if device:
+        headers['X-Dumate-Device-Id'] = device
+    return headers
 
 
 def pick_result(payload: object) -> object:
@@ -739,13 +755,16 @@ def _chat_error(response: httpx.Response, text: str) -> PlatformError:
 
 
 async def chat(token: str, body: dict, *, proxy: str | None = None,
-               timeout: float = C.CHAT_TIMEOUT) -> dict:
+               timeout: float = C.CHAT_TIMEOUT, account_id: str = '',
+               device_id: str = '') -> dict:
     """非流式对话，返回上游 JSON。"""
     async with config.http_client(
             httpx.Timeout(timeout, connect=10),
             proxy=_selected_proxy(proxy), lane='dumate') as client:
         response = await client.post(
-            C.GATEWAY_BASE + C.CHAT_PATH, headers=_gateway_headers(token),
+            C.GATEWAY_BASE + C.CHAT_PATH,
+            headers=_gateway_headers(token, account_id=account_id,
+                                     device_id=device_id),
             content=json.dumps(body, ensure_ascii=False).encode('utf-8'))
     text = response.text
     if response.status_code >= 400:
@@ -763,7 +782,8 @@ async def chat(token: str, body: dict, *, proxy: str | None = None,
 
 async def open_chat(token: str, body: dict, *, proxy: str | None = None,
                     idle_timeout: float = C.CHAT_IDLE_TIMEOUT,
-                    connect_timeout: float = 10) -> httpx.Response:
+                    connect_timeout: float = 10, account_id: str = '',
+                    device_id: str = '') -> httpx.Response:
     """流式对话：返回**未读取**的上游响应（调用方负责关闭）。
 
     上游正常情况下回 `text/event-stream`；登录态失效时可能回 HTTP 200 +
@@ -775,7 +795,9 @@ async def open_chat(token: str, body: dict, *, proxy: str | None = None,
             proxy=_selected_proxy(proxy), lane='dumate') as client:
         request = client.build_request(
             'POST', C.GATEWAY_BASE + C.CHAT_PATH,
-            headers={**_gateway_headers(token), 'Accept': 'text/event-stream'},
+            headers={**_gateway_headers(token, account_id=account_id,
+                                        device_id=device_id),
+                     'Accept': 'text/event-stream'},
             content=json.dumps(body, ensure_ascii=False).encode('utf-8'))
         response = await client.send(request, stream=True)
         if response.status_code >= 400:
