@@ -173,6 +173,7 @@ const IMPORT_DESC_SUFFIX: Record<string, string> = {
   tabbit: 'Tabbit',
   astudio: 'AStudio',
   meoo: 'Meoo',
+  coze: 'Coze',
   runable: 'Runable',
   qoder: 'Qoder',
   kilo: 'Kilo',
@@ -267,6 +268,7 @@ const NO_ACCOUNTS_SUFFIX: Record<string, string> = {
   tabbit: 'Tabbit',
   astudio: 'AStudio',
   meoo: 'Meoo',
+  coze: 'Coze',
   runable: 'Runable',
 };
 
@@ -284,6 +286,7 @@ const CREDITS_HINT_SUFFIX: Record<string, string> = {
   tabbit: 'Tabbit',
   astudio: 'AStudio',
   meoo: 'Meoo',
+  coze: 'Coze',
 };
 
 /**
@@ -825,7 +828,9 @@ export function PlatformAccountsPanel({
     if (!login || callbackBusy) return;
     const value = callbackUrl.trim();
     if (!value) {
-      notify.warn(t('platforms.loginCallbackRequired'));
+      notify.warn(platform === 'tabbit'
+        ? t('platforms.loginCallbackRequiredTabbit')
+        : t('platforms.loginCallbackRequired'));
       return;
     }
     setCallbackBusy(true);
@@ -885,7 +890,9 @@ export function PlatformAccountsPanel({
         platform, realmAware ? realmScope : undefined);
       notify.dismiss(pending);
       if (!result.imported.length && !result.failed.length) {
-        notify.info(t('platforms.desktopNone'));
+        notify.info(platform === 'tabbit'
+          ? t('platforms.desktopNoneTabbit')
+          : t('platforms.desktopNone'));
       } else if (result.imported.length && !result.failed.length) {
         notify.ok(t('platforms.desktopDone', {n: result.imported.length}));
       } else {
@@ -1152,6 +1159,8 @@ export function PlatformAccountsPanel({
   // 才需要提示「面板与浏览器必须同机」。Loomy 的回调落在 loomy.xunfei.cn，
   // 走的也是「粘链接」，不受这条约束。
   const loginNeedsLoopback = supportsLoginCallback && platform !== 'loomy'
+    // Tabbit 是「打开登录页 + 粘贴 Cookie」，没有回环回调，别提示「必须同机」。
+    && platform !== 'tabbit'
     // AutoClaw 国内是纯短信登录，压根没有浏览器回调，别提示「必须同机」。
     && !(autoclawLogin && realmScope === 'cn');
   /**
@@ -1246,7 +1255,9 @@ export function PlatformAccountsPanel({
           className="rounded-full"
           disabled={busyAny}
           onClick={() => void importDesktop()}
-          title={t('platforms.importDesktopHint')}
+          title={platform === 'tabbit'
+            ? t('platforms.importDesktopHintTabbit')
+            : t('platforms.importDesktopHint')}
         >
           {busy === 'import' ? <Loader2 className="animate-spin" /> : <MonitorDown />}
           {t('platforms.importDesktop')}
@@ -1405,13 +1416,15 @@ export function PlatformAccountsPanel({
               onClick={() => void startWebLogin()}
               title={platform === 'dumate'
                 ? t('platforms.loginHintDumate')
-                : autoclawLogin
-                  ? (realmScope === 'cn'
-                    ? t('platforms.loginHintAutoclawSms')
-                    : t('platforms.loginHintAutoclaw'))
-                  : supportsLoginCallback
-                    ? t('platforms.loginHint')
-                    : t('platforms.loginHintDevice')}
+                : platform === 'tabbit'
+                  ? t('platforms.loginHintTabbit')
+                  : autoclawLogin
+                    ? (realmScope === 'cn'
+                      ? t('platforms.loginHintAutoclawSms')
+                      : t('platforms.loginHintAutoclaw'))
+                    : supportsLoginCallback
+                      ? t('platforms.loginHint')
+                      : t('platforms.loginHintDevice')}
             >
               {loginStarting ? <Loader2 className="animate-spin" /> : <LogIn />}
               {t('platforms.login')}
@@ -2437,11 +2450,13 @@ export function PlatformAccountsPanel({
                       ? t('platforms.loginDescLoomy')
                       : platform === 'dumate'
                         ? t('platforms.loginDescDumate')
-                        : autoclawLogin
-                          ? t('platforms.loginDescAutoclaw')
-                          : loginNeedsLoopback
-                            ? t('platforms.loginDesc')
-                            : t('platforms.loginDeviceDesc')}
+                        : platform === 'tabbit'
+                          ? t('platforms.loginDescTabbit')
+                          : autoclawLogin
+                            ? t('platforms.loginDescAutoclaw')
+                            : loginNeedsLoopback
+                              ? t('platforms.loginDesc')
+                              : t('platforms.loginDeviceDesc')}
             </DialogDescription>
           </DialogHeader>
           <DialogBody>
@@ -2568,7 +2583,7 @@ export function PlatformAccountsPanel({
                   </p>
                 </div>
               )}
-              {!!login?.url && (
+              {!!login?.url && platform !== 'tabbit' && (
                 <Button
                   variant="outline"
                   size="sm"
@@ -2586,7 +2601,9 @@ export function PlatformAccountsPanel({
                 && supportsLoginCallback && (
                 <div className="space-y-1.5">
                   <div className="text-[11px] font-medium text-foreground">
-                    {t('platforms.loginCallbackLabel')}
+                    {platform === 'tabbit'
+                      ? t('platforms.loginCallbackLabelTabbit')
+                      : t('platforms.loginCallbackLabel')}
                   </div>
                   <form
                     className="flex items-center gap-1.5"
@@ -2603,7 +2620,9 @@ export function PlatformAccountsPanel({
                             ? t('platforms.loginCallbackPlaceholderAutoclaw')
                             : platform === 'accio'
                               ? t('platforms.loginCallbackPlaceholderAccio')
-                              : t('platforms.loginCallbackPlaceholder')}
+                              : platform === 'tabbit'
+                                ? t('platforms.loginCallbackPlaceholderTabbit')
+                                : t('platforms.loginCallbackPlaceholder')}
                       className="h-8 rounded-xl text-xs"
                       disabled={callbackBusy}
                       autoComplete="off"
@@ -2616,7 +2635,9 @@ export function PlatformAccountsPanel({
                       disabled={callbackBusy}
                     >
                       {callbackBusy ? <Loader2 className="animate-spin" /> : null}
-                      {t('platforms.loginCallbackSubmit')}
+                      {platform === 'tabbit'
+                        ? t('platforms.loginCallbackSubmitTabbit')
+                        : t('platforms.loginCallbackSubmit')}
                     </Button>
                   </form>
                   <p className="text-[11px] leading-5 text-muted-foreground">
@@ -2628,7 +2649,9 @@ export function PlatformAccountsPanel({
                           ? t('platforms.loginCallbackHintAutoclaw')
                           : platform === 'accio'
                             ? t('platforms.loginCallbackHintAccio')
-                            : t('platforms.loginCallbackHint')}
+                            : platform === 'tabbit'
+                              ? t('platforms.loginCallbackHintTabbit')
+                              : t('platforms.loginCallbackHint')}
                   </p>
                 </div>
               )}

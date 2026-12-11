@@ -86,6 +86,7 @@ const NUMERIC_KEYS: readonly NumericKey[] = [
   'catalog_ttl', 'catalog_retry_ttl', 'catalog_timeout',
   'catalog_backoff_base', 'catalog_backoff_max',
   'credits_ttl', 'credits_timeout', 'cooldown_429', 'cooldown_5xx',
+  'cooldown_model_rate', 'request_interval',
   'solo_max_tokens', 'credit_scale',
 ];
 
@@ -120,6 +121,8 @@ const NUMERIC_LABEL: Record<PlatformNumericField, string> = {
   credits_timeout: 'configCreditsTimeout',
   cooldown_429: 'configCooldown429',
   cooldown_5xx: 'configCooldown5xx',
+  cooldown_model_rate: 'configCooldownModelRate',
+  request_interval: 'configRequestInterval',
   solo_max_tokens: 'configSoloMaxTokens',
   credit_scale: 'configCreditScale',
 };
@@ -641,6 +644,10 @@ export function PlatformConfigPanel({
                       t('platforms.configCooldown429Hint'))}
             {numField('cooldown_5xx', t('platforms.configCooldown5xx'),
                       t('platforms.configCooldown5xxHint'))}
+            {numField('cooldown_model_rate', t('platforms.configCooldownModelRate'),
+                      t('platforms.configCooldownModelRateHint'))}
+            {numField('request_interval', t('platforms.configRequestInterval'),
+                      t('platforms.configRequestIntervalHint'))}
           </div>
         </section>
       )}

@@ -2377,6 +2377,11 @@ export interface PlatformAccount {
   project_ak_preview?: string;
   /** desktop = 一键导入自本机客户端（刷新后会回写 IDE）；web = 网页登录；manual = 手工粘贴 */
   source: 'desktop' | 'web' | 'manual';
+  /**
+   * 上游应用 id（豆包）：`582478` = 桌面客户端，`497858` = 网页版。
+   * 网页版账号不支持接口签到（会被上游 710010702 拒绝），批量签到会跳过它。
+   */
+  local_app_id?: string;
   createdAt: number;
   updatedAt: number;
   refreshedAt: string;
@@ -2593,6 +2598,8 @@ export type PlatformNumericField =
   | 'credits_ttl' | 'credits_timeout'
   // Trae：429 / 5xx 冷却（0 = 旧行为：直接上抛）
   | 'cooldown_429' | 'cooldown_5xx'
+  // 小浣熊：模型级限流冷却 / 同账号请求最小间隔
+  | 'cooldown_model_rate' | 'request_interval'
   // Trae：SOLO 通道的默认输出预算
   | 'solo_max_tokens'
   // 积分倍率：本平台原生积分 → 面板统一积分（小数，默认 1）
@@ -2703,6 +2710,10 @@ export interface PlatformSettings {
   /** 429 / 5xx 时冻结账号的秒数（0 = 不冻结、直接上抛，默认 0） */
   cooldown_429: number;
   cooldown_5xx: number;
+  /** 小浣熊：模型级限流（user_model_rate_limited）冷却秒数（0 = 内置默认 25 分钟） */
+  cooldown_model_rate: number;
+  /** 小浣熊：同一账号相邻对话请求的最小间隔（毫秒，0 = 不间隔） */
+  request_interval: number;
   /** SOLO 通道的默认输出预算（token；客户端显式传 max_tokens 时以客户端为准） */
   solo_max_tokens: number;
   /**
