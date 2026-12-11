@@ -167,23 +167,45 @@ async def _resolve_gateway_key(auth: object, *, proxy: str | None) -> str:
 
 
 def _chat_body(payload: dict) -> dict:
-    return fit_body(payload)
+    """网关请求体：补默认 model 再按预算裁剪。
+
+    Meoo 上游对空 `model` 会回 400「model 不能为空」；正常调用由
+    `GatewayAdapter.chat_body` 注入，这里再兜一层，覆盖直接调用本模块的路径。
+    """
+    body = dict(payload or {})
+    model = str(body.get('model') or '').strip()
+    if not model:
+        body['model'] = C.DEFAULT_MODEL
+    return fit_body(body)
+
+
+def _gateway_headers(key: str, *, stream: bool) -> dict[str, str]:
+    """网关 JSON 请求头：显式声明 JSON 并带 UA。
+
+    `post_json` / `open_stream` 用 `content=` 发送字节，httpx 不会自动补
+    `Content-Type`；Meoo 网关据此解析 body，缺失时可能读不到 `model` 而回
+    400「model 不能为空」。与 BAILU / MoBook / AStudio 对齐。
+    """
+    return {**_bearer(key), 'Accept': 'text/event-stream' if stream
+            else 'application/json', 'Content-Type': 'application/json',
+            'User-Agent': C.UA}
 
 
 async def chat(auth: object, payload: dict, *, proxy: str | None = None,
                timeout: float = C.CHAT_TIMEOUT) -> dict:
     key = await _resolve_gateway_key(auth, proxy=proxy)
     body = _chat_body(payload)
+    headers = _gateway_headers(key, stream=False)
     try:
         return await gw.chat_json(C.GATEWAY + C.CHAT_PATH,
-                                  headers=_bearer(key), body=body,
+                                  headers=headers, body=body,
                                   proxy=proxy, timeout=timeout, lane='meoo',
                                   label='Meoo')
     except PlatformError as exc:
         if exc.status != 413:
             raise
         return await gw.chat_json(C.GATEWAY + C.CHAT_PATH,
-                                  headers=_bearer(key),
+                                  headers=headers,
                                   body=fit_body(body, C.MAX_BODY_BYTES // 2),
                                   proxy=proxy, timeout=timeout, lane='meoo',
                                   label='Meoo')
@@ -193,7 +215,7 @@ async def open_chat(auth: object, payload: dict, *, proxy: str | None = None,
                     idle_timeout: float = C.CHAT_IDLE_TIMEOUT) -> httpx.Response:
     key = await _resolve_gateway_key(auth, proxy=proxy)
     body = _chat_body(payload)
-    headers = {**_bearer(key), 'Accept': 'text/event-stream'}
+    headers = _gateway_headers(key, stream=True)
     try:
         return await gw.open_stream(C.GATEWAY + C.CHAT_PATH, headers=headers,
                                     body=body, proxy=proxy,

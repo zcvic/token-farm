@@ -114,6 +114,29 @@ class MeooClientTest(unittest.TestCase):
         payload = {'messages': [{'role': 'user', 'content': 'hi'}]}
         self.assertEqual(client.fit_body(payload, 100_000), payload)
 
+    def test_chat_body_fills_default_model(self) -> None:
+        payload = {'messages': [{'role': 'user', 'content': 'hi'}]}
+        body = client._chat_body(payload)
+        self.assertEqual(body['model'], C.DEFAULT_MODEL)
+        self.assertEqual(body['messages'], payload['messages'])
+
+    def test_chat_body_keeps_explicit_model(self) -> None:
+        body = client._chat_body({'model': 'glm-5.2', 'messages': []})
+        self.assertEqual(body['model'], 'glm-5.2')
+
+    def test_gateway_headers_include_json_content_type(self) -> None:
+        headers = client._gateway_headers('pk', stream=False)
+        self.assertEqual(headers['Content-Type'], 'application/json')
+        self.assertEqual(headers['Accept'], 'application/json')
+        self.assertEqual(headers['Authorization'], 'Bearer pk')
+        self.assertIn('X-Meoo-Client', headers)
+        self.assertEqual(headers['User-Agent'], C.UA)
+
+    def test_gateway_stream_headers_include_json_content_type(self) -> None:
+        headers = client._gateway_headers('pk', stream=True)
+        self.assertEqual(headers['Content-Type'], 'application/json')
+        self.assertEqual(headers['Accept'], 'text/event-stream')
+
     def test_daily_login_without_cookie_is_unsupported(self) -> None:
         out = asyncio.run(client.daily_login({}))
         self.assertTrue(out['unsupported'])
