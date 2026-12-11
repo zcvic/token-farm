@@ -66,9 +66,12 @@
 #     tools，DeepSeek 系模型（`xdeepseek-flash-in`）会把调用写成 DSML 正文
 #     （tool_calls / invoke / parameter 令牌，竖线全角且可带空格）。这类文本
 #     原样下发时客户端只看到普通回复 + `stop`，Agent 循环静默停住。AStudio
-#     复用 Trae 的还原层 server/platforms/trae/text_tools.py：流式 Sniffer、
-#     非流式 parse_calls，只认客户端声明过的 tools；整轮只剩脚手架时报
-#     degenerate_tool_call，不下发空正文 + stop。
+#     走跨平台共享的还原层 server/tools/text_tools.py（Trae 与 AStudio 共用）：
+#     流式 Sniffer、非流式 parse_calls，只认客户端声明过的 tools；整轮只剩
+#     脚手架时报 degenerate_tool_call，不下发空正文 + stop。
+#     同一层还认 DeepSeek 原生特殊 token（`<｜｜tool▁calls▁begin｜｜>` /
+#     `call▁begin` / `sep` / `call▁end` / `calls▁end`，`▁` 是 U+2581），
+#     参数载荷是 JSON（常包在 ```json 围栏里）；这族 token 以前整段漏进正文。
 #     → client._AStudioStream / client.chat / client.declared_tool_names
 #     测试：test_platform_astudio_adapter.py 的 AStudioClientTest
 #

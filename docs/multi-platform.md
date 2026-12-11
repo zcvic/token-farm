@@ -1369,9 +1369,9 @@ tool_calls` 与 `role: "tool"` 会被静默丢掉。于是折成正文的 `[历�
 
 折叠有个副作用：上下文里这类文本多了，flash 档模型会照着**文本格式**念出下一次
 调用（`output.response` 里出现 `tool_call edit({...})`），客户端只收到一条普通回复
-就停住。`chat.py` 因此带一层还原（`text_tools.py`），把这种正文里的调用解析回
-`delta.tool_calls` / `message.tool_calls`；只对声明了 tools 的请求生效，参数不是
-合法 JSON 就原样透传。
+就停住。`chat.py` 因此带一层还原（跨平台共享的 `server/tools/text_tools.py`），
+把这种正文里的调用解析回 `delta.tool_calls` / `message.tool_calls`；只对声明了
+tools 的请求生效，参数不是合法 JSON 就原样透传。
 
 除了 `tool_call` 家族，还原器也认 Trae 原生文本标记（参考实现叫
 `ToolMarkerStream`）：
@@ -3466,12 +3466,26 @@ AStudio 的 Responses 通道只翻文本、不转发 `tools`，DeepSeek 系模�
 ```
 
 这种回复以前会原样下发给客户端，Agent 循环拿到 `finish_reason: stop` 后
-静默停住。现在客户端声明了 `tools` 时，AStudio 复用 Trae 的文本还原层
-（`server/platforms/trae/text_tools.py`）：流式用 `Sniffer`、非流式用
-`parse_calls`，把可执行的调用还原成 `delta.tool_calls` /
+静默停住。现在客户端声明了 `tools` 时，AStudio 走**跨平台共享的文本还原层**
+（`server/tools/text_tools.py`，Trae 与 AStudio 共用）：流式用 `Sniffer`、
+非流式用 `parse_calls`，把可执行的调用还原成 `delta.tool_calls` /
 `message.tool_calls`，正文只留模型真正说过的话；整轮只剩空标签或半截调用
 时报 `degenerate_tool_call`，不再下发空正文 + `stop`。没声明 `tools` 的
 请求按纯文本处理，一个字都不改写。
+
+同一层还认 DeepSeek 的**原生特殊 token**（分词器级，不是 DSML）：
+
+```
+<｜｜tool▁calls▁begin｜｜><｜｜tool▁call▁begin｜｜>function<｜｜tool▁sep｜｜>shell
+```json
+{"command": "ls -la"}
+```<｜｜tool▁call▁end｜｜><｜｜tool▁calls▁end｜｜>
+```
+
+`▁` 是 U+2581，竖线可能是全角 `｜` / 半角 `|`、单根或双根；参数载荷可以包在
+` ```json ` 围栏里。这族 token 以前一条都认不出来，整段原样漏进正文。单行
+写法、一次回复多条调用、以及块前后还有说明文字的情况都已覆盖：块前同一行
+有正文视为「格式演示」整段丢弃，行首起块一律当真调用还原。
 
 ## 25. 秒悟（Meoo）
 

@@ -35,7 +35,11 @@
 #          一问一答：没有 tools / 多模态；把 messages 压成一段文本发过去。
 #          正文取 message_type==2 中最后一条非空 message_content.text；收尾是
 #          额外一条 state=='final'（final 先到、正文后落库时再等一会儿）。
-#     → client.chat / open_chat（有 key 走 A，否则走 B）/ agent_chat
+#          智能体反问用户（`thought_chain` 里 ask_user_question，正文恒为空、
+#          永远没有 final）当成本轮回答下发：否则纯 API 客户端只会一直轮询到
+#          超时或拿到空回复（线上实测：输入「1」必现）。
+#     → client.chat / open_chat（有 key 走 A，否则走 B）/ agent_chat /
+#       client.harness_question
 #   · 在售模型目录：GET /modelgw/v1/model-show?agentId=13
 #       → [{modelCode, name, multiplier, isDefault, …}]
 #     `multiplier` = 每个 Token 扣多少墨滴（界面按倍率展示 / 排序）。
@@ -59,6 +63,30 @@
 #     网页作用域（_appId 40）常拿不到 key，桌面作用域（_appId 200,
 #     platform: desktop）再取一次；两者都可能返回 openClawProviders:null
 #     —— 这时账号只能走网页会话，不是「登录失效」。
+#     openClawProviders 有值时形状 = {apiKey, baseUrl, api, models,
+#     timeoutSeconds, defaultModel}，apiKey 就是账号级 dcg- Key。
+#     → client.fetch_api_key / _pick_api_key（refresh 时双作用域自动探测，
+#       取到落盘走模型网关，取不到回落网页会话）
+#   · Key 何时出现（实测）：账号只在网页登录、从没进过桌面端时，
+#     getApiKeyConfigDetail 两个作用域都返回 openClawProviders:null；用桌面
+#     客户端（书灵墨宝）登录 / 使用一次后，服务端即给账号下发 Key，同一份
+#     网页 `_tk` 再查就返回完整 openClawProviders。即「开通 Key」= 登录一次
+#     桌面客户端，不是网页上某个单独开关，也不需要伪造设备。
+#   · 桌面客户端 v0.5.11（D:\Program Files\mobook）实测确认：
+#     - 桌面端内嵌浏览器登录 mobook.me，把 cookie `_tk` 交给本地 DSH 网关，
+#       鉴权头是 `Authorization: <_tk>`（与网页签名接口一致）；
+#     - 本地网关 `http://127.0.0.1:<gatewayPort>`（默认 18798，token 存在
+#       %APPDATA%\mobook\settings.json 的 gatewayToken）；
+#     - 登录后下发的 Key 落在 `%USERPROFILE%\.mobook-harness\.credentials.yaml`
+#       的 `refs.MOBOOK_API_KEY`（实测 `dcg-sk-…`，与 openClawProviders.apiKey
+#       完全一致），DSH 通过 `apiKeyEnv: MOBOOK_API_KEY` 引用；
+#     - 桌面端 provider 的 baseURL 是 `https://autoroute.mobook.me/v1`；
+#       同一个 Key 对 `https://model-gateway.shuwenda.com/v1` 也有效（本项目
+#       用后者，它支持 GET /models，autoroute 不支持）；
+#     - `llmConfig.openClawProviders` 是本地供应商配置，形状与服务端下发一致，
+#       不是另一套凭据；
+#     - 网页 appKey `2A1C74D3…` / appSecret 是前端公共常量，不是账号 Key，
+#       存进 apiKey 字段会 401（client.C.is_account_key 统一排除）。
 #   · 错误映射：401 / 403 / `Illegal authorization` / `未登录` / `登录已过期`
 #     → 掉登录；空正文 + 200 视为成功（删除 / 停止类接口就是这样）；
 #     其余按上游 `message` / `msg` 原话返回。
