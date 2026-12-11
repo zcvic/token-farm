@@ -1336,9 +1336,11 @@ class RaccoonAdapterTest(unittest.TestCase):
                                     'points': 300, 'business_date': day}}
 
         async def fake_bills(access, **kwargs):
+            # 必须是「今天早些时候」的过去时刻：写死 12:39 在上午跑测试时会
+            # 落到未来，被 fresh_grant 当成「刚刚发放」而误判成非 already。
             return [{'points': 300, 'biz_type': 'daily_grant',
                      'grant_at': f'{day} 00:00:00',
-                     'created_at': f'{day} 12:39:24'}]
+                     'created_at': f'{day} 00:05:00'}]
 
         with mock.patch.object(self.adapter, '_token_for',
                                new=self._fake_token), \
@@ -1484,9 +1486,11 @@ class RaccoonAdapterTest(unittest.TestCase):
                                     'points': 300, 'business_date': day}}
 
         async def fake_bills(access, **kwargs):
+            # 「今天早些时候已领」要用过去的时刻：写死 12:39 在上午跑测试时
+            # 会落到未来，被 fresh_grant 当成刚发放，already 判定就反了。
             return [{'points': 300, 'biz_type': 'daily_grant',
                      'grant_at': f'{day} 00:00:00',
-                     'created_at': f'{day} 12:39:24'}]
+                     'created_at': f'{day} 00:05:00'}]
 
         async def fake_prepare(account, access, **kwargs):
             return {'claim_token': 'claim-1', 'points': 300}
