@@ -61,11 +61,20 @@ func (p *Pool) NoteAuthFailure(uid, reason string) bool {
 }
 
 // ClearSessionDead 清连续 12153 计数——账号被证明未死的任何时刻调用：
-// refresh 成功（RunKeepaliveNow）、chat 成功（NoteSuccess）、手工复活（ReviveDisabled）。
+// refresh 成功（RunKeepaliveNow）、chat 成功（NoteSuccess）、手工复活（ReviveDisabled），
+// 以及热重载/重登换上了更新的凭证（upsertLocked）。
 func (p *Pool) ClearSessionDead(uid string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e, ok := p.byUID[uid]; ok && e.sessionDeadFails != 0 {
+	if e, ok := p.byUID[uid]; ok {
+		p.clearSessionDeadLocked(e)
+	}
+}
+
+// clearSessionDeadLocked 是 ClearSessionDead 的持锁版本，供已持有 p.mu 的调用方
+// （upsertLocked）复用；计数本就落盘，清零点同样置脏。
+func (p *Pool) clearSessionDeadLocked(e *entry) {
+	if e.sessionDeadFails != 0 {
 		e.sessionDeadFails = 0
 		p.dirty.Store(true)
 	}

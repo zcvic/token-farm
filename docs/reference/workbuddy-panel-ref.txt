@@ -765,3 +765,16 @@
 #     provider。本仓没有对应 provider 与这套统计面（历轮 COD-14x 同判），
 #     不取任何内容。
 
+# 未同步评估（misakano，2026-12-11，checked 0d040ef743）
+#   · 已取 `eab03247fa` 的池语义半边：重登 / 热重载换上更新凭证 ⇒ 清 12153
+#     连坐计数。落点 upstream/internal/pool/pool.go::upsertLocked（只认访问令牌
+#     确实换了，昵称 / 权重等非令牌字段变更不清），复用 state.go 的持锁版本
+#     clearSessionDeadLocked。回归 upstream/internal/pool/sessiondead_test.go：
+#     TestAdoptNewerTokenClearsSessionDead / TestAdoptNewerNonTokenKeepsSessionDead。
+#     同提交的 renewDead / renew_dead_kind 与面板标签不取：本仓池没有「不可续期」
+#     标记及对应面板表面，语义面不存在。
+#   · `178da9c460` 总积分副标题区分「本区间无请求 / 上游未回积分」、
+#     `654c6038de` 账号备注回落服务端昵称：Go 内嵌面板 UI，本仓面板是独立
+#     Next.js，不适用。
+
+
