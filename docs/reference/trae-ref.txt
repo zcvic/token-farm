@@ -68,6 +68,18 @@
 #     各 4 MiB 的图逐条都判成「没超单张上限」。
 #     测试：test_platform_trae_client.py 新增 7 例（超单张 / 超合计 / 非法
 #     base64 / 远程 URL / 非 user 角色 / 正常通过 / 跨消息累计）。
+#   · 端点级限流 4011（raccoon/coding2api `a643cdbffd`，2026-12 实测）：上游
+#     `llm_utils_chat` 对**整条通路**的调用方限流，形态是 HTTP 200 + 流内 error
+#     帧、无 Retry-After，原文 "We're sorry, your requests have exceeded the
+#     rate limit."。同池零消耗的冷号也会被拒，所以不是账号额度 / 状态问题：
+#     换号、换模型、重登都无效，只能等上游放开。本地把 4011 改判成
+#     503 + `endpoint_rate_limited`（chat.error_from_event / is_endpoint_error），
+#     适配器命中后终止整次请求、不冷却也不累计账号（adapter._is_endpoint_limited），
+#     不能按普通 5xx 走 cooldown_5xx（那会把整池逐号冻结）。
+#     测试：test_platform_trae_client.EndpointRateLimitTest、
+#     test_platform_trae_adapter.ChatRotationStopTest.test_endpoint_rate_limit_*
+#   · 只认结构化 code / 方括号 `[4011]` / 上游原文关键词，不做裸子串匹配：
+#     requestId / 时间戳里的 4011 不能把一次普通失败误判成端点级限流。
 
 # 有意偏离
 #   · 显式 path 导入与扫描页候选行：那是参考仓看板的导入入口，本地用

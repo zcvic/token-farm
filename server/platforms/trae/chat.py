@@ -672,6 +672,15 @@ QUOTA_RETRY_AFTER = 60
 RISK_CODES = ('4015', '4019')
 _RISK_KEYWORDS = ('risk_control', 'risk control', 'unusual activity')
 
+# 端点级限流业务码（`llm_utils_chat`）：上游对**整条通路**的调用方限流，
+# 实测是 HTTP 200 + 流内 error 帧、无 Retry-After，原文
+# "We're sorry, your requests have exceeded the rate limit."。同池零消耗的
+# 冷号也会被拒，所以不是账号额度/状态问题：换号、换模型、重登都无效，只能
+# 等上游放开。适配器据此零账号惩罚并终止整次请求（见 adapter._is_endpoint_limited），
+# 不能按普通 5xx 给账号记冷却（raccoon/coding2api a643cdbffd，issue #205）。
+ENDPOINT_CODE = '4011'
+_ENDPOINT_KEYWORDS = ('your requests have exceeded the rate limit',)
+
 
 def is_risk_error(data: Any) -> bool:
     """错误体是否表示 4015 / 4019 风控。
@@ -698,6 +707,29 @@ def is_risk_error(data: Any) -> bool:
     if any(word in lowered for word in _RISK_KEYWORDS):
         return True
     return any(f'[{code}]' in text for code in RISK_CODES)
+
+
+def is_endpoint_error(data: Any) -> bool:
+    """错误体是否表示 4011 端点级限流。
+
+    只认结构化 `code` / `Code` 与方括号包裹的业务码（`[4011]`），外加上游
+    原文关键词；**不做裸子串匹配**，否则 requestId / 时间戳里的 4011 会把
+    一次普通失败误判成端点级限流（那样会终止整次请求、不换号）。
+    """
+    if isinstance(data, dict):
+        code = data.get('code')
+        if code is None:
+            code = data.get('Code')
+        if str(code if code is not None else '').strip() == ENDPOINT_CODE:
+            return True
+        text = ' '.join(str(data.get(key) or '')
+                        for key in ('message', 'msg', 'error', 'Message'))
+    else:
+        text = str(data or '')
+    lowered = text.lower()
+    if any(word in lowered for word in _ENDPOINT_KEYWORDS):
+        return True
+    return f'[{ENDPOINT_CODE}]' in text
 
 
 def is_quota_error(data: Any) -> bool:
@@ -728,8 +760,18 @@ def error_from_event(data: Any, *, payload: Any = None) -> PlatformError:
     4008 单独改判成 429：客户端会按限流退避，而不是把「额度用尽」当成
     「网关坏了」反复重试；同时它不会被误认成 4015/4019 风控（那两条才需要
     冷却或换号）。4015/4019 则改判成 403 + `risk_control`，让适配器在换号
-    之前就识别出来。
+    之前就识别出来。4011 是端点级限流，改判成 503 + `endpoint_rate_limited`：
+    适配器据此终止整次请求且不惩罚任何账号（换号只会让同一份拒绝在多个号上
+    各撞一次）。
     """
+    if is_endpoint_error(data):
+        return PlatformError(
+            'Trae 端点级限流（4011：upstream endpoint is rate limiting this '
+            'deployment）。上游对整条 llm_utils_chat 通路限流，不是单个账号的'
+            '额度或状态问题——换号、换模型、重登都无效，网关不会冷却任何账号；'
+            '请稍后重试。上游详情：%s' % _error_text(data),
+            status=503, code='endpoint_rate_limited',
+            payload=payload if payload is not None else data)
     if is_quota_error(data):
         return PlatformError(
             'Trae 免费额度已用尽（4008 quota exceeded），额度会随套餐重置恢复；'
