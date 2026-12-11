@@ -30,6 +30,7 @@ from . import catalog, constants as C
 __all__ = ['chat', 'open_chat', 'fetch_models', 'fetch_balance',
            'fetch_membership', 'fetch_plan_config', 'read_daily_grant',
            'read_popups', 'complete_popup', 'migrate_billing',
+           'exchange_model_token', 'exchange_model_token_sync',
            'uid_from_model_token']
 
 
@@ -437,6 +438,83 @@ async def _studio_json(path: str, session: dict, *, method: str = 'GET',
             status=502 if response.status_code >= 500 else 400,
             code='upstream_error', payload=payload)
     return envelope.get('data')
+
+
+def _bearer_from_response(response: httpx.Response, *, label: str) -> str:
+    """换发接口的响应 → `modelBearerToken`；失败按账号面同一口径抛错。"""
+    if response.status_code in (401, 403):
+        raise PlatformError('AStudio 会话已失效，请重新登录', status=401,
+                            code='login_expired')
+    payload = gw.json_or_none(response)
+    envelope = payload if isinstance(payload, dict) else {}
+    code = envelope.get('code')
+    if (response.status_code >= 400 or envelope.get('flag') is False
+            or (code is not None and code != 0)):
+        if code == 80000 or '重新登录' in str(envelope.get('desc') or ''):
+            raise PlatformError('AStudio 会话已失效，请重新登录', status=401,
+                                code='login_expired')
+        desc = str(envelope.get('desc') or '')
+        raise PlatformError(
+            f'AStudio {label}失败（HTTP {response.status_code}'
+            + (f'：{desc}' if desc else '') + '）',
+            status=502 if response.status_code >= 500 else 400,
+            code='upstream_error', payload=payload)
+    data = envelope.get('data')
+    token = str((data or {}).get('modelBearerToken') or '').strip() \
+        if isinstance(data, dict) else ''
+    if not token:
+        raise PlatformError(f'AStudio {label}失败：响应里没有 modelBearerToken',
+                            status=502, code='upstream_error', payload=payload)
+    return token
+
+
+async def exchange_model_token(session: dict, *, proxy: str | None = None,
+                               timeout: float = C.REQUEST_TIMEOUT) -> str:
+    """用网页会话 Cookie 换发模型凭据（桌面端启动时的同款 `auth/bearer-token`）。
+
+    返回 `modelBearerToken`（JWT）。只拿到 Cookie 的账号靠它补出对话凭据；
+    换发不会作废旧 token，所以反复调用是安全的（桌面端每次启动都调一次）。
+    """
+    data = await _studio_json(C.BEARER_TOKEN_PATH, session, method='POST',
+                              proxy=proxy, timeout=timeout)
+    token = str((data or {}).get('modelBearerToken') or '').strip() \
+        if isinstance(data, dict) else ''
+    if not token:
+        raise PlatformError('AStudio 换发模型凭据失败：响应里没有 modelBearerToken',
+                            status=502, code='upstream_error', payload=data)
+    return token
+
+
+def exchange_model_token_sync(session: dict, *, proxy: str | None = None,
+                              timeout: float = C.REQUEST_TIMEOUT) -> str:
+    """`exchange_model_token` 的同步版：导入流程在**线程**里跑（`to_thread`），
+    而共享的 `config.http_client` 连接池绑在事件循环上，不能跨线程用。
+
+    与 Kilo / Loomy 的登录线程同一口径：一次性 `httpx.Client`，
+    `trust_env=False`，只有显式选中代理时才挂代理。
+    """
+    cookie = _cookie(session)
+    if not cookie:
+        raise PlatformError('AStudio 账号缺少网页会话', status=400,
+                            code='no_cookie')
+    headers = {
+        'accept': 'application/json',
+        'clientType': C.CLIENT_TYPE,
+        'studioVersion': C.STUDIO_VERSION,
+        'cookie': cookie,
+        'User-Agent': C.UA,
+    }
+    selected = gw.selected_proxy(proxy)
+    kwargs: dict[str, Any] = {'timeout': timeout, 'trust_env': False}
+    if selected:
+        kwargs['proxy'] = selected
+    url = C.STUDIO_API_BASE + C.BEARER_TOKEN_PATH
+    try:
+        with httpx.Client(**kwargs) as client:
+            response = client.post(url, headers=headers)
+    except httpx.HTTPError as exc:
+        raise gw.network_error('AStudio 换发模型凭据', exc) from exc
+    return _bearer_from_response(response, label='换发模型凭据')
 
 
 async def fetch_balance(session: dict, *, proxy: str | None = None,

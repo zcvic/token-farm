@@ -35,6 +35,17 @@
 #   · 只有模型凭据、没有网页会话的账号：`checkin_eligible = False`，签到与
 #     积分查询都不可用（模型网关不提供余额）。
 #     → adapter.checkin_eligible / credits
+#   · 用网页会话换发模型凭据（桌面端启动时同款）：
+#       POST https://agent.xfyun.cn/xingchen-studio/auth/bearer-token
+#       clientType: 21 / studioVersion: 3.5.5 / cookie: <ssoSessionId + account_id + token>
+#       → data.modelBearerToken（HS256 JWT，实测 3 年有效；换发不作废旧 token，
+#         桌面端每次启动都换一次）
+#     所以只拿到 Cookie 也能对话：导入时缺模型凭据就现场换发，刷新时缺（或
+#     force）再换一次。换发失败不阻断导入——签到 / 积分照常，账号只缺对话。
+#     把整段 Cookie 误填进模型凭据框的账号也靠这一步救回来（否则网关报
+#     `HMAC signature cannot be verified: apikey not found`）。
+#     → constants.BEARER_TOKEN_PATH，client.exchange_model_token(_sync)，
+#       adapter.import_account / refresh_account
 
 #   · 新计费迁移（插件 0.2.8 / 桌面端 3.6.0 起）：
 #       POST https://astronstudio-api-volces-prod.xf-yun.com/billing-migration/api/migration/start

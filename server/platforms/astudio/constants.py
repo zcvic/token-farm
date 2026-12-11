@@ -45,6 +45,10 @@ CLIENT_TYPE = '21'          # 桌面端身份：21 = Windows，22 = macOS
 STUDIO_VERSION = '3.5.5'
 
 # ── 账号面路径 ──────────────────────────────────────────────
+# 换发模型凭据：桌面端启动时用网页会话 Cookie 调一次，返回 modelBearerToken
+# （JWT，实测 3 年有效；换发后旧 token 仍可用）。只拿到 Cookie 时靠它补出
+# 对话凭据，不必让用户自己去抓 JWT。
+BEARER_TOKEN_PATH = 'auth/bearer-token'
 POINTS_BALANCE_PATH = 'points/balance'
 MEMBERSHIP_ME_PATH = 'membership/me'
 PLAN_CONFIG_PATH = 'membership/plan-config'

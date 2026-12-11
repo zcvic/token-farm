@@ -86,6 +86,26 @@ class AStudioStoreTest(unittest.TestCase):
             'uid': 'as_2', 'modelBearerToken': _MODEL_TOKEN})
         self.assertFalse(public['has_console_token'])
 
+    def test_usable_model_token_rejects_cookie(self) -> None:
+        # 整段 Cookie 冒充模型凭据：不算对话凭据（否则界面显示正常、调用必失败）。
+        self.assertEqual(store.usable_model_token(_COOKIE), '')
+        self.assertEqual(store.usable_model_token(_MODEL_TOKEN), _MODEL_TOKEN)
+        self.assertEqual(store.usable_model_token(''), '')
+        self.assertEqual(store.usable_model_token(None), '')
+
+    def test_public_account_treats_cookie_credential_as_missing(self) -> None:
+        public = store.public_account({
+            'uid': 'as_3', 'modelBearerToken': _COOKIE,
+            'sessionToken': 'web-token', 'accountId': 'acc-42'})
+        self.assertFalse(public['has_token'])
+        self.assertFalse(public['has_model_bearer_token'])
+        self.assertTrue(public['has_console_token'])
+        # 凭据列不再显示那段 Cookie；前端在 `token_preview` 为空时退回
+        # `console_token_preview`（见 PlatformAccountsPanel 的 credentialText）。
+        self.assertEqual(public['token_preview'], '')
+        self.assertEqual(public['console_token_preview'],
+                         store.mask('web-token'))
+
 
 class AStudioCatalogTest(unittest.TestCase):
     def test_seed_models_present(self) -> None:
@@ -294,6 +314,83 @@ class AStudioBillingMigrationTest(unittest.TestCase):
         self.assertEqual(seen, [])
 
 
+class _FakeSyncResp:
+    """同步响应的替身：`gw.json_or_none` 只读 `.text` 与 `.status_code`。"""
+
+    def __init__(self, payload: object, status: int = 200) -> None:
+        self.status_code = status
+        self.text = '' if payload is None else json.dumps(
+            payload, ensure_ascii=False)
+
+
+class _FakeSyncClient:
+    """同步 httpx 客户端的替身：记下请求，按脚本回响应。"""
+
+    def __init__(self, responses: list[_FakeSyncResp],
+                 sink: list[dict] | None = None) -> None:
+        self._responses = responses
+        self._sink = sink if sink is not None else []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def post(self, url, *, headers, **kwargs):
+        self._sink.append({'url': url, 'headers': dict(headers)})
+        return self._responses.pop(0)
+
+
+class AStudioTokenExchangeTest(unittest.TestCase):
+    """Cookie → 模型凭据换发：请求形状与失败口径。"""
+
+    def test_posts_cookie_with_desktop_headers(self) -> None:
+        sink: list[dict] = []
+        fake = _FakeSyncClient([_FakeSyncResp(
+            {'flag': True, 'code': 0,
+             'data': {'modelBearerToken': 'exchanged.jwt.token'}})], sink)
+        with mock.patch.object(client.httpx, 'Client', lambda **kw: fake):
+            token = client.exchange_model_token_sync(
+                {'ssoSessionId': 'sso-1', 'accountId': 'acc-42',
+                 'token': 'web-token'})
+        self.assertEqual(token, 'exchanged.jwt.token')
+        self.assertEqual(len(sink), 1)
+        req = sink[0]
+        self.assertEqual(req['url'], C.STUDIO_API_BASE + C.BEARER_TOKEN_PATH)
+        self.assertEqual(req['headers']['clientType'], C.CLIENT_TYPE)
+        self.assertEqual(req['headers']['studioVersion'], C.STUDIO_VERSION)
+        self.assertIn('ssoSessionId=sso-1', req['headers']['cookie'])
+        self.assertIn('account_id=acc-42', req['headers']['cookie'])
+
+    def test_missing_session_never_calls_out(self) -> None:
+        sink: list[dict] = []
+        fake = _FakeSyncClient([], sink)
+        with mock.patch.object(client.httpx, 'Client', lambda **kw: fake):
+            with self.assertRaises(PlatformError) as caught:
+                client.exchange_model_token_sync({})
+        self.assertEqual(caught.exception.code, 'no_cookie')
+        self.assertEqual(sink, [])
+
+    def test_401_is_login_expired(self) -> None:
+        fake = _FakeSyncClient([_FakeSyncResp(None, status=401)])
+        with mock.patch.object(client.httpx, 'Client', lambda **kw: fake):
+            with self.assertRaises(PlatformError) as caught:
+                client.exchange_model_token_sync(
+                    {'ssoSessionId': 'sso-1', 'accountId': 'acc-42'})
+        self.assertEqual(caught.exception.status, 401)
+        self.assertEqual(caught.exception.code, 'login_expired')
+
+    def test_envelope_without_token_is_error(self) -> None:
+        fake = _FakeSyncClient([_FakeSyncResp({'flag': True, 'code': 0,
+                                               'data': {}})])
+        with mock.patch.object(client.httpx, 'Client', lambda **kw: fake):
+            with self.assertRaises(PlatformError) as caught:
+                client.exchange_model_token_sync(
+                    {'ssoSessionId': 'sso-1', 'accountId': 'acc-42'})
+        self.assertEqual(caught.exception.status, 502)
+
+
 class AStudioAdapterTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -306,6 +403,14 @@ class AStudioAdapterTest(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
         self.adapter = AStudioAdapter()
+        # 导入时只有 Cookie 会现场换发模型凭据；默认让换发失败，测试保持离线
+        # （需要成功路径的用例自己再打一次桩）。
+        self._exchange = mock.patch.object(
+            client, 'exchange_model_token_sync',
+            side_effect=PlatformError('离线测试：不换发', status=400,
+                                      code='upstream_error'))
+        self._exchange.start()
+        self.addCleanup(self._exchange.stop)
         # 签到等待入账的轮询间隔压成 0，测试不等真时间。
         poll = mock.patch.object(__import__(
             'server.platforms.astudio.adapter', fromlist=['x']),
@@ -338,6 +443,77 @@ class AStudioAdapterTest(unittest.TestCase):
         self.assertFalse(public['has_model_bearer_token'])
         raw = store.read_account(public['uid'])
         self.assertTrue(self.adapter.checkin_eligible(raw))
+        # 换发失败不阻断导入：仍然是一条可签到的账号，且不谎报掉登录。
+        self.assertEqual(raw['loginState'], '正常')
+        self.assertEqual(raw['lastRefreshError'], '')
+
+    def test_import_cookie_only_exchanges_model_token(self) -> None:
+        with mock.patch.object(client, 'exchange_model_token_sync',
+                               return_value='exchanged.jwt.token') as exchange:
+            public = self.adapter.import_account({'cookie': _COOKIE})
+        self.assertTrue(public['has_model_bearer_token'])
+        self.assertTrue(public['has_console_token'])
+        raw = store.read_account(public['uid'])
+        self.assertEqual(raw['modelBearerToken'], 'exchanged.jwt.token')
+        self.assertEqual(raw['loginState'], '正常')
+        self.assertEqual(raw['lastRefreshError'], '')
+        # 传过去的就是从 Cookie 拆出来的网页会话。
+        session = exchange.call_args.args[0]
+        self.assertEqual(session['accountId'], 'acc-42')
+        self.assertEqual(session['token'], 'web-token')
+        self.assertEqual(session['ssoSessionId'], 'sso-1')
+
+    def test_import_cookie_pasted_as_model_token_is_recovered(self) -> None:
+        # 真实事故：用户把整段 Cookie 填进「模型凭据」框，落盘后调模型网关报
+        # 「HMAC signature cannot be verified」。重新导入时应认回网页会话并
+        # 换发出真正的 JWT，而不是把 Cookie 当 Bearer 存下去。
+        with mock.patch.object(client, 'exchange_model_token_sync',
+                               return_value='exchanged.jwt.token'):
+            public = self.adapter.import_account({'key': _COOKIE})
+        raw = store.read_account(public['uid'])
+        self.assertEqual(raw['modelBearerToken'], 'exchanged.jwt.token')
+        self.assertTrue(raw['accountId'])
+        self.assertTrue(self.adapter.checkin_eligible(raw))
+
+    def test_import_expired_session_without_token_reports_login_expired(
+            self) -> None:
+        with mock.patch.object(
+                client, 'exchange_model_token_sync',
+                side_effect=PlatformError('会话已失效', status=401,
+                                          code='login_expired')):
+            public = self.adapter.import_account({'cookie': _COOKIE})
+        self.assertFalse(public['has_model_bearer_token'])
+        raw = store.read_account(public['uid'])
+        self.assertEqual(raw['loginState'], '登录已失效')
+        self.assertIn('会话已失效', raw['lastRefreshError'])
+
+    def test_import_keeps_existing_token_when_exchange_fails(self) -> None:
+        # 重导入时只贴了新 Cookie：换发失败不能把旧的可用模型凭据抹掉。
+        self._seed(uid='acc-42')
+        with mock.patch.object(
+                client, 'exchange_model_token_sync',
+                side_effect=PlatformError('网络错误', status=502,
+                                          code='upstream_error')):
+            public = self.adapter.import_account({'cookie': _COOKIE})
+        self.assertTrue(public['has_model_bearer_token'])
+        raw = store.read_account(public['uid'])
+        self.assertEqual(raw['modelBearerToken'], _MODEL_TOKEN)
+        self.assertEqual(raw['loginState'], '正常')
+
+    def test_import_repaired_account_clears_stale_error(self) -> None:
+        # 脏数据账号在盘上带着「HMAC … apikey not found」：换发成功后这条旧
+        # 错误必须消失，否则前端按 `lastRefreshError` 把它判成「需处理」。
+        self._seed(uid='acc-42', modelBearerToken=_COOKIE,
+                   lastRefreshError='HMAC signature cannot be verified: '
+                                    'apikey not found')
+        with mock.patch.object(client, 'exchange_model_token_sync',
+                               return_value='exchanged.jwt.token'):
+            public = self.adapter.import_account({'cookie': _COOKIE})
+        raw = store.read_account(public['uid'])
+        self.assertEqual(raw['modelBearerToken'], 'exchanged.jwt.token')
+        self.assertEqual(raw['lastRefreshError'], '')
+        self.assertEqual(public['login_state'], '正常')
+        self.assertTrue(public['has_token'])
 
     def test_import_accepts_bearer_token_alias(self) -> None:
         # 管理页的说明与占位符教用户写 {"bearer_token": ...}；不认这个别名
@@ -500,6 +676,64 @@ class AStudioAdapterTest(unittest.TestCase):
         self._seed(sessionToken='', ssoSessionId='', accountId='')
         with self.assertRaises(PlatformError):
             asyncio.run(self.adapter.credits('as_1'))
+
+    def test_refresh_repairs_cookie_stored_as_model_token(self) -> None:
+        # 历史脏数据（Cookie 存进了模型凭据字段）：刷新时当作没有模型凭据，
+        # 用网页会话换发一份真正的 JWT 并落盘，那条 HMAC 报错也随之清掉。
+        self._seed(modelBearerToken=_COOKIE,
+                   lastRefreshError='HMAC signature cannot be verified: '
+                                    'apikey not found')
+        calls: list[str] = []
+
+        async def fake_exchange(session, **kwargs):
+            return 'fresh.jwt.token'
+
+        async def fake_models(auth, **kwargs):
+            calls.append(auth['key'])
+            return []
+
+        async def fake_balance(session, **kwargs):
+            return {'totalBalance': 10.0}
+
+        async def fake_membership(session, **kwargs):
+            return {}
+
+        with mock.patch.object(client, 'exchange_model_token', new=fake_exchange), \
+                mock.patch.object(client, 'fetch_models', new=fake_models), \
+                mock.patch.object(client, 'fetch_balance', new=fake_balance), \
+                mock.patch.object(client, 'fetch_membership', new=fake_membership):
+            asyncio.run(self.adapter.refresh_account('as_1'))
+        raw = store.read_account('as_1')
+        self.assertEqual(raw['modelBearerToken'], 'fresh.jwt.token')
+        self.assertEqual(raw['lastRefreshError'], '')
+        self.assertEqual(calls, ['fresh.jwt.token'])
+
+    def test_refresh_exchange_failure_keeps_working_token(self) -> None:
+        # 已有可用模型凭据时，换发失败（force 刷新）不该把账号判成失效。
+        self._seed()
+        seen: list[str] = []
+
+        async def fake_exchange(session, **kwargs):
+            raise PlatformError('会话已失效', status=401, code='login_expired')
+
+        async def fake_models(auth, **kwargs):
+            seen.append(auth['key'])
+            return []
+
+        async def fake_balance(session, **kwargs):
+            return {'totalBalance': 10.0}
+
+        async def fake_membership(session, **kwargs):
+            return {}
+
+        with mock.patch.object(client, 'exchange_model_token', new=fake_exchange), \
+                mock.patch.object(client, 'fetch_models', new=fake_models), \
+                mock.patch.object(client, 'fetch_balance', new=fake_balance), \
+                mock.patch.object(client, 'fetch_membership', new=fake_membership):
+            public = asyncio.run(self.adapter.refresh_account('as_1', force=True))
+        self.assertTrue(public['has_model_bearer_token'])
+        self.assertEqual(public['login_state'], '正常')
+        self.assertEqual(seen, [_MODEL_TOKEN])
 
     def test_chat_via_gateway_uses_model_token(self) -> None:
         self._seed()

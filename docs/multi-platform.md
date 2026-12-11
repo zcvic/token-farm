@@ -3350,6 +3350,14 @@ Authorization: Bearer <modelBearerToken>
 账号面在 `https://agent.xfyun.cn/xingchen-studio/`，请求头
 `clientType: 21` / `studioVersion: 3.5.5`，信封统一 `{flag:true, code:0}`。
 
+**只贴 Cookie 也能对话**：导入时若没有模型凭据，会用 Cookie 调
+`POST auth/bearer-token` 换发 `modelBearerToken`（JWT，实测 3 年有效，换发
+不作废旧 token）；刷新时凭据缺失（或 `force`）也会再换一次。换发失败不阻断
+导入——账号以「仅签到」形态落地，仍可查积分 / 签到，重导入或刷新时会重试。
+把整段 Cookie 误填进「模型凭据」框的账号也会被认回网页会话并换发，不再拿
+Cookie 当 `Bearer` 打到网关（那种账号上游报
+`HMAC signature cannot be verified: apikey not found`）。
+
 ### 24.3 积分与签到
 
 - 余额：`GET points/balance` → `totalBalance`；

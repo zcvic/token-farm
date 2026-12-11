@@ -5,6 +5,8 @@
   · 选号 / 并发 / 目录由 `GatewayAdapter` 提供；
   · 两种凭据：模型凭据（`modelBearerToken`）管对话 / 目录，网页会话
     （`sessionToken` + `accountId`，可带 `ssoSessionId`）管积分 / 签到；
+    只拿到网页会话时用 `POST auth/bearer-token` 换发模型凭据（导入 / 刷新时
+    自动做，失败则账号以「仅签到」形态落地）；
   · 对话是 OpenAI Responses，由 `client.py` 翻译成 Chat 形状；
   · 签到以「每日登录赠送」GRANT 流水为唯一判据：已有流水 = 已签；没有才
     complete 每日奖励弹窗，再以流水认定，流水不出现就不算成功。
@@ -108,7 +110,7 @@ class AStudioAdapter(GatewayAdapter):
 
     # ── 凭据 ──────────────────────────────────────────────
     def _auth(self, account: dict) -> dict:
-        return {'key': str(account.get('modelBearerToken') or '').strip()}
+        return {'key': self._credential(account)}
 
     def _session(self, account: dict) -> dict:
         return {
@@ -118,7 +120,11 @@ class AStudioAdapter(GatewayAdapter):
         }
 
     def _credential(self, account: dict) -> str:
-        return str(account.get('modelBearerToken') or '').strip()
+        # 历史脏数据：整段 Cookie 被误填进「模型凭据」框。它不是 Bearer，拿去
+        # 调模型网关只会得到 `HMAC signature cannot be verified: apikey not
+        # found`；`usable_model_token` 会把它当作没有模型凭据，让它走换发流程
+        # 补出真正的 JWT（面板的 `has_token` 也走同一口径）。
+        return store.usable_model_token(account.get('modelBearerToken'))
 
     def checkin_eligible(self, account: dict) -> bool:
         # 批量签到传进来的是 `public_account`：明文会话字段不在，只能看
@@ -149,6 +155,17 @@ class AStudioAdapter(GatewayAdapter):
             session_token = session_token or parsed.get('sessionToken', '')
             account_id = account_id or parsed.get('accountId', '')
             sso = sso or parsed.get('ssoSessionId', '')
+        # 整段 Cookie 被误填进「模型凭据」框是常见错误：它的开头是
+        # `ssoSessionId=…` 而不是 JWT，拿去当 Bearer 会得到
+        # 「HMAC signature cannot be verified」。这里把它认回网页会话，
+        # 再走下面的换发流程补出真正的模型凭据。
+        if model_token:
+            parsed = store.parse_cookie(model_token)
+            if parsed:
+                session_token = session_token or parsed.get('sessionToken', '')
+                account_id = account_id or parsed.get('accountId', '')
+                sso = sso or parsed.get('ssoSessionId', '')
+                model_token = ''
         if not model_token and not (account_id
                                     and (session_token or sso)):
             raise PlatformError(
@@ -162,13 +179,56 @@ class AStudioAdapter(GatewayAdapter):
         except ValueError as exc:
             raise PlatformError(str(exc), status=400,
                                 code='invalid_account') from exc
-
         old = store.read_account(uid) or {}
+
+        session = {'token': session_token, 'ssoSessionId': sso,
+                   'accountId': account_id}
+        # 只有网页会话、没有模型凭据：用 Cookie 现场换发（桌面端启动时同款
+        # 接口）。失败不阻断导入——签到 / 查积分仍然可用，只是不能对话；
+        # 之后点「刷新」或重新导入时会再试一次。
+        exchange_error = ''
+        exchange_expired = False
+        if not model_token and (account_id and (session_token or sso)):
+            # 与 Loomy 一致：换发也从账号绑定的线路出去（重导入沿用旧绑定），
+            # 否则登录 IP 与后续对话 IP 不一致，在风控里是特征变化。线路配置
+            # 有问题时按换发失败处理（不阻断导入），账号先以「仅签到」落地。
+            route_hint = {
+                'uid': uid,
+                'proxy': _pick(raw, 'proxy', 'egress')
+                or str(old.get('proxy') or ''),
+            }
+            try:
+                model_token = client.exchange_model_token_sync(
+                    session, proxy=self._proxy_for(route_hint),
+                    timeout=runtime_settings.request_timeout(self.name))
+            except PlatformError as exc:
+                exchange_error = exc.message
+                exchange_expired = exc.status == 401
+
+        # 旧值同样要过 `usable_model_token`：脏数据（Cookie 冒充的凭据）不能
+        # 当作「已有可用模型凭据」保留下来，否则换发失败时它又会留在盘上。
+        old_token = str(old.get('modelBearerToken') or '').strip()
+        final_token = model_token or store.usable_model_token(old_token)
+        dirty_token = bool(old_token) and not store.usable_model_token(old_token)
+        # 换发失败只在「没有可用模型凭据、且会话确实过期」时才标失效；
+        # 网络抖动之类的失败保留旧状态，别把还能用的账号标成掉登录。
+        expired = bool(exchange_expired and not final_token)
+        # 这次导入拿到了能用的模型凭据（自己填的或刚换发的）：盘上那条旧的
+        # 「调用失败」已经不成立了。不清掉的话，面板会拿 `lastRefreshError`
+        # 判成「需处理」，用户修好了却仍看到红字。盘上原本是 Cookie 冒充的
+        # 废值（`HMAC … apikey not found` 说的就是它）时同理。
+        # 其余换发失败（网络抖动 / 上游 4xx）不写错误：账号已按「仅签到」
+        # 正常落地，写上去会被前端当成「签到失败」红字。
+        if expired:
+            last_error = exchange_error[:200]
+        elif model_token or dirty_token:
+            last_error = ''
+        else:
+            last_error = str(old.get('lastRefreshError') or '')
         account = {
             **old,
             'uid': uid,
-            'modelBearerToken': model_token
-            or str(old.get('modelBearerToken') or ''),
+            'modelBearerToken': final_token,
             'sessionToken': session_token or str(old.get('sessionToken') or ''),
             'accountId': account_id or str(old.get('accountId') or ''),
             'ssoSessionId': sso or str(old.get('ssoSessionId') or ''),
@@ -178,8 +238,8 @@ class AStudioAdapter(GatewayAdapter):
             'email': _pick(raw, 'email') or str(old.get('email') or ''),
             'proxy': _pick(raw, 'proxy', 'egress') or str(old.get('proxy') or ''),
             'source': _pick(raw, 'source') or str(old.get('source') or 'manual'),
-            'lastRefreshError': '',
-            'loginState': '正常',
+            'lastRefreshError': last_error,
+            'loginState': '登录已失效' if expired else '正常',
         }
         self._credits.pop(uid, None)
         return store.public_account(store.save_account(account))
@@ -210,6 +270,35 @@ class AStudioAdapter(GatewayAdapter):
         timeout = runtime_settings.credits_timeout(self.name)
         patch: dict[str, Any] = {'refreshedAt': store.iso_from_epoch(time.time())}
         invalid = False
+        # 盘上存的是 Cookie 冒充的「模型凭据」（历史脏数据）：`_credential`
+        # 已经把它当空，这里顺手从盘上清掉，免得面板 / 导出继续带着这段废值；
+        # 那条「HMAC … apikey not found」也不再成立，一并清掉，由下面的换发
+        # 结果重新决定状态。
+        stored_token = str(account.get('modelBearerToken') or '').strip()
+        if stored_token and not model_token:
+            patch['modelBearerToken'] = ''
+            patch['lastRefreshError'] = ''
+        # 只有网页会话的账号：先用 Cookie 换发模型凭据（桌面端启动时同款）。
+        # 换发不会作废旧 token，因此「有 token 也换一次」只在 force 时才做，
+        # 平时只补缺失的那份，避免每次刷新都打一次上游。
+        if self.checkin_eligible(account) and (not model_token or force):
+            try:
+                fresh = await client.exchange_model_token(
+                    session, proxy=self._proxy_for(account), timeout=timeout)
+            except PlatformError as exc:
+                patch['consoleState'] = 'expired' if exc.status == 401 else 'error'
+                patch['consoleError'] = exc.message[:200]
+                # 只有「原本就没有模型凭据」时，换发失败才代表账号不可用；
+                # 已有 token 的账号换发失败（会话过期 / 网络抖动）不该把还能
+                # 用的模型凭据判死，留给下面的 fetch_models 探活。
+                if exc.status == 401 and not model_token:
+                    invalid = True
+                    patch['loginState'] = '登录已失效'
+                    patch['lastRefreshError'] = exc.message[:200]
+            else:
+                if fresh and fresh != model_token:
+                    model_token = fresh
+                    patch['modelBearerToken'] = fresh
         if model_token:
             try:
                 await client.fetch_models({'key': model_token},
