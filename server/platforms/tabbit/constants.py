@@ -34,6 +34,15 @@ BASE_INFO_PATH = '/proxy/v0/user/base-info'
 SIGNIN_STATUS_PATH = '/api/commerce/activity/v1/sign-in/status?scene_codes=desktop_pet'
 SIGNIN_PATH = '/api/commerce/activity/v1/sign-in'
 
+# ── 网页登录 ────────────────────────────────────────────────
+# 网页登录页（国内站）。登录后前端会种 `user_id` 与 `token` / NextAuth 会话
+# cookie，账号就是那份 Cookie；没有设备码 / 回环回调 / 可用的服务端短信接口。
+LOGIN_URL = 'https://web.tabbit.com/login'
+# 登录页 JS 用到的接口，作为协议事实保留（纯服务端发码会撞美团滑块，见 login.py）。
+LOGIN_PATH = '/proxy/v0/oauth/login'
+SEND_CODE_PATH = '/proxy/v0/oauth/send-verification-code'
+LOGOUT_PATH = '/proxy/v0/oauth/logout'
+
 # 签到只认桌面宠物这一个场景；别的名字回 SIGN_IN_SCENE_UNSUPPORTED。
 SIGN_IN_SCENES = ['desktop_pet']
 

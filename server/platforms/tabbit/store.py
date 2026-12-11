@@ -17,6 +17,12 @@ import re
 from ..keystore import AccountStore, epoch_from_iso, epoch_from_time, iso_from_epoch
 
 
+# 网页登录只拿到 NextAuth 会话时，这些 cookie 名说明凭据是「整段 Cookie」而不是
+# 一个叫 `token` 的值，必须原样回放。
+SESSION_COOKIE_NAMES = ('next-auth.session-token',
+                        '__Secure-next-auth.session-token')
+
+
 def normalize_token(raw: object) -> str:
     """去掉 `cookie:` / `authorization:` 前缀、`Bearer `、引号与空白。"""
     text = str(raw or '').strip()
@@ -41,10 +47,46 @@ def claims_of(token: object) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+def _cookie_pairs(text: str) -> dict[str, str]:
+    """把 `a=1; b=2` 拆成字典（同名取最后一次，与浏览器回放一致）。"""
+    pairs: dict[str, str] = {}
+    for part in text.split(';'):
+        at = part.find('=')
+        if at < 0:
+            continue
+        key = part[:at].strip()
+        value = part[at + 1:].strip().strip('"').strip("'")
+        if key:
+            pairs[key] = value
+    return pairs
+
+
+def _split_token(text: str) -> tuple[str, str]:
+    """从整段 Cookie / 裸凭据里取 `(token, uid)`。"""
+    if '=' not in text:
+        return text, ''
+    pairs = _cookie_pairs(text)
+    uid = (pairs.get('user_id') or pairs.get('userId')
+           or pairs.get('uid') or '')
+    if pairs.get('token') or pairs.get('_token'):
+        return pairs.get('token') or pairs.get('_token') or '', uid
+    if any(pairs.get(name) for name in SESSION_COOKIE_NAMES):
+        # 只有 NextAuth 会话 cookie：整段回放，别把它塞进 `token=`。
+        return text, uid
+    return text, uid
+
+
 def parse_credentials(raw: object) -> tuple[str, str, str]:
     """把粘贴内容解析成 `(token, uid, site)`。
 
-    接受：裸 JWT、`token=…; user_id=…` 整段 Cookie、`{token,userId,site}` JSON。
+    接受：
+
+      · 裸 JWT（当作 `token` cookie）；
+      · 整段 Cookie（`token=…; user_id=…`，或只有 `next-auth.session-token`）；
+      · `{token, userId, site}` / `{cookie, user_id, site}` JSON。
+
+    只有 NextAuth 会话 cookie 时**整段回放**，不会把它塞进 `token=`——那样会
+    变成另一个不存在的 cookie，上游一定 401。
     """
     text = normalize_token(raw)
     token = ''
@@ -56,24 +98,18 @@ def parse_credentials(raw: object) -> tuple[str, str, str]:
         except ValueError:
             obj = {}
         if isinstance(obj, dict):
-            token = str(obj.get('token') or obj.get('cookie')
-                        or obj.get('access') or '')
+            site = str(obj.get('site') or '')
             uid = str(obj.get('userId') or obj.get('user_id')
                       or obj.get('uid') or '')
-            site = str(obj.get('site') or '')
-    elif '=' in text:
-        for part in text.split(';'):
-            at = part.find('=')
-            if at < 0:
-                continue
-            key = part[:at].strip()
-            value = part[at + 1:].strip().strip('"').strip("'")
-            if key in ('token', '_token'):
-                token = value
-            elif key in ('user_id', 'userId', 'uid'):
-                uid = value
+            candidate = str(obj.get('token') or obj.get('cookie')
+                            or obj.get('access') or obj.get('session') or '')
+            if candidate:
+                token, cookie_uid = _split_token(candidate)
+                uid = uid or cookie_uid
+        else:
+            token = text
     else:
-        token = text
+        token, uid = _split_token(text)
     if not token:
         # 带 `=` 但不是已知 cookie 名：整段当 token 用。
         token = text

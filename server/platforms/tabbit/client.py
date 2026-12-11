@@ -30,7 +30,8 @@ from ..base import PlatformError
 from . import constants as C
 
 __all__ = ['chat', 'open_chat', 'fetch_models', 'fetch_usage',
-           'fetch_base_info', 'signin_status', 'signin', 'flatten']
+           'fetch_base_info', 'probe_login', 'signin_status', 'signin',
+           'flatten']
 
 
 # ── 凭据 / 站点 ─────────────────────────────────────────────
@@ -250,6 +251,43 @@ async def signin(auth: object, *, request_no: str | None = None,
                                  proxy=proxy, timeout=timeout)
     payload = gw.json_or_none(response)
     return payload if isinstance(payload, dict) else {}
+
+
+async def probe_login(auth: object, *, proxy: str | None = None,
+                      timeout: float = C.REQUEST_TIMEOUT) -> tuple[dict, str]:
+    """用一份刚粘贴进来的 Cookie 探活，返回 `(base-info, 实际站点)`。
+
+    与普通请求的差别：这里**站点未知时不把 `.ai` 的错误页当成上游故障**。登录
+    校验只需要「某个站接受了这份 Cookie」；`.com` 401、`.ai` 403 错误页都是
+    「这份 Cookie 在这个站不认」，最终统一报 401，让前端提示重新登录，而不是
+    误报 502。
+    """
+    cookie = _cookie_header(auth)
+    if not cookie:
+        raise PlatformError('缺少 Cookie', status=401, code='login_expired')
+    site = _site_of(auth)
+    candidates = [site] if site else list(C.SITES)
+    last_error: PlatformError | None = None
+    for candidate in candidates:
+        try:
+            response = await _send(candidate, 'GET', C.BASE_INFO_PATH, cookie,
+                                   None, stream=False, proxy=proxy,
+                                   timeout=timeout)
+        except httpx.HTTPError as exc:
+            last_error = gw.network_error('Tabbit', exc)
+            continue
+        text = response.content.decode('utf-8', errors='replace')
+        payload = _safe_json(text)
+        if response.status_code == 200:
+            return (payload if isinstance(payload, dict) else {}), candidate
+        if response.status_code in (401, 403):
+            last_error = PlatformError(
+                _detail_message(payload) or 'Tabbit 未接受这份 Cookie',
+                status=401, code='login_expired', payload=payload)
+            continue
+        last_error = gw.response_error(response, text, payload)
+    raise last_error or PlatformError('Tabbit 未接受这份 Cookie', status=401,
+                                      code='login_expired')
 
 
 # ── 对话：把 OpenAI messages 压成一段 prompt ─────────────────

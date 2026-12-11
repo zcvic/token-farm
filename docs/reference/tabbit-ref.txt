@@ -39,6 +39,21 @@
 #     → client.response_error + constants.PAYWALL_CODE
 #   · 输入长度：上游对单轮 prompt 有约 18000 字符上限，超了就裁剪。
 #     → constants.PROMPT_LIMIT
+#   · 网页登录（2026-12 对照客户端 1.24.11.0 与 web.tabbit.com 登录页 JS）：
+#     登录页 https://web.tabbit.com/login（Next.js + 美团滑块验证）。
+#     登录接口 POST /proxy/v0/oauth/login，body
+#       {uuid, platform:"1", version:"", app:"1000", mobile, smsCode}
+#     成功响应带 loginData.user_id，前端再种 user_id cookie。
+#     ⚠️ 发码接口 /proxy/v0/oauth/send-verification-code 会返回
+#        {"code":1,"error":{"msg":"需要进行滑块验证"}}；滑块只能在内嵌浏览器
+#        里过，纯服务端做不了，因此面板**不提供短信登录**，只做
+#        「打开登录页 + 粘贴 Cookie / 会话」。
+#     → login.py + adapter.login_start / login_submit_callback
+#   · 登录探活：GET /proxy/v0/user/base-info，401 表示这份 Cookie 不被接受。
+#     → client.probe_login
+#   · 本机客户端导入：%LOCALAPPDATA%\Tabbit Browser\User Data 的 Cookies 是
+#     v10 + AES-256-GCM，明文前 32 字节是 sha256(host_key)，剥掉后取 token。
+#     → desktop.py（复用 qoder/_vendor/qoder_sign.py 的纯标准库解密）
 
 # 有意不跟
 #   · 不引入参考包的插件运行时：账号池、选号与网关都在本项目内。

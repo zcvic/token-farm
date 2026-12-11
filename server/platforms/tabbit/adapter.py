@@ -4,6 +4,8 @@
 
   · 选号 / 并发 / 目录由 `GatewayAdapter` 提供；
   · 只有一种凭据：`token`（JWT / 整段 Cookie），对话、目录、用量、签到都用它；
+  · 网页登录是「打开登录页 + 粘贴 Cookie / 会话」：上游登录页有滑块验证，没有
+    可在纯服务端完成的短信 / 设备码流程（见 `login.py`）；
   · 对话是三步自定义 SSE，由 `client.open_chat` 翻译成 OpenAI chunk；
   · 签到是桌面宠物活动，结果按 `sign_in_result` 原话归类，没见过的词如实报失败。
 
@@ -88,7 +90,8 @@ class TabbitAdapter(GatewayAdapter):
     supports_checkin = True
     supports_cookie_import = True
     supports_key_import = True
-    supports_web_login = False
+    supports_web_login = True
+    supports_desktop_import = True
     realm_aware = False
     # 两站（.com / .ai）账号库独立，但界面没有版本切换，默认指 .com。
     homepage = 'https://web.tabbit.com'
@@ -163,6 +166,52 @@ class TabbitAdapter(GatewayAdapter):
             if existing and str(account.get('token') or '') == token:
                 return existing
         return store.uid_of_token(token) or store.derive_uid(token)
+
+    # ── 从本机客户端导入 ──────────────────────────────────
+    def import_from_desktop(self, *, realm: str | None = None) -> dict:
+        """从本机 Tabbit 浏览器导入已登录的两个站点账号（只读 Cookie 库）。
+
+        接口返回结构和手工导入一致。某个站点没登录 / 解密失败只是跳过，不会
+        让整次导入报红；一个站点都没登录时返回空列表，由前端提示用户先在
+        客户端里登录。
+        """
+        from . import desktop  # noqa: PLC0415 —— 只在此处加载 Windows 相关依赖
+
+        imported: list[dict] = []
+        failed: list[dict] = []
+        for entry in desktop.read_accounts():
+            try:
+                imported.append(self.import_account(entry))
+            except PlatformError as exc:
+                failed.append({'error': exc.message, 'code': exc.code})
+            except ValueError as exc:
+                failed.append({'error': str(exc), 'code': 'invalid_account'})
+        return {
+            'platform': self.name,
+            'sources': desktop.storage_paths(),
+            'imported': imported,
+            'failed': failed,
+        }
+
+    # ── 网页登录 ──────────────────────────────────────────
+    def login_start(self, *, realm: str | None = None,
+                    mode: str | None = None) -> dict:
+        """发起网页登录：返回登录页地址，前端打开后由用户粘贴 Cookie。"""
+        from . import login as loginmod  # noqa: PLC0415 —— login 反向依赖 adapter
+        return loginmod.start(realm, mode or '')
+
+    def login_poll(self, login_id: str) -> dict:
+        from . import login as loginmod  # noqa: PLC0415
+        return loginmod.poll(login_id)
+
+    def login_cancel(self, login_id: str) -> bool:
+        from . import login as loginmod  # noqa: PLC0415
+        return loginmod.cancel(login_id)
+
+    def login_submit_callback(self, login_id: str, callback: str) -> dict:
+        """把登录页复制出来的 Cookie / 会话 JSON 粘回来完成登录。"""
+        from . import login as loginmod  # noqa: PLC0415
+        return loginmod.submit_callback(login_id, callback)
 
     # ── 刷新 / 探活 ───────────────────────────────────────
     async def refresh_account(self, account_id: str, *,

@@ -24,6 +24,7 @@ from server.platforms import registry
 from server.platforms.base import PlatformError
 from server.platforms.tabbit import adapter as tabbit_singleton
 from server.platforms.tabbit import catalog, client, constants as C, store
+from server.platforms.tabbit import login as loginmod
 from server.platforms.tabbit.adapter import TabbitAdapter
 
 _TOKEN = 'header.eyJzdWIiOiJ1aWQtNDIifQ.sig'
@@ -70,6 +71,19 @@ class TabbitStoreTest(unittest.TestCase):
                           'site': 'https://web.tabbit.ai'})
         self.assertEqual(store.parse_credentials(raw),
                          (_TOKEN, 'u1', 'https://web.tabbit.ai'))
+
+    def test_parse_next_auth_session_cookie_kept_verbatim(self) -> None:
+        # 只有 NextAuth 会话 cookie：整段回放，不能塞进 token=。
+        raw = 'next-auth.session-token=abc.def.ghi; other=1'
+        token, uid, site = store.parse_credentials(raw)
+        self.assertEqual(token, raw)
+        self.assertEqual(uid, '')
+        self.assertEqual(site, '')
+
+    def test_parse_json_cookie_field(self) -> None:
+        raw = json.dumps({'cookie': _COOKIE, 'user_id': 'uid-9'})
+        self.assertEqual(store.parse_credentials(raw),
+                         (_TOKEN, 'uid-9', ''))
 
     def test_uid_of_token_reads_claims(self) -> None:
         self.assertEqual(store.uid_of_token(_TOKEN), 'uid-42')
@@ -372,6 +386,153 @@ class TabbitAdapterTest(unittest.TestCase):
         self.assertIs(registry.get('tabbit'), tabbit_singleton)
         self.assertEqual(registry.route_model('tabbit/Default'),
                          ('tabbit', 'Default', None))
+
+    def test_web_login_capability(self) -> None:
+        self.assertTrue(self.adapter.supports_web_login)
+        self.assertTrue(hasattr(self.adapter, 'login_start'))
+        self.assertTrue(hasattr(self.adapter, 'login_submit_callback'))
+        # 短信登录需要美团滑块，纯服务端做不了，不对外声明。
+        self.assertFalse(hasattr(self.adapter, 'login_submit_code'))
+
+
+class TabbitLoginTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self._orig_db = config.DB_PATH
+        config.DB_PATH = Path(self.tmp.name) / 'a.db'
+        db._conn = None
+        db.connect()
+        patch = mock.patch.object(config, 'DATA_DIR', Path(self.tmp.name))
+        patch.start()
+        self.addCleanup(patch.stop)
+        loginmod._sessions.clear()
+        self.addCleanup(loginmod._sessions.clear)
+
+    def tearDown(self) -> None:
+        if db._conn is not None:
+            db._conn.close()
+        db._conn = None
+        config.DB_PATH = self._orig_db
+
+    def test_start_returns_login_page(self) -> None:
+        out = loginmod.start()
+        self.assertEqual(out['status'], 'pending')
+        self.assertEqual(out['url'], C.LOGIN_URL)
+        self.assertEqual(out['qr'], '')
+        self.assertIsNone(out['account'])
+
+    def test_submit_callback_saves_account(self) -> None:
+        out = loginmod.start()
+
+        async def fake_probe(auth, **kwargs):
+            self.assertIn(_TOKEN, auth['key'])
+            return ({'user_id': 'uid-42', 'nickname': 'nick'}, C.SITES[0])
+
+        with mock.patch.object(client, 'probe_login', new=fake_probe):
+            done = loginmod.submit_callback(out['login_id'], _COOKIE)
+        self.assertEqual(done['status'], 'success')
+        self.assertEqual(done['account']['uid'], 'uid-42')
+        self.assertEqual(done['account']['nickname'], 'nick')
+        self.assertEqual(loginmod.poll(out['login_id'])['status'], 'success')
+
+    def test_submit_callback_rejects_bad_cookie(self) -> None:
+        out = loginmod.start()
+
+        async def fake_probe(auth, **kwargs):
+            raise PlatformError('请先登录', status=401, code='login_expired')
+
+        with mock.patch.object(client, 'probe_login', new=fake_probe):
+            with self.assertRaises(PlatformError):
+                loginmod.submit_callback(out['login_id'], 'token=bad')
+        self.assertEqual(loginmod.poll(out['login_id'])['status'], 'error')
+
+    def test_probe_login_401_does_not_become_502(self) -> None:
+        class Resp:
+            def __init__(self, code: int, body: bytes) -> None:
+                self.status_code = code
+                self.content = body
+
+        async def fake_send(site, method, path, cookie, body, *, stream,
+                            proxy, timeout):
+            if 'tabbit.ai' in site:
+                return Resp(403, b'<html>Service Unavailable</html>')
+            return Resp(401, b'{"message":"please login"}')
+
+        with mock.patch.object(client, '_send', new=fake_send):
+            with self.assertRaises(PlatformError) as ctx:
+                asyncio.run(client.probe_login({'key': 'token=x'}))
+        self.assertEqual(ctx.exception.status, 401)
+
+    def test_probe_login_returns_info_and_site(self) -> None:
+        class Resp:
+            status_code = 200
+            content = b'{"user_id":"uid-1"}'
+
+        async def fake_send(site, method, path, cookie, body, *, stream,
+                            proxy, timeout):
+            return Resp()
+
+        with mock.patch.object(client, '_send', new=fake_send):
+            info, site = asyncio.run(client.probe_login({'key': 'token=x'}))
+        self.assertEqual(info['user_id'], 'uid-1')
+        self.assertEqual(site, C.SITES[0])
+
+
+class TabbitDesktopImportTest(unittest.TestCase):
+    """从本机客户端导入：解密口径 + 站点归属 + 适配器装配（全程离线）。"""
+
+    def test_decrypt_value_strips_domain_hash(self) -> None:
+        import hashlib
+        from server.platforms.tabbit import desktop
+        host = 'web.tabbit.com'
+        plain = hashlib.sha256(host.encode()).digest() + b'token-value'
+        with mock.patch.object(desktop, 'aes_gcm_decrypt', return_value=plain):
+            out = desktop._decrypt_value(b'v10' + b'x' * 40, host, b'k' * 32)
+        self.assertEqual(out, 'token-value')
+
+    def test_decrypt_value_rejects_bad_blob(self) -> None:
+        from server.platforms.tabbit import desktop
+        # 非 v10 / v20 前缀直接跳过，不解密。
+        self.assertEqual(desktop._decrypt_value(b'v20' + b'x' * 40,
+                                                'web.tabbit.com', b'k' * 32), '')
+
+    def test_read_accounts_groups_by_site_and_picks_token(self) -> None:
+        from server.platforms.tabbit import desktop
+        host = C.SITES[0].split('://', 1)[1]
+        rows = [
+            (host, 'token', b'', _TOKEN),
+            (host, 'user_id', b'', 'uid-42'),
+            # skills.* 子域应被忽略
+            ('skills.tabbit.com', 'token', b'', 'junk'),
+        ]
+        with mock.patch.object(desktop, 'profile_dirs', return_value=[Path('x')]), \
+                mock.patch.object(desktop, '_master_key', return_value=b'k' * 32), \
+                mock.patch.object(desktop, '_cookie_rows', return_value=rows):
+            out = desktop.read_accounts()
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]['token'], _TOKEN)
+        self.assertEqual(out[0]['userId'], 'uid-42')
+        self.assertEqual(out[0]['site'], C.SITES[0])
+
+    def test_read_accounts_falls_back_to_session_cookie(self) -> None:
+        from server.platforms.tabbit import desktop
+        host = C.SITES[0].split('://', 1)[1]
+        session = 'next-auth.session-token=abc.def'
+        rows = [(host, 'next-auth.session-token', b'', session)]
+        with mock.patch.object(desktop, 'profile_dirs', return_value=[Path('x')]), \
+                mock.patch.object(desktop, '_master_key', return_value=b'k' * 32), \
+                mock.patch.object(desktop, '_cookie_rows', return_value=rows):
+            out = desktop.read_accounts()
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]['token'], session)
+
+    def test_adapter_supports_desktop_import(self) -> None:
+        self.assertTrue(self.adapter_flag())
+
+    @staticmethod
+    def adapter_flag() -> bool:
+        return getattr(TabbitAdapter, 'supports_desktop_import', False)
 
 
 if __name__ == '__main__':
