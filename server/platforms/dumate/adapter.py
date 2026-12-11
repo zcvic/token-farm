@@ -69,6 +69,29 @@ def _gateway_identity(account: dict) -> tuple[str, str]:
     return account_id, device_id
 
 
+def _session_id_for(body: dict, affinity: str) -> str:
+    """请求 → 网关 `X-Dumate-Session-Id`。
+
+    官方客户端的会话 id 形如 `ses_<...>`，来自它自己的会话库；token-farm 没有
+    那一层，只能从请求体里取一个**跨轮稳定**的标识。优先级与
+    `services.session_affinity.affinity_key` 一致（它已经把各种写法归一好了），
+    直接复用它算出的键，前缀去掉后即可当会话 id。没有可用键时返回空串——
+    此时不发这个头，而不是发一个随机值（随机值会破坏上游按会话的缓存与配额
+    口径，等于每轮都开新会话）。
+    """
+    text = str(affinity or '').strip()
+    if not text:
+        return ''
+    # `affinity_key` 返回 `prompt_cache_key:<v>` / `conversation:<v>` /
+    # `content:<hash>` 这类带前缀的键；网关只想要值本身。
+    value = text.split(':', 1)[-1] if ':' in text else text
+    value = value.strip()
+    if not value:
+        return ''
+    # 网关侧看到的是 `ses_` 前缀的 id；无前缀的裸哈希也可接受（只做长度校验）。
+    return value if value.startswith('ses_') else f'ses_{value}'
+
+
 def _without_raw(value: Any) -> Any:
     """去掉协议层附带的 `raw`（仅供排障），避免任务缓存把账号文件撑大。"""
     if isinstance(value, list):
@@ -1681,7 +1704,11 @@ class DumateAdapter(PlatformAdapter):
     async def _chat_accounts(self, model: str, body: dict) -> PlatformChat:
         wrapper_model = f'{self.model_prefix}{model}'
         runtime = runtime_settings.load(self.name)
-        affinity = affinity_key(body) if runtime['session_affinity'] else ''
+        # 会话键与「会话亲和」开关解耦：开关只决定**选号**是否粘住某个账号，
+        # 而 `X-Dumate-Session-Id` 是出网头，关掉亲和时仍然应该发（否则上游会
+        # 把同一段对话当成一串互不相关的新会话，缓存与配额口径都对不上）。
+        session_key = affinity_key(body)
+        affinity = session_key if runtime['session_affinity'] else ''
         if affinity:
             self._affinity.set_ttl(runtime['session_affinity_ttl'])
 
@@ -1715,7 +1742,7 @@ class DumateAdapter(PlatformAdapter):
                 try:
                     result = await self._chat_once(
                         account, model, body, wrapper_model,
-                        proxy=proxy, runtime=runtime)
+                        proxy=proxy, runtime=runtime, session_key=session_key)
                 except PlatformError as exc:
                     if exc.status != 401:
                         raise
@@ -1725,7 +1752,7 @@ class DumateAdapter(PlatformAdapter):
                     self._drop_token(uid)
                     result = await self._chat_once(
                         account, model, body, wrapper_model,
-                        proxy=proxy, runtime=runtime)
+                        proxy=proxy, runtime=runtime, session_key=session_key)
             except PlatformError as exc:
                 release()
                 last_error = exc
@@ -1734,7 +1761,11 @@ class DumateAdapter(PlatformAdapter):
                     self._affinity.unbind(affinity)
                 if self._cool_down(uid, exc):
                     continue
-                if exc.status in (401, 403):
+                # 429 也换下一个账号：上游限流是按账号算的，同一个号再打只会
+                # 继续被拒，换个号往往立刻成功（官方客户端只有一个号，但它的
+                # 客户端指纹头让它走更宽松的档位）。池里只有一个号时，循环结束
+                # 后仍把这次 429 原样抛给调用方，不会静默吞掉。
+                if exc.status in (401, 403, 429):
                     continue
                 raise
             except BaseException:
@@ -1766,13 +1797,14 @@ class DumateAdapter(PlatformAdapter):
 
     async def _chat_once(self, account: dict, model: str, body: dict,
                          wrapper_model: str, *, proxy: str | None,
-                         runtime: dict) -> PlatformChat:
+                         runtime: dict, session_key: str = '') -> PlatformChat:
         uid = str(account.get('uid') or '')
         if not str(account.get('cookie') or '').strip():
             raise PlatformError('DuMate 账号缺少 Cookie', status=401,
                                 code='login_expired')
         token = await self._token_for(account, proxy=proxy)
         account_id, device_id = _gateway_identity(account)
+        session_id = _session_id_for(body, session_key)
 
         payload = self.chat_body(model, body)
         # 上游只认 `max_tokens` 一个键：
@@ -1797,7 +1829,8 @@ class DumateAdapter(PlatformAdapter):
             data = await client.chat(
                 token, payload, proxy=proxy,
                 timeout=runtime['request_timeout'],
-                account_id=account_id, device_id=device_id)
+                account_id=account_id, device_id=device_id,
+                session_id=session_id)
             usage = data.get('usage') if isinstance(data.get('usage'), dict) else {}
             return PlatformChat(payload=data, usage=usage, model=wrapper_model,
                                 account_hint=uid, realm='cn')
@@ -1806,7 +1839,8 @@ class DumateAdapter(PlatformAdapter):
         response = await client.open_chat(
             token, payload, proxy=proxy,
             idle_timeout=runtime['idle_timeout'],
-            account_id=account_id, device_id=device_id)
+            account_id=account_id, device_id=device_id,
+            session_id=session_id)
         usage: dict = {}
         chat = PlatformChat(usage=usage, model=wrapper_model,
                             account_hint=uid, realm='cn')

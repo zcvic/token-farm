@@ -216,7 +216,43 @@ token 锁，同一把锁不可重入会死锁。所有写接口由路由记审�
   稳定的 `1|windows.<sha256>`）+ `X-Dumate-Account-Id`（`bceAccountId`，缺省
   `global`）。2026-12-10 实测 BG-* 缺设备号或来源头会回 400
   `required headers invalid: bad request`；旧模型带上无副作用。
+- **客户端指纹头**（2026-12 对齐官方 `dumate-main-server` 转发）：除身份头外还发
+  `dumate-version` / `X-Dumate-Channel` / `X-Requested-With: XMLHttpRequest` /
+  `X-Dumate-Request-Id` + `X-Bce-Request-Id`（每次新 UUID）/ `X-Dumate-Session-Id`
+  （由请求体的会话键派生，没有就不发）。网关按版本与渠道决定频控档位，缺这些头
+  会被当成「未知版本客户端」走更严的限流——这是「官方客户端不限流、转发却
+  限流」最主要的一处差异。
 - 思考档位只对同一后端的白名单模型生效，见 `server/platforms/dumate/reasoning.py`。
+
+### 5.1 与官方客户端对照（抓包 / 落盘）
+
+排查限流差异时，两边各留一份请求样本再逐字段比：
+
+| 来源 | 开关 | 内容 |
+| --- | --- | --- |
+| token-farm | `WB_DUMATE_DUMP_DIR=<目录>` | 网关请求方法 / URL / 头（`Authorization` / `Cookie` 等脱敏）/ 体 + 响应状态 / 体 |
+| 官方客户端（实时） | `dev/dumate_capture.py` + mitmproxy | 命中 `dumate-svc` / `dumate.cn` / `console.bce` 等域的请求 NDJSON |
+| 官方客户端（日志） | `dev/dumate_capture.py --from-log` | 把 `Main.log` 里的 `dumate gateway request` / `[OPENCODE PROXY]` 行转成同形状 |
+
+```bash
+# 官方侧：直接把现有日志转成 NDJSON（不开代理也能看一部分）
+uv run python dev/dumate_capture.py --from-log \
+  "%APPDATA%/qianfan-desktop-app/log/desktop-main/Main.log" \
+  --out dev/dumate-capture/official.ndjson
+
+# 实时抓包（需信任 mitmproxy CA，或给 Electron 加 --ignore-certificate-errors）
+uv run --with mitmproxy mitmdump -s dev/dumate_capture.py \
+  --set dumate_out=dev/dumate-capture
+
+# 对比两份 NDJSON 的对话请求头
+uv run python dev/dumate_capture.py --diff \
+  dev/dumate-capture/official.ndjson dev/dumate-capture/requests.ndjson
+```
+
+> 官方聊天链路是 `opencode → http://127.0.0.1:52922/api/qianfanproxy/v1 →
+> dumate-main-server → https://dumate-svc.baidu.com/gateway/apis/v1`。抓包看到的是
+> 第一段（本地代理入站头）；它进网关前的出网头在 `Main.log` 的
+> `dumate gateway request` 与 Go 二进制里，与 token-farm 对照时以出网头为准。
 
 ---
 

@@ -211,6 +211,65 @@ class DumateWebFallbackTest(unittest.TestCase):
                              '换域后 POST body 必须保留')
 
 
+class DumateGatewayDumpTest(unittest.TestCase):
+    """`WB_DUMATE_DUMP_DIR`：网关请求 / 响应落盘，且敏感头必须脱敏。"""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        patch = mock.patch.dict(
+            os.environ, {'WB_DUMATE_DUMP_DIR': str(self.dir)})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def _factory(self, handler):
+        def factory(timeout, **kwargs):
+            return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        return factory
+
+    def test_chat_dumps_request_and_response_with_redaction(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            self.assertEqual(request.headers['X-Dumate-Channel'],
+                             C.CLIENT_CHANNEL)
+            return httpx.Response(200, json={'choices': [], 'usage': {}})
+
+        with mock.patch.object(config, 'http_client',
+                               new=self._factory(handler)):
+            asyncio.run(client.chat(
+                'secret-token', {'model': 'model-text'}, timeout=5,
+                account_id='bce-1', device_id='1|windows.x',
+                session_id='ses_1'))
+
+        files = sorted(p.name for p in self.dir.iterdir())
+        self.assertEqual(len(files), 2, files)
+        request = json.loads(next(self.dir.glob('request-*.json'))
+                             .read_text(encoding='utf-8'))
+        self.assertEqual(request['method'], 'POST')
+        self.assertEqual(request['url'], C.GATEWAY_BASE + C.CHAT_PATH)
+        self.assertEqual(request['body']['model'], 'model-text')
+        self.assertEqual(request['headers']['X-Dumate-Session-Id'], 'ses_1')
+        # 凭据不得明文落盘。
+        self.assertNotIn('secret-token',
+                         json.dumps(request, ensure_ascii=False))
+        self.assertTrue(request['headers']['Authorization'].startswith(
+            '<redacted'))
+        response = json.loads(next(self.dir.glob('response-*.json'))
+                              .read_text(encoding='utf-8'))
+        self.assertEqual(response['status'], 200)
+
+    def test_dump_disabled_writes_nothing(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('WB_DUMATE_DUMP_DIR', None)
+            self.assertFalse(client._dump_dir())
+
+    def test_dump_response_keeps_non_json_text(self) -> None:
+        client._dump_response(502, 'upstream exploded')
+        payload = json.loads(next(self.dir.glob('response-*.json'))
+                             .read_text(encoding='utf-8'))
+        self.assertEqual(payload, {'status': 502, 'body': 'upstream exploded'})
+
+
 class DumateDesktopTest(unittest.TestCase):
     """本机客户端导入：解密、Cookie 选择与凭据落盘，全部离线。"""
 
@@ -474,6 +533,50 @@ class DumateAdapterTest(unittest.TestCase):
         firsts = [self.adapter._candidates()[0]['uid'] for _ in range(4)]
         self.assertEqual(sorted(firsts), ['dm_1', 'dm_1', 'dm_2', 'dm_2'])
 
+    def test_chat_fails_over_on_429(self) -> None:
+        """上游 429 按账号算：同一个号再打还是 429，应换下一个号。"""
+        self._seed(uid='dm_1')
+        self._seed(uid='dm_2')
+        attempts: list[str] = []
+
+        async def fake_token(cookie, **kwargs):
+            return {'token': 't', 'expired_at': '2099-01-01T00:00:00Z'}
+
+        async def fake_chat(token, body, **kwargs):
+            attempts.append(token)
+            if len(attempts) == 1:
+                raise PlatformError('rate limited', status=429,
+                                    code='rate_limited')
+            return {'choices': [{'message': {'content': 'ok'}}]}
+
+        with mock.patch.object(client, 'fetch_token', new=fake_token), \
+                mock.patch.object(client, 'chat', new=fake_chat):
+            result = asyncio.run(self.adapter.chat('model-text', {
+                'messages': [{'role': 'user', 'content': 'hi'}]}))
+
+        self.assertEqual(len(attempts), 2, '429 后必须换号重试')
+        self.assertIsNotNone(result.payload)
+
+    def test_chat_raises_429_when_only_account(self) -> None:
+        """池里只有一个号时，429 不能被吞掉，要原样抛给调用方。"""
+        self._seed(uid='dm_1')
+
+        async def fake_token(cookie, **kwargs):
+            return {'token': 't', 'expired_at': '2099-01-01T00:00:00Z'}
+
+        async def fake_chat(token, body, **kwargs):
+            raise PlatformError('rate limited', status=429,
+                                code='rate_limited', retry_after=3)
+
+        with mock.patch.object(client, 'fetch_token', new=fake_token), \
+                mock.patch.object(client, 'chat', new=fake_chat):
+            with self.assertRaises(PlatformError) as caught:
+                asyncio.run(self.adapter.chat('model-text', {
+                    'messages': [{'role': 'user', 'content': 'hi'}]}))
+
+        self.assertEqual(caught.exception.status, 429)
+        self.assertEqual(caught.exception.retry_after, 3)
+
     # ── token / 对话 ──────────────────────────────────────
     def test_token_is_cached_until_skew(self) -> None:
         self._seed()
@@ -697,12 +800,44 @@ class DumateAdapterTest(unittest.TestCase):
         self.assertEqual(headers['X-Dumate-Prd-Source'], 'personal')
         self.assertEqual(headers['X-Dumate-Account-Id'], C.ACCOUNT_ID)
         self.assertNotIn('X-Dumate-Device-Id', headers)
+        self.assertNotIn('X-Dumate-Session-Id', headers)
 
         headers = client._gateway_headers(
             'tok', account_id='bce-9', device_id='1|windows.abc')
         self.assertEqual(headers['X-Dumate-Account-Id'], 'bce-9')
         self.assertEqual(headers['X-Appbuilder-Dumate-Account-Id'], 'bce-9')
         self.assertEqual(headers['X-Dumate-Device-Id'], '1|windows.abc')
+
+    def test_gateway_headers_carry_desktop_client_fingerprint(self) -> None:
+        """官方桌面客户端的指纹头：缺了会被网关按「未知版本客户端」限流。"""
+        headers = client._gateway_headers('tok', session_id='ses_abc')
+        self.assertEqual(headers['X-Requested-With'], 'XMLHttpRequest')
+        self.assertEqual(headers['dumate-version'], C.APP_VERSION)
+        self.assertEqual(headers['X-Dumate-Channel'], C.CLIENT_CHANNEL)
+        self.assertEqual(headers['X-Dumate-Client-Type'], C.CLIENT_TYPE)
+        # 每次请求都要带一个新的请求 id；`X-Bce-Request-Id` 与之同值。
+        self.assertTrue(headers['X-Dumate-Request-Id'])
+        self.assertEqual(headers['X-Dumate-Request-Id'],
+                         headers['X-Bce-Request-Id'])
+        self.assertEqual(headers['X-Dumate-Session-Id'], 'ses_abc')
+        self.assertRegex(headers['traceparent'],
+                         r'^00-[0-9a-f]{32}-[0-9a-f]{16}-01$')
+
+        # 显式传入的 request_id 原样使用；不传时两次调用不同。
+        fixed = client._gateway_headers('tok', request_id='rid-1')
+        self.assertEqual(fixed['X-Dumate-Request-Id'], 'rid-1')
+        a = client._gateway_headers('tok')['X-Dumate-Request-Id']
+        b = client._gateway_headers('tok')['X-Dumate-Request-Id']
+        self.assertNotEqual(a, b)
+
+    def test_session_id_for_uses_affinity_key(self) -> None:
+        from server.platforms.dumate.adapter import _session_id_for
+        self.assertEqual(
+            _session_id_for({'prompt_cache_key': 'abc'}, 'prompt_cache_key:abc'),
+            'ses_abc')
+        self.assertEqual(_session_id_for({}, ''), '')
+        self.assertEqual(
+            _session_id_for({}, 'conversation:ses_already'), 'ses_already')
 
     def test_scan_sse_extracts_usage_and_content(self) -> None:
         usage: dict = {}

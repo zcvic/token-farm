@@ -94,6 +94,15 @@ CHAT_PATH = '/chat/completions'
 # 与桌面 / 网页客户端一致的来源标记。缺 `X-Dumate-Client-Type` 会被当成
 # 非浏览器来源，部分账号直接被拒。
 CLIENT_TYPE = 'web'
+# 官方桌面客户端在网页请求里还会带这三个「客户端指纹」头（见
+# `build-ts-electron/component/session-proxy/console-client.js`）：
+#   · `X-Requested-With: XMLHttpRequest` —— 网关据此区分 XHR 与直连脚本；
+#   · `dumate-version` —— 客户端版本，网关按版本决定频控档位；
+#   · `X-Dumate-Channel` —— 分发渠道，缺省 `default`（主包）。
+# token-farm 之前只发 `Client-Type`，其余三项缺失时会被当成「未知版本客户端」，
+# 部分新模型（BG-*）走更严的频控。这三项对旧接口无副作用，统一补齐。
+APP_VERSION = '1.0.101'
+CLIENT_CHANNEL = 'default'
 # 没有账号身份时退回的占位值；桌面导入的账号会改用 auth.json 里的
 # `bceAccountId`（见 adapter `_gateway_identity`）。
 ACCOUNT_ID = 'global'

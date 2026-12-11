@@ -17,6 +17,9 @@
 from __future__ import annotations
 
 import json
+import os
+import time
+import uuid
 from typing import Any
 
 import httpx
@@ -31,6 +34,99 @@ __all__ = [
     'draw_status', 'draw', 'claim_prize', 'invitation_code', 'invited_count',
     'redeem_invitation_code', 'chat', 'open_chat',
 ]
+
+
+# ── 调试抓包（可选）──────────────────────────────────────────
+# 设置 `WB_DUMATE_DUMP_DIR=<目录>` 后，把**模型网关**的请求 / 响应落盘，便于和
+# 官方桌面客户端（`%APPDATA%\qianfan-desktop-app\log\desktop-main\Main.log` 里的
+# `dumate gateway request` / `[OPENCODE PROXY]` 行）逐字段对照。
+#
+# 与 `WB_RACCOON_DUMP_DIR` / `WB_CODEARTS_DUMP_DIR` 同一套开关思路，默认关闭。
+# 与它们不同的是这里**会写请求头**：排障限流的重点就是「出网头跟官方差在哪」，
+# 不写头等于没抓。因此凭据类头一律脱敏（只记 `<redacted len=N>`）：
+# `Authorization` / `Cookie` / `csrftoken` / `X-Dumate-Inapp-Key` 等。设备号与
+# 账号 id 原样保留——它们是「官方 vs 转发」对照时最需要核对的字段，本身也不是
+# 可直接复用的凭据。
+DUMP_MAX_BYTES = 4 * 1024 * 1024
+# 这些头整体不落盘，只记录「存在 + 长度」。
+_DUMP_SECRET_HEADERS = frozenset({
+    'authorization', 'cookie', 'set-cookie', 'csrftoken',
+    'x-dumate-inapp-key', 'x-appbuilder-authorization', 'acs-token',
+})
+
+
+def _dump_dir() -> str:
+    root = str(os.environ.get('WB_DUMATE_DUMP_DIR') or '').strip()
+    if not root:
+        return ''
+    try:
+        os.makedirs(root, exist_ok=True)
+    except OSError:
+        return ''
+    return root
+
+
+def _dump_path(kind: str, suffix: str) -> str:
+    root = _dump_dir()
+    if not root:
+        return ''
+    stamp = time.strftime('%Y%m%dT%H%M%S')
+    return os.path.join(root, f'{kind}-{stamp}-{uuid.uuid4().hex[:6]}.{suffix}')
+
+
+def _redact_headers(headers: dict[str, str]) -> dict[str, str]:
+    """请求头脱敏：敏感项只留「存在 + 长度」，其余原样。"""
+    out: dict[str, str] = {}
+    for key, value in headers.items():
+        text = str(value)
+        if key.lower() in _DUMP_SECRET_HEADERS:
+            out[key] = f'<redacted len={len(text)}>'
+        else:
+            out[key] = text
+    return out
+
+
+def _dump_json(kind: str, payload: object) -> None:
+    path = _dump_path(kind, 'json')
+    if not path:
+        return
+    try:
+        with open(path, 'w', encoding='utf-8', newline='\n') as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+def _dump_text(kind: str, text: str, suffix: str = 'txt') -> None:
+    path = _dump_path(kind, suffix)
+    if not path:
+        return
+    try:
+        with open(path, 'w', encoding='utf-8', newline='\n') as fh:
+            fh.write(text[:DUMP_MAX_BYTES])
+    except OSError:
+        pass
+
+
+def _dump_request(method: str, url: str, headers: dict[str, str],
+                  body: object) -> None:
+    _dump_json('request', {
+        'method': method,
+        'url': url,
+        'headers': _redact_headers(headers),
+        'body': body,
+    })
+
+
+def _dump_response(status: int, text: str) -> None:
+    try:
+        payload = json.loads(text) if text else None
+    except ValueError:
+        payload = None
+    if payload is not None:
+        _dump_json('response', {'status': status, 'body': payload})
+    else:
+        _dump_json('response', {'status': status, 'body': text[:DUMP_MAX_BYTES]})
 
 
 # ── 通用 ────────────────────────────────────────────────────
@@ -52,25 +148,54 @@ def _web_headers(cookie: str, base: str = C.WEB_BASE) -> dict[str, str]:
     }
 
 
+def _traceparent() -> str:
+    """生成一个 W3C `traceparent`（00-<32hex>-<16hex>-01）。
+
+    官方链路里 opencode 会带这个头，本地代理再把它 relay 到网关（`Gateway.log`
+    的 `otel trace relay forward succeeded` 就是这一步）。带上它，网关侧的链路
+    采样与频控统计会把本请求算成一次「正常客户端调用」，而不是无 trace 的脚本。
+    """
+    trace_id = uuid.uuid4().hex          # 32 hex
+    span_id = uuid.uuid4().hex[:16]      # 16 hex
+    return f'00-{trace_id}-{span_id}-01'
+
+
 def _gateway_headers(token: str, *, account_id: str = '',
-                    device_id: str = '') -> dict[str, str]:
+                    device_id: str = '', request_id: str = '',
+                    session_id: str = '') -> dict[str, str]:
     """模型网关请求头。
 
-    `X-Dumate-Prd-Source` + `X-Dumate-Device-Id` 是桌面客户端真实出网必需的一组
-    头：BG-*（QianfanPersonalQuota 新模型）缺任意一个都会 400
+    身份头：`X-Dumate-Prd-Source` + `X-Dumate-Device-Id` 是桌面客户端真实出网
+    必需的一组头：BG-*（QianfanPersonalQuota 新模型）缺任意一个都会 400
     `required headers invalid: bad request`；旧模型带上也不影响。账号身份
     （`bceAccountId`）有就发真值，没有退回 `global`。
+
+    客户端指纹头：官方桌面客户端（`dumate-main-server` 转发到网关时）还会带
+    `dumate-version` / `X-Dumate-Channel` / `X-Requested-With` / `X-Bce-Request-Id`
+    / `X-Dumate-Request-Id` / `X-Dumate-Session-Id`。网关按版本与渠道决定频控
+    档位；缺这些头会被当成「未知版本客户端」走更严的限流。补齐后对旧接口无
+    副作用（实测与桌面客户端一致），是「降低限流」最直接的一步。
     """
     account = str(account_id or '').strip()
     headers = {
         'Authorization': f'Bearer {token}',
         'Accept': 'application/json',
         'Content-Type': 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
         'X-Dumate-Client-Type': C.CLIENT_TYPE,
         'X-Dumate-Account-Id': account or C.ACCOUNT_ID,
         'X-Dumate-Prd-Source': C.PRD_SOURCE,
+        'dumate-version': C.APP_VERSION,
+        'X-Dumate-Channel': C.CLIENT_CHANNEL,
         'User-Agent': C.UA,
     }
+    rid = str(request_id or '').strip() or uuid.uuid4().hex
+    headers['X-Dumate-Request-Id'] = rid
+    headers['X-Bce-Request-Id'] = rid
+    headers['traceparent'] = _traceparent()
+    sid = str(session_id or '').strip()
+    if sid:
+        headers['X-Dumate-Session-Id'] = sid
     if account:
         headers['X-Appbuilder-Dumate-Account-Id'] = account
     device = str(device_id or '').strip()
@@ -756,17 +881,25 @@ def _chat_error(response: httpx.Response, text: str) -> PlatformError:
 
 async def chat(token: str, body: dict, *, proxy: str | None = None,
                timeout: float = C.CHAT_TIMEOUT, account_id: str = '',
-               device_id: str = '') -> dict:
+               device_id: str = '', request_id: str = '',
+               session_id: str = '') -> dict:
     """非流式对话，返回上游 JSON。"""
+    headers = _gateway_headers(token, account_id=account_id,
+                               device_id=device_id, request_id=request_id,
+                               session_id=session_id)
+    url = C.GATEWAY_BASE + C.CHAT_PATH
+    dump = bool(_dump_dir())
+    if dump:
+        _dump_request('POST', url, headers, body)
     async with config.http_client(
             httpx.Timeout(timeout, connect=10),
             proxy=_selected_proxy(proxy), lane='dumate') as client:
         response = await client.post(
-            C.GATEWAY_BASE + C.CHAT_PATH,
-            headers=_gateway_headers(token, account_id=account_id,
-                                     device_id=device_id),
+            url, headers=headers,
             content=json.dumps(body, ensure_ascii=False).encode('utf-8'))
     text = response.text
+    if dump:
+        _dump_response(response.status_code, text)
     if response.status_code >= 400:
         raise _chat_error(response, text)
     try:
@@ -783,31 +916,42 @@ async def chat(token: str, body: dict, *, proxy: str | None = None,
 async def open_chat(token: str, body: dict, *, proxy: str | None = None,
                     idle_timeout: float = C.CHAT_IDLE_TIMEOUT,
                     connect_timeout: float = 10, account_id: str = '',
-                    device_id: str = '') -> httpx.Response:
+                    device_id: str = '', request_id: str = '',
+                    session_id: str = '') -> httpx.Response:
     """流式对话：返回**未读取**的上游响应（调用方负责关闭）。
 
     上游正常情况下回 `text/event-stream`；登录态失效时可能回 HTTP 200 +
     JSON（不是 SSE）。照原样透传会把一段 JSON 当成 SSE 发给客户端，所以
     非 SSE 的响应在这里一次性读完并按错误归类。
     """
+    headers = {**_gateway_headers(token, account_id=account_id,
+                                  device_id=device_id,
+                                  request_id=request_id,
+                                  session_id=session_id),
+               'Accept': 'text/event-stream'}
+    url = C.GATEWAY_BASE + C.CHAT_PATH
+    dump = bool(_dump_dir())
+    if dump:
+        _dump_request('POST', url, headers, body)
     async with config.http_client(
             httpx.Timeout(idle_timeout, connect=connect_timeout),
             proxy=_selected_proxy(proxy), lane='dumate') as client:
         request = client.build_request(
-            'POST', C.GATEWAY_BASE + C.CHAT_PATH,
-            headers={**_gateway_headers(token, account_id=account_id,
-                                        device_id=device_id),
-                     'Accept': 'text/event-stream'},
+            'POST', url, headers=headers,
             content=json.dumps(body, ensure_ascii=False).encode('utf-8'))
         response = await client.send(request, stream=True)
         if response.status_code >= 400:
             text = (await response.aread()).decode('utf-8', errors='replace')
             await response.aclose()
+            if dump:
+                _dump_response(response.status_code, text)
             raise _chat_error(response, text)
         ctype = str(response.headers.get('content-type') or '').lower()
         if 'text/event-stream' not in ctype:
             text = (await response.aread()).decode('utf-8', errors='replace')
             await response.aclose()
+            if dump:
+                _dump_response(response.status_code, text)
             payload: object = None
             try:
                 payload = json.loads(text) if text else None
