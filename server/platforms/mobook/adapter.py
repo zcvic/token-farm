@@ -3,9 +3,10 @@
 与 BAILU / Discovery 同构：本文件只负责**策略**，协议在 `client.py`。
 
   · 选号 / 并发 / 目录由 `GatewayAdapter` 提供；
-  · 凭证两种：API Key 管对话 / 目录，网页 Cookie（`_tk` + `_uid`）管墨滴积分
-    与签到；
-  · 签到走 `/activity/getUserCheckinActivity` → `/activity/dailyCheckin`。
+  · 对话两条链路，按凭据自动选：账号级 API Key 走模型网关；只有网页
+    Cookie（`_tk` + `_uid`）时走网页智能体会话（一问一答，无工具 / 图片）；
+  · 墨滴积分与签到只认网页 Cookie；
+  · 目录以网页在售清单（`/modelgw/v1/model-show`，带倍率）为准。
 
 MoBook 单区域平台（`realm_aware=False`）。
 """
@@ -32,6 +33,16 @@ def _today() -> str:
     return time.strftime('%Y-%m-%d')
 
 
+def _rate(value: object) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return number if number >= 0 else None
+
+
 class MoBookAdapter(GatewayAdapter):
     name = 'mobook'
     label = 'MoBook（墨宝）'
@@ -54,10 +65,15 @@ class MoBookAdapter(GatewayAdapter):
 
     # ── 凭据 ──────────────────────────────────────────────
     def _auth(self, account: dict) -> dict:
-        return {'key': str(account.get('apiKey') or '').strip()}
+        """客户端认的凭据：`key` 走模型网关，`tk`/`uid` 走网页接口与会话。"""
+        tk, uid = self._tk_uid(account)
+        return {'key': str(account.get('apiKey') or '').strip(),
+                'tk': tk, 'uid': uid}
 
     def _credential(self, account: dict) -> str:
-        return str(account.get('apiKey') or '').strip()
+        """「能不能对话」的判据：API Key 与网页 Cookie 都算。"""
+        return (str(account.get('apiKey') or '').strip()
+                or self._tk_uid(account)[0])
 
     @staticmethod
     def _cookie_of(account: dict) -> str:
@@ -70,6 +86,52 @@ class MoBookAdapter(GatewayAdapter):
         if self._cookie_of(account):
             return True
         return account.get('has_console_token') is True
+
+    # ── 模型目录 ──────────────────────────────────────────
+    def _public_model(self, raw: dict) -> dict:
+        """在网关骨架的字段上补 MoBook 的两处差异。
+
+        · `credit_ratio`：网页 `model-show` 的 `multiplier` 就是「每 Token 扣
+          多少墨滴」，界面上按倍率展示与排序；
+        · `tool_call`：网页智能体会话是一问一答，没有工具调用通道，声明成
+          True 会让客户端发出它必然丢掉的 tools 参数。
+        """
+        out = super()._public_model(raw)
+        out['credit_ratio'] = _rate(raw.get('multiplier'))
+        out['tool_call'] = False
+        return out
+
+    def _models_account(self) -> dict | None:
+        """拉目录用哪个账号：优先有网页 Cookie 的（目录在网页接口上）。"""
+        accounts = [a for a in self.store.list_accounts()
+                    if not self.store.is_disabled(a) and self._credential(a)]
+        accounts.sort(key=lambda a: 0 if self._tk_uid(a)[0] else 1)
+        return accounts[0] if accounts else None
+
+    async def _live_models(self, *, refresh: bool = False) -> list[dict]:
+        """目录以网页在售清单为准（带倍率），与参考实现同口径。
+
+        模型网关的 `/v1/models` 有 62 个 id，混着已下架模型与历史别名；把它当
+        目录下发正是「客户端选到 `deepseek-v3` 然后必报错」的来源。所以只有
+        网页清单拿不到时才退回内置快照（由 `list_models` 处理）。
+        """
+        timeout = 45 if refresh else runtime_settings.catalog_timeout(self.name)
+        account = self._models_account()
+        if account is None:
+            return []
+        try:
+            proxy = self._proxy_for(account)
+        except PlatformError:
+            proxy = None
+        tk, uid = self._tk_uid(account)
+        if not tk:
+            return []
+        try:
+            show = await client.fetch_model_show(tk, uid, proxy=proxy,
+                                                 timeout=timeout)
+        except PlatformError:
+            return []
+        return catalog.curated(show)
 
     # ── 导入 ──────────────────────────────────────────────
     def import_account(self, payload: dict) -> dict:
@@ -131,7 +193,9 @@ class MoBookAdapter(GatewayAdapter):
                               force: bool = False) -> dict:
         account = self._require(account_id)
         uid = str(account.get('uid') or '')
-        api_key = self._credential(account)
+        # 这里必须只认 API Key：`_credential` 现在把 Cookie 也算作可对话凭据，
+        # 拿 `_tk` 当 Key 去调模型网关会得到一个假的 401。
+        api_key = str(account.get('apiKey') or '').strip()
         tk, u = self._tk_uid(account)
         if not api_key and not tk:
             raise PlatformError('MoBook 账号缺少 API Key / 网页 Cookie',
@@ -303,11 +367,18 @@ class MoBookAdapter(GatewayAdapter):
                                         'at': int(time.time())}
                 out['entitlement'] = {'quota_known': True,
                                      'remaining': snap['remain']}
-        if out['session_usage'] is None and self._credential(account):
-            out['entitlement'] = {
-                'quota_known': False,
-                'api_key': store.mask(self._credential(account)),
-            }
+        if out['session_usage'] is None:
+            api_key = str(account.get('apiKey') or '').strip()
+            if api_key:
+                out['entitlement'] = {
+                    'quota_known': False,
+                    'api_key': store.mask(api_key),
+                }
+            elif self._tk_uid(account)[0]:
+                out['entitlement'] = {
+                    'quota_known': False,
+                    'session': store.mask(self._cookie_of(account)),
+                }
         return out
 
 

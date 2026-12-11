@@ -1,21 +1,26 @@
-"""MoBook 上游协议层（API Key 对话 + 网页 Cookie 签名接口）。
+"""MoBook 上游协议层（网页签名接口 + 两条对话链路）。
 
 边界与其它平台一致：本模块只做「协议翻译」，不含选号、冷却、会话粘性；那些
 策略在 `adapter.py`。
 
-两条链路：
+三条链路：
 
-  · **模型网关**（`model-gateway.shuwenda.com/v1`，API Key）：OpenAI 兼容对话 +
-    模型目录；
-  · **网页接口**（`api-gateway.shuwenda.com`，Cookie `_tk`）：签名请求，读墨滴
-    余额与签到。
+  · **模型网关**（`model-gateway.shuwenda.com/v1`，账号级 API Key）：OpenAI
+    兼容对话 + 模型目录；
+  · **网页智能体会话**（`api-gateway.shuwenda.com`，Cookie `_tk`）：建会话 →
+    发一条 → 轮询回复 → 删会话。没有 API Key 的账号走这条；
+  · **网页签名接口**（同一网关，Cookie `_tk`）：墨滴余额、签到、在售模型与
+    倍率、bot 列表。
+
+`chat` / `open_chat` 按 `auth` 里有没有 `key` 自动选前两条，适配器不用分支。
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import time
-from typing import Any
+from typing import Any, AsyncIterator
 from urllib.parse import urlencode
 
 import httpx
@@ -26,7 +31,9 @@ from ..base import PlatformError
 from . import constants as C
 
 __all__ = ['sign_of', 'chat', 'open_chat', 'fetch_models', 'fetch_balance',
-           'checkin_activity', 'claim_checkin', 'fetch_user']
+           'checkin_activity', 'claim_checkin', 'fetch_user', 'fetch_model_show',
+           'fetch_bots', 'ensure_bot', 'assistant_text', 'prompt_from_messages',
+           'agent_chat']
 
 
 # ── 签名 ────────────────────────────────────────────────────
@@ -50,11 +57,17 @@ def sign_of(data: dict, timestamp: int, path: str, *,
     return _md5(''.join(parts) + secret)
 
 
-# ── 模型网关（OpenAI 兼容）─────────────────────────────────
+# ── 凭据 ────────────────────────────────────────────────────
 def _auth_key(auth: object) -> str:
     return str((auth or {}).get('key') or '').strip()
 
 
+def _tk_uid(auth: object) -> tuple[str, str]:
+    data = auth if isinstance(auth, dict) else {}
+    return str(data.get('tk') or '').strip(), str(data.get('uid') or '').strip()
+
+
+# ── 模型网关（OpenAI 兼容）─────────────────────────────────
 def _gw_headers(api_key: str) -> dict[str, str]:
     return {
         'Authorization': f'Bearer {api_key}',
@@ -71,31 +84,6 @@ def _parse_models(payload: object) -> list[dict]:
     return [row for row in rows if isinstance(row, (dict, str))]
 
 
-async def chat(auth: object, payload: dict, *, proxy: str | None = None,
-               timeout: float = C.CHAT_TIMEOUT) -> dict:
-    key = _auth_key(auth)
-    if not key:
-        raise PlatformError('MoBook 账号缺少 API Key', status=401,
-                            code='login_expired')
-    return await gw.chat_json(C.MODEL_GATEWAY + C.CHAT_PATH,
-                              headers=_gw_headers(key), body=payload,
-                              proxy=proxy, timeout=timeout, lane='mobook',
-                              label='MoBook')
-
-
-async def open_chat(auth: object, payload: dict, *, proxy: str | None = None,
-                    idle_timeout: float = C.CHAT_IDLE_TIMEOUT) -> httpx.Response:
-    key = _auth_key(auth)
-    if not key:
-        raise PlatformError('MoBook 账号缺少 API Key', status=401,
-                            code='login_expired')
-    headers = {**_gw_headers(key), 'Accept': 'text/event-stream'}
-    return await gw.open_stream(C.MODEL_GATEWAY + C.CHAT_PATH, headers=headers,
-                                body=payload, proxy=proxy,
-                                idle_timeout=idle_timeout, lane='mobook',
-                                label='MoBook')
-
-
 async def fetch_models(auth: object, *, proxy: str | None = None,
                        timeout: float = C.MODELS_TIMEOUT) -> list[dict]:
     key = _auth_key(auth)
@@ -106,6 +94,36 @@ async def fetch_models(auth: object, *, proxy: str | None = None,
                                 headers=_gw_headers(key), proxy=proxy,
                                 timeout=timeout, lane='mobook', label='MoBook')
     return _parse_models(payload)
+
+
+async def chat(auth: object, payload: dict, *, proxy: str | None = None,
+               timeout: float = C.CHAT_TIMEOUT) -> dict:
+    """非流式对话：有 API Key 走模型网关，否则走网页智能体会话。"""
+    key = _auth_key(auth)
+    if key:
+        return await gw.chat_json(C.MODEL_GATEWAY + C.CHAT_PATH,
+                                  headers=_gw_headers(key), body=payload,
+                                  proxy=proxy, timeout=timeout, lane='mobook',
+                                  label='MoBook')
+    return await agent_chat(auth, payload, proxy=proxy, timeout=timeout)
+
+
+async def open_chat(auth: object, payload: dict, *, proxy: str | None = None,
+                    idle_timeout: float = C.CHAT_IDLE_TIMEOUT
+                    ) -> object:
+    """流式对话：模型网关原样透传，网页会话按轮询增量合成 SSE。"""
+    key = _auth_key(auth)
+    if key:
+        headers = {**_gw_headers(key), 'Accept': 'text/event-stream'}
+        return await gw.open_stream(C.MODEL_GATEWAY + C.CHAT_PATH,
+                                    headers=headers, body=payload,
+                                    proxy=proxy, idle_timeout=idle_timeout,
+                                    lane='mobook', label='MoBook')
+    # 先把会话建起来：凭据 / 模型错误在这一步就以真实状态码抛出去，而不是
+    # 变成流里的错误帧。
+    budget = _agent_budget(idle_timeout)
+    ctx = await _open_session(auth, payload, proxy=proxy, timeout=budget)
+    return _AgentStream(ctx, proxy=proxy, timeout=budget)
 
 
 # ── 网页接口（签名）────────────────────────────────────────
@@ -245,3 +263,373 @@ async def claim_checkin(tk: str, uid: str, activity_id: int, *,
                            data={'userId': int(uid) if str(uid).isdigit() else 0,
                                  'activityId': int(activity_id)},
                            proxy=proxy, timeout=timeout)
+
+
+# ── 在售模型与倍率 ─────────────────────────────────────────
+async def fetch_model_show(tk: str, uid: str, *, agent_id: int = C.DEFAULT_AGENT_ID,
+                           proxy: str | None = None,
+                           timeout: float = C.MODELS_TIMEOUT) -> list[dict]:
+    """网页模型选择器那份清单：`modelCode` / `name` / `multiplier` / `isDefault`。
+
+    这是**在售**的目录（含倍率），与模型网关 `/v1/models` 的 62 个 id 不同：
+    后者混着历史别名与已下架模型，直接当目录用会让客户端选到不能用的名字。
+    """
+    data = await _web_call(C.MODEL_SHOW_PATH, tk=tk, uid=uid,
+                           data={'agentId': int(agent_id)}, method='GET',
+                           proxy=proxy, timeout=timeout)
+    rows = data if isinstance(data, list) else []
+    out: list[dict] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        model_id = str(row.get('modelCode') or '').strip()
+        if not model_id:
+            continue
+        out.append({
+            'id': model_id,
+            'name': str(row.get('name') or '').strip(),
+            'multiplier': _num(row.get('multiplier')),
+            'default': row.get('isDefault') is True,
+        })
+    return out
+
+
+def _num(value: object) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return number if number >= 0 else None
+
+
+# ── bot（网页会话用）───────────────────────────────────────
+# 一次对话要问两次 bot（建会话、删会话），外加若干辅助调用；按 (uid, tk)
+# 缓存 60 秒足够覆盖一次对话，又不会让刚登记的客户端迟迟用不上。
+_BOT_CACHE: dict[tuple[str, str], tuple[float, dict]] = {}
+_BOT_TTL = 60.0
+
+
+def _bot_rows(data: object) -> list[dict]:
+    rows = data if isinstance(data, list) else (
+        data.get('data') if isinstance(data, dict) else None)
+    out: list[dict] = []
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict) or not row.get('id'):
+            continue
+        try:
+            bot_id = int(row['id'])
+        except (TypeError, ValueError):
+            continue
+        out.append({'id': bot_id, 'token': str(row.get('token') or ''),
+                    'name': str(row.get('name') or '')})
+    return out
+
+
+async def fetch_bots(tk: str, uid: str, *, proxy: str | None = None,
+                     timeout: float = C.WEB_TIMEOUT) -> list[dict]:
+    data = await _web_call(C.BOT_LIST_PATH, tk=tk, uid=uid,
+                           data={'userId': int(uid) if str(uid).isdigit() else 0},
+                           proxy=proxy, timeout=timeout)
+    return _bot_rows(data)
+
+
+async def ensure_bot(tk: str, uid: str, *, proxy: str | None = None,
+                     timeout: float = C.WEB_TIMEOUT) -> dict | None:
+    key = (str(uid or ''), str(tk or ''))
+    hit = _BOT_CACHE.get(key)
+    if hit and time.time() - hit[0] < _BOT_TTL:
+        return hit[1]
+    bots = await fetch_bots(tk, uid, proxy=proxy, timeout=timeout)
+    if not bots:
+        _BOT_CACHE.pop(key, None)
+        return None
+    bot = bots[0]
+    _BOT_CACHE[key] = (time.time(), bot)
+    return bot
+
+
+# ── 网页智能体会话（没有 API Key 时的对话通道）──────────────
+def prompt_from_messages(messages: object) -> str:
+    """OpenAI `messages` → 一段给智能体的文本（一问一答，无 tools / 多模态）。"""
+    parts: list[str] = []
+    for message in messages if isinstance(messages, list) else []:
+        if not isinstance(message, dict):
+            continue
+        role = str(message.get('role') or 'user')
+        content = _content_text(message.get('content'))
+        if not content.strip():
+            continue
+        if role == 'system':
+            parts.append('（系统设定）' + content.strip())
+        elif role == 'assistant':
+            parts.append('（助手先说过的）' + content.strip())
+        elif role == 'tool':
+            continue
+        else:
+            parts.append(content.strip())
+    # 与参考实现同口径：只有一段时原样发，别给单条 user 消息套说明前缀。
+    return parts[0] if len(parts) == 1 else '\n\n'.join(parts)
+
+
+def _content_text(content: object) -> str:
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ''
+    out: list[str] = []
+    for part in content:
+        if isinstance(part, str):
+            out.append(part)
+        elif isinstance(part, dict) and isinstance(part.get('text'), str):
+            out.append(part['text'])
+    return '\n'.join(x for x in out if x)
+
+
+def assistant_text(rows: object) -> tuple[str, bool]:
+    """一条回答的正文与收尾标记。
+
+    墨宝把一次回答拆成多段回复（`retry_index` / `message_id` 递增），正文取
+    **最后一条有字**的段；真正的收尾是额外多出的一条 `state == 'final'`。
+    """
+    replies = [m for m in (rows if isinstance(rows, list) else [])
+               if isinstance(m, dict) and int(m.get('message_type') or 0) == 2]
+    replies.sort(key=lambda m: int(m.get('message_id') or 0))
+    text = ''
+    final = False
+    for row in replies:
+        content = row.get('message_content')
+        if isinstance(content, str):
+            try:
+                parsed = json.loads(content)
+            except ValueError:
+                parsed = None
+        elif isinstance(content, dict):
+            parsed = content
+        else:
+            parsed = None
+        piece = str((parsed or {}).get('text') or '')
+        if piece.strip():
+            text = piece
+        if str(row.get('state') or '') == 'final':
+            final = True
+    return text, final
+
+
+def _unavailable(text: str) -> bool:
+    return any(marker in text for marker in C.UNAVAILABLE_MARKERS)
+
+
+def _agent_budget(timeout: float) -> float:
+    """网页会话的整体预算。
+
+    轮询式通道没有「流空闲」的概念，调用方给的超时（非流式是
+    `request_timeout`、流式是 `idle_timeout`）当**下限**用：至少给
+    `AGENT_TIMEOUT` 秒，因为一次回答要先排队、再分段落库，短超时会把正常
+    回答误判成超时；显式配置得更长时按配置走。
+    """
+    value = _num(timeout) or 0.0
+    return min(max(value, C.AGENT_TIMEOUT), C.CHAT_TIMEOUT)
+
+
+def _common_prefix_len(a: str, b: str) -> int:
+    limit = min(len(a), len(b))
+    index = 0
+    while index < limit and a[index] == b[index]:
+        index += 1
+    return index
+
+
+async def _open_session(auth: object, payload: dict, *, proxy: str | None,
+                        timeout: float) -> dict:
+    """建会话 + 发出这一条消息，返回轮询需要的上下文。"""
+    tk, uid = _tk_uid(auth)
+    if not tk:
+        raise PlatformError('MoBook 账号缺少网页 Cookie', status=401,
+                            code='login_expired')
+    model = str(payload.get('model') or C.DEFAULT_MODEL)
+    prompt = prompt_from_messages(payload.get('messages'))
+    if not prompt.strip():
+        raise PlatformError('MoBook 请求里没有可发送的文本', status=400,
+                            code='invalid_request')
+    agent_id = int(payload.get('agent_id') or C.DEFAULT_AGENT_ID)
+    bot = await ensure_bot(tk, uid, proxy=proxy, timeout=timeout)
+    data = await _web_call(
+        C.SESSION_NEW_PATH, tk=tk, uid=uid,
+        data={'agent_id': agent_id, 'model': model,
+              **({'bot_id': bot['id']} if bot else {})},
+        proxy=proxy, timeout=timeout)
+    try:
+        session_id = int((data or {}).get('session_id') or 0)
+    except (TypeError, ValueError):
+        session_id = 0
+    if session_id <= 0:
+        raise PlatformError('墨宝没有创建出会话', status=502,
+                            code='bad_upstream')
+    body = {
+        'session_id': session_id,
+        'options': {'thinking': 0, 'networking': 1},
+        'message': {'text': prompt, 'human_input_text': prompt,
+                    'files': [], 'review_revision_scope': [], 'corpus': []},
+        'attachments': [],
+        'model': model,
+        'agent_id': agent_id,
+        'agent_clone_code': '',
+        'agent_code': 'AI_CLAW',
+        **({'bot_id': bot['id']} if bot else {}),
+        **({'bot_token': bot['token']} if bot else {}),
+    }
+    await _web_call(C.SESSION_SEND_PATH, tk=tk, uid=uid, data=body,
+                    proxy=proxy, timeout=timeout)
+    return {'tk': tk, 'uid': uid, 'model': model, 'agent_id': agent_id,
+            'session_id': session_id, 'bot': bot}
+
+
+async def _delete_session(ctx: dict, *, proxy: str | None) -> None:
+    bot = ctx.get('bot') or {}
+    try:
+        await _web_call(C.SESSION_DELETE_PATH, tk=ctx['tk'], uid=ctx['uid'],
+                        data={'session_id': ctx['session_id'],
+                              **({'bot_token': bot['token']}
+                                 if bot.get('token') else {})},
+                        proxy=proxy, timeout=8)
+    except Exception:  # noqa: BLE001 —— 清理失败不该盖住真正的错误
+        pass
+
+
+async def _poll_deltas(ctx: dict, *, proxy: str | None,
+                       timeout: float) -> AsyncIterator[str]:
+    """轮询回复，按「正文变长」产出增量；结束时删会话。
+
+    `timeout` 是整体预算（见 `_agent_budget`），与单次请求的
+    `C.WEB_TIMEOUT` 分开：轮询一次只等 20 秒，但整体可以等好几分钟。
+    """
+    emitted = ''
+    started = time.monotonic()
+    final_at = 0.0
+    bot = ctx.get('bot') or {}
+    try:
+        while True:
+            if time.monotonic() - started > timeout:
+                raise PlatformError(
+                    '墨宝这次回答超时了（%ds）' % round(timeout),
+                    status=502, code='upstream_timeout')
+            await asyncio.sleep(C.AGENT_POLL_INTERVAL)
+            rows = await _web_call(
+                C.SESSION_MESSAGES_PATH, tk=ctx['tk'], uid=ctx['uid'],
+                data={'last_message_id': 0, 'limit': 20,
+                      'session_id': ctx['session_id'],
+                      'agent_id': ctx['agent_id'],
+                      **({'bot_id': bot['id']} if bot.get('id') else {})},
+                proxy=proxy, timeout=C.WEB_TIMEOUT)
+            text, final = assistant_text(rows)
+            if _unavailable(text):
+                raise PlatformError(text, status=502,
+                                    code='model_unavailable')
+            if text != emitted:
+                common = _common_prefix_len(emitted, text)
+                if len(text) > common:
+                    yield text[common:]
+                emitted = text
+            if final and not final_at:
+                final_at = time.monotonic()
+            # final 行先到、正文还没落库时再等一会儿，避免把空回答当成结果。
+            if final_at and (emitted
+                             or time.monotonic() - final_at > C.AGENT_FINAL_GRACE):
+                if not emitted:
+                    raise PlatformError('墨宝这次没有返回内容', status=502,
+                                        code='empty_upstream')
+                return
+    finally:
+        await _delete_session(ctx, proxy=proxy)
+
+
+async def agent_chat(auth: object, payload: dict, *, proxy: str | None = None,
+                     timeout: float = C.CHAT_TIMEOUT) -> dict:
+    """网页智能体的非流式对话，形状与 OpenAI `chat.completion` 一致。"""
+    budget = _agent_budget(timeout)
+    ctx = await _open_session(auth, payload, proxy=proxy, timeout=budget)
+    parts: list[str] = []
+    async for delta in _poll_deltas(ctx, proxy=proxy, timeout=budget):
+        parts.append(delta)
+    return {
+        'id': f'chatcmpl-mobook-{int(time.time() * 1000):x}',
+        'object': 'chat.completion',
+        'created': int(time.time()),
+        'model': ctx['model'],
+        'choices': [{
+            'index': 0,
+            'message': {'role': 'assistant', 'content': ''.join(parts)},
+            'finish_reason': 'stop',
+        }],
+        'usage': {},
+    }
+
+
+# ── OpenAI chunk 帧 ────────────────────────────────────────
+def _chunk(model: str, delta: dict, *, chunk_id: str,
+           finish: str | None = None) -> bytes:
+    chunk: dict[str, Any] = {
+        'id': chunk_id,
+        'object': 'chat.completion.chunk',
+        'created': int(time.time()),
+        'model': model,
+        'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish}],
+    }
+    return f'data: {json.dumps(chunk, ensure_ascii=False)}\n\n'.encode('utf-8')
+
+
+def _error_frame(message: str) -> bytes:
+    payload = {'error': {'message': message, 'type': 'mobook_error',
+                         'code': 'upstream_error'}}
+    return f'data: {json.dumps(payload, ensure_ascii=False)}\n\n'.encode('utf-8')
+
+
+_DONE = b'data: [DONE]\n\n'
+
+
+class _AgentStream:
+    """把网页智能体的轮询增量翻译成 OpenAI chunk 字节流。"""
+
+    def __init__(self, ctx: dict, *, proxy: str | None, timeout: float) -> None:
+        self._ctx = ctx
+        self._proxy = proxy
+        self._timeout = timeout
+        self._model = ctx.get('model') or ''
+        self._chunk_id = f'chatcmpl-mobook-{int(time.time() * 1000):x}'
+        self._closed = False
+        self._poll: AsyncIterator[str] | None = None
+
+    async def aiter_bytes(self) -> AsyncIterator[bytes]:
+        try:
+            yield _chunk(self._model, {'role': 'assistant', 'content': ''},
+                         chunk_id=self._chunk_id)
+            self._poll = _poll_deltas(self._ctx, proxy=self._proxy,
+                                      timeout=self._timeout)
+            async for delta in self._poll:
+                if self._closed:
+                    return
+                yield _chunk(self._model, {'content': delta},
+                             chunk_id=self._chunk_id)
+            yield _chunk(self._model, {}, chunk_id=self._chunk_id,
+                         finish='stop')
+            yield _DONE
+        except PlatformError as exc:
+            yield _error_frame(exc.message)
+            yield _DONE
+        except Exception as exc:  # noqa: BLE001 —— 流已开始，只能以事件报错
+            yield _error_frame(str(exc) or '墨宝流中断')
+            yield _DONE
+
+    async def aclose(self) -> None:
+        # 客户端提前断开时，网关会调这里。必须显式关掉轮询生成器：它自己的
+        # finally 才负责删会话；只等 GC 收的话时机不定，会留下一堆没删的会话。
+        self._closed = True
+        poll = self._poll
+        self._poll = None
+        if poll is not None:
+            try:
+                await poll.aclose()  # type: ignore[attr-defined]
+            except Exception:  # noqa: BLE001
+                pass

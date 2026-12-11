@@ -67,8 +67,9 @@ runable.com 的**网页会话 token**（手工粘贴，没有 refresh、没有�
 - **白鹿 BAILU**（`bailu/` 前缀，详见 §21）：API Key（`sk-…`）走 `bailucode.com`
   OpenAI 兼容网关，门户 Cookie 查积分（`addonTokens ÷ 1000`）与每日签到；签到
   可能弹 Cap 人机验证，没有 ticket 时只尝试领取并如实报告，不伪造成功。
-- **墨宝 MoBook**（`mobook/` 前缀，§22）：API Key 走墨宝模型网关，网页 Cookie
-  （`_tk` / `_uid` + 签名）查墨点与签到。
+- **墨宝 MoBook**（`mobook/` 前缀，§22）：API Key 走墨宝模型网关；只有网页
+  Cookie（`_tk` / `_uid` + 签名）时走网页智能体会话，同一份 Cookie 还查墨点与
+  签到。
 - **Tabbit**（`tabbit/` 前缀，§23）：`token` Cookie（RS256 JWT）走自定义三步
   SSE；积分只有周期用量百分比，签到场景固定 `desktop_pet`。
 - **讯飞星辰 AStudio**（`astudio/` 前缀，§24）：模型凭据走 OpenAI Responses
@@ -3249,31 +3250,44 @@ x-runable-device: dweb/a69d4f72ddd711c660237adaf5c76287ac5473f5
 
 ### 22.1 单区域与模型
 
-单区域，模型名前缀 `mobook/`。对话走 OpenAI 兼容网关
-`https://model-gateway.shuwenda.com/v1`，默认模型 `deepseek-v3`。
+单区域，模型名前缀 `mobook/`。对话两条链路，按凭据自动选：
+
+- **模型网关** `https://model-gateway.shuwenda.com/v1`（账号级 API Key，
+  `dcg-…`）：真流式、有 token 用量，图片输入只能走这条；
+- **网页智能体会话**（网页 Cookie `_tk`）：建会话 → 发一条 → 轮询回复 →
+  删会话，一问一答，没有工具调用与多模态。
+
+目录以网页在售清单 `GET /modelgw/v1/model-show` 为准（25 个模型，带
+`multiplier` 倍率），默认模型 `booksgpt`。**不要**用模型网关的 `/v1/models`：
+那里有 62 个 id，混着历史别名与已下架模型（`deepseek-v3` / `deepseek-r1`
+已经下架，选了必报「当前选择的模型暂时无法使用」）。
 
 ### 22.2 凭据与导入
 
 | 字段 | 说明 |
 | --- | --- |
-| `apiKey` | 调模型网关 |
-| `cookie` | 网页 Cookie（`_tk` / `_uid`），墨点积分与签到 |
+| `apiKey` | 调模型网关；没有也能对话（走网页会话） |
+| `cookie` | 网页 Cookie（`_tk` / `_uid`），网页会话、墨点积分与签到 |
 
 - 网页接口在 `https://api-gateway.shuwenda.com`，每个请求带 `appKey` 与
   `MD5(排序 key+value + APP_SECRET).toUpperCase()` 签名；
-- 整段 Cookie / 裸 Key 都支持（两个能力位都打开）。
+- 整段 Cookie / 裸 Key 都支持（两个能力位都打开）；
+- 网页作用域取不到 API Key 是常态（`openClawProviders:null`），此时账号
+  只能走网页会话，不算登录失效。
 
 ### 22.3 积分与签到
 
-- 余额：`GET /point/getUserPointAccount`；
-- 签到状态：`GET /activity/getUserCheckinActivity`；
+- 余额：`POST /point/getUserPointAccount`；
+- 签到状态：`POST /activity/getUserCheckinActivity`；
 - 签到领取：`POST /activity/dailyCheckin`；
 - 上游没发奖励就按失败记录，不写今日已签。
 
 ### 22.4 有意不跟
 
 - 不换算墨点单位（`unit='credits'`，上游给多少是多少）；
-- 不引入插件运行时。
+- 不引入插件运行时；
+- 网页会话不支持工具调用与图片输入：目录里 `tool_call=false`，图片输入需要
+  API Key，取不到就明确报错，不静默丢图。
 
 ## 23. Tabbit
 

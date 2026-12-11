@@ -1,15 +1,20 @@
 """MoBook（墨宝）协议常量。
 
 协议事实来自社区插件 `magpie-community/plugins` 的 `packages/mobook`
-（MIT，2026-12 核对）的 `api.mjs` 与 `index.mjs`。这里只放地址、签名密钥与
-稳定常量；协议细节在 `client.py`，账号存储策略在 `store.py`。
+（MIT，2026-12 核对）的 `api.mjs` / `models.mjs` 与 `index.mjs`。这里只放地址、
+签名密钥与稳定常量；协议细节在 `client.py`，账号存储策略在 `store.py`。
 
 已确认的事实：
 
-  · 对话走桌面客户端的 OpenAI 兼容网关 `https://model-gateway.shuwenda.com/v1`
-    （`/chat/completions`、`/models`），凭证是账号级 API Key（`dcg-…`）。
-  · 墨滴积分 / 签到走网页接口 `https://api-gateway.shuwenda.com`，身份是
-    Cookie 里的 `_tk`，每个请求带 `appKey/sign/timestamp/version`。
+  · 对话有两条链路，按凭据自动选：
+      - **模型网关** `https://model-gateway.shuwenda.com/v1`
+        （`/chat/completions`、`/models`），凭证是账号级 API Key（`dcg-…`）；
+      - **网页智能体会话** `https://api-gateway.shuwenda.com`
+        （`/chat/new_session` → `/chat/chat_service` → 轮询
+        `/chat/message_list_by_session_id`），凭证是 Cookie 里的 `_tk`。
+        没有 API Key 的账号走这条：一问一答，没有工具调用与多模态。
+  · 墨滴积分 / 签到 / 模型目录走网页接口，身份同样是 `_tk`，每个请求带
+    `appKey/sign/timestamp/version`。
   · 签名：`MD5(按 key 排序后的 key+value 拼接串 + secret).toUpperCase()`，
     `timestamp/path/version` 与请求体一起进签名表。
   · Cookie 必须整段（`_tk=…; _uid=…`）：`_uid` 是签名里的 `_userId`。
@@ -43,6 +48,13 @@ USER_PATH = '/user/getUserById'
 API_KEY_CONFIG_PATH = '/organization/getApiKeyConfigDetail'
 MODEL_SHOW_PATH = '/modelgw/v1/model-show'
 
+# ── 网页智能体会话（没有 API Key 时的对话通道）──────────────
+BOT_LIST_PATH = '/organization/getBotListV3'
+SESSION_NEW_PATH = '/chat/new_session'
+SESSION_SEND_PATH = '/chat/chat_service'
+SESSION_MESSAGES_PATH = '/chat/message_list_by_session_id'
+SESSION_DELETE_PATH = '/chat/delete'
+
 # ── 请求头 ──────────────────────────────────────────────────
 LOGIN_PAGE = 'https://mobook.me/login'
 UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
@@ -54,10 +66,92 @@ CHAT_IDLE_TIMEOUT = 120.0
 MODELS_TIMEOUT = 20.0
 WEB_TIMEOUT = 20.0
 
+# 智能体会话是「发一条 → 轮询回复」：轮询间隔与单次回答的整体预算。
+AGENT_POLL_INTERVAL = 0.7
+AGENT_TIMEOUT = 180.0
+# final 行先到、正文还没落库时再等一会儿，避免把空回答当成结果。
+AGENT_FINAL_GRACE = 20.0
+# 平台在模型下架时把这句话当成助手回复返回，不是真的回答。
+UNAVAILABLE_MARKERS = ('当前选择的模型暂时无法使用', '模型暂时无法使用')
+
 # ── 默认模型（上游目录拉不到时兜底；尽量少猜）────────────────
-DEFAULT_MODEL = 'deepseek-v3'
+# 网页在售目录的默认项是「均衡」（booksgpt）；旧版内置的 deepseek-v3 /
+# deepseek-r1 已经下架，选它们会直接回「当前选择的模型暂时无法使用」。
+DEFAULT_MODEL = 'booksgpt'
+# 网页在售的 25 个模型（倍率 / 上下文 / 最大输出 / 是否收图）。倍率会随登录
+# 用 `/modelgw/v1/model-show` 实时覆盖；这张表是未登录 / 接口失败时的启动值。
+# 上游随时会上新（2026-12 实测已多出 `minimax-m4` / `glm-5.4`），新模型由
+# `catalog.curated` 从实时清单收进来，不必改这里。
 SEED_MODELS: list[dict] = [
-    {'id': 'deepseek-v3', 'name': 'DeepSeek V3', 'context_length': 64000},
-    {'id': 'deepseek-r1', 'name': 'DeepSeek R1', 'context_length': 64000,
-     'reasoning': True},
+    {'id': 'eco', 'name': '快速', 'multiplier': 0.11,
+     'context_length': 983616, 'max_tokens': 131072,
+     'modalities': ['text', 'image']},
+    {'id': 'booksgpt', 'name': '均衡', 'multiplier': 0.32,
+     'context_length': 1048576, 'max_tokens': 393216,
+     'modalities': ['text', 'image']},
+    {'id': 'ultra', 'name': '极致', 'multiplier': 0.56,
+     'context_length': 983616, 'max_tokens': 131072,
+     'modalities': ['text', 'image']},
+    {'id': 'deepseek-v4-flash', 'name': 'DeepSeek-Flash', 'multiplier': 0.03,
+     'context_length': 1048576, 'max_tokens': 393216,
+     'modalities': ['text', 'image']},
+    {'id': 'deepseek-v4-pro', 'name': 'DeepSeek-V4-Pro', 'multiplier': 0.42,
+     'context_length': 1048576, 'max_tokens': 393216, 'reasoning': True},
+    {'id': 'minimax-m4', 'name': 'MiniMax-M4', 'multiplier': 0.26,
+     'context_length': 262144, 'max_tokens': 131072,
+     'modalities': ['text', 'image']},
+    {'id': 'doubao-seed-2-1-pro-260628', 'name': 'Doubao-Seed-2.1-Pro',
+     'multiplier': 0.36, 'context_length': 262144, 'max_tokens': 131072,
+     'modalities': ['text', 'image']},
+    {'id': 'doubao-seed-2-1-turbo-260628', 'name': 'Doubao-Seed-2.1-Turbo',
+     'multiplier': 0.18, 'context_length': 262144, 'max_tokens': 262144,
+     'modalities': ['text', 'image']},
+    {'id': 'doubao-seed-2-0-pro-260215', 'name': 'Doubao-Seed-2.0-Pro',
+     'multiplier': 0.29, 'context_length': 262144, 'max_tokens': 131072,
+     'modalities': ['text', 'image']},
+    {'id': 'qwen4-max', 'name': 'Qwen4-Max', 'multiplier': 0.46,
+     'context_length': 983616, 'max_tokens': 131072,
+     'modalities': ['text', 'image']},
+    {'id': 'qwen3.8-max', 'name': 'Qwen3.8-Max', 'multiplier': 0.56,
+     'context_length': 983616, 'max_tokens': 131072,
+     'modalities': ['text', 'image']},
+    {'id': 'qwen3.8-flash', 'name': 'Qwen3.8-Flash', 'multiplier': 0.04,
+     'context_length': 983616, 'max_tokens': 131072,
+     'modalities': ['text', 'image']},
+    {'id': 'qwen3.7-plus', 'name': 'Qwen3.7-Plus', 'multiplier': 0.06,
+     'context_length': 983616, 'max_tokens': 131072,
+     'modalities': ['text', 'image']},
+    {'id': 'kimi-k3.1-pro-highspeed', 'name': 'Kimi-K3.1-Pro-HighSpeed',
+     'multiplier': 1.56, 'context_length': 262144, 'max_tokens': 131072,
+     'modalities': ['text', 'image']},
+    {'id': 'kimi-k3.1-pro', 'name': 'Kimi-K3.1-Pro', 'multiplier': 0.78,
+     'context_length': 262144, 'max_tokens': 131072,
+     'modalities': ['text', 'image']},
+    {'id': 'kimi-k3', 'name': 'Kimi-K3', 'multiplier': 1.18,
+     'context_length': 262144, 'max_tokens': 131072,
+     'modalities': ['text', 'image']},
+    {'id': 'kimi-k2.8-preview', 'name': 'Kimi-K2.8-Preview', 'multiplier': 0.36,
+     'context_length': 262144, 'max_tokens': 131072,
+     'modalities': ['text', 'image']},
+    {'id': 'kimi-k2.7-code', 'name': 'Kimi-K2.7-Code', 'multiplier': 0.36,
+     'context_length': 262144, 'max_tokens': 131072,
+     'modalities': ['text', 'image']},
+    {'id': 'hy4', 'name': 'Tencent-Hy4', 'multiplier': 0.28,
+     'context_length': 262144, 'max_tokens': 65536,
+     'modalities': ['text', 'image']},
+    {'id': 'hy4-flash', 'name': 'Tencent-Hy4-Flash', 'multiplier': 0.03,
+     'context_length': 262144, 'max_tokens': 65536,
+     'modalities': ['text', 'image']},
+    {'id': 'glm-5.3', 'name': 'GLM-5.3', 'multiplier': 0.41,
+     'context_length': 262144, 'max_tokens': 131072},
+    {'id': 'glm-5.4', 'name': 'GLM-5.4', 'multiplier': 0.41,
+     'context_length': 262144, 'max_tokens': 131072},
+    {'id': 'glm-5.3-flash', 'name': 'GLM-5.3-Flash', 'multiplier': 0.04,
+     'context_length': 262144, 'max_tokens': 131072,
+     'modalities': ['text', 'image']},
+    {'id': 'glm-5.2', 'name': 'GLM-5.2', 'multiplier': 0.41,
+     'context_length': 262144, 'max_tokens': 131072},
+    {'id': 'minimax-m3', 'name': 'MiniMax-M3', 'multiplier': 0.11,
+     'context_length': 262144, 'max_tokens': 131072,
+     'modalities': ['text', 'image']},
 ]

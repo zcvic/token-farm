@@ -1,10 +1,41 @@
 """MoBook 模型目录。
 
-优先用 OpenAI 网关 `GET /models`（API Key）；拉不到时退回内置快照。
+两路来源，按优先级：
+
+  · **网页在售清单** `GET /modelgw/v1/model-show`（Cookie，`_tk`）：每个模型
+    的展示名与计费倍率（`multiplier` = 每个 Token 扣多少墨滴）。这是平台真正
+    公布的目录；
+  · **模型网关** `GET /models`（API Key）：62 个 id，混着历史别名与已下架
+    模型（`-l3` / `-unsafe` / 旧版本号），**不能**直接当目录下发。
+
+内置快照 `constants.SEED_MODELS` 只在两路都拿不到时兜底。实时清单里出现、
+快照里没有的新模型也会收进来（按默认窗口，倍率取实时的）。
 """
 from __future__ import annotations
 
 from . import constants as C
+
+# 快照里没有的新模型用它兜底（桌面客户端生产配置的常见值）。
+DEFAULT_CONTEXT = 262144
+DEFAULT_MAX_TOKENS = 131072
+
+
+def _int(value: object, default: int = 0) -> int:
+    try:
+        number = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    return number if number > 0 else default
+
+
+def _rate(value: object) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return number if number >= 0 else None
 
 
 def normalize(models: object) -> list[dict]:
@@ -29,12 +60,14 @@ def normalize(models: object) -> list[dict]:
         out.append({
             'id': model_id,
             'name': str(entry.get('name') or model_id),
-            'context_length': int(entry.get('context_length')
-                                  or entry.get('context_window') or 0),
-            'max_tokens': int(entry.get('max_tokens') or 0),
+            'context_length': _int(entry.get('context_length')
+                                   or entry.get('context_window')),
+            'max_tokens': _int(entry.get('max_tokens')),
             'modalities': [str(x) for x in modalities],
             'reasoning': bool(entry.get('reasoning')
                               or entry.get('supports_reasoning')),
+            'tool_call': entry.get('tool_call') is True,
+            'multiplier': _rate(entry.get('multiplier')),
             'type': 'chat',
         })
     return out
@@ -42,3 +75,55 @@ def normalize(models: object) -> list[dict]:
 
 def default_models() -> list[dict]:
     return normalize([dict(m) for m in C.SEED_MODELS])
+
+
+def curated(show: object) -> list[dict]:
+    """把网页在售清单叠到内置快照上。
+
+    **在售清单非空时以它为准**（快照只提供上下文窗口 / 最大输出 / 模态）：
+
+      · 清单里的模型才下发，快照里还留着、上游已经下架的（`deepseek-v3` /
+        `deepseek-r1`）直接剔除 —— 它们只会在客户端选到时变成一句
+        「当前选择的模型暂时无法使用」；
+      · 清单里有、快照里没有的新模型按默认窗口追加，倍率取实时的；
+      · 清单为空（账号没 Cookie / 接口失败）时退回整张快照。
+
+    顺序沿用快照，保证模型选择器的排列稳定；新模型追加在末尾。
+    """
+    live: dict[str, dict] = {}
+    for row in show if isinstance(show, list) else []:
+        if not isinstance(row, dict):
+            continue
+        model_id = str(row.get('id') or '').strip()
+        if model_id:
+            live[model_id.lower()] = row
+    if not live:
+        return default_models()
+
+    merged: list[dict] = []
+    seen: set[str] = set()
+    for seed in C.SEED_MODELS:
+        model_id = str(seed.get('id') or '').strip()
+        if not model_id:
+            continue
+        seen.add(model_id.lower())
+        meta = live.get(model_id.lower())
+        if meta is None:
+            continue
+        entry = dict(seed)
+        if meta.get('name'):
+            entry['name'] = str(meta['name'])
+        if meta.get('multiplier') is not None:
+            entry['multiplier'] = meta['multiplier']
+        merged.append(entry)
+    for model_id, meta in live.items():
+        if model_id in seen:
+            continue
+        merged.append({
+            'id': str(meta.get('id') or '').strip(),
+            'name': str(meta.get('name') or meta.get('id') or ''),
+            'context_length': DEFAULT_CONTEXT,
+            'max_tokens': DEFAULT_MAX_TOKENS,
+            'multiplier': meta.get('multiplier'),
+        })
+    return normalize(merged)
