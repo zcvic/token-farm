@@ -249,10 +249,46 @@ class DoubaoAdapter(PlatformAdapter):
         return store.public_account(saved)
 
     # ── 任务 ──────────────────────────────────────────────
+    def checkin_eligible(self, account: dict) -> bool:
+        """网页版 Cookie（`localAppId=497858`）不参与自动签到。
+
+        参考实现实测：网页登录态调签到接口会返回 `710010702`，而且有概率把当天
+        的额度吞掉（活动按客户端版本放行，网页上下文不在放行名单里）。批量签到
+        用这个钩子跳过这类账号，而不是每天记一条注定失败的流水。
+
+        两种键都要认：内部账号文件用 `localAppId`，对外结构（批量签到拿到的
+        是 `list_accounts()` 的公开条目）用 `local_app_id`。
+        """
+        app_id = str(account.get('localAppId')
+                     or account.get('local_app_id') or '').strip()
+        return app_id != C.WEB_LOCAL_APP_ID
+
     async def checkin(self, account_id: str) -> dict:
         """每日签到。上游按自然日幂等，重复调用不会多发。"""
         account = self._require(account_id)
         uid = str(account.get('uid') or '')
+        if not self.checkin_eligible(account):
+            # 返回结构化结果而不是抛错：这不是「失败」，是「这类账号本来就不能
+            # 接口签到」。抛错会让面板弹一个红色错误，批量路径还会记一条假失败。
+            message = ('网页版 Cookie 不支持接口签到（上游会返回 710010702，'
+                       '甚至吞掉当天额度），请在豆包客户端手动签到；'
+                       '对话与额度查询正常')
+            try:
+                store.patch_account(uid, {'checkin': {
+                    'last_at': int(time.time()),
+                    'last_result': 'no_campaign',
+                    'continuous_days': None,
+                    'reward': '',
+                }})
+            except (FileNotFoundError, ValueError, OSError):
+                pass
+            return {
+                'ok': False, 'checked_in': False, 'already': False,
+                'credits': 0, 'earned_credit': 0, 'message': message,
+                'uid': uid, 'realm': store.REALM, 'reward': '',
+                'continuous_days': None, 'upstream_code': None,
+                'status': None,
+            }
         out = await client.checkin(
             account, proxy=self._proxy_for(account),
             timeout=runtime_settings.credits_timeout(self.name))
@@ -402,6 +438,9 @@ class DoubaoAdapter(PlatformAdapter):
 
     def _public_model(self, raw: dict) -> dict:
         model_id = str(raw.get('id') or '')
+        ratio = _num(raw.get('ratio'))
+        if ratio is None:
+            ratio = _num(raw.get('credit_ratio'))
         return {
             'id': self.public_model_id(model_id, store.REALM),
             'object': 'model',
@@ -418,7 +457,8 @@ class DoubaoAdapter(PlatformAdapter):
             # 豆包只吃文本：附件 / 图片本轮不支持，界面据此隐藏上传入口。
             'tool_call': False,
             'attachment': False,
-            'credit_ratio': None,
+            # 积分消耗倍率：0 = 明确免费，None = 未知（界面显示 `—`）。
+            'credit_ratio': ratio,
         }
 
     def cached_model_ids(self) -> set[str] | None:
@@ -649,9 +689,10 @@ class DoubaoAdapter(PlatformAdapter):
                                 code='login_expired')
 
         messages = body.get('messages') if isinstance(body, dict) else None
+        model_key = self.upstream_model(model)
         try:
             payload = chatproto.build_body(
-                messages, self.upstream_model(model), entry,
+                messages, model_key, entry,
                 account=account, effort=effort)
         except PlatformError:
             raise
@@ -659,9 +700,24 @@ class DoubaoAdapter(PlatformAdapter):
             raise PlatformError(str(exc), status=400,
                                 code='bad_request') from exc
 
-        response = await client.open_chat(
-            account, payload, proxy=proxy,
-            idle_timeout=runtime['idle_timeout'])
+        try:
+            response = await client.open_chat(
+                account, payload, proxy=proxy,
+                idle_timeout=runtime['idle_timeout'])
+        except PlatformError as exc:
+            # 首轮历史过长会被上游 OpenResty 直接 502。参考实现在 502/504 时
+            # 用更紧的预算（10K 字符）重试一次；这里同样只重试一次。
+            if (exc.status == 502
+                    and _prompt_chars(payload) > C.COMPACT_RETRY_HISTORY_CHARS):
+                payload = chatproto.build_body(
+                    messages, model_key, entry, account=account,
+                    effort=effort,
+                    max_history_chars=C.COMPACT_RETRY_HISTORY_CHARS)
+                response = await client.open_chat(
+                    account, payload, proxy=proxy,
+                    idle_timeout=runtime['idle_timeout'])
+            else:
+                raise
         translator = chatproto.StreamTranslator(
             wrapper_model, {}, prompt_chars=_prompt_chars(payload))
 

@@ -42,8 +42,26 @@ def normalize(models: object) -> list[dict]:
             'memory_profile': str(raw.get('memory_profile') or C.MEMORY_PROFILE),
             'total_window_size': str(
                 raw.get('total_window_size') or C.TOTAL_WINDOW_SIZE),
+            # 积分消耗倍率：0 = 免费，None = 未知（不要混用）。
+            'ratio': _ratio(_first_present(raw, 'ratio', 'credit_ratio')),
         })
     return out
+
+
+def _first_present(raw: dict, *keys: str) -> object:
+    for key in keys:
+        if key in raw and raw[key] is not None:
+            return raw[key]
+    return None
+
+
+def _ratio(value: object) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
 
 
 def default_models() -> list[dict]:

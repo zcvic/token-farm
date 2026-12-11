@@ -47,9 +47,23 @@ def _selected_proxy(proxy: str | None) -> str:
 
 
 def _query(account: dict) -> dict[str, str]:
-    """基础参数 + 逐请求设备参数（与参考实现 `buildURL` 同口径）。"""
+    """基础参数 + 逐请求设备参数（与参考实现 `buildURL` 同口径）。
+
+    网页版 Cookie（`localAppId=497858`）要换成网页端的参数组合：桌面端的
+    `client_platform=pc_client` / `doubao_device_platform=desktop` 会让上游把
+    这份登录态当成「桌面客户端」，而它其实没有客户端设备可连。参考实现
+    `buildURL` 对 497858 正是这么改的（`web_platform=browser` 并删掉
+    `client_platform` / `runtime*`）。
+    """
     device = store.device_of(account)
     query = dict(C.QUERY)
+    if str(account.get('localAppId') or '').strip() == C.WEB_LOCAL_APP_ID:
+        query['aid'] = C.WEB_LOCAL_APP_ID
+        query['real_aid'] = C.WEB_LOCAL_APP_ID
+        query['web_platform'] = 'browser'
+        query['doubao_device_platform'] = 'web'
+        for key in ('client_platform', 'runtime', 'runtime_version'):
+            query.pop(key, None)
     query['device_id'] = device
     query['fp'] = 'verify_' + device
     query['tea_uuid'] = device

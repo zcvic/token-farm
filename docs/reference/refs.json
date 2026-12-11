@@ -159,7 +159,7 @@
       "ref": "docs/reference/doubao-ref.txt",
       "repo": "https://github.com/yyydsz/doubao2api",
       "branch": "main",
-      "anchor": "cdfce2f44d3ef4760fad9641c19dae6cc163fc77",
+      "anchor": "2c2890a371b400f8a50e8198ab11403cf8606aa5",
       "checked": "2c2890a371b400f8a50e8198ab11403cf8606aa5",
       "adapter": "server/platforms/doubao",
       "tests": [

@@ -156,11 +156,13 @@ class DoubaoBuildBodyTest(unittest.TestCase):
             {'role': 'user', 'content': '第二问'},
         ])
         text = body['messages'][0]['content_block'][0]['content']['text_block']['text']
-        self.assertIn('系统：你是助手', text)
+        self.assertIn('系统指令：你是助手', text)
         self.assertIn('用户：第一问', text)
         self.assertIn('助手：第一答', text)
-        self.assertTrue(text.endswith('用户：第二问'))
+        self.assertIn('用户：第二问', text)
         self.assertEqual(text.count('第二问'), 1, '最后一条 user 不能重复')
+        self.assertIn('[API运行约束]', text)
+        self.assertIn('严禁调用豆包内置沙箱', text)
 
     def test_missing_user_message_is_a_400(self) -> None:
         with self.assertRaises(PlatformError) as ctx:
@@ -174,35 +176,48 @@ class DoubaoBuildBodyTest(unittest.TestCase):
         self.assertEqual(self._body(effort='high')['option']['model_config']
                          ['reasoning_effort'], default)
 
-    def test_work_mode_fields_are_present_and_sandbox_is_off(self) -> None:
+    def test_work_mode_fields_are_present_and_sandbox_is_not_requested(self) -> None:
         option = self._body()['option']
         self.assertEqual(option['agent_mode'], 1)
         self.assertEqual(option['conversation_mode'], 2)
-        client_option = option['general_task_param']['client_option']
-        self.assertFalse(client_option['enable_sandbox'],
-                         'headless 场景必须关沙箱，否则上游要求本地沙箱')
+        # 纯文本 API 模式不下发本地 Agent 桥接字段：带了会让上游尝试连
+        # 不存在的本地设备，表现为卡死 / 空响应。
+        self.assertNotIn('general_task_param', option)
+        self.assertNotIn('agent_task_param', option['conversation_init_ext'])
+        self.assertNotIn('client_option', option)
         self.assertEqual(option['ext']['use_deep_think'], '10001')
 
-    def test_work_mode_request_uses_the_package_first_round_shape(self) -> None:
+    def test_first_round_shape_keeps_ext_but_skips_client_option(self) -> None:
         body = self._body()
-        client_option = body['option']['general_task_param']['client_option']
-        self.assertTrue(client_option['sandbox_id'].startswith('deferred-sandbox-'),
-                        'sandbox_id 前缀与真实客户端不一致')
-        for key in ('workspace', 'sandbox_env_id'):
-            self.assertIn(key, client_option)
-
         top = body['ext']
         self.assertEqual(top['agent_mode'], '1')
         self.assertEqual(top['sub_conv_firstmet_type'], '1')
         self.assertEqual(top['collection_id'], '')
+        self.assertNotIn('general_task_param', top)
         # ext 内的值必须是字符串，否则上游报 710020202 common invalid param。
         for key, value in top.items():
             self.assertIsInstance(value, str, key)
-        task = json.loads(top['general_task_param'])
-        self.assertTrue(task['server_do_compare'])
-        task_input = json.loads(task['task_input_json'])
-        self.assertEqual(task_input['pwsh_version'], C.PWSH_VERSION)
-        self.assertEqual(task_input['localConnectors'], [])
+
+    def test_option_defaults_are_filled(self) -> None:
+        option = self._body()['option']
+        self.assertEqual(option['queue_client_state']['queue_submit_mode'], 2)
+        self.assertIn('related_deleted_message_ids', option)
+        self.assertEqual(option['connector_info_list'], [])
+
+    def test_long_history_is_compacted_to_budget(self) -> None:
+        messages = [{'role': 'system', 'content': '系统指令'}]
+        for i in range(40):
+            messages.append({'role': 'user',
+                             'content': f'问题{i} ' + 'x' * 2000})
+            messages.append({'role': 'assistant',
+                             'content': f'回答{i} ' + 'y' * 2000})
+        messages.append({'role': 'user', 'content': '最后问题'})
+        body = self._body(messages=messages)
+        text = body['messages'][0]['content_block'][0]['content']['text_block']['text']
+        # 24K 预算 + 首尾约束；允许少量溢出，但必须远小于完整历史（约 160K）。
+        self.assertLess(len(text), C.MAX_HISTORY_CHARS + 1200)
+        self.assertIn('最后问题', text)
+        self.assertIn('已省略更早的', text)
 
 
 # ── SSE 翻译 ────────────────────────────────────────────────
@@ -237,6 +252,36 @@ class DoubaoTranslatorTest(unittest.TestCase):
         self.assertEqual(chunks[0]['choices'][0]['delta']['reasoning_content'],
                          '思考中')
         self.assertEqual(tr.reasoning, '思考中')
+
+    def test_successive_thinking_titles_are_newline_separated_and_deduped(self) -> None:
+        tr = chat.StreamTranslator('doubao/x')
+
+        def frame(title: str) -> dict:
+            return {'patch_op': [{'patch_value': {'content_block': [
+                {'block_type': 10040,
+                 'content': {'thinking_block': {'streaming_title': title}}}]}}]}
+
+        first = tr.feed('STREAM_CHUNK', frame('第一'))
+        duplicate = tr.feed('STREAM_CHUNK', frame('第一'))
+        second = tr.feed('STREAM_CHUNK', frame('第二'))
+        self.assertEqual(first[0]['choices'][0]['delta']['reasoning_content'],
+                         '第一')
+        self.assertEqual(duplicate, [])
+        self.assertEqual(second[0]['choices'][0]['delta']['reasoning_content'],
+                         '\n第二')
+        self.assertEqual(tr.reasoning, '第一\n第二')
+
+    def test_file_operation_block_becomes_reasoning(self) -> None:
+        tr = chat.StreamTranslator('doubao/x')
+        frame = {'patch_op': [{'patch_value': {'content_block': [
+            {'block_type': 10019,
+             'content': {'file_operation_block': {
+                 'header': {'summary': '读取文件'}}}}]}}]}
+        chunks = tr.feed('STREAM_CHUNK', frame)
+        self.assertEqual(chunks[0]['choices'][0]['delta']['reasoning_content'],
+                         '[读取文件]')
+        self.assertEqual(tr.reasoning, '[读取文件]')
+        self.assertEqual(tr.text, '')
 
     def test_brief_is_used_only_when_there_is_no_body(self) -> None:
         tr = chat.StreamTranslator('doubao/x')
@@ -333,6 +378,34 @@ class DoubaoClientTest(unittest.TestCase):
         self.assertEqual(query['aid'], C.QUERY['aid'])
         self.assertIn('web_tab_id', query)
         self.assertEqual(seen['headers']['cookie'], _COOKIE)
+
+    def test_web_cookie_uses_browser_query_params(self) -> None:
+        # 网页版 Cookie（aid=497858）不能带桌面端参数：上游会把它当成客户端
+        # 会话，而它没有本地设备可连。
+        seen: dict = {}
+
+        def reply(request):
+            seen['url'] = request.url
+            return httpx.Response(200, headers={'content-type': 'text/event-stream'},
+                                  content=b'event: CHUNK_DELTA\ndata: {"text":"x"}\n\n')
+
+        account = {**self._account(), 'localAppId': C.WEB_LOCAL_APP_ID}
+
+        async def run():
+            with mock.patch.object(config, 'http_client',
+                                   lambda *a, **k: _client(reply)):
+                response = await client.open_chat(account, {'messages': []})
+                await response.aclose()
+
+        asyncio.run(run())
+        query = dict(seen['url'].params)
+        self.assertEqual(query['aid'], C.WEB_LOCAL_APP_ID)
+        self.assertEqual(query['real_aid'], C.WEB_LOCAL_APP_ID)
+        self.assertEqual(query['web_platform'], 'browser')
+        self.assertEqual(query['doubao_device_platform'], 'web')
+        self.assertNotIn('client_platform', query)
+        self.assertNotIn('runtime_version', query)
+        self.assertEqual(query['device_id'], 'dev-1')
 
     def test_checkin_parses_ok_and_already(self) -> None:
         def make(payload):
@@ -564,6 +637,28 @@ class DoubaoAdapterTest(unittest.TestCase):
         self.assertIn('doubao/auto', self.adapter.cached_model_ids())
         self.assertEqual(catalog.default_models()[0]['id'], 'auto')
 
+    def test_list_models_exposes_credit_ratio(self) -> None:
+        models = asyncio.run(self.adapter.list_models())
+        by_id = {m['id']: m for m in models}
+        self.assertAlmostEqual(by_id['doubao/kimi-k3']['credit_ratio'], 1.48)
+        self.assertAlmostEqual(
+            by_id['doubao/deepseek-v4-pro']['credit_ratio'], 0.46)
+        # 0 = 明确免费，必须保留成数字，不能变成 None。
+        self.assertEqual(by_id['doubao/auto']['credit_ratio'], 0.0)
+        self.assertTrue(
+            all(isinstance(m['credit_ratio'], float) for m in models))
+
+    def test_catalog_ratio_zero_is_free_not_unknown(self) -> None:
+        models = catalog.normalize([
+            {'id': 'free', 'ratio': 0},
+            {'id': 'paid', 'credit_ratio': '0.5'},
+            {'id': 'unknown'},
+        ])
+        by_id = {m['id']: m for m in models}
+        self.assertEqual(by_id['free']['ratio'], 0.0)
+        self.assertAlmostEqual(by_id['paid']['ratio'], 0.5)
+        self.assertIsNone(by_id['unknown']['ratio'])
+
     def test_upstream_model_translates_alias_and_passthrough(self) -> None:
         self.assertEqual(self.adapter.upstream_model('doubao'),
                          'person-deepseek-v4-1-flash-261017')
@@ -643,6 +738,33 @@ class DoubaoAdapterTest(unittest.TestCase):
         self.assertGreater(result.usage['completion_tokens'], 0)
         self.assertEqual(captured['body']['option']['model_config']
                          ['model_item_key'], 'person-kimi-k3-261111')
+
+    def test_502_on_long_history_retries_with_compact_budget(self) -> None:
+        self._seed()
+        captured: list[dict] = []
+
+        async def fake_open(account, body, **kwargs):
+            captured.append(body)
+            if len(captured) == 1:
+                raise PlatformError('bad gateway', status=502,
+                                    code='upstream_error')
+            return _FakeResponse(_sse(('CHUNK_DELTA', {'text': 'ok'})))
+
+        messages = ([{'role': 'user', 'content': 'u' * 3500},
+                     {'role': 'assistant', 'content': 'a' * 3500}] * 5
+                    + [{'role': 'user', 'content': 'hi'}])
+        with mock.patch.object(client, 'open_chat', new=fake_open):
+            result = asyncio.run(self.adapter.chat('auto',
+                                                   {'messages': messages}))
+        self.assertEqual(
+            result.payload['choices'][0]['message']['content'], 'ok')
+        self.assertEqual(len(captured), 2, '502 时应用紧凑预算重试一次')
+
+        def prompt_len(payload: dict) -> int:
+            return len(payload['messages'][0]['content_block'][0]
+                       ['content']['text_block']['text'])
+
+        self.assertLess(prompt_len(captured[1]), prompt_len(captured[0]))
 
     def test_chat_stream_yields_openai_chunks(self) -> None:
         self._seed()
@@ -829,6 +951,31 @@ class DoubaoAdapterTest(unittest.TestCase):
                 self.assertEqual(out['earned_credit'], 0)
                 raw = store.read_account('db_1')
                 self.assertEqual(raw['checkin']['last_result'], expected)
+
+    def test_checkin_skips_web_cookie_without_calling_upstream(self) -> None:
+        # 网页版 Cookie 自动签到会被上游 710010702 拒绝，甚至吞额度：
+        # 必须连请求都不发，返回明确说明而不是一条假失败。
+        self._seed(localAppId=C.WEB_LOCAL_APP_ID)
+        calls: list = []
+
+        async def fake_checkin(account, **kwargs):
+            calls.append(account)
+            return {'ok': True}
+
+        with mock.patch.object(client, 'checkin', new=fake_checkin):
+            out = asyncio.run(self.adapter.checkin('db_1'))
+        self.assertEqual(calls, [], '网页 Cookie 不该真的打签到接口')
+        self.assertFalse(out['ok'])
+        self.assertFalse(out['already'])
+        self.assertIn('网页版', out['message'])
+        self.assertEqual(store.read_account('db_1')['checkin']['last_result'],
+                         'no_campaign')
+
+    def test_checkin_eligible_only_for_desktop_cookie(self) -> None:
+        self.assertTrue(self.adapter.checkin_eligible({'localAppId': '582478'}))
+        self.assertTrue(self.adapter.checkin_eligible({}))
+        self.assertFalse(
+            self.adapter.checkin_eligible({'localAppId': C.WEB_LOCAL_APP_ID}))
 
     def test_credits_exposes_remaining_and_expiries(self) -> None:
         self._seed()

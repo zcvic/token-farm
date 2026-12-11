@@ -66,9 +66,15 @@ QUERY: dict[str, str] = {
 }
 
 # 工作模式（桌面端「Agent」）。这些值决定上游是否把这些模型当作可用的
-# 客户端会话：`agent_mode=1` / `conversation_mode=2` / `mode_id="3"`，且
-# headless 场景必须 `enable_sandbox=false`（否则上游要求本地沙箱）。
+# 客户端会话：`agent_mode=1` / `conversation_mode=2` / `mode_id="3"`。
+# 纯文本转发不需要 sandbox 字段，见下方 `AGENT_TOOLS_ENABLED`。
 WORK_MODE_ENABLED = True
+# 本地 Agent 桥接（在网关里真实执行豆包下发的 cmd_call / 工具调用）。本仓是纯
+# 文本转发，没有可信的工作目录与权限模型，因此**始终关闭**：关闭时请求体不带
+# `agent_task_param` / `general_task_param` / sandbox `client_option`，否则上游
+# 会尝试调用内置沙箱，headless 环境没有本地设备可连，表现为一直转圈或空响应。
+# 参考实现对 `AgentTools=false` 的分支正是这样处理（2c2890a3）。
+AGENT_TOOLS_ENABLED = False
 BOT_ID = '7338286299411103781'
 MODE_ID = '3'
 REASONING_EFFORT = '4'
@@ -88,6 +94,9 @@ COOKIE_FIELDS = ('sessionid', 'sid_tt', 'session_tt', 'ttwid', 's_v_web_id',
 
 # 默认本地应用 id（与桌面端一致）。
 DEFAULT_LOCAL_APP_ID = '582478'
+# 网页版的 aid。`localAppId` 是这个值的账号，对话参数要按网页端下发，且**不**
+# 自动签到：参考实现实测网页 Cookie 调签到会返回 710010702，甚至吞掉当天额度。
+WEB_LOCAL_APP_ID = '497858'
 
 # ── 超时（秒）──────────────────────────────────────────────
 CHAT_TIMEOUT = 600.0
@@ -100,6 +109,13 @@ QUOTA_TIMEOUT = 20.0
 # 随模型不同（写错窗口上游会报错）。`context_length` 只用于 `/v1/models`
 # 展示与面板提示。
 #
+# `ratio` 是**积分消耗倍率**（同一 prompt 在该模型上的扣费倍数），来自参考仓
+# `config.example.json` 的 `model_params[].ratio`（2026-12 快照）。约定：
+#   · 0.0 = 明确免费（如 `auto`），不是「未知」；
+#   · `None` 才是未知（面板显示 `—`，不能当成 0）；
+#   · 「限时 0.01x」这类活动价会变，`0.01` 只是快照值。
+# `item_id` 参考仓只用于面板展示，不参与 `/chat/completion` 请求体，因此不落目录。
+#
 # 已知上游报错的两个 GLM 模型（`person-glm-5-3-*`）**不放进目录**：列出来
 # 只会让用户选中一个必然失败的模型。需要直连时仍可显式发
 # `doubao/glm-5.3`，`upstream_model()` 会把它原样交给上游。
@@ -107,35 +123,35 @@ DEFAULT_MODELS: list[dict] = [
     {'id': 'auto', 'name': '自动（豆包）',
      'model_item_key': '9',
      'memory_profile': '256k', 'total_window_size': '256000',
-     'context_length': 256000, 'reasoning': True},
+     'context_length': 256000, 'reasoning': True, 'ratio': 0.0},
     {'id': 'doubao-2.1-lite', 'name': '豆包 2.1 Lite',
      'model_item_key': 'seed-lite-7b',
      'memory_profile': '256k', 'total_window_size': '256000',
-     'context_length': 256000, 'reasoning': True},
+     'context_length': 256000, 'reasoning': True, 'ratio': 0.01},
     {'id': 'doubao-2.1-pro', 'name': '豆包 2.1 Pro',
      'model_item_key': '5',
      'memory_profile': '256k', 'total_window_size': '256000',
-     'context_length': 256000, 'reasoning': True},
+     'context_length': 256000, 'reasoning': True, 'ratio': 0.65},
     {'id': 'deepseek-v4-flash', 'name': 'DeepSeek V4.1 Flash',
      'model_item_key': 'person-deepseek-v4-1-flash-261017',
      'memory_profile': '300k_230', 'total_window_size': '300000',
-     'context_length': 300000, 'reasoning': True},
+     'context_length': 300000, 'reasoning': True, 'ratio': 0.01},
     {'id': 'deepseek-v4-pro', 'name': 'DeepSeek V4 Pro',
      'model_item_key': 'person-deepseek-v4-pro-ga-260813',
      'memory_profile': '300k_230', 'total_window_size': '300000',
-     'context_length': 300000, 'reasoning': True},
+     'context_length': 300000, 'reasoning': True, 'ratio': 0.46},
     {'id': 'kimi-k3', 'name': 'Kimi K3',
      'model_item_key': 'person-kimi-k3-261111',
      'memory_profile': '300k_230', 'total_window_size': '300000',
-     'context_length': 300000, 'reasoning': True},
+     'context_length': 300000, 'reasoning': True, 'ratio': 1.48},
     {'id': 'kimi-k3.1-pro', 'name': 'Kimi K3.1 Pro',
      'model_item_key': 'person-kimi-k3-1-pro-261111',
      'memory_profile': '300k_230', 'total_window_size': '300000',
-     'context_length': 300000, 'reasoning': True},
+     'context_length': 300000, 'reasoning': True, 'ratio': 0.95},
     {'id': 'kimi-k3.1-pro-fast', 'name': 'Kimi K3.1 Pro 高速',
      'model_item_key': 'person-kimi-k3-1-pro-highspeed-261111',
      'memory_profile': '300k_230', 'total_window_size': '300000',
-     'context_length': 300000, 'reasoning': True},
+     'context_length': 300000, 'reasoning': True, 'ratio': 1.44},
 ]
 
 # 兼容别名（参考实现的 `model_aliases`）：客户端写 `doubao` / `deepseek`
@@ -148,6 +164,11 @@ MODEL_ALIASES: dict[str, str] = {
 # 上游没有 usage，参考实现按「字符 ÷ 1.7」估算。这里沿用同一口径，并在
 # 文档 / 代码注释里标明是估算值，而不是让统计页把 0 当成真实用量。
 CHARS_PER_TOKEN = 1.7
+
+# 压平历史时的字符预算：豆包首轮输入过长会被上游 OpenResty 直接 502。
+# 参考实现 `DefaultMaxHistoryRunes` / `CompactRetryHistoryRunes`（2c2890a3）。
+MAX_HISTORY_CHARS = 24000
+COMPACT_RETRY_HISTORY_CHARS = 10000
 
 
 def model_entry(name: object) -> dict:

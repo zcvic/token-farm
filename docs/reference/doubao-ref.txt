@@ -8,6 +8,18 @@
 #       重写（httpx + 标准库，不新增依赖）；参考仓的 HTTP 服务、面板与号池
 #       一律不引入。
 # 来源 / 锚点 / 测试见 docs/reference/refs.json 的 `sources.doubao`。
+#
+# 客户端身份：本项目对齐的是豆包**桌面客户端**（DoubaoWork，内部代号
+#       `Samantha Doubao Work`；`DoubaoWork.exe` 的 OriginalFilename 是
+#       `samantha.exe`）。2026-12-11 本机实测：DoubaoWork 的 Cookie 全部落在
+#       `.doubao.com`（sessionid / sid_tt / ttwid / s_v_web_id / odin_tt /
+#       passport_csrf_token ...），其内置 JS 同样走 `POST /chat/completion`
+#       （`ImChatQueryUplinkBody`），并构造同一组查询参数（`samantha_web=1` /
+#       `client_platform=pc_client` / `doubao_device_platform=desktop` /
+#       `fp=verify_<device_id>`）。因此「豆包工作」不是新平台，桌面客户端 Cookie
+#       与网页 Cookie 等价；客户端独有的本地 Agent 运行时（sbox / cloud-desktop /
+#       terminal_conpty / .doubaowork/agent_mode/workspace）对应
+#       `agent_task_param` 那组字段，无头网关不实现（见下文纯文本路径）。
 
 # 协议事实（已落地）
 #   · 凭证：**网页 Cookie**（`sessionid` / `sid_tt` / `session` / `ttwid` /
@@ -49,27 +61,46 @@
 #                                     （**只在没有正文时**兜底）
 #       - `SSE_ACK.ack_client_meta`   会话 id（本轮只解析不保存）
 #     → chat.StreamTranslator.feed
-#   · 历史压平：豆包没有多轮消息数组，历史按「用户：/ 助手：/ 系统：」拼成一段放在
-#     最后一条 user 之前（参考实现 `flatten_history`）。2026-12-02 `6f26ba01d2`
-#     修正两个口径：排除的是**最后一条 user 自身**（按 index，不按「最后一条」），
+#   · 历史压平：豆包没有多轮消息数组，历史按「用户：/ 助手：/ 系统指令：」拼成一段
+#     放在最后一条 user 之前（参考实现 `flattenHistory`）。`6f26ba01d2` 修正的两个
+#     口径已落地：排除的是**最后一条 user 自身**（按 index，不按「最后一条」），
 #     且 `system` / `developer` 一并压进历史，避免丢系统提示。
-#     → chat.flatten_messages
-#   · 首轮请求体（参考仓 `4d625b1b45` 的最终形态）：工作模式下
-#     `option.general_task_param` 保留旧结构，**再叠加**顶层 `ext.general_task_param`
-#     （带 `server_do_compare` 与 `task_input_json.pwsh_version`）；顶层 `ext` 的值
-#     一律是字符串（bool/int 会被上游判 710020202 common invalid param），
-#     `conversation_init_option.project_id` 与 `sub_conv_firstmet_type` 只在首轮带。
-#     `client_option` 的 `sandbox_id` 用 `deferred-sandbox-` 前缀，并补 `workspace` /
-#     `sandbox_env_id`。option 里另有 27 个客户端默认字段（`queue_client_state` /
-#     `recovery_option` 等）：缺了不影响纯文本，本仓不实现 agent 工具循环，不下发。
-#     → chat.build_body、constants.PWSH_VERSION
+#     `2c2890a3` 又补了长度预算：`MAX_HISTORY_CHARS=24000`（避免上游 OpenResty
+#     对超长首轮直接 502），单条按角色做头尾摘要（tool 2000 / assistant 3000 /
+#     user 4000，预算 ≤12000 时收紧到 1000/1500/2000），预算不足时优先保留最近
+#     轮次；首轮 502/504 时用 `COMPACT_RETRY_HISTORY_CHARS=10000` 再重试一次。
+#     → chat.flatten_messages、adapter._chat_once
+#   · 首轮请求体：工作模式仍带 `agent_mode=1` / `conversation_mode=2` / `mode_id="3"`，
+#     以及两处 `ext`（`option.ext` 与顶层 `body.ext`，值一律字符串，bool/int 会被
+#     上游判 710020202 common invalid param；首轮多 `conversation_init_option.project_id`
+#     与 `sub_conv_firstmet_type`）。**只有开启本地 Agent 桥接时**才下发
+#     `agent_task_param` / `general_task_param` / `client_option` / `sandbox_id`；
+#     本仓 `AGENT_TOOLS_ENABLED=False`，纯文本请求不带这些字段——带了会让上游尝试
+#     连接不存在的本地设备（10019 文件操作块反复重试），表现为一直转圈或空响应。
+#     option 补齐真实客户端的 27 个默认字段（`queue_client_state` / `recovery_option`
+#     等），减少被按「非标准客户端」处理的机会。
+#     → chat.build_body、constants.AGENT_TOOLS_ENABLED
+#   · 工作模式且无工具时，首轮正文前置 `[API运行约束] …`、末尾追加
+#     `[重要执行约束] …`，显式禁止模型调用豆包内置沙箱 / 技能文档 / 文件工具
+#     （参考实现 `2c2890a3`）。`STREAM_CHUNK` 的 `block_type=10019`
+#     file_operation_block 摘要折叠成 reasoning，不再混入正文；思考标题按
+#     `emitReason` 去重并用换行分隔。
+#     → chat._apply_no_builtin_guard、chat.StreamTranslator
 #   · 签到：POST https://www.doubao.com/alice/ug/campaign/landing/checkin
 #     body `{"scene": "pc_incentive_task_mvp_v3"}` →
 #     `{data: {checked_in, continuous_days, idempotent, reward_amount}}`。
 #     判定顺序：幂等命中（`data.idempotent`）→ 已签到；`data.checked_in` → 成功；
-#     文案含「已签到 / already」→ 已签到；`code=710010702` → 当前无可用活动；其余算
-#     失败。⚠️ `biz_params` 若要带必须是**对象**，传字符串会 400（本仓不发）。
-#     → client.checkin
+#     文案含「已签到 / already」→ 已签到；`code=710010702` → 上游系统错误，回查
+#     活动面板后区分「其实已签上 / 仍然没签上」；`code=2 / campaign not found` →
+#     当前账号没有活动；其余算失败。⚠️ `biz_params` 若要带必须是**对象**，传字符串
+#     会 400（本仓不发）。
+#     → client.checkin、client.checkin_status
+#   · 网页版 Cookie（`local_app_id=497858`）**不自动签到**：参考实现实测会得到
+#     710010702，甚至有概率吞掉当天额度（活动按客户端版本放行）。这类账号的对话
+#     要换一套查询参数：`aid`/`real_aid`=497858、`web_platform=browser`、
+#     `doubao_device_platform=web`，并去掉 `client_platform` / `runtime` /
+#     `runtime_version`。桌面客户端 Cookie（582478）不受影响。
+#     → client._query、adapter.checkin_eligible、adapter.checkin
 #   · 额度：POST https://www.doubao.com/alice/commerce/sale/subscription/quota/summary/，
 #     body `{}` → 递归找 `window_limits[]`，累加 `total_amount` / `used_amount`。
 #     `total_amount` 是**带千分位的字符串**（如 `"1,000"`），还要能清掉 `¥` / `$` /
@@ -84,7 +115,14 @@
 #     不给 `catalog_*`（那会是假开关）。参考实现实测报错的两个 GLM 模型
 #     （`glm-5.3` / `glm-5.3-flash`）**不列进目录**；需要直连时显式发
 #     `doubao/glm-5.3`，`upstream_model()` 对未收录的名字原样透传。
-#     → constants.DEFAULT_MODELS、catalog.default_models
+#     每条目录项带 `ratio`（积分消耗倍率），来自 `config.example.json`
+#     `model_params[].ratio`（2026-12 快照）：auto 免费=0、doubao-2.1-lite 限时
+#     0.01、doubao-2.1-pro 0.65、deepseek-v4-flash 限时 0.01、deepseek-v4-pro
+#     0.46、kimi-k3 1.48、kimi-k3.1-pro 0.95、kimi-k3.1-pro-fast 1.44。对外映射
+#     为 `/v1/models` 的 `credit_ratio`：0 = 明确免费，null = 未知（界面 `—`），
+#     两者不能混用。`item_id`（auto=9 / pro=5 / 其余 10001）参考仓只用于面板
+#     展示，不参与 `/chat/completion` 请求体，因此不落目录。
+#     → constants.DEFAULT_MODELS、catalog.normalize、adapter._public_model
 
 # 未同步评估（2026-12-04，checked cdfce2f4..ec9103516c）
 #   · `ec9103516c` 是**参考仓自己的 Go HTTP 网关**（新增 Anthropic `/v1/messages`、
@@ -124,10 +162,19 @@
 #     下发。参考仓据此维护 `model_aliases`，本仓把它固化成
 #     `constants.DEFAULT_MODELS`。
 
-# 未同步评估（doubao，2026-12-08，checked 2c2890a371）
+# 已同步评估（doubao，2026-12-11，anchor 2c2890a371）
 #   · `2c2890a371` 是参考仓一次约 1.3 万行的功能合并（Responses API / 通用
-#     tool+MCP 桥 / 视觉 / 代理 / 优先池 / 额度故障切换 / 面板）。其中与本仓协议层
-#     相关的只有三条事实，记录备查：
+#     tool+MCP 桥 / 视觉 / 代理 / 优先池 / 额度故障切换 / 面板）。与本仓协议层
+#     相关的部分已经按纯文本边界落地：
+#       - `internal/doubao/doubao.go`：非 Agent Bridge 分支不再下发
+#         `agent_task_param` / `general_task_param` / `client_option`；纯文本工作
+#         模式注入「禁用内置工具」约束；压平历史加 24K/10K 预算与按角色摘要；
+#         10019 file_operation_block 折叠为 reasoning；思考标题去重；option 默认
+#         字段补齐。
+#       - 本仓没有对应改动：视觉（ImageX 上传 + 签名）、工具调用桥
+#         （`<doubao_tool_call>` 解析 / MCP / Responses / Anthropic）、代理 / 优先池 /
+#         额度故障切换 / 面板。原因见「有意偏离」与下方三条事实。
+#   · 记录备查（未来要接时的事实）：
 #       - 视觉：豆包上游不接受 OpenAI 的 `image_url`，图片要先上传到豆包 ImageX，
 #         再以 `block_type=10052` 的 attachment_block 引用（`type:1`、identifier、
 #         image.uri、image_ori.{width,height,format}、parse_state / review_state /
@@ -139,11 +186,11 @@
 #       - 额度：HTTP 200 正文可能是官方「免费额度已用完」横幅；参考仓先按严格
 #         横幅正则筛候选，再调可信额度接口确认，按
 #         `data.<section>.window_limit_groups[].window_limits[]` 里适用于对话的
-#         窗口（window_limit_section / incentive_quota_section + monthly_quota /
-#         doubao_activity_reward_quota）判断是否全部耗尽，冷却时长取最早一个已
+#         窗口（`window_limit_section / incentive_quota_section` + `monthly_quota /
+#         doubao_activity_reward_quota`）判断是否全部耗尽，冷却时长取最早一个已
 #         核验窗口的 end_time（上限 7 天）；无法核验只做短时内存冷却，绝不写
 #         持久化长冷却。
-#   · 本仓不取实现：doubao 适配层是纯文本转发（chat.py 明确不解析 tools / 图片），
+#   · 本仓不取实现：doubao 适配层是纯文本转发（chat.py 不解析 tools / 图片），
 #     视觉要新增 ImageX 上传与签名子系统，工具桥要在网关内解析并执行 / 回传调用，
 #     与本仓「下游客户端执行工具」的边界冲突；Responses API / Anthropic / 代理 /
 #     优先池 / 面板在本仓是统一网关的另一套实现。等真正需要豆包看图或工具调用时

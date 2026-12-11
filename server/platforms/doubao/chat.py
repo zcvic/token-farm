@@ -7,7 +7,8 @@
     `flatten_history`）。工具 / 图片本轮不支持，`tools` 等字段不会下发。
   · 响应：豆包 SSE 事件 → OpenAI chunk / Chat Completion。正文取
     `CHUNK_DELTA.text`，没有它时退回 `STREAM_CHUNK` 里 `block_type=10000` 的
-    `text_block.text`；`block_type=10040` 是思考过程（标题级）。
+    `text_block.text`；`block_type=10040` 是思考过程（标题级），
+    `block_type=10019` 是文件 / 沙箱操作摘要（折叠成 reasoning）。
 
 上游**不返回 usage**，参考实现按字符 ÷1.7 估算。这里沿用同一口径，并把这个
 事实写进模块注释：统计页上的数字是估算值，不是上游账单。
@@ -27,6 +28,9 @@ from . import constants as C
 # 豆包客户端 block 类型
 _BLOCK_TEXT = 10000
 _BLOCK_THINKING = 10040
+# 文件 / 沙箱操作块：纯文本 API 下本不该出现；一旦出现说明模型仍然尝试调用
+# 豆包内置工具，这里把它折叠成 reasoning，至少让用户看见上游在做什么。
+_BLOCK_FILE_OPERATION = 10019
 
 
 # ── 小工具 ──────────────────────────────────────────────────
@@ -65,12 +69,99 @@ def normalize_effort(raw: object) -> str:
     return text if text.isdigit() else C.REASONING_EFFORT
 
 
-def flatten_messages(messages: object) -> str:
+def _clip_head_tail(text: str, max_chars: int) -> str:
+    """超长单条历史只保留头尾，避免一条旧工具输出撑爆首轮请求体。"""
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    if max_chars < 80:
+        return text[:max_chars] + '...'
+    head = max_chars * 6 // 10
+    tail = max_chars - head
+    omitted = len(text) - head - tail
+    if omitted <= 0:
+        return text
+    return (text[:head] + f'\n...[已省略 {omitted} 字符]...\n'
+            + text[-tail:])
+
+
+def _flatten_history(items: list[dict], last_index: int,
+                     max_chars: int) -> str:
+    """把最后一轮之前的历史压成一段文本，并按总预算折叠更早轮次。
+
+    与参考实现 `flattenHistory` 同口径：system / developer 完整保留；单条
+    user / assistant / tool 按角色做头尾摘要；总预算不足时优先保留最近轮次。
+    """
+    if last_index <= 0:
+        return ''
+    if max_chars <= 0:
+        max_chars = C.MAX_HISTORY_CHARS
+    tool_cap, asst_cap, user_cap = 2000, 3000, 4000
+    if max_chars <= 12000:
+        tool_cap, asst_cap, user_cap = 1000, 1500, 2000
+
+    sys_lines: list[str] = []
+    turn_lines: list[str] = []
+    sys_chars = 0
+    for item in items[:last_index]:
+        text = _text_of(item.get('content')).strip()
+        if not text:
+            continue
+        role = str(item.get('role') or '').strip().lower()
+        if role in ('system', 'developer'):
+            line = '系统指令：' + text + '\n'
+            sys_lines.append(line)
+            sys_chars += len(line)
+        elif role == 'assistant':
+            turn_lines.append('助手：' + _clip_head_tail(text, asst_cap) + '\n')
+        elif role in ('tool', 'function'):
+            name = str(item.get('name') or '').strip()
+            prefix = '工具返回' + (f'({name})' if name else '') + '：'
+            turn_lines.append(prefix + _clip_head_tail(text, tool_cap) + '\n')
+        else:
+            label = '用户' if role in ('', 'user') else role
+            turn_lines.append(label + '：'
+                              + _clip_head_tail(text, user_cap) + '\n')
+
+    if not sys_lines and not turn_lines:
+        return ''
+    budget = max_chars - sys_chars
+    if budget < 2000:
+        budget = 2000
+
+    kept: list[str] = []
+    used = 0
+    for line in reversed(turn_lines):
+        size = len(line)
+        if not kept:
+            if size > budget:
+                line = _clip_head_tail(line.rstrip('\n'), budget) + '\n'
+                size = len(line)
+            kept.append(line)
+            used += size
+            continue
+        if used + size > budget:
+            break
+        kept.append(line)
+        used += size
+
+    dropped = len(turn_lines) - len(kept)
+    parts = list(sys_lines)
+    if dropped > 0:
+        parts.append(f'[已省略更早的 {dropped} 条历史消息]\n')
+    parts.extend(reversed(kept))
+    return ''.join(parts)
+
+
+def flatten_messages(messages: object, *,
+                     max_chars: int | None = None) -> str:
     """把 OpenAI 消息数组压成一段文本，返回**最后一条 user 的内容**。
 
-    历史消息按「用户：/ 助手：/ 系统：」前缀拼在最后一条 user 之前；上游
+    历史消息按「用户：/ 助手：/ 系统指令：」前缀拼在最后一条 user 之前；上游
     没有多轮数组，这样做能保住上下文。最后一条 user 缺失或为空时抛 400：
     继续发一个空问题只会拿到上游的另一个错误。
+
+    首轮或换号时历史总长度会被 `MAX_HISTORY_CHARS` 截断（24K 字符），超长
+    输入会触发上游 OpenResty 502；预算不足时优先丢更早的轮次。
     """
     items = [m for m in messages if isinstance(m, dict)] \
         if isinstance(messages, list) else []
@@ -87,19 +178,79 @@ def flatten_messages(messages: object) -> str:
         raise PlatformError('最后一条 user 消息为空', status=400,
                             code='empty_messages')
 
-    lines: list[str] = []
-    for item in items[:last_index]:
-        text = _text_of(item.get('content')).strip()
-        if not text:
-            continue
-        role = str(item.get('role') or '').strip().lower()
-        label = {'system': '系统', 'developer': '系统',
-                 'user': '用户', 'assistant': '助手',
-                 'tool': '工具', 'function': '工具'}.get(role, role or '用户')
-        lines.append(f'{label}：{text}')
-    if not lines:
+    history = _flatten_history(
+        items, last_index,
+        C.MAX_HISTORY_CHARS if max_chars is None else max_chars)
+    if not history:
         return last_text
-    return '\n'.join(lines) + '\n用户：' + last_text
+    return history + '用户：' + last_text
+
+
+# 纯文本 API 环境下必须显式禁止模型调用豆包内置沙箱 / 文件工具。上游工作模式
+# 仍可能下发 `block_type=10019` file_operation_block；headless 环境没有本地设备
+# 可连，模型会反复重试，用户侧表现为「一直转圈」或「空响应」。参考实现
+# `2c2890a3` 对非 Agent Bridge 场景补了这两段约束。
+_NO_BUILTIN_TOOL_GUARD = (
+    '[API运行约束] 当前处于纯文本 API 对话环境，严禁调用豆包内置的本地/云端工具、'
+    '技能文档（skill）、文件读写、终端命令或沙箱环境；请勿读取任何技能说明或创建'
+    '外部文件，直接把完整回答与代码输出在当前回复正文中。\n\n'
+)
+_NO_BUILTIN_TOOL_TAIL = (
+    '\n\n[重要执行约束] 严禁调用豆包内置沙箱、本地设备连接、技能文档或文件读写/'
+    '交付工具，不要创建外部文件或后台等待，请直接把完整回答与代码输出在当前'
+    '回复正文中。'
+)
+
+
+def _apply_no_builtin_guard(text: str) -> str:
+    """工作模式 + 无本地 Agent 桥接时，给首轮文本加上「禁用内置工具」约束。"""
+    if not C.WORK_MODE_ENABLED or C.AGENT_TOOLS_ENABLED:
+        return text
+    return _NO_BUILTIN_TOOL_GUARD + text + _NO_BUILTIN_TOOL_TAIL
+
+
+def _option_defaults() -> dict:
+    """真实客户端首轮会带、但纯文本不依赖的 option 缺省字段。
+
+    缺了不影响正文；补齐是为了与客户端形态一致，减少上游按「非标准客户端」
+    处理的机会（参考实现 `optionDefaults`）。
+    """
+    return {
+        'click_clear_context': False,
+        'collect_id': '',
+        'connector_info_list': [],
+        'disable_sse_cache': False,
+        'edit_query_id': [],
+        'from_suggest': False,
+        'is_ai_playground': False,
+        'is_audio': False,
+        'is_from_click_option': False,
+        'is_from_click_softlink': False,
+        'is_regen': False,
+        'is_replace': False,
+        'is_select_text': False,
+        'message_from': 0,
+        'no_replace_for_regen': False,
+        'queue_client_state': {
+            'queue_enabled': True,
+            'queue_is_empty': True,
+            'queue_submit_mode': 2,
+        },
+        'recovery_option': {
+            'is_recovery': False,
+            'append_sse_event_scene': 0,
+        },
+        'regen_instruction': '',
+        'regen_query_id': [],
+        'related_deleted_message_ids': {},
+        'resend_for_regen': False,
+        'scene_type': 0,
+        'select_text_action': '',
+        'send_message_scene': '',
+        'shared_app_id': '',
+        'shared_app_name': '',
+        'tts_switch': False,
+    }
 
 
 def _agent_task_param(account: dict) -> dict:
@@ -119,7 +270,8 @@ def _agent_task_param(account: dict) -> dict:
 
 
 def build_body(messages: object, model_key: str, entry: dict, *,
-               account: dict, effort: object = None) -> dict:
+               account: dict, effort: object = None,
+               max_history_chars: int | None = None) -> dict:
     """OpenAI 请求体 → 豆包 `/chat/completion` 请求体。
 
     与参考实现逐字段对齐（`internal/doubao/doubao.go:BuildBody`）。三个地方
@@ -127,7 +279,8 @@ def build_body(messages: object, model_key: str, entry: dict, *,
     `model_config` / `aggregate_params`——只改其中一处，上游会按默认模型回答，
     或者直接报参数错误。
     """
-    text = flatten_messages(messages)
+    text = _apply_no_builtin_guard(flatten_messages(
+        messages, max_chars=max_history_chars))
     message_id = str(uuid.uuid4())
     local_conversation = 'local_' + _random_digits(16)
     now_ms = int(time.time() * 1000)
@@ -173,8 +326,11 @@ def build_body(messages: object, model_key: str, entry: dict, *,
         'model_item_key': model_key,
         'reasoning_effort': effort_text,
         'mode_id': C.MODE_ID,
-        'agent_task_param': json.dumps(task_param, ensure_ascii=False),
     }
+    # 只有显式开启本地 Agent 桥接时才下发 runtime_type=2 的本地桌面任务参数。
+    # 纯文本 API 模式带它会让上游尝试连接不存在的本地设备，见 constants 注释。
+    if C.AGENT_TOOLS_ENABLED:
+        init_ext['agent_task_param'] = json.dumps(task_param, ensure_ascii=False)
     option: dict[str, Any] = {
         'create_time_ms': now_ms,
         'answer_with_suggest': False,
@@ -212,73 +368,17 @@ def build_body(messages: object, model_key: str, entry: dict, *,
     }
 
     if C.WORK_MODE_ENABLED:
-        client_option = {
-            'enable_sandbox': C.ENABLE_SANDBOX,
-            'os': 'Windows',
-            'shared_folder_path': [],
-            'agent_workspace': {
-                'agent_workspace': '',
-                'local_skill_paths': [],
-            },
-            'client_env_id': _uuid(),
-            # 真实客户端在「客户端自己起沙箱」之外用 deferred-sandbox- 前缀；
-            # 写成 sandbox- 会被上游当成另一套沙箱形态（见参考仓 90a7bf6556）。
-            'sandbox_id': 'deferred-sandbox-' + _uuid(),
-            'workspace': '',
-            'sandbox_auth_type': 1,
-            'sandbox_env_id': _uuid(),
-        }
-        general_task = {
-            'action': 0,
-            'thread_local_message_id': [message_id],
-            'client_option': client_option,
-            'runtime_type': 2,
-            'agent_task_param': task_param,
-            'agent_task_param_change': {
-                'runtime_changed': False,
-                'device_changed': False,
-                'sandbox_auth_type_changed': False,
-            },
-            'need_modify_conversation': False,
-            'task_input_json': json.dumps({
-                'agents_md': {'files': [], 'state': 2},
-                'schema_version': 1,
-                'home_dir': '',
-                'project_context': {},
-                'localConnectors': [],
-            }, ensure_ascii=False),
-        }
-        option['general_task_param'] = general_task
+        # 工作模式的 ext 两处都带：option.ext 与顶层 body.ext。ext 内的值必须是
+        # 字符串（bool/int 会被上游判 710020202 common invalid param）；首轮还多
+        # conversation_init_option.project_id 与 sub_conv_firstmet_type。
         option['ext'] = {
-            'general_task_param': json.dumps(general_task, ensure_ascii=False),
             'use_deep_think': '10001',
             'agent_mode': '1',
             'is_finish': '1',
             'conversation_init_option': '{"need_ack_conversation":true}',
             'commerce_credit_config_enable': '0',
         }
-        # 顶层 ext 是**叠加**而不是替换 option.ext：真实客户端两处都带。ext 内的
-        # 值必须是字符串（bool/int 会被上游判 710020202 common invalid param）；
-        # 首轮还多 conversation_init_option.project_id 与 sub_conv_firstmet_type。
-        # 依据参考仓 90a7bf6556 / cdfce2f44d 的抓包对照（普通对话实测正常）。
-        top_task = {
-            'action': 0,
-            'thread_local_message_id': [message_id],
-            'client_option': client_option,
-            'runtime_type': 2,
-            'agent_task_param': task_param,
-            'server_do_compare': True,
-            'task_input_json': json.dumps({
-                'agents_md': {'files': [], 'state': 2},
-                'schema_version': 1,
-                'home_dir': '',
-                'project_context': {},
-                'pwsh_version': C.PWSH_VERSION,
-                'localConnectors': [],
-            }, ensure_ascii=False),
-        }
         body['ext'] = {
-            'general_task_param': json.dumps(top_task, ensure_ascii=False),
             'use_deep_think': '10001',
             'agent_mode': '1',
             'collection_id': '',
@@ -288,6 +388,72 @@ def build_body(messages: object, model_key: str, entry: dict, *,
                 '{"project_id":"","need_ack_conversation":true}',
             'sub_conv_firstmet_type': '1',
         }
+        # 本地 Agent 桥接关闭时，纯文本请求**不带** general_task_param /
+        # client_option / sandbox_id：那些字段会让上游尝试连接本机 sandbox，
+        # headless 环境连不上就反复重试（10019），表现为卡死或空响应。
+        if C.AGENT_TOOLS_ENABLED:
+            client_option = {
+                'enable_sandbox': C.ENABLE_SANDBOX,
+                'os': 'Windows',
+                'shared_folder_path': [],
+                'agent_workspace': {
+                    'agent_workspace': '',
+                    'local_skill_paths': [],
+                },
+                'client_env_id': _uuid(),
+                # 真实客户端在「客户端自己起沙箱」之外用 deferred-sandbox- 前缀；
+                # 写成 sandbox- 会被上游当成另一套沙箱形态（见参考仓 90a7bf6556）。
+                'sandbox_id': 'deferred-sandbox-' + _uuid(),
+                'workspace': '',
+                'sandbox_auth_type': 1,
+                'sandbox_env_id': _uuid(),
+            }
+            general_task = {
+                'action': 0,
+                'thread_local_message_id': [message_id],
+                'client_option': client_option,
+                'runtime_type': 2,
+                'agent_task_param': task_param,
+                'agent_task_param_change': {
+                    'runtime_changed': False,
+                    'device_changed': False,
+                    'sandbox_auth_type_changed': False,
+                },
+                'need_modify_conversation': False,
+                'task_input_json': json.dumps({
+                    'agents_md': {'files': [], 'state': 2},
+                    'schema_version': 1,
+                    'home_dir': '',
+                    'project_context': {},
+                    'localConnectors': [],
+                }, ensure_ascii=False),
+            }
+            option['general_task_param'] = general_task
+            option['ext']['general_task_param'] = json.dumps(
+                general_task, ensure_ascii=False)
+            # 顶层 ext 是**叠加**而不是替换 option.ext：真实客户端两处都带。
+            # 依据参考仓 90a7bf6556 / cdfce2f44d 的抓包对照。
+            top_task = {
+                'action': 0,
+                'thread_local_message_id': [message_id],
+                'client_option': client_option,
+                'runtime_type': 2,
+                'agent_task_param': task_param,
+                'server_do_compare': True,
+                'task_input_json': json.dumps({
+                    'agents_md': {'files': [], 'state': 2},
+                    'schema_version': 1,
+                    'home_dir': '',
+                    'project_context': {},
+                    'pwsh_version': C.PWSH_VERSION,
+                    'localConnectors': [],
+                }, ensure_ascii=False),
+            }
+            body['ext']['general_task_param'] = json.dumps(
+                top_task, ensure_ascii=False)
+
+    for key, value in _option_defaults().items():
+        option.setdefault(key, value)
 
     body['option'] = option
     body['user_context'] = []
@@ -363,6 +529,16 @@ class StreamTranslator:
         if not delta:
             return ''
         self._text.append(delta)
+        return delta
+
+    def _reasoning_delta(self, title: str) -> str:
+        """思考标题去重；相邻标题之间补换行（参考实现 `emitReason`）。"""
+        title = title.strip()
+        if not title or title == self._last_title:
+            return ''
+        delta = ('\n' if self._last_title else '') + title
+        self._last_title = title
+        self._reasoning.append(delta)
         return delta
 
     # ── chunk ───────────────────────────────────────────
@@ -458,11 +634,24 @@ class StreamTranslator:
                         if isinstance(thinking, dict):
                             title = str(thinking.get('streaming_title')
                                         or thinking.get('finish_title') or '')
-                            if title and title != self._last_title:
-                                self._last_title = title
-                                self._reasoning.append(title)
+                            delta = self._reasoning_delta(title)
+                            if delta:
                                 chunks.append(self._chunk(
-                                    {'reasoning_content': title}))
+                                    {'reasoning_content': delta}))
+                    elif kind == _BLOCK_FILE_OPERATION:
+                        # 模型仍在尝试读写文件 / 连本地沙箱：把文件操作摘要
+                        # 折叠成 reasoning，正文不混入工具调用痕迹。
+                        operation = content.get('file_operation_block')
+                        header = operation.get('header') \
+                            if isinstance(operation, dict) else None
+                        summary = str(header.get('summary') or '') \
+                            if isinstance(header, dict) else ''
+                        if summary:
+                            delta = self._reasoning_delta(
+                                '[' + summary + ']')
+                            if delta:
+                                chunks.append(self._chunk(
+                                    {'reasoning_content': delta}))
             return chunks
 
         if event == 'SSE_REPLY_END':
