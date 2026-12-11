@@ -103,13 +103,21 @@ def dedupe_key(src: dict) -> str:
     同一个 monorepo 里的多个包各是一个来源（inkstone / bailu / mobook / tabbit /
     astudio / meoo 都在 magpie-community/plugins），只靠 watch 区分；只按仓库判重
     会把这种正常布局当成错误。
+
+    `kind=local`（本机安装的官方客户端）没有远端仓库，用 `path` 参与判重：
+    同一台机器上反编译同一份客户端只该登记一次。
     """
+    if src.get('kind') == 'local':
+        return 'local://' + str(src.get('path') or src.get('ref') or '')
     return (normalize_url(src['repo']) + '#' + src.get('branch', '')
             + '#' + '|'.join(sorted(src.get('watch') or [])))
 
 
 def remote_for(name: str, src: dict) -> str | None:
     """找已有远端（按 URL 匹配），没有就补一个。"""
+    if src.get('kind') == 'local':
+        # 本机安装的官方客户端：没有远端可拉，也没法 fetch。
+        return None
     url = normalize_url(src['repo'])
     code, out, _ = git('remote', '-v')
     if code == 0:
@@ -195,16 +203,16 @@ def report_status(names: list[str], offline: bool, as_json: bool) -> int:
     for name in selected:
         src = sources[name]
         row = {'name': name, 'kind': src.get('kind', 'git'), 'error': None}
-        if row['kind'] == 'npm':
-            row.update(anchor=src['anchor'], checked=src['checked'],
-                       head=src['anchor'], pending=0, review=[])
+        if row['kind'] in ('npm', 'local'):
+            row.update(anchor=src.get('anchor', ''), checked=src.get('checked', ''),
+                       head=src.get('anchor', ''), pending=0, review=[])
             rows.append(row)
             continue
 
         remote = remote_for(name, src)
         if not remote:
             if src.get('fetch') is False:
-                row.update(anchor=short(src['anchor']), checked=short(src['checked']),
+                row.update(anchor=src.get('anchor', ''), checked=src.get('checked', ''),
                            head='(已归档)', pending=0, review=[])
             else:
                 row['error'] = '没有远端'
@@ -353,14 +361,19 @@ def check() -> int:
 
     seen: dict[str, str] = {}
     for name, src in sources.items():
-        for field in ('ref', 'repo', 'anchor', 'checked'):
+        kind = src.get('kind', 'git')
+        # `kind=local`：本机安装的官方客户端（如 raccoon/official-desktop），
+        # 没有远端仓库也没有提交号，字段是 `path` / `version` / `checked`（日期）。
+        required = ('ref', 'checked') if kind == 'local' else (
+            'ref', 'repo', 'anchor', 'checked')
+        for field in required:
             if not src.get(field):
                 errors.append(f'{name}: 缺 {field}')
-        if src.get('kind', 'git') == 'git':
+        if kind == 'git':
             for field in ('anchor', 'checked'):
                 if src.get(field) and not HEX_RE.match(src[field]):
                     errors.append(f'{name}: {field} 不是 7-40 位十六进制：{src[field]}')
-            if src['anchor'] and src['checked']:
+            if src.get('anchor') and src.get('checked'):
                 a, c = resolve(src['anchor']), resolve(src['checked'])
                 if a and c and not is_ancestor(a, c):
                     errors.append(f'{name}: anchor 不是 checked 的祖先（可能被重写历史）')

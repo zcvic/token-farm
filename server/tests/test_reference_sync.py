@@ -66,9 +66,16 @@ class ReferenceStateTest(unittest.TestCase):
     def test_state_file_is_not_empty(self) -> None:
         self.assertGreaterEqual(len(self.sources), 15, 'refs.json 的来源数量不对')
 
+    @staticmethod
+    def _required_fields(src: dict) -> tuple[str, ...]:
+        # `kind=local`（本机安装的官方客户端）没有远端仓库与提交号。
+        if src.get('kind') == 'local':
+            return ('ref', 'checked')
+        return ('ref', 'repo', 'anchor', 'checked')
+
     def test_required_fields(self) -> None:
         for name, src in self.sources.items():
-            for field in ('ref', 'repo', 'anchor', 'checked'):
+            for field in self._required_fields(src):
                 self.assertTrue(src.get(field), f'{name} 缺 {field}')
 
     def test_git_anchors_are_hex(self) -> None:

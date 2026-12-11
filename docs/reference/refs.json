@@ -263,6 +263,7 @@
       "note": "仅 README"
     },
     "raccoon/official-desktop": {
+      "kind": "local",
       "ref": "docs/reference/raccoon-ref.txt",
       "source": "local-installed-client",
       "path": "D:/Program Files/@raccoonoffice-desktop/resources/app.asar + box-agent-runtime/bin/box-agent-acp.exe",
