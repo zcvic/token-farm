@@ -19,6 +19,17 @@ import (
 // 余额查询恒成功，避免 fail_resource 干扰断言。
 func newLateRetryS(t *testing.T, failN int32, calls *atomic.Int32) (*Scheduler, *pool.Pool) {
 	t.Helper()
+	return newLateRetrySGated(t, failN, calls, nil)
+}
+
+// newLateRetrySGated 同上，但成功那次请求会先等 gate 关闭再回包。
+//
+// 补签跑在后台 goroutine 里，延迟可以压到毫秒级。要在「补签尚未发生」的窗口里
+// 断言（例如主批失败后还没记账），仅靠 sleep 是不够的：CI 负载高时主线程可能被
+// 抢占超过补签延迟，后台已经签完，断言就会假红。用 gate 把成功响应闸住，断言
+// 完成后再 close(gate)，时序就不再依赖机器快慢。
+func newLateRetrySGated(t *testing.T, failN int32, calls *atomic.Int32, gate <-chan struct{}) (*Scheduler, *pool.Pool) {
+	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/daily-checkin"):
@@ -26,6 +37,13 @@ func newLateRetryS(t *testing.T, failN int32, calls *atomic.Int32) (*Scheduler, 
 				w.WriteHeader(500)
 				w.Write([]byte(`{"code":10001,"msg":"签到失败，请稍后重试","requestId":"x"}`))
 				return
+			}
+			if gate != nil {
+				select {
+				case <-gate:
+				case <-r.Context().Done():
+					return
+				}
 			}
 			w.Write([]byte(`{"code":0,"msg":"ok","data":{}}`))
 		case strings.HasSuffix(r.URL.Path, "/get-user-resource"):
@@ -74,7 +92,17 @@ func waitFor(t *testing.T, d time.Duration, cond func() bool) bool {
 // 补签成功并记账（CheckinDoneToday 为真）。
 func TestCheckinLateRetrySucceedsAfterTransient(t *testing.T) {
 	var calls atomic.Int32
-	s, p := newLateRetryS(t, 1, &calls) // 首次失败，第一次补签即成功
+	// 用 gate 闸住补签的成功响应：断言「主批失败后还没记账」时，后台不可能已经签完。
+	gate := make(chan struct{})
+	// 断言提前失败（t.Fatal）时也要放行，否则 srv.Close 会一直等那条挂住的请求。
+	t.Cleanup(func() {
+		select {
+		case <-gate:
+		default:
+			close(gate)
+		}
+	})
+	s, p := newLateRetrySGated(t, 1, &calls, gate) // 首次失败，第一次补签即成功
 	setLateRetryDelays(t, 2*time.Millisecond, 5*time.Millisecond)
 
 	out, err := s.CheckinAll()
@@ -87,6 +115,7 @@ func TestCheckinLateRetrySucceedsAfterTransient(t *testing.T) {
 	if p.CheckinDoneToday("u1") {
 		t.Fatal("主批失败后不该有已签记账")
 	}
+	close(gate) // 放行补签，让它真正成功
 	if !waitFor(t, 2*time.Second, func() bool { return p.CheckinDoneToday("u1") }) {
 		t.Fatalf("补签未成功：calls=%d（应在 2ms 后的第一轮补签成功）", calls.Load())
 	}
