@@ -68,6 +68,11 @@ DEFAULT_AUTO_DRAW_HOUR = 10
 # 平台量级差很多（例如 A 平台签到 1000 分、B 平台签到 100 分），密钥的积分
 # 限额只能按同一口径判定。默认 1 = 不换算，升级后行为不变。
 DEFAULT_CREDIT_SCALE = 1.0
+# 小浣熊模型级限流的冷却（秒）：账号×模型频率窗口恢复中位约 25 分钟。
+DEFAULT_COOLDOWN_MODEL_RATE = 25 * 60
+# 小浣熊同一账号相邻对话请求的最小间隔（毫秒）：官方桌面客户端一次只发一个
+# 请求，本仓留 500ms 余量（参考实现 ≥400ms）。
+DEFAULT_REQUEST_INTERVAL = 500
 
 REQUEST_TIMEOUT_MIN, REQUEST_TIMEOUT_MAX = 10, 900
 IDLE_TIMEOUT_MIN, IDLE_TIMEOUT_MAX = 10, 600
@@ -122,6 +127,15 @@ _INT_FIELDS: dict[str, tuple[_IntDefault, int, int, str]] = {
     # ── Trae：限流 / 上游错误冷却（0 = 维持旧行为：直接上抛、不换号不冻结）──
     'cooldown_429': (0, 0, 600, '限流冷却'),
     'cooldown_5xx': (0, 0, 300, '上游错误冷却'),
+    # ── 小浣熊：模型级限流冷却与请求间隔 ──
+    # `user_model_rate_limited` 是账号×模型的频率窗口，实测恢复中位约 25 分钟。
+    # 0 = 用内置默认（25 分钟）；上游给了 `Retry-After` 时以响应头为准。
+    'cooldown_model_rate': (
+        DEFAULT_COOLDOWN_MODEL_RATE, 0, 7200, '模型限流冷却'),
+    # 同一账号相邻两个对话请求的最小发起间隔（毫秒）。官方桌面客户端一次只发
+    # 一个请求；0 = 不间隔（旧行为）。
+    'request_interval': (
+        DEFAULT_REQUEST_INTERVAL, 0, 5000, '请求间隔'),
     # ── Trae：SOLO 通道默认输出预算 ──
     # 思考 token 与正文共享这个上限；客户端显式传 max_tokens 时仍以客户端为准。
     'solo_max_tokens': (lambda: config.TRAE_SOLO_MAX_TOKENS, 1024, 2_000_000,
@@ -259,7 +273,7 @@ _LINGXI = _NATIVE_POOL | {'credit_meter'}
 # 商汤小浣熊是原生选号 / 在线目录 / 签到 / 积分余额，与 Loomy 同一组策略；
 # 没有「保底积分」选号实现，也没有桌面端回写。`credit_meter` 不适用：小浣熊
 # 上游每笔请求扣 1 分，但账单延迟归账，无法按本次对话精确计量。
-_RACCOON = _NATIVE_POOL
+_RACCOON = _NATIVE_POOL | {'cooldown_model_rate', 'request_interval'}
 # 华为云 CodeArts 码道同样是原生选号 / 在线目录 / 签到 / 积分查询，与 Loomy
 # 同一组策略；没有「保底积分」选号实现，也没有桌面端回写。`credit_meter` 不
 # 适用：CodeArts 的扣费在上游按 token 结算，没有可对齐的每请求积分口径。
@@ -297,6 +311,8 @@ _TABBIT = _NATIVE_POOL
 _ASTUDIO = _NATIVE_POOL
 # Meoo 是原生选号 / 在线目录 / 签到 / 积分余额；没有「保底积分」选号。
 _MEOO = _NATIVE_POOL
+# Coze 是原生选号 / 在线目录 / 额度查询（剩余次数），没有签到与保底积分选号。
+_COZE = _NATIVE_POOL
 # 组合是虚拟平台，没有自己的账号 / 目录，但**会话粘性**直接决定它会不会把
 # 同一段对话拆到多个成员平台（缓存作废，上下文被反复重读）。它与 Trae /
 # Loomy 用同一组开关，运维可以关掉或调整时长，而不必改代码 / 重启。
@@ -322,6 +338,7 @@ _BY_PLATFORM: dict[str, frozenset[str]] = {
     'tabbit': _TABBIT,
     'astudio': _ASTUDIO,
     'meoo': _MEOO,
+    'coze': _COZE,
     'combo': _COMBO,
 }
 
@@ -662,6 +679,16 @@ def cooldown_429(platform: str) -> int:
 
 def cooldown_5xx(platform: str) -> int:
     return _read_int(platform, 'cooldown_5xx')
+
+
+def cooldown_model_rate(platform: str) -> int:
+    """模型级限流（`user_model_rate_limited`）的冷却秒数；0 = 用内置默认。"""
+    return _read_int(platform, 'cooldown_model_rate')
+
+
+def request_interval(platform: str) -> int:
+    """同一账号相邻两个对话请求的最小间隔（毫秒）；0 = 不间隔。"""
+    return _read_int(platform, 'request_interval')
 
 
 def solo_max_tokens(platform: str) -> int:

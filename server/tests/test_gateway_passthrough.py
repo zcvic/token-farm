@@ -180,6 +180,13 @@ class GatewayPassthroughTest(unittest.TestCase):
         #     提示词，收尾再把模型输出的 JSON 解析成 `tool_calls`；这是模拟层，
         #     不是转发路径，且只作用于 `runable/` 前缀。解析不出就原样透传正文，
         #     不会改写上游返回。
+        #   · platforms/astudio/client.py：AStudio 的 Responses 正文同样会漏出
+        #     DeepSeek 的 DSML 调用文本（`xdeepseek-flash-in` 实测）。它把正文
+        #     还原成 `delta.tool_calls` / `message.tool_calls`，与
+        #     `trae/text_tools.py` 共用同一层，只认客户端声明过的 tools。
+        #   · platforms/coze/client.py：Coze 没有原生 function calling，请求侧
+        #     把 `tools` 清单压成一段文本提示词（与 runable/chat.py 同性质），
+        #     上游只回单条文本；本文件只构造上行 content，不碰网关转发热路径。
         allow = {'routers/anthropic.py', 'routers/responses.py', 'services/tencent.py',
                  'platforms/trae/chat.py', 'platforms/trae/client.py',
                  'platforms/trae/text_tools.py',
@@ -188,7 +195,8 @@ class GatewayPassthroughTest(unittest.TestCase):
                  'platforms/lingxi/chat.py', 'platforms/lingxi/adapter.py',
                  'platforms/raccoon/client.py', 'platforms/codearts/client.py',
                  'platforms/accio/chat.py', 'platforms/accio/protocol.py',
-                 'platforms/runable/chat.py'}
+                 'platforms/runable/chat.py', 'platforms/astudio/client.py',
+                 'platforms/coze/client.py'}
         root = Path(__file__).resolve().parents[2] / 'server'
         # Qoder 的内置网关是**第三方源码副本**（vendor 自 qoder2api-hub），它的
         # `tool_calls` 处理属于 Qoder 私有协议 ↔ OpenAI 的翻译层，与 trae/chat.py

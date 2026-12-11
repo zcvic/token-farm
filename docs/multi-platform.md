@@ -59,7 +59,7 @@ runable.com 的**网页会话 token**（手工粘贴，没有 refresh、没有�
 适配器内部翻译成 OpenAI chunk；只有三个免费 Claude 模型，上游没有额度查询
 接口，usage 按字符 ÷ 1.7 估算。
 
-再往后的五个签到平台都是「原生重写 + 共享骨架」：`server/platforms/keystore.py`
+再往后的六个平台都是「原生重写 + 共享骨架」：`server/platforms/keystore.py`
 （账号文件存储）、`gateway.py`（选号 / 冷却 / 会话亲和）、`openai_gateway.py`
 （OpenAI 兼容请求层）承担公共部分，每个平台的 `client.py` 只拼地址与请求头、
 `adapter.py` 只声明差异。
@@ -77,6 +77,10 @@ runable.com 的**网页会话 token**（手工粘贴，没有 refresh、没有�
 - **秒悟 Meoo**（`meoo/` 前缀，§25）：个人 AK 管身份 / 积分，项目 AK 走 OpenAI
   兼容网关（可现场开通），网页 Cookie 管每日登录积分；网关单请求体 1 MiB 上限，
   客户端按字节预算裁剪。
+- **Coze**（`coze/` 前缀，§26）：火山引擎 coze.cn 桌面端 Coze Claw，凭证是整段
+  `.coze.cn` 网页 Cookie（可手工粘贴，也可从本机客户端只读解密导入）；对话走
+  `select_model` → `message/chat` → 轮询 `message/list` 三步链路，额度是
+  `GET /agent/quota` 的剩余次数；没有签到端点，流式由整段回复切成 chunk。
 
 ---
 
@@ -1890,6 +1894,17 @@ Qoder 的协议包含 COSY 签名、设备指纹、OAuth 设备授权、模型�
 签名依赖。协议事实来自 [`yyydsz/doubao2api`](https://github.com/yyydsz/doubao2api)
 （MIT），核对范围见 `docs/reference/doubao-ref.txt`。
 
+> **豆包工作（DoubaoWork）不是新平台**：它是豆包的桌面客户端（内部代号
+> `Samantha Doubao Work`，`DoubaoWork.exe` 的 OriginalFilename 是
+> `samantha.exe`）。登录态与网页版同在 `.doubao.com`，对话同样走
+> `POST /chat/completion`，模型目录也共用 `model_item_key`；本平台的请求指纹
+> （`SamanthaDoubao/<ver>` UA、`samantha_web=1`、`client_platform=pc_client`、
+> `doubao_device_platform=desktop`）就是按这个桌面客户端抓的。客户端独有的本地
+> Agent 运行时（`sbox` / `cloud-desktop` / `terminal_conpty` /
+> `.doubaowork/agent_mode/workspace`）对应 `agent_task_param` 那组字段，无头
+> 网关不实现（见 14.2 第 3 条）。所以导入桌面客户端的 Cookie 与导入网页 Cookie
+> 等价，不需要单独的 `doubaowork` 平台。
+
 ### 14.1 凭据与导入
 
 凭证是**网页 Cookie**：`sessionid` / `sid_tt` / `session` / `ttwid` /
@@ -1920,14 +1935,21 @@ Qoder 的协议包含 COSY 签名、设备指纹、OAuth 设备授权、模型�
 请求体是豆包自己的「客户端消息 + option」结构，三条硬约束：
 
 1. `messages[]` 只有一条 `block_type=10000` 的文本块；历史由
-   `chat.flatten_messages` 压成「系统 / 用户 / 助手」的一段文本，最后一条 user
-   放在末尾（豆包没有 OpenAI 那种多轮数组语义）。
+   `chat.flatten_messages` 压成「系统指令 / 用户 / 助手」的一段文本，最后一条
+   user 放在末尾（豆包没有 OpenAI 那种多轮数组语义）。首轮历史有 24K 字符预算
+   （`MAX_HISTORY_CHARS`）：单条按角色做头尾摘要、预算不足时优先丢更早轮次；
+   上游 502/504 时用 10K 预算（`COMPACT_RETRY_HISTORY_CHARS`）重试一次——超长
+   首轮会被上游 OpenResty 直接 502。
 2. `option.model_config.model_item_key`、`option.conversation_init_ext.model_item_key`、
    `option.aggregate_params.model_item_key` **三处必须一致**；只改一处，上游会
    按默认模型回答且不报错。
-3. 工作模式（`agent_mode=1` / `conversation_mode=2` / `mode_id="3"`）要带
-   `general_task_param` 与 `ext`，headless 场景必须 `enable_sandbox=false`，
-   否则上游要求本地沙箱。
+3. 工作模式（`agent_mode=1` / `conversation_mode=2` / `mode_id="3"`）带两处 `ext`
+   （`option.ext` 与顶层 `ext`，值一律字符串），但**不下发** `agent_task_param` /
+   `general_task_param` / sandbox `client_option`：那是本地 Agent 桥接（在网关里
+   执行豆包下发的 cmd_call）才需要的字段。本仓只做纯文本转发，带上它们会让上游
+   尝试连接不存在的本地设备（`block_type=10019` 文件操作块反复重试），表现为
+   一直转圈或空响应。工作模式且无工具时，正文会前置 `[API运行约束]`、末尾追加
+   `[重要执行约束]`，显式禁止模型调用豆包内置沙箱 / 技能文档 / 文件工具。
 
 响应**固定是 SSE**（没有 `stream` 开关），翻译在 `chat.StreamTranslator`：
 
@@ -1935,7 +1957,8 @@ Qoder 的协议包含 COSY 签名、设备指纹、OAuth 设备授权、模型�
 | --- | --- |
 | `CHUNK_DELTA.text` | 正文增量（首选） |
 | `STREAM_CHUNK` + `block_type=10000` | `text_block.text` 快照；用公共前缀算增量，`CHUNK_DELTA` 出现后不再使用 |
-| `STREAM_CHUNK` + `block_type=10040` | `thinking_block.streaming_title`（或 `finish_title`）→ `reasoning_content` |
+| `STREAM_CHUNK` + `block_type=10040` | `thinking_block.streaming_title`（或 `finish_title`）→ `reasoning_content`；标题去重、相邻标题用换行分隔 |
+| `STREAM_CHUNK` + `block_type=10019` | `file_operation_block.header.summary` → `reasoning_content`（`[...]`），正文不混入工具痕迹 |
 | `SSE_REPLY_END` | `end_type` 结束；**没有正文时**才用 `msg_finish_attr.brief` 兜底 |
 | `SSE_ACK` | 只解析不保存（本轮不做上游会话复用） |
 
@@ -1954,11 +1977,19 @@ Qoder 的协议包含 COSY 签名、设备指纹、OAuth 设备授权、模型�
 ### 14.4 签到与额度
 
 - 签到：`POST /alice/ug/campaign/landing/checkin`，body
-  `{"scene": "pc_incentive_task_mvp_v3"}`。判定顺序：`code=710010702` → 无活动；
-  `data.idempotent` 或文案含「已签到 / already」→ 已签到；`code=0` →
-  `data.checked_in` 成功；其余算失败。上游按自然日幂等，重复调用不会多发。
-  `earned_credit` 用 `reward_amount`（幂等命中时为 0），同时把
-  `continuous_days` / `reward` 写入账号快照。
+  `{"scene": "pc_incentive_task_mvp_v3"}`。判定顺序：`data.idempotent` 或文案含
+  「已签到 / already」→ 已签到；`code=0` → `data.checked_in` 成功；`code=710010702`
+  → 上游系统错误（活动仍在、这次没放行），回查活动面板后区分「其实已签上 / 仍然
+  没签上」；`code=2 / campaign not found` → 当前账号没有活动；其余算失败。上游按
+  自然日幂等，重复调用不会多发。`earned_credit` 用 `reward_amount`（幂等命中时为
+  0），同时把 `continuous_days` / `reward` 写入账号快照。
+- **网页版 Cookie 不自动签到**：`localAppId=497858` 的账号（只登录过
+  `www.doubao.com` 的 Cookie）走 `checkin_eligible=False`，批量签到直接跳过，
+  单账号签到返回明确说明而不是打上游。原因是参考实现实测：网页登录态调签到
+  会返回 `710010702`，甚至有概率吞掉当天额度——活动按客户端版本放行，网页
+  上下文不在名单里。这类账号的**对话与额度查询完全正常**，只是签到要在客户端
+  手动点。同一个 `aid` 还会切换对话的查询参数（`web_platform=browser`、
+  `doubao_device_platform=web`，去掉 `client_platform` / `runtime*`）。
 - 额度：`POST /alice/commerce/sale/subscription/quota/summary/`，body `{}`。
   递归找所有 `window_limits[]` 累加 `total_amount` / `used_amount`，
   `total_amount` 可能是带千分位 / `¥` / `$` 的字符串，统一清洗；每个窗口的
@@ -1991,6 +2022,34 @@ Qoder 的协议包含 COSY 签名、设备指纹、OAuth 设备授权、模型�
   入口。
 - **GLM 模型进目录**：上游实测报错，不列；需要时显式发 `doubao/glm-5.3`，
   `upstream_model()` 原样透传。
+- **本地 Agent 桥接 / 沙箱**：参考实现可以在网关里执行豆包下发的 cmd_call，需要
+  下发 `agent_task_param` / `general_task_param` / sandbox `client_option`。本仓是
+  纯文本转发（`AGENT_TOOLS_ENABLED=False`），这些字段一律不下发；否则 headless
+  环境会尝试连接不存在的本地设备，表现为一直转圈或空响应。
+
+### 14.7 模型目录与积分倍率
+
+豆包没有在线模型目录接口，`catalog.py` 是内置快照（8 个模型；GLM 两个因上游
+报错不列）。每条包含 `model_item_key` / `memory_profile` / `total_window_size`
+以及 `ratio`（积分消耗倍率）。
+
+`ratio` 来自参考仓 `config.example.json` 的 `model_params[].ratio`（2026-12
+快照），对外映射成 `/v1/models` 的 `credit_ratio`（面板「积分倍率」列）：
+
+| 模型 | 倍率 |
+|---|---:|
+| `auto` | 0（免费） |
+| `doubao-2.1-lite` | 0.01（限时） |
+| `doubao-2.1-pro` | 0.65 |
+| `deepseek-v4-flash` | 0.01（限时） |
+| `deepseek-v4-pro` | 0.46 |
+| `kimi-k3` | 1.48 |
+| `kimi-k3.1-pro` | 0.95 |
+| `kimi-k3.1-pro-fast` | 1.44 |
+
+约定：`0` = 明确免费，`null` = 未知（界面显示 `—`），两者不能混用。限时活动价
+会变，表里只是抓取时的快照；`item_id` 参考仓只用于面板展示，不参与
+`/chat/completion` 请求体，所以没有落进目录。
 
 ---
 
@@ -2352,11 +2411,19 @@ API，协议事实来自其网页 / 桌面客户端共用的私有后端，核�
 
 与 DuMate / Discovery / 灵犀同一套 `_NATIVE_POOL`：权重 SWRR + LRU、会话
 亲和（`session_affinity`）、单账号并发闸门、`max_accounts_try` 换号、
-`cooldown_429` / `cooldown_5xx` 冷却。**401 只换号、不冷却**；账号并发默认 2
-（上游约 5 并发，第 6 个回 `429 user_model_rate_limited`）。账号级风控 `200108`
-按 12h 冷却、`200109` 按 4h（换号 / 换模型 / 重登都无效）；积分耗尽按 402 冻 10
-分钟。`min_credits` / `credit_meter`
+`cooldown_429` / `cooldown_5xx` 冷却。**401 只换号、不冷却**；账号并发默认 **1**
+（官方桌面客户端一次只发一个请求；上游约 5 并发，第 6 个回
+`429 user_model_rate_limited`），并加 `request_interval`（毫秒，默认 500）的
+同账号请求发起间隔——间隔在**拿到并发名额之后**才等，否则排队请求会同时开跑。
+账号级风控 `200108` 按 12h 冷却、`200109` 按 3h（换号 / 换模型 / 重登都无效）；
+积分耗尽按 402 冻 10 分钟。`min_credits` / `credit_meter`
 不适用：上游每请求扣固定 1 分，账单延迟归账，无法按本次对话精确计量。
+
+**模型级限流与账号级风控要分开**：`user_model_rate_limited` 是账号×模型的频率
+窗口（恢复中位约 25 分钟），不是封号。早先它落进「普通 429」分支、只冻 60 秒，
+解冻即再撞同一窗口，表现为「账号频繁进入冷却」。现在按 `cooldown_model_rate`
+（默认 25 分钟；`Retry-After` 优先）冷却，且**任何 429 都不再同账号回退 v1**——
+v1 命中同一窗口，补打只会让请求翻倍、窗口更深。
 
 ### 16.7 有意不跟
 
@@ -3323,6 +3390,22 @@ token 里没有站点时先试 `.com` 再试 `.ai`。目录来自
   `sign_in_result` 为 `signed` / `already_signed` 才算成功，其余按上游原话返回；
 - 403 的 `code == 492` 是付费墙，不是掉登录。
 
+### 23.4 登录与导入
+
+Tabbit 的登录在**桌面客户端内**完成（网页 `/login` 在普通浏览器里不会弹出登录
+表单；发码接口有美团滑块验证），所以面板不提供短信验证码登录。获取登录态有两条路：
+
+1. **从本机导入（推荐）**：在 Tabbit 浏览器里登录后，账号页点「从本机导入」。
+   `desktop.py` 只读扫描 `%LOCALAPPDATA%\Tabbit Browser\User Data`：
+   `Local State` 的 `os_crypt.encrypted_key` 经 DPAPI 解出 32 字节 AES key，
+   `Default\Network\Cookies` 里的 `v10` 载荷解出后剥掉前 32 字节 `sha256(host_key)`
+   域哈希，取 `web.tabbit.com` 的 `token`（退回 `next-auth.session-token`）与
+   `user_id`。客户端开着时用共享读绕开独占锁。`TABBIT_USER_DATA_DIR` 可覆盖目录。
+2. **手工导入 / 粘贴 Cookie**：在已登录的 Tabbit 里按 F12 → Console 执行
+   `document.cookie`，整段粘回来；后端先用 `GET /proxy/v0/user/base-info` 验证再
+   落盘。整段 Cookie 只含 `next-auth.session-token` 时按原样回放，不会被塞进
+   `token=`。
+
 ## 24. 讯飞星辰（AStudio）
 
 原生实现，包在 `server/platforms/astudio/`。协议事实来自社区插件
@@ -3369,6 +3452,27 @@ Cookie 当 `Bearer` 打到网关（那种账号上游报
   之后流水不出现就不算成功；
 - 只有模型凭据、没有网页会话的账号 `checkin_eligible=False`。
 
+### 24.4 正文里的工具调用还原
+
+AStudio 的 Responses 通道只翻文本、不转发 `tools`，DeepSeek 系模型
+（`xdeepseek-flash-in` 实测）会把调用写成 DSML 正文：
+
+```
+<｜｜DSML｜｜tool_calls>
+<｜｜DSML｜｜invoke name="shell">
+<｜｜DSML｜｜parameter name="command">ls -la</｜｜DSML｜｜parameter>
+</｜｜DSML｜｜invoke>
+</｜｜DSML｜｜tool_calls>
+```
+
+这种回复以前会原样下发给客户端，Agent 循环拿到 `finish_reason: stop` 后
+静默停住。现在客户端声明了 `tools` 时，AStudio 复用 Trae 的文本还原层
+（`server/platforms/trae/text_tools.py`）：流式用 `Sniffer`、非流式用
+`parse_calls`，把可执行的调用还原成 `delta.tool_calls` /
+`message.tool_calls`，正文只留模型真正说过的话；整轮只剩空标签或半截调用
+时报 `degenerate_tool_call`，不再下发空正文 + `stop`。没声明 `tools` 的
+请求按纯文本处理，一个字都不改写。
+
 ## 25. 秒悟（Meoo）
 
 原生实现，包在 `server/platforms/meoo/`。协议事实来自社区插件
@@ -3404,3 +3508,49 @@ Cookie 当 `Bearer` 打到网关（那种账号上游报
   `unsupported`，绝不请求；
 - 积分批次：`GET /api/mc/entitlement/get`，按 `sourceType`（`DAILY_LOGIN` /
   `SUBSCRIPTION`）与 `expiresDate`（北京时间无时区，按 `+08:00` 解析）展示到期。
+
+## 26. Coze（火山引擎 coze.cn / 桌面端 Coze Claw）
+
+原生实现，包 `server/platforms/coze/`。协议事实来自本机 Coze 桌面客户端 1.1.53
+（`app.asar` 主进程 `main.js` 的 `AUTH_COOKIE_NAMES` 与 Cookie 解密逻辑 +
+renderer `clawService` 的全部端点定义），并用真实 Cookie 验证过完整链路。
+
+### 26.1 单区域与凭证
+
+模型名前缀 `coze/`，单区域（coze.cn）。凭证是**整段 `.coze.cn` 网页 Cookie**：
+`sessionid` / `sessionid_ss` / `sid_tt` / `uid_tt` / `odin_tt` 等
+（桌面端 `AUTH_COOKIE_NAMES` 全集），至少要有一个 session 类 Cookie 才算有效；
+不是开放平台 API Key。两种导入方式：
+
+- 手工导入：整段 Cookie 原样粘贴，或 `{"cookie": "...", "claw_id": "..."}`；
+- 本机导入：从 `%APPDATA%\Coze\Network\Cookies`（Chromium v10/v11 AES-GCM，
+  master key 在 `Local State` 的 `os_crypt.encrypted_key`，Windows 下由 DPAPI
+  保护）只读解密，Chromium >= 130 需剥掉明文前 32 字节的域哈希。
+
+### 26.2 对话（三步轮询）
+
+1. `POST /api/coze_claw/resource/select_model` `{claw_id, name}` → `code=0`。
+   **不能带 `session_id`**（否则 1000001）；每次调用都选一遍，保证与本次模型一致。
+2. `POST /api/coze_claw/message/chat` `{session_id, content}` → `data.message_id`。
+   **不能带 `device_info`**：传本地设备信息报 1007005「当前所选设备不在线」，
+   传 `{"deviceType":"cloud"}` 报 1000001；适配器不依赖在线设备。
+3. 轮询 `POST /api/coze_claw/message/list` `{session_id, size}`：`data.messages[]`
+   里 `message_type == "reply"` 的 `content` 是 **JSON 字符串**，二次解析后取
+   `message_data.reply.content`，用 `reply_to_message_id` 匹配第 2 步的
+   `message_id`。实测约 4 秒出结果；超时 180 秒。
+
+会话用 `POST /api/coze_claw/session/get_main` `{claw_id}` 的 `main_session_id`
+（`session/create` 返回 1000003 数据库错误，不用）。`claw_id` 缺省取
+`agent/list` 的 `is_main` 条目，取不到回退到内置的已知 claw id。
+
+上游没有 SSE 端点，流式由整段回复切成约 24 字一段的 OpenAI chunk（伪流式）。
+`tools` 以提示词形式附在压平文本末尾，模型按约定输出工具 JSON（无原生
+function calling）。
+
+### 26.3 额度与签到
+
+`GET /api/coze_claw/agent/quota` 返回 `{total, used, remaining, status}`
+（剩余对话次数，POST 会 404）；`/device/agent_computer/quota` 是云端电脑容量，
+不用于余额。Coze **没有签到端点**：`/passport/token/beat/v2/` 只是保活，
+不能算签到。模型目录 `POST /api/coze_claw/resource/get_model_list` `{claw_id}`
+给 `data.models[]`，`name` 就是线上模型名；拉不到时用内置 10 个模型兜底。

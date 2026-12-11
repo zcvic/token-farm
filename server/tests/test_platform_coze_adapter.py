@@ -1,0 +1,310 @@
+"""Coze 平台：账号存储、协议翻译、额度与适配器策略。
+
+全部离线：上游请求都替换成假实现，**不发出任何真实网络请求**。
+
+钉住的关键事实（来自本机 Coze 桌面端 1.1.53 逆向 + 真机验证）：
+
+  · 凭证是整段 `.coze.cn` 网页 Cookie，必须含 sessionid 类会话 Cookie；
+  · 对话是 select_model → message/chat → 轮询 message/list 三步；
+  · `message/chat` 不带 `device_info`（否则 1007005 / 1000001）；
+  · reply 的 `content` 是 JSON 字符串，正文在 `message_data.reply.content`，
+    用 `reply_to_message_id` 匹配本次 message_id；
+  · 额度是 `GET /agent/quota`；没有签到端点。
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from server import config
+from server.platforms import registry
+from server.platforms.base import PlatformError
+from server.platforms.coze import _aesgcm, adapter as coze_singleton
+from server.platforms.coze import catalog, client, constants as C, desktop, store
+from server.platforms.coze.adapter import CozeAdapter
+
+_COOKIE = ('has_biz_token=false; is_staff_user=false; '
+           'sessionid=abc1234567890; sessionid_ss=abc1234567890; '
+           'sid_tt=abc1234567890; uid_tt=deadbeef; odin_tt=cafe; '
+           'other_site_cookie=ignored')
+
+
+class CozeStoreTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        patch = mock.patch.object(config, 'DATA_DIR', Path(self.tmp.name))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_parse_cookie_filters_to_auth_names(self) -> None:
+        pairs = store.parse_cookie_pairs(_COOKIE)
+        self.assertEqual(pairs['sessionid'], 'abc1234567890')
+        self.assertNotIn('other_site_cookie', pairs)
+
+    def test_normalize_is_order_independent(self) -> None:
+        a = store.normalize_cookie(_COOKIE)
+        b = store.normalize_cookie('uid_tt=deadbeef; sessionid=abc1234567890')
+        self.assertIn('sessionid=abc1234567890', a)
+        self.assertEqual(store.normalize_cookie(b),
+                         'sessionid=abc1234567890; uid_tt=deadbeef')
+
+    def test_has_session_cookie(self) -> None:
+        self.assertTrue(store.has_session_cookie(_COOKIE))
+        self.assertFalse(store.has_session_cookie('foo=bar'))
+
+    def test_parse_credentials_json(self) -> None:
+        raw = json.dumps({'cookie': _COOKIE, 'claw_id': 'claw-1',
+                          'name': '工作号'})
+        cookie, claw, name = store.parse_credentials(raw)
+        self.assertEqual(claw, 'claw-1')
+        self.assertEqual(name, '工作号')
+        self.assertIn('sessionid=abc1234567890', cookie)
+
+    def test_public_account_masks_cookie(self) -> None:
+        saved = store.save_account({'uid': 'co_1', 'cookie': _COOKIE})
+        public = store.public_account(saved)
+        self.assertTrue(public['has_token'])
+        self.assertTrue(public['has_cookie'])
+        self.assertNotIn('abc1234567890', json.dumps(public, ensure_ascii=False))
+        self.assertEqual(public['realm'], 'cn')
+
+
+class CozeAesGcmTest(unittest.TestCase):
+    """纯 Python AES-256-GCM：NIST 向量（验证无第三方依赖也能正确解密）。"""
+
+    def test_aes256_block_vector(self) -> None:
+        # FIPS-197 AES-256 known-answer test
+        key = bytes(range(32))
+        pt = bytes.fromhex('00112233445566778899aabbccddeeff')
+        rks = _aesgcm._expand_key(key)
+        self.assertEqual(_aesgcm._encrypt_block(pt, rks).hex(),
+                         '8ea2b7ca516745bfeafc49904b496089')
+
+    def test_gcm_empty_plaintext(self) -> None:
+        # NIST GCM case 9: AES-256, K=0^32, IV=0^12, empty PT
+        key, iv = bytes(32), bytes(12)
+        tag = bytes.fromhex('530f8afbc74536b9a963b4f1c4cb738b')
+        self.assertEqual(_aesgcm.aes_gcm_decrypt(key, iv, tag), b'')
+
+    def test_gcm_rejects_tampering(self) -> None:
+        key, iv = bytes(32), bytes(12)
+        blob = bytearray(bytes.fromhex('530f8afbc74536b9a963b4f1c4cb738b'))
+        blob[-1] ^= 1
+        with self.assertRaises(ValueError):
+            _aesgcm.aes_gcm_decrypt(key, iv, bytes(blob))
+
+
+class CozeDesktopTest(unittest.TestCase):
+    def test_decrypt_value_strips_host_hash(self) -> None:
+        # Chromium >= 130：明文 = sha256(host_key)(32B) + 真 Cookie 值。
+        # 打桩 GCM 解密，验证 _decrypt_value 会剥掉前缀。
+        host = '.coze.cn'
+        payload = hashlib.sha256(host.encode()).digest() + b'sessionid=abc123'
+        with mock.patch.object(_aesgcm, 'aes_gcm_decrypt', return_value=payload):
+            out = desktop._decrypt_value(b'v10' + b'\x00'*12 + b'\x00'*16,
+                                         host, b'\x00'*32)
+        self.assertEqual(out, 'sessionid=abc123')
+
+    def test_decrypt_value_without_hash_prefix(self) -> None:
+        # 老版本 Chromium（无域哈希前缀）应原样返回。
+        with mock.patch.object(_aesgcm, 'aes_gcm_decrypt',
+                               return_value=b'sessionid=plain'):
+            out = desktop._decrypt_value(b'v10' + b'\x00'*12 + b'\x00'*16,
+                                         '.coze.cn', b'\x00'*32)
+        self.assertEqual(out, 'sessionid=plain')
+
+    def test_decrypt_value_rejects_v20(self) -> None:
+        self.assertEqual(desktop._decrypt_value(b'v20' + b'\x00'*20,
+                                                '.coze.cn', b'\x00'*32), '')
+
+
+class CozeCatalogTest(unittest.TestCase):
+    def test_seed_models_present(self) -> None:
+        ids = [m['id'] for m in catalog.default_models()]
+        self.assertIn('deepseek-v4.1-flash', ids)
+        self.assertIn('glm-5.1', ids)
+
+    def test_from_model_list(self) -> None:
+        rows = [{'name': 'glm-5.1', 'display_name': 'GLM 5.1',
+                 'selected': True},
+                {'name': 'deepseek-v4.1-flash'},
+                {'name': ''}]
+        out = catalog.from_model_list({'data': {'models': rows}})
+        self.assertEqual([m['id'] for m in out],
+                         ['glm-5.1', 'deepseek-v4.1-flash'])
+        self.assertEqual(out[0]['name'], 'GLM 5.1')
+
+    def test_normalize_is_idempotent(self) -> None:
+        rows = catalog.normalize([{'id': 'glm-5.1', 'name': 'GLM 5.1'}])
+        self.assertEqual(catalog.normalize(rows), rows)
+
+
+class CozeProtocolTest(unittest.TestCase):
+    def test_flatten_single_user_message_is_verbatim(self) -> None:
+        prompt = client.flatten([{'role': 'user', 'content': 'hello'}])
+        self.assertEqual(prompt, 'hello')
+
+    def test_flatten_multi_turn_keeps_roles(self) -> None:
+        prompt = client.flatten([
+            {'role': 'system', 'content': 'be brief'},
+            {'role': 'user', 'content': 'hi'},
+            {'role': 'assistant', 'content': 'hello'},
+        ])
+        self.assertIn('[system]', prompt)
+        self.assertIn('[assistant]', prompt)
+
+    def test_to_completion_shape(self) -> None:
+        data = client.to_completion('hello world', 'answer', 'glm-5.1')
+        self.assertEqual(data['object'], 'chat.completion')
+        self.assertEqual(data['choices'][0]['message']['content'], 'answer')
+        self.assertGreater(data['usage']['total_tokens'], 0)
+
+    def test_to_chunks_ends_with_usage_frame(self) -> None:
+        chunks = client.to_chunks('answer', 'glm-5.1')
+        self.assertEqual(chunks[0]['choices'][0]['delta']['role'], 'assistant')
+        self.assertEqual(chunks[-1]['choices'], [])
+        self.assertIn('usage', chunks[-1])
+
+    def test_headers_include_agw_conv(self) -> None:
+        headers = client._headers(_COOKIE)
+        self.assertEqual(headers['Agw-Js-Conv'], 'str')
+        self.assertEqual(headers['Cookie'], _COOKIE)
+
+    def test_reply_parse_json_string(self) -> None:
+        # 直接钉住解析形状：content 是 JSON 字符串，reply 里按 message_id 匹配。
+        content = json.dumps({'message_data': {'reply': {
+            'reply_to_message_id': 'mid-1', 'content': 'HTTP 404 表示找不到资源'}}})
+        parsed = json.loads(content)
+        reply = parsed['message_data']['reply']
+        self.assertEqual(reply['reply_to_message_id'], 'mid-1')
+        self.assertEqual(reply['content'], 'HTTP 404 表示找不到资源')
+
+
+class _FakeResponse:
+    def __init__(self, payload: dict, status: int = 200) -> None:
+        self._payload = payload
+        self.status_code = status
+        self.text = json.dumps(payload, ensure_ascii=False)
+
+    def json(self) -> dict:
+        return self._payload
+
+
+class CozeClientAsyncTest(unittest.IsolatedAsyncioTestCase):
+    async def test_chat_full_chain(self) -> None:
+        calls: list[tuple[str, dict]] = []
+
+        async def fake_post(path, body, cookie, *, proxy, timeout, what='Coze'):
+            calls.append((path, body or {}))
+            if path == C.GET_MAIN_SESSION_PATH:
+                return {'code': 0, 'data': {'session': {'id': 'sid-1'}}}
+            if path == C.SELECT_MODEL_PATH:
+                return {'code': 0}
+            if path == C.CHAT_PATH:
+                return {'code': 0, 'data': {'message_id': 'mid-1'}}
+            if path == C.MESSAGE_LIST_PATH:
+                return {'code': 0, 'data': {'messages': [{
+                    'message_type': 'reply',
+                    'content': json.dumps({'message_data': {'reply': {
+                        'reply_to_message_id': 'mid-1',
+                        'content': 'HTTP 404 表示找不到资源'}}}),
+                }]}}
+            raise AssertionError(f'unexpected path {path}')
+
+        with mock.patch.object(client, '_post', side_effect=fake_post), \
+             mock.patch.object(client.asyncio, 'sleep', new_callable=mock.AsyncMock):
+            data = await client.chat(
+                {'cookie': _COOKIE},
+                {'model': 'glm-5.1', 'messages': [{'role': 'user', 'content': 'hi'}]},
+                proxy='', timeout=10)
+
+        paths = [p for p, _ in calls]
+        self.assertEqual(paths, [C.GET_MAIN_SESSION_PATH, C.SELECT_MODEL_PATH,
+                                 C.CHAT_PATH, C.MESSAGE_LIST_PATH])
+        # message/chat 只带 session_id + content，绝不能带 device_info。
+        chat_body = [b for p, b in calls if p == C.CHAT_PATH][0]
+        self.assertEqual(set(chat_body), {'session_id', 'content'})
+        self.assertEqual(data['choices'][0]['message']['content'],
+                         'HTTP 404 表示找不到资源')
+
+    async def test_fetch_usage(self) -> None:
+        async def fake_get(path, cookie, *, proxy, timeout, what='Coze'):
+            self.assertEqual(path, C.QUOTA_PATH)
+            return {'code': 0, 'data': {'total': 3, 'used': 2,
+                                        'remaining': 1, 'status': 'normal'}}
+
+        with mock.patch.object(client, '_get', side_effect=fake_get):
+            quota = await client.fetch_usage({'cookie': _COOKIE}, proxy='')
+        self.assertEqual(quota['remaining'], 1)
+
+    async def test_business_code_error(self) -> None:
+        # 设备不在线（1007005）要映射成 401 → 适配器换号，而不是当成 400。
+        resp = _FakeResponse({'code': 1007005, 'msg': '当前所选设备不在线'})
+        ctx = mock.MagicMock()
+        ctx.__aenter__ = mock.AsyncMock(return_value=ctx)
+        ctx.__aexit__ = mock.AsyncMock(return_value=None)
+        ctx.post = mock.AsyncMock(return_value=resp)
+        with mock.patch.object(config, 'http_client', return_value=ctx):
+            with self.assertRaises(PlatformError) as cm:
+                await client._post(C.CHAT_PATH, {}, _COOKIE, proxy='', timeout=5)
+        self.assertEqual(cm.exception.status, 401)
+
+    async def test_checkin_unsupported(self) -> None:
+        with self.assertRaises(PlatformError):
+            await coze_singleton.checkin('nonexistent')
+
+
+class CozeAdapterTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        patch = mock.patch.object(config, 'DATA_DIR', Path(self.tmp.name))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_import_from_desktop(self) -> None:
+        fake = [{'cookie': _COOKIE, 'source': 'desktop', 'name': 'Coze 桌面端'}]
+        with mock.patch('server.platforms.coze.desktop.read_accounts',
+                        return_value=fake), \
+             mock.patch('server.platforms.coze.desktop.storage_paths',
+                        return_value=[{'path': 'C:/Coze/Cookies'}]):
+            result = coze_singleton.import_from_desktop()
+        self.assertEqual(len(result['imported']), 1)
+        self.assertEqual(result['failed'], [])
+        self.assertTrue(result['imported'][0]['has_cookie'])
+        self.assertEqual(result['sources'], ['C:/Coze/Cookies'])
+
+    def test_registry_and_route(self) -> None:
+        self.assertIs(registry.get('coze'), coze_singleton)
+        self.assertEqual(registry.route_model('coze/glm-5.1'),
+                         ('coze', 'glm-5.1', None))
+
+    def test_capabilities(self) -> None:
+        self.assertFalse(coze_singleton.supports_checkin)
+        self.assertTrue(coze_singleton.supports_cookie_import)
+        self.assertFalse(coze_singleton.supports_key_import)
+        self.assertEqual(coze_singleton.model_prefix, 'coze/')
+
+    def test_import_requires_session_cookie(self) -> None:
+        with self.assertRaises(PlatformError):
+            coze_singleton.import_account({'cookie': 'foo=bar'})
+
+    def test_import_account_and_public(self) -> None:
+        pub = coze_singleton.import_account({'cookie': _COOKIE,
+                                             'claw_id': 'claw-1'})
+        self.assertTrue(pub['has_token'])
+        self.assertEqual(pub['claw_id'], 'claw-1')
+        self.assertNotIn('abc1234567890', json.dumps(pub, ensure_ascii=False))
+        # 同一 Cookie 重复导入命中同一 uid。
+        again = coze_singleton.import_account({'cookie': _COOKIE})
+        self.assertEqual(again['uid'], pub['uid'])
+
+
+if __name__ == '__main__':
+    unittest.main()

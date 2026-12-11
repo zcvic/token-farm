@@ -1,0 +1,386 @@
+"""Coze 上游协议层（网页 Cookie + Claw 轮询对话）。
+
+边界与其它平台一致：本模块只做「协议翻译」，不含选号 / 冷却 / 会话粘性；那些
+策略在 `adapter.py`。
+
+对话链路（全部 POST，凭证是整段 `.coze.cn` Cookie）：
+
+  1. `POST /api/coze_claw/resource/select_model` `{claw_id, name}` → `code=0`。
+     带 `session_id` 会报 1000001，所以必须在 `message/chat` 之前单独调。
+  2. `POST /api/coze_claw/message/chat`
+     `{session_id, content}` → `data.message_id`。**不能带 `device_info`**：
+     本地设备不在线报 1007005，`{"deviceType":"cloud"}` 报 1000001。
+  3. 轮询 `POST /api/coze_claw/message/list` `{session_id, size}`：
+     `data.messages[]` 里 `message_type == 'reply'` 的 `content` 是 **JSON 字符串**，
+     二次解析后取 `message_data.reply.content`，用 `reply_to_message_id` 匹配第 2 步
+     的 `message_id`。实测约 4 秒出结果。
+
+会话用 `GET/POST /api/coze_claw/session/get_main` 取 `main_session_id`
+（`session/create` 当前返回 1000003 数据库错误，不用）。同一账号并发时会共享会话，
+但 reply 严格按 `message_id` 匹配，不会串行错乱；历史消息只会让上下文越来越长，
+不影响正确性。
+
+代理口径：`None` = 全局代理，`''` = 强制直连（与项目其余平台一致）。
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+import uuid
+from typing import Any
+
+import httpx
+
+from ... import config
+from .. import openai_gateway as gw
+from ..base import PlatformError
+from . import catalog, constants as C
+
+__all__ = ['chat', 'fetch_models', 'fetch_usage', 'fetch_identity',
+           'fetch_agents', 'probe_login', 'flatten', 'to_completion',
+           'to_chunks']
+
+
+# ── 凭据 / 请求 ──────────────────────────────────────────────
+def _cookie(auth: object) -> str:
+    return str((auth or {}).get('cookie') or '').strip()
+
+
+def _claw(auth: object) -> str:
+    return str((auth or {}).get('clawId') or '').strip()
+
+
+def _headers(cookie: str) -> dict[str, str]:
+    """桌面端 1.1.53 的请求头（实测缺 `Agw-Js-Conv` 会 403）。"""
+    return {
+        'Cookie': cookie,
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        'Agw-Js-Conv': 'str',
+        'x-requested-with': 'XMLHttpRequest',
+        'Origin': C.BASE,
+        'Referer': C.BASE + '/',
+        'User-Agent': C.UA,
+    }
+
+
+async def _post(path: str, body: dict | None, cookie: str, *,
+                proxy: str | None, timeout: float,
+                what: str = 'Coze') -> dict:
+    url = C.BASE + path
+    try:
+        async with config.http_client(
+                httpx.Timeout(timeout, connect=10),
+                proxy=gw.selected_proxy(proxy), lane='coze') as client:
+            response = await client.post(
+                url, headers=_headers(cookie),
+                content=json.dumps(body or {}, ensure_ascii=False).encode('utf-8'))
+    except httpx.HTTPError as exc:
+        raise gw.network_error(what, exc) from exc
+    payload = gw.json_or_none(response)
+    if response.status_code >= 400:
+        raise gw.response_error(response, response.text, payload)
+    if not isinstance(payload, dict):
+        raise PlatformError(f'{what} 返回非 JSON', status=502,
+                            code='bad_upstream')
+    code = payload.get('code')
+    # coze 的 HTTP 常常是 200，业务错误写在 code 里。401/403 → 会话过期；
+    # 1007005 = 设备不在线（本适配器不该遇到，遇到就是设备信息泄漏），
+    # 1000001 = 参数错误，如实报给客户端。
+    if code not in (None, 0, '0'):
+        message = str(payload.get('msg') or payload.get('message')
+                      or f'{what} 失败（code={code}）')
+        status = 401 if str(code) in ('1007005',) else 400
+        raise PlatformError(message, status=status, code='upstream_error',
+                            payload=payload)
+    return payload
+
+
+async def _get(path: str, cookie: str, *, proxy: str | None,
+               timeout: float, what: str = 'Coze') -> dict:
+    url = C.BASE + path
+    try:
+        async with config.http_client(
+                httpx.Timeout(timeout, connect=10),
+                proxy=gw.selected_proxy(proxy), lane='coze') as client:
+            response = await client.get(url, headers=_headers(cookie))
+    except httpx.HTTPError as exc:
+        raise gw.network_error(what, exc) from exc
+    payload = gw.json_or_none(response)
+    if response.status_code >= 400:
+        raise gw.response_error(response, response.text, payload)
+    if not isinstance(payload, dict):
+        raise PlatformError(f'{what} 返回非 JSON', status=502,
+                            code='bad_upstream')
+    code = payload.get('code')
+    if code not in (None, 0, '0'):
+        raise PlatformError(
+            str(payload.get('msg') or payload.get('message')
+                or f'{what} 失败（code={code}）'),
+            status=401 if str(code) in ('1007005',) else 400,
+            code='upstream_error', payload=payload)
+    return payload
+
+
+# ── 账号 / 额度 ──────────────────────────────────────────────
+async def probe_login(auth: object, *, proxy: str | None = None,
+                      timeout: float = C.CREDITS_TIMEOUT) -> dict:
+    """取账号信息（探活），失败抛 `PlatformError`。"""
+    cookie = _cookie(auth)
+    if not cookie:
+        raise PlatformError('Coze 账号缺少 Cookie', status=401,
+                            code='login_expired')
+    payload = await _get(C.ACCOUNT_INFO_PATH, cookie, proxy=proxy,
+                         timeout=timeout, what='Coze 账号信息')
+    data = payload.get('data') if isinstance(payload.get('data'), dict) else {}
+    info = data.get('app_user_info') if isinstance(
+        data.get('app_user_info'), dict) else {}
+    return {
+        'user_id': str(data.get('user_id_str') or data.get('user_id') or ''),
+        'user_unique_name': str(info.get('user_unique_name')
+                                or data.get('user_unique_name') or ''),
+        'name': str(data.get('name') or data.get('screen_name') or ''),
+        'email': str(data.get('email') or ''),
+        'avatar_url': str(data.get('avatar_url') or ''),
+    }
+
+
+async def fetch_identity(auth: object, *, proxy: str | None = None,
+                         timeout: float = C.CREDITS_TIMEOUT) -> dict:
+    """兼容其它平台 adapter 的调用名。"""
+    return await probe_login(auth, proxy=proxy, timeout=timeout)
+
+
+async def fetch_agents(auth: object, *, proxy: str | None = None,
+                       timeout: float = C.CATALOG_TIMEOUT) -> list[dict]:
+    """`agent/list` → 可取 claw_id 的 agent 清单。"""
+    payload = await _post(C.AGENT_LIST_PATH, {}, _cookie(auth), proxy=proxy,
+                          timeout=timeout)
+    data = payload.get('data') if isinstance(payload.get('data'), dict) else {}
+    agents = data.get('agents') if isinstance(data.get('agents'), list) else []
+    return [a for a in agents if isinstance(a, dict)]
+
+
+async def fetch_usage(auth: object, *, proxy: str | None = None,
+                      timeout: float = C.CREDITS_TIMEOUT) -> dict:
+    """`GET /api/coze_claw/agent/quota` → `{total, used, remaining, status}`。"""
+    cookie = _cookie(auth)
+    if not cookie:
+        raise PlatformError('Coze 账号缺少 Cookie', status=401,
+                            code='login_expired')
+    payload = await _get(C.QUOTA_PATH, cookie, proxy=proxy, timeout=timeout)
+    data = payload.get('data') if isinstance(payload.get('data'), dict) else {}
+    quota = data.get('quota') if isinstance(data.get('quota'), dict) else data
+    return quota
+
+
+async def fetch_models(auth: object, *, proxy: str | None = None,
+                       timeout: float = C.CATALOG_TIMEOUT) -> list[dict]:
+    """目录：`resource/get_model_list` → `data.models[]`。"""
+    cookie = _cookie(auth)
+    if not cookie:
+        raise PlatformError('Coze 账号缺少 Cookie', status=401,
+                            code='login_expired')
+    claw = _claw(auth) or C.DEFAULT_CLAW_ID
+    payload = await _post(C.GET_MODEL_LIST_PATH, {'claw_id': claw}, cookie,
+                          proxy=proxy, timeout=timeout)
+    return catalog.from_model_list(payload)
+
+
+# ── 对话 ────────────────────────────────────────────────────
+def text_content(content: object) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and isinstance(item.get('text'), str):
+                parts.append(item['text'])
+        return '\n'.join(parts)
+    return ''
+
+
+def flatten(messages: object, tools: object = None) -> str:
+    """把 OpenAI `messages` 压成一段文本（Coze 只收单条 `content`）。
+
+    一条 user 消息走快路径（原文发送）；多轮保留角色标记；系统提示在最前；
+    `tools` 以紧凑 JSON 附在末尾——Coze 没有原生 function calling，客户端拿到
+    的 tool_calls 由 `to_completion` 从模型输出的 JSON 里解析。
+    """
+    if not isinstance(messages, list) or not messages:
+        raise ValueError('messages 必须是非空数组')
+    rows: list[str] = []
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        role = str(message.get('role') or 'user')
+        text = text_content(message.get('content'))
+        if role == 'tool':
+            text = f'[tool result]\n{text}'
+        elif role == 'assistant' and message.get('tool_calls'):
+            calls: list[str] = []
+            for call in message.get('tool_calls') or []:
+                if isinstance(call, dict):
+                    fn = call.get('function') if isinstance(
+                        call.get('function'), dict) else {}
+                    calls.append(f"{fn.get('name') or ''}({fn.get('arguments') or ''})")
+            text = (text + '\n' if text else '') + \
+                '[assistant called tools: ' + '; '.join(calls) + ']'
+        if text.strip():
+            rows.append(f'[{role}]\n{text}' if len(messages) > 1 or role != 'user'
+                        else text)
+    if tools:
+        try:
+            brief = json.dumps(tools, ensure_ascii=False)
+        except (TypeError, ValueError):
+            brief = '[]'
+        rows.append('[system]\nTools available. If a tool is needed, reply with ONLY a JSON object {"tool_calls":[{"id":"call_x","type":"function","function":{"name":"...","arguments":"<JSON string>"}}]}. Tools: ' + brief)
+    if not rows:
+        raise ValueError('没有可发送的文本内容')
+    return '\n\n'.join(rows)
+
+
+async def _session_id(cookie: str, claw: str, *, proxy: str | None,
+                      timeout: float) -> str:
+    payload = await _post(C.GET_MAIN_SESSION_PATH, {'claw_id': claw}, cookie,
+                          proxy=proxy, timeout=timeout)
+    data = payload.get('data') if isinstance(payload.get('data'), dict) else {}
+    session = data.get('session') if isinstance(data.get('session'), dict) else {}
+    sid = str(session.get('id') or '').strip()
+    if not sid:
+        raise PlatformError('Coze 没有可用的主会话（session/get_main 未返回 id）',
+                            status=502, code='bad_upstream', payload=payload)
+    return sid
+
+
+async def _reply(cookie: str, sid: str, message_id: str, *, proxy: str | None,
+                 timeout: float) -> str:
+    """轮询 `message/list`，按 `reply_to_message_id` 找本次回复。"""
+    deadline = time.monotonic() + max(1.0, timeout)
+    attempt = 0
+    while time.monotonic() < deadline:
+        payload = await _post(C.MESSAGE_LIST_PATH, {'session_id': sid, 'size': 20},
+                              cookie, proxy=proxy,
+                              timeout=min(C.REQUEST_TIMEOUT, 30.0))
+        data = payload.get('data') if isinstance(payload.get('data'), dict) else {}
+        messages = data.get('messages') if isinstance(data.get('messages'), list) else []
+        for message in messages:
+            if not isinstance(message, dict):
+                continue
+            if str(message.get('message_type') or '') != 'reply':
+                continue
+            content: object = message.get('content')
+            if isinstance(content, str):
+                try:
+                    content = json.loads(content)
+                except ValueError:
+                    continue
+            if not isinstance(content, dict):
+                continue
+            reply = (content.get('message_data') or {}).get('reply') or {}
+            if not isinstance(reply, dict):
+                continue
+            if message_id and str(reply.get('reply_to_message_id') or '') != message_id:
+                continue
+            text = reply.get('content')
+            if isinstance(text, str) and text.strip():
+                return text
+        attempt += 1
+        # 指数退避从 1s 逐步到 3s，实测回复约 4 秒。
+        await asyncio.sleep(min(3.0, C.REPLY_POLL_INTERVAL * (1 + attempt // 4)))
+    raise PlatformError('等待 Coze 回复超时', status=504, code='reply_timeout')
+
+
+async def chat(auth: object, payload: dict, *, proxy: str | None = None,
+               timeout: float = C.CHAT_TIMEOUT) -> dict:
+    """非流式：跑完整链路，返回 OpenAI Chat Completion。"""
+    cookie = _cookie(auth)
+    if not cookie:
+        raise PlatformError('Coze 账号缺少 Cookie', status=401,
+                            code='login_expired')
+    claw = _claw(auth) or C.DEFAULT_CLAW_ID
+    model = str(payload.get('model') or C.DEFAULT_MODEL).strip() or C.DEFAULT_MODEL
+    messages = payload.get('messages')
+    prompt = flatten(messages, payload.get('tools'))
+    started = time.monotonic()
+    sid = await _session_id(cookie, claw, proxy=proxy, timeout=timeout)
+    # 选模型是全局设置（不带 session_id）；每次都选，保证与本次 model 一致。
+    await _post(C.SELECT_MODEL_PATH, {'claw_id': claw, 'name': model}, cookie,
+                proxy=proxy, timeout=min(C.REQUEST_TIMEOUT, timeout))
+    sent = await _post(C.CHAT_PATH, {'session_id': sid, 'content': prompt},
+                       cookie, proxy=proxy, timeout=min(C.REQUEST_TIMEOUT, timeout))
+    data = sent.get('data') if isinstance(sent.get('data'), dict) else {}
+    message_id = str(data.get('message_id') or '').strip()
+    if not message_id:
+        raise PlatformError('Coze message/chat 没返回 message_id', status=502,
+                            code='bad_upstream', payload=sent)
+    remaining = max(1.0, timeout - (time.monotonic() - started))
+    text = await _reply(cookie, sid, message_id, proxy=proxy, timeout=remaining)
+    return to_completion(prompt, text, model)
+
+
+# ── OpenAI 翻译 ──────────────────────────────────────────────
+# 与豆包 / Runable 同一口径：按字符估算 token，不是真实计费。
+_CHARS_PER_TOKEN = 1.7
+
+
+def _tokens(text: str) -> int:
+    return int(len(text or '') / _CHARS_PER_TOKEN)
+
+
+def to_completion(prompt: str, text: str, model: str) -> dict:
+    pt = _tokens(prompt)
+    ct = _tokens(text)
+    return {
+        'id': f'chatcmpl-{uuid.uuid4().hex[:24]}',
+        'object': 'chat.completion',
+        'created': int(time.time()),
+        'model': model,
+        'choices': [{
+            'index': 0,
+            'message': {'role': 'assistant', 'content': text},
+            'finish_reason': 'stop',
+        }],
+        'usage': {'prompt_tokens': pt, 'completion_tokens': ct,
+                  'total_tokens': pt + ct},
+    }
+
+
+def to_chunks(text: str, model: str) -> list[dict]:
+    """把整段回复切成 OpenAI chunk（伪流式，不做逐字上游流）。
+
+    Coze 上游只给轮询后的整段回复；网关的 SSE 出口需要 chunk 序列，这里按
+    约 24 字一段切分并逐帧吐出。usage 单独放最后一帧（choices 为空）。
+    """
+    chat_id = f'chatcmpl-{uuid.uuid4().hex[:24]}'
+    created = int(time.time())
+
+    def chunk(delta: dict, finish: str | None = None,
+              *, usage: dict | None = None) -> dict:
+        out: dict[str, Any] = {
+            'id': chat_id,
+            'object': 'chat.completion.chunk',
+            'created': created,
+            'model': model,
+            'choices': [] if usage is not None else [{
+                'index': 0, 'delta': delta, 'finish_reason': finish}],
+        }
+        if usage is not None:
+            out['usage'] = usage
+        return out
+
+    chunks = [chunk({'role': 'assistant', 'content': ''})]
+    step = 24
+    for start in range(0, len(text), step):
+        chunks.append(chunk({'content': text[start:start + step]}))
+    chunks.append(chunk({}, 'stop'))
+    tokens = _tokens(text)
+    chunks.append(chunk({}, usage={
+        'prompt_tokens': 0,
+        'completion_tokens': tokens,
+        'total_tokens': tokens,
+    }))
+    return chunks

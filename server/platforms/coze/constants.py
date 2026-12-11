@@ -1,0 +1,81 @@
+"""Coze（火山方舟 coze.cn 桌面端 Coze Claw）协议常量。
+
+协议事实来自本机 Coze 桌面客户端 1.1.53（Electron）：
+  · `main/main.js` 的 `AUTH_COOKIE_NAMES` / Cookie 加密与回放；
+  · `renderer/static/js/index.*.js` 里 `clawService` 的全部端点定义。
+
+只放地址 / 默认值 / 稳定常量，请求与解析细节在 `client.py`。
+
+已确认的事实：
+  · 站点 `https://www.coze.cn`，单区域，凭证是整段 `.coze.cn` 网页 Cookie
+    （`sessionid` / `sessionid_ss` / `sid_tt` 等），不是开放平台 API Key；
+  · 对话不是 OpenAI 兼容：三步 `select_model`（可选）→ `message/chat` 拿
+    `message_id` → 轮询 `message/list` 取 reply，正文是二次 JSON 字符串；
+  · `message/chat` **不能**带 `device_info`（本地设备不在线会报 1007005，
+    `{"deviceType":"cloud"}` 报 1000001），也不依赖在线设备；
+  · 额度是 `GET /api/coze_claw/agent/quota`（`total/used/remaining/status`），
+    POST 会 404；无签到端点，token/beat 只是保活不是签到。
+"""
+from __future__ import annotations
+
+BASE = 'https://www.coze.cn'
+UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+      '(KHTML, like Gecko) Coze/1.1.53 Chrome/130.0.0.0 Electron/33.0.0 '
+      'Safari/537.36')
+
+# ── 端点 ────────────────────────────────────────────────────
+SELECT_MODEL_PATH = '/api/coze_claw/resource/select_model'
+GET_MODEL_LIST_PATH = '/api/coze_claw/resource/get_model_list'
+AGENT_LIST_PATH = '/api/coze_claw/agent/list'
+GET_MAIN_SESSION_PATH = '/api/coze_claw/session/get_main'
+CREATE_SESSION_PATH = '/api/coze_claw/session/create'
+CHAT_PATH = '/api/coze_claw/message/chat'
+MESSAGE_LIST_PATH = '/api/coze_claw/message/list'
+QUOTA_PATH = '/api/coze_claw/agent/quota'
+DEVICE_QUOTA_PATH = '/api/coze_claw/device/agent_computer/quota'
+ACCOUNT_INFO_PATH = '/passport/account/info/v2/'
+TOKEN_BEAT_PATH = '/passport/token/beat/v2/'
+
+# ── 默认 claw（agent）与会话 ────────────────────────────────
+# 桌面端左侧「Coze Claw」主 agent；账号没有显式给 claw_id 时从
+# /agent/list 的 is_main 条目动态取，取不到再回退到这个已知值。
+DEFAULT_CLAW_ID = '7717157250720284955'
+
+# ── Cookie 名 ───────────────────────────────────────────────
+# 桌面端 `AUTH_COOKIE_NAMES` 全集。手工粘贴整段 Cookie 时全部原样回放，
+# 必要时只按这些名字过滤；至少要有 sessionid 类会话 Cookie 才算有效。
+AUTH_COOKIE_NAMES = (
+    'is_staff_user', 'n_mh', 'sessionid', 'sessionid_ss', 'session_tlb_tag',
+    'sid_guard', 'sid_tt', 'sid_ucp_v1', 'uid_tt', 'uid_tt_ss', 'ssid_ucp_v1',
+    'passport_csrf_token', 'passport_csrf_token_default',
+    'passport_auth_status', 'passport_auth_status_ss', 'ttwid', 'odin_tt',
+    'has_biz_token',
+)
+SESSION_COOKIE_NAMES = ('sessionid', 'sessionid_ss', 'sid_tt')
+
+# ── 超时 / 轮询 ─────────────────────────────────────────────
+REQUEST_TIMEOUT = 60.0
+CATALOG_TIMEOUT = 30.0
+CHAT_TIMEOUT = 120.0
+REPLY_TIMEOUT = 180.0          # 轮询 reply 的最长等待（秒）
+REPLY_POLL_INTERVAL = 1.0      # 轮询间隔（秒），实测回复约 4 秒
+CREDITS_TIMEOUT = 30.0
+USER_INFO_TIMEOUT = 20.0
+DEFAULT_CONTEXT = 128000
+DEFAULT_OUTPUT = 8192
+DEFAULT_MODEL = 'deepseek-v4.1-flash'
+
+# 内置种子模型：目录接口临时不可用时的兜底。`name` 必须是 select_model /
+# chat 认的线上名（实测可用），不是展示名。
+SEED_MODELS = [
+    {'id': 'deepseek-v4.1-flash', 'name': 'DeepSeek V4.1 Flash'},
+    {'id': 'deepseek-v4-pro-0813', 'name': 'DeepSeek V4 Pro'},
+    {'id': 'deepseek-v4-flash-0731', 'name': 'DeepSeek V4 Flash'},
+    {'id': 'glm-5.3-flash', 'name': 'GLM 5.3 Flash'},
+    {'id': 'glm-5.1', 'name': 'GLM 5.1'},
+    {'id': 'kimi-k2.7-code', 'name': 'Kimi K2.7 Code'},
+    {'id': 'seed-2.1-pro', 'name': 'Seed 2.1 Pro'},
+    {'id': 'seed-2.1-turbo', 'name': 'Seed 2.1 Turbo'},
+    {'id': 'qwen3.7-plus', 'name': 'Qwen 3.7 Plus'},
+    {'id': 'minimax-m3', 'name': 'MiniMax M3'},
+]

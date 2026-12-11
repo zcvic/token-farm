@@ -6,8 +6,8 @@
 **豆包（Doubao）**、**WPS 灵犀（Lingxi）**、**商汤小浣熊（Raccoon）**、
 **华为云 CodeArts 码道（CodeArts Agent）**、**AutoClaw（智谱 / Z.ai）**、
 **Accio（阿里国际站 AI 电商工作台）**、**Runable**、**白鹿（BAILU）**、
-**墨宝（MoBook）**、**Tabbit**、**讯飞星辰（AStudio）** 与 **秒悟（Meoo）**
-二十一类账号，统一对外提供 OpenAI 兼容接口。
+**墨宝（MoBook）**、**Tabbit**、**讯飞星辰（AStudio）**、**秒悟（Meoo）** 与
+**Coze（火山引擎 Coze Claw）** 二十二类账号，统一对外提供 OpenAI 兼容接口。
 
 本项目派生自 [`workbuddy-manager`](https://github.com/ithtelab/workbuddy-manager)
 （MIT）。上游的全部能力都保留且行为不变 —— 账号池、扫码纳管、签到保活、密钥分发、
@@ -15,7 +15,7 @@ IP / 模型白名单、用量与日志。在此之上新增：
 
 | 新增 | 位置 | 说明 |
 |---|---|---|
-| 平台适配层 | `server/platforms/` | 以 `Platform` 契约为边界，WorkBuddy 仍委托给 `workbuddy2api`，Trae / Loomy / DuMate / MiniMax Code / Discovery / Kilo / Cline / 豆包 / 灵犀 / 小浣熊 / CodeArts / AutoClaw / Accio / Runable / 白鹿 / 墨宝 / Tabbit / AStudio / Meoo 为原生实现（后五者共用 `keystore.py` / `gateway.py` / `openai_gateway.py` 骨架），Qoder 用内置网关 |
+| 平台适配层 | `server/platforms/` | 以 `Platform` 契约为边界，WorkBuddy 仍委托给 `workbuddy2api`，Trae / Loomy / DuMate / MiniMax Code / Discovery / Kilo / Cline / 豆包 / 灵犀 / 小浣熊 / CodeArts / AutoClaw / Accio / Runable / 白鹿 / 墨宝 / Tabbit / AStudio / Meoo / Coze 为原生实现（后六者共用 `keystore.py` / `gateway.py` / `openai_gateway.py` 骨架），Qoder 用内置网关 |
 | Trae 适配器 | `server/platforms/trae/` | 账号存储 / 令牌刷新 / 签到 / 额度 / 模型 / 对话（SSE → OpenAI chunk） |
 | Qoder 适配器 | `server/platforms/qoder/` | 账号 / 签到 / 额度 / 模型 / 对话；协议层内置在 `_vendor/`，无需额外部署 |
 | Loomy 适配器 | `server/platforms/loomy/` | 账号 / 微信扫码登录（含手机号补绑）/ 手机验证码登录 / 本机会话导入 / 签到 / 积分 / 模型 / 对话；账号服务与 OpenAI 兼容网关均为原生实现，无额外部署 |
@@ -36,7 +36,8 @@ IP / 模型白名单、用量与日志。在此之上新增：
 | Tabbit 适配器 | `server/platforms/tabbit/` | 账号（`token` Cookie，RS256 JWT；两站账号库独立，先 `.com` 后 `.ai`）/ 自定义三步 SSE（rooms → runs → join）翻译 OpenAI chunk / 周期用量百分比（`usage_percentage`）/ 签到场景 `desktop_pet`（`signed` / `already_signed` 才算成功）/ 403 code 492 判付费墙；单区域前缀 `tabbit/` |
 | AStudio 适配器 | `server/platforms/astudio/` | 账号（模型凭据 + 网页会话 Cookie，可只给一种）/ OpenAI **Responses** 网关 / 积分余额 `totalBalance` / 会员与每日登录配置 / 签到以「每日登录赠送」流水为唯一判据（弹窗 complete 后轮询）/ 只有模型凭据的账号 `checkin_eligible=False`；单区域前缀 `astudio/` |
 | Meoo 适配器 | `server/platforms/meoo/` | 账号（个人 AK + 项目 AK + 可选网页 Cookie）/ 个人 AK 查身份与积分（`availableBalance`）/ 项目 AK 自动开通并落盘 / OpenAI 兼容网关，请求体 1 MiB 上限按字节预算裁剪 / 每日登录积分需网页 Cookie（设备授权拿不到）；单区域前缀 `meoo/` |
-| 网关分流 | `server/routers/gateway.py` | 模型名带 `traecn/` / `traecom/` / `qodercn/` / `qodercom/` / `loomy/` / `dumate/` / `minimaxcn/` / `minimaxcom/` / `discovery/` / `kilo/` / `cline/` / `doubao/` / `lingxi/` / `raccoon/` / `codearts/` / `autoclawcn/` / `autoclawcom/` / `acciocn/` / `acciocom/` / `runable/` / `bailu/` / `mobook/` / `tabbit/` / `astudio/` / `meoo/` 前缀走对应平台（旧式 `trae/` / `qoder/` / `minimax/` / `autoclaw/` / `accio/` 继续兼容），其余保持原样走 WorkBuddy |
+| Coze 适配器 | `server/platforms/coze/` | 账号（整段 `.coze.cn` 网页 Cookie，可手工粘贴 / 本机 Coze 桌面端一键导入，Chromium v10/v11 AES-256-GCM 解密）/ 三步轮询对话（`select_model` → `message/chat` 拿 `message_id` → 轮询 `message/list` 按 `reply_to_message_id` 取 reply，正文二次 JSON 解析，不传 `device_info`）/ 额度 `GET /agent/quota`（剩余次数）/ 目录 `resource/get_model_list` + 内置 10 个模型兜底 / 流式由整段回复切成 chunk（伪流式）；单区域前缀 `coze/`，无签到、无原生 function calling |
+| 网关分流 | `server/routers/gateway.py` | 模型名带 `traecn/` / `traecom/` / `qodercn/` / `qodercom/` / `loomy/` / `dumate/` / `minimaxcn/` / `minimaxcom/` / `discovery/` / `kilo/` / `cline/` / `doubao/` / `lingxi/` / `raccoon/` / `codearts/` / `autoclawcn/` / `autoclawcom/` / `acciocn/` / `acciocom/` / `runable/` / `bailu/` / `mobook/` / `tabbit/` / `astudio/` / `meoo/` / `coze/` 前缀走对应平台（旧式 `trae/` / `qoder/` / `minimax/` / `autoclaw/` / `accio/` 继续兼容），其余保持原样走 WorkBuddy |
 | 多平台接口 | `server/routers/platforms.py` | `/api/platforms/*`：账号、导入、刷新、签到、额度、模型 |
 | 多平台页面 | `web/app/(main)/accounts/page.tsx`、`models/page.tsx` | 顶部平台下拉切换；账号 / 模型页随平台更换数据源，分版本的平台（Trae / Qoder / MiniMax Code）再按国内版 / 国际版过滤，统计与日志按平台过滤 |
 | 设计文档 | [`docs/multi-platform.md`](docs/multi-platform.md) | 契约、路由、凭据安全、已知限制 |

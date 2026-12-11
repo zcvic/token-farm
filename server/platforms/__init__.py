@@ -82,6 +82,10 @@
     个人 AK 管身份 / 积分，项目 AK 管 OpenAI 兼容网关（缺则用个人 AK 现场开通），
     网页 Cookie（可选）管每日登录积分；设备授权拿不到 Cookie，没有就明确说
     签到不可用。
+  · Coze（coze）—— 原生实现（火山引擎 coze.cn 桌面客户端 Coze Claw），单区域
+    平台，模型名以 `coze/` 为前缀。凭证是整段 `.coze.cn` 网页 Cookie（可手工
+    粘贴，也可从本机客户端一键导入）；对话是 select_model → message/chat →
+    轮询 message/list 的三步链路；额度读 `/agent/quota`（剩余次数），无签到。
   · 组合（combo）—— **虚拟平台**：没有账号，只把 `combo/<name>` 按权重
     分发给上面这些真实平台。因此不在界面里露出（`ui_visible=False`）。
 """
@@ -113,6 +117,7 @@ from .mobook import adapter as mobook_adapter
 from .tabbit import adapter as tabbit_adapter
 from .astudio import adapter as astudio_adapter
 from .meoo import adapter as meoo_adapter
+from .coze import adapter as coze_adapter
 from .combo import adapter as combo_adapter
 
 # 注册内置平台。放在 import 之后而不是模块顶层逐个 register，是为了让
@@ -138,6 +143,7 @@ register(mobook_adapter)
 register(tabbit_adapter)
 register(astudio_adapter)
 register(meoo_adapter)
+register(coze_adapter)
 register(combo_adapter)
 
 __all__ = [
