@@ -43,6 +43,12 @@ LIMIT_MAX = 64
 # 完全不限反而容易把号跑进冷却；默认 2 与 WorkBuddy 上游国际版账号的口径一致。
 # 显式填 0 仍是「不限」，老部署想恢复旧行为只需在平台设置里保存一次 0。
 DEFAULT_LIMIT = 2
+# 个别平台需要更保守的默认值（用户没保存过时生效）：
+#   · raccoon —— 官方桌面客户端是「一次只发一个请求」，上游单账号并发约 5、
+#     第 6 个回 429 user_model_rate_limited。默认 1 与官方节奏一致，避免突发
+#     把账号推进模型级限流（见 docs/reference/raccoon-ref.txt）。
+# 用户显式保存过的值仍然优先。
+DEFAULT_LIMITS: dict[str, int] = {'raccoon': 1}
 # 等一个空位的上限：超过就明确拒绝（429），而不是把请求无限期挂着。
 DEFAULT_WAIT = 20.0
 
@@ -63,9 +69,15 @@ def _clamp(value: object) -> int:
     return min(LIMIT_MAX, max(LIMIT_MIN, number))
 
 
+def default_limit(platform: str) -> int:
+    """该平台未配置时生效的单账号并发上限（多数平台 = `DEFAULT_LIMIT`）。"""
+    return DEFAULT_LIMITS.get(str(platform or ''), DEFAULT_LIMIT)
+
+
 def load_limit(platform: str) -> int:
-    """当前生效的**单账号**并发上限（0 = 不限；未配置时默认 2）。"""
-    return _clamp(db.get_setting(setting_key(platform), DEFAULT_LIMIT))
+    """当前生效的**单账号**并发上限（0 = 不限；未配置时默认见 `default_limit`）。"""
+    fallback = default_limit(platform)
+    return _clamp(db.get_setting(setting_key(platform), fallback))
 
 
 def save_limit(platform: str, value: object) -> int:

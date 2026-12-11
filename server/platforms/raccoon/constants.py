@@ -160,6 +160,17 @@ RISK_CONTROL_COOLDOWN_UNOFFICIAL = 3 * 60 * 60
 # 兼容旧名字：此前只有 200108 一个码。
 RATE_LIMIT_CODES = RISK_CONTROL_CODES
 
+# 模型级限流（账号 × 模型频率窗口），**不是**账号级风控：
+#   · 上游单账号并发约 5，第 6 个回 `429 user_model_rate_limited`；
+#   · 账号×模型频率窗口恢复**中位约 25 分钟**（pi-provider-xhx 实测）。
+# 换模型仍可用，所以它不是封号；但按普通 429 只冻 60 秒，解冻后会立刻再撞
+# 同一个窗口，表现就是「账号频繁进入冷却」。默认按窗口中位数冻满；上游给了
+# `Retry-After` 时以响应头为准（client._retry_after）。
+MODEL_RATE_LIMIT_COOLDOWN = 25 * 60
+# 响应正文里点名限流类型的字符串。业务码在 `error.code` 时可能是**字符串**
+# （`_code_of` 只认整数，读不到它），所以对 code/type/message 做子串匹配。
+MODEL_RATE_LIMIT_HINTS = ('user_model_rate_limited',)
+
 AUTH_CODES = {200003}
 LOGIN_EXPIRED_CODES = {200035, 200822}
 

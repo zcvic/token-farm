@@ -129,7 +129,23 @@
 #     （pi-provider-xhx `e4ddbcfcc1`，2026-12-02 实测）
 #   · 并发上限约 5；第 6 个回 429 user_model_rate_limited。账号×模型频率窗口恢复
 #     中位约 25 分钟。
-#     → constants.RISK_CONTROL_COOLDOWN、adapter._cool_down
+#     → constants.MODEL_RATE_LIMIT_COOLDOWN、client.classify
+#   · **模型级限流不是普通 429**：`user_model_rate_limited` 早先没有专门识别，落进
+#     「普通 429」分支、按 `cooldown_429` 或 60 秒冻结。60 秒后解冻又立刻被选中，
+#     再撞同一个 25 分钟窗口 —— 表现就是「账号频繁进入冷却」。现在 classify 先按
+#     码/type/message 里的 `user_model_rate_limited` 命中 `model_rate_limited`，冷却
+#     取 `settings.cooldown_model_rate`（默认 25 分钟，0 = 内置默认）；上游给了
+#     `Retry-After` 时以响应头为准（client._apply_retry_after）。
+#     → client._rate_limit_kind / is_model_rate_limited、adapter._cool_down
+#   · **任何 429 都不再同账号回退 v1**：模型限流命中的是同一频率窗口，补打 v1 只会
+#     把请求翻倍、让窗口更深更久；账号级风控换接口更是再撞一次。
+#     → adapter._complete / _chat_once
+#   · **同账号请求间隔**：官方桌面客户端一次只发一个请求。本仓默认单账号并发 1
+#     （limiter.DEFAULT_LIMITS），并加 `settings.request_interval`（毫秒，默认 500）
+#     的发起间隔；间隔在**拿到并发名额之后**才等（否则排队请求会同时开跑）。
+#     → adapter._RequestPacer / _chat_accounts、limiter.default_limit
+#   · 与官方 box-agent 的一处**有意分歧**：它把 200108 归为「可重试限流」，本仓按
+#     实测（n=36，中位 388min）当账号级封禁、不重试并冻 12h。重试只会加深封禁。
 
 # 风控（账号级，不是模型限流）
 #   · 200108 / 200109 同属**账号级风控**：
@@ -460,8 +476,9 @@
 #     坏的（`invalid upstream stream response`），改 v1 会把所有流式降级成一次性吐块。
 #     若设备头上线后 200108 仍频发，再评估「无设备号的账号优先 v1」。
 #   · **请求节流 ≥400ms**（pi-provider-xhx 0.3.1）：官方客户端一次只发一个请求，突发会
-#     被判爬虫。本仓已有账号级并发闸门（上限约 5），但没有全局最小间隔；要做需要新的
-#     pacing 维度。
+#     被判爬虫。
+#     → 已落地：`settings.request_interval`（默认 500ms）+ 单账号并发默认 1，
+#       见 adapter._RequestPacer。0 = 不间隔（旧行为）。
 #   · **输出预留 16K 上限**（pi-provider-xhx 0.3.1）：本仓 `chat_body` 的缺省
 #     `max_tokens` 已是 16384，但用户显式给更大值时不封顶。要不要强制封顶属于产品口径。
 

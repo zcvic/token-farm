@@ -27,7 +27,7 @@ from unittest import mock
 import httpx
 
 from server import config, db
-from server.platforms.base import PlatformError
+from server.platforms.base import PlatformChat, PlatformError
 from server.platforms.raccoon import catalog, client, constants as C, store
 from server.platforms.raccoon.adapter import (
     CREDITS_COOLDOWN_SECONDS, RaccoonAdapter)
@@ -216,6 +216,51 @@ class RaccoonProtocolTest(unittest.TestCase):
         assert error is not None
         self.assertIsNone(error.retry_after)
         self.assertFalse(client.is_risk_control(error))
+
+    def test_model_rate_limit_cools_for_the_measured_window(self) -> None:
+        """模型级限流不是普通 429：按 25 分钟窗口冷却，且不算账号风控。
+
+        按几十秒冻会解冻即再撞同一个窗口，表现就是账号「频繁进入冷却」。
+        """
+        for payload in (
+                {'error': {'code': 'user_model_rate_limited',
+                           'message': 'rate limited'}},
+                {'code': 429, 'type': 'user_model_rate_limited'},
+                {'message': 'model user_model_rate_limited, retry later'},
+        ):
+            with self.subTest(payload=payload):
+                error = client.classify(429, payload)
+                assert error is not None
+                self.assertEqual(error.status, 429)
+                self.assertEqual(error.code, 'model_rate_limited')
+                self.assertEqual(error.retry_after,
+                                 C.MODEL_RATE_LIMIT_COOLDOWN)
+                self.assertTrue(client.is_model_rate_limited(error))
+                # 模型限流 ≠ 账号风控：不能触发 12h/3h 封禁语义。
+                self.assertFalse(client.is_risk_control(error))
+
+    def test_model_rate_limit_requires_http_429(self) -> None:
+        """只有 429 才是限流；200 里出现同样的字样不能把正常响应判死。"""
+        self.assertIsNone(client.classify(200, {
+            'choices': [{'message': {'content': 'user_model_rate_limited'}}],
+        }))
+
+    def test_retry_after_header_overrides_the_default_cooldown(self) -> None:
+        response = httpx.Response(
+            429, headers={'retry-after': '300'},
+            json={'error': {'code': 'user_model_rate_limited'}})
+        error = client.classify(429, response.json())
+        assert error is not None
+        client._apply_retry_after(error, response)
+        self.assertEqual(error.retry_after, 300)
+
+    def test_retry_after_header_cannot_shorten_risk_control(self) -> None:
+        """风控的 12h 是实测下界，不能被一个 60 秒的头缩短。"""
+        response = httpx.Response(429, headers={'retry-after': '60'})
+        error = client.classify(429, {'code': 200108, 'message': 'abnormal'})
+        assert error is not None
+        client._apply_retry_after(error, response)
+        self.assertEqual(error.retry_after, C.RISK_CONTROL_COOLDOWN)
 
     def test_classify_200_error_envelope_is_upstream_error(self) -> None:
         """HTTP 200 也可能是错误信封（没有顶层 code，只有 error）。"""
@@ -1716,6 +1761,110 @@ class RaccoonAdapterTest(unittest.TestCase):
         self.assertTrue(self.adapter._cool_down('rc_1', exc))
         remaining = store.read_account('rc_1')['coolingUntil'] - time.time()
         self.assertGreater(remaining, CREDITS_COOLDOWN_SECONDS - 10)
+
+    def test_model_rate_limit_cools_for_window_not_sixty_seconds(self) -> None:
+        """模型限流按约 25 分钟冻，而不是普通 429 的 60 秒。
+
+        60 秒后解冻又被选中，会立刻再撞同一个频率窗口——这正是「账号频繁进入
+        冷却」的机制。
+        """
+        self._seed()
+        exc = client.classify(429, {
+            'error': {'code': 'user_model_rate_limited'}})
+        self.assertTrue(self.adapter._cool_down('rc_1', exc))
+        raw = store.read_account('rc_1')
+        remaining = raw['coolingUntil'] - time.time()
+        self.assertGreater(remaining, C.MODEL_RATE_LIMIT_COOLDOWN - 10)
+        self.assertIn('model_rate_limited', raw.get('coolingReason') or '')
+        # 冷却中的账号立刻从选号池消失。
+        self.assertEqual(self.adapter._candidates(), [])
+
+    def test_model_rate_limit_cooldown_honours_the_setting(self) -> None:
+        self._seed()
+        runtime_settings.save('raccoon', {'cooldown_model_rate': 90})
+        exc = client.classify(429, {'error': {'code': 'user_model_rate_limited'}})
+        self.assertTrue(self.adapter._cool_down('rc_1', exc))
+        remaining = store.read_account('rc_1')['coolingUntil'] - time.time()
+        self.assertGreater(remaining, 80)
+        self.assertLess(remaining, 100)
+
+    def test_model_rate_limit_does_not_retry_v1_on_same_account(self) -> None:
+        """模型限流命中的是同一频率窗口，同账号补打 v1 只会让窗口更深。"""
+        bases: list[str] = []
+
+        async def fake_chat(account, access, body, *, base, proxy, timeout):
+            bases.append(base)
+            raise client.classify(429, {
+                'error': {'code': 'user_model_rate_limited'}})
+
+        with mock.patch.object(client, 'chat', new=fake_chat):
+            with self.assertRaises(PlatformError):
+                asyncio.run(self.adapter._complete(
+                    {}, 'tok', {'model': 'sn-glm-5-3'},
+                    proxy=None, timeout=10))
+        self.assertEqual(bases, [C.LLM_V2])
+
+    def test_stream_model_rate_limit_does_not_fall_back_to_v1(self) -> None:
+        calls: list[str] = []
+
+        async def fake_open(*args, **kwargs):
+            raise client.classify(429, {
+                'error': {'code': 'user_model_rate_limited'}})
+
+        async def fake_chat(*args, **kwargs):
+            calls.append('v1')
+            raise AssertionError('should not call v1')
+
+        async def run() -> None:
+            with mock.patch.object(self.adapter, '_token_for',
+                                   new=self._fake_token), \
+                    mock.patch.object(client, 'open_chat', new=fake_open), \
+                    mock.patch.object(client, 'chat', new=fake_chat):
+                await self.adapter._chat_once(
+                    {'uid': 'rc_1'}, 'sn-glm-5-3',
+                    {'messages': [], 'stream': True},
+                    'raccoon/sn-glm-5-3', proxy=None,
+                    runtime=runtime_settings.load('raccoon'))
+
+        with self.assertRaises(PlatformError):
+            asyncio.run(run())
+        self.assertEqual(calls, [])
+
+    def test_request_pacer_spaces_requests_on_the_same_account(self) -> None:
+        """同一账号相邻请求至少相隔设定间隔；不同账号互不影响。"""
+
+        async def run() -> list[float]:
+            stamps: list[float] = []
+
+            async def fake_chat_once(account, model, body, wrapper_model,
+                                     **_kwargs):
+                stamps.append(time.monotonic())
+                return PlatformChat(payload={'choices': []}, model='m',
+                                    account_hint=account.get('uid'))
+
+            with mock.patch.object(self.adapter, '_chat_once',
+                                   new=fake_chat_once), \
+                    mock.patch.object(self.adapter, '_ensure_known_model',
+                                      new=mock.AsyncMock()), \
+                    mock.patch.object(self.adapter, '_candidates',
+                                      new=lambda *a, **k: [
+                                          {'uid': 'rc_1', 'token': 't'},
+                                          {'uid': 'rc_1', 'token': 't'}]):
+                runtime_settings.save('raccoon', {'request_interval': 120})
+                for _ in range(2):
+                    await self.adapter.chat('sn-glm-5-3', {'messages': []})
+            return stamps
+
+        stamps = asyncio.run(run())
+        self.assertEqual(len(stamps), 2)
+        self.assertGreaterEqual(stamps[1] - stamps[0], 0.1)
+
+    def test_request_interval_zero_disables_pacing(self) -> None:
+        """0 = 不间隔（旧行为），不能给每个请求都强加等待。"""
+        self.assertEqual(runtime_settings.load('raccoon')['request_interval'],
+                         500)
+        runtime_settings.save('raccoon', {'request_interval': 0})
+        self.assertEqual(runtime_settings.request_interval('raccoon'), 0)
 
     def test_auth_failure_does_not_cool_the_account(self) -> None:
         self._seed()

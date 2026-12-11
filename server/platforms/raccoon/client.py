@@ -43,6 +43,7 @@ __all__ = [
     'bill_grant_time', 'bill_biz_type', 'bill_created_at',
     'session_info', 'session_needs_relogin',
     'beijing_date', 'is_risk_control', 'is_stream_unavailable',
+    'is_model_rate_limited',
 ]
 
 _BEIJING = timezone(timedelta(hours=8))
@@ -219,13 +220,59 @@ def _retry_after(response: httpx.Response) -> int | None:
         return None
 
 
+def _apply_retry_after(error: PlatformError,
+                       response: httpx.Response) -> None:
+    """上游显式给的 `Retry-After` 优先于本地默认冷却。
+
+    唯一例外是账号级风控（200108 / 200109）：它的 12h/3h 是实测下界，
+    不能被一个几十秒的头缩短。
+    """
+    if error.status != 429:
+        return
+    seconds = _retry_after(response)
+    if not seconds:
+        return
+    if is_risk_control(error):
+        if error.retry_after and error.retry_after >= seconds:
+            return
+    error.retry_after = seconds
+
+
+def _rate_limit_kind(payload: object) -> str:
+    """响应是否点名「模型级限流」（`user_model_rate_limited`）。
+
+    业务码可能出现在 `code` / `type` / `message` 里，而且可能**是字符串**
+    （`_code_of` 只认整数，读不到字符串码）。这里对三者做子串匹配，命中返回
+    命中的那个标记，否则空串。**不含** `soft_rate`：那是账号级风控的顶层码
+    （见 `_code_of`），宽匹配会把 200108 误判成模型限流。
+    """
+    if not isinstance(payload, dict):
+        return ''
+    parts: list[str] = []
+    for holder in (payload, payload.get('error')):
+        if not isinstance(holder, dict):
+            continue
+        for key in ('code', 'type', 'message', 'msg', 'detail'):
+            value = holder.get(key)
+            if isinstance(value, str) and value.strip():
+                parts.append(value)
+    text = ' '.join(parts).lower()
+    for hint in C.MODEL_RATE_LIMIT_HINTS:
+        if hint in text:
+            return hint
+    return ''
+
+
 def classify(status: int, payload: object,
              fallback: str = '小浣熊上游返回错误') -> PlatformError | None:
     """上游失败 → 带 HTTP 语义的 `PlatformError`；成功返回 None。
 
     只有明确的鉴权失败才报 401（否则账号会被误标失效并从池里摘掉）；
     账号级风控 200108 / 200109 映射成 429 并按实测时长给足冷却（换模型、
-    重试都没用）；其余 4xx 按参数错误。
+    重试都没用）；模型级限流 `user_model_rate_limited` 同样按 429 处理，但
+    冷却取账号×模型频率窗口的中位数（25 分钟），而不是普通 429 的几十秒——
+    按几十秒冻会解冻即再撞窗口，表现就是账号「频繁进入冷却」；其余 4xx 按
+    参数错误。
     """
     code = _code_of(payload)
     message = _message_of(payload) or fallback
@@ -240,6 +287,12 @@ def classify(status: int, payload: object,
                    if code == 200109 else C.RISK_CONTROL_COOLDOWN)
         return PlatformError(message, status=429, code='rate_limited',
                              retry_after=seconds, payload=payload)
+    # 模型级限流：必须在「普通 429」之前判定，否则只会拿到几十秒冷却。
+    # `is_risk_control` 不认它（风控是账号封禁语义），两条分支互不影响。
+    if status == 429 and _rate_limit_kind(payload):
+        return PlatformError(message, status=429, code='model_rate_limited',
+                             retry_after=C.MODEL_RATE_LIMIT_COOLDOWN,
+                             payload=payload)
     if status == 429:
         return PlatformError(message, status=429, code='rate_limited',
                              payload=payload)
@@ -756,6 +809,7 @@ async def chat(account: dict, token: str, body: dict, *, base: str = C.LLM_V2,
             payload = None
     error = classify(response.status_code, payload, '小浣熊对话失败')
     if error is not None:
+        _apply_retry_after(error, response)
         raise error
     if not isinstance(payload, dict):
         raise PlatformError('小浣熊对话响应不是 JSON 对象', status=502,
@@ -791,6 +845,8 @@ async def open_chat(account: dict, token: str, body: dict,
         _, payload = await _read_error(response)
         error = classify(response.status_code, payload, '小浣熊对话失败')
         if error is not None:
+            # 响应体已经被读掉，但 headers 仍可读。
+            _apply_retry_after(error, response)
             raise error
         raise PlatformError('小浣熊对话失败', status=502,
                             code='upstream_error', payload=payload)
@@ -977,6 +1033,15 @@ def is_risk_control(exc: PlatformError) -> bool:
         return True
     text = str(exc.message or '')
     return '存在异常调用' in text or '非官方客户端' in text
+
+
+def is_model_rate_limited(exc: PlatformError) -> bool:
+    """是否是模型级限流（账号×模型频率窗口，不是账号封禁）。
+
+    与 `is_risk_control` 分开：前者只影响一个模型的频率窗口，换模型仍可用；
+    后者是账号级封禁（12h/3h）。两者都按 429 处理，但冷却时长与语义不同。
+    """
+    return exc.status == 429 and exc.code == 'model_rate_limited'
 
 
 def is_stream_unavailable(exc: PlatformError) -> bool:
