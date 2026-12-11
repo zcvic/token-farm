@@ -34,8 +34,21 @@ VERSION = '1.0.0'
 APP_ID = 40
 ORG_ID = 1000
 DOMAIN_ID = 1000
-# 桌面客户端作用域：新账号在网页作用域 40 下取不到 API Key，桌面端 200 下才有。
+# 桌面客户端作用域：网页作用域（40）常取不到 API Key，桌面端（200）下才有。
+# 两个作用域都要试（client.fetch_api_key），都拿不到就回落网页会话。
 DESKTOP_APP_ID = 200
+
+# 网页前端公共常量（appKey / appSecret）硬编码在 JS 里，不是账号的私有凭据。
+# 一旦被误存进账号的 apiKey 字段，拿去模型网关只会得到「401-API Key 不存在」。
+# 判据集中在这里，client / adapter 共用。
+_PUBLIC_SECRETS = frozenset((APP_KEY.upper(), APP_SECRET.upper()))
+
+
+def is_account_key(raw: object) -> bool:
+    """是否是账号级 API Key（排除网页 appKey / appSecret 公共常量）。"""
+    key = str(raw or '').strip().strip('"').strip("'")
+    return bool(key) and key.upper() not in _PUBLIC_SECRETS
+
 
 # 墨宝（AI_CLAW）智能体固定 id（网页对话默认）。
 DEFAULT_AGENT_ID = 13
@@ -46,6 +59,11 @@ CHECKIN_ACTIVITY_PATH = '/activity/getUserCheckinActivity'
 CHECKIN_CLAIM_PATH = '/activity/dailyCheckin'
 USER_PATH = '/user/getUserById'
 API_KEY_CONFIG_PATH = '/organization/getApiKeyConfigDetail'
+# 返回 {openClawProviders}：有值时是 {apiKey, baseUrl, api, models,
+# timeoutSeconds, defaultModel}（与桌面端 v0.5.11 主进程 llmConfig 校验同一
+# 形状），apiKey 即账号级 dcg- Key；null 表示该账号还没被桌面端「激活」——
+# 用书灵墨宝桌面客户端登录一次后服务端才下发 Key，之后同一份网页 _tk 再查
+# 就有值（实测）。没有 Key 时回落网页会话。
 MODEL_SHOW_PATH = '/modelgw/v1/model-show'
 
 # ── 网页智能体会话（没有 API Key 时的对话通道）──────────────
@@ -71,6 +89,10 @@ AGENT_POLL_INTERVAL = 0.7
 AGENT_TIMEOUT = 180.0
 # final 行先到、正文还没落库时再等一会儿，避免把空回答当成结果。
 AGENT_FINAL_GRACE = 20.0
+# 智能体反问用户（ask_user_question）：问题已经成型、在等用户点选项，这时不会
+# 再有正文与 final。见到反问后再观察这么久，确认不是「正文紧跟其后」，就把
+# 问题当成本轮回答下发并结束，而不是一直挂到整体超时。
+AGENT_ASK_GRACE = 3.0
 # 平台在模型下架时把这句话当成助手回复返回，不是真的回答。
 UNAVAILABLE_MARKERS = ('当前选择的模型暂时无法使用', '模型暂时无法使用')
 

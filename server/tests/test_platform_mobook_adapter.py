@@ -75,6 +75,15 @@ class MoBookClientTest(unittest.TestCase):
         two = client.sign_of({'b': 2, 'a': 1}, 1, '/p')
         self.assertEqual(one, two)
 
+    def test_app_key_is_not_account_key(self) -> None:
+        """网页公共常量不是账号 Key：不能拿去模型网关（会 401）。"""
+        for value in (C.APP_KEY, C.APP_SECRET, C.APP_KEY.lower(),
+                      f' {C.APP_KEY} ', f'"{C.APP_KEY}"'):
+            self.assertFalse(C.is_account_key(value))
+            self.assertEqual(client._auth_key({'key': value}), '')
+        self.assertTrue(C.is_account_key(_KEY))
+        self.assertEqual(client._auth_key({'key': _KEY}), _KEY)
+
     def test_parse_models_list(self) -> None:
         self.assertEqual(
             [m['id'] for m in client._parse_models(
@@ -88,6 +97,41 @@ class MoBookClientTest(unittest.TestCase):
             {'role': 'assistant', 'content': 'hello'},
         ])
         self.assertEqual(prompt, '（系统设定）be brief\n\nhi\n\n（助手先说过的）hello')
+
+    def test_pick_api_key_shapes(self) -> None:
+        """getApiKeyConfigDetail openClawProviders shapes all yield key."""
+        self.assertEqual(client._pick_api_key(
+            {'apiKey': 'dcg-abc', 'baseUrl': 'https://model-gateway.shuwenda.com/v1'}),
+            'dcg-abc')
+        self.assertEqual(client._pick_api_key([{'apiKey': 'dcg-def'}]), 'dcg-def')
+        self.assertEqual(client._pick_api_key(
+            {'deepseek': {'apiKey': 'dcg-nested'}}), 'dcg-nested')
+        self.assertEqual(client._pick_api_key({'apiKey': C.APP_KEY}), '')
+        self.assertEqual(client._pick_api_key(None), '')
+
+    def test_fetch_api_key_tries_web_then_desktop(self) -> None:
+        calls: list[int] = []
+
+        async def fake_call(path, *, tk, uid, data=None, method='POST',
+                            proxy=None, timeout=0, app_id=None, platform=None,
+                            **kw):
+            calls.append(app_id)
+            if app_id == C.APP_ID:
+                return {'openClawProviders': None}
+            return {'openClawProviders': {'apiKey': 'dcg-from-desktop'}}
+
+        with mock.patch.object(client, '_web_call', new=fake_call):
+            key = asyncio.run(client.fetch_api_key('tk', '42', timeout=5))
+        self.assertEqual(key, 'dcg-from-desktop')
+        self.assertEqual(calls, [C.APP_ID, C.DESKTOP_APP_ID])
+
+    def test_fetch_api_key_both_empty_returns_empty(self) -> None:
+        async def fake_null(*a, **kw):
+            return {'openClawProviders': None}
+
+        with mock.patch.object(client, '_web_call', new=fake_null):
+            key = asyncio.run(client.fetch_api_key('tk', '42', timeout=5))
+        self.assertEqual(key, '')
 
     def test_assistant_text_takes_last_non_empty_and_final(self) -> None:
         rows = [
@@ -108,6 +152,46 @@ class MoBookClientTest(unittest.TestCase):
         text, final = client.assistant_text(rows)
         self.assertTrue(final)
         self.assertTrue(client._unavailable(text))
+
+    def test_harness_question_reads_ask_user_chain(self) -> None:
+        """智能体反问用户时正文为空、没有 final：问题只在 thought_chain 里。"""
+        chain = [{
+            'title': 'ask_user_question', 'status': 'start_stream',
+            'type': 'tool-call',
+            'content': json.dumps({
+                'question': '你想让我做什么？',
+                'options': [{'label': '聊一聊'}, {'label': '写点东西'}],
+            }, ensure_ascii=False),
+        }]
+        rows = [
+            {'message_id': 2, 'message_type': 2, 'state': '',
+             'message_content': '{"text": ""}',
+             'thought_chain': json.dumps(chain, ensure_ascii=False)},
+            {'message_id': 1, 'message_type': 1, 'state': '',
+             'message_content': '{"text": "1"}'},
+        ]
+        question = client.harness_question(rows)
+        self.assertIn('你想让我做什么？', question)
+        self.assertIn('聊一聊', question)
+        self.assertIn('写点东西', question)
+
+    def test_harness_question_ignores_plain_reply(self) -> None:
+        """正文已经给出答案时，中间出现的反问不算「在等用户」。"""
+        chain = [{'title': 'ask_user_question', 'status': 'start_stream',
+                  'content': '{"question": "选哪个？"}'}]
+        rows = [{'message_id': 2, 'message_type': 2, 'state': 'final',
+                 'message_content': '{"text": "答案是 2"}',
+                 'thought_chain': json.dumps(chain, ensure_ascii=False)}]
+        self.assertEqual(client.harness_question(rows), '')
+
+    def test_harness_question_ignores_completed_question(self) -> None:
+        """complete 表示用户已在网页上答过，之后会补正文，不再当反问。"""
+        chain = [{'title': 'ask_user_question', 'status': 'complete',
+                  'content': '{"question": "选哪个？"}'}]
+        rows = [{'message_id': 2, 'message_type': 2, 'state': '',
+                 'message_content': '{"text": ""}',
+                 'thought_chain': json.dumps(chain, ensure_ascii=False)}]
+        self.assertEqual(client.harness_question(rows), '')
 
 
 class MoBookCatalogTest(unittest.TestCase):
@@ -183,6 +267,17 @@ class MoBookAdapterTest(unittest.TestCase):
         with self.assertRaises(PlatformError) as ctx:
             self.adapter.import_account({'cookie': '_tk=only-tk'})
         self.assertEqual(ctx.exception.status, 400)
+
+    def test_import_app_key_is_cleared_to_web_session(self) -> None:
+        """导出文件把网页 appKey 写进 apiKey：导入时清空，回落网页会话。"""
+        public = self.adapter.import_account({'apiKey': C.APP_KEY,
+                                              'cookie': _COOKIE})
+        self.assertFalse(public['has_api_key'])
+        self.assertTrue(public['has_console_token'])
+        saved = store.read_account(public['uid'])
+        self.assertEqual(saved['apiKey'], '')
+        self.assertEqual(self.adapter._auth(saved),
+                         {'key': '', 'tk': 'tk-abcdefgh', 'uid': '12345'})
 
     def test_import_same_key_overwrites(self) -> None:
         first = self.adapter.import_account({'apiKey': _KEY})
@@ -278,6 +373,20 @@ class MoBookAdapterTest(unittest.TestCase):
         self.assertEqual(result.payload['choices'][0]['message']['content'],
                          'ok')
 
+    def test_refresh_discovers_api_key_from_cookie(self) -> None:
+        """只有 Cookie 的账号刷新时自动取到 dcg- Key 并存盘。"""
+        self._seed(uid='mb_discover', apiKey='', cookie='_tk=tk-x; _uid=99')
+        with mock.patch.object(client, 'fetch_api_key', new=mock.AsyncMock(
+                return_value='dcg-discovered')), \
+                mock.patch.object(client, 'fetch_models', new=mock.AsyncMock(
+                    return_value=[{'id': 'booksgpt'}])), \
+                mock.patch.object(client, 'fetch_user', new=mock.AsyncMock(
+                    return_value={'name': 'n', 'mobile': 'm'})):
+            asyncio.run(self.adapter.refresh_account('mb_discover'))
+        saved = store.read_account('mb_discover')
+        self.assertEqual(saved['apiKey'], 'dcg-discovered')
+        self.assertEqual(self.adapter._auth(saved)['key'], 'dcg-discovered')
+
     def test_chat_cookie_only_uses_agent_session(self) -> None:
         """没有 API Key 时，适配器仍能对话：走网页智能体会话。"""
         self._seed(uid='mb_2', apiKey='', cookie='_tk=tk-x; _uid=99')
@@ -353,6 +462,45 @@ class MoBookAdapterTest(unittest.TestCase):
             for frame in frames)
         self.assertEqual(content, '你好')
         self.assertEqual(frames[-1]['choices'][0]['finish_reason'], 'stop')
+
+    def test_agent_chat_returns_question_instead_of_hanging(self) -> None:
+        """智能体反问用户时不能挂到超时，也不能回空：把问题当回答下发。
+
+        线上实测：输入「1」→ 模型调用 ask_user_question，正文永远为空、
+        始终没有 state=='final'，旧逻辑要么轮询到 180s 超时，要么 final 空行
+        到了之后报「没有返回内容」。两者对客户端都是空响应。
+        """
+        self._seed(uid='mb_9', apiKey='', cookie='_tk=tk-q; _uid=66')
+        chain = [{'title': 'ask_user_question', 'status': 'start_stream',
+                  'type': 'tool-call',
+                  'content': json.dumps({'question': '你想做什么？',
+                                         'options': [{'label': '聊一聊'}]},
+                                        ensure_ascii=False)}]
+        asked = [{'message_id': 2, 'message_type': 2, 'state': '',
+                  'message_content': '{"text": ""}',
+                  'thought_chain': json.dumps(chain, ensure_ascii=False)}]
+
+        async def fake_call(path, *, tk, uid, data=None, method='POST',
+                            proxy=None, timeout=0):
+            if path == client.C.BOT_LIST_PATH:
+                return []
+            if path == client.C.SESSION_NEW_PATH:
+                return {'session_id': 6}
+            if path == client.C.SESSION_MESSAGES_PATH:
+                return asked
+            return None
+
+        with mock.patch.object(client, '_web_call', new=fake_call), \
+                mock.patch.object(client.C, 'AGENT_POLL_INTERVAL', 0), \
+                mock.patch.object(client.C, 'AGENT_ASK_GRACE', 0):
+            result = asyncio.run(client.agent_chat(
+                {'key': '', 'tk': 'tk-q', 'uid': '66'},
+                {'model': 'booksgpt',
+                 'messages': [{'role': 'user', 'content': '1'}]},
+                timeout=5))
+        content = result['choices'][0]['message']['content']
+        self.assertIn('你想做什么？', content)
+        self.assertIn('聊一聊', content)
 
     def test_models_come_from_model_show(self) -> None:
         self._seed(uid='mb_4', apiKey='', cookie='_tk=tk-z; _uid=55')

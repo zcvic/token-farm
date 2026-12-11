@@ -65,15 +65,21 @@ class MoBookAdapter(GatewayAdapter):
 
     # ── 凭据 ──────────────────────────────────────────────
     def _auth(self, account: dict) -> dict:
-        """客户端认的凭据：`key` 走模型网关，`tk`/`uid` 走网页接口与会话。"""
+        """客户端认的凭据：`key` 走模型网关，`tk`/`uid` 走网页接口与会话。
+
+        网页公共 appKey 被误存进 apiKey 时不当成账号 Key（否则走网关必 401），
+        鉴权形状里把 key 置空，让 client 回落到网页会话。
+        """
         tk, uid = self._tk_uid(account)
-        return {'key': str(account.get('apiKey') or '').strip(),
+        raw_key = str(account.get('apiKey') or '').strip()
+        return {'key': raw_key if C.is_account_key(raw_key) else '',
                 'tk': tk, 'uid': uid}
 
     def _credential(self, account: dict) -> str:
-        """「能不能对话」的判据：API Key 与网页 Cookie 都算。"""
-        return (str(account.get('apiKey') or '').strip()
-                or self._tk_uid(account)[0])
+        """「能不能对话」的判据：有效 API Key 与网页 Cookie 都算。"""
+        raw_key = str(account.get('apiKey') or '').strip()
+        return (raw_key if C.is_account_key(raw_key) else '') \
+            or self._tk_uid(account)[0]
 
     @staticmethod
     def _cookie_of(account: dict) -> str:
@@ -142,6 +148,11 @@ class MoBookAdapter(GatewayAdapter):
             else payload
         api_key = store.normalize_key(
             _pick(raw, 'apiKey', 'api_key', 'key', 'secret'))
+        # 网页前端公共常量不是账号 Key：拒绝它单独作为凭据，避免存进去后
+        # 对话误走模型网关 401。导出文件里带着它是历史脏数据，导入时清成空，
+        # 让账号回落到可用的网页会话。
+        if api_key and not C.is_account_key(api_key):
+            api_key = ''
         cookie = store.normalize_cookie(
             _pick(raw, 'cookie', 'tk', 'token', 'session', 'console_token'))
         if not api_key and not cookie:
@@ -193,16 +204,30 @@ class MoBookAdapter(GatewayAdapter):
                               force: bool = False) -> dict:
         account = self._require(account_id)
         uid = str(account.get('uid') or '')
-        # 这里必须只认 API Key：`_credential` 现在把 Cookie 也算作可对话凭据，
-        # 拿 `_tk` 当 Key 去调模型网关会得到一个假的 401。
-        api_key = str(account.get('apiKey') or '').strip()
+        raw_key = str(account.get('apiKey') or '').strip()
+        # 只认真正的账号 Key：网页 appKey 公共常量与 `_tk` 都不能拿去调模型
+        # 网关（会得到假的 401）。`_credential` 把 Cookie 算作可对话凭据，但
+        # 网关探活只看 Key。
+        api_key = raw_key if C.is_account_key(raw_key) else ''
         tk, u = self._tk_uid(account)
         if not api_key and not tk:
             raise PlatformError('MoBook 账号缺少 API Key / 网页 Cookie',
                                 status=401, code='login_expired')
         timeout = runtime_settings.credits_timeout(self.name)
         patch: dict[str, Any] = {'refreshedAt': store.iso_from_epoch(time.time())}
+        # 只有网页 Cookie 的账号：借它去取账号级 API Key（网页作用域 40 +
+        # 桌面作用域 200）。取到就落盘，后续对话改用模型网关（真流式 /
+        # token 用量 / 图片）；取不到就留空，回落网页会话，不算登录失效。
         key_invalid = False
+        if not api_key and tk:
+            try:
+                discovered = await client.fetch_api_key(
+                    tk, u, proxy=self._proxy_for(account), timeout=timeout)
+            except Exception:  # noqa: BLE001 —— 取不到 Key 不该让探活失败
+                discovered = ''
+            if C.is_account_key(discovered):
+                api_key = discovered
+                patch['apiKey'] = discovered
         if api_key:
             try:
                 await client.fetch_models({'key': api_key},
@@ -369,7 +394,7 @@ class MoBookAdapter(GatewayAdapter):
                                      'remaining': snap['remain']}
         if out['session_usage'] is None:
             api_key = str(account.get('apiKey') or '').strip()
-            if api_key:
+            if C.is_account_key(api_key):
                 out['entitlement'] = {
                     'quota_known': False,
                     'api_key': store.mask(api_key),

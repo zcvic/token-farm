@@ -32,8 +32,8 @@ from . import constants as C
 
 __all__ = ['sign_of', 'chat', 'open_chat', 'fetch_models', 'fetch_balance',
            'checkin_activity', 'claim_checkin', 'fetch_user', 'fetch_model_show',
-           'fetch_bots', 'ensure_bot', 'assistant_text', 'prompt_from_messages',
-           'agent_chat']
+           'fetch_bots', 'fetch_api_key', 'ensure_bot', 'assistant_text',
+           'harness_question', 'prompt_from_messages', 'agent_chat']
 
 
 # ── 签名 ────────────────────────────────────────────────────
@@ -59,7 +59,9 @@ def sign_of(data: dict, timestamp: int, path: str, *,
 
 # ── 凭据 ────────────────────────────────────────────────────
 def _auth_key(auth: object) -> str:
-    return str((auth or {}).get('key') or '').strip()
+    """账号级 API Key；网页 appKey 公共常量不算（避免误走模型网关 401）。"""
+    key = str((auth or {}).get('key') or '').strip()  # type: ignore[union-attr]
+    return key if C.is_account_key(key) else ''
 
 
 def _tk_uid(auth: object) -> tuple[str, str]:
@@ -140,12 +142,15 @@ def _web_error(payload: object, status: int, text: str) -> PlatformError:
 
 async def _web_call(path: str, *, tk: str, uid: str, data: dict | None = None,
                     method: str = 'POST', proxy: str | None = None,
-                    timeout: float = C.WEB_TIMEOUT) -> object:
+                    timeout: float = C.WEB_TIMEOUT,
+                    app_id: int | None = None,
+                    platform: str | None = None) -> object:
     tk = str(tk or '').strip()
     if not tk:
         raise PlatformError('缺少墨宝 Cookie（_tk）', status=401,
                             code='login_expired')
-    meta = {'_orgId': C.ORG_ID, '_domainId': C.DOMAIN_ID, '_appId': C.APP_ID,
+    scope_app = C.APP_ID if app_id is None else int(app_id)
+    meta = {'_orgId': C.ORG_ID, '_domainId': C.DOMAIN_ID, '_appId': scope_app,
             '_userId': int(uid) if str(uid or '').isdigit() else 0}
     body = {**meta, **(data or {})}
     timestamp = int(time.time() * 1000)
@@ -162,7 +167,7 @@ async def _web_call(path: str, *, tk: str, uid: str, data: dict | None = None,
         'timestamp': str(timestamp),
         'version': C.VERSION,
         'locale': 'zh-CN',
-        'platform': 'web',
+        'platform': platform or 'web',
         'source_system': 'dcg-agent-web',
         'app_version': C.VERSION,
         'user_id': str(meta['_userId']),
@@ -335,6 +340,68 @@ async def fetch_bots(tk: str, uid: str, *, proxy: str | None = None,
     return _bot_rows(data)
 
 
+def _pick_api_key(providers: object) -> str:
+    """从 getApiKeyConfigDetail 的 openClawProviders 里挖出账号 Key。
+
+    实测/客户端确认的形状：
+
+       · 单个 provider 对象：`{apiKey, baseUrl, api, models, …}`（桌面端
+         `llmConfig.openClawProviders` 就是这样，见 D:\\Program Files\\mobook
+         v0.5.11 主进程 ZF 校验函数）；
+       · provider 列表：`[{apiKey, …}, …]`；
+       · 内层再包一层 key：`providers.deepseek.apiKey`。
+
+    只接受真正的账号 Key：网页 appKey / appSecret 公共常量不是账号凭据，
+    拿去模型网关只会 401（`dcg-…` 才是账号级 Key）。
+    """
+    candidates: list[object] = []
+    if isinstance(providers, dict):
+        candidates.append(providers)
+        for value in providers.values():
+            if isinstance(value, dict):
+                candidates.append(value)
+    elif isinstance(providers, list):
+        candidates.extend(providers)
+    for row in candidates:
+        if not isinstance(row, dict):
+            continue
+        for field in ('apiKey', 'api_key', 'key', 'token'):
+            value = row.get(field)
+            if not isinstance(value, str):
+                continue
+            text = value.strip()
+            if C.is_account_key(text):
+                return text
+    return ''
+
+
+async def fetch_api_key(tk: str, uid: str, *, proxy: str | None = None,
+                        timeout: float = C.WEB_TIMEOUT) -> str:
+    """用网页 Cookie 尝试取账号级 API Key（优先网页作用域、再桌面作用域）。
+
+    网页作用域（_appId 40）常返回 `openClawProviders: null`，桌面作用域
+    （_appId 200 / platform:desktop）才有 Key；两者都可能没有——这时返回空串，
+    账号回落网页会话，不报错（不是登录失效）。不伪造 / 新建设备去骗 Key。
+    """
+    if not tk:
+        return ''
+    for app_id, platform in ((C.APP_ID, 'web'),
+                             (C.DESKTOP_APP_ID, 'desktop')):
+        try:
+            data = await _web_call(
+                C.API_KEY_CONFIG_PATH, tk=tk, uid=uid,
+                proxy=proxy, timeout=timeout,
+                app_id=app_id, platform=platform)
+        except PlatformError:
+            continue
+        if not isinstance(data, dict):
+            continue
+        key = _pick_api_key(data.get('openClawProviders'))
+        if key:
+            return key
+    return ''
+
+
 async def ensure_bot(tk: str, uid: str, *, proxy: str | None = None,
                      timeout: float = C.WEB_TIMEOUT) -> dict | None:
     key = (str(uid or ''), str(tk or ''))
@@ -415,6 +482,84 @@ def assistant_text(rows: object) -> tuple[str, bool]:
         if str(row.get('state') or '') == 'final':
             final = True
     return text, final
+
+
+# 网页智能体是 AI_CLAW 的「会做事的助手」：遇到含糊的请求，它不会直接作答，
+# 而是调用 harness 内置工具 `ask_user_question` 反问用户（选项 / 澄清）。
+# 这类调用只出现在 `thought_chain` 里，`message_content.text` 始终为空，也**不会**
+# 再补一条正文或 `state=='final'`——会话就停在那里等用户在网页上点选项。
+# 对纯 API 客户端来说，这等同于「一直转圈 / 空响应」：既拿不到正文，也等不到
+# 收尾。参考实现同样只读 text + final，因此也会挂住（线上实测：输入「1」必现）。
+_QUESTION_TOOLS = ('ask_user_question', 'ask_human_question')
+_QUESTION_OPEN_STATES = ('start_stream', 'streaming', 'pending', '')
+
+
+def _chain_of(row: dict) -> list[dict]:
+    chain = row.get('thought_chain')
+    if isinstance(chain, str):
+        try:
+            chain = json.loads(chain) if chain.strip() else []
+        except ValueError:
+            chain = []
+    return [item for item in chain if isinstance(item, dict)] \
+        if isinstance(chain, list) else []
+
+
+def harness_question(rows: object) -> str:
+    """把智能体的「反问用户」还原成一段可读文本；没有反问返回空串。
+
+    判据刻意收窄，避免把正常回答误判成反问：
+
+      · 只认 `thought_chain` 里 `title` 为 `ask_user_question` 的工具调用；
+      · 正文（`message_content.text`）必须仍为空——模型真给了正文时，反问只是
+        中间步骤，正文才是要下发的答案；
+      · 优先取 `start_stream`（问题已成型、还在等用户）的行；`complete` 表示
+        用户已在网页上答过，这时正文会补上，不再还原成反问。
+
+    返回的是给客户端看的提问文本（`question` + 选项），调用方据此结束本轮。
+    """
+    best = ''
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict) or int(row.get('message_type') or 0) != 2:
+            continue
+        content = row.get('message_content')
+        if isinstance(content, str):
+            try:
+                content = json.loads(content)
+            except ValueError:
+                content = None
+        piece = str((content or {}).get('text') or '') \
+            if isinstance(content, dict) else ''
+        if piece.strip():
+            continue
+        for item in _chain_of(row):
+            if str(item.get('title') or '') not in _QUESTION_TOOLS:
+                continue
+            if str(item.get('status') or '') not in _QUESTION_OPEN_STATES:
+                continue
+            payload = item.get('content')
+            if isinstance(payload, str):
+                try:
+                    payload = json.loads(payload) if payload.strip() else {}
+                except ValueError:
+                    payload = {'question': payload}
+            if not isinstance(payload, dict):
+                continue
+            question = str(payload.get('question')
+                           or payload.get('description') or '').strip()
+            labels: list[str] = []
+            for option in payload.get('options') or []:
+                if isinstance(option, dict):
+                    label = str(option.get('label') or '').strip()
+                    if label:
+                        labels.append(label)
+            if not question and not labels:
+                continue
+            if labels:
+                question = (question + '\n' if question else '') \
+                    + '可选项：' + ' / '.join(labels)
+            best = question
+    return best
 
 
 def _unavailable(text: str) -> bool:
@@ -508,6 +653,7 @@ async def _poll_deltas(ctx: dict, *, proxy: str | None,
     emitted = ''
     started = time.monotonic()
     final_at = 0.0
+    asked_at = 0.0
     bot = ctx.get('bot') or {}
     try:
         while True:
@@ -532,15 +678,27 @@ async def _poll_deltas(ctx: dict, *, proxy: str | None,
                 if len(text) > common:
                     yield text[common:]
                 emitted = text
+            # final 行先到、正文还没落库时再等一会儿，避免把空回答当成结果。
             if final and not final_at:
                 final_at = time.monotonic()
-            # final 行先到、正文还没落库时再等一会儿，避免把空回答当成结果。
             if final_at and (emitted
                              or time.monotonic() - final_at > C.AGENT_FINAL_GRACE):
                 if not emitted:
                     raise PlatformError('墨宝这次没有返回内容', status=502,
                                         code='empty_upstream')
                 return
+            # 智能体反问用户（ask_user_question）时通常不给正文，也不收尾：
+            # 把问题当成本轮回答下发并结束，否则客户端只会一直等或拿到空回复。
+            # 正文先到又接着反问（少见）时，等一个 grace 再连正文一起收尾。
+            question = harness_question(rows)
+            if question:
+                if not asked_at:
+                    asked_at = time.monotonic()
+                if time.monotonic() - asked_at >= C.AGENT_ASK_GRACE:
+                    yield question
+                    return
+            else:
+                asked_at = 0.0
     finally:
         await _delete_session(ctx, proxy=proxy)
 
