@@ -26,8 +26,8 @@
       "ref": "docs/reference/workbuddy-panel-ref.txt",
       "repo": "https://github.com/misakano7545/workbuddy2api-panel",
       "branch": "main",
-      "anchor": "9f2939a7d30a0aa9ae26419c2de8fe4b1ec6763c",
-      "checked": "72685464bfa2b0de7cd24a6ec59cd05e480a23e4",
+      "anchor": "eab03247fae79ccf84010a08f67ad89e3c1c85c2",
+      "checked": "0d040ef7435293ae57ef4534bb7cc40afecaf1aa",
       "adapter": "upstream",
       "tests": [
         "server/tests/test_docs_packaging.py"
@@ -124,7 +124,7 @@
       "repo": "https://github.com/Kilo-Org/kilocode",
       "branch": "main",
       "anchor": "bfdec5496922452222223c01b4cc6c89305b0279",
-      "checked": "ab82cc1e44dedcca6280cf30f57e539e9ffa266b",
+      "checked": "b6b344e9bd8c1f22f335d7960495a5188b6f6426",
       "adapter": "server/platforms/kilo",
       "tests": [
         "server/tests/test_platform_kilo_adapter.py"
@@ -243,8 +243,8 @@
       "ref": "docs/reference/raccoon-ref.txt",
       "repo": "https://github.com/RobbsLuo/Coding2API",
       "branch": "main",
-      "anchor": "de712f4f8d8cda725e24956142439dab572f6ad6",
-      "checked": "7c9d636a4138d8e39cafe9c1c4bd53b9a36be5a8",
+      "anchor": "a643cdbffd20d76bebf6a8a85a07d9aab746b4df",
+      "checked": "edce0fdf4bec8a3493c5c0b75ee6c0ee71f60c0b",
       "adapter": "server/platforms/raccoon",
       "tests": [
         "server/tests/test_platform_raccoon_adapter.py"
@@ -385,7 +385,7 @@
       "repo": "https://github.com/magpie-community/plugins",
       "branch": "main",
       "anchor": "a6bdd38200650db48e203a04e07c5c2e7f8ccef1",
-      "checked": "158652b3488ee86154e6994f607928ec57dd80f0",
+      "checked": "5501d65d8df05972c23a888e58a252f84b3b0463",
       "adapter": "server/platforms/discovery",
       "tests": [
         "server/tests/test_platform_discovery_adapter.py"

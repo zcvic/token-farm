@@ -75,3 +75,13 @@
   uid 派生（先按已有 Key，再按已有 Token 命中同一账号）。
 - `server/tests/test_platform_discovery_adapter.py`：控制台接口全部用
   `httpx.MockTransport` 打桩，测试禁网。
+
+未同步评估（2026-12-11，checked 5501d65d8d）
+------------------------------------------------
+
+- `7e224b7bff`：参考 CLI 在安装多个浏览器时让用户选择用哪个打开登录页
+  （`metadata.browser` 随凭证保存，续期沿用同一个浏览器；不同浏览器的
+  macOS Keychain 项互不相通）。本仓库的端砚 / Discovery 走 API Key 与手工
+  复制控制台 Token，没有「起浏览器登录」这一步，选择器与浏览器路径探测
+  不适用。
+

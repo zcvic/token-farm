@@ -124,3 +124,11 @@
 #     OTLP 导出等）的权限模型，176 个文件以 Core 客户端为主。本仓只用 device-auth
 #     换来的 API key 直连 `api.kilo.ai` / `ai-gateway`，不实现组织策略、受管账户或
 #     遥测上报，无落点。
+
+# 未同步评估（2026-12-11，checked b6b344e9bd）
+#   · `b6b344e9bd` fix(account): surface UTS OAuth error_description on
+#     access_denied：官方 CLI / SDK 的受管账户 UTS 登录拒绝文案透传（含 OpenAPI /
+#     JS SDK 再生成），路径在 packages/opencode/**，不在本仓 watch 的
+#     packages/kilo-gateway/** 内。本仓只用 device-auth 换来的 API key 直连
+#     `api.kilo.ai` / `ai-gateway`，不实现 UTS 受管账户登录，无落点。
+
