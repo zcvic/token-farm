@@ -19,6 +19,7 @@ import os
 import tempfile
 import time
 import unittest
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -93,6 +94,23 @@ class RaccoonStoreTest(unittest.TestCase):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     store.safe_id(bad)
+
+    def test_derived_device_id_is_stable_uuid_v4(self) -> None:
+        """兜底设备号必须是 UUID v4 形状（官方 clientDeviceId 的形状）。
+
+        历史 `rc-<hex>` 既非 UUID 也不像官方客户端，是 200109 的强指纹差。
+        """
+        first = store.device_id_for({'uid': 'rc_1'})
+        second = store.device_id_for({'uid': 'rc_1'})
+        self.assertEqual(first, second, '同一账号设备号必须稳定')
+        parsed = uuid.UUID(first)
+        self.assertEqual(parsed.version, 4)
+        self.assertEqual(str(parsed), first)
+        # 不同账号不同号。
+        self.assertNotEqual(first, store.device_id_for({'uid': 'rc_2'}))
+        # 从客户端导入的真实设备号优先，原样返回。
+        real = 'df126613-8837-475a-a11e-a66125970f03'
+        self.assertEqual(store.device_id_for({'deviceId': real}), real)
 
 
 class RaccoonCatalogTest(unittest.TestCase):
@@ -482,8 +500,14 @@ class RaccoonProtocolTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 'daily_claim_captcha_required')
         self.assertEqual(calls, [])
 
-    def test_chat_carries_bound_device_headers(self) -> None:
-        """模型调用必须声明设备：缺了就是「未绑定设备的陌生会话」，判风控。"""
+    def test_chat_uses_official_box_agent_headers(self) -> None:
+        """对话头必须对齐官方 box-agent 运行时，≠ 渲染器签到接口头族。
+
+        官方 `box-agent-acp.exe` 用 OpenAI SDK 发对话，头由 ClientInfo 生成：
+        `x-client-*` 是 desktop-windows-x64 / official / OS 版本，且**不带**
+        device-id、X-Raccoon-Language、Accept-Language。把这些签到头混进对话
+        正是 200109「非官方客户端」的指纹差。
+        """
         seen: list[dict] = []
 
         async def fake_request(method, url, **kwargs):
@@ -498,10 +522,22 @@ class RaccoonProtocolTest(unittest.TestCase):
                 {'uid': 'rc_1', 'deviceId': 'dev-chat'}, 'tok',
                 {'messages': []}, base=C.LLM_V2))
         headers = seen[0]
-        self.assertEqual(headers['X-Client-Device-ID'], 'dev-chat')
-        self.assertEqual(headers['X-Client-Platform'], C.CLIENT_PLATFORM)
-        self.assertEqual(headers['X-Client-Version'], C.CLIENT_VERSION)
-        self.assertEqual(headers['Accept-Language'], 'zh-CN,zh;q=0.9')
+        self.assertEqual(headers['x-client-name'], C.CLIENT_NAME)
+        self.assertEqual(headers['x-client-platform'],
+                         C.CLIENT_RUNTIME_PLATFORM)
+        self.assertEqual(headers['x-client-version'], C.CLIENT_VERSION)
+        self.assertEqual(headers['x-client-channel'], C.CLIENT_CHANNEL)
+        self.assertIn('x-client-os-version', headers)
+        self.assertEqual(headers['User-Agent'],
+                         f'AsyncOpenAI/Python {C.OPENAI_SDK_VERSION}')
+        self.assertEqual(headers['X-Stainless-Lang'], 'python')
+        self.assertEqual(headers['X-Stainless-OS'], client._stainless_os())
+        self.assertEqual(headers['Authorization'], 'Bearer tok')
+        # 这些是渲染器签到接口的头，绝不能出现在对话里。
+        self.assertNotIn('X-Client-Device-ID', headers)
+        self.assertNotIn('x-client-device-id', headers)
+        self.assertNotIn('X-Raccoon-Language', headers)
+        self.assertNotIn('Accept-Language', headers)
 
     def test_claim_daily_grant_falls_back_to_setting_info(self) -> None:
         urls: list[str] = []

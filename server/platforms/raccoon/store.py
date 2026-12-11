@@ -23,6 +23,7 @@ import os
 import re
 import tempfile
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -149,12 +150,13 @@ def derive_uid(access: object = '', refresh: object = '',
 
 
 def device_id_for(account: dict) -> str:
-    """稳定派生客户端设备号（≤64 字符）。
+    """稳定派生客户端设备号（官方形状：UUID v4）。
 
     上游部分桌面接口会校验 `X-Client-Device-ID`。同一账号必须稳定，否则每次
     请求都像一台新设备，容易触发设备风控。从本机客户端导入时优先用客户端
-    自己的 `clientDeviceId`（`desktop-device-identity.json`），其它情况按账号
-    稳定派生。
+    自己的 `clientDeviceId`（`desktop-device-identity.json`，实测就是 UUID v4），
+    其它情况按账号稳定派生一个 **UUID v4 形状**的号：历史用 `rc-<hex>`，
+    既非 UUID 也不像官方客户端，是「非官方客户端」的强指纹差。
     """
     stored = str(account.get('deviceId') or account.get('device_id')
                  or '').strip()
@@ -164,7 +166,13 @@ def device_id_for(account: dict) -> str:
             return cleaned
     seed = str(account.get('uid') or account.get('token')
                or account.get('refreshToken') or 'raccoon')
-    return 'rc-' + hashlib.sha256(seed.encode('utf-8')).hexdigest()[:48]
+    # 用 SHA-256 的前 16 字节构造 UUID v4：低 16 位固定为
+    # `0100`(version 4) + `10xx`(variant RFC 4122)，既稳定又与官方同形状。
+    digest = hashlib.sha256(seed.encode('utf-8')).digest()[:16]
+    value = bytearray(digest)
+    value[6] = (value[6] & 0x0F) | 0x40
+    value[8] = (value[8] & 0x3F) | 0x80
+    return str(uuid.UUID(bytes=bytes(value)))
 
 
 def mask_token(value: object) -> str:

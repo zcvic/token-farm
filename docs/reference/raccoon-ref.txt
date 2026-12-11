@@ -25,15 +25,37 @@
 #   · 安装版桌面客户端（1.2.x / 1.3.x）`auth.json` 里的 access token 实测 **30 天** 且
 #     **没有 refresh token**：按「仅 access」账号使用，到期后重新导入。
 #   · 常用头：Content-Type、Accept、User-Agent（Chrome 131 Windows）、X-Org-Code
-#     （个人版空串）、X-Raccoon-Language: zh。桌面端接口（每日积分触发）另要
-#     X-Client-Platform / X-Client-Version / X-Client-Device-ID。
-#     **聊天也带设备头族**：设备绑定成功后上游按设备认会话，聊天不声明自己属于
-#     那台设备，就成了「已绑定设备 + 一个不带设备标识的陌生会话在调模型」——正是
-#     200108 / 200109 要抓的形态。聊天改用与桌面领取接口同一套 `X-Client-*`
-#     （`desktop-windows` / `v1.3.0` / `device_id_for(account)`）并补
-#     `Accept-Language`；本仓 UA 是 Chrome/131，正好是 Electron 桌面端的真实形状，
-#     不与平台头冲突。
-#     → constants、client._headers(desktop=True) / _chat_headers
+#     （个人版空串）、X-Raccoon-Language: zh。**渲染器接口**（每日积分触发 /
+#     显式领取 / 目录 / 积分）另要 X-Client-Platform / X-Client-Version /
+#     X-Client-Device-ID。
+#     → constants、client._headers(desktop=True)
+#   · **对话请求头族完全不同（200109 的真正根因）**：官方**对话不是渲染器直接
+#     发**，而是本地 Python 运行时 `box-agent-acp.exe` 走 OpenAI SDK 2.8.0 发出
+#     （反编译自安装版 `box-agent-runtime` PYZ：openai_client 用 AsyncOpenAI，
+#     api_base=`https://xiaohuanxiong.com/api/web/llm/v2`，api_key 来自
+#     `~/.office-raccoon/agent/config/auth.json` 的 access_token）。头由
+#     `ClientInfo.headers_for_url(api_base)` 生成（仅在 xiaohuanxiong.com 附加）：
+#       - x-client-name       = host_client_info.name = package.json `name`
+#                              = `@raccoon/office-desktop`（渲染器
+#                              buildBoxAgentClientInfo 实测；`raccoon-work` 是
+#                              package.json 的 `clientName`，不是这里的值）；
+#       - x-client-platform   = normalizeDesktopPlatform(win32,x64)
+#                              = `desktop-windows-x64`（注意≠渲染器的
+#                              `desktop-windows`）；
+#       - x-client-version    = 归一化 `v1.3.0`（正则
+#                              `v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)`，
+#                              不匹配则省略）；
+#       - x-client-os-version = os.release()/platform.version()，本机 `10.0.19045`；
+#       - x-client-channel    = 固定 `official`。
+#     外加 SDK 默认头 `User-Agent: AsyncOpenAI/Python 2.8.0`、`X-Stainless-*`
+#     与 `X-Org-Code`（box-agent `request_auth_headers` 在 hosted 模式补）。
+#     **官方对话头没有 x-client-device-id、没有 X-Raccoon-Language、没有
+#     Accept-Language**：`host_client_info` 里根本没有 device_id 字段。把签到
+#     接口的 X-Client-Device-ID（尤其历史非 UUID 的 `rc-<hex>` 派生值）套到
+#     对话上，正是 200109「非官方客户端」的强指纹差 → 见 client._chat_headers、
+#     store.device_id_for 的 UUID-v4 形状兜底。
+#     → constants.CLIENT_NAME/CLIENT_RUNTIME_PLATFORM/CLIENT_CHANNEL、
+#       client._chat_headers、dev/raccoon_capture.py
 #   · 鉴权失败：401 {"code":200003,"message":"authorization_verify_error"}；
 #     refresh 旧 token 重放：400 {"code":200822,"message":"refresh_conflict"}；
 #     授权码失效：业务码 200035。

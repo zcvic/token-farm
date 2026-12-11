@@ -25,6 +25,8 @@
 """
 from __future__ import annotations
 
+import platform
+
 # ── 上游 ────────────────────────────────────────────────────
 ORIGIN = 'https://xiaohuanxiong.com'
 LLM_V2 = f'{ORIGIN}/api/web/llm/v2'
@@ -73,8 +75,8 @@ USER_AGENT = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
               'AppleWebKit/537.36 (KHTML, like Gecko) '
               'Chrome/131.0.0.0 Safari/537.36')
 
-# 桌面端接口（每日积分触发 / 显式领取等）会校验客户端头。安装版 1.3.0 的
-# 领取接口按 UA 归一出 `desktop-windows`，版本号直接透传 `v1.3.0`；
+# 桌面端「渲染器」接口（每日积分触发 / 显式领取等）会校验客户端头。安装版
+# 1.3.0 的领取接口按 UA 归一出 `desktop-windows`，版本号直接透传 `v1.3.0`；
 # `X-Client-Device-ID` 优先用客户端自己的 `clientDeviceId`
 # （见 desktop.read_device_id）。版本号只是声明，上游不按它做严格校验。
 CLIENT_PLATFORM = 'desktop-windows'
@@ -82,6 +84,40 @@ CLIENT_VERSION = 'v1.3.0'
 # 日志 / host_client_info 里的完整平台标识，仅作记录。
 CLIENT_HOST_PLATFORM = 'desktop-windows-x64'
 RACCOON_LANGUAGE = 'zh'
+
+# ── 对话请求头族（官方 box-agent 运行时，≠ 渲染器接口头族）────────
+# 官方**对话**不是渲染器直接发，而是本地 Python 运行时 `box-agent-acp.exe`
+# 走 OpenAI SDK 发出，头由 `ClientInfo.headers_for_url` 生成（反编译自安装版
+# `box-agent-runtime` 的 PYZ + 渲染器 `build/electron/main/agent/boxAgentManager.js`）：
+#   · x-client-name       = host_client_info.name = package.json 的 `name`
+#   · x-client-platform   = normalizeDesktopPlatform(win32,x64) = desktop-windows-x64
+#   · x-client-version    = 归一化版本（`v` 前缀，正则校验 major.minor.patch）
+#   · x-client-os-version = os.release() / platform.version()
+#   · x-client-channel    = 固定 `official`
+# 关键差异：对话头**不带** x-client-device-id（host_client_info 里根本没有
+# device_id 字段），也不带 X-Raccoon-Language（那是网页/渲染器头）。把签到接口
+# 的 X-Client-* 连同 `rc-<hex>` 设备号套到对话上，正是 200109「非官方客户端」
+# 的指纹差。详见 docs/reference/raccoon-ref.txt。
+CLIENT_NAME = '@raccoon/office-desktop'
+CLIENT_RUNTIME_PLATFORM = 'desktop-windows-x64'
+CLIENT_CHANNEL = 'official'
+
+# 官方运行时用 OpenAI Python SDK 2.8.0 发对话（PYZ 里 `openai._version` 实测），
+# 它会自动带一组 User-Agent + X-Stainless-* 指纹。本机 host_client_info 实测
+# `os_version=10.0.19045`（= platform.version() / os.release()）。
+OPENAI_SDK_VERSION = '2.8.0'
+# 官方 box-agent 运行时是 CPython 3.12（CArchive 里 python312.dll），但补丁号
+# 被 PyInstaller 压缩、静态取不到；X-Stainless-Runtime-Version 是跟随运行时的
+# 可变值，用本机 Python 版本即可（同 3.x 系列形状）。
+RUNTIME_PYTHON_VERSION = platform.python_version()
+# 动态取值见 client._stainless_os / _stainless_arch；这两个是 Windows x64 的常用映射。
+STAINLESS_OS_BY_PLATFORM = {
+    'win32': 'Windows', 'darwin': 'MacOS', 'linux': 'Linux',
+}
+STAINLESS_ARCH_BY_MACHINE = {
+    'AMD64': 'x64', 'x86_64': 'x64', 'arm64': 'arm64', 'aarch64': 'arm64',
+    'x86': 'x86', 'i386': 'x86', 'i686': 'x86',
+}
 
 # ── 令牌寿命（上游不给到期时间时兜底）──────────────────────
 ACCESS_TTL_SECONDS = 3 * 60 * 60

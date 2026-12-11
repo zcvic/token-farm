@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import json
 import os
+import platform
+import re
 import time
 import uuid
 from datetime import date, datetime, timedelta, timezone
@@ -48,10 +50,12 @@ _BEIJING = timezone(timedelta(hours=8))
 # 调试抓包（可选）：设置 `WB_RACCOON_DUMP_DIR` 后，把上游**请求 / 响应**落到
 # 该目录，便于和桌面客户端对照签到与积分口径。默认关闭。
 #
-# 只写「方法、URL、请求体、状态码、响应体」；**不写任何请求头或凭据**
-# （Authorization / Bearer token / cookie 一律不落盘），避免把账号分享出去时
-# 连 token 一起泄露。与 `codearts/client.py` 的 `WB_CODEARTS_DUMP_DIR` 同款开关。
+# 请求落盘分两份：`request-*.json` 只写「方法、URL、请求体」；另有
+# `headers-*.json` 写**脱敏后的请求头**（Authorization 抹掉），用于和官方
+# 抓包逐头 diff 指纹。`codearts/client.py` 同款开关。任何凭据都不落盘。
 DUMP_MAX_BYTES = 4 * 1024 * 1024
+# 与 dev/raccoon_capture.py 对齐：这些头值属于凭据，脱敏后再落盘。
+DUMP_SECRET_HEADERS = frozenset({'authorization', 'cookie', 'set-cookie'})
 
 
 def _dump_dir() -> str:
@@ -95,8 +99,16 @@ def _dump_text(kind: str, text: str, suffix: str = 'txt') -> None:
         pass
 
 
-def _dump_request(method: str, url: str, body: object) -> None:
+def _dump_request(method: str, url: str, body: object,
+                  headers: dict[str, str] | None = None) -> None:
     _dump_json('request', {'method': method, 'url': url, 'body': body})
+    if headers:
+        safe = {
+            str(k): ('<redacted>' if str(k).lower() in DUMP_SECRET_HEADERS
+                     else str(v))
+            for k, v in headers.items()
+        }
+        _dump_json('headers', {'method': method, 'url': url, 'headers': safe})
 
 
 def _dump_response(status: int, text: str) -> None:
@@ -119,16 +131,15 @@ def _selected_proxy(proxy: str | None) -> str:
 
 def _headers(account: dict, token: str, *, desktop: bool = False,
              accept: str = 'application/json') -> dict[str, str]:
-    """官方网页 / 桌面客户端共用的一套头。
+    """**渲染器接口**共用的头（目录 / 积分 / 签到 / user_info），不是对话头。
 
-    只补必要的几项：`Authorization`、浏览器 UA、`X-Org-Code`（个人版空串）与
-    `X-Raccoon-Language`。`desktop=True` 再补 `X-Client-*`：桌面端接口与
-    **模型调用**都要带，且必须和绑定设备时用的是同一个设备号。
+    注意：官方**对话**走的是另一套头（见 `_chat_headers`），不要把两者混为
+    一套。这里给的是渲染器（Electron 主进程 / 网页）调后端接口的形状：
+    `Authorization`、浏览器 UA、`X-Org-Code`（个人版空串）与
+    `X-Raccoon-Language`；`desktop=True` 再补 `X-Client-*`：桌面端接口
+    （每日积分领取）要带，设备号优先用客户端自己的 `clientDeviceId`。
 
-    聊天早期以为「多带客户端指纹只会增加风控面」，实测是反的：设备绑定成功
-    后上游按设备认会话，聊天却不声明自己属于那台设备，就成了「已绑定设备 +
-    一个不带设备标识的陌生会话在调模型」——正是 200108 / 200109 要抓的形态。
-    （Coding2API `dbb3b728e7`，2026-11-30 实测；dsh-raccoon-connect 0.2.6 同结论）
+    设备号必须与绑定 / 心跳一致，否则上游当「另一台设备」，绑定失效即风控。
     """
     out = {
         'Authorization': f'Bearer {token}',
@@ -265,7 +276,7 @@ async def _request(method: str, url: str, *, token: str = '',
                    stream: bool = False) -> httpx.Response:
     dump = bool(_dump_dir())
     if dump:
-        _dump_request(method, url, body)
+        _dump_request(method, url, body, headers)
     if stream:
         async with config.http_client(
                 httpx.Timeout(timeout, connect=10),
@@ -657,13 +668,72 @@ def chat_body(body: dict) -> dict:
     return payload
 
 
-def _chat_headers(account: dict, token: str, stream: bool) -> dict[str, str]:
-    """模型调用头：带设备头族（与桌面端领取接口同一套值）。
+def _host_os_version() -> str:
+    """官方 `buildBoxAgentClientInfo` 的 os_version：Electron `getSystemVersion()`，
+    无该 API 时退 `os.release()`；Python 侧等价 `platform.version()`。"""
+    try:
+        return str(platform.version() or '').strip()[:256]
+    except Exception:  # noqa: BLE001 —— 极简环境不该因取系统版本失败而断对话
+        return ''
 
-    设备号必须与绑定 / 心跳一致，否则上游当「另一台设备」，绑定失效即风控。
+
+def _stainless_os() -> str:
+    """OpenAI SDK 的 `X-Stainless-OS`（`get_platform()` 的映射）。"""
+    raw = platform.system().lower()
+    return C.STAINLESS_OS_BY_PLATFORM.get(raw, 'UnknownPlatform')
+
+
+def _stainless_arch() -> str:
+    """OpenAI SDK 的 `X-Stainless-Arch`（`get_architecture()` 的映射）。"""
+    return C.STAINLESS_ARCH_BY_MACHINE.get(platform.machine(), 'unknown')
+
+
+def _chat_headers(account: dict, token: str, stream: bool) -> dict[str, str]:
+    """**对话专用**头族：对齐官方 `box-agent-acp.exe` 的 OpenAI SDK 请求。
+
+    官方对话不是渲染器直接发，而是本地 Python 运行时调 OpenAI SDK 2.8.0，
+    头由两部分拼成：
+
+      · SDK 默认头：`Accept: application/json`、`Content-Type: application/json`、
+        `User-Agent: AsyncOpenAI/Python 2.8.0`、`X-Stainless-*`、`Authorization`；
+      · `ClientInfo.headers_for_url(api_base)`（仅在 xiaohuanxiong.com 上附加）：
+        `x-client-name=@raccoon/office-desktop`、`x-client-platform=desktop-windows-x64`、
+        `x-client-version=v1.3.0`、`x-client-os-version=10.0.19045`、
+        `x-client-channel=official`。
+
+    **不要**把渲染器签到接口的 `X-Client-Device-ID` / `Accept-Language` /
+    `X-Raccoon-Language` 混进来：官方 `host_client_info` 根本没有 device_id，
+    这套多余头 + 非 UUID 的 `rc-<hex>` 设备号正是 200109「非官方客户端」的
+    强指纹差。这里只做官方真实存在的头。
+
+    `stream` 不参与头生成：官方 SDK 流式与否由 body 的 `stream` 字段决定，
+    `Accept` 始终是 `application/json`（不是 `text/event-stream`）。
     """
-    return _headers(account, token, desktop=True,
-                    accept='text/event-stream' if stream else 'application/json')
+    # X-Org-Code 是 box-agent `request_auth_headers` 在 hosted 模式下补的，
+    # 官方聊天也会带（个人版空串）。
+    out: dict[str, str] = {
+        'Accept': 'application/json',
+        'Content-Type': 'application/json',
+        'User-Agent': f'AsyncOpenAI/Python {C.OPENAI_SDK_VERSION}',
+        'X-Stainless-Lang': 'python',
+        'X-Stainless-Package-Version': C.OPENAI_SDK_VERSION,
+        'X-Stainless-OS': _stainless_os(),
+        'X-Stainless-Arch': _stainless_arch(),
+        'X-Stainless-Runtime': 'CPython',
+        'X-Stainless-Runtime-Version': C.RUNTIME_PYTHON_VERSION,
+        'X-Org-Code': str(account.get('orgCode') or account.get('org_code') or ''),
+        'x-client-name': C.CLIENT_NAME,
+        'x-client-platform': C.CLIENT_RUNTIME_PLATFORM,
+        'x-client-version': C.CLIENT_VERSION,
+        'x-client-channel': C.CLIENT_CHANNEL,
+    }
+    os_version = _host_os_version()
+    if os_version:
+        out['x-client-os-version'] = os_version
+    auth = str(token or '').strip()
+    if auth:
+        out['Authorization'] = f'Bearer {auth}'
+    return out
 
 
 async def chat(account: dict, token: str, body: dict, *, base: str = C.LLM_V2,
