@@ -374,6 +374,14 @@ class EntitlementTest(unittest.TestCase):
             rows = asyncio.run(client.usage_trend({'realm': 'cn'}, 'AT-1'))
         self.assertEqual(rows, [])
 
+    def test_business_failure_raises(self) -> None:
+        _, fake = self._capture({'success': False, 'code': '401',
+                                 'message': 'not signed in'})
+        with mock.patch.object(client, '_request', new=fake):
+            with self.assertRaises(PlatformError) as ctx:
+                asyncio.run(client.subscription({'realm': 'cn'}, 'AT-1'))
+        self.assertEqual(ctx.exception.status, 401)
+
 
 # ── 目录归一 ────────────────────────────────────────────────
 class CatalogTest(unittest.TestCase):

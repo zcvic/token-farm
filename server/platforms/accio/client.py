@@ -227,6 +227,12 @@ async def _request(method: str, url: str, *, headers_in: dict[str, str],
 
 
 # ── 信封 ────────────────────────────────────────────────────
+#: 信封里表示「没登录 / 没权限」的业务码。上游有时用 HTTP 200 + `code=401`
+#: 表达会话失效，这时必须按认证失败处理，否则调用方（适配器的续期巡检、
+#: 选号轮换）看不到 401，会把一次真失效当成普通业务错误。
+_AUTH_CODES = {'401', '403', 'NOT_LOGIN', 'NOT_LOGGED_IN', 'UNAUTHORIZED'}
+
+
 def _envelope_failure(status: int, payload: object, what: str,
                       *, retry_after: object = None) -> PlatformError | None:
     """非 2xx / 业务失败的统一出口；`success === true` 才算成功。"""
@@ -235,9 +241,16 @@ def _envelope_failure(status: int, payload: object, what: str,
     if failure is None:
         code = P.payload_code_of(payload)
         message = P.message_of(payload, '')
-        failure = P.Failure(P.KIND_INVALID, status if status >= 400 else 400,
-                            code or 'biz_error',
-                            message or f'{what}失败')
+        # HTTP 200 + 业务失败：信封里的 401/403 仍然是认证失败。
+        if code.upper() in _AUTH_CODES:
+            auth_status = 403 if code.upper() == '403' else 401
+            failure = P.Failure(P.KIND_AUTH, auth_status, 'AUTH',
+                                message or 'Accio 会话已失效')
+        else:
+            failure = P.Failure(P.KIND_INVALID,
+                                status if status >= 400 else 400,
+                                code or 'biz_error',
+                                message or f'{what}失败')
     exc = PlatformError(f'{what}：{failure.message}', status=failure.status,
                         code=failure.code, retry_after=failure.retry_after,
                         payload=payload)

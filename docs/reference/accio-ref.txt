@@ -87,6 +87,8 @@
 #      （目录不是 GET，见第 7 节：POST + body {token, supportAutoModel}。）
 #    · 额度信封判据是 success !== false。
 #    · 认证失败判据：HTTP 401/403，或 body code/message 为 '401' / 'NOT_LOGIN'。
+#      ⚠️ 信封里的业务码 401/403 也要归到认证失败（HTTP 200 + code=401 常见），
+#        否则续期巡检与选号轮换看不到 401，会把真失效当普通业务错误。
 #    · 团队额度 /gateway/subscription/current 只认网页 Cookie，token 打过去 401 ⇒
 #      如实记录为「不支持」，不伪造数字。
 
