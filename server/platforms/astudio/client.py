@@ -8,7 +8,8 @@
   · **模型网关**（`.../model-gateway/v1/responses`，Bearer）：OpenAI Responses
     协议。本仓库的网关只认 Chat 形状，所以这里把 Chat 请求翻成 Responses、
     再把 Responses 的 SSE 翻回 OpenAI chunk。正文里漏出的工具调用文本
-    （DeepSeek DSML）由 `trae.text_tools` 还原成 `tool_calls`。
+    （DeepSeek DSML）由跨平台共享层 `server/tools/text_tools.py` 还原成
+    `tool_calls`。
   · **账号面**（`agent.xfyun.cn/xingchen-studio/`，Cookie）：积分余额、会员、
     每日登录积分（签到）。信封 `flag:true && code:0` 取 `data`。
 """
@@ -26,9 +27,10 @@ import httpx
 from ... import config
 from .. import openai_gateway as gw
 from ..base import PlatformError
-# 正文里的工具调用还原层与 Trae 共用：AStudio 的 Responses 正文同样会漏出
-# DSML 令牌（`xdeepseek-flash-in` 实测），协议事实与判据完全一致。
-from ..trae import text_tools
+# 正文里的工具调用还原层是**跨平台共享层**（`server/tools/`），不属于 Trae：
+# AStudio 的 Responses 正文同样会漏出 DSML 令牌（`xdeepseek-flash-in` 实测），
+# 协议事实与判据完全一致，两边必须共用同一份实现。
+from ...tools import text_tools
 from . import catalog, constants as C
 
 __all__ = ['chat', 'open_chat', 'fetch_models', 'fetch_balance',
@@ -164,9 +166,10 @@ def _rescue_calls(text: str, names: list[str]) -> tuple[str, list[dict]]:
     """正文里写出来的调用 → `message.tool_calls`。
 
     `xdeepseek-flash-in` 等模型会把工具调用漏成 DSML 正文（
-    `<｜｜DSML｜｜tool_calls>` + `invoke` / `parameter`）。与 Trae 共用同一套还原
-    层：解析成结构化调用，正文只留模型真正说过的话。没有声明工具时一律原样
-    透传——那种请求里文本就是正文，不该被改写成客户端无法执行的调用。
+    `<｜｜DSML｜｜tool_calls>` + `invoke` / `parameter`）。与 Trae 共用同一套
+    **跨平台还原层**（`server/tools/text_tools.py`）：解析成结构化调用，正文只留
+    模型真正说过的话。没有声明工具时一律原样透传——那种请求里文本就是正文，
+    不该被改写成客户端无法执行的调用。
     """
     if not names or not text:
         return text, []

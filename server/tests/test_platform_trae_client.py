@@ -15,7 +15,7 @@ from server import config
 from server.platforms.base import PlatformError
 from server.platforms.trae import chat as chatmod
 from server.platforms.trae import client
-from server.platforms.trae import text_tools
+from server.tools import text_tools
 
 
 class FakeResponse:

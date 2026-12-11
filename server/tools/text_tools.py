@@ -1,11 +1,16 @@
 """把正文里的「工具调用」文本还原成结构化调用。
 
-Trae 通道只认 `role` + `content`，历史里的工具痕迹只能折成正文（见
-`client._fold_tool_history`，格式是 `[历史调用] name(args)` / `[历史结果] …`）。
-上下文里这类文本多了，弱模型（flash 档尤其明显）会照着文本格式「念」出下一次
-调用，而不是走 tools 通道——客户端收到的是一条普通回复加 `finish_reason:
-"stop"`，Agent 循环当场停住，工具一个都没执行（2026-11-01 实测：
-deepseek-v4.1-flash 的 `edit`）。
+**跨平台共享层**（`server/tools/`）：Trae 与 AStudio 都直接消费它，谁都不拥有
+它。它只依赖标准库（`json` / `re` / `typing`），不含任何平台协议、账号或网络
+细节——只回答「这段正文里有没有一段本该走 tools 通道的调用」。协议事实与判据
+必须在所有平台保持一致，否则同一个模型在 A 平台被还原、在 B 平台漏成正文。
+
+为什么需要它：上游通道只认 `role` + `content` 时，历史里的工具痕迹只能折成
+正文（见 Trae `client._fold_tool_history`，格式是 `[历史调用] name(args)` /
+`[历史结果] …`）。上下文里这类文本多了，弱模型（flash 档尤其明显）会照着文本
+格式「念」出下一次调用，而不是走 tools 通道——客户端收到的是一条普通回复加
+`finish_reason: "stop"`，Agent 循环当场停住，工具一个都没执行（2026-11-01
+实测：deepseek-v4.1-flash 的 `edit`）。
 
 历史折叠**刻意不使用**下面这些调用语法：`[历史调用]` 前缀不会被解析，模型复述
 历史时不会把上一轮的记录当成新请求执行（2026-11-04 线上样本）。
@@ -168,6 +173,52 @@ _DSML_OPEN_TAG = re.compile(
 # 这种前缀不可能出现在正常正文里，扣住等下一帧最划算。
 _DSML_TAIL_START = re.compile(r'</?[\uFF5C|]')
 
+# ── DeepSeek 原生特殊 token（`<｜tool▁calls▁begin｜>` 族）───────────
+#
+# DeepSeek 官方的**原生**工具调用 token（不是 DSML，是分词器级特殊 token）：
+#
+#   <｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>bash
+#   ```json
+#   {"command": "ls -la"}
+#   ```<｜tool▁call▁end｜><｜tool▁calls▁end｜>
+#
+# 竖线可能是全角 `｜`（U+FF5C）、半角 `|`，单根或双根；`▁` 是 U+2581
+# （LOWER ONE EIGHTH BLOCK，DeepSeek 分词器用来代替空格的字符）。
+# 2026-12-11 离线实测：这族 token 一条都认不出来，整段原样漏进正文——
+# 与 DSML 是同一类故障，只是形态不同。
+#
+# 结构固定为「calls 包裹若干 call」：
+#   · 每个 call 内是 `function` + `sep` + 工具名 + 参数载荷（JSON，可能包在
+#     ```json 围栏里）；
+#   · 也见过不带 `function`/`sep`、直接写工具名的变体；
+#   · 参数载荷是 JSON 对象，缺省 `{}`。
+_NATIVE_PIPE = r'[\uFF5C|]{1,2}'
+_NATIVE_TAG = re.compile(
+    r'<(?P<close>/)?' + _NATIVE_PIPE
+    + r'(?P<kind>tool\u2581calls?\u2581(?:begin|end)|tool\u2581(?:sep|call\u2581begin|call\u2581end))'
+    + _NATIVE_PIPE + r'>', re.I)
+# 只要开令牌（`calls_begin` / `call_begin`），用于定位「调用从这里开始」。
+_NATIVE_OPEN = re.compile(
+    r'<(?![/])' + _NATIVE_PIPE
+    + r'(?P<kind>tool\u2581calls?\u2581begin)'
+    + _NATIVE_PIPE + r'>', re.I)
+_NATIVE_CALL_BEGIN = re.compile(
+    r'<(?![/])' + _NATIVE_PIPE + r'tool\u2581call\u2581begin' + _NATIVE_PIPE + r'>',
+    re.I)
+_NATIVE_CALL_END = re.compile(
+    r'</?' + _NATIVE_PIPE + r'tool\u2581call\u2581end' + _NATIVE_PIPE + r'>', re.I)
+_NATIVE_CALLS_END = re.compile(
+    r'</?' + _NATIVE_PIPE + r'tool\u2581calls?\u2581end' + _NATIVE_PIPE + r'>', re.I)
+_NATIVE_SEP = re.compile(
+    r'</?' + _NATIVE_PIPE + r'tool\u2581sep' + _NATIVE_PIPE + r'>', re.I)
+# 整块清理用：任何原生 token 都不能当正文漏出去。
+_NATIVE_ANY_TAG = re.compile(
+    r'</?' + _NATIVE_PIPE
+    + r'tool\u2581(?:calls?\u2581(?:begin|end)|sep|call\u2581(?:begin|end))'
+    + _NATIVE_PIPE + r'>', re.I)
+# 流式：末尾是不是原生 token 的前半截（`<｜`、`<｜tool`、`<｜tool▁ca`…）。
+_NATIVE_TAIL_START = re.compile(r'</?[\uFF5C|]tool[\u2581]?')
+
 # ── 扁平参数标签（`<function=read>` + `<parameter name="…">`）────────
 #
 # 2026-11-03 线上样本：模型把 DSML 的 invoke 头丢掉，只剩
@@ -273,6 +324,9 @@ def _strip_tags(text: str) -> str:
     text = _ORPHAN_CLOSE.sub('', text)
     text = _DSML_CLOSE_TAG.sub('', text)
     text = _DSML_OPEN_TAG.sub('', text)
+    # DeepSeek 原生特殊 token（`<｜tool▁calls▁begin｜>` 族）：完整块会被
+    # `_scan_native` 消费，走到这里的只剩孤立/残块，同样不能当正文漏出去。
+    text = _NATIVE_ANY_TAG.sub('', text)
     # 容器族的孤立闭合标签（`</calls>` / `</invoke>` / `</tool_calls>`）：内层
     # `invoke` 被还原成调用后，外层包裹的收尾就剩在这里，必须一并清掉。
     return _CONTAINER_ANY_CLOSE.sub('', text)
@@ -618,6 +672,9 @@ def _next_start(text: str, start: int, resolver: _Resolver | None, *,
     dsml = _next_dsml(text, start)
     if dsml >= 0 and (found < 0 or dsml < found):
         found = dsml
+    native = _next_native(text, start)
+    if native >= 0 and (found < 0 or native < found):
+        found = native
     container = _next_container(text, start, final=final)
     if container >= 0 and (found < 0 or container < found):
         found = container
@@ -654,6 +711,9 @@ def _tail_hold(text: str, resolver: _Resolver | None) -> int:
     # DSML 令牌被帧切开（`<｜`、`<｜｜DSM`、`</｜`…）：这种前缀不可能出现在
     # 正常正文里，必须先扣住。它与 resolver 无关（DSML 不依赖已声明的工具名）。
     if _DSML_TAIL_START.match(tail) and '>' not in tail:
+        return max(hold, len(tail))
+    # DeepSeek 原生特殊 token 被帧切开（`<｜tool▁calls▁be`…）：同样先扣住。
+    if _NATIVE_TAIL_START.match(tail) and '>' not in tail:
         return max(hold, len(tail))
     # 容器开标签被帧切开（`<cal`、`<tool_call`、`</inv`…）：同样与 resolver
     # 无关。不扣住就会先把半截标签当正文发出去，后面的参数再也接不回来。
@@ -1125,6 +1185,20 @@ def _dsml_at(text: str, index: int):
     return _DSML_TAG.match(text, index)
 
 
+def _native_at(text: str, index: int):
+    """`index` 处是不是一个 DeepSeek 原生特殊 token（开或闭都算）。"""
+    return _NATIVE_TAG.match(text, index)
+
+
+def _next_native(text: str, start: int) -> int:
+    """下一个原生调用块的起点（`calls▁begin` 或裸 `call▁begin`）。"""
+    wrapper = _NATIVE_OPEN.search(text, start)
+    call = _NATIVE_CALL_BEGIN.search(text, start)
+    if wrapper and (not call or wrapper.start() <= call.start()):
+        return wrapper.start()
+    return call.start() if call else -1
+
+
 def _next_dsml(text: str, start: int) -> int:
     """下一个 DSML **开**令牌的下标；闭合令牌与孤立的 `parameter` 跳过。"""
     match = _DSML_OPEN.search(text, start)
@@ -1145,6 +1219,78 @@ def _dsml_invoke_end(text: str, start: int):
         if match and (closing is None or match.start() < closing.start()):
             closing = match
     return closing
+
+
+def _dsml_outer_close_end(text: str, end: int) -> int:
+    """`end` 之后若紧跟外层 `</…calls>` / `</…tool_calls>`，把它一起吃掉。
+
+    一条 `invoke` 解析完时，外层的 `</｜｜DSML｜｜tool_calls>` 还留在原位。
+    不一起消费，它就会落进「调用块同一行后面还有字」的判定里：整块被当成
+    散文举例放行，`_strip_tags` 再剥掉标签，**参数值直接漏成正文**
+    （2026-12-11 实测：单行 DSML 的 `ls -la` 出现在回复里）。多 invoke 的块
+    不会误吃——下一条是 `<…invoke>`，`match` 不成立。
+    """
+    position = end
+    while position < len(text) and text[position] in ' \t\r\n':
+        position += 1
+    match = _DSML_CALLS_CLOSE.match(text, position)
+    return match.end() if match else end
+
+
+def _dsml_inline_example(masked: str, index: int,
+                         line_start: bool | None = None) -> bool:
+    """DSML 块是不是夹在句子里的举例（块前同一行还有正文）。
+
+    DSML 是模型的原生协议令牌，**不能**套用 `_own_line()` 那条「块后同一行
+    还有字就算举例」的判据：一次回复里的多条 `invoke` 常写在同一行，块后
+    紧跟的是下一条 invoke 或外层 `</…tool_calls>`，按后者判会把整块真调用
+    丢掉（Agent 静默停住）。
+
+    只看**块前**：前面同一行已经有正文，说明模型是在讲解格式（`我先看看目录。`
+    + DSML + `然后继续分析。` 这种），整块丢弃、绝不把参数值漏成正文；
+    行首起块则一律当真调用还原——这与「独占一行的调用后面接正文仍要执行」
+    的既有取舍一致。
+    """
+    if index > 0:
+        newline = masked.rfind('\n', 0, index)
+        lead = masked[newline + 1:index]
+    elif line_start is False:
+        return True
+    else:
+        lead = ''
+    # 同一行前面可能已经是**上一条** invoke / 外层开令牌：那些是协议脚手架，
+    # 不是正文。整条剥掉再判，否则多 invoke 写在一行时，第二条会被误当成
+    # 举例丢掉（参数值 `ls` 会被当成「前面的正文」）。
+    lead = _DSML_PARAM.sub('', lead)
+    lead = _DSML_OPEN_TAG.sub('', lead)
+    lead = _DSML_CLOSE_TAG.sub('', lead)
+    return bool(lead.strip())
+
+
+def _native_inline_example(masked: str, index: int,
+                           line_start: bool | None = None) -> bool:
+    """原生特殊 token 块是不是夹在句子里的举例（块前同一行还有正文）。
+
+    与 `_dsml_inline_example` 同一取舍：原生 token 是模型协议令牌，**不能**
+    套用「块后同一行还有字就算举例」——一次回复里的多条 `call▁begin` 常写
+    在同一行。只看块前；前面同一行已有正文才算格式演示。
+    """
+    if index <= 0:
+        return line_start is False
+    # 同一行前面可能已经是**上一条**调用的载荷（JSON 里还带换行、工具名、
+    # `function` 等）：那些都是协议内容，不是正文。从「上一个协议块结束处」
+    # 往后取，剩下的才算块前的散文——多调用写在一行/载荷带换行时不会误判。
+    prior = masked[:index]
+    cut = 0
+    for pattern in (_NATIVE_ANY_TAG, _DSML_CLOSE_TAG, _DSML_OPEN_TAG,
+                    _CONTAINER_ANY_CLOSE):
+        for match in pattern.finditer(prior):
+            cut = max(cut, match.end())
+    lead = masked[cut:index]
+    newline = lead.rfind('\n')
+    if newline >= 0:
+        lead = lead[newline + 1:]
+    return bool(lead.strip())
 
 
 def _scan_dsml(text: str, start: int,
@@ -1201,8 +1347,103 @@ def _scan_dsml(text: str, start: int,
             if target and target != name:
                 params = resolver.normalize_args(name, target, params)
                 name = target
-        return ('ok', name, json.dumps(params, ensure_ascii=False), close.end())
+        return ('ok', name, json.dumps(params, ensure_ascii=False),
+                _dsml_outer_close_end(text, close.end()))
     return ('need', '', '', 0)
+
+
+def _native_payload(arguments: str) -> str | None:
+    """原生 token 里的参数载荷 → 合法 JSON 对象字符串。
+
+    载荷通常包在 ```` ```json … ``` ```` 围栏里，也见过裸 JSON。不是对象就返回
+    None（按「宁可漏，不可错」原样放行）。
+    """
+    raw = (arguments or '').strip()
+    if not raw:
+        return '{}'
+    fence = re.match(r'^```[a-zA-Z]*\s*\n?(.*?)\n?```$', raw, re.S)
+    if fence:
+        raw = fence.group(1).strip()
+    if not raw.startswith('{'):
+        return None
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(value, dict):
+        return None
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _scan_native(text: str, start: int,
+                 resolver: _Resolver | None = None, *,
+                 final: bool = True) -> tuple[str, str, str, int]:
+    """解析一条 DeepSeek 原生特殊 token 调用（`<｜tool▁call▁begin｜>…`）。
+
+    返回约定与 `_scan_dsml` 一致：`('ok', name, arguments, end)` /
+    `('need', …)`（等下一帧）/ `('drop', …)`（无名或参数不合法，整段丢弃）。
+
+    一个 `calls` 块里可能有多条 `call`，这里只返回第一条，`end` 落在它的
+    `call▁end` 之后；调用方继续往后扫，剩下的各自被认出。
+    """
+    head = _NATIVE_TAG.match(text, start)
+    if not head or head.group('close'):
+        return ('no', '', '', 0)
+    kind = head.group('kind').lower()
+    if kind == 'tool\u2581calls\u2581begin':
+        # 外层 `calls▁begin` 只是包裹：跳过它，从里面的 `call▁begin` 继续。
+        inner = _NATIVE_CALL_BEGIN.search(text, head.end())
+        if inner is None:
+            return ('need', '', '', 0)
+        return _scan_native(text, inner.start(), resolver, final=final)
+    if kind != 'tool\u2581call\u2581begin':
+        return ('no', '', '', 0)
+
+    body_start = head.end()
+    end_token = _NATIVE_CALL_END.search(text, body_start)
+    if end_token is None:
+        # 还没等到 `call▁end`：流式下扣住等下一帧；收尾时按退化处理
+        # （`_native_incomplete` 会认出来），这里返回 need 让调用方决定。
+        return ('need', '', '', 0)
+    body = text[body_start:end_token.start()]
+
+    # 工具名：`function` + sep + 名字；也兼容没有 `function` 前缀的变体。
+    probe = _NATIVE_SEP.search(body)
+    if probe:
+        rest = body[probe.end():].lstrip()
+    else:
+        rest = body.lstrip()
+        # 兼容 `function` 前缀后没有 sep、直接跟空白的变体（`function bash`）。
+        rest = re.sub(r'(?i)^function\s+', '', rest, count=1)
+    parts = rest.split(None, 1)
+    name = parts[0].strip().strip('`').strip() if parts else ''
+    payload = parts[1] if len(parts) > 1 else ''
+    if not name:
+        return ('drop', '', '', _native_block_end(text, end_token.end()))
+    arguments = _native_payload(payload)
+    if arguments is None or _placeholder_args(arguments):
+        # 参数不是合法 JSON 对象 / 是占位符示例：不能执行，也不能当正文。
+        return ('drop', '', '', _native_block_end(text, end_token.end()))
+    if resolver:
+        target = resolver.resolve_marker(name)
+        if target and target != name:
+            try:
+                params = json.loads(arguments)
+            except ValueError:
+                params = {}
+            params = resolver.normalize_args(name, target, params)
+            name = target
+            arguments = json.dumps(params, ensure_ascii=False)
+    return ('ok', name, arguments, _native_block_end(text, end_token.end()))
+
+
+def _native_block_end(text: str, end: int) -> int:
+    """`end` 之后若紧跟外层 `calls▁end`，一起吃掉。"""
+    position = end
+    while position < len(text) and text[position] in ' \t\r\n':
+        position += 1
+    match = _NATIVE_CALLS_END.match(text, position)
+    return match.end() if match else end
 
 
 def _dsml_incomplete(text: str) -> bool:
@@ -1224,6 +1465,19 @@ def _dsml_incomplete(text: str) -> bool:
             close = _DSML_CALLS_CLOSE.search(text, head.end())
         else:
             close = _dsml_invoke_end(text, head.end())
+        if close is None:
+            return True
+        position = close.end()
+
+
+def _native_incomplete(text: str) -> bool:
+    """文本里有没有「只开了头、没等到闭合」的原生特殊 token 调用块。"""
+    position = 0
+    while True:
+        head = _NATIVE_CALL_BEGIN.search(text, position)
+        if not head:
+            return False
+        close = _NATIVE_CALL_END.search(text, head.end())
         if close is None:
             return True
         position = close.end()
@@ -1328,6 +1582,8 @@ def _scan_at(text: str, index: int, resolver: _Resolver | None, *,
         return _scan_trae(text, index, resolver, final=final)
     if _dsml_at(text, index):
         return _scan_dsml(text, index, resolver, final=final)
+    if _native_at(text, index):
+        return _scan_native(text, index, resolver, final=final)
     if _marker_at(text, index):
         return _scan(text, index, resolver, final=final)
     if _CONTAINER_OPEN.match(text, index):
@@ -1407,12 +1663,26 @@ def _parse_calls_detail(text: str, resolver: _Resolver, *,
             dropped = True
             position = end if end > index else index + 1
             continue
+        if kind == 'need' and (_dsml_at(masked, index)
+                               or _native_at(masked, index)):
+            # 被截断的协议块（DSML / 原生 token）：剩下的都是协议载荷，
+            # 逐字放行会把 `functionbash\n{"command": "ls` 漏成正文。
+            # 整段丢掉，由 `_dsml_incomplete` / `_native_incomplete` 判退化。
+            dropped = True
+            position = len(text)
+            continue
         if kind == 'ok':
             # 占位符（`{"command": "..."}`）：模型在讲解格式 / 复述协议提示，
             # 不是真要执行。上一版只在流式路径拦了它，非流式仍会执行。
             if _placeholder_args(arguments):
-                kept.append(text[index:end])
-                position = end
+                if _native_at(masked, index):
+                    # 原生特殊 token 是机器协议令牌，不可能出现在「举例」的
+                    # 散文里：整段丢掉，否则剥掉令牌后会漏出 `function bash`。
+                    dropped = True
+                    position = end
+                else:
+                    kept.append(text[index:end])
+                    position = end
                 continue
             # 独占一行才执行：前后同一行还有别的正文，说明这是夹在句子里的
             # **举例**（模型在讲解格式），还原它等于执行一条没人要求的调用。
@@ -1422,11 +1692,22 @@ def _parse_calls_detail(text: str, resolver: _Resolver, *,
             close = _CLOSE.match(text, end)
             if close:
                 stop = close.end()
-            if strict_tail and _own_line(masked, index, stop, pending=False,
-                                         line_start=line_start) != 'yes':
-                kept.append(text[index:stop])
-                position = stop
-                continue
+            if strict_tail:
+                if _dsml_at(masked, index):
+                    # DSML 用专属判据：块前同一行有正文才算举例。
+                    if _dsml_inline_example(masked, index, line_start):
+                        position = stop
+                        continue
+                elif _native_at(masked, index):
+                    # 原生特殊 token 同理：块前同一行有正文才算举例。
+                    if _native_inline_example(masked, index, line_start):
+                        position = stop
+                        continue
+                elif _own_line(masked, index, stop, pending=False,
+                               line_start=line_start) != 'yes':
+                    kept.append(text[index:stop])
+                    position = stop
+                    continue
             calls.append({'name': name, 'arguments': arguments})
             position = stop
             continue
@@ -1573,10 +1854,14 @@ def _degenerate_text(text: str, calls: list[dict],
         masked = masked[left:left + len(stripped)]
     if _open_tag_only(stripped, resolver, masked):
         return True
-    # DSML 令牌漏进正文、调用块却没等到闭合：这是一条被截断的调用，
-    # 既不能执行也不能当正文透传（2026-11-02 实测会原样漏给客户端）。
-    if _dsml_incomplete(masked):
-        return True
+    # DSML / 原生 token 调用块没等到闭合：被截断的调用不能执行，也不能把
+    # 协议载荷当正文透传（2026-11-02 实测会原样漏给客户端）。但只有**整轮没有
+    # 可读正文**时才算退化——前面说过的话照常下发（`rest` 由解析器给出）。
+    if not (rest or '').strip():
+        if _dsml_incomplete(masked):
+            return True
+        if _native_incomplete(masked):
+            return True
     return _attempt_only(stripped, masked)
 
 
@@ -1655,10 +1940,18 @@ class Sniffer:
             out.append(('content', self._pending))
             self._pending = ''
 
-    def _consume(self, size: int) -> str:
-        """从缓冲区头部取出 `size` 个字符，并推进围栏/行首状态。"""
+    def _consume(self, size: int, *, keep_line_start: bool = False) -> str:
+        """从缓冲区头部取出 `size` 个字符，并推进围栏/行首状态。
+
+        `keep_line_start` 用于**整条调用块**：块里是协议内容（原生 token、
+        DSML、参数 JSON），不是散文，消费它不该把「行首」变成「行内」——
+        否则紧跟其后的第二条调用会被当成「同一行前面还有正文」的举例丢掉
+        （2026-12-11 实测：多条原生 token 调用写在一行时，流式只还原第一条）。
+        """
         text, self._buf = self._buf[:size], self._buf[size:]
         masked, self._fence = _mask_spans(text, self._fence)
+        if keep_line_start:
+            return text
         newline = masked.rfind('\n')
         if newline >= 0:
             self._line_start = not masked[newline + 1:].strip()
@@ -1681,7 +1974,8 @@ class Sniffer:
             return self._limit
         head = self._buf
         if (_CONTAINER_OPEN.match(head) or _FLAT_HEAD.match(head)
-                or _dsml_at(head, 0) or _marker_at(head, 0)):
+                or _dsml_at(head, 0) or _native_at(head, 0)
+                or _marker_at(head, 0)):
             return self._CALL_LIMIT
         return self._limit
 
@@ -1725,10 +2019,14 @@ class Sniffer:
                                                   final=False)
             if kind == 'drop':
                 # 无名调用块（收尾时才会判成 drop）：整段吞掉，不留标签。
+                # 记下「吞过调用块」——收尾时若没有其它产出，整轮就是脚手架，
+                # 必须报退化，不能以空正文 + stop 静默结束。
+                self._dropped = True
                 self._consume(end if end > 0 else 1)
                 continue
             if kind == 'need':
-                if (_dsml_at(self._buf, 0) or _FLAT_HEAD.match(self._buf)
+                if (_dsml_at(self._buf, 0) or _native_at(self._buf, 0)
+                        or _FLAT_HEAD.match(self._buf)
                         or _CONTAINER_OPEN.match(self._buf)):
                     # DSML / 扁平参数块 / 容器块还没闭合：参数可能很长（写文件、
                     # 跑命令），不能像散文里的半截标签那样 2KB 就放弃；上限交给
@@ -1742,24 +2040,44 @@ class Sniffer:
             if kind == 'ok':
                 if _placeholder_args(arguments):
                     # 占位符（`{"command": "..."}`）：这是示例，不是调用。
-                    self._content(out, self._consume(end))
+                    # 原生 token 块例外：协议令牌不是散文，整段吞掉，
+                    # 否则剥掉令牌后会漏出 `function bash`。
+                    if _native_at(masked, 0):
+                        self._dropped = True
+                        self._consume(end, keep_line_start=True)
+                    else:
+                        self._content(out, self._consume(end))
                     continue
                 stop = end
                 close = _CLOSE.match(self._buf, end)
                 if close:
                     stop = close.end()
                 if self._strict_tail:
-                    line = _own_line(masked, 0, stop, pending=True,
-                                     line_start=self._line_start)
-                    if line == 'need':
-                        # 块后还没换行：可能后面还接着说明，扣住等下一帧。
-                        break
-                    if line == 'no':
-                        # 同一行还有别的正文 → 夹在句子里的举例，原样放行。
-                        self._content(out, self._consume(stop))
-                        continue
-                # 独占一行 → 立刻下发调用，不必等到收尾。
-                self._consume(stop)
+                    if _dsml_at(masked, 0):
+                        # DSML 用专属判据（同非流式）：块前同一行有正文才算
+                        # 举例。不看块后——多 invoke 常写在同一行。
+                        if _dsml_inline_example(masked, 0, self._line_start):
+                            self._consume(stop)
+                            continue
+                    elif _native_at(masked, 0):
+                        # 原生特殊 token 同理。
+                        if _native_inline_example(masked, 0, self._line_start):
+                            self._consume(stop)
+                            continue
+                    else:
+                        line = _own_line(masked, 0, stop, pending=True,
+                                         line_start=self._line_start)
+                        if line == 'need':
+                            # 块后还没换行：可能后面还接着说明，扣住等下一帧。
+                            break
+                        if line == 'no':
+                            # 同一行还有别的正文 → 夹在句子里的举例，原样放行。
+                            self._content(out, self._consume(stop))
+                            continue
+                # 独占一行 → 立刻下发调用，不必等到收尾。块里是协议内容，
+                # 消费它不该把行首状态改成「行内」（否则同一行的下一条调用
+                # 会被误判成举例）。
+                self._consume(stop, keep_line_start=True)
                 self._flush_pending(out)
                 out.append(('tool_calls',
                             [{'name': name, 'arguments': arguments}]))

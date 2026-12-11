@@ -25,7 +25,7 @@ from typing import Any, AsyncIterator
 
 from ..base import PlatformError
 from ... import config
-from . import text_tools
+from ...tools import text_tools
 
 
 def new_id(prefix: str = 'chatcmpl') -> str:

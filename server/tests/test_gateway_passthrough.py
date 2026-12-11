@@ -142,9 +142,10 @@ class GatewayPassthroughTest(unittest.TestCase):
         #     帧不带 event 名，只能按字段判断哪一帧是正文 / 用量 / 结束，因此
         #     必须认识 `tool_calls` 这个字段名。它同样只产事件、不改写内容，
         #     真正翻译成 OpenAI diff 的仍是 chat.py。
-        #   · platforms/trae/text_tools.py：同一前缀下的**文本还原层**——模型把调用
-        #     写进正文（`[tool_call] name(args)`，照着历史记录 / 协议提示念）时把它
-        #     解析回结构化调用。只认已声明 tools 的请求，解析不出的原样透传。
+        #   · tools/text_tools.py：**跨平台共享的文本还原层**——模型把调用写进
+        #     正文（`[tool_call] name(args)` / DSML，照着历史记录 / 协议提示念）
+        #     时把它解析回结构化调用。Trae 与 AStudio 共用；只认已声明 tools 的
+        #     请求，解析不出的原样透传。
         #   · platforms/minimax/translate.py：MiniMax Code 的上游是 Anthropic
         #     Messages 形状，`tool_use` 必须翻译成 OpenAI 的 `tool_calls`，
         #     流式 `input_json_delta` 也必须重建成 `delta.tool_calls`。只作用于
@@ -182,14 +183,14 @@ class GatewayPassthroughTest(unittest.TestCase):
         #     不会改写上游返回。
         #   · platforms/astudio/client.py：AStudio 的 Responses 正文同样会漏出
         #     DeepSeek 的 DSML 调用文本（`xdeepseek-flash-in` 实测）。它把正文
-        #     还原成 `delta.tool_calls` / `message.tool_calls`，与
-        #     `trae/text_tools.py` 共用同一层，只认客户端声明过的 tools。
+        #     还原成 `delta.tool_calls` / `message.tool_calls`，与 `tools/text_tools.py`
+        #     共用同一层，只认客户端声明过的 tools。
         #   · platforms/coze/client.py：Coze 没有原生 function calling，请求侧
         #     把 `tools` 清单压成一段文本提示词（与 runable/chat.py 同性质），
         #     上游只回单条文本；本文件只构造上行 content，不碰网关转发热路径。
         allow = {'routers/anthropic.py', 'routers/responses.py', 'services/tencent.py',
                  'platforms/trae/chat.py', 'platforms/trae/client.py',
-                 'platforms/trae/text_tools.py',
+                 'tools/text_tools.py',
                  'platforms/minimax/translate.py', 'platforms/minimax/adapter.py',
                  'platforms/cline/client.py',
                  'platforms/lingxi/chat.py', 'platforms/lingxi/adapter.py',
