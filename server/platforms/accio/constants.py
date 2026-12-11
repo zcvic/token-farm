@@ -59,6 +59,20 @@ CATALOG_PATH = '/api/llm/config/v2'
 CHAT_PATH = '/api/adk/llm/generateContent'
 SUBSCRIPTION_PATH = '/api/entitlement/currentSubscription'
 QUOTA_PATH = '/api/entitlement/quota'
+# 只读明细端点（全部 GET + query `accessToken`，不消耗积分）：
+#   listUserMessageBill      逐条对话消耗（currentPage / pageSize 分页）
+#   listGrantRecords         每批积分的来源与有效期（就是「奖励明细」）
+#   queryCreditUsageTrend    按天汇总的消耗
+#   queryBillingHistory      付费账单（网页端才有入口，token 未必认）
+#   queryMessageCredit       单条消息的积分
+# 「未实测」：响应形状按参考实现 dsh-providers-hub 的字段映射抄，联调前只当候选。
+BILL_PATH = '/api/entitlement/listUserMessageBill'
+GRANT_PATH = '/api/entitlement/listGrantRecords'
+TREND_PATH = '/api/entitlement/queryCreditUsageTrend'
+BILLING_HISTORY_PATH = '/api/entitlement/queryBillingHistory'
+MESSAGE_CREDIT_PATH = '/api/entitlement/queryMessageCredit'
+# 明细查询默认分页：和参考实现一致（第一页 20 条，最新在前）。
+BILL_PAGE_SIZE = 20
 
 # ── 超时 / 寿命 ─────────────────────────────────────────────
 # 单次请求上限（整个响应，不是段间空闲）。

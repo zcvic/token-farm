@@ -238,6 +238,8 @@ def _finish_login(login_id: str, code: str) -> dict:
         'user_id': info.get('userId') or '',
         'user_name': info.get('userName') or '',
         'nickname': info.get('userName') or '',
+        'email': info.get('email') or '',
+        'accio_id': info.get('accioId') or '',
         'route_region': info.get('routeRegion') or '',
         'team_id': team.get('teamId') or '',
         'team_name': team.get('teamName') or '',

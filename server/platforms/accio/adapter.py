@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, AsyncIterator, Callable
@@ -161,6 +162,153 @@ def _read_buckets(data: dict) -> list[dict]:
 
 def _sum_of(rows: list[dict], key: str) -> float:
     return float(sum(float(row.get(key) or 0.0) for row in rows))
+
+
+def _epoch_seconds(raw: object) -> float:
+    """上游时间戳 → epoch 秒；读不到返回 0。
+
+    参考实现按**毫秒**处理（`billDate` / `effectiveTimestamp` /
+    `expiryTimestamp`），但那是对当前版本的观察，不是上游的承诺。防御性地
+    认一下「看起来像秒」的值（1e11 以下的 epoch 毫秒对应 1973 年之前）——
+    猜错量纲会让「今天消耗」永远算成 0，比报错更难发现。
+    """
+    value = _num(raw)
+    if value is None or value <= 0:
+        return 0.0
+    return value / 1000.0 if value > 1e11 else value
+
+
+def _grant_view(row: dict) -> dict:
+    """一行「积分来源」。
+
+    字段映射照参考实现 `fetchGrants`：`sourceName` 是人看的名字，`type` 是
+    机器口径（`DAILY_REWARD` = 每日自动发放），两个都留着。
+    时间戳是**毫秒**（上游 `effectiveTimestamp` / `expiryTimestamp`）。
+    """
+    return {
+        'id': str(row.get('id') or ''),
+        'source': str(row.get('source') or ''),
+        'sourceName': str(row.get('sourceName') or '').strip(),
+        'type': str(row.get('type') or ''),
+        'amount': _num(row.get('creditAmount')) or 0.0,
+        'grantedAt': _num(row.get('effectiveTimestamp')) or 0.0,
+        'expiresAt': _num(row.get('expiryTimestamp')) or 0.0,
+        'reason': str(row.get('grantReason') or ''),
+    }
+
+
+def _bill_items(rows: list[dict]) -> list[dict]:
+    """账单明细 → 面板用的行（模型名 / 场景 / 消耗 / 退款 / 时间）。
+
+    `refoundCredit` 是上游的拼写（refund），退款单独留着：面板显示的是
+    **净消耗**（消耗 − 退款），退款是「退回来的积分」而不是「花掉的」。
+    """
+    out: list[dict] = []
+    for row in rows:
+        consumed = _num(row.get('consumedCredit')) or 0.0
+        refunded = _num(row.get('refoundCredit')) or 0.0
+        model = str(row.get('modelDisplayNameCn')
+                    or row.get('modelDisplayName')
+                    or row.get('modelName') or '').strip()
+        out.append({
+            'at': _epoch_seconds(row.get('billDate')),
+            'model': model,
+            'scene': str(row.get('useScene') or '').strip(),
+            'consumed': consumed,
+            'refunded': refunded,
+            'net': consumed - refunded,
+        })
+    return out
+
+
+def _bill_view(rows: list[dict]) -> dict:
+    """账单明细 → 「对话消耗」块（口径与 DuMate 的 `consumed` 一致）。
+
+    今日 / 近 7 天按 **UTC+8** 切日（Accio 的每日额度也是北京时间 24:00 重置，
+    口径必须一致，否则「今天」会对不上上游的日切）。
+    """
+    items = _bill_items(rows)
+    today = datetime.now(tz=_UTC8).date()
+    today_key = today.isoformat()
+    week_key = (today - timedelta(days=6)).isoformat()
+    today_total = 0.0
+    today_count = 0
+    week_total = 0.0
+    week_count = 0
+    for item in items:
+        at = float(item.get('at') or 0.0)
+        if at <= 0:
+            continue
+        day = datetime.fromtimestamp(at, tz=_UTC8).date().isoformat()
+        net = float(item.get('net') or 0.0)
+        if day == today_key:
+            today_total += net
+            today_count += 1
+        if week_key <= day <= today_key:
+            week_total += net
+            week_count += 1
+    recent = [{
+        'at': item['at'],
+        'points': item['net'],
+        'conversation': item['model'] or item['scene'],
+    } for item in items if item['at'] > 0]
+    return {
+        'today': today_total,
+        'today_records': today_count,
+        'week': week_total,
+        'week_records': week_count,
+        'recent': recent,
+        # Accio 的消耗只在上游记账，本仓不做「积分收支」补账，如实说明。
+        'ledger': False,
+        'ledger_days': 0,
+        # 本平台根本没有「对话消耗入账」这个开关（只有 DuMate 有），
+        # 界面据此不显示那条「可在上游配置开启」的提示。
+        'ledger_supported': False,
+    }
+
+
+def _trend_view(rows: list[dict]) -> dict | None:
+    """`queryCreditUsageTrend` → 面板的「近 7 日消耗」视图。
+
+    口径与 Loomy 的 `daily_usage` 一致（`{days, today, total, …}`），但
+    **不自洽就不给**：日期不是连续 7 天、或拿不到今天的行时返回 None，
+    让界面显示「暂无统计」，而不是画一张错的图。
+    """
+    series: dict[str, float] = {}
+    for row in rows:
+        date = str(row.get('date') or '').strip()
+        if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', date):
+            continue
+        amount = _num(row.get('creditAmount'))
+        if amount is None:
+            amount = _num(row.get('credit_amount'))
+        if amount is None:
+            continue
+        series[date] = max(0.0, amount)
+    if not series:
+        return None
+    today = datetime.now(tz=_UTC8).date()
+    days: list[dict] = []
+    for offset in range(6, -1, -1):
+        day = (today - timedelta(days=offset)).isoformat()
+        if day not in series:
+            return None
+        days.append({'date': day, 'points': series[day]})
+    total = sum(day['points'] for day in days)
+    current = days[-1]['points']
+    yesterday = days[-2]['points']
+    return {
+        'days': days,
+        'today': today.isoformat(),
+        'timezone': 'Asia/Shanghai',
+        'total': total,
+        'current': current,
+        'yesterday': yesterday,
+        'average': total / 7,
+        'today_share': (current / total) if total else 0.0,
+        'change_percent': (((current - yesterday) / yesterday) * 100
+                           if yesterday else None),
+    }
 
 
 class AccioAdapter(PlatformAdapter):
@@ -416,6 +564,8 @@ class AccioAdapter(PlatformAdapter):
             'userName': _pick(raw, 'user_name', 'userName', 'nickname')
             or str(old.get('userName') or ''),
             'email': _pick(raw, 'email') or str(old.get('email') or ''),
+            'accioId': _pick(raw, 'accio_id', 'accioId')
+            or str(old.get('accioId') or ''),
             'phone': _pick(raw, 'phone', 'mobile')
             or str(old.get('phone') or ''),
             'proxy': _pick(raw, 'proxy', 'egress') or str(old.get('proxy') or ''),
@@ -469,6 +619,10 @@ class AccioAdapter(PlatformAdapter):
         if info.get('userName'):
             patch['userName'] = info['userName']
             patch['nickname'] = info['userName']
+        if info.get('email'):
+            patch['email'] = info['email']
+        if info.get('accioId'):
+            patch['accioId'] = info['accioId']
         if info.get('routeRegion'):
             patch['routeRegion'] = info['routeRegion']
         team = info.get('activeTeam')
@@ -524,7 +678,12 @@ class AccioAdapter(PlatformAdapter):
         return data, quota
 
     async def usage(self, account_id: str) -> dict:
-        """额度 / 用量快照（三类积分桶 + 每日重置倒计时）。"""
+        """额度 / 用量快照（三类积分桶 + 每日重置倒计时 + 明细）。
+
+        四块数据**各自容错**：余额（`currentSubscription`）是必须的，取不到就
+        直接报错；配额倒计时、积分来源、消耗明细 / 趋势取不到只记进
+        `errors`，不影响其它块。
+        """
         account = self._require(account_id)
         uid = str(account.get('uid') or '')
         realm = self._realm_of(account)
@@ -533,6 +692,8 @@ class AccioAdapter(PlatformAdapter):
             'realm': realm,
             'session_usage': None,
             'entitlement': None,
+            # 明细三块：取不到就留空 / 不给（见 `_add_details`）。
+            'grants': [],
             'errors': [],
         }
         try:
@@ -559,7 +720,47 @@ class AccioAdapter(PlatformAdapter):
             'remaining': total,
             'buckets': buckets,
         }
+        await self._add_details(account, out)
         return out
+
+    async def _add_details(self, account: dict, out: dict) -> None:
+        """补「积分来源 / 对话消耗 / 近 7 日趋势」三块明细。
+
+        三个端点都是**只读**的（不消耗积分），但都不是必需项：任何一个失败
+        只记进 `errors`，余额照常显示。取不到就留空数组 / `None`，不编造。
+        """
+        proxy = self._proxy_for(account)
+        timeout = self._timeout('credits_timeout', C.REQUEST_TIMEOUT)
+        try:
+            access = await self._token_for(account, proxy=proxy)
+        except PlatformError as exc:
+            out['errors'].append({'endpoint': 'entitlement/token',
+                                  'code': exc.code, 'message': exc.message})
+            return
+        try:
+            rows = await client.list_grants(account, access, proxy=proxy,
+                                            timeout=timeout)
+            out['grants'] = [_grant_view(row) for row in rows]
+        except PlatformError as exc:
+            out['errors'].append({'endpoint': 'entitlement/listGrantRecords',
+                                  'code': exc.code, 'message': exc.message})
+        try:
+            bill = await client.list_bill(account, access, proxy=proxy,
+                                          timeout=timeout)
+            out['consumed'] = _bill_view(bill.get('items') or [])
+            out['consumed']['total'] = bill.get('total') or 0
+        except PlatformError as exc:
+            out['errors'].append({'endpoint': 'entitlement/listUserMessageBill',
+                                  'code': exc.code, 'message': exc.message})
+        try:
+            trend = await client.usage_trend(account, access, proxy=proxy,
+                                             timeout=timeout)
+            view = _trend_view(trend)
+            if view is not None:
+                out['daily_usage'] = view
+        except PlatformError as exc:
+            out['errors'].append({'endpoint': 'entitlement/queryCreditUsageTrend',
+                                  'code': exc.code, 'message': exc.message})
 
     async def credits(self, account_id: str) -> dict:
         """积分余额快照（默认 60 秒缓存，`platforms.accio.credits_ttl`）。"""

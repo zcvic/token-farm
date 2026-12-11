@@ -446,6 +446,7 @@ def public_account(account: dict) -> dict:
         'nickname': str(account.get('nickname') or ''),
         'user_name': str(account.get('userName') or ''),
         'email': str(account.get('email') or ''),
+        'accio_id': str(account.get('accioId') or ''),
         'phone': str(account.get('phone') or ''),
         'realm': realm,
         'realm_label': realm_label(realm),

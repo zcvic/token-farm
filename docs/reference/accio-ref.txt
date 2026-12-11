@@ -78,6 +78,11 @@
 #    · userinfo：POST /api/auth/userinfo，body {accessToken}（GET 会 405）
 #      → 取 routeRegion / activeTeam.teamId / userName。
 #      activeTeam 为 null 表示个人空间；teamId 非空才写账号与请求头。
+#      身份字段（参考实现 fetchUserInfo 的口径，本仓已取）：
+#        userId / accioId / userName / email / desensitizedEmail /
+#        maskedMobile / mobileBound / userLevel / routeRegion / activeTeam
+#      邮箱两个字段位：email（明文）与 desensitizedEmail（脱敏）；
+#      明文没有就退回脱敏的那个。mobileBound 是布尔（true = 已绑手机）。
 #    · 额度：GET /api/entitlement/*，token 放 query ?accessToken=（缺 token 回 400）。
 #      （目录不是 GET，见第 7 节：POST + body {token, supportAutoModel}。）
 #    · 额度信封判据是 success !== false。
@@ -206,6 +211,25 @@
 #    · 总额优先 data.remaining，缺席才逐桶求和；桶有对象但 remaining 读不到时跳过该桶，
 #      **不编造 0**（0 会被读成额度已用光）。
 #    · 只有每日桶知道周期何时结束（quota 倒计时），其余桶不臆造到期时刻。
+#    · 明细端点（只读，不消耗积分；本仓已接前三个，形状照参考实现，未实测）：
+#        GET /api/entitlement/listGrantRecords?accessToken=
+#            奖励明细。列表在 data.records.list 或 data.list（两种都认）；
+#            行字段 source / sourceName / type / creditAmount / effectiveTimestamp /
+#            expiryTimestamp / grantReason。type=DAILY_REWARD 就是每日自动发放。
+#        GET /api/entitlement/listUserMessageBill?accessToken=&currentPage=&pageSize=
+#            逐条消耗。分页参数名是 **currentPage / pageSize**（不是 page）；
+#            data.total + data.dataList[]，行字段 billDate / modelDisplayNameCn /
+#            modelDisplayName / modelName / useScene / consumedCredit /
+#            refoundCredit（上游拼写是 refound）。
+#        GET /api/entitlement/queryCreditUsageTrend?accessToken=
+#            按天汇总，data 是数组，行字段 date / creditAmount。
+#      ⚠️ 三个端点的时间戳都是**毫秒**。
+#      未接：queryBillingHistory（付费账单，只对付费账号有意义）、
+#            queryMessageCredit（单条消息积分）。
+#    · 面板口径：明细端点失败只记进 usage.errors，余额照常显示；
+#      「近 7 日消耗」复用面板既有的 daily_usage 结构，但**不自洽就不给**
+#      （日期不是连续 7 天、或缺今天 → None，不画假图）；
+#      今日 / 近 7 天切日按 UTC+8（与每日额度重置时刻一致）。
 
 # 10. 失败分级 / 冷却 / 续期
 #    · 402 / QUOTA_EXCEEDED → 换号 + 冷却至 UTC+8 当日 24:00
@@ -231,6 +255,17 @@
 #    · 参考实现的 HTTP 服务 / 账号池 / 面板 / 轮询调度 → 全部按 token-farm 口径重写
 #      （SWRR + LRU + 亲和 + 分级冷却）。
 #    · OAuth 侧「关闭自动打开浏览器」偏好：本仓不自动开浏览器。
+#    · **SecurityGuard 请求签名（最大未验证差异）**：参考实现调对话端点时加载
+#      Accio 自带的 security_guard.node，要求 pctb-x-* 头，并按**含 ?sg_k= 的
+#      完整 URL**签名；参考实现的注释说「不签会被网关拒绝」。
+#      本仓没实现：走自己的 OAuth 账号池 + 纯 Python HTTP 客户端，没有那个 Node
+#      原生插件可加载；引入它就得绑一个 Node 运行时，与「不新增依赖」冲突。
+#      当前口径：未签名也能通（appKey:OneChat + version 就是版本门禁）——这是
+#      **未验证的长期结论**。联调时对话若回风控页，第一个查这里。
+#      真要接的话两条易错点（见 .ref/accio-ref/lib/security-guard.js）：
+#        1. getSecurityFactorsForWeb 收 JSON **字符串**，Windows 上参数对象是
+#           {appkey, urlInput}（不是 {appkey, api, data}）；
+#        2. 签名的 URL 必须带 ?sg_k= 查询串，否则签名覆盖不到这次请求。
 
 # 12. 未实测清单（联调时优先核对）
 #    · 授权 URL 参数已按 0.39.3 静态代码对齐（utdid，无 ttid/language），但
@@ -244,9 +279,13 @@
 #      （本仓合并逻辑已兼容两种形态，但没在真实模型上对拍）。
 #    · 工具调用首帧是否总带 id（无名 / 无 id 时已做丢弃与 anon 兜底）。
 #    · 额度三桶在某些账号上是否只有 daily（当前按存在即读、缺即跳过）。
-#    · 客户端登记的账单端点（listUserMessageBill / listGrantRecords /
-#      queryCreditUsageTrend / queryBillingHistory / queryMessageCredit）本仓
-#      未接，响应形状也未核对。
+#    · **积分明细三个端点（listGrantRecords / listUserMessageBill /
+#      queryCreditUsageTrend）本仓已接，但形状是照参考实现抄的，未用真实账号
+#      核对过**：确认 data.records.list 与 data.list 哪种是当前形状、
+#      billDate / effectiveTimestamp / expiryTimestamp 是否真的是毫秒、
+#      currentPage / pageSize 是否被上游接受。
+#    · **未签名对话是否长期可用**（见第 11 节的 SecurityGuard 条目）。
+#    · queryBillingHistory / queryMessageCredit 两个端点本仓未接，形状未知。
 
 # 候选（未取，留待单独评估）
 #   · 参考实现新增**按账号 × 模型**记限流（`accountPool.updateModelRateLimit`），429 时

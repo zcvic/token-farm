@@ -14,10 +14,12 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -27,6 +29,9 @@ from server.platforms.accio import (
     catalog, chat, client, constants as C, login, protocol as P, store)
 from server.platforms.accio.adapter import AccioAdapter
 from server.platforms import settings as runtime_settings
+
+# 包级 `adapter` 导出的是**实例**；这里要模块本身（纯函数视图）。
+adapter_mod = importlib.import_module('server.platforms.accio.adapter')
 
 
 def _sse(*frames: object) -> list[str]:
@@ -296,6 +301,78 @@ class HeadersTest(unittest.TestCase):
         # 目录端点不发对话端的指纹头。
         for key in ('utdid', 'version', 'appKey'):
             self.assertNotIn(key, headers)
+
+
+# ── 额度端点（GET + query token）──────────────────────────────
+class EntitlementTest(unittest.TestCase):
+    def _capture(self, payload: dict):
+        """打桩 `_request`，把 URL / 方法 / query 抓下来。"""
+        seen: dict = {}
+
+        async def fake_request(method, url, *, headers_in, body=None,
+                               proxy=None, timeout=0.0, stream=False):
+            seen['method'] = method
+            seen['url'] = url
+            seen['headers'] = headers_in
+            seen['body'] = body
+
+            class FakeResponse:
+                status_code = 200
+                headers = {'content-type': 'application/json'}
+                text = json.dumps(payload)
+
+            return FakeResponse()
+
+        return seen, fake_request
+
+    def test_token_travels_in_the_query_string(self) -> None:
+        seen, fake = self._capture({'success': True, 'data': {}})
+        with mock.patch.object(client, '_request', new=fake):
+            asyncio.run(client.subscription({'realm': 'cn'}, 'AT-1'))
+        self.assertEqual(seen['method'], 'GET')
+        self.assertIn('accessToken=AT-1', seen['url'])
+        self.assertIn(C.SUBSCRIPTION_PATH, seen['url'])
+        # 额度端点不发对话端的指纹头。
+        for key in ('utdid', 'version', 'appKey'):
+            self.assertNotIn(key, seen['headers'])
+
+    def test_bill_uses_current_page_and_page_size(self) -> None:
+        seen, fake = self._capture(
+            {'success': True, 'data': {'total': '42', 'dataList': [
+                {'billDate': 1767225600000, 'consumedCredit': '1.5'}]}})
+        with mock.patch.object(client, '_request', new=fake):
+            out = asyncio.run(client.list_bill({'realm': 'cn'}, 'AT-1',
+                                               page=2, page_size=50))
+        # 分页参数名是 `currentPage` / `pageSize`，不是 `page`。
+        self.assertIn('currentPage=2', seen['url'])
+        self.assertIn('pageSize=50', seen['url'])
+        self.assertEqual(out['total'], 42)
+        self.assertEqual(out['items'][0]['consumedCredit'], '1.5')
+
+    def test_grants_accepts_both_list_shapes(self) -> None:
+        for data in ({'records': {'list': [{'id': 'g1'}]}}, {'list': [{'id': 'g2'}]}):
+            _, fake = self._capture({'success': True, 'data': data})
+            with mock.patch.object(client, '_request', new=fake):
+                rows = asyncio.run(client.list_grants({'realm': 'cn'}, 'AT-1'))
+            self.assertEqual(len(rows), 1)
+
+    def test_grants_unknown_shape_returns_empty_list(self) -> None:
+        _, fake = self._capture({'success': True, 'data': {'nope': 1}})
+        with mock.patch.object(client, '_request', new=fake):
+            rows = asyncio.run(client.list_grants({'realm': 'cn'}, 'AT-1'))
+        self.assertEqual(rows, [])
+
+    def test_trend_requires_a_list(self) -> None:
+        _, fake = self._capture({'success': True, 'data': [
+            {'date': '2026-12-01', 'creditAmount': '2'}]})
+        with mock.patch.object(client, '_request', new=fake):
+            rows = asyncio.run(client.usage_trend({'realm': 'cn'}, 'AT-1'))
+        self.assertEqual(rows[0]['date'], '2026-12-01')
+
+        _, fake = self._capture({'success': True, 'data': {'nope': 1}})
+        with mock.patch.object(client, '_request', new=fake):
+            rows = asyncio.run(client.usage_trend({'realm': 'cn'}, 'AT-1'))
+        self.assertEqual(rows, [])
 
 
 # ── 目录归一 ────────────────────────────────────────────────
@@ -810,6 +887,152 @@ class AdapterTest(_DbCase):
         result = asyncio.run(run())
         self.assertEqual(result.payload['choices'][0]['message']['content'],
                          'hi')
+
+
+# ── 积分明细（奖励来源 / 消耗账单 / 趋势）─────────────────────
+class CreditDetailsTest(_DbCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.adapter = AccioAdapter()
+
+    def _import(self, **overrides) -> dict:
+        payload = {
+            'realm': 'cn',
+            'access_token': 'AT-1',
+            'refresh_token': 'RT-1',
+            'expires_at': int(time.time()) + 3600,
+            'user_id': 'u-1',
+            'user_name': 'alice',
+        }
+        payload.update(overrides)
+        return self.adapter.import_account(payload)
+
+    def test_grants_view_maps_source_and_expiry(self) -> None:
+        view = adapter_mod._grant_view({
+            'id': 'g1',
+            'source': 'DAILY_REWARD',
+            'sourceName': ' 每日刷新积分 ',
+            'type': 'DAILY_REWARD',
+            'creditAmount': '12.5',
+            'effectiveTimestamp': 1767225600000,
+            'expiryTimestamp': 1767312000000,
+            'grantReason': 'daily',
+        })
+        self.assertEqual(view['sourceName'], '每日刷新积分')
+        self.assertEqual(view['amount'], 12.5)
+        self.assertEqual(view['grantedAt'], 1767225600000)
+        self.assertEqual(view['expiresAt'], 1767312000000)
+
+    def test_bill_view_counts_today_and_week(self) -> None:
+        now_ms = int(time.time() * 1000)
+        view = adapter_mod._bill_view([
+            {'billDate': now_ms, 'modelDisplayNameCn': '模型 A',
+             'consumedCredit': '1.5', 'refoundCredit': '0.5'},
+            {'billDate': now_ms - 3 * 86400 * 1000, 'modelName': '模型 B',
+             'consumedCredit': '2', 'refoundCredit': None},
+        ])
+        # 退款要从消耗里扣掉（净消耗 = 1.5 − 0.5）。
+        self.assertEqual(view['today'], 1.0)
+        self.assertEqual(view['today_records'], 1)
+        self.assertEqual(view['week'], 3.0)
+        self.assertEqual(view['week_records'], 2)
+        self.assertEqual(view['recent'][0]['points'], 1.0)
+        self.assertEqual(view['recent'][0]['conversation'], '模型 A')
+        # Accio 的消耗只在上游记账，不做「积分收支」补账。
+        self.assertFalse(view['ledger'])
+
+    def test_bill_view_tolerates_seconds_timestamps(self) -> None:
+        # 上游现在给毫秒，但量纲不是承诺：看起来像秒的值也要能读，
+        # 否则「今天消耗」会永远算成 0。
+        now_s = int(time.time())
+        view = adapter_mod._bill_view([
+            {'billDate': now_s, 'modelDisplayName': '模型 A',
+             'consumedCredit': '2'},
+        ])
+        self.assertEqual(view['today'], 2.0)
+        self.assertEqual(view['today_records'], 1)
+
+    def test_trend_view_requires_seven_consecutive_days(self) -> None:
+        today = datetime.now(tz=timezone(timedelta(hours=8))).date()
+        rows = [{'date': (today - timedelta(days=offset)).isoformat(),
+                 'creditAmount': 1 + offset}
+                for offset in range(6, -1, -1)]
+        view = adapter_mod._trend_view(rows)
+        self.assertIsNotNone(view)
+        self.assertEqual(len(view['days']), 7)
+        self.assertEqual(view['today'], today.isoformat())
+        self.assertEqual(view['total'], 28)
+        self.assertEqual(view['current'], 1)
+
+        # 少一天 → 不给（宁可不画图，也不画一张错的）。
+        self.assertIsNone(adapter_mod._trend_view(rows[:-1]))
+
+    def test_usage_reports_details_and_tolerates_failures(self) -> None:
+        public = self._import()
+
+        async def fake_sub(account, access, **kwargs):
+            return {'remaining': 10, 'entitlement': {
+                'daily': {'remaining': 10, 'total': 20, 'used': 10}}}
+
+        async def fake_quota(account, access, **kwargs):
+            return {'usagePercent': 50, 'refreshCountdownSeconds': 60}
+
+        async def fake_grants(account, access, **kwargs):
+            return [{'id': 'g1', 'sourceName': '每日刷新积分',
+                     'creditAmount': 10}]
+
+        async def fake_bill(account, access, **kwargs):
+            return {'total': 1, 'items': [
+                {'billDate': int(time.time() * 1000),
+                 'modelDisplayName': '模型 A', 'consumedCredit': '3'}]}
+
+        async def fake_trend(account, access, **kwargs):
+            return []
+
+        with mock.patch.object(client, 'subscription', new=fake_sub), \
+                mock.patch.object(client, 'quota', new=fake_quota), \
+                mock.patch.object(client, 'list_grants', new=fake_grants), \
+                mock.patch.object(client, 'list_bill', new=fake_bill), \
+                mock.patch.object(client, 'usage_trend', new=fake_trend), \
+                mock.patch.object(self.adapter, '_token_for',
+                                  new=mock.AsyncMock(return_value='AT')):
+            out = asyncio.run(self.adapter.usage(public['uid']))
+
+        self.assertEqual(out['session_usage']['remaining'], 10)
+        self.assertEqual(out['grants'][0]['sourceName'], '每日刷新积分')
+        self.assertEqual(out['consumed']['today'], 3.0)
+        # 趋势端点给了空数组 → 没有可信的 7 日视图（不给假图）。
+        self.assertIsNone(out.get('daily_usage'))
+        self.assertEqual(out['errors'], [])
+
+    def test_usage_keeps_balance_when_detail_endpoints_fail(self) -> None:
+        public = self._import()
+
+        async def fake_sub(account, access, **kwargs):
+            return {'remaining': 10, 'entitlement': {
+                'daily': {'remaining': 10}}}
+
+        async def fake_quota(account, access, **kwargs):
+            return {}
+
+        async def boom(*args, **kwargs):
+            raise PlatformError('明细端点挂了', status=500, code='SERVER')
+
+        with mock.patch.object(client, 'subscription', new=fake_sub), \
+                mock.patch.object(client, 'quota', new=fake_quota), \
+                mock.patch.object(client, 'list_grants', new=boom), \
+                mock.patch.object(client, 'list_bill', new=boom), \
+                mock.patch.object(client, 'usage_trend', new=boom), \
+                mock.patch.object(self.adapter, '_token_for',
+                                  new=mock.AsyncMock(return_value='AT')):
+            out = asyncio.run(self.adapter.usage(public['uid']))
+
+        # 余额照常显示，明细失败只记进 errors。
+        self.assertEqual(out['session_usage']['remaining'], 10)
+        self.assertEqual(out['grants'], [])
+        self.assertEqual(len(out['errors']), 3)
+        self.assertEqual(out['errors'][0]['endpoint'],
+                         'entitlement/listGrantRecords')
 
 
 # ── 登录 ────────────────────────────────────────────────────

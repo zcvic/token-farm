@@ -289,11 +289,36 @@ If-None-Match: <上一次的 ETag>        # 可选，304 时复用缓存
 - 认证失败判据是 HTTP 401/403 或 body `code` / `message` 为 `'401'` /
   `NOT_LOGIN`；
 - 团队额度（`/gateway/subscription/current`）只认网页 Cookie，token 打过去 401，
-  如实记录为不支持；
-- 0.39.3 客户端还登记了 `listUserMessageBill` / `listGrantRecords` /
-  `queryCreditUsageTrend` / `queryBillingHistory` / `queryMessageCredit` 等账单
-  端点，本仓库当前只展示余额与倒计时，未接这些明细查询（避免把未核对的响应
-  形状当成事实）。
+  如实记录为不支持。
+
+### 7.1 积分明细（奖励来源 / 消耗账单 / 趋势）
+
+0.39.3 客户端与参考实现都登记了三个**只读**明细端点，本仓库已接上（响应
+形状照参考实现 dsh-providers-hub 的字段映射，**尚未用真实账号联调**）：
+
+| 端点 | 用途 | 关键字段 |
+| --- | --- | --- |
+| `GET /api/entitlement/listGrantRecords?accessToken=` | 每批积分的来源与有效期（「奖励明细」） | `source` / `sourceName` / `type` / `creditAmount` / `effectiveTimestamp` / `expiryTimestamp` / `grantReason` |
+| `GET /api/entitlement/listUserMessageBill?accessToken=&currentPage=&pageSize=` | 逐条对话消耗 | `total` / `dataList[]`：`billDate` / `modelDisplayNameCn` / `useScene` / `consumedCredit` / `refoundCredit` |
+| `GET /api/entitlement/queryCreditUsageTrend?accessToken=` | 按天汇总的消耗 | `date` / `creditAmount` |
+
+要点：
+
+- 分页参数名是 **`currentPage` / `pageSize`**（不是 `page` / `pageSize`），默认
+  第一页 20 条；
+- `listGrantRecords` 的列表可能在 `data.records.list`，也可能在 `data.list`，
+  两种都认；形状不认识时返回**空表**而不是「没有奖励」；
+- `refoundCredit` 是上游的拼写（refund），面板显示的是**净消耗**（消耗 − 退款）；
+- 时间戳是**毫秒**（`billDate` / `effectiveTimestamp` / `expiryTimestamp`）；
+- 三个端点都是**可选**的：任何一个失败只记进 `usage.errors`，余额照常显示；
+- 「近 7 日消耗」沿用面板既有的 `daily_usage` 口径（与 Loomy 同结构），但
+  **不自洽就不给**：日期不是连续 7 天、或拿不到今天的行时返回 `None`，界面
+  显示「暂无统计」而不是画一张错的图；
+- 今日 / 近 7 天的切日按 **UTC+8**（与每日额度的重置时刻一致）。
+
+`queryBillingHistory`（付费账单）与 `queryMessageCredit`（单条消息积分）
+本仓库**未接**：前者只对付费账号有意义，后者是单条查询，两者在面板上没有
+对应位置；等有明确需求再评估。
 
 ---
 
@@ -329,6 +354,31 @@ If-None-Match: <上一次的 ETag>        # 可选，304 时复用缓存
 - **参考实现的 HTTP 服务 / 账号池 / 面板 / 轮询调度**：选号、冷却、亲和全部按
   token-farm 口径重写（参考源是 TypeScript 插件，不是 Go）。
 
+### 9.1 SecurityGuard 请求签名（未实现，最大未验证差异）
+
+参考实现调对话端点时会加载 Accio 自带的 `security_guard.node`（阿里
+SecurityGuard 插件），要求 `pctb-x-*` 头，并按**实际要请求的完整 URL**（含
+`?sg_k=`）签名。
+
+本仓库**没有**实现这一层：
+
+- 本仓走 OAuth 账号池 + 自己的 HTTP 客户端，不依赖本机安装的桌面客户端，
+  也就没有 `security_guard.node` 可加载；
+- 引入它意味着把一个 Node 原生插件（需要 Node 运行时 + 匹配架构）变成硬依赖，
+  与「不新增依赖、纯 Python 实现」的边界冲突。
+
+**后果**：如果上游对未签名的请求做风控，对话会失败。已实测的口径是未签名也能
+通（`appKey: OneChat` + `version` 就是当前的版本门禁），但这是**未验证的
+长期结论**——参考实现的注释明确说「不签会被网关拒绝」。联调时若对话返回
+权限 / 风控页，第一个要查的就是这里。
+
+参考实现里签名相关的两条易错点，联调时照抄即可（见
+`.ref/accio-ref/lib/security-guard.js`）：
+
+1. `getSecurityFactorsForWeb` 收的是 **JSON 字符串**，Windows 上的参数对象是
+   `{appkey, urlInput}`（不是 `{appkey, api, data}`）；
+2. 签名的 URL 必须包含 `?sg_k=` 查询串，否则签名覆盖不到这次请求。
+
 ---
 
 ## 10. 文件一览
@@ -339,7 +389,7 @@ If-None-Match: <上一次的 ETag>        # 可选，304 时复用缓存
 | `protocol.py` | PKCE、URL、时间归一、消息 / 工具序列化、错误分级（纯函数） |
 | `catalog.py` | 目录归一：slug、倍率、档位、模态 |
 | `store.py` | 账号文件、设备指纹、冷却、脱敏 |
-| `client.py` | HTTP 协议层（令牌 / 目录 / 额度 / 对话 / `iter_frames`） |
+| `client.py` | HTTP 协议层（令牌 / 目录 / 额度 / 积分明细 / 对话 / `iter_frames`） |
 | `chat.py` | Gemini 帧 → OpenAI chunk、工具跨帧合并、非流式聚合 |
 | `login.py` | PKCE + 回环回调登录会话 |
 | `adapter.py` | 选号 / 续期 / 冷却 / 目录缓存 / 对话出口 |

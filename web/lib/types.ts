@@ -2539,7 +2539,29 @@ export interface PlatformUsage {
     ledger?: boolean;
     /** 入账时回溯同步的窗口（天）；未开启时为 0 */
     ledger_days?: number;
+    /**
+     * 本平台有没有「对话消耗入账」这个开关。
+     * 只有 DuMate 有；Accio 恒为 false —— 界面据此不显示「可在上游配置开启」
+     * 这类指向不存在开关的提示。
+     */
+    ledger_supported?: boolean;
   };
+  /**
+   * Accio：每一批积分的来源与有效期（「奖励明细」）。
+   * 上游时间戳是**毫秒**；`type=DAILY_REWARD` 表示每日自动发放。
+   */
+  grants?: {
+    id: string;
+    source: string;
+    sourceName: string;
+    type: string;
+    amount: number;
+    /** 发放时刻（毫秒 epoch）；上游没给时为 0 */
+    grantedAt: number;
+    /** 到期时刻（毫秒 epoch）；上游没给时为 0 */
+    expiresAt: number;
+    reason: string;
+  }[];
   errors: {endpoint: string; code: string; message: string}[];
 }
 

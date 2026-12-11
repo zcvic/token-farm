@@ -2211,6 +2211,45 @@ export function PlatformAccountsPanel({
                       )}
                     </div>
                   )}
+                  {!!usage.grants?.length && (
+                    <div className="rounded-[12px] border border-border/60 bg-muted/30 px-3 py-2">
+                      <div className="flex items-center gap-1 text-xs text-muted-foreground">
+                        <Gift className="h-3.5 w-3.5" />
+                        {t('platforms.usageGrantsTitle')}
+                      </div>
+                      <ul className="mt-1.5 space-y-0.5">
+                        {usage.grants.slice(0, 8).map((grant, i) => {
+                          const expired = grant.expiresAt > 0
+                            && grant.expiresAt < Date.now();
+                          return (
+                            <li
+                              key={grant.id || i}
+                              className="flex items-center justify-between gap-2 text-[11px]"
+                            >
+                              <span className="truncate text-muted-foreground">
+                                {grant.sourceName || grant.type || grant.source
+                                  || t('platforms.usageGrantsUnknown')}
+                                {expired && (
+                                  <span className="ml-1 opacity-70">
+                                    ({t('platforms.usageGrantsExpired')})
+                                  </span>
+                                )}
+                              </span>
+                              <span className="shrink-0 tabular-nums text-foreground">
+                                {creditNum(grant.amount, usageUnit)}
+                                {grant.expiresAt > 0 && (
+                                  <>
+                                    {' · '}
+                                    {fmtDateTime(grant.expiresAt)}
+                                  </>
+                                )}
+                              </span>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    </div>
+                  )}
                   {usage.consumed && (
                     <div className="rounded-[12px] border border-border/60 bg-muted/30 px-3 py-2">
                       <div className="flex items-center gap-1 text-xs text-muted-foreground">
@@ -2261,17 +2300,22 @@ export function PlatformAccountsPanel({
                       <p className="mt-2 text-[10px] leading-4 text-muted-foreground">
                         {t('platforms.usageConsumedNote')}
                       </p>
-                      <p className={`mt-1 text-[10px] leading-4 ${
-                        usage.consumed.ledger
-                          ? 'text-emerald-600 dark:text-emerald-400'
-                          : 'text-muted-foreground'
-                      }`}>
-                        {usage.consumed.ledger
-                          ? t('platforms.usageConsumedLedgerOn', {
-                            days: usage.consumed.ledger_days ?? 0,
-                          })
-                          : t('platforms.usageConsumedLedgerOff')}
-                      </p>
+                      {/* 「可在上游配置开启」只对真有那个开关的平台说
+                          （DuMate）。别的平台不显示这条指向不存在开关的提示。 */}
+                      {(usage.consumed.ledger
+                        || usage.consumed.ledger_supported !== false) && (
+                        <p className={`mt-1 text-[10px] leading-4 ${
+                          usage.consumed.ledger
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-muted-foreground'
+                        }`}>
+                          {usage.consumed.ledger
+                            ? t('platforms.usageConsumedLedgerOn', {
+                              days: usage.consumed.ledger_days ?? 0,
+                            })
+                            : t('platforms.usageConsumedLedgerOff')}
+                        </p>
+                      )}
                     </div>
                   )}
                   {usage.daily_usage && (

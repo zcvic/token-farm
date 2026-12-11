@@ -40,6 +40,7 @@ from . import catalog, constants as C, protocol as P, store
 __all__ = [
     'exchange_code', 'refresh', 'user_info', 'fetch_catalog',
     'open_chat', 'iter_frames', 'subscription', 'quota',
+    'list_grants', 'list_bill', 'usage_trend',
     'failure_of', 'headers',
 ]
 
@@ -67,6 +68,16 @@ def _json(response: httpx.Response) -> object:
 
 def _record(value: object) -> dict:
     return value if isinstance(value, dict) else {}
+
+
+def _int_or_zero(value: object) -> int:
+    """宽松地读一个整数（上游偶尔给字符串 / 浮点）。"""
+    if isinstance(value, bool) or value is None:
+        return 0
+    try:
+        return int(float(value))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0
 
 
 def _with_failure(exc: PlatformError, failure: P.Failure) -> PlatformError:
@@ -346,9 +357,17 @@ async def user_info(account: dict, access: str, *, proxy: str | None = None,
                 'teamName': str(team_raw.get('teamName') or '').strip(),
                 'role': str(team_raw.get('role') or '').strip(),
             }
+    # 邮箱两个字段位：`email`（明文）与 `desensitizedEmail`（脱敏）。
+    # 明文没有就退回脱敏的那个——面板上显示脱敏邮箱也比空着强。
+    email = str(data.get('email') or '').strip()
+    if not email:
+        email = str(data.get('desensitizedEmail') or '').strip()
     return {
         'userId': str(data.get('userId') or '').strip(),
+        'accioId': str(data.get('accioId') or '').strip(),
         'userName': str(data.get('userName') or '').strip(),
+        'email': email,
+        'mobileBound': data.get('mobileBound') is True,
         'routeRegion': str(data.get('routeRegion') or '').strip(),
         'userLevel': str(data.get('userLevel') or '').strip(),
         'maskedMobile': str(data.get('maskedMobile') or '').strip(),
@@ -391,10 +410,17 @@ async def fetch_catalog(account: dict, access: str, *,
 
 # ── 积分 ────────────────────────────────────────────────────
 async def _entitlement_get(account: dict, access: str, path: str, what: str, *,
+                           params: dict[str, str] | None = None,
                            proxy: str | None = None,
-                           timeout: float = C.REQUEST_TIMEOUT) -> dict:
-    url = (P.gateway_url(path) + '?'
-           + urllib.parse.urlencode({'accessToken': access}))
+                           timeout: float = C.REQUEST_TIMEOUT) -> object:
+    """GET `/api/entitlement/*`（token 放 query）。
+
+    返回信封里的 `data`（原样，不做形状假设）——不同端点的 `data` 形状
+    差别很大（对象 / 数组 / 分页对象），由调用方各自归一。
+    """
+    query = {'accessToken': access}
+    query.update(params or {})
+    url = P.gateway_url(path) + '?' + urllib.parse.urlencode(query)
     response = await _request('GET', url, headers_in=_credit_headers(account),
                               proxy=proxy, timeout=timeout)
     payload = _json(response)
@@ -407,25 +433,94 @@ async def _entitlement_get(account: dict, access: str, path: str, what: str, *,
         failure = _envelope_failure(200, payload, what)
         assert failure is not None
         raise failure
-    data = payload.get('data')
+    return payload.get('data')
+
+
+async def _entitlement_object(account: dict, access: str, path: str, what: str, *,
+                              proxy: str | None = None,
+                              timeout: float = C.REQUEST_TIMEOUT) -> dict:
+    """`data` 必须是对象的端点（订阅 / 配额）。"""
+    data = await _entitlement_get(account, access, path, what,
+                                  proxy=proxy, timeout=timeout)
     if not isinstance(data, dict):
         raise PlatformError(f'{what}：响应缺少 data', status=502,
-                            code='bad_response', payload=payload)
+                            code='bad_response')
     return data
 
 
 async def subscription(account: dict, access: str, *, proxy: str | None = None,
                        timeout: float = C.REQUEST_TIMEOUT) -> dict:
-    return await _entitlement_get(
+    return await _entitlement_object(
         account, access, C.SUBSCRIPTION_PATH, 'Accio 积分查询失败',
         proxy=proxy, timeout=timeout)
 
 
 async def quota(account: dict, access: str, *, proxy: str | None = None,
                 timeout: float = C.REQUEST_TIMEOUT) -> dict:
-    return await _entitlement_get(
+    return await _entitlement_object(
         account, access, C.QUOTA_PATH, 'Accio 配额查询失败',
         proxy=proxy, timeout=timeout)
+
+
+# ── 积分明细（只读，参考实现的「奖励明细 / 用量趋势」）──────────
+async def list_grants(account: dict, access: str, *, proxy: str | None = None,
+                      timeout: float = C.REQUEST_TIMEOUT) -> list[dict]:
+    """`GET /api/entitlement/listGrantRecords` → 每批积分的来源与有效期。
+
+    响应形状：`data.records.list` 或 `data.list`（两种都见过）。形状不认识时
+    返回空表——**不编造**「没有奖励」，因为空表和「上游没给」含义不同，
+    调用方据此决定要不要在界面上说明。
+    """
+    data = await _entitlement_get(
+        account, access, C.GRANT_PATH, 'Accio 积分来源查询失败',
+        proxy=proxy, timeout=timeout)
+    if not isinstance(data, dict):
+        return []
+    rows: object = None
+    records = data.get('records')
+    if isinstance(records, dict):
+        rows = records.get('list')
+    if not isinstance(rows, list):
+        rows = data.get('list')
+    if not isinstance(rows, list):
+        return []
+    return [row for row in rows if isinstance(row, dict)]
+
+
+async def list_bill(account: dict, access: str, *, page: int = 1,
+                    page_size: int = C.BILL_PAGE_SIZE,
+                    proxy: str | None = None,
+                    timeout: float = C.REQUEST_TIMEOUT) -> dict:
+    """`GET /api/entitlement/listUserMessageBill` → 逐条对话消耗（分页）。
+
+    分页参数是 `currentPage` / `pageSize`（不是 `page` / `pageSize`）。
+    返回 `{'total': int, 'items': [行…]}`；行原样透传，归一放在协议层。
+    """
+    data = await _entitlement_get(
+        account, access, C.BILL_PATH, 'Accio 消耗明细查询失败',
+        params={'currentPage': str(max(1, int(page))),
+                'pageSize': str(max(1, int(page_size)))},
+        proxy=proxy, timeout=timeout)
+    if not isinstance(data, dict):
+        return {'total': 0, 'items': []}
+    rows = data.get('dataList')
+    items = [row for row in rows if isinstance(row, dict)] \
+        if isinstance(rows, list) else []
+    return {'total': _int_or_zero(data.get('total')), 'items': items}
+
+
+async def usage_trend(account: dict, access: str, *, proxy: str | None = None,
+                      timeout: float = C.REQUEST_TIMEOUT) -> list[dict]:
+    """`GET /api/entitlement/queryCreditUsageTrend` → 按天的消耗。
+
+    `data` 是数组（每行 `{date, creditAmount}`）；不是数组时返回空表。
+    """
+    data = await _entitlement_get(
+        account, access, C.TREND_PATH, 'Accio 消耗趋势查询失败',
+        proxy=proxy, timeout=timeout)
+    if not isinstance(data, list):
+        return []
+    return [row for row in data if isinstance(row, dict)]
 
 
 # ── 对话 ────────────────────────────────────────────────────
