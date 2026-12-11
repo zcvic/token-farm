@@ -7,7 +7,8 @@
 
   · **模型网关**（`.../model-gateway/v1/responses`，Bearer）：OpenAI Responses
     协议。本仓库的网关只认 Chat 形状，所以这里把 Chat 请求翻成 Responses、
-    再把 Responses 的 SSE 翻回 OpenAI chunk。
+    再把 Responses 的 SSE 翻回 OpenAI chunk。正文里漏出的工具调用文本
+    （DeepSeek DSML）由 `trae.text_tools` 还原成 `tool_calls`。
   · **账号面**（`agent.xfyun.cn/xingchen-studio/`，Cookie）：积分余额、会员、
     每日登录积分（签到）。信封 `flag:true && code:0` 取 `data`。
 """
@@ -25,6 +26,9 @@ import httpx
 from ... import config
 from .. import openai_gateway as gw
 from ..base import PlatformError
+# 正文里的工具调用还原层与 Trae 共用：AStudio 的 Responses 正文同样会漏出
+# DSML 令牌（`xdeepseek-flash-in` 实测），协议事实与判据完全一致。
+from ..trae import text_tools
 from . import catalog, constants as C
 
 __all__ = ['chat', 'open_chat', 'fetch_models', 'fetch_balance',
@@ -131,6 +135,49 @@ def _text_of(content: object) -> str:
             elif part.get('type') in ('image_url', 'image'):
                 parts.append('[image]')
     return '\n'.join(parts)
+
+
+def declared_tool_names(tools: object) -> list[str]:
+    """本轮客户端声明的工具名（正文还原的标签白名单）。"""
+    names: list[str] = []
+    for item in tools if isinstance(tools, (list, tuple)) else []:
+        if not isinstance(item, dict):
+            continue
+        fn = item.get('function') if isinstance(item.get('function'), dict) else item
+        name = str(fn.get('name') or '').strip()
+        if name:
+            names.append(name)
+    return names
+
+
+def _tool_call_delta(calls: list[dict], start: int) -> list[dict]:
+    """正文还原出的调用 → OpenAI `delta.tool_calls` 片段。"""
+    return [{
+        'index': start + offset,
+        'id': f'call_rescue_{start + offset}',
+        'type': 'function',
+        'function': {'name': call['name'], 'arguments': call['arguments']},
+    } for offset, call in enumerate(calls)]
+
+
+def _rescue_calls(text: str, names: list[str]) -> tuple[str, list[dict]]:
+    """正文里写出来的调用 → `message.tool_calls`。
+
+    `xdeepseek-flash-in` 等模型会把工具调用漏成 DSML 正文（
+    `<｜｜DSML｜｜tool_calls>` + `invoke` / `parameter`）。与 Trae 共用同一套还原
+    层：解析成结构化调用，正文只留模型真正说过的话。没有声明工具时一律原样
+    透传——那种请求里文本就是正文，不该被改写成客户端无法执行的调用。
+    """
+    if not names or not text:
+        return text, []
+    calls, rest = text_tools.parse_calls(text, names)
+    if not calls:
+        return rest, []
+    return rest.strip(), [{
+        'id': f'call_rescue_{index}',
+        'type': 'function',
+        'function': {'name': call['name'], 'arguments': call['arguments']},
+    } for index, call in enumerate(calls)]
 
 
 def responses_body(payload: dict) -> dict:
@@ -291,23 +338,52 @@ def _error_frame(message: str) -> bytes:
             ).encode('utf-8')
 
 
+_DEGENERATE_MESSAGE = ('模型只给出了工具调用标签/半截调用，没有可执行的调用或正文；'
+                       '本轮已中止，请重试')
+
+
 class _AStudioStream:
-    def __init__(self, response: httpx.Response, model: str) -> None:
+    def __init__(self, response: httpx.Response, model: str, *,
+                 tool_names: object = ()) -> None:
         self._response = response
         self._model = model
         self._closed = False
+        # 只有客户端真的声明了 tools，正文里的调用才可能是「模型想调工具」；
+        # 没声明工具的请求按纯文本处理，一个字都不改写。
+        self._names = list(tool_names or ())
+        self._rescue = bool(self._names)
+        self._sniffer = text_tools.Sniffer(enabled=self._rescue,
+                                           tool_names=self._names)
+        self._next_tool = 0
+        self._saw_tools = False
+
+    def _frame(self, kind: str, payload: Any) -> bytes:
+        if kind == 'tool_calls':
+            self._saw_tools = True
+            delta = {'tool_calls': _tool_call_delta(payload, self._next_tool)}
+            self._next_tool += len(payload)
+            return _chunk(self._model, delta)
+        return _chunk(self._model, {'content': payload})
+
+    def _degenerate(self, raw: str) -> bool:
+        """整轮只剩调用脚手架（空标签 / 半截调用）时不能下发空正文 + stop。"""
+        return bool(self._rescue and not self._saw_tools
+                    and (self._sniffer.degenerate
+                         or text_tools.is_degenerate_call(raw, self._names)))
 
     async def aiter_bytes(self) -> AsyncIterator[bytes]:
-        text = ''
+        parts: list[str] = []
         try:
             yield _chunk(self._model, {'role': 'assistant', 'content': ''})
             async for obj in _events(self._response):
                 kind = str(obj.get('type') or '')
                 if kind == 'response.output_text.delta':
                     value = str(obj.get('delta') or '')
-                    if value:
-                        text += value
-                        yield _chunk(self._model, {'content': value})
+                    if not value:
+                        continue
+                    parts.append(value)
+                    for item in self._sniffer.feed(value):
+                        yield self._frame(*item)
                 elif kind in ('response.reasoning_summary_text.delta',
                               'response.reasoning_text.delta'):
                     value = str(obj.get('delta') or '')
@@ -317,6 +393,15 @@ class _AStudioStream:
                     resp = obj.get('response') if isinstance(obj.get('response'), dict) else {}
                     usage = _chat_usage(resp.get('usage'))
                     finish = 'length' if kind == 'response.incomplete' else 'stop'
+                    # 收尾：扣在嗅探器里的残句原样放出，凑齐的调用补成 tool_calls。
+                    for item in self._sniffer.flush():
+                        yield self._frame(*item)
+                    if self._degenerate(''.join(parts)):
+                        yield _error_frame(_DEGENERATE_MESSAGE)
+                        yield b'data: [DONE]\n\n'
+                        return
+                    if self._saw_tools and finish not in ('length', 'error'):
+                        finish = 'tool_calls'
                     yield _chunk(self._model, {}, finish=finish, usage=usage or None)
                     yield b'data: [DONE]\n\n'
                     return
@@ -344,7 +429,8 @@ async def open_chat(auth: object, payload: dict, *, proxy: str | None = None,
                     idle_timeout: float = C.STREAM_TIMEOUT) -> _AStudioStream:
     response = await _open_responses(auth, payload, proxy=proxy,
                                      idle_timeout=idle_timeout)
-    return _AStudioStream(response, str(payload.get('model') or ''))
+    return _AStudioStream(response, str(payload.get('model') or ''),
+                          tool_names=declared_tool_names(payload.get('tools')))
 
 
 async def chat(auth: object, payload: dict, *, proxy: str | None = None,
@@ -361,6 +447,24 @@ async def chat(auth: object, payload: dict, *, proxy: str | None = None,
             pass
     if error:
         raise PlatformError(error, status=502, code='upstream_error')
+    names = declared_tool_names(payload.get('tools'))
+    raw = text
+    calls: list[dict] = []
+    if names:
+        text, calls = _rescue_calls(raw, names)
+        if not calls and text_tools.is_degenerate_call(raw, names):
+            raise PlatformError(_DEGENERATE_MESSAGE, status=502,
+                                code='degenerate_tool_call')
+        if calls:
+            finish = 'tool_calls'
+    message: dict[str, Any] = {
+        'role': 'assistant',
+        'content': text if (text or not calls) else None,
+    }
+    if reasoning:
+        message['reasoning_content'] = reasoning
+    if calls:
+        message['tool_calls'] = calls
     return {
         'id': _chunk_id(),
         'object': 'chat.completion',
@@ -368,8 +472,7 @@ async def chat(auth: object, payload: dict, *, proxy: str | None = None,
         'model': str(payload.get('model') or ''),
         'choices': [{
             'index': 0,
-            'message': {'role': 'assistant', 'content': text,
-                        **({'reasoning_content': reasoning} if reasoning else {})},
+            'message': message,
             'finish_reason': finish,
         }],
         'usage': usage,

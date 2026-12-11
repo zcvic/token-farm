@@ -35,6 +35,27 @@ def _sse(*events: dict) -> bytes:
                    for e in events).encode('utf-8')
 
 
+# DeepSeek 系模型的 DSML 令牌：`<｜｜DSML｜｜tool_calls>` / `<｜｜DSML｜｜invoke …>`。
+# 竖线是全角 `｜`（U+FF5C），成对出现；用转义写出来，免得源码里出现一长串
+# 看起来像乱码的字符。
+_DSML = '<\uff5c\uff5cDSML\uff5c\uff5c'
+_DSML_CLOSE = '</\uff5c\uff5cDSML\uff5c\uff5c'
+
+
+def _dsml_call(name: str, **params: str) -> str:
+    lines = [_DSML + 'tool_calls>', _DSML + f'invoke name="{name}">']
+    for key, value in params.items():
+        lines.append(_DSML + f'parameter name="{key}">{value}'
+                     + _DSML_CLOSE + 'parameter>')
+    lines.extend([_DSML_CLOSE + 'invoke>', _DSML_CLOSE + 'tool_calls>'])
+    return '\n'.join(lines)
+
+
+def _tools(*names: str) -> list[dict]:
+    return [{'type': 'function', 'function': {'name': name}}
+            for name in names]
+
+
 class FakeResponse:
     def __init__(self, chunks: list[bytes], status: int = 200) -> None:
         self._chunks = chunks
@@ -203,6 +224,125 @@ class AStudioClientTest(unittest.TestCase):
         self.assertEqual(out['choices'][0]['message']['content'], '答')
         self.assertEqual(out['object'], 'chat.completion')
         self.assertEqual(out['usage']['total_tokens'], 2)
+
+    def test_chat_rescues_dsml_tool_call(self) -> None:
+        # xdeepseek-flash-in 把调用写成 DSML 正文：客户端声明了 tools 时必须
+        # 还原成结构化调用，正文只留模型真正说过的话。
+        body = '先看目录。\n' + _dsml_call('bash', command='ls -la')
+        response = FakeResponse([_sse(
+            {'type': 'response.output_text.delta', 'delta': body},
+            {'type': 'response.completed', 'response': {'usage': {}}},
+        )])
+
+        async def fake_open(auth, payload, **kwargs):
+            return response
+
+        with mock.patch.object(client, '_open_responses', new=fake_open):
+            out = asyncio.run(client.chat({}, {
+                'model': 'xdeepseek-flash-in', 'messages': [],
+                'tools': _tools('bash')}))
+        choice = out['choices'][0]
+        message = choice['message']
+        self.assertEqual(message['content'], '先看目录。')
+        self.assertEqual(choice['finish_reason'], 'tool_calls')
+        self.assertEqual(message['tool_calls'][0]['function']['name'], 'bash')
+        self.assertEqual(
+            json.loads(message['tool_calls'][0]['function']['arguments']),
+            {'command': 'ls -la'})
+        self.assertNotIn('DSML', json.dumps(message, ensure_ascii=False))
+
+    def test_chat_keeps_text_when_no_tools_declared(self) -> None:
+        # 没声明 tools 的请求里，DSML 文本就是正文，不能被改写（宁可漏不可错）。
+        body = _dsml_call('bash', command='ls -la')
+        response = FakeResponse([_sse(
+            {'type': 'response.output_text.delta', 'delta': body},
+            {'type': 'response.completed', 'response': {'usage': {}}},
+        )])
+
+        async def fake_open(auth, payload, **kwargs):
+            return response
+
+        with mock.patch.object(client, '_open_responses', new=fake_open):
+            out = asyncio.run(client.chat({}, {'model': 'xdeepseek-flash-in',
+                                               'messages': []}))
+        message = out['choices'][0]['message']
+        self.assertNotIn('tool_calls', message)
+        self.assertIn('DSML', message['content'])
+
+    def test_chat_rejects_degenerate_dsml(self) -> None:
+        # 只有调用开头、没有闭合（参数被截断）：无法执行，也绝不能当正文下发。
+        body = (_DSML + 'tool_calls>\n'
+                + _DSML + 'invoke name="bash">\n')
+        response = FakeResponse([_sse(
+            {'type': 'response.output_text.delta', 'delta': body},
+            {'type': 'response.completed', 'response': {'usage': {}}},
+        )])
+
+        async def fake_open(auth, payload, **kwargs):
+            return response
+
+        with mock.patch.object(client, '_open_responses', new=fake_open):
+            with self.assertRaises(PlatformError) as caught:
+                asyncio.run(client.chat({}, {
+                    'model': 'xdeepseek-flash-in', 'messages': [],
+                    'tools': _tools('bash')}))
+        self.assertEqual(caught.exception.code, 'degenerate_tool_call')
+
+    def test_chat_rescues_spaced_dsml_variant(self) -> None:
+        # 线上样本的写法：令牌名前面多一个空格（`<｜｜DSML｜｜ calls>`），参数标签
+        # 还带 `string="true"` 这类额外属性，且一个块里有多条 invoke。
+        body = (_DSML + ' calls>\n'
+                + _DSML + ' invoke name="shell">\n'
+                + _DSML + ' parameter name="command" string="true">ls -la'
+                + _DSML_CLOSE + ' parameter>\n'
+                + _DSML_CLOSE + ' invoke>\n'
+                + _DSML + ' invoke name="execute">\n'
+                + _DSML + ' parameter name="code" string="true">console.log(1)'
+                + _DSML_CLOSE + ' parameter>\n'
+                + _DSML_CLOSE + ' invoke>\n'
+                + _DSML_CLOSE + ' calls>')
+        response = FakeResponse([_sse(
+            {'type': 'response.output_text.delta', 'delta': body},
+            {'type': 'response.completed', 'response': {'usage': {}}},
+        )])
+
+        async def fake_open(auth, payload, **kwargs):
+            return response
+
+        with mock.patch.object(client, '_open_responses', new=fake_open):
+            out = asyncio.run(client.chat({}, {
+                'model': 'xdeepseek-flash-in', 'messages': [],
+                'tools': _tools('bash')}))
+        message = out['choices'][0]['message']
+        # `shell` / `execute` 都在 bash 同义组里，唯一命中时映射到已声明的
+        # `bash`；`execute` 的 `code` 参数一并改名为 `command`。
+        calls = message['tool_calls']
+        self.assertEqual([c['function']['name'] for c in calls],
+                         ['bash', 'bash'])
+        self.assertEqual(json.loads(calls[0]['function']['arguments']),
+                         {'command': 'ls -la'})
+        self.assertEqual(json.loads(calls[1]['function']['arguments']),
+                         {'command': 'console.log(1)'})
+        self.assertFalse((message['content'] or '').strip())
+
+    def test_stream_rescues_dsml_tool_call(self) -> None:
+        body = '先看目录。\n' + _dsml_call('bash', command='ls -la') + '\n'
+        response = FakeResponse([_sse(
+            {'type': 'response.output_text.delta', 'delta': body},
+            {'type': 'response.completed',
+             'response': {'usage': {'input_tokens': 3, 'output_tokens': 2}}},
+        )])
+        stream = client._AStudioStream(response, 'xdeepseek-flash-in',
+                                       tool_names=['bash'])
+
+        async def run():
+            return [c async for c in stream.aiter_bytes()]
+
+        text = b''.join(asyncio.run(run())).decode('utf-8')
+        self.assertIn('"tool_calls"', text)
+        self.assertIn('"name": "bash"', text)
+        self.assertIn('"finish_reason": "tool_calls"', text)
+        self.assertNotIn('DSML', text)
 
     def test_read_daily_grant_matches_reason(self) -> None:
         async def fake_json(path, session, **kwargs):

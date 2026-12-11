@@ -62,6 +62,16 @@
 #     → constants.BILLING_MIGRATION_URL / MIGRATION_*，client.migrate_billing /
 #       uid_from_model_token，adapter._chat_once
 #
+#   · 正文里的工具调用（2026-12-11 实测）：Responses 通道只翻文本、不转发
+#     tools，DeepSeek 系模型（`xdeepseek-flash-in`）会把调用写成 DSML 正文
+#     （tool_calls / invoke / parameter 令牌，竖线全角且可带空格）。这类文本
+#     原样下发时客户端只看到普通回复 + `stop`，Agent 循环静默停住。AStudio
+#     复用 Trae 的还原层 server/platforms/trae/text_tools.py：流式 Sniffer、
+#     非流式 parse_calls，只认客户端声明过的 tools；整轮只剩脚手架时报
+#     degenerate_tool_call，不下发空正文 + stop。
+#     → client._AStudioStream / client.chat / client.declared_tool_names
+#     测试：test_platform_astudio_adapter.py 的 AStudioClientTest
+#
 # 有意不跟
 #   · 不引入参考包的插件运行时：账号池、选号与网关都在本项目内。
 #   · 不用弹窗返回当作签到成功：唯一判据是「每日登录赠送」流水。
