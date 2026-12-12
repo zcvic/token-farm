@@ -26,6 +26,7 @@ import httpx
 
 from ... import config
 from ..base import PlatformError
+from ..toolschema import sanitize_tools
 from . import constants as C
 from . import dpop, signer, store
 
@@ -846,6 +847,9 @@ def build_chat_body(messages: list[dict], model: str, chat_id: str,
             body[key] = opts[key]
     if body.get('tools') and body.get('tool_choice') in (None, ''):
         body.pop('tool_choice', None)
+    # 一条坏 pattern 会让上游把整个 tools 数组判成 11133/11129（请求级失败），
+    # 出站前把 NUL / RE2 编不过的 pattern 摘掉，见 platforms/toolschema.py。
+    sanitize_tools(body)
     return body
 
 

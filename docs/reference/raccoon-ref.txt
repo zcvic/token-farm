@@ -515,9 +515,11 @@
 #     （含超大重复次数 / 超深嵌套）时，上游会把**整个 tools 数组**判成 11133/11129，
 #     整请求失败且与账号无关。修法是出站前只删 `pattern` 字段：`properties` /
 #     `$defs` / `definitions` 下的键是属性名（`properties.pattern` 是用户数据，不能
-#     删），`enum` / `const` / `default` / `examples` 下是字面值不递归。本仓 Python
-#     网关没有统一的 schema 清洗钩子（Go 侧 upstream/internal/upstream/
-#     schema_normalize.go 是另一套运行时），留作候选，不只为 raccoon 单独挂。
+#     删），`enum` / `const` / `default` / `examples` 下是字面值不递归。2026-12-12
+#     已落 Python 侧共用钩子 `server/platforms/toolschema.py`：CodeArts / Raccoon
+#     在 `build_chat_body` / `chat_body` 出站前清洗（正常 pattern 不动，坏 pattern
+#     只删该键、不伤兄弟字段）；`patternProperties` 的键与非字符串 `pattern` 一并
+#     处理，回归 `server/tests/test_tool_schema.py`。
 #   · `3a3c96b22d` CodeBuddy 11133（图片 / 工具格式被拒）分类：本仓
 #     client.classify 已把任何 4xx / code!=0 归 400 bad_request（请求级、不冷却、
 #     不换号），语义已覆盖；参考仓额外的图片 mime 白名单不取——本仓 raccoon

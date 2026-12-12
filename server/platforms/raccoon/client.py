@@ -30,6 +30,7 @@ import httpx
 
 from ... import config
 from ..base import PlatformError
+from ..toolschema import sanitize_tools
 from . import constants as C
 
 __all__ = [
@@ -707,7 +708,9 @@ def chat_body(body: dict) -> dict:
       可预期语义；要控制思考请用 `raccoon_thinking`；
     · `max_tokens` 缺省时补 16k：留太小会得到「只有思考没有正文」；
       客户端只发 OpenAI 新字段 `max_completion_tokens` 时沿用它的预算；
-    · `verbose: true` 是官方客户端会带的字段，上游用它回 usage。
+    · `verbose: true` 是官方客户端会带的字段，上游用它回 usage；
+    · `tools` / `functions` 的 pattern 先过共用出站清洗：上游会因一条 NUL /
+      RE2 编不过的 pattern 把整个 tools 数组拒掉（见 platforms/toolschema.py）。
     """
     payload = dict(body or {})
     payload.pop('reasoning_effort', None)
@@ -718,6 +721,7 @@ def chat_body(body: dict) -> dict:
             or C.DEFAULT_MAX_TOKENS
     payload.setdefault('verbose', True)
     payload.setdefault('stream', False)
+    sanitize_tools(payload)
     return payload
 
 
