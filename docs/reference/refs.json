@@ -226,7 +226,7 @@
       "tests": [
         "server/tests/test_platform_raccoon_adapter.py"
       ],
-      "note": "候选未取：v2→v1 默认顺序、≥400ms 节流、输出 16K 强制封顶"
+      "note": "候选未取：v2→v1 默认顺序、输出 16K 强制封顶（≥400ms 节流已按 request_interval 默认 500ms 落地）"
     },
     "raccoon/dsh-connect": {
       "ref": "docs/reference/raccoon-ref.txt",
