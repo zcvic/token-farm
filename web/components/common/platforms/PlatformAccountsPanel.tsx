@@ -830,7 +830,9 @@ export function PlatformAccountsPanel({
     if (!value) {
       notify.warn(platform === 'tabbit'
         ? t('platforms.loginCallbackRequiredTabbit')
-        : t('platforms.loginCallbackRequired'));
+        : platform === 'discovery'
+          ? t('platforms.loginCallbackRequiredDiscovery')
+          : t('platforms.loginCallbackRequired'));
       return;
     }
     setCallbackBusy(true);
@@ -1161,6 +1163,9 @@ export function PlatformAccountsPanel({
   const loginNeedsLoopback = supportsLoginCallback && platform !== 'loomy'
     // Tabbit 是「打开登录页 + 粘贴 Cookie」，没有回环回调，别提示「必须同机」。
     && platform !== 'tabbit'
+    // Discovery 是「打开登录页 + 自动读本机 Cookie」，读不到时粘贴也能用；
+    // 同机只是自动读取更省事，不是硬性前提。
+    && platform !== 'discovery'
     // AutoClaw 国内是纯短信登录，压根没有浏览器回调，别提示「必须同机」。
     && !(autoclawLogin && realmScope === 'cn');
   /**
@@ -2452,7 +2457,9 @@ export function PlatformAccountsPanel({
                         ? t('platforms.loginDescDumate')
                         : platform === 'tabbit'
                           ? t('platforms.loginDescTabbit')
-                          : autoclawLogin
+                          : platform === 'discovery'
+                            ? t('platforms.loginDescDiscovery')
+                            : autoclawLogin
                             ? t('platforms.loginDescAutoclaw')
                             : loginNeedsLoopback
                               ? t('platforms.loginDesc')
@@ -2603,7 +2610,9 @@ export function PlatformAccountsPanel({
                   <div className="text-[11px] font-medium text-foreground">
                     {platform === 'tabbit'
                       ? t('platforms.loginCallbackLabelTabbit')
-                      : t('platforms.loginCallbackLabel')}
+                      : platform === 'discovery'
+                        ? t('platforms.loginCallbackLabelDiscovery')
+                        : t('platforms.loginCallbackLabel')}
                   </div>
                   <form
                     className="flex items-center gap-1.5"
@@ -2622,7 +2631,9 @@ export function PlatformAccountsPanel({
                               ? t('platforms.loginCallbackPlaceholderAccio')
                               : platform === 'tabbit'
                                 ? t('platforms.loginCallbackPlaceholderTabbit')
-                                : t('platforms.loginCallbackPlaceholder')}
+                                : platform === 'discovery'
+                                  ? t('platforms.loginCallbackPlaceholderDiscovery')
+                                  : t('platforms.loginCallbackPlaceholder')}
                       className="h-8 rounded-xl text-xs"
                       disabled={callbackBusy}
                       autoComplete="off"
@@ -2637,7 +2648,9 @@ export function PlatformAccountsPanel({
                       {callbackBusy ? <Loader2 className="animate-spin" /> : null}
                       {platform === 'tabbit'
                         ? t('platforms.loginCallbackSubmitTabbit')
-                        : t('platforms.loginCallbackSubmit')}
+                        : platform === 'discovery'
+                          ? t('platforms.loginCallbackSubmitDiscovery')
+                          : t('platforms.loginCallbackSubmit')}
                     </Button>
                   </form>
                   <p className="text-[11px] leading-5 text-muted-foreground">
@@ -2651,7 +2664,9 @@ export function PlatformAccountsPanel({
                             ? t('platforms.loginCallbackHintAccio')
                             : platform === 'tabbit'
                               ? t('platforms.loginCallbackHintTabbit')
-                              : t('platforms.loginCallbackHint')}
+                              : platform === 'discovery'
+                                ? t('platforms.loginCallbackHintDiscovery')
+                                : t('platforms.loginCallbackHint')}
                   </p>
                 </div>
               )}

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -552,8 +553,11 @@ class DiscoveryAdapterTest(unittest.TestCase):
         self.assertTrue(self.adapter.checkin_eligible({'has_console_token': True}))
         self.assertFalse(self.adapter.checkin_eligible({'has_console_token': False}))
 
-    def test_no_web_login(self) -> None:
-        self.assertFalse(self.adapter.supports_web_login)
+    def test_web_login_capability(self) -> None:
+        self.assertTrue(self.adapter.supports_web_login)
+        for name in ('login_start', 'login_poll', 'login_cancel',
+                     'login_submit_callback'):
+            self.assertTrue(hasattr(self.adapter, name))
         self.assertTrue(self.adapter.supports_checkin)
         self.assertFalse(self.adapter.realm_aware)
 
@@ -745,6 +749,245 @@ class DiscoveryAdapterTest(unittest.TestCase):
                 asyncio.run(self.adapter.credits('dc_1'))
         self.assertEqual(ctx.exception.status, 401)
         self.assertEqual(ctx.exception.code, 'login_expired')
+
+
+class DiscoveryBrowserLoginTest(unittest.TestCase):
+    """网页登录：本机 Cookie 读取 + 会话校验 + 自动建 Key（全程离线）。"""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self._orig_db = config.DB_PATH
+        config.DB_PATH = Path(self.tmp.name) / 'a.db'
+        db._conn = None
+        db.connect()
+        patch = mock.patch.object(config, 'DATA_DIR', Path(self.tmp.name))
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.adapter = DiscoveryAdapter()
+        from server.platforms.discovery import login as loginmod
+        self.loginmod = loginmod
+        loginmod._sessions.clear()
+        self.addCleanup(loginmod._sessions.clear)
+
+    def tearDown(self) -> None:
+        if db._conn is not None:
+            db._conn.close()
+        db._conn = None
+        config.DB_PATH = self._orig_db
+
+    def _patch_console(self, *, user=None, items=0, created=_KEY,
+                       probe_state='ok', create_side_effect=None):
+        async def fake_validate(token, **kwargs):
+            return dict(user or {'name': '张三', 'phone': '13800000000'})
+
+        async def fake_list(token, **kwargs):
+            return {'items': [], 'total': items}
+
+        async def fake_create(token, name, **kwargs):
+            if create_side_effect is not None:
+                raise create_side_effect
+            self.assertEqual(len(name) <= 20, True)
+            return created
+
+        async def fake_probe(key, **kwargs):
+            return {'state': probe_state, 'message': '', 'models': []}
+
+        patches = [
+            mock.patch.object(client, 'validate_console_token',
+                              new=fake_validate),
+            mock.patch.object(client, 'list_keys', new=fake_list),
+            mock.patch.object(client, 'create_key', new=fake_create),
+            mock.patch.object(client, 'probe', new=fake_probe),
+        ]
+        for item in patches:
+            item.start()
+            self.addCleanup(item.stop)
+
+    def test_start_returns_console_login_page(self) -> None:
+        out = self.loginmod.start(auto=False)
+        self.assertEqual(out['status'], 'pending')
+        self.assertEqual(out['url'], C.CONSOLE_LOGIN_URL)
+        self.assertEqual(out['qr'], '')
+        self.assertIsNone(out['account'])
+
+    def test_submit_cookie_creates_key_and_saves_account(self) -> None:
+        out = self.loginmod.start(auto=False)
+        self._patch_console()
+        done = self.loginmod.submit_callback(
+            out['login_id'], 'uaa-token=uaa-abc; other=1')
+        self.assertEqual(done['status'], 'success')
+        self.assertIn('API Key', done['message'])
+        uid = done['account']['uid']
+        self.assertTrue(done['account']['has_api_key'])
+        self.assertTrue(done['account']['has_console_token'])
+        saved = store.read_account(uid)
+        self.assertEqual(saved['apiKey'], _KEY)
+        self.assertEqual(saved['uaaToken'], 'uaa-abc')
+        self.assertEqual(saved['consolePhone'], '13800000000')
+        self.assertEqual(saved['source'], 'manual')
+
+    def test_relogin_reuses_existing_key_and_same_account(self) -> None:
+        seed = self.adapter.import_account({
+            'api_key': _KEY,
+            'uaa_token': 'uaa-old',
+            'console_phone': '13800000000',
+            'console_name': '张三',
+        })
+        out = self.loginmod.start(auto=False)
+        self._patch_console()
+        with mock.patch.object(
+                client, 'create_key',
+                new=mock.AsyncMock(side_effect=AssertionError('不应新建 Key'))):
+            done = self.loginmod.submit_callback(
+                out['login_id'], 'uaa_token=uaa-new')
+        self.assertEqual(done['status'], 'success')
+        self.assertEqual(done['account']['uid'], seed['uid'])
+        saved = store.read_account(seed['uid'])
+        self.assertEqual(saved['apiKey'], _KEY)
+        self.assertEqual(saved['uaaToken'], 'uaa-new')
+
+    def test_key_limit_saves_console_only_account(self) -> None:
+        cap = PlatformError('该账号已有 10 把 API Key', status=400,
+                            code='key_limit')
+        out = self.loginmod.start(auto=False)
+        self._patch_console(items=10, create_side_effect=cap)
+        done = self.loginmod.submit_callback(
+            out['login_id'], 'uaa-token=uaa-cap')
+        self.assertEqual(done['status'], 'success')
+        self.assertIn('10', done['message'])
+        self.assertFalse(done['account']['has_api_key'])
+        self.assertTrue(done['account']['has_console_token'])
+
+    def test_auto_capture_imports_browser_token(self) -> None:
+        out = self.loginmod.start(auto=False)
+        self._patch_console()
+        with mock.patch.object(
+                self.loginmod, '_READER',
+                new=lambda: [{'token': 'uaa-browser', 'browser': 'Chrome'}]):
+            self.loginmod._watch(out['login_id'])
+        done = self.loginmod.poll(out['login_id'])
+        self.assertEqual(done['status'], 'success')
+        saved = store.read_account(done['account']['uid'])
+        self.assertEqual(saved['uaaToken'], 'uaa-browser')
+        self.assertEqual(saved['source'], 'web')
+
+    def test_stale_token_keeps_session_pending(self) -> None:
+        out = self.loginmod.start(auto=False)
+
+        async def expired(token, **kwargs):
+            raise PlatformError('request is not authenticated', status=401,
+                                code='login_expired')
+
+        with mock.patch.object(client, 'validate_console_token', new=expired):
+            with self.assertRaises(PlatformError):
+                self.loginmod.submit_callback(out['login_id'], 'uaa-stale')
+        self.assertEqual(self.loginmod.poll(out['login_id'])['status'],
+                         'pending')
+
+    def test_auto_capture_uses_browser_cookie_store(self) -> None:
+        from server.platforms.discovery import browser
+        base = Path(self.tmp.name) / 'User Data'
+        profile = base / 'Default'
+        (profile / 'Network').mkdir(parents=True)
+        con = sqlite3.connect(str(profile / 'Network' / 'Cookies'))
+        con.execute('create table cookies (host_key text, name text, '
+                    'encrypted_value blob, value text, creation_utc integer)')
+        con.executemany(
+            'insert into cookies values (?,?,?,?,?)',
+            [('discovery.intern-ai.org.cn', 'uaa-token', b'', 'tok-old', 1),
+             ('.intern-ai.org.cn', 'uaa-token', b'', 'tok-new', 2),
+             ('evilintern-ai.org.cn', 'uaa-token', b'', 'tok-evil', 3),
+             ('discovery.intern-ai.org.cn', 'other', b'', 'x', 4)])
+        con.commit()
+        con.close()
+        with mock.patch.dict('os.environ',
+                             {'DISCOVERY_BROWSER_DATA_DIR': str(base)}):
+            tokens = browser.read_tokens()
+        self.assertEqual([t['token'] for t in tokens], ['tok-new', 'tok-old'])
+
+    def test_console_keys_use_cookie_auth(self) -> None:
+        seen: list[httpx.Request] = []
+
+        def reply(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            if request.method == 'GET':
+                return httpx.Response(200, json={'code': 0,
+                                                 'data': {'items': [],
+                                                          'total': 1}})
+            return httpx.Response(200, json={'code': 0,
+                                             'data': {'key': 'sk-new'}})
+
+        patch = mock.patch.object(
+            config, 'http_client',
+            lambda *a, **k: httpx.AsyncClient(
+                transport=httpx.MockTransport(reply)))
+        with patch:
+            keys = asyncio.run(client.list_keys('uaa-token-x'))
+            key = asyncio.run(client.create_key(
+                'uaa-token-x', 'tf-abcd', idempotency_key='idem'))
+        self.assertEqual(keys['total'], 1)
+        self.assertEqual(key, 'sk-new')
+        for request in seen:
+            self.assertEqual(request.headers.get('cookie'),
+                             'uaa-token=uaa-token-x')
+            self.assertNotIn('authorization', request.headers)
+        self.assertEqual(seen[-1].headers.get('idempotency-key'), 'idem')
+
+    def test_create_key_retries_on_name_conflict(self) -> None:
+        calls: list[str] = []
+
+        async def fake_list(token, **kwargs):
+            return {'items': [], 'total': 0}
+
+        async def fake_create(token, name, **kwargs):
+            calls.append(name)
+            if len(calls) == 1:
+                raise PlatformError('name taken', status=409,
+                                    code='key_name_conflict')
+            return _KEY
+
+        with mock.patch.object(client, 'list_keys', new=fake_list), \
+                mock.patch.object(client, 'create_key', new=fake_create):
+            key = self.loginmod._create_key('uaa-x', '张三')
+        self.assertEqual(key, _KEY)
+        self.assertEqual(len(calls), 2)
+        self.assertNotEqual(calls[0], calls[1])
+
+    def test_stale_key_at_limit_reports_clear_error(self) -> None:
+        seed = self.adapter.import_account({
+            'api_key': _KEY,
+            'uaa_token': 'uaa-old',
+            'console_phone': '13800000000',
+        })
+        out = self.loginmod.start(auto=False)
+        self._patch_console(items=C.CONSOLE_KEY_LIMIT, probe_state='invalid')
+        with self.assertRaises(PlatformError) as ctx:
+            self.loginmod.submit_callback(out['login_id'], 'uaa-new')
+        self.assertEqual(ctx.exception.code, 'key_limit')
+        self.assertIn('已失效', ctx.exception.message)
+        saved = store.read_account(seed['uid'])
+        self.assertEqual(saved['uaaToken'], 'uaa-old')
+
+    def test_console_key_errors_map_to_specific_codes(self) -> None:
+        cases = {
+            C.CODE_KEY_RATE_LIMITED: (429, 'key_rate_limited'),
+            C.CODE_KEY_NO_PLAINTEXT: (502, 'key_no_plaintext'),
+            C.CODE_KEY_NAME_CONFLICT: (409, 'key_name_conflict'),
+        }
+        for code, (status, name) in cases.items():
+            with self.subTest(code=code):
+                patch = mock.patch.object(
+                    config, 'http_client',
+                    lambda *a, **k: httpx.AsyncClient(
+                        transport=httpx.MockTransport(
+                            lambda r, code=code: httpx.Response(
+                                200, json={'code': code, 'msg': 'x'}))))
+                with patch:
+                    with self.assertRaises(PlatformError) as ctx:
+                        asyncio.run(client.create_key('uaa-x', 'tf-1'))
+                self.assertEqual(ctx.exception.status, status)
+                self.assertEqual(ctx.exception.code, name)
 
 
 if __name__ == '__main__':

@@ -22,8 +22,10 @@
     `minimaxcn/` / `minimaxcom/` 为前缀。凭证是 OAuth refresh token，
     对话端点是 Anthropic Messages 兼容（适配器内部翻译成 OpenAI 形状）。
   · Discovery —— 原生实现（Intern TokenPlan），单区域平台，模型名以
-    `discovery/` 为前缀。凭证是一把 API Key，`Bearer` 直连，OpenAI 兼容；
-    上游没有余额接口，额度靠 `GET /v1/models` 探。
+    `discovery/` 为前缀。对话凭证是一把 API Key，`Bearer` 直连，OpenAI 兼容；
+    上游没有余额接口，额度靠 `GET /v1/models` 探。控制台 `uaa-token` 用于墨点
+    余额 / 签到；网页登录打开控制台登录页后自动读取本机浏览器 Cookie，并自动
+    创建 / 复用一把 API Key（读不到时粘贴 Cookie 兜底）。
   · Kilo —— 原生实现（kilo.ai），单区域平台，模型名以 `kilo/` 为前缀。
     凭证是设备授权码换来的一年期 API token，对话走 `ai-gateway.kilo.ai`
     （OpenRouter schema 的 OpenAI 兼容层），余额是**美元**。

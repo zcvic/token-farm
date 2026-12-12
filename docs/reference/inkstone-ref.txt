@@ -25,8 +25,10 @@
    - 目录 / 额度探针：`GET /v1/models`
 
 2. 控制台 Token（网页登录态 `uaa-token` cookie 的值）
-   - 请求头仍是 `Authorization: Bearer <uaa-token>`（额度接口**不认**
-     `Cookie:` 头；`/keys` 管理接口才只认 cookie，本次不接入）。
+   - 额度接口（`credits/*`、`users/*`）请求头是
+     `Authorization: Bearer <uaa-token>`（**不认** `Cookie:` 头）；
+     `/keys` 管理接口恰好相反：只认 `Cookie: uaa-token=<token>`，
+     Bearer 会回 `-10002`。
    - 必须带浏览器形状的头：`origin`、`referer`（`/token-plan/home`）、
      `sec-fetch-site/mode/dest`、`sec-ch-ua*`、Chrome UA；缺了会被 WAF 拒。
    - 没有 refresh token，过期后重新登录控制台复制。
@@ -54,6 +56,18 @@
 - 公共模型元数据（免登录）：
   `GET /api/tokenplan/v1/public/models?page=1&page_size=50`
   - 本仓库暂未用它替换聊天目录；`/v1/models`（Key 能实际调用）才是权威清单。
+- API Key 管理（**只认 `Cookie: uaa-token=…`**）：
+  - `GET /api/tokenplan/v1/keys`：`data.items[]`（`id` / `name` / `status` /
+    `created_at` / `masked_key`）+ `data.total`（缺省看 `data.total_count`）。
+    列表**不返回明文**，所以「复用现有 Key」只能由用户粘贴。
+  - `POST /api/tokenplan/v1/keys`，body `{name}`，请求头
+    `Idempotency-Key: <uuid>`；成功 `data.key` 是**唯一一次**的明文。
+    Key 名上限 20 字符，单账号上限 10 把。
+  - `DELETE /api/tokenplan/v1/keys/{id}`。
+  - 业务码：`-15100` 创建被软风控（稍后重试）；`-15108` 创建成功但响应没带
+    明文；`-15109` Key 名被占用（换名重试）。
+  - 新建的 Key 可能几秒内还不能用（探针 401/403），参考实现会退避重试；
+    本仓登录流程不立即探新 Key，落盘后由第一次对话自然验证。
 
 统一信封与错误
 --------------
@@ -68,9 +82,16 @@
 
 - `server/platforms/discovery/constants.py`：控制台地址 / 路径 / 浏览器头。
 - `server/platforms/discovery/client.py`：控制台 `credits/balance`、
-  `credits/packages`、`users/validate`、`users/free-grant`。
+  `credits/packages`、`users/validate`、`users/free-grant`，以及 `/keys`
+  列表 / 创建 / 删除（Cookie 认证）。
+- `server/platforms/discovery/browser.py`：只读扫描本机 Chrome / Edge / Brave /
+  Chromium 的 Cookie 库，取 `intern-ai.org.cn` 下的 `uaa-token`（DPAPI +
+  AES-256-GCM，Chromium ≥ 130 剥 `sha256(host_key)` 前缀）。
+- `server/platforms/discovery/login.py`：网页登录状态机——打开登录页、轮询
+  本机 Cookie、校验会话、自动创建 / 复用 API Key，粘贴 Cookie 兜底。
 - `server/platforms/discovery/adapter.py`：`credits()`、`checkin()`、
-  `checkin_eligible()`、`refresh_account()` 的两种凭据探活。
+  `checkin_eligible()`、`refresh_account()` 的两种凭据探活，以及
+  `login_start/poll/cancel/submit_callback`。
 - `server/platforms/discovery/store.py`：`apiKey` + `uaaToken` 存储 / 脱敏 /
   uid 派生（先按已有 Key，再按已有 Token 命中同一账号）。
 - `server/tests/test_platform_discovery_adapter.py`：控制台接口全部用
@@ -81,7 +102,7 @@
 
 - `7e224b7bff`：参考 CLI 在安装多个浏览器时让用户选择用哪个打开登录页
   （`metadata.browser` 随凭证保存，续期沿用同一个浏览器；不同浏览器的
-  macOS Keychain 项互不相通）。本仓库的端砚 / Discovery 走 API Key 与手工
-  复制控制台 Token，没有「起浏览器登录」这一步，选择器与浏览器路径探测
-  不适用。
+  macOS Keychain 项互不相通）。本仓的网页登录打开控制台登录页后按「最新
+  写入」的顺序读本机所有 Chromium 系浏览器的 Cookie，不询问用户选浏览器；
+  登录页本身也不依赖「用哪个浏览器打开」。
 

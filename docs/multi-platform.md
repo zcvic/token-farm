@@ -646,9 +646,35 @@ Cline 的登录是两段：先 WorkOS 授权，再用 WorkOS token 换 Cline 凭
   靠它，WorkOS token **不进账号文件**；
 - 换来的 refresh token 一次性轮换：适配器每次刷新都先落盘新的，再拿去发请求。
 
-三个新平台都不实现 `login_submit_callback` / `login_submit_code`，所以前端不会
-显示「粘回调 / 粘验证码」的输入框，也不会提示「必须与浏览器同机」——这两项能力
-是按 `hasattr(adapter, ...)` 推导的，不是按平台名硬编码。
+三个新平台都不实现 `login_submit_code`，所以前端不会显示「粘验证码」的输入框。
+Kilo 与 Cline 也不实现 `login_submit_callback`（没有可粘贴的回调），Discovery
+则实现了它：本机 Cookie 读不到时粘贴控制台 Cookie 兜底。这些能力是按
+`hasattr(adapter, ...)` 推导的，不是按平台名硬编码。
+
+### 网页登录（Discovery，打开控制台登录页 + 读本机浏览器 Cookie）
+
+书生·端砚控制台的登录态是一枚 `uaa-token` Cookie，没有设备码、没有回环回调，
+也没有可供本仓兑换的 OAuth 授权页。所以「网页登录」分两段：
+
+- `login_start()` 返回控制台登录页 `https://discovery.intern-ai.org.cn/token-plan/home`，
+  前端用浏览器打开；用户在页面里用密码 / 短信 / 扫码完成登录。
+- 后台线程每 1.5 秒**只读**扫描本机 Chrome / Edge / Brave / Chromium 的
+  `User Data/*/Network/Cookies`，筛出 `intern-ai.org.cn` 域下的 `uaa-token`。
+  Cookie 值是 `v10` / `v11` + AES-256-GCM，master key 从 `Local State` 的
+  `os_crypt.encrypted_key` 经 DPAPI 解出；Chromium ≥ 130 明文前 32 字节是
+  `sha256(host_key)`，剥掉才是真正的值。`v20`（app-bound）解不了，直接跳过。
+- 读到新 token 后调 `users/validate` 校验会话；按「会话 → 手机号 → 邮箱」找同一条
+  账号，已有 Key 还能用就复用，否则在控制台 `POST /api/tokenplan/v1/keys` 新建一把
+  （Key 名 `tf-<指纹4>-<随机4>`，带 `Idempotency-Key`）。账号上限 10 把 Key，达到
+  上限时只保存控制台会话并提示去控制台删一把或手工粘贴现有 Key。
+- `login_submit_callback()` 接受整段 Cookie、`uaa-token=…`、裸 token，或
+  `{"api_key": "…", "uaa_token": "…"}` JSON，走同一条校验 / 建 Key 流程；面板与
+  浏览器不在同一台机器时靠它完成登录。
+
+Cookie 库被浏览器占用时，实现用共享读把 `Cookies` 及其 WAL 复制到临时目录再查，
+不修改浏览器文件。`DISCOVERY_BROWSER_DATA_DIR` 可覆盖 User Data 目录（测试 / 非标准
+安装）。这条路径**不是** `import_from_desktop`：它只读浏览器 Cookie，不读也不回写
+任何桌面客户端。
 
 ### 前端：国内版 / 国际版切换（Trae）
 
@@ -1049,7 +1075,7 @@ data/platforms/trae/accounts/<uid>.json
 | Loomy | `platforms/loomy/` | `s_` | `session` |
 | DuMate | `platforms/dumate/` | `dm_` | `cookie`（BDUSS 为核心） |
 | MiniMax Code | `platforms/minimax/` | `mm_` | `token` / `refreshToken` |
-| Discovery | `platforms/discovery/` | `dc_` | `apiKey`（对话）+ `uaaToken`（控制台：墨点 / 签到），可只给一种 |
+| Discovery | `platforms/discovery/` | `dc_` | `apiKey`（对话）+ `uaaToken`（控制台：墨点 / 签到），可只给一种；网页登录会自动读本机浏览器 Cookie 并建 Key |
 | Kilo | `platforms/kilo/` | `kl_` | `token`（一年期，无 refresh） |
 | Cline | `platforms/cline/` | `cl_` | `refreshToken`（+ 缓存的 `token`） |
 | 豆包 | `platforms/doubao/` | `db_` | `cookie`（`sessionid` 为稳定标识） |
@@ -1060,7 +1086,8 @@ data/platforms/trae/accounts/<uid>.json
 
 三个新平台（Discovery / Kilo / Cline）与豆包都**没有** `desktopPath`：它们不读也
 不回写本机客户端，`import_from_desktop` 不存在，管理端的「从本机导入」入口不会
-出现。
+出现。Discovery 的网页登录会另读本机**浏览器** Cookie（见上文），那是登录流程的
+一部分，不是账号文件层面的桌面导入。
 
 单账号文件字段：
 

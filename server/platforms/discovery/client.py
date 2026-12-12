@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import json
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -36,6 +37,7 @@ from . import constants as C
 __all__ = ['probe', 'fetch_models', 'chat', 'open_chat', 'parse_error',
            'normalize_body', 'is_transient_rejection',
            'fetch_credits', 'claim_free_grant', 'validate_console_token',
+           'list_keys', 'create_key', 'delete_key',
            'parse_balance', 'parse_packages']
 
 
@@ -318,10 +320,15 @@ async def fetch_models(api_key: str, *, proxy: str | None = None,
     return parse_models(payload)
 
 
-# ── 控制台（墨点 / 签到）────────────────────────────────────
-def _console_headers(token: str) -> dict[str, str]:
-    return {
-        'Authorization': f'Bearer {token}',
+# ── 控制台（墨点 / 签到 / Key 管理）────────────────────────
+def _console_headers(token: str, *, auth: str = 'bearer') -> dict[str, str]:
+    """控制台请求头。
+
+    额度接口只认 `Authorization: Bearer <uaa-token>`，`/keys` 管理接口
+    2026-11 实测只认会话 Cookie（同一枚 token 作 Cookie 才 200），所以两种
+    认证方式分开构造，绝不把整串 Cookie 塞进 Bearer。
+    """
+    headers = {
         'Accept': 'application/json',
         'Accept-Language': 'zh-CN',
         'Origin': C.CONSOLE_URL,
@@ -335,20 +342,52 @@ def _console_headers(token: str) -> dict[str, str]:
         'Sec-CH-UA-Platform': '"Windows"',
         'User-Agent': C.CONSOLE_UA,
     }
+    if auth == 'cookie':
+        headers['Cookie'] = f'uaa-token={token}'
+    else:
+        headers['Authorization'] = f'Bearer {token}'
+    return headers
+
+
+def _console_code_error(code: object, message: str,
+                        payload: object) -> PlatformError:
+    """把控制台业务码映射成 `PlatformError`。
+
+    `/keys` 与额度接口共用一套信封，但只有 Key 管理会回 -151xx 那组码；
+    在同一个地方映射，避免两条错误路径（HTTP >= 400 与 HTTP 200 + code≠0）
+    对同一个码给出不同状态。
+    """
+    text = message or f'控制台返回 code {code}'
+    if code == C.CODE_NOT_AUTH:
+        return PlatformError(text, status=401, code='login_expired',
+                             payload=payload)
+    if code == C.CODE_PHONE_REQUIRED:
+        return PlatformError(text or '控制台账号未绑定手机号', status=400,
+                             code='ineligible', payload=payload)
+    if code == C.CODE_KEY_RATE_LIMITED:
+        return PlatformError(text, status=429, code='key_rate_limited',
+                             payload=payload)
+    if code == C.CODE_KEY_NO_PLAINTEXT:
+        return PlatformError(text, status=502, code='key_no_plaintext',
+                             payload=payload)
+    if code == C.CODE_KEY_NAME_CONFLICT:
+        return PlatformError(text, status=409, code='key_name_conflict',
+                             payload=payload)
+    return PlatformError(text, status=400, code='console_error',
+                         payload=payload)
 
 
 def _console_error(response: httpx.Response, payload: object,
                    text: str) -> PlatformError:
     message = _error_text(payload, text[:200] or f'HTTP {response.status_code}')
     code = payload.get('code') if isinstance(payload, dict) else None
-    if response.status_code in (401, 403) or code == C.CODE_NOT_AUTH:
+    if response.status_code in (401, 403):
         return PlatformError(message, status=401, code='login_expired',
                              payload=payload)
-    if code == C.CODE_PHONE_REQUIRED:
-        return PlatformError(message or '控制台账号未绑定手机号', status=400,
-                             code='ineligible', payload=payload)
-    return PlatformError(message, status=400, code='console_error',
-                         payload=payload)
+    if code is None:
+        return PlatformError(message, status=400, code='console_error',
+                             payload=payload)
+    return _console_code_error(code, message, payload)
 
 
 def _console_data(payload: object, what: str) -> dict:
@@ -359,13 +398,7 @@ def _console_data(payload: object, what: str) -> dict:
     code = payload.get('code')
     if isinstance(code, (int, float)) and code != 0:
         message = str(payload.get('msg') or f'{what} 返回 code {code}')
-        if code == C.CODE_NOT_AUTH:
-            raise PlatformError(message, status=401, code='login_expired',
-                                payload=payload)
-        raise PlatformError(message, status=400,
-                            code='ineligible' if code == C.CODE_PHONE_REQUIRED
-                            else 'console_error',
-                            payload=payload)
+        raise _console_code_error(code, message, payload)
     data = payload.get('data')
     return data if isinstance(data, dict) else {}
 
@@ -374,22 +407,26 @@ async def _console_call(method: str, path: str, token: str, *,
                         proxy: str | None,
                         timeout: float = C.CONSOLE_TIMEOUT,
                         body: dict | None = None,
+                        headers: dict[str, str] | None = None,
+                        auth: str = 'bearer',
                         what: str = '') -> dict:
     key = str(token or '').strip()
     if not key:
         raise PlatformError('缺少控制台 Token（uaa-token）', status=401,
                             code='login_expired')
     label = what or path
-    headers = _console_headers(key)
+    request_headers = _console_headers(key, auth=auth)
     if body is not None:
-        headers['Content-Type'] = 'application/json'
+        request_headers['Content-Type'] = 'application/json'
+    if headers:
+        request_headers.update(headers)
     try:
         async with config.http_client(
                 httpx.Timeout(timeout, connect=10),
                 proxy=_selected_proxy(proxy), lane='discovery') as client:
             response = await client.request(
                 method, C.CONSOLE_URL + path,
-                headers=headers,
+                headers=request_headers,
                 content=None if body is None else json.dumps(
                     body, ensure_ascii=False).encode('utf-8'))
     except httpx.HTTPError as exc:
@@ -530,6 +567,58 @@ async def validate_console_token(token: str, *, proxy: str | None = None,
     return await _console_call('GET', C.USERS_VALIDATE_PATH, token,
                                proxy=proxy, timeout=timeout,
                                what='会话校验')
+
+
+# ── 控制台 API Key 管理（只认 Cookie 会话）──────────────────
+async def list_keys(token: str, *, proxy: str | None = None,
+                    timeout: float = C.CONSOLE_TIMEOUT) -> dict:
+    """列出账号上的 API Key。
+
+    返回 `{items: [...], total: n}`。列表只给 `masked_key`，明文只在创建时
+    返回一次，所以「复用现有 Key」必须由用户粘贴，不能从列表里读出来。
+    """
+    data = await _console_call('GET', C.CONSOLE_KEYS_PATH, token,
+                               proxy=proxy, timeout=timeout, auth='cookie',
+                               what='API Key 列表')
+    items = data.get('items')
+    items = items if isinstance(items, list) else []
+    total = data.get('total', data.get('total_count'))
+    try:
+        count = int(total)
+    except (TypeError, ValueError):
+        count = len(items)
+    return {'items': items, 'total': max(count, len(items))}
+
+
+async def create_key(token: str, name: str, *,
+                     idempotency_key: str = '',
+                     proxy: str | None = None,
+                     timeout: float = C.CONSOLE_TIMEOUT) -> str:
+    """在控制台新建一把 API Key，返回**明文**（只此一次）。
+
+    控制台的 Key 名上限 20 字符；调用方负责生成短名。`Idempotency-Key`
+    防止网络抖动时重复创建。
+    """
+    headers = {'Idempotency-Key': idempotency_key} if idempotency_key else None
+    data = await _console_call('POST', C.CONSOLE_KEYS_PATH, token,
+                               proxy=proxy, timeout=timeout, auth='cookie',
+                               headers=headers, body={'name': name},
+                               what='创建 API Key')
+    key = str(data.get('key') or '').strip()
+    if not key:
+        raise PlatformError(
+            '控制台创建了 API Key，但没有返回明文；请到控制台 Key 页面复制一把',
+            status=502, code='key_no_plaintext')
+    return key
+
+
+async def delete_key(token: str, key_id: str, *, proxy: str | None = None,
+                     timeout: float = C.CONSOLE_TIMEOUT) -> dict:
+    """删除一把控制台 API Key（仅在创建失败需要清理孤儿时使用）。"""
+    return await _console_call(
+        'DELETE', f'{C.CONSOLE_KEYS_PATH}/{quote(str(key_id), safe="")}',
+        token, proxy=proxy, timeout=timeout, auth='cookie',
+        what='删除 API Key')
 
 
 # ── 对话 ────────────────────────────────────────────────────

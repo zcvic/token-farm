@@ -156,8 +156,9 @@ class DiscoveryAdapter(PlatformAdapter):
     # 签到走控制台 Token 的免费墨点领取；只有 API Key 的账号跳过（见
     # `checkin_eligible`）。
     supports_checkin = True
-    # 两种凭据都没有网页登录流程（控制台登录要浏览器，这里只收粘贴的 token）。
-    supports_web_login = False
+    # 网页登录：打开控制台登录页 → 自动读取本机浏览器 Cookie → 校验会话并
+    # 创建 / 复用 API Key。读不到本机 Cookie 时可粘贴，因此也支持远程部署。
+    supports_web_login = True
     # API Key 与控制台 Token 是两种独立凭据：导入弹窗分两个输入框。
     import_fields = ('key', 'cookie')
     # 单区域平台。
@@ -288,6 +289,14 @@ class DiscoveryAdapter(PlatformAdapter):
             'nickname': _pick(raw, 'nickname', 'displayName')
             or str(old.get('nickname') or ''),
             'email': _pick(raw, 'email') or str(old.get('email') or ''),
+            # 控制台账号身份（users/validate 的结果）：网页登录复登时用它把
+            # 新会话落回同一条账号，而不是每次多建一个号。不对外暴露。
+            'consoleName': _pick(raw, 'console_name', 'consoleName')
+            or str(old.get('consoleName') or ''),
+            'consolePhone': _pick(raw, 'console_phone', 'consolePhone')
+            or str(old.get('consolePhone') or ''),
+            'consoleEmail': _pick(raw, 'console_email', 'consoleEmail')
+            or str(old.get('consoleEmail') or ''),
             'proxy': _pick(raw, 'proxy', 'egress') or str(old.get('proxy') or ''),
             'proxy_session': _pick(raw, 'proxy_session', 'proxySession')
             or str(old.get('proxy_session') or ''),
@@ -321,6 +330,26 @@ class DiscoveryAdapter(PlatformAdapter):
         self._credits.pop(uid, None)
         self._checkin_locks.pop(uid, None)
         return store.delete_account(account_id)
+
+    # ── 网页登录 ──────────────────────────────────────────
+    def login_start(self, *, realm: str | None = None,
+                    mode: str | None = None) -> dict:
+        """打开控制台登录页；后台自动读取本机浏览器里的 `uaa-token`。"""
+        from . import login as loginmod  # noqa: PLC0415 —— login 反向依赖 adapter
+        return loginmod.start(realm, mode or '')
+
+    def login_poll(self, login_id: str) -> dict:
+        from . import login as loginmod  # noqa: PLC0415
+        return loginmod.poll(login_id)
+
+    def login_cancel(self, login_id: str) -> bool:
+        from . import login as loginmod  # noqa: PLC0415
+        return loginmod.cancel(login_id)
+
+    def login_submit_callback(self, login_id: str, callback: str) -> dict:
+        """粘贴控制台 Cookie / uaa-token（读不到本机 Cookie 时的兜底）。"""
+        from . import login as loginmod  # noqa: PLC0415
+        return loginmod.submit_callback(login_id, callback)
 
     async def refresh_account(self, account_id: str, *,
                               force: bool = False) -> dict:

@@ -21,7 +21,7 @@ IP / 模型白名单、用量与日志。在此之上新增：
 | Loomy 适配器 | `server/platforms/loomy/` | 账号 / 微信扫码登录（含手机号补绑）/ 手机验证码登录 / 本机会话导入 / 签到 / 积分 / 模型 / 对话；账号服务与 OpenAI 兼容网关均为原生实现，无额外部署 |
 | DuMate 适配器 | `server/platforms/dumate/` | 账号（网页 Cookie）/ 百度 Passport 扫码登录 / token 兑换与缓存 / 签到 / 积分 / 模型（桌面端 → 缓存 → 快照）/ 对话；网关 OpenAI 兼容，单区域前缀 `dumate/` |
 | MiniMax Code 适配器 | `server/platforms/minimax/` | 账号（OAuth 设备码 + 一次性 refresh token）/ 双区（`minimaxcn/`、`minimaxcom/`）/ 签到 / 积分 / M Plan 窗口 / 模型 / 对话；Anthropic Messages 端点由适配器内部翻译成 OpenAI 形状 |
-| Discovery 适配器 | `server/platforms/discovery/` | 账号（API Key + 控制台 `uaa-token`，可只给一种）/ `/v1/models` 额度探针（耗尽 → 402 冻 1 小时）/ 控制台墨点余额（5h/7d 窗口 + 墨点包）/ 每月免费墨点签到（幂等）/ 模型（在线目录 → 内置 8 条）/ 对话；单区域前缀 `discovery/`，无网页登录 |
+| Discovery 适配器 | `server/platforms/discovery/` | 账号（API Key + 控制台 `uaa-token`，可只给一种）/ `/v1/models` 额度探针（耗尽 → 402 冻 1 小时）/ 控制台墨点余额（5h/7d 窗口 + 墨点包）/ 每月免费墨点签到（幂等）/ 网页登录（打开控制台登录页 + 自动读取本机 Chrome / Edge / Brave / Chromium 的 `uaa-token`，自动创建 / 复用 API Key，读不到时粘贴 Cookie 兜底）/ 模型（在线目录 → 内置 8 条）/ 对话；单区域前缀 `discovery/` |
 | Kilo 适配器 | `server/platforms/kilo/` | 账号（官方设备授权码 → 一年期 token）/ 资料与余额（**美元**）/ 模型（免鉴权 OpenRouter schema → 自动路由兜底）/ 对话；单区域前缀 `kilo/`，无签到、无 refresh |
 | Cline 适配器 | `server/platforms/cline/` | 账号（WorkOS 设备码 → 一次性 refresh token）/ token 轮换（先落盘再使用）/ 模型（免费档 + 全量合并）/ 对话；免费档强制流式并聚合，伪装限流判成 429；单区域前缀 `cline/` |
 | 豆包适配器 | `server/platforms/doubao/` | 账号（网页 Cookie，抓包导入）/ 设备指纹 / 签到 / 额度（`window_limits` 汇总）/ 模型（内置快照）/ 对话（固定 SSE → OpenAI chunk）；上游无 usage，按字符 ÷1.7 估算；单区域前缀 `doubao/`，无扫码登录 |
@@ -347,7 +347,7 @@ MANAGER_REPO = os.environ.get('WB_MANAGER_REPO') or 'zcvic/token-farm'
 | `dumate-ref` | [dumate2api](https://github.com/wearetheone777/dumate2api)（MIT） | DuMate 协议事实来源，**原生重写**、无副本 | 对照端点与业务码，改 `server/platforms/dumate/`，永不 merge |
 | `minimax-ref` | [opencode-minimax-auth](https://www.npmjs.com/package/@magpie-community/opencode-minimax-auth)（MIT） | MiniMax Code 协议事实来源，**原生重写**、无副本 | 对照 OAuth / 签名 / 对话形状，改 `server/platforms/minimax/` |
 | `discovery-ref` | [discovery2api](https://github.com/ZFXing-lite/discovery2api)（MIT） | Discovery 对话 / 探针 / 目录的协议事实来源，**原生重写**、无副本 | 对照 Key 池 / 额度探针 / 目录，改 `server/platforms/discovery/` |
-| `inkstone-ref` | [magpie-community/plugins](https://github.com/magpie-community/plugins)（MIT） | 书生·端砚控制台（墨点余额 / 7d / 5h 窗口 / 免费墨点签到）的协议事实来源，**原生重写**、无副本 | 对照 `packages/inkstone/lib/protocol.mjs`、`quota.mjs`，改同一适配器 |
+| `inkstone-ref` | [magpie-community/plugins](https://github.com/magpie-community/plugins)（MIT） | 书生·端砚控制台（墨点余额 / 7d / 5h 窗口 / 免费墨点签到 / API Key 管理 / 网页登录）的协议事实来源，**原生重写**、无副本 | 对照 `packages/inkstone/lib/protocol.mjs`、`keys.mjs`，改同一适配器 |
 | `kilo-ref` | [kilocode](https://github.com/Kilo-Org/kilocode)（Apache-2.0） | Kilo **官方客户端**的协议事实来源，**原生重写**、无副本 | 对照 `packages/kilo-gateway` 的设备码 / 余额 / 目录，改 `server/platforms/kilo/` |
 | `cline-ref` | [cline2api](https://github.com/luawei1/cline2api)（MIT） | Cline 协议事实来源，**原生重写**、无副本 | 对照 `worker.js` 的设备码 / 伪装头 / 强制流式，改 `server/platforms/cline/` |
 | `doubao-ref` | [doubao2api](https://github.com/yyydsz/doubao2api)（MIT） | 豆包协议事实来源，**原生重写**、无副本 | 对照 Cookie 鉴权 / SSE 事件 / 签到 / 额度，改 `server/platforms/doubao/` |

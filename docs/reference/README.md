@@ -39,11 +39,15 @@
 
 - **状态只在 `refs.json`**：每个来源的 `anchor`（最后一次真正取到内容的提交）、
   `checked`（最后一次核对过的 HEAD）、`repo` / `branch` / `watch` / `tests` 都在
-  那里；`*-ref.txt` 只写**协议事实**与**有意偏离**，不写批次流水、不写散文锚点。
+  那里；`*-ref.txt` 只写**协议事实**、**有意偏离**与**未同步评估**（见下条），
+  不写批次流水、不写散文锚点。
 - **历史交给 git**：逐批说明不另存，`git log -p docs/reference/<file>-ref.txt` 就是流水。
-- **还没同步的**不写进本目录：条目在 `docs/upstream-sync-misakano.md`
-  （`M-` / `B-` / `D-`）与 `docs/upstream-sync-baseline-gaps.md`（`G-`）；
-  本目录只写**已同步**的协议事实与有意偏离。
+- **未同步的怎么记**：`*-ref.txt` 里可以留「候选（记录理由，留待后续）」与
+  「未同步评估（注明参考仓 + `checked`）」——只写**协议事实 + 这次为什么不取**，
+  方便下次接着判断；要推进的条目和优先级仍以 `docs/upstream-sync-misakano.md`
+  （`M-` / `B-` / `D-`）和 `docs/upstream-sync-baseline-gaps.md`（`G-`）为准。
+  某项落地后，把 `*-ref.txt` 里那条改成「已落地：<落点模块> + 回归用例」，
+  不另开批次流水。
 - **参考源只作协议事实来源**：本仓库不 fork、不共享历史、不 vendor 源码
   （`qoder` 例外——`server/platforms/qoder/_vendor/` 是源码副本，按
   `tools/vendor_qoder.py` 整目录升级）。
