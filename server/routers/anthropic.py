@@ -57,7 +57,8 @@ _STOP_REASON = {
     'length': 'max_tokens',
     'tool_calls': 'tool_use',
     'function_call': 'tool_use',
-    'content_filter': 'end_turn',
+    'content_filter': 'refusal',
+    'refusal': 'refusal',
 }
 
 
@@ -451,6 +452,7 @@ def to_openai_request(body: dict) -> dict:
                 # 正确做法：tool 消息只留文字，图片提升到紧随其后的 user 消息。
                 raw_result = block.get('content')
                 result_text = _text_of(raw_result)
+                is_error = block.get('is_error') is True
                 result_images: list[dict] = []
                 if isinstance(raw_result, list):
                     for sub in raw_result:
@@ -464,6 +466,11 @@ def to_openai_request(body: dict) -> dict:
                     result_text = str(raw_result or '')
                 elif not result_text:
                     result_text = '[图片]'  # 上游要求 tool content 非空
+                if is_error:
+                    # OpenAI 的 role:tool 消息没有 is_error 字段，只能把语义写进
+                    # 文本，否则模型会把失败的调用当成正常结果继续推理。
+                    result_text = (f'[tool error] {result_text}'
+                                   if result_text else '[tool error]')
                 tool_images.extend(result_images)
                 tool_results.append({
                     'role': 'tool',
@@ -523,6 +530,10 @@ def to_openai_request(body: dict) -> dict:
     for src, dst in (('temperature', 'temperature'), ('top_p', 'top_p')):
         if body.get(src) is not None:
             out[dst] = body[src]
+    # OpenAI Chat 没有标准 top_k，但上游是 map 透传：能消费就生效，不消费也
+    # 不会报错。丢掉它反而会让 Anthropic 客户端的采样设置静默失效。
+    if body.get('top_k') is not None:
+        out['top_k'] = body['top_k']
     # 推理档位（issue #39）：Anthropic 的 output_config.effort / thinking.budget_tokens
     # → 上游的 reasoning_effort。不映射的话用户选了档位却拿到默认档，且无从自查。
     effort = _reasoning_effort(body)
@@ -986,7 +997,26 @@ class _StreamTranslator:
         out += self._close(index)
         return out
 
+    def _close_before_think(self) -> list[bytes]:
+        """开新思考块前关掉正在打开的正文 / 工具块。
+
+        Anthropic 的 content block 必须按 index 顺序关闭 / 开启；interleaved
+        thinking 可能在正文或工具调用之后再来一段思考，不能让多个块同时打开。
+        """
+        out: list[bytes] = []
+        if self.text_index is not None:
+            out += self._close(self.text_index)
+            self.text_index = None
+        if self.tool_index is not None:
+            out += self._close(self.tool_index)
+            self.tool_index = None
+        return out
+
     def _open_think(self) -> list[bytes]:
+        # 每个 thinking block 的 signature 只覆盖**本块**的正文。若不清空，
+        # 同一轮里第二段思考的签名会把第一段也编进去；客户端回传两段时，
+        # 网关解码后会得到重复的推理内容。
+        self.think_buf = ''
         self.think_index = self.next_index
         self.next_index += 1
         return [_event('content_block_start', {
@@ -1030,6 +1060,8 @@ class _StreamTranslator:
         reasoning = delta.get('reasoning_content')
         if self.thinking and isinstance(reasoning, str) and reasoning:
             if self.think_index is None:
+                # interleaved thinking 可能在正文或工具调用之后再来一段思考。
+                out += self._close_before_think()
                 out += self._open_think()
             self.think_buf += reasoning
             out.append(_event('content_block_delta', {
@@ -1046,6 +1078,7 @@ class _StreamTranslator:
             inline, body = self.think_tag.feed(text)
             if self.thinking and inline:
                 if self.think_index is None:
+                    out += self._close_before_think()
                     out += self._open_think()
                 self.think_buf += inline
                 out.append(_event('content_block_delta', {
@@ -1132,6 +1165,7 @@ class _StreamTranslator:
         inline, body = self.think_tag.flush()
         if self.thinking and inline:
             if self.think_index is None:
+                out += self._close_before_think()
                 out += self._open_think()
             self.think_buf += inline
             out.append(_event('content_block_delta', {
