@@ -948,7 +948,9 @@ async def synthesize_stream(payload: dict, model: str) -> AsyncIterator[dict]:
             'object': 'chat.completion.chunk',
             'created': created,
             'model': model,
-            'choices': [{'index': 0, 'delta': delta,
+            # logprobs 恒为 null：不透传上游，但形状要满足 OpenAI schema——
+            # 严格反序列化的客户端缺这个字段会直接报错（COD-223）。
+            'choices': [{'index': 0, 'delta': delta, 'logprobs': None,
                          'finish_reason': finish}],
         }
         if usage is not None:
@@ -1018,6 +1020,7 @@ def sse_to_completion(chunks: list[object], model: str) -> dict:
         'created': int(time.time()),
         'model': model or C.DEFAULT_MODEL,
         'choices': [{'index': 0, 'message': message,
+                     'logprobs': None,
                      'finish_reason': finish_reason or 'stop'}],
         'usage': usage or {'prompt_tokens': 0, 'completion_tokens': 0,
                            'total_tokens': 0},
