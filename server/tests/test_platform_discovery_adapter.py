@@ -143,6 +143,32 @@ class DiscoveryClientErrorTest(unittest.TestCase):
         self.assertEqual(client.parse_models({}), [])
         self.assertEqual(client.parse_models({'data': 'x'}), [])
 
+    def test_error_body_html_is_stripped(self) -> None:
+        """错误页 HTML 不再整段塞进错误消息（plugins#2342 / #2423）。"""
+        response = httpx.Response(
+            502, text='<html><head><title>502 Bad Gateway</title></head>'
+                      '<body><h1>502 Bad Gateway</h1><p>nginx</p></body></html>')
+        exc = client._response_error(response, response.text, None)
+        self.assertIn('502 Bad Gateway', exc.message)
+        self.assertNotIn('<', exc.message)
+        self.assertNotIn('title', exc.message)
+
+    def test_error_body_masks_token_shapes(self) -> None:
+        jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJl'
+        exc = self._error(500, {'message': f'rejected token {jwt}',
+                                'error': {'code': 'internal'}})
+        self.assertNotIn(jwt, exc.message)
+        self.assertIn('***', exc.message)
+
+    def test_error_body_masks_explicit_secret(self) -> None:
+        response = httpx.Response(
+            500, json={'message': 'bad session abcdef0123456789'})
+        exc = client._response_error(
+            response, response.text, {'message': 'bad session abcdef0123456789'},
+            secrets=('abcdef0123456789',))
+        self.assertNotIn('abcdef0123456789', exc.message)
+        self.assertIn('***', exc.message)
+
 
 class DiscoveryAdapterTest(unittest.TestCase):
     def setUp(self) -> None:

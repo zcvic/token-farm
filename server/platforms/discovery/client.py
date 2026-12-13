@@ -31,6 +31,7 @@ from urllib.parse import quote
 import httpx
 
 from ... import config
+from .. import openai_gateway as gw
 from ..base import PlatformError
 from . import constants as C
 
@@ -178,7 +179,8 @@ def _retry_after(response: httpx.Response) -> int | None:
 
 
 def _response_error(response: httpx.Response, text: str,
-                    payload: object = None) -> PlatformError:
+                    payload: object = None, *,
+                    secrets: tuple[object, ...] = ()) -> PlatformError:
     """把上游错误映射成带「该不该换号 / 冻多久」语义的状态码。
 
     401 = Key 失效（凭证问题，冻了也不会自己好）；
@@ -187,7 +189,10 @@ def _response_error(response: httpx.Response, text: str,
     429 其它 = 限流；
     5xx = 上游故障。
     """
-    message = _error_text(payload, text[:200] or f'上游 HTTP {response.status_code}')
+    message = gw.body_said(
+        _error_text(payload, ''), secrets=secrets) \
+        or gw.body_said(text, secrets=secrets) \
+        or f'上游 HTTP {response.status_code}'
     status = response.status_code
     code = parse_error(payload)
     if status in (401, 403) or code == C.CODE_INVALID_KEY:
@@ -290,7 +295,9 @@ async def probe(api_key: str, *, proxy: str | None = None,
         return {'state': 'ok', 'message': '',
                 'models': parse_models(payload)}
     code = parse_error(payload)
-    message = _error_text(payload, f'HTTP {response.status_code}')
+    message = gw.body_said(_error_text(payload, ''), secrets=(key,)) \
+        or gw.body_said(response.text, secrets=(key,)) \
+        or f'HTTP {response.status_code}'
     if response.status_code in (401, 403) or code == C.CODE_INVALID_KEY:
         return {'state': 'invalid', 'message': message, 'models': []}
     if code == C.CODE_QUOTA:
@@ -316,7 +323,7 @@ async def fetch_models(api_key: str, *, proxy: str | None = None,
         raise _network_error(exc) from exc
     payload = _json(response)
     if response.status_code >= 400:
-        raise _response_error(response, response.text, payload)
+        raise _response_error(response, response.text, payload, secrets=(key,))
     return parse_models(payload)
 
 
@@ -378,8 +385,11 @@ def _console_code_error(code: object, message: str,
 
 
 def _console_error(response: httpx.Response, payload: object,
-                   text: str) -> PlatformError:
-    message = _error_text(payload, text[:200] or f'HTTP {response.status_code}')
+                   text: str, *,
+                   secrets: tuple[object, ...] = ()) -> PlatformError:
+    message = gw.body_said(_error_text(payload, ''), secrets=secrets) \
+        or gw.body_said(text, secrets=secrets) \
+        or f'HTTP {response.status_code}'
     code = payload.get('code') if isinstance(payload, dict) else None
     if response.status_code in (401, 403):
         return PlatformError(message, status=401, code='login_expired',
@@ -435,7 +445,7 @@ async def _console_call(method: str, path: str, token: str, *,
     text = response.text
     payload = _json(response)
     if response.status_code >= 400:
-        raise _console_error(response, payload, text)
+        raise _console_error(response, payload, text, secrets=(key,))
     return _console_data(payload, label)
 
 
@@ -633,7 +643,8 @@ async def chat(api_key: str, body: dict, *, proxy: str | None = None,
             content=json.dumps(body, ensure_ascii=False).encode('utf-8'))
     text = response.text
     if response.status_code >= 400:
-        raise _response_error(response, text, _json(response))
+        raise _response_error(response, text, _json(response),
+                              secrets=(api_key,))
     try:
         payload = json.loads(text)
     except ValueError as exc:
@@ -670,7 +681,7 @@ async def open_chat(api_key: str, body: dict, *, proxy: str | None = None,
                 payload = json.loads(text) if text else None
             except ValueError:
                 payload = None
-            raise _response_error(response, text, payload)
+            raise _response_error(response, text, payload, secrets=(api_key,))
         ctype = str(response.headers.get('content-type') or '').lower()
         if 'text/event-stream' not in ctype:
             text = (await response.aread()).decode('utf-8', errors='replace')

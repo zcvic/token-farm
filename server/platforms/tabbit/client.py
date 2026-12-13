@@ -183,14 +183,16 @@ async def _request(auth: object, method: str, path: str, *,
             code = _refusal_code(payload)
             if status == 403 and code == C.PAYWALL_CODE:
                 raise PlatformError(
-                    _detail_message(payload) or '该模型需要 Tabbit 付费套餐',
+                    gw.body_said(_detail_message(payload), secrets=(cookie,))
+                    or '该模型需要 Tabbit 付费套餐',
                     status=402, code='credits_exhausted', payload=payload)
             if status == 403 and payload is None and text.strip():
                 # 挡在 Tabbit 前面的错误页：与 token 无关，别再换站。
                 raise PlatformError('Tabbit 服务暂时不可用（错误页）',
                                     status=502, code='upstream_error')
             last_error = PlatformError(
-                _detail_message(payload) or f'Tabbit 拒绝了登录（HTTP {status}）',
+                gw.body_said(_detail_message(payload), secrets=(cookie,))
+                or f'Tabbit 拒绝了登录（HTTP {status}）',
                 status=401, code='login_expired', payload=payload)
             continue
         if status >= 400:
@@ -199,7 +201,7 @@ async def _request(auth: object, method: str, path: str, *,
             if stream:
                 await response.aclose()
             payload = _safe_json(text)
-            raise gw.response_error(response, text, payload)
+            raise gw.response_error(response, text, payload, secrets=(cookie,))
         return response, candidate
     raise last_error or PlatformError('Tabbit 账号不可用', status=401,
                                       code='login_expired')
@@ -282,10 +284,12 @@ async def probe_login(auth: object, *, proxy: str | None = None,
             return (payload if isinstance(payload, dict) else {}), candidate
         if response.status_code in (401, 403):
             last_error = PlatformError(
-                _detail_message(payload) or 'Tabbit 未接受这份 Cookie',
+                gw.body_said(_detail_message(payload), secrets=(cookie,))
+                or 'Tabbit 未接受这份 Cookie',
                 status=401, code='login_expired', payload=payload)
             continue
-        last_error = gw.response_error(response, text, payload)
+        last_error = gw.response_error(response, text, payload,
+                                       secrets=(cookie,))
     raise last_error or PlatformError('Tabbit 未接受这份 Cookie', status=401,
                                       code='login_expired')
 

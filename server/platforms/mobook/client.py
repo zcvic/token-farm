@@ -127,8 +127,10 @@ async def open_chat(auth: object, payload: dict, *, proxy: str | None = None,
 
 
 # ── 网页接口（签名）────────────────────────────────────────
-def _web_error(payload: object, status: int, text: str) -> PlatformError:
-    message = gw.error_text(payload, text[:200] or f'HTTP {status}')
+def _web_error(payload: object, status: int, text: str, *,
+               secrets: tuple[object, ...] = ()) -> PlatformError:
+    message = gw.body_said(gw.error_text(payload, ''), secrets=secrets) \
+        or gw.body_said(text, secrets=secrets) or f'HTTP {status}'
     code = payload.get('code') if isinstance(payload, dict) else None
     if status in (401, 403) or code in (401, '401') \
             or any(k in message for k in ('未登录', '登录已过期',
@@ -190,16 +192,18 @@ async def _web_call(path: str, *, tk: str, uid: str, data: dict | None = None,
         return None
     payload = gw.json_or_none(response)
     if payload is None:
-        raise PlatformError('墨宝接口返回的不是 JSON', status=502,
-                            code='bad_upstream')
+        said = gw.body_said(text, secrets=(tk,))
+        raise PlatformError('墨宝接口返回的不是 JSON'
+                            + (f'：{said}' if said else ''),
+                            status=502, code='bad_upstream')
     code = payload.get('code') if isinstance(payload, dict) else None
     success = isinstance(payload, dict) and payload.get('success') is True
     if response.status_code == 401 or code in (401, '401') \
             or any(k in str(payload.get('message') or '')
                    for k in ('未登录', '登录已过期', 'Illegal authorization')):
-        raise _web_error(payload, response.status_code, text)
+        raise _web_error(payload, response.status_code, text, secrets=(tk,))
     if code not in (0, '0', None) and not success:
-        raise _web_error(payload, response.status_code, text)
+        raise _web_error(payload, response.status_code, text, secrets=(tk,))
     return payload.get('data') if isinstance(payload, dict) else None
 
 

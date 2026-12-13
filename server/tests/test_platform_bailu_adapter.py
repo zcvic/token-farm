@@ -20,10 +20,10 @@ from unittest import mock
 
 from server import config, db
 from server.platforms import registry
-from server.platforms.base import PlatformError
 from server.platforms.bailu import adapter as bailu_singleton
 from server.platforms.bailu import catalog, client, constants as C, store
 from server.platforms.bailu.adapter import BailuAdapter
+from server.platforms.base import PlatformError
 
 _KEY = 'sk-bailu-abcdefghijklmnop'
 _COOKIE = 'sid=abc; token=xyz'
@@ -289,6 +289,57 @@ class BailuAdapterTest(unittest.TestCase):
         self.assertIs(registry.get('bailu'), bailu_singleton)
         self.assertEqual(registry.route_model('bailu/bailu-2.8'),
                          ('bailu', 'bailu-2.8', None))
+
+
+class BailuReplySaidTest(unittest.TestCase):
+    """签到 / 门户失败的回复要带出正文，并遮住 Cookie（plugins#2342 / #2387）。"""
+
+    def _run(self, handler, coro):
+        import httpx
+
+        def factory(timeout, **kwargs):
+            return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+        with mock.patch.object(config, 'http_client', new=factory):
+            return asyncio.run(coro())
+
+    def test_claim_5xx_says_what_body_said(self) -> None:
+        import httpx
+
+        def handler(request):
+            return httpx.Response(503, text='{"message":"upstream down"}')
+
+        with self.assertRaises(PlatformError) as caught:
+            self._run(handler, lambda: client.claim(_COOKIE, 'checkin'))
+        self.assertIn('upstream down', caught.exception.message)
+        self.assertIn('503', caught.exception.message)
+
+    def test_claim_html_page_is_stripped_and_cookie_masked(self) -> None:
+        import httpx
+
+        secret = 'abcdefgh12345678'
+        cookie = f'sid={secret}'
+
+        def handler(request):
+            return httpx.Response(
+                502, text='<html><title>502 Bad Gateway</title></html>'
+                          f' sid={secret}')
+
+        with self.assertRaises(PlatformError) as caught:
+            self._run(handler, lambda: client.claim(cookie, 'checkin'))
+        self.assertIn('502 Bad Gateway', caught.exception.message)
+        self.assertNotIn('<', caught.exception.message)
+        self.assertNotIn(secret, caught.exception.message)
+
+    def test_portal_5xx_says_what_body_said(self) -> None:
+        import httpx
+
+        def handler(request):
+            return httpx.Response(500, text='portal exploded')
+
+        with self.assertRaises(PlatformError) as caught:
+            self._run(handler, lambda: client.portal_state(_COOKIE))
+        self.assertIn('portal exploded', caught.exception.message)
 
 
 if __name__ == '__main__':

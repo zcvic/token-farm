@@ -175,8 +175,11 @@ async def portal_state(cookie: str, *, proxy: str | None = None,
         raise PlatformError('门户要求人机验证（Cloudflare），请在浏览器完成验证后'
                             '重新粘贴 Cookie', status=403, code='captcha')
     if response.status_code >= 400:
-        raise PlatformError(f'BAILU 门户返回 HTTP {response.status_code}',
-                            status=502, code='upstream_error')
+        said = gw.body_said(response.text, secrets=(cookie,))
+        raise PlatformError(
+            f'BAILU 门户返回 HTTP {response.status_code}'
+            + (f'：{said}' if said else ''),
+            status=502, code='upstream_error')
     state = _extract_var(response.text, 'S')
     if not isinstance(state, dict):
         raise PlatformError('门户页面结构异常：未找到 var S 数据', status=502,
@@ -215,13 +218,19 @@ async def claim(cookie: str, kind: str, *, captcha_ticket: str = '',
     if response.status_code in (301, 302, 303, 307, 308):
         raise PlatformError('门户会话已过期', status=401, code='login_expired')
     if response.status_code == 429 or response.status_code >= 500:
-        # 参考实现口径：这几类「下次再试」，不当成被拒。
-        raise PlatformError('签到服务暂时不可用，请稍后再试', status=502,
-                            code='upstream_error')
+        # 参考实现口径：这几类「下次再试」，不当成被拒；正文里的话附在后面
+        # （plugins#2342），否则只剩一个状态码，看不出是限流还是网关错误。
+        said = gw.body_said(response.text, secrets=(cookie,))
+        raise PlatformError(
+            '签到服务暂时不可用，请稍后再试'
+            + (f'（HTTP {response.status_code}：{said}）' if said else ''),
+            status=502, code='upstream_error')
     data = gw.json_or_none(response)
     if data is None:
-        raise PlatformError('签到响应不是 JSON', status=502,
-                            code='upstream_error')
+        said = gw.body_said(response.text, secrets=(cookie,))
+        raise PlatformError(
+            '签到响应不是 JSON' + (f'：{said}' if said else ''),
+            status=502, code='upstream_error')
     if response.status_code >= 400:
         raise PlatformError(gw.error_text(data, f'HTTP {response.status_code}'),
                             status=400, code='bad_request', payload=data)

@@ -63,7 +63,8 @@ async def _web_get(path: str, cookie: str, *, proxy: str | None,
         raise _expired('Meoo 网页 Cookie 已失效（被重定向到登录页），请补充新 Cookie')
     payload = gw.json_or_none(response)
     if response.status_code >= 400:
-        raise gw.response_error(response, response.text, payload)
+        raise gw.response_error(response, response.text, payload,
+                                secrets=(cookie,))
     return response, payload
 
 
@@ -265,9 +266,12 @@ async def _cli_call(path: str, api_key: str, *, method: str = 'GET',
     payload = gw.json_or_none(response)
     envelope = payload if isinstance(payload, dict) else {}
     if not response.is_success:
-        raise gw.response_error(response, response.text, payload)
+        raise gw.response_error(response, response.text, payload,
+                                secrets=(api_key,))
     if envelope.get('success') is False:
-        raise PlatformError(gw.error_text(payload, f'{what}失败'),
+        raise PlatformError(gw.body_said(gw.error_text(payload, ''),
+                                         secrets=(api_key,))
+                            or f'{what}失败',
                             status=400, code='bad_request', payload=payload)
     return envelope.get('data')
 
@@ -291,7 +295,8 @@ async def fetch_identity(auth: object, *, proxy: str | None = None,
         raise _expired()
     if not response.is_success:
         raise gw.response_error(response, response.text,
-                                gw.json_or_none(response))
+                                gw.json_or_none(response),
+                                secrets=(api_key,))
     payload = gw.json_or_none(response)
     if isinstance(payload, dict):
         data = payload.get('data')
@@ -404,7 +409,8 @@ async def ensure_project_ak(api_key: str, user_id: str = '', *,
         raise PlatformError('Meoo 云服务额度已满，且没有可复用的已开通项目',
                             status=402, code='credits_exhausted')
     if not response.is_success:
-        raise gw.response_error(response, response.text, created)
+        raise gw.response_error(response, response.text, created,
+                                secrets=(api_key,))
     data = created.get('data') if isinstance(created, dict) else None
     project = str((data or {}).get('url_id') or '')
     if not project:
@@ -480,7 +486,10 @@ async def daily_login(auth: object, *, proxy: str | None = None,
     envelope = payload if isinstance(payload, dict) else {}
     if envelope.get('success') is False:
         raise PlatformError(
-            '每日积分领取失败：' + gw.error_text(payload, '上游拒绝'),
+            '每日积分领取失败：'
+            + (gw.body_said(gw.error_text(payload, ''), secrets=(cookie,))
+               or gw.body_said(payload.get('message'), secrets=(cookie,))
+               or '上游拒绝'),
             status=400, code='bad_request', payload=payload)
     data = envelope.get('data') if isinstance(envelope.get('data'), dict) else {}
     out: dict[str, Any] = {
