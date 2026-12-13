@@ -88,6 +88,11 @@
     平台，模型名以 `coze/` 为前缀。凭证是整段 `.coze.cn` 网页 Cookie（可手工
     粘贴，也可从本机客户端一键导入）；对话是 select_model → message/chat →
     轮询 message/list 的三步链路；额度读 `/agent/quota`（剩余次数），无签到。
+  · DevEco Code（deveco）—— 原生实现（华为 DevEco Studio 内置 AI 编码后端），
+    单区域平台，模型名以 `deveco/` 为前缀。凭证是华为账号的 `accessToken`
+    （Bearer），由约 30 天有效的 `jwtToken` 换发；登录走华为账号 OAuth 回环
+    回调 + tempToken 换 jwtToken。对话是 OpenAI Chat Completions 形状，但
+    GLM-5.3 把思维链混在 `content` 里，适配器拆到 `reasoning_content`。
   · 组合（combo）—— **虚拟平台**：没有账号，只把 `combo/<name>` 按权重
     分发给上面这些真实平台。因此不在界面里露出（`ui_visible=False`）。
 """
@@ -120,6 +125,7 @@ from .tabbit import adapter as tabbit_adapter
 from .astudio import adapter as astudio_adapter
 from .meoo import adapter as meoo_adapter
 from .coze import adapter as coze_adapter
+from .deveco import adapter as deveco_adapter
 from .combo import adapter as combo_adapter
 
 # 注册内置平台。放在 import 之后而不是模块顶层逐个 register，是为了让
@@ -146,6 +152,7 @@ register(tabbit_adapter)
 register(astudio_adapter)
 register(meoo_adapter)
 register(coze_adapter)
+register(deveco_adapter)
 register(combo_adapter)
 
 __all__ = [

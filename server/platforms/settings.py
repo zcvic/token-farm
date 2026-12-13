@@ -313,6 +313,10 @@ _ASTUDIO = _NATIVE_POOL
 _MEOO = _NATIVE_POOL
 # Coze 是原生选号 / 在线目录 / 额度查询（剩余次数），没有签到与保底积分选号。
 _COZE = _NATIVE_POOL
+# DevEco Code 是原生选号 / 在线目录 / 令牌刷新，没有签到、积分 / 余额接口。
+# 所以去掉 `credits_*`：放出来就是「保存成功但行为不变」的假开关。刷新用
+# `request_timeout`，登录取回环回调，不需要 `credits_timeout`。
+_DEVECO = _NATIVE_POOL - {'credits_ttl', 'credits_timeout'}
 # 组合是虚拟平台，没有自己的账号 / 目录，但**会话粘性**直接决定它会不会把
 # 同一段对话拆到多个成员平台（缓存作废，上下文被反复重读）。它与 Trae /
 # Loomy 用同一组开关，运维可以关掉或调整时长，而不必改代码 / 重启。
@@ -339,6 +343,7 @@ _BY_PLATFORM: dict[str, frozenset[str]] = {
     'astudio': _ASTUDIO,
     'meoo': _MEOO,
     'coze': _COZE,
+    'deveco': _DEVECO,
     'combo': _COMBO,
 }
 

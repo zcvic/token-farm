@@ -1,0 +1,659 @@
+"""DevEco Code 平台：账号存储、协议翻译、思维链、登录与适配器策略。
+
+全部离线：上游请求都替换成假实现，**不发出任何真实网络请求**。
+
+钉住的关键事实（来自社区实现 `misakano7545/deveco2api-panel` 与官方客户端
+抓包，详见 `docs/reference/deveco-ref.txt`）：
+
+  · 对话是 OpenAI 形状，流式 / 非流式是两个路径；请求体有白名单；
+  · 只有 Qwen3-VL 收图，其余模型把多模态压成 `[image: url]` 文本；
+  · GLM-5.3 把思维链混在 `content` 里，以 `</think>` 为界；
+  · 错误可能是 HTTP 4xx、200 + SSE error 帧，或 200 + 裸 JSON error；
+  · 凭证是 `accessToken`（Bearer），`jwtToken` 约 30 天，用于换发；
+  · 没有签到，也没有积分 / 余额接口。
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from server import config, db
+from server.platforms import registry
+from server.platforms.base import PlatformError
+from server.platforms.deveco import catalog, client, constants as C, login, store
+from server.platforms.deveco.adapter import DevecoAdapter
+
+
+def _b64(value: dict) -> str:
+    raw = json.dumps(value, separators=(',', ':')).encode('utf-8')
+    return base64.urlsafe_b64encode(raw).decode('ascii').rstrip('=')
+
+
+def _jwt(*, days: int = 10, user_id: str = 'u-1') -> str:
+    header = _b64({'alg': 'HS256', 'typ': 'JWT'})
+    payload = _b64({'exp': int(time.time()) + days * 86400,
+                    'userId': user_id})
+    return f'{header}.{payload}.sig'
+
+
+class DevecoStoreTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        patch = mock.patch.object(config, 'DATA_DIR', Path(self.tmp.name))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_jwt_exp_and_days_left(self) -> None:
+        jwt = _jwt(days=10)
+        exp = store.jwt_exp(jwt)
+        self.assertGreater(exp, time.time() + 9 * 86400)
+        self.assertGreaterEqual(store.jwt_days_left(jwt), 9)
+        self.assertEqual(store.jwt_exp('not-a-jwt'), 0.0)
+        self.assertIsNone(store.jwt_days_left('not-a-jwt'))
+
+    def test_public_account_hides_tokens(self) -> None:
+        jwt = _jwt()
+        saved = store.save_account({
+            'uid': 'dv_1', 'accessToken': 'access-token-123456',
+            'jwtToken': jwt, 'refreshToken': 'refresh-token-xyz',
+            'userId': 'u-1', 'userName': 'Alice',
+        })
+        public = store.public_account(saved)
+        dumped = json.dumps(public, ensure_ascii=False)
+        self.assertTrue(public['has_token'])
+        self.assertTrue(public['has_jwt'])
+        self.assertTrue(public['has_jwt_token'])
+        self.assertEqual(public['user_id'], 'u-1')
+        self.assertGreaterEqual(public['jwt_days_left'], 9)
+        self.assertNotIn('access-token-123456', dumped)
+        self.assertNotIn(jwt, dumped)
+        self.assertNotIn('refresh-token-xyz', dumped)
+
+
+class DevecoCatalogTest(unittest.TestCase):
+    def test_from_catalog_groups_blacklist_and_flags(self) -> None:
+        payload = {
+            'success': True,
+            'body': {
+                'version': 3,
+                'inner_models': [{
+                    'group_name': 'GLM',
+                    'task_default_model_map': {'blacklist': 'blocked-model'},
+                    'model_configs': [
+                        {'model_id': 'GLM-5.1', 'context_window': 200000,
+                         'output': 64000, 'thinking_mode': 'off'},
+                        {'model_id': 'GLM-5.3', 'thinking_mode': 'on',
+                         'reasoning_effort': '{"level":["low","high"]}'},
+                        {'model_id': 'blocked-model'},
+                    ],
+                }],
+            },
+        }
+        models = catalog.from_catalog(payload)
+        by_id = {m['id']: m for m in models}
+        self.assertNotIn('blocked-model', by_id)
+        self.assertEqual(by_id['GLM-5.1']['context_length'], 200000)
+        self.assertEqual(by_id['GLM-5.1']['max_tokens'], 64000)
+        self.assertFalse(by_id['GLM-5.1']['reasoning'])
+        self.assertTrue(by_id['GLM-5.3']['reasoning'])
+        self.assertEqual(by_id['GLM-5.1']['name'], 'GLM-5.1')
+
+    def test_vision_model_gets_image_modality(self) -> None:
+        models = catalog.normalize([
+            {'id': 'Qwen3_VL_235B_A22B_Instruct'},
+            {'id': 'GLM-5.1'},
+        ])
+        self.assertIn('image', models[0]['modalities'])
+        self.assertNotIn('image', models[1]['modalities'])
+
+    def test_seed_models_present(self) -> None:
+        ids = [m['id'] for m in catalog.default_models()]
+        self.assertIn('GLM-5.1', ids)
+        self.assertIn('GLM-5.3', ids)
+        self.assertIn('Qwen3_VL_235B_A22B_Instruct', ids)
+
+    def test_reasoning_effort_variants(self) -> None:
+        models = catalog.normalize([
+            {'model_id': 'a', 'reasoning_effort': 'high'},
+            {'model_id': 'b', 'reasoning_effort': 'null'},
+            {'model_id': 'c',
+             'reasoning_effort': '{"level":["low","high"],"default":"high"}'},
+        ])
+        by_id = {m['id']: m for m in models}
+        self.assertTrue(by_id['a']['reasoning'])
+        self.assertFalse(by_id['b']['reasoning'])
+        self.assertTrue(by_id['c']['reasoning'])
+
+
+class DevecoProtocolTest(unittest.TestCase):
+    def test_ids_follow_client_shape(self) -> None:
+        self.assertRegex(client.session_id(), r'^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$')
+        self.assertRegex(client.message_id(), r'^msg_[0-9a-f]{12}[0-9A-Za-z]{14}$')
+        self.assertRegex(client.chat_id(), r'^[0-9a-f]{32}$')
+
+    def test_build_body_whitelists_fields(self) -> None:
+        body = client.build_body({
+            'model': 'GLM-5.1',
+            'messages': [{'role': 'user', 'content': 'hi'}],
+            'temperature': 0.2,
+            'top_p': 0.9,
+            'seed': 42,
+            'unknown_field': 'dropped',
+        })
+        self.assertEqual(body['model'], 'GLM-5.1')
+        self.assertEqual(body['max_tokens'], C.DEFAULT_MAX_TOKENS)
+        self.assertFalse(body['stream'])
+        self.assertNotIn('stream_options', body)
+        self.assertEqual(body['temperature'], 0.2)
+        self.assertEqual(body['top_p'], 0.9)
+        self.assertEqual(body['seed'], 42)
+        self.assertNotIn('unknown_field', body)
+
+    def test_stream_body_requests_usage(self) -> None:
+        body = client.build_body({
+            'model': 'GLM-5.1', 'stream': True,
+            'messages': [{'role': 'user', 'content': 'hi'}],
+        })
+        self.assertTrue(body['stream'])
+        self.assertEqual(body['stream_options'], {'include_usage': True})
+
+    def test_tool_choice_object_is_normalized(self) -> None:
+        body = client.build_body({
+            'model': 'GLM-5.1',
+            'messages': [],
+            'tools': [{'type': 'function', 'function': {'name': 'f'}}],
+            'tool_choice': {'type': 'function', 'function': {'name': 'f'}},
+        })
+        self.assertEqual(body['tool_choice'], 'required')
+        self.assertEqual(body['tools'][0]['function']['name'], 'f')
+
+    def test_multimodal_flattened_for_text_models(self) -> None:
+        messages = client.normalize_messages([{
+            'role': 'user',
+            'content': [
+                {'type': 'text', 'text': 'look'},
+                {'type': 'image_url',
+                 'image_url': {'url': 'https://example.test/a.png'}},
+            ],
+        }], vision=False)
+        self.assertEqual(messages[0]['content'],
+                         'look\n[image: https://example.test/a.png]')
+
+    def test_multimodal_kept_for_vision_model(self) -> None:
+        content = [{'type': 'image_url',
+                    'image_url': {'url': 'https://example.test/a.png'}}]
+        messages = client.normalize_messages(
+            [{'role': 'user', 'content': content}], vision=True)
+        self.assertEqual(messages[0]['content'], content)
+
+    def test_split_thinking_text(self) -> None:
+        thinking, answer = client.split_thinking_text('think hard</think>answer')
+        self.assertEqual(thinking, 'think hard')
+        self.assertEqual(answer, 'answer')
+        self.assertEqual(client.split_thinking_text('plain'), ('', 'plain'))
+
+    def test_strip_thinking_nonstream(self) -> None:
+        payload = {'choices': [{'message': {
+            'role': 'assistant', 'content': 'think hard</think>answer'}}]}
+        client.strip_thinking_nonstream(payload, strip=True)
+        message = payload['choices'][0]['message']
+        self.assertEqual(message['reasoning_content'], 'think hard')
+        self.assertEqual(message['content'], 'answer')
+
+    def test_error_status(self) -> None:
+        self.assertEqual(client.error_status(
+            {'type': 'UserSessionLimitExceeded'}), 429)
+        self.assertEqual(client.error_status({'code': '401'}), 401)
+        self.assertEqual(client.error_status({'code': 503}), 503)
+        self.assertEqual(client.error_status({'code': 'oops'}), 502)
+
+    def test_extract_http_error(self) -> None:
+        error = client.extract_http_error(400, {'errorMsg': 'bad input'})
+        self.assertEqual(error['message'], 'bad input')
+        error = client.extract_http_error(500, None, 'upstream down')
+        self.assertIn('upstream down', error['message'])
+
+    def test_business_error_shapes(self) -> None:
+        with self.assertRaises(PlatformError) as caught:
+            client._check_business_error({'error': 'token expired'})
+        self.assertEqual(caught.exception.status, 502)
+        # 有 choices 时，旁挂的 error 不改变正常结果。
+        client._check_business_error({
+            'error': {'message': 'warning'},
+            'choices': [{'message': {'content': 'ok'}}],
+        })
+        with self.assertRaises(PlatformError) as caught:
+            client._check_business_error({'errorCode': 4016,
+                                          'errorMsg': 'bad token'})
+        self.assertEqual(caught.exception.status, 401)
+
+
+class _FakeResponse:
+    def __init__(self, lines: list[str]) -> None:
+        self._lines = lines
+        self.closed = False
+
+    async def aiter_lines(self):
+        for line in self._lines:
+            yield line
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+class DevecoStreamTest(unittest.TestCase):
+    def _collect(self, lines: list[str], *, model: str = 'GLM-5.3',
+                 strip: bool = True) -> tuple[str, _FakeResponse]:
+        response = _FakeResponse(lines)
+        stream = client._DevecoStream(response, model, strip=strip)
+
+        async def run() -> str:
+            await stream.prime()
+            out: list[bytes] = []
+            async for chunk in stream.aiter_bytes():
+                out.append(chunk)
+            return b''.join(out).decode('utf-8')
+
+        return asyncio.run(run()), response
+
+    def test_thinking_split_in_stream(self) -> None:
+        text, response = self._collect([
+            'id: 1',
+            'data: {"id":"x","object":"chat.completion.chunk",'
+            '"choices":[{"index":0,"delta":{"content":"think"},'
+            '"finish_reason":null}]}',
+            'data: {"id":"x","object":"chat.completion.chunk",'
+            '"choices":[{"index":0,"delta":{"content":"</think>answer"},'
+            '"finish_reason":null}]}',
+            'data: {"id":"x","object":"chat.completion.chunk",'
+            '"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],'
+            '"usage":{"prompt_tokens":1,"completion_tokens":2,'
+            '"total_tokens":3}}',
+            'data: [DONE]',
+        ])
+        self.assertTrue(response.closed)
+        self.assertNotIn('id: 1', text)
+        frames = [json.loads(line[6:]) for line in text.splitlines()
+                  if line.startswith('data: ') and line != 'data: [DONE]']
+        reasoning = [f['choices'][0]['delta'].get('reasoning_content')
+                     for f in frames if f.get('choices')]
+        content = [f['choices'][0]['delta'].get('content')
+                   for f in frames if f.get('choices')]
+        self.assertIn('think', reasoning)
+        self.assertIn('answer', content)
+        self.assertNotIn('think', content)
+        self.assertEqual(frames[-1]['usage']['total_tokens'], 3)
+
+    def test_no_marker_keeps_content(self) -> None:
+        text, _ = self._collect([
+            'data: {"choices":[{"index":0,"delta":{"content":"plain"}}]}',
+            'data: [DONE]',
+        ])
+        frames = [json.loads(line[6:]) for line in text.splitlines()
+                  if line.startswith('data: ') and line != 'data: [DONE]']
+        bodies = [f['choices'][0]['delta'].get('content')
+                  for f in frames if f.get('choices')]
+        self.assertIn('plain', bodies)
+
+    def test_first_frame_error_raises_with_status(self) -> None:
+        response = _FakeResponse([
+            'data: {"error":{"type":"UserSessionLimitExceeded",'
+            '"message":"too many sessions"}}',
+        ])
+        stream = client._DevecoStream(response, 'GLM-5.1', strip=False)
+        with self.assertRaises(PlatformError) as caught:
+            asyncio.run(stream.prime())
+        self.assertEqual(caught.exception.status, 429)
+
+
+class _FakeStream:
+    def __init__(self, chunks: list[bytes]) -> None:
+        self._chunks = chunks
+        self.closed = False
+
+    async def aiter_bytes(self):
+        for chunk in self._chunks:
+            yield chunk
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+class DevecoAdapterTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self._orig_db = config.DB_PATH
+        config.DB_PATH = Path(self.tmp.name) / 'deveco.db'
+        db._conn = None
+        db.connect()
+        patch = mock.patch.object(config, 'DATA_DIR', Path(self.tmp.name))
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.adapter = DevecoAdapter()
+        # 只贴 jwtToken 时导入阶段会同步换发；默认让它失败，保持离线。
+        self._refresh_sync = mock.patch.object(
+            client, 'refresh_access_sync',
+            side_effect=PlatformError('离线测试：不换发', status=400,
+                                      code='upstream_error'))
+        self._refresh_sync.start()
+        self.addCleanup(self._refresh_sync.stop)
+
+    def tearDown(self) -> None:
+        if db._conn is not None:
+            db._conn.close()
+        db._conn = None
+        config.DB_PATH = self._orig_db
+
+    def _seed(self, **overrides) -> dict:
+        data = {
+            'uid': str(overrides.pop('uid', 'dv_1')),
+            'accessToken': overrides.pop('accessToken', 'at-1'),
+            'jwtToken': overrides.pop('jwtToken', _jwt()),
+            'refreshToken': overrides.pop('refreshToken', 'rt-1'),
+            'userId': overrides.pop('userId', 'u-1'),
+            'userName': overrides.pop('userName', 'Alice'),
+            'loginState': '正常',
+        }
+        data.update(overrides)
+        store.save_account(data)
+        return data
+
+    def test_import_access_token(self) -> None:
+        self.assertEqual(self.adapter.import_fields, ('key', 'jwt_token'))
+        public = self.adapter.import_account({
+            'accessToken': 'at-access-123456', 'userId': 'u-1',
+            'userName': 'Alice',
+        })
+        self.assertTrue(public['has_token'])
+        self.assertFalse(public['has_jwt'])
+        self.assertTrue(public['uid'].startswith('dv_'))
+        self.assertEqual(public['user_id'], 'u-1')
+        self.assertNotIn('at-access-123456',
+                         json.dumps(public, ensure_ascii=False))
+        raw = store.read_account(public['uid'])
+        self.assertEqual(raw['accessToken'], 'at-access-123456')
+        self.assertEqual(raw['loginState'], '正常')
+
+    def test_import_jwt_only_exchanges_access(self) -> None:
+        jwt = _jwt(user_id='u-2')
+        with mock.patch.object(client, 'refresh_access_sync',
+                               return_value={
+                                   'accessToken': 'at-exchanged',
+                                   'refreshToken': 'rt-exchanged',
+                                   'userId': 'u-2',
+                                   'name': 'Bob',
+                               }):
+            public = self.adapter.import_account({'jwtToken': jwt})
+        self.assertTrue(public['has_token'])
+        self.assertTrue(public['has_jwt'])
+        self.assertEqual(public['user_id'], 'u-2')
+        raw = store.read_account(public['uid'])
+        self.assertEqual(raw['accessToken'], 'at-exchanged')
+        self.assertEqual(raw['refreshToken'], 'rt-exchanged')
+        self.assertEqual(raw['userName'], 'Bob')
+
+    def test_import_merges_by_user_id(self) -> None:
+        first = self.adapter.import_account({
+            'accessToken': 'at-old', 'userId': 'u-1'})
+        second = self.adapter.import_account({
+            'accessToken': 'at-new', 'userId': 'u-1'})
+        self.assertEqual(first['uid'], second['uid'])
+        raw = store.read_account(first['uid'])
+        self.assertEqual(raw['accessToken'], 'at-new')
+
+    def test_import_requires_credential(self) -> None:
+        with self.assertRaises(PlatformError):
+            self.adapter.import_account({'name': 'x'})
+
+    def test_refresh_with_jwt_rotates_access(self) -> None:
+        self._seed()
+        with mock.patch.object(client, 'refresh_access', return_value={
+                'accessToken': 'at-new', 'refreshToken': 'rt-new',
+                'userId': 'u-1', 'name': 'Alice'}):
+            public = asyncio.run(self.adapter.refresh_account('dv_1'))
+        self.assertEqual(public['login_state'], '正常')
+        raw = store.read_account('dv_1')
+        self.assertEqual(raw['accessToken'], 'at-new')
+        self.assertEqual(raw['refreshToken'], 'rt-new')
+        self.assertFalse(raw['lastRefreshError'])
+
+    def test_refresh_probes_access_when_no_jwt(self) -> None:
+        self._seed(jwtToken='')
+        with mock.patch.object(client, 'fetch_models', return_value=[]):
+            public = asyncio.run(self.adapter.refresh_account('dv_1'))
+        self.assertEqual(public['login_state'], '正常')
+
+    def test_refresh_marks_expired_on_401(self) -> None:
+        self._seed(jwtToken='')
+        with mock.patch.object(
+                client, 'fetch_models',
+                side_effect=PlatformError('expired', status=401,
+                                          code='login_expired')):
+            with self.assertRaises(PlatformError) as caught:
+                asyncio.run(self.adapter.refresh_account('dv_1'))
+        self.assertEqual(caught.exception.status, 401)
+        raw = store.read_account('dv_1')
+        self.assertEqual(raw['loginState'], '登录已失效')
+
+    def test_nonstream_chat_uses_wrapper_model(self) -> None:
+        self._seed()
+
+        async def fake_chat(auth, payload, *, proxy=None, timeout=None):
+            self.assertEqual(auth['key'], 'at-1')
+            self.assertEqual(payload['model'], 'GLM-5.1')
+            self.assertEqual(payload['messages'][0]['content'], 'hi')
+            return {'id': 'x',
+                    'choices': [{'index': 0, 'message': {
+                        'role': 'assistant', 'content': 'ok'}}],
+                    'usage': {'total_tokens': 5}}
+
+        with mock.patch.object(client, 'chat', new=fake_chat):
+            result = asyncio.run(self.adapter.chat(
+                'GLM-5.1', {'messages': [{'role': 'user', 'content': 'hi'}]}))
+        self.assertEqual(result.model, 'deveco/GLM-5.1')
+        self.assertEqual(result.payload['choices'][0]['message']['content'],
+                         'ok')
+        self.assertEqual(result.usage['total_tokens'], 5)
+        self.assertEqual(result.account_hint, 'dv_1')
+
+    def test_stream_chat_relays_and_tracks_usage(self) -> None:
+        self._seed()
+
+        async def fake_open(auth, payload, *, proxy=None, idle_timeout=None):
+            self.assertEqual(auth['key'], 'at-1')
+            self.assertTrue(payload['stream'])
+            return _FakeStream([
+                b'data: {"choices":[{"index":0,"delta":{"content":"hi"}}]}\n\n',
+                b'data: {"choices":[{"index":0,"delta":{},'
+                b'"finish_reason":"stop"}],"usage":{"total_tokens":7}}\n\n',
+                b'data: [DONE]\n\n',
+            ])
+
+        with mock.patch.object(client, 'open_chat', new=fake_open):
+            result = asyncio.run(self.adapter.chat(
+                'GLM-5.1', {'stream': True,
+                            'messages': [{'role': 'user', 'content': 'hi'}]}))
+
+        async def collect():
+            chunks: list[bytes] = []
+            async for chunk in result.raw_stream:
+                chunks.append(chunk)
+            await result.aclose()
+            return b''.join(chunks).decode('utf-8')
+
+        text = asyncio.run(collect())
+        self.assertIn('"content":"hi"', text)
+        self.assertIn('data: [DONE]', text)
+        self.assertEqual(result.usage['total_tokens'], 7)
+
+    def test_stream_401_refreshes_and_retries(self) -> None:
+        self._seed(jwtToken=_jwt(user_id='u-1'))
+        calls: list[str] = []
+
+        async def fake_chat(auth, payload, *, proxy=None, timeout=None):
+            calls.append(auth['key'])
+            if len(calls) == 1:
+                raise PlatformError('expired', status=401,
+                                    code='login_expired')
+            return {'choices': [{'message': {'role': 'assistant',
+                                             'content': 'ok'}}]}
+
+        with mock.patch.object(client, 'chat', new=fake_chat), \
+                mock.patch.object(client, 'refresh_access', return_value={
+                    'accessToken': 'at-new'}):
+            result = asyncio.run(self.adapter.chat(
+                'GLM-5.1', {'messages': [{'role': 'user', 'content': 'hi'}]}))
+        self.assertEqual(calls, ['at-1', 'at-new'])
+        self.assertEqual(result.payload['choices'][0]['message']['content'],
+                         'ok')
+        self.assertEqual(store.read_account('dv_1')['accessToken'], 'at-new')
+
+    def test_list_models_prefixes_ids(self) -> None:
+        self._seed()
+
+        async def fake_models(auth, *, proxy=None, timeout=None):
+            self.assertEqual(auth['key'], 'at-1')
+            return [{'id': 'GLM-5.1', 'name': 'GLM-5.1',
+                     'context_length': 200000, 'max_tokens': 32000,
+                     'modalities': ['text'], 'reasoning': False,
+                     'tool_call': True}]
+
+        with mock.patch.object(client, 'fetch_models', new=fake_models):
+            models = asyncio.run(self.adapter.list_models(refresh=True))
+        self.assertEqual(models[0]['id'], 'deveco/GLM-5.1')
+        self.assertEqual(models[0]['context_window'], 200000)
+        self.assertEqual(models[0]['platform'], 'deveco')
+
+    def test_checkin_and_credits_unsupported(self) -> None:
+        self._seed()
+        with self.assertRaises(PlatformError) as caught:
+            asyncio.run(self.adapter.checkin('dv_1'))
+        self.assertEqual(caught.exception.code, 'checkin_unsupported')
+        with self.assertRaises(PlatformError) as caught:
+            asyncio.run(self.adapter.credits('dv_1'))
+        self.assertEqual(caught.exception.code, 'credits_unsupported')
+
+    def test_usage_reports_masked_access(self) -> None:
+        self._seed(accessToken='at-123456789')
+        out = asyncio.run(self.adapter.usage('dv_1'))
+        self.assertFalse(out['entitlement']['quota_known'])
+        self.assertNotIn('at-123456789', json.dumps(out, ensure_ascii=False))
+
+    def test_registry_and_capabilities(self) -> None:
+        registered = registry.get('deveco')
+        self.assertIsInstance(registered, DevecoAdapter)
+        self.assertEqual(registered.name, 'deveco')
+        from server.platforms import settings
+        caps = settings.capabilities('deveco')
+        self.assertTrue(caps['catalog_ttl'])
+        self.assertTrue(caps['catalog_timeout'])
+        self.assertFalse(caps['credits_ttl'])
+        self.assertFalse(caps['credits_timeout'])
+
+
+class DevecoLoginTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self._orig_db = config.DB_PATH
+        config.DB_PATH = Path(self.tmp.name) / 'login.db'
+        db._conn = None
+        db.connect()
+        patch = mock.patch.object(config, 'DATA_DIR', Path(self.tmp.name))
+        patch.start()
+        self.addCleanup(patch.stop)
+        login._sessions.clear()
+        self.addCleanup(login._sessions.clear)
+
+    def tearDown(self) -> None:
+        if db._conn is not None:
+            db._conn.close()
+        db._conn = None
+        config.DB_PATH = self._orig_db
+
+    def test_login_url_contains_callback_port_and_secret(self) -> None:
+        url = client.login_url(10101, 'secret-code')
+        self.assertIn('/console/DevEcoIDE/apply?', url)
+        self.assertIn('port=10101', url)
+        self.assertIn('appid=1008', url)
+        self.assertIn('code=secret-code', url)
+
+    def test_parse_callback_url(self) -> None:
+        params = login.parse_callback_url(
+            'http://127.0.0.1:10101/?code=abc&tempToken=t1&siteId=1')
+        self.assertEqual(params['code'], 'abc')
+        self.assertEqual(params['tempToken'], 't1')
+        self.assertEqual(params['siteId'], '1')
+        params = login.parse_callback_url(
+            '127.0.0.1:10101/callback?code=abc&tempToken=t1&siteId=1')
+        self.assertEqual(params['tempToken'], 't1')
+        params = login.parse_callback_url('code=abc&tempToken=t1&siteId=1')
+        self.assertEqual(params['code'], 'abc')
+        with self.assertRaises(PlatformError):
+            login.parse_callback_url('https://evil.example/?code=abc')
+
+    def test_user_info_envelope_is_unwrapped(self) -> None:
+        info = client._user_info({'status': True,
+                                  'userInfo': {'accessToken': 'at-1'}})
+        self.assertEqual(info['accessToken'], 'at-1')
+        with self.assertRaises(PlatformError) as caught:
+            client._user_info({'status': False})
+        self.assertEqual(caught.exception.status, 401)
+
+    def _session(self, *, secret: str = 'sec', callback=None) -> str:
+        login_id = 'login-1'
+        now = time.time()
+        login._sessions[login_id] = {
+            'id': login_id, 'secret': secret, 'port': 10101,
+            'state': 'pending', 'error': '', 'account': None,
+            'callback': callback, 'server': None,
+            'created': now, 'updated': now,
+        }
+        return login_id
+
+    def test_poll_completes_callback(self) -> None:
+        login_id = self._session(callback={
+            'code': 'sec', 'tempToken': 'temp-1', 'siteId': '1'})
+        with mock.patch.object(client, 'exchange_temp_token',
+                               return_value='a.b.c'), \
+                mock.patch.object(client, 'check_jwt_sync', return_value={
+                    'accessToken': 'at-web',
+                    'refreshToken': 'rt-web',
+                    'userId': 'u-web', 'name': 'Web User'}):
+            out = login.poll(login_id)
+        self.assertEqual(out['status'], 'success')
+        self.assertTrue(out['account']['has_token'])
+        raw = store.read_account(out['account']['uid'])
+        self.assertEqual(raw['accessToken'], 'at-web')
+        self.assertEqual(raw['source'], 'web')
+        self.assertEqual(raw['loginState'], '正常')
+
+    def test_poll_reports_cancelled(self) -> None:
+        login_id = self._session(callback={
+            'code': 'sec', 'quit': 'true', 'siteId': '1'})
+        out = login.poll(login_id)
+        self.assertEqual(out['status'], 'error')
+        self.assertIn('取消', out['message'])
+
+    def test_submit_callback_rejects_wrong_code(self) -> None:
+        login_id = self._session()
+        with self.assertRaises(PlatformError) as caught:
+            login.submit_callback(
+                login_id,
+                'http://127.0.0.1:10101/?code=wrong&tempToken=t&siteId=1')
+        self.assertEqual(caught.exception.code, 'callback_invalid')
+
+    def test_cancel_removes_session(self) -> None:
+        login_id = self._session()
+        self.assertTrue(login.cancel(login_id))
+        with self.assertRaises(PlatformError) as caught:
+            login.poll(login_id)
+        self.assertEqual(caught.exception.code, 'login_not_found')

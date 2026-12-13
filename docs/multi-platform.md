@@ -81,6 +81,10 @@ runable.com 的**网页会话 token**（手工粘贴，没有 refresh、没有�
   `.coze.cn` 网页 Cookie（可手工粘贴，也可从本机客户端只读解密导入）；对话走
   `select_model` → `message/chat` → 轮询 `message/list` 三步链路，额度是
   `GET /agent/quota` 的剩余次数；没有签到端点，流式由整段回复切成 chunk。
+- **华为 DevEco Code**（`deveco/` 前缀，§27）：DevEco Studio 内置 AI 编码后端，
+  凭证是 `accessToken`（Bearer）与 `jwtToken`（约 30 天，用于换发）；华为账号
+  OAuth 回环回调登录，对话是 OpenAI 兼容 SSE（GLM-5.3 思维链在 `content` 里，
+  以 `</think>` 为界）；没有签到、没有积分 / 余额接口。
 
 ---
 
@@ -3581,3 +3585,94 @@ function calling）。
 不用于余额。Coze **没有签到端点**：`/passport/token/beat/v2/` 只是保活，
 不能算签到。模型目录 `POST /api/coze_claw/resource/get_model_list` `{claw_id}`
 给 `data.models[]`，`name` 就是线上模型名；拉不到时用内置 10 个模型兜底。
+
+## 27. DevEco Code（华为 DevEco Studio 内置 AI 编码）
+
+原生实现，包 `server/platforms/deveco/`。协议事实来自社区实现
+[`misakano7545/deveco2api-panel`](https://github.com/misakano7545/deveco2api-panel)
+（Go，2026-10 核对），并用 `CC11001100/DevEcoCodeGenie2Api`、`XxxXTeam/deveco2api`
+等实现交叉核对；来源与锚点见 `docs/reference/refs.json` 的 `sources.deveco`，
+逐条协议笔记见 `docs/reference/deveco-ref.txt`。
+
+### 27.1 单区域与凭证
+
+模型名前缀 `deveco/`，单区域（`cn.devecostudio.huawei.com`，没有国际站）。
+凭证是华为账号的 **`accessToken`**（对话与模型目录的 `Authorization: Bearer`），
+以及约 30 天有效的 **`jwtToken`**（用于换发 accessToken）。导入接受：
+
+- `accessToken` 单独（能对话，过期后重新导入）；
+- `jwtToken` 单独（导入阶段同步换一次 accessToken；换发失败不阻断导入，
+  账号仍可点「刷新」再试）；
+- 两者一起：`{"accessToken": "...", "jwtToken": "...", "refreshToken": "...", "userId": "..."}`。
+
+`refreshToken` 一起落盘，但参考实现只用 JWT 续期。换发端点是
+`GET /authrouter/auth/api/jwToken/check`（`refresh: true` + `jwtToken` 请求头），
+返回 `{status, userInfo:{accessToken, refreshToken, userId, name, realName}}`。
+`realName` 为 `false`（未实名）时可能登录成功但对话 403，适配器不伪造实名状态，
+只把上游错误原样暴露。
+
+### 27.2 网页登录（OAuth 回环回调）
+
+1. 生成 16 字节随机 `code`，在本机 `10101` / `34567`–`34570` 上按顺序起回调
+   HTTP 服务（全被占用时回落随机端口）；
+2. 打开
+   `/console/DevEcoIDE/apply?port=<port>&appid=1008&code=<secret>`，
+   用户在浏览器完成华为账号登录；
+3. 浏览器回调本机，带 `code` / `tempToken` / `siteId` / `quit`。`code` 必须
+   与本次 secret 一致，`siteId` 只支持 `1`（中国区），`quit` 表示用户取消；
+4. `tempToken` → `jwtToken`：`GET /authrouter/auth/api/temptoken/check`，
+   响应是**裸 JWT 文本**；
+5. `jwtToken` → `userInfo`：同上的 `jwToken/check`；
+6. 回环不可达时（远程部署），界面支持把浏览器地址栏的完整回调链接粘回来
+   （`login_submit_callback`）。
+
+### 27.3 对话与协议翻译
+
+流式与非流式是两个路径：
+
+- `POST /sse/codeGenie/maas/v2/chat/completions`
+- `POST /sse/codeGenie/maas/v2/no-stream/chat/completions`
+
+请求头除 `Authorization` 外还要 `Chat-Id`（32 位小写 hex）、`Session-Id`、
+`x-deveco-client: cli`、`x-deveco-project: global`、`x-deveco-request`（每条消息
+唯一）、`x-deveco-session`、`User-Agent: deveco/0.2.0`、`lang: en`。ID 由时间戳
+生成：`ses_` / `msg_` + 12 位 hex + 14 位 base62。
+
+请求体只保留白名单字段：`model`、`messages`、`max_tokens`（默认 32000）、
+`stream`、`stream_options{include_usage}`、`tools`、`tool_choice`（只认字符串
+`none` / `auto` / `required`，对象形式归一）、`temperature`、`top_p`、
+`frequency_penalty`、`presence_penalty`、`stop`、`seed`。消息只保留
+`role` / `content` / `name` / `tool_calls` / `tool_call_id` / `function_call`。
+
+多模态只有 `Qwen3_VL_235B_A22B_Instruct` 收 `image_url`；其余模型带图会 403
+`ModelServiceError`，适配器把 content 数组压成纯文本（图片写成 `[image: url]`）。
+
+GLM-5.3 把思维链写在 `content` 里，以 `</think>` 为界：流式先缓冲到标记，之前
+的内容转成 `reasoning_content` 帧，之后的正文保留在 `content`；没有标记时整段
+仍按 `content` 发出，不丢字。非流式原地拆分到 `message.reasoning_content`。
+SSE 里可能出现的 `id: N` 行会被丢掉，其余帧重新序列化为标准 `data: {...}`。
+
+错误有三种形态：HTTP 4xx/5xx + JSON、HTTP 200 + SSE `error` 帧、HTTP 200 +
+裸 JSON error。`error.type == "UserSessionLimitExceeded"` 映射 429；错误 `code`
+是 400..599 时原样透传；其余 502。
+
+### 27.4 模型目录与限流
+
+`GET /codeGenie/modelConfig?localVersion=0&pluginVersion=CLI.0.2.0` 返回
+`{success, body:{inner_models:[{group_name, model_configs:[{model_id, ...}],
+task_default_model_map:{blacklist}}]}}`；`blacklist` 是逗号分隔的模型名，命中
+的模型不下发。`thinking_mode == "on"` 或 `reasoning_effort` 非空即标记为支持
+思考。目录拉不到时回退内置快照（GLM-5.1 / GLM-5.3 / deepseek-v4-flash /
+Qwen3-VL-235B），不把「目录失败」当成「账号失效」。
+
+上游按「新建会话」限流：新会话约 5 次/分就会 429，复用同一 `Session-Id` +
+`Chat-Id` 才能接近官方 50 次/分。本适配层默认**不复用会话**（与参考实现默认
+一致），每次请求新建会话，由选号层负责换号 / 冷却。
+
+### 27.5 任务与余额
+
+DevEco Code **没有签到、没有积分 / 余额接口**：`checkin` 明确返回
+`checkin_unsupported`，`credits` 报不支持，`usage` 返回
+`entitlement.quota_known = false`，只给出脱敏后的 accessToken 预览。
+401 时先用 `jwtToken` 换发一次 accessToken 再重试同一账号；仍失败才交给
+选号层标记失效 / 换号。

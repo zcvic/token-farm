@@ -174,6 +174,7 @@ const IMPORT_DESC_SUFFIX: Record<string, string> = {
   astudio: 'AStudio',
   meoo: 'Meoo',
   coze: 'Coze',
+  deveco: 'Deveco',
   runable: 'Runable',
   qoder: 'Qoder',
   kilo: 'Kilo',
@@ -228,6 +229,16 @@ const IMPORT_FIELD_OVERRIDE: Record<
       placeholder: 'platforms.importFieldDiscoveryCookiePlaceholder',
     },
   },
+  deveco: {
+    key: {
+      label: 'platforms.importFieldDevecoAccess',
+      placeholder: 'platforms.importFieldDevecoAccessPlaceholder',
+    },
+    jwt_token: {
+      label: 'platforms.importFieldDevecoJwt',
+      placeholder: 'platforms.importFieldDevecoJwtPlaceholder',
+    },
+  },
 };
 
 /**
@@ -245,6 +256,7 @@ const IMPORT_NEEDS_SUFFIX: Record<string, string> = {
   cline: 'Cline',
   minimax: 'Minimax',
   codearts: 'Codearts',
+  deveco: 'Deveco',
   autoclaw: 'Autoclaw',
   accio: 'Accio',
   discovery: 'Discovery',
@@ -261,6 +273,7 @@ const NO_ACCOUNTS_SUFFIX: Record<string, string> = {
   lingxi: 'Lingxi',
   raccoon: 'Raccoon',
   codearts: 'Codearts',
+  deveco: 'Deveco',
   autoclaw: 'Autoclaw',
   accio: 'Accio',
   bailu: 'Bailu',

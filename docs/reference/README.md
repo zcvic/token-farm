@@ -25,6 +25,7 @@
 | `lingxi-ref.txt` | `server/platforms/lingxi/` | WPS 灵犀 |
 | `raccoon-ref.txt` | `server/platforms/raccoon/` | 商汤小浣熊 |
 | `codearts-ref.txt` | `server/platforms/codearts/` | 华为云 CodeArts |
+| `deveco-ref.txt` | `server/platforms/deveco/` | 华为 DevEco Code |
 | `autoclaw-ref.txt` | `server/platforms/autoclaw/` | AutoClaw（智谱 / Z.ai） |
 | `accio-ref.txt` | `server/platforms/accio/` | Accio（阿里国际站） |
 | `runable-ref.txt` | `server/platforms/runable/` | Runable |

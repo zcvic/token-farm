@@ -466,6 +466,23 @@
       "watch": [
         "packages/meoo/**"
       ]
+    },
+    "deveco": {
+      "ref": "docs/reference/deveco-ref.txt",
+      "repo": "https://github.com/misakano7545/deveco2api-panel",
+      "branch": "main",
+      "anchor": "0848073cb603566bad5a6ddce161a311bbcb33e3",
+      "checked": "0848073cb603566bad5a6ddce161a311bbcb33e3",
+      "adapter": "server/platforms/deveco",
+      "tests": [
+        "server/tests/test_platform_deveco_adapter.py"
+      ],
+      "watch": [
+        "internal/upstream/**",
+        "internal/auth/**",
+        "internal/session/**",
+        "config.example.json"
+      ]
     }
   }
 }
