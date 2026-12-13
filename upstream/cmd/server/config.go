@@ -123,11 +123,11 @@ type Config struct {
 		// 自定义值改写。
 		UserAgent string `json:"user_agent"`
 		// ClientVersion WorkBuddy 客户端版本段（出站 UA 的 `WorkBuddy/<ver>` 与白名单
-		// 头组 X-IDE-Version 的取值）。空 = 内置默认，**按 realm 分档**：国内 5.11.3 /
-		// 国际 5.11.7（两侧分发包不同档）；显式配置则两条链路都随配置走。
+		// 头组 X-IDE-Version 的取值）。空 = 内置默认，**按 realm 分档**：国内 5.12.3 /
+		// 国际 5.12.4（两侧分发包不同档）；显式配置则两条链路都随配置走。
 		ClientVersion string `json:"client_version"`
 		// CliVersion 出站 UA 中 `CLI/<ver>` 段的版本。空 = 内置默认，按 realm 分档：
-		// 国内 2.176.0 / 国际 2.176.0（随各分发包内置的 @genie/agent-cli）；显式配置
+		// 国内 2.181.0 / 国际 2.181.0（随各分发包内置的 @genie/agent-cli）；显式配置
 		// 则随配置走。
 		CliVersion string `json:"cli_version"`
 
