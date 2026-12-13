@@ -210,6 +210,45 @@ class DumateWebFallbackTest(unittest.TestCase):
             self.assertEqual(json.loads(request.content), body,
                              '换域后 POST body 必须保留')
 
+    def test_empty_get_200_retries_fallback_host(self) -> None:
+        """GET 200 + content-length:0 也算失败（issue #26），换域重试。"""
+        seen: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.host == 'www.dumate.cn':
+                return httpx.Response(200, content=b'')
+            return httpx.Response(200, json={'code': 0,
+                                             'result': {'totalPoints': 10}})
+
+        payload = self._run(handler, seen, path=C.QUOTA_OVERVIEW_PATH)
+        self.assertEqual(payload['result']['totalPoints'], 10)
+        self.assertEqual([r.url.host for r in seen],
+                         ['www.dumate.cn', 'dumate.baidu.com'])
+
+    def test_empty_get_200_both_hosts_is_failure_not_zero(self) -> None:
+        """两域都空 200 时报错，而不是静默返回 {} 让余额显示成 0。"""
+        seen: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=b'')
+
+        with self.assertRaises(PlatformError) as caught:
+            self._run(handler, seen, path=C.QUOTA_OVERVIEW_PATH)
+        self.assertEqual(caught.exception.code, 'empty_upstream_response')
+        self.assertEqual(len(seen), 2, '两个候选域都试过')
+
+    def test_empty_post_200_is_not_retried(self) -> None:
+        """POST 空 200 保持原语义：不换域重放副作用动作。"""
+        seen: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=b'')
+
+        payload = self._run(handler, seen, method='POST',
+                            path=C.TASK_COMPLETE_PATH, body={'task_id': 1})
+        self.assertEqual(payload, {})
+        self.assertEqual(len(seen), 1)
+
 
 class DumateGatewayDumpTest(unittest.TestCase):
     """`WB_DUMATE_DUMP_DIR`：网关请求 / 响应落盘，且敏感头必须脱敏。"""
