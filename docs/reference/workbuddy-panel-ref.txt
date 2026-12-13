@@ -777,4 +777,54 @@
 #     `654c6038de` 账号备注回落服务端昵称：Go 内嵌面板 UI，本仓面板是独立
 #     Next.js，不适用。
 
+# ── 2026-12-13 同步（upstream 8f1dff78..56aecba5，misakano 0d040ef74..6cc16168）──
+#   · 已取 `af1c7af158`（Responses 补齐）：strict 原样透传、
+#     content_filter → status=incomplete 且 incomplete_details.reason=content_filter、
+#     请求体回显（instructions/tools/温度等）与 response.in_progress 事件。本地
+#     server/routers/responses.py 比参考更完整，只补缺的三处；回归
+#     server/tests/test_responses_api.py。
+#   · 已取 `d12814a62c`（Anthropic 补齐）：tool_result 的 is_error 走
+#     `[tool error]` 前缀、interleaved thinking 在工具轮之间关/重开、content_filter
+#     与 refusal 归一、top_k 透传。落点 server/routers/anthropic.py，回归
+#     server/tests/test_anthropic_messages.py。
+#   · 已取 `c4597b98f4`：统计接口按 uid8 回填 `note`（by_account /
+#     by_account_model）、账号 `isLongIdle` 与「长期未活动」角标、账号备注在
+#     账号/仪表盘/日志/统计页展示、i18n（en/ja/ko/zh-CN/zh-TW），以及更新器
+#     低内存/低磁盘告警（deploy/update.py::_warn_build_resources）。同提交的
+#     上游 Go 补丁 0075（ErrUnsupportedContent 快速失败）已落到
+#     upstream/internal/upstream 与 handler。
+#   · 未取 `56aecba520`：v2.12.5 仅版本号（CHANGELOG + server/main.py），本仓版本
+#     以 .version 为准。
+#   · 已取 misakano `6986f7aaaa` + `04a6f26729`：出站指纹跟到 CN 5.12.3 /
+#     GL 5.12.4，内置 CLI 均为 2.181.0（CN 真机探针 + GL 静态拆包三处交叉）。
+#     落点 Go `upstream/internal/upstream/headers.go` 默认版本段与
+#     Python `server/services/realm.py`（client/cli/login 三组）+
+#     `server/config.py` TENCENT_HEADERS；两侧版本钉住用例同步更新。参考仓的
+#     `/v2/report` 包三元组（commit/date）与 checkinUA 只在它自己的 desktop.go /
+#     loginsite 里，本仓没有对应文件，不取。
+#   · 未取 misakano `2fab825d414`（额度窗口 429 retryable:false）：本仓没有
+#     Go 侧 quota-window / retryable 台账。
+#   · 未取 `138844626ff`（CORS null/file:// 仅在有 API Key 时放行）：本仓数据面
+#     始终要求 keysvc.resolve 的有效密钥，且 CORS 是
+#     server/services/gatewaycors.py 的显式白名单，无空密钥匿名模式。
+#   · 未取 `89100b059d7`（Responses 单条上限提前到 begin 判）：本仓没有参考仓的
+#     Responses 在途档 / 状态存储。
+#   · 未取 `138e80287a1`（CN billing 换域改显式配置）：本仓没有自动 billing 换域
+#     回退链，无需落点。
+#   · 未取 `442d190119f`（pool.reserve_credits_soft）：本仓池没有 reserve 预留
+#     积分概念，与 credit_floor 不同层。
+#   · 未取 `00dd4eddb99`（面板时长正则接受裸 "0"）：本仓 web 设置页的
+#     DURATION_RE 已用 offWhenZero/allowEmpty 显式区分「0 = 关闭」与「0 = 非法」，
+#     且没有 min_dispatch_interval 等三个新字段。
+#   · 未取 `64d2457d7f2`、`308e8fab812`：参考仓自己的对拍门禁 / 真机探针用例。
+#   · 其余本批 misakano 提交（#348 账号出站间隔、#350 models.routes、#352 预留
+#     积分、#356 X-BuddyHub-Session-ID、#358 11-128 同号重发、#359 pseudo_stream、
+#     #360 兄弟域重试、#362 导入导出 ZIP、#364 每日积分上限、#366 非流式 200
+#     内错误帧换号、#367 有状态 responses、#369 会话成本归集、#371 真实探针、
+#     #372 客户端接入页、#373 导入 dry-run、#379/#380 面板筛选与到期提醒，以及
+#     autobot / agents / 面板 UI 提交）：都是参考仓 Go 网关/内嵌面板的新运行面，
+#     本仓没有对应的调度器、状态表或面板页面；#355（cached_tokens=null 不再伪造
+#     0）本仓 `_usage_cache` 已区分「没给=None / 给了 0」。
+
+
 

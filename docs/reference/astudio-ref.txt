@@ -76,3 +76,12 @@
 #   · 不引入参考包的插件运行时：账号池、选号与网关都在本项目内。
 #   · 不用弹窗返回当作签到成功：唯一判据是「每日登录赠送」流水。
 #   · 不猜测延迟：流水轮询有固定退避与上限，超时即报未到账，由用户稍后重试。
+
+# 2026-12-13 同步（magpie-community/plugins ..882c929d4a）
+#   · 已取 `f94ec26730`（astudio 0.2.9）：调用失败时把回复正文摘要带上。
+#     落点 server/platforms/astudio 的 `_studio_json` / `_bearer_from_response`，
+#     复用 openai_gateway 清洗器（message/msg 回落、非 JSON 正文、会话凭据
+#     脱敏）；回归 server/tests/test_platform_gateway_sanitizer.py。
+#   · 其余本批 astudio 提交（含 `9cd8120e8d` 跨插件脱敏）：已由共用清洗器覆盖
+#     或属发版 / 注册表条目。
+

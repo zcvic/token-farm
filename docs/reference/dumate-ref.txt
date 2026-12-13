@@ -252,3 +252,14 @@
 #     处理档位，参考仓自己也注明「客户端档位词表是另一族后端，本模块刻意不碰」；
 #     真实积分倍率排序 / 仪表盘临期积分表 / 千问余额根因诊断 / 星探计划 CLI 都是
 #     参考仓自己的面板、数据面与工具，本仓没有对应运行时，不取。
+
+# 2026-12-13 同步（dumate2api 80733c0a9e..17d8e36c05）
+#   · 已取 `00d38afa230`（issue #26）：积分查询 `_web_json` 遇到 GET 的空 200
+#     （200 但 body 长度为 0）换 `dumate.baidu.com` 重试一次；仍为空则报
+#     `empty_upstream_response`，不再把空串当成功解析。落点
+#     server/platforms/dumate/client.py::_web_json；回归
+#     server/tests/test_platform_dumate_adapter.py（空 200 换域 / 换域仍空 /
+#     POST 不换域）。
+#   · 未取 `f447cb0ffda` / `01f4e78d69f`：千问模型倍率列与目录失败横幅是参考仓
+#     qwenwork 面板 UI；本仓没有 qwenwork 页面，模型目录失败已有自己的错误提示。
+

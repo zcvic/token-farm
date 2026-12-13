@@ -59,3 +59,11 @@
 #   · 不把「弹窗没给」当失败也不当成功：一切以 `dailyLoginGranted` /
 #     `dailyLoginSkipReason` 为准，其余明确报「上游未发放」。
 #   · 不在额度满时清理远端项目：只读复用，宁可报错也不动用户数据。
+
+# 2026-12-13 同步（magpie-community/plugins ..882c929d4a）
+#   · 已取 `48fccf5311`（meoo 0.1.1）：每日登录失败时展示顶层 message，而不是
+#     只报通用失败。落点 server/platforms/meoo 的 `_web_get` / `_cli_call` 与
+#     每日积分错误路径，复用 openai_gateway 清洗器。
+#   · 已取 `9cd8120e8d`（meoo 0.1.2 等）：错误正文统一剥 HTML / 脱敏 / 封顶，
+#     落点同上；回归 server/tests/test_platform_gateway_sanitizer.py。
+

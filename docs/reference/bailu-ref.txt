@@ -37,3 +37,13 @@
 #   · 不实现人机验证求解：没有 ticket 时只做「尝试 + 如实报告」，绝不为凑
 #     签到成功而伪造结果。
 #   · 不把签到奖励写死：金额以门户接口返回为准，接口没给就记 0。
+
+# 2026-12-13 同步（magpie-community/plugins ..882c929d4a）
+#   · 已取 `7f3ef2227d`（bailucode 0.6.5）：领取 / 门户读取失败时把回复正文
+#     摘要带上（strip HTML、折叠空白、脱敏、约 200 字符封顶），不再只说
+#     「失败」。落点 server/platforms/bailu 复用
+#     server/platforms/openai_gateway.py::body_said / response_error；回归
+#     server/tests/test_platform_gateway_sanitizer.py。
+#   · 其余本批 bailu 提交（`9cd8120e8d` 跨插件脱敏修复由共用清洗器覆盖）：
+#     面板 / 发版 / 注册表条目，不适用。
+

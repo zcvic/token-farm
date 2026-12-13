@@ -106,3 +106,14 @@
   写入」的顺序读本机所有 Chromium 系浏览器的 Cookie，不询问用户选浏览器；
   登录页本身也不依赖「用哪个浏览器打开」。
 
+2026-12-13 同步（magpie-community/plugins ..882c929d4a）
+- 已取 `6511dbb24e`（inkstone 0.1.16）：回复正文读不出来时如实说明。
+  本地 inkstone 能力落在 `server/platforms/discovery`，`_response_error` /
+  `_console_error` / 探测错误统一走 openai_gateway 的 `body_said`，非 JSON
+  正文不再吞成空串。
+- 已取 `9cd8120e8d`（inkstone 0.1.17 等）：错误正文剥 HTML、折叠空白、掩掉
+  JWT/Bearer/token 形状与显式请求凭据、约 200 字符封顶；落点同上，回归
+  `server/tests/test_platform_gateway_sanitizer.py`。
+- 其余本批 inkstone 提交：发版 / 注册表条目，或已由共用清洗器覆盖。
+
+

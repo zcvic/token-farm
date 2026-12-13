@@ -59,3 +59,13 @@
 #   · 不引入参考包的插件运行时：账号池、选号与网关都在本项目内。
 #   · 不把周期用量百分比伪装成绝对积分：只按剩余百分比展示，避免误导。
 #   · 不自动切站写入：账号属于哪个站由导入时探测决定，之后固定。
+
+# 2026-12-13 同步（magpie-community/plugins ..882c929d4a）
+#   · 已取 `9cd8120e8d`（tabbit 0.1.8 等）：错误正文统一清洗——剥 HTML、折叠
+#     空白、掩掉 JWT/Bearer/token 形状与显式请求凭据、约 200 字符封顶。落点
+#     server/platforms/openai_gateway.py（共享 mask_secrets / body_said /
+#     response_error），tabbit 在 response_error / 登录错误处接入；回归
+#     server/tests/test_platform_gateway_sanitizer.py（16 例）。
+#   · 已取 `94131efa50`（tabbit 0.1.7）：签到失败时说明是两次调用中的哪一次
+#     失败。落点 server/platforms/tabbit 的签到错误前缀。
+

@@ -559,3 +559,19 @@
 #     unpriced_requests、`6f080864f1` 月度账单、清理脚本 / 告警 / Web UI /
 #     发布提交：参考仓的配额 / 统计 / 运维产品面，本仓运行时不同，不适用。
 
+# 未同步评估（coding2api，2026-12-13，checked 3a8ae60bac）
+#   · 已取 `ac14ba273c3`（COD-223）：chat 出口补 `choice.logprobs=null`。OpenAI
+#     schema 明确该键可空，客户端按「键存在」判断；参考仓在合成流每帧与
+#     aggregate 完整体都补。落点 server/platforms/raccoon/client.py 的
+#     synthesize_stream / sse_to_completion，回归
+#     server/tests/test_platform_raccoon_adapter.py::RaccoonOpenAISchemaTest。
+#   · 未取 `99b114a466e`（COD-210 x-ratelimit-* tokens 快照）：本仓密钥配额是
+#     keysvc 本地口径，不读参考仓入口的 x-ratelimit 响应头做快照。
+#   · 未取 `aa1c2d53c1b`（COD-229 配额窗口单位收敛）、`49c127d388`（COD-205
+#     scope 枚举）、`14dd6929b27`（COD-224 Key 级模型别名）：都是参考仓
+#     admin_credentials / key_quota 内部数据模型，本仓没有对应表结构。
+#   · 其余本批提交（COD-191..232：失败账本 / 清理脚本审计 / 签到审计仓库 /
+#     x-ratelimit 快照 / 成本与延迟档缓存基类 / 文档口径等）：参考仓统计与运维
+#     产品面，本仓没有对应运行时或已用本地实现等价覆盖，不取。
+
+
