@@ -66,8 +66,8 @@
       "ref": "docs/reference/qoder-ref.txt",
       "repo": "https://github.com/shuishuipingan/qoder2api-hub",
       "branch": "main",
-      "anchor": "fa0feafd120e1e247b9acfe53da9351d09836f24",
-      "checked": "fbe96b93448465a2c0ed3205542ab2b0c1da55f9",
+      "anchor": "56a0104798f23c22f39ed4e5b3b47fd6161de6a1",
+      "checked": "56a0104798f23c22f39ed4e5b3b47fd6161de6a1",
       "adapter": "server/platforms/qoder",
       "tests": [
         "server/tests/test_platform_qoder_adapter.py",

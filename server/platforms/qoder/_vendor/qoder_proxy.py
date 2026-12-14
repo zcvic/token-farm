@@ -77,7 +77,7 @@ from .qoder_accounts import (get_realm_config, gateway_candidates,
                             local_vm_status)
 from pathlib import Path
 
-VERSION = "1.10.7"
+VERSION = "1.10.8"
 
 CURRENT_REALM = os.environ.get("QD_PROXY_DEFAULT_REALM", "cn")
 
@@ -701,6 +701,12 @@ def record_usage(model, usage, stream=None, elapsed_ms=None, ttft_ms=None,
                       "output_finish_reason", "output_code_without_tools"):
             if field in session_trace:
                 row[field] = session_trace[field]
+        # issue #182：目录口径与档位一起落盘，面板才能区分「没请求」「请求了但
+        # 上游未必认」「目录默认档是什么」。旧行没有这些键，面板按缺失处理。
+        for field in ("effort_default", "effort_supported", "model_is_reasoning"):
+            value = session_trace.get(field)
+            if value not in (None, "", []):
+                row["reasoning_" + field] = value
     if account:
         row["account"] = account
     # P1-3：推理档位审计（请求档位 vs 实际下发档位）与 API key 归属。
@@ -3964,6 +3970,34 @@ def normalize_reasoning_effort(effort, meta):
     return best, "unsupported level %s -> %s" % (e, best)
 
 
+def effort_audit_header(requested, sent, meta):
+    """One header-safe line describing what happened to the thinking level (issue #182).
+
+    requested / sent are the client level and the level actually written into the
+    upstream parameters. default / supported / catalog_is_reasoning come from the
+    official catalog, so a client can tell "not sent" from "sent but the model is
+    not marked as a reasoning model upstream".
+    """
+    def clean(value):
+        return re.sub(r"[^a-z0-9_,-]", "", str(value or "").lower())[:40]
+    parts = ["requested=%s" % (clean(requested) or "absent"),
+             "sent=%s" % (clean(sent) or "absent"),
+             "default=%s" % (clean(default_effort(meta)) or "none"),
+             "supported=%s" % (",".join(supported_efforts(meta)) or "none"),
+             "catalog_is_reasoning=%s" % ("true" if (meta or {}).get("is_reasoning") else "false")]
+    return "; ".join(parts)
+
+
+def effort_header_value(usage_ctx):
+    """Audit line for the response headers, or "" when nothing is known (issue #182)."""
+    ctx = usage_ctx or {}
+    try:
+        return effort_audit_header(ctx.get("effort_requested"), ctx.get("effort"),
+                                   ctx.get("_effort_meta") or {})
+    except Exception:
+        return ""
+
+
 def reasoning_request(payload):
     """Return (requested level, intent); never infer a level from a token budget."""
     if not isinstance(payload, dict):
@@ -7036,8 +7070,26 @@ def _current_turn_start(messages):
 # issue #60 follow-up：DeepSeek 的**上游 key 是 `dfmodel`**（显示名 DeepSeek-V4-Flash），
 # 只写 "deepseek" 匹配不到 -> auto 一直是文本化，模型照抄伪协议。两个都保留。
 STRUCTURED_TOOL_HISTORY_WHITELIST = ("qwen", "glm", "gm4", "gm5",
-                                   "deepseek", "dfmodel")
+                                   "deepseek", "dfmodel", "minimax", "mmodel")
+_NON_REASONING_EFFORT_LOCK = threading.Lock()
 _STRUCTURED_LOG_ONCE = {"done": False}
+
+# issue #182: the official client sends no reasoning_effort at all for a model whose
+# catalog entry has is_reasoning=false. The gateway still forwards what the client
+# asked for; say so once per model instead of leaving it to be inferred from tokens.
+_NON_REASONING_EFFORT_LOGGED = set()
+
+
+def _note_non_reasoning_effort(model, realm, effort):
+    key = (str(model or "").lower(), str(realm or "").lower())
+    with _NON_REASONING_EFFORT_LOCK:
+        if key in _NON_REASONING_EFFORT_LOGGED:
+            return
+        _NON_REASONING_EFFORT_LOGGED.add(key)
+    log("reasoning_effort %s forwarded for '%s' (%s): the catalog marks this model "
+        "is_reasoning=false, and the official client sends no level for it - upstream "
+        "may ignore it or think at its own default"
+        % (effort, model, realm), level="WARN", tag="chat")
 
 
 def _structured_realms():
@@ -9377,6 +9429,16 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
         usage_ctx["effort_requested"], usage_ctx["reasoning_intent"] = reasoning_request(payload)
         usage_ctx["effort"] = (body_obj.get("parameters") or {}).get(
             "reasoning_effort")
+        # issue #182: record what the official catalog says about this model, so a
+        # missing/clamped level can be told apart from a level that was sent as asked.
+        _meta = catalog_meta_for(model_key, realm)
+        usage_ctx["effort_default"] = default_effort(_meta) or ""
+        usage_ctx["effort_supported"] = ",".join(supported_efforts(_meta))
+        usage_ctx["model_is_reasoning"] = bool(_meta.get("is_reasoning"))
+        usage_ctx["_effort_meta"] = {"thinking_config": _meta.get("thinking_config"),
+                                     "is_reasoning": bool(_meta.get("is_reasoning"))}
+        if usage_ctx["effort"] and not usage_ctx["model_is_reasoning"]:
+            _note_non_reasoning_effort(model_key or model, realm, usage_ctx["effort"])
         # #26：本次实际出口（自动路由后可能与请求开始时不同）—— 调用方据此
         # 在响应头/日志里对用户可见，也让 usage 行与真实出账区一致。
         usage_ctx["realm"] = realm
@@ -11614,6 +11676,10 @@ class Handler(BaseHTTPRequestHandler):
             realm_reason = getattr(self, "realm_reason", "") or ""
             if realm_reason:
                 self.send_header("X-Qoder-Realm-Reason", realm_reason)
+        effort_header = getattr(self, "effort_header", "") or ""
+        if effort_header:
+            # issue #182：请求档位 / 实际下发 / 目录默认与支持档位，客户端可直接读
+            self.send_header("X-Qoder-Reasoning-Effort", effort_header)
         if cors_origin_allowed(self.path):
             self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
@@ -11683,6 +11749,9 @@ class Handler(BaseHTTPRequestHandler):
             realm_reason = getattr(self, "realm_reason", "") or ""
             if realm_reason:
                 self.send_header("X-Qoder-Realm-Reason", realm_reason)
+        effort_header = getattr(self, "effort_header", "") or ""
+        if effort_header:
+            self.send_header("X-Qoder-Reasoning-Effort", effort_header)
         if cors_origin_allowed(self.path):
             self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
@@ -14024,6 +14093,7 @@ class Handler(BaseHTTPRequestHandler):
                 usage_ctx=usage_ctx)
             # #26：记录实际出口（自动路由后可能与 req_realm 不同）→ 响应头可见
             self.realm_used = usage_ctx.get("realm") or req_realm
+            self.effort_header = effort_header_value(usage_ctx)
             self.realm_reason = usage_ctx.get("realm_reason") or ""
         except RateLimited as exc:
             record_error(model, 429, exc.detail[:200],
@@ -14479,6 +14549,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 return fail(502, "upstream request failed")
             self.realm_used = usage_ctx.get("realm") or realm or ""
+            self.effort_header = effort_header_value(usage_ctx)
             _round_t0 = time.time()
             try:
                 with resp:
@@ -14671,6 +14742,7 @@ class Handler(BaseHTTPRequestHandler):
                 usage_ctx=usage_ctx)
             # #26：记录实际出口（自动路由后可能与 req_realm 不同）→ 响应头可见
             self.realm_used = usage_ctx.get("realm") or req_realm
+            self.effort_header = effort_header_value(usage_ctx)
             self.realm_reason = usage_ctx.get("realm_reason") or ""
         except UpstreamQueued as exc:
             # issue #181: a queue signal that arrives before any output is answered
@@ -15287,6 +15359,7 @@ class Handler(BaseHTTPRequestHandler):
                                                  usage_ctx=usage_ctx)
             # #26：记录实际出口（自动路由后可能与 req_realm 不同）→ 响应头可见
             self.realm_used = usage_ctx.get("realm") or req_realm
+            self.effort_header = effort_header_value(usage_ctx)
             self.realm_reason = usage_ctx.get("realm_reason") or ""
         except UpstreamQueued as exc:
             # issue #181: a queue signal that arrives before any output is answered

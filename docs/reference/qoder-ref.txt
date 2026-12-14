@@ -18,7 +18,11 @@
 #   · 会话身份：business.id / chat_record_id / begin_at 稳定化，session_id 与
 #     「一次提问」解耦（缓存命中率不再 98%↔0%）。
 #   · 错误归类：排队 / 额度 / 每日上限统一 429，不再被下游判成 Key 无效。
-#   · 首字超时改换账号；思考档位双向 clamp；结构化工具历史补 Kimi 原生通道。
+#   · 首字超时改换账号；思考档位双向 clamp；结构化工具历史补 Kimi / MiniMax
+#     原生通道（白名单同时认显示名与上游 key：`minimax` / `mmodel`）。
+#   · 思考档位审计：响应头 `X-Qoder-Reasoning-Effort` 写
+#     `requested / sent / default / supported / catalog_is_reasoning`，usage 行落
+#     `reasoning_effort_*`；目录标 `is_reasoning=false` 的模型转发档位时告警一次。
 #   · 额度：端点自动探测、构成（套餐内/资源包/SOTA/共享池）、SOTA 合计、
 #     仅共享额度账号、已用额度展示。
 #   · chunked 请求体（Claude Code / undici 的大请求不再 400 messages required）。
@@ -258,4 +262,27 @@
 #     这是上游有意为之（issue #181），不是本仓的额外收紧。
 #   · 未移植同提交的 docs/*.md 与 tests/_test_*.py：文档与参考仓自带测试不在
 #     vendor 清单里；本仓对应回归放在 server/tests/test_qoder_vendor.py。
+
+# 已落地 / 未同步评估（qoder，2026-12-14，checked 56a0104798）
+#   · 已落地 `c4b3ee9d6e`（1.10.8）的结构化工具历史白名单（补 `minimax` 显示名与
+#     `mmodel` 上游 key）：MiniMax-M4 在国际区 auto 模式下此前走文本化历史，模型
+#     会照抄伪协议、频繁回吐截断的工具调用（issue #183）。落点
+#     _vendor/qoder_proxy.py 的白名单判定。
+#   · 已落地 `a80873ae99`（1.10.8）的思考档位审计：新增 effort_audit_header /
+#     effort_header_value，响应头 `X-Qoder-Reasoning-Effort` 带
+#     `requested / sent / default / supported / catalog_is_reasoning`；usage 行落
+#     `reasoning_effort_default / reasoning_effort_supported /
+#     reasoning_model_is_reasoning`；目录标 `is_reasoning=false` 的模型转发档位时
+#     按 (模型, realm) 只告警一次（issue #182）。这样才能区分「没请求档位」与
+#     「请求了但上游不认」，不必事后从 token 数猜。
+#   · 合并方式与上轮相同：`git merge-file` 三方合并单个 qoder_proxy.py（基线
+#     `fa0feafd12`、新版 `56a0104798`、本侧带账号权重 + 明文导出补丁）。合并后
+#     唯一的文本冲突仍是 VERSION 常量，取上游 1.10.8；权重与明文导出补丁原样
+#     保留（vendor_qoder.py --check 通过）。`_vendor/__init__.py` 与 README 的
+#     VERSION / UPSTREAM_COMMIT 推进到 56a0104798，并注明仍是「部分升级」。
+#   · 回归：test_qoder_vendor.py 新增 MiniMaxStructuredHistoryTest（显示名与上游
+#     key 都走结构化、未验证模型仍文本化）与 ReasoningEffortAuditTest（响应头
+#     五段、缺档位时标 absent 不猜）。
+#   · 未取同批 `56a0104798` chore(release)：只有 CHANGELOG 与 VERSION 常量，
+#     本仓不跟版本线（VERSION 只用于 UA 与自更新检查，embedded.py 不跑自更新）。
 

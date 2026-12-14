@@ -1,7 +1,9 @@
 """qoder2api-hub 的内置副本（vendor）。
 
 上游：https://github.com/shuishuipingan/qoder2api-hub
-版本：1.10.7（commit fa0feafd120e1e247b9acfe53da9351d09836f24）
+版本：1.10.8（commit 56a0104798f23c22f39ed4e5b3b47fd6161de6a1；`qoder_proxy.py`
+已到该提交，其余文件仍是上一轮 27a3ca4a821 / f915fc9fa8 的内容，下次整目录
+re-vendor 时追平）
 许可：MIT，见同目录 LICENSE。
 
 与上游的差异有三类：
@@ -22,8 +24,8 @@
 升级方式见 `README.md`。
 """
 
-VERSION = '1.10.7'
+VERSION = '1.10.8'
 UPSTREAM = 'https://github.com/shuishuipingan/qoder2api-hub'
-UPSTREAM_COMMIT = 'fa0feafd120e1e247b9acfe53da9351d09836f24'
+UPSTREAM_COMMIT = '56a0104798f23c22f39ed4e5b3b47fd6161de6a1'
 
 __all__ = ['VERSION', 'UPSTREAM', 'UPSTREAM_COMMIT']

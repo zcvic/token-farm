@@ -19,6 +19,7 @@ import os
 import re
 import tempfile
 import unittest
+from unittest import mock
 
 from server.platforms.qoder._vendor import qoder_accounts
 from server.platforms.qoder._vendor import qoder_identity_guard
@@ -484,6 +485,59 @@ class PrestreamGraceTest(unittest.TestCase):
         for name in ('visible_queue_acquire', '_queue_notice',
                      '_queue_error_frame', 'QUEUE_MSG_WAIT_ZH'):
             self.assertFalse(hasattr(qoder_proxy, name), name)
+
+
+class MiniMaxStructuredHistoryTest(unittest.TestCase):
+    """1.10.8（issue #183）：MiniMax 的显示名与上游 key 都进结构化白名单。
+
+    MiniMax-M4 在国际区 auto 模式下此前走文本化历史，模型会照抄伪协议并频繁
+    回吐截断的工具调用（实测 58 轮里 12 轮 fail-closed）。白名单要同时覆盖
+    `minimax`（显示名）和 `mmodel`（上游 key）。
+    """
+
+    def test_display_name_and_upstream_key_are_structured(self) -> None:
+        from server.platforms.qoder._vendor import qoder_proxy
+        with mock.patch.dict(os.environ, {
+                'QD_STRUCTURED_TOOL_HISTORY': 'auto',
+                'QD_STRUCTURED_TOOL_HISTORY_REALMS': 'cn,intl'}):
+            self.assertTrue(qoder_proxy.structured_tool_history_enabled(
+                model='MiniMax-M4', model_key='', realm='intl'))
+            self.assertTrue(qoder_proxy.structured_tool_history_enabled(
+                model='', model_key='mmodel', realm='cn'))
+            # 未验证过的模型仍保持文本化（auto 不放大范围）。
+            self.assertFalse(qoder_proxy.structured_tool_history_enabled(
+                model='some-unverified-model', model_key='', realm='cn'))
+
+
+class ReasoningEffortAuditTest(unittest.TestCase):
+    """1.10.8（issue #182）：响应头与 usage 行能区分「没请求」和「请求了」。
+
+    官方目录标 `is_reasoning=false` 的模型，官方客户端根本不下发档位；网关仍
+    转发客户端请求的档位，但要把「请求档位 / 实际下发 / 目录默认 / 支持档位」
+    写出来，避免只能事后从 token 数猜。
+    """
+
+    def test_header_reports_request_and_catalog_facts(self) -> None:
+        from server.platforms.qoder._vendor import qoder_proxy
+        meta = {'is_reasoning': True, 'thinking_config': {'enabled': {
+            'efforts': {'low': {}, 'high': {'is_default': True}}}}}
+        line = qoder_proxy.effort_audit_header('high', 'high', meta)
+        self.assertIn('requested=high', line)
+        self.assertIn('sent=high', line)
+        self.assertIn('default=high', line)
+        self.assertIn('supported=low,high', line)
+        self.assertIn('catalog_is_reasoning=true', line)
+        self.assertEqual(
+            qoder_proxy.effort_header_value({
+                'effort_requested': 'high', 'effort': 'high',
+                '_effort_meta': meta}), line)
+
+    def test_missing_levels_are_marked_absent_not_guessed(self) -> None:
+        from server.platforms.qoder._vendor import qoder_proxy
+        self.assertEqual(
+            qoder_proxy.effort_header_value({}),
+            'requested=absent; sent=absent; default=none; '
+            'supported=none; catalog_is_reasoning=false')
 
 
 if __name__ == '__main__':
