@@ -32,6 +32,7 @@ from ...services.session_affinity import SessionAffinity, affinity_key
 from .. import settings as runtime_settings
 from ..base import ChatContext, PlatformAdapter, PlatformChat, PlatformError
 from ..limiter import AccountLimiter
+from ..pacing import RequestPacer
 from . import catalog, client, constants as C, reasoning, store
 
 # 模型目录缓存：与 Trae / Loomy 同构，存 `{fetched_at, models}`。
@@ -90,6 +91,36 @@ def _session_id_for(body: dict, affinity: str) -> str:
         return ''
     # 网关侧看到的是 `ses_` 前缀的 id；无前缀的裸哈希也可接受（只做长度校验）。
     return value if value.startswith('ses_') else f'ses_{value}'
+
+
+def _session_title(body: dict) -> str:
+    """请求 → 网关 `X-Dumate-Session-Title`（官方客户端放的是会话标题）。
+
+    官方客户端把会话标题（通常就是首条用户消息的前几十个字）随每个对话请求
+    发出，出网日志里两个样本都是这个形状。本仓没有会话库，就从体里取**第一条
+    用户消息**的纯文本；取不到（纯工具结果 / 多模态里没有文字）就不发这个头，
+    而不是发一个「新任务」之类的假标题。
+    """
+    messages = body.get('messages')
+    if not isinstance(messages, list):
+        return ''
+    for message in messages:
+        if not isinstance(message, dict) or message.get('role') != 'user':
+            continue
+        content = message.get('content')
+        if isinstance(content, str):
+            text = content
+        elif isinstance(content, list):
+            text = ' '.join(
+                str(part.get('text') or '')
+                for part in content
+                if isinstance(part, dict) and part.get('type', 'text') == 'text')
+        else:
+            continue
+        text = ' '.join(text.split())
+        if text:
+            return text[:C.SESSION_TITLE_MAX]
+    return ''
 
 
 def _without_raw(value: Any) -> Any:
@@ -283,6 +314,9 @@ class DumateAdapter(PlatformAdapter):
         self._credits: dict[str, tuple[float, dict]] = {}
         # 单账号并发闸门（`platforms.dumate.max_in_flight`，0 = 不限）。
         self._limiter = AccountLimiter(self.name)
+        # 单账号对话请求最小间隔（`platforms.dumate.request_interval`，0 = 不限）。
+        # 官方客户端一次只发一个请求，并发放宽后靠它压住突发（见 pacing.py）。
+        self._pacer = RequestPacer()
         # 权重 SWRR 游标（uid -> current），重启后从头开始。
         self._swrr: dict[str, float] = {}
         # 会话粘性：上游 prompt cache 按账号隔离（见 services/session_affinity）。
@@ -1740,6 +1774,10 @@ class DumateAdapter(PlatformAdapter):
                     continue
                 release = _lease_releaser(self._limiter, lease)
                 try:
+                    # 拿到并发名额之后再等间隔：否则排队请求会在间隔结束时
+                    # 同时开跑，把一次突发变成一串突发（等于没加）。
+                    await self._pacer.wait(
+                        uid, int(runtime['request_interval']))
                     result = await self._chat_once(
                         account, model, body, wrapper_model,
                         proxy=proxy, runtime=runtime, session_key=session_key)
@@ -1807,6 +1845,7 @@ class DumateAdapter(PlatformAdapter):
         session_id = _session_id_for(body, session_key)
 
         payload = self.chat_body(model, body)
+        title = _session_title(payload)
         # 上游只认 `max_tokens` 一个键：
         #   · 两个都发 → 直接 400（`setting 'max_tokens' and
         #     'max_completion_tokens' at the same time is not supported`），
@@ -1830,7 +1869,7 @@ class DumateAdapter(PlatformAdapter):
                 token, payload, proxy=proxy,
                 timeout=runtime['request_timeout'],
                 account_id=account_id, device_id=device_id,
-                session_id=session_id)
+                session_id=session_id, title=title)
             usage = data.get('usage') if isinstance(data.get('usage'), dict) else {}
             return PlatformChat(payload=data, usage=usage, model=wrapper_model,
                                 account_hint=uid, realm='cn')
@@ -1840,7 +1879,7 @@ class DumateAdapter(PlatformAdapter):
             token, payload, proxy=proxy,
             idle_timeout=runtime['idle_timeout'],
             account_id=account_id, device_id=device_id,
-            session_id=session_id)
+            session_id=session_id, title=title)
         usage: dict = {}
         chat = PlatformChat(usage=usage, model=wrapper_model,
                             account_hint=uid, realm='cn')

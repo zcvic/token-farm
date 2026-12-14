@@ -74,11 +74,18 @@ def _dump_path(kind: str, suffix: str) -> str:
     return os.path.join(root, f'{kind}-{stamp}-{uuid.uuid4().hex[:6]}.{suffix}')
 
 
-def _redact_headers(headers: dict[str, str]) -> dict[str, str]:
-    """请求头脱敏：敏感项只留「存在 + 长度」，其余原样。"""
+def _redact_headers(headers: dict[str, str | bytes]) -> dict[str, str]:
+    """请求头脱敏：敏感项只留「存在 + 长度」，其余原样。
+
+    值可能是 `bytes`（会话标题按 UTF-8 原样发，见 `_gateway_headers`）：落盘时
+    解码成文本，方便和官方 `Gateway.log` 逐项对照。
+    """
     out: dict[str, str] = {}
     for key, value in headers.items():
-        text = str(value)
+        if isinstance(value, bytes):
+            text = value.decode('utf-8', errors='replace')
+        else:
+            text = str(value)
         if key.lower() in _DUMP_SECRET_HEADERS:
             out[key] = f'<redacted len={len(text)}>'
         else:
@@ -108,7 +115,7 @@ def _dump_text(kind: str, text: str, suffix: str = 'txt') -> None:
         pass
 
 
-def _dump_request(method: str, url: str, headers: dict[str, str],
+def _dump_request(method: str, url: str, headers: dict[str, str | bytes],
                   body: object) -> None:
     _dump_json('request', {
         'method': method,
@@ -160,26 +167,61 @@ def _traceparent() -> str:
     return f'00-{trace_id}-{span_id}-01'
 
 
+def _baggage(account: str, request_id: str, session_id: str,
+             device_id: str) -> str:
+    """W3C `Baggage`：官方客户端出网时的用户 / 会话身份。
+
+    形如 `dumate.uid=<账号>,dumate.request_id=<uuid>,dumate.session_id=<ses>,
+    user.id=<账号>,dumate.device_id=<设备号>`（`Gateway.log` 的 `To remote-llm`
+    行原样如此）。网关用它把一次调用归到「哪个用户、哪条会话」——正是
+    `user_rate_limit_exceeded`（用户级限流）的计数键，所以字段齐全比格式好看
+    更重要。值的字符集是 `[A-Za-z0-9._|~-]`，不需要再做转义。
+    """
+    items: list[str] = []
+    if account:
+        items.append(f'dumate.uid={account}')
+    if request_id:
+        items.append(f'dumate.request_id={request_id}')
+    if session_id:
+        items.append(f'dumate.session_id={session_id}')
+    if account:
+        items.append(f'user.id={account}')
+    if device_id:
+        items.append(f'dumate.device_id={device_id}')
+    return ','.join(items)
+
+
 def _gateway_headers(token: str, *, account_id: str = '',
                     device_id: str = '', request_id: str = '',
-                    session_id: str = '') -> dict[str, str]:
+                    session_id: str = '',
+                    title: str = '') -> dict[str, str | bytes]:
     """模型网关请求头。
 
-    身份头：`X-Dumate-Prd-Source` + `X-Dumate-Device-Id` 是桌面客户端真实出网
-    必需的一组头：BG-*（QianfanPersonalQuota 新模型）缺任意一个都会 400
-    `required headers invalid: bad request`；旧模型带上也不影响。账号身份
-    （`bceAccountId`）有就发真值，没有退回 `global`。
+    这套头照着官方客户端**出网日志**（`Gateway.log` 的 `To remote-llm` 行）
+    逐项对齐，不再靠「猜哪些头可能有用」：
 
-    客户端指纹头：官方桌面客户端（`dumate-main-server` 转发到网关时）还会带
-    `dumate-version` / `X-Dumate-Channel` / `X-Requested-With` / `X-Bce-Request-Id`
-    / `X-Dumate-Request-Id` / `X-Dumate-Session-Id`。网关按版本与渠道决定频控
-    档位；缺这些头会被当成「未知版本客户端」走更严的限流。补齐后对旧接口无
-    副作用（实测与桌面客户端一致），是「降低限流」最直接的一步。
+      · `Baggage`：`dumate.uid` / `dumate.request_id` / `dumate.session_id` /
+        `user.id` / `dumate.device_id`（见 `_baggage`）；
+      · `User-Agent`：末尾必须带 `DumateApp/<版本>.<构建>`，缺了会被当成脚本；
+      · `X-Dumate-Session-Title`：会话标题（首条用户消息，见 adapter）。
+      · 身份头：`X-Dumate-Prd-Source` + `X-Dumate-Device-Id` 是桌面客户端真实
+        出网必需的一组头：BG-*（QianfanPersonalQuota 新模型）缺任意一个都会 400
+        `required headers invalid: bad request`；旧模型带上也不影响。账号身份
+        （`bceAccountId`）有就发真值，没有退回 `global`。
+
+    入站那一段（opencode → 本机代理）还会带 `X-Requested-With` /
+    `X-Dumate-Client-Type` / `dumate-version` / `X-Dumate-Channel`，出网日志里
+    并没有它们：网关不依赖，保留只是因为「多一个已知头不会更糟」，删掉换不来
+    任何好处。
     """
     account = str(account_id or '').strip()
+    rid = str(request_id or '').strip() or uuid.uuid4().hex
+    sid = str(session_id or '').strip()
+    device = str(device_id or '').strip()
     headers = {
         'Authorization': f'Bearer {token}',
-        'Accept': 'application/json',
+        # 官方出网就是 `Accept: */*`（流式与否由体的 `stream` 决定）。
+        'Accept': '*/*',
         'Content-Type': 'application/json',
         'X-Requested-With': 'XMLHttpRequest',
         'X-Dumate-Client-Type': C.CLIENT_TYPE,
@@ -187,21 +229,52 @@ def _gateway_headers(token: str, *, account_id: str = '',
         'X-Dumate-Prd-Source': C.PRD_SOURCE,
         'dumate-version': C.APP_VERSION,
         'X-Dumate-Channel': C.CLIENT_CHANNEL,
-        'User-Agent': C.UA,
+        'User-Agent': C.CHAT_UA,
+        'X-Dumate-Request-Id': rid,
+        'X-Bce-Request-Id': rid,
+        'Traceparent': _traceparent(),
     }
-    rid = str(request_id or '').strip() or uuid.uuid4().hex
-    headers['X-Dumate-Request-Id'] = rid
-    headers['X-Bce-Request-Id'] = rid
-    headers['traceparent'] = _traceparent()
-    sid = str(session_id or '').strip()
-    if sid:
-        headers['X-Dumate-Session-Id'] = sid
     if account:
         headers['X-Appbuilder-Dumate-Account-Id'] = account
-    device = str(device_id or '').strip()
     if device:
         headers['X-Dumate-Device-Id'] = device
+    if sid:
+        headers['X-Dumate-Session-Id'] = sid
+    baggage = _baggage(account, rid, sid, device)
+    if baggage:
+        headers['Baggage'] = baggage
+    text = ' '.join(str(title or '').split())[:C.SESSION_TITLE_MAX]
+    if text:
+        # 标题是中文（「你好」）——httpx 对 str 头按 ASCII 编码，直接塞中文会
+        # `UnicodeEncodeError`；官方客户端发的是原样 UTF-8 字节，这里同样给
+        # bytes，网关侧看到的与官方完全一致。
+        headers['X-Dumate-Session-Title'] = text.encode('utf-8')
     return headers
+
+
+def _gateway_body(body: dict, account_id: str) -> dict:
+    """对话体补 `extra_parameters`（官方客户端固定字段）。
+
+    `dumate-main-server` 在转发前由 `handler.injectExtraParameters` 注入这一块：
+
+        {"request_source": "qianfan-desk", "user_domain_id": "<bceAccountId>"}
+
+    网关据此判定「来源是官方桌面端、用户是谁」。缺了它，请求仍能跑，但配额 /
+    频控按匿名口径统计，`user_rate_limit_exceeded` 会比官方客户端来得早得多。
+
+    调用方自己带了 `extra_parameters` 时**只补缺**：不覆盖已有键，也不丢它们。
+    `user_domain_id` 只在知道真实账号时才加——`global` 是本地占位值，发上去
+    只会让网关认成一个不存在的用户。
+    """
+    payload = dict(body)
+    current = payload.get('extra_parameters')
+    extra = dict(current) if isinstance(current, dict) else {}
+    extra.setdefault('request_source', C.REQUEST_SOURCE)
+    account = str(account_id or '').strip()
+    if account and account != C.ACCOUNT_ID:
+        extra.setdefault('user_domain_id', account)
+    payload['extra_parameters'] = extra
+    return payload
 
 
 def pick_result(payload: object) -> object:
@@ -895,21 +968,22 @@ def _chat_error(response: httpx.Response, text: str) -> PlatformError:
 async def chat(token: str, body: dict, *, proxy: str | None = None,
                timeout: float = C.CHAT_TIMEOUT, account_id: str = '',
                device_id: str = '', request_id: str = '',
-               session_id: str = '') -> dict:
+               session_id: str = '', title: str = '') -> dict:
     """非流式对话，返回上游 JSON。"""
     headers = _gateway_headers(token, account_id=account_id,
                                device_id=device_id, request_id=request_id,
-                               session_id=session_id)
+                               session_id=session_id, title=title)
+    payload = _gateway_body(body, account_id)
     url = C.GATEWAY_BASE + C.CHAT_PATH
     dump = bool(_dump_dir())
     if dump:
-        _dump_request('POST', url, headers, body)
+        _dump_request('POST', url, headers, payload)
     async with config.http_client(
             httpx.Timeout(timeout, connect=10),
             proxy=_selected_proxy(proxy), lane='dumate') as client:
         response = await client.post(
             url, headers=headers,
-            content=json.dumps(body, ensure_ascii=False).encode('utf-8'))
+            content=json.dumps(payload, ensure_ascii=False).encode('utf-8'))
     text = response.text
     if dump:
         _dump_response(response.status_code, text)
@@ -930,7 +1004,7 @@ async def open_chat(token: str, body: dict, *, proxy: str | None = None,
                     idle_timeout: float = C.CHAT_IDLE_TIMEOUT,
                     connect_timeout: float = 10, account_id: str = '',
                     device_id: str = '', request_id: str = '',
-                    session_id: str = '') -> httpx.Response:
+                    session_id: str = '', title: str = '') -> httpx.Response:
     """流式对话：返回**未读取**的上游响应（调用方负责关闭）。
 
     上游正常情况下回 `text/event-stream`；登录态失效时可能回 HTTP 200 +
@@ -940,18 +1014,19 @@ async def open_chat(token: str, body: dict, *, proxy: str | None = None,
     headers = {**_gateway_headers(token, account_id=account_id,
                                   device_id=device_id,
                                   request_id=request_id,
-                                  session_id=session_id),
+                                  session_id=session_id, title=title),
                'Accept': 'text/event-stream'}
+    payload = _gateway_body(body, account_id)
     url = C.GATEWAY_BASE + C.CHAT_PATH
     dump = bool(_dump_dir())
     if dump:
-        _dump_request('POST', url, headers, body)
+        _dump_request('POST', url, headers, payload)
     async with config.http_client(
             httpx.Timeout(idle_timeout, connect=connect_timeout),
             proxy=_selected_proxy(proxy), lane='dumate') as client:
         request = client.build_request(
             'POST', url, headers=headers,
-            content=json.dumps(body, ensure_ascii=False).encode('utf-8'))
+            content=json.dumps(payload, ensure_ascii=False).encode('utf-8'))
         response = await client.send(request, stream=True)
         if response.status_code >= 400:
             text = (await response.aread()).decode('utf-8', errors='replace')

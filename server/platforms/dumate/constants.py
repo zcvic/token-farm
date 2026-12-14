@@ -101,8 +101,25 @@ CLIENT_TYPE = 'web'
 #   · `X-Dumate-Channel` —— 分发渠道，缺省 `default`（主包）。
 # token-farm 之前只发 `Client-Type`，其余三项缺失时会被当成「未知版本客户端」，
 # 部分新模型（BG-*）走更严的频控。这三项对旧接口无副作用，统一补齐。
+#
+# `APP_VERSION` 是应用版本（`DuMate.exe` 的 FileVersion），`APP_BUILD` 是构建号：
+# 官方出网 UA 写成 `DumateApp/1.0.101.613`，两段都来自本机客户端的
+# `Gateway.log`（`To remote-llm` 行），不是推测值。
 APP_VERSION = '1.0.101'
+APP_BUILD = '613'
 CLIENT_CHANNEL = 'default'
+# 对话网关的 User-Agent。官方桌面客户端转发到 `dumate-svc` 时整串是
+# `<调用方 UA> DumateApp/<版本>.<构建>`（opencode 走 ai-sdk，出网日志里就是
+# 下面这串）；`DumateApp/...` 后缀是网关识别「官方客户端」的标记，缺了会落到
+# 更严的频控档位。网页接口仍用浏览器 UA（见 `UA`）。
+CHAT_UA = ('ai-sdk/openai-compatible/1.0.32 ai-sdk/provider-utils/3.0.20 '
+           f'runtime/bun/1.4.5 DumateApp/{APP_VERSION}.{APP_BUILD}')
+# 对话体的 `extra_parameters.request_source`：官方客户端固定写 `qianfan-desk`
+# （`dumate-main-server` 的 `handler.injectExtraParameters` 注入）。
+REQUEST_SOURCE = 'qianfan-desk'
+# `X-Dumate-Session-Title` 的长度上限：官方客户端放的是会话标题（首条用户
+# 消息），过长的正文既不像标题，也会把请求头撑大。
+SESSION_TITLE_MAX = 60
 # 没有账号身份时退回的占位值；桌面导入的账号会改用 auth.json 里的
 # `bceAccountId`（见 adapter `_gateway_identity`）。
 ACCOUNT_ID = 'global'

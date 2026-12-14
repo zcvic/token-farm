@@ -189,6 +189,43 @@
 #    的账号没有设备号时按 uid 派生稳定的 `1|windows.<sha256>`（网关只校验头
 #    存在与形状）。`X-Dumate-Client-Type: web` 保持不变，实测可用。
 #
+#  ⑤.1 官方出网头与请求体（2026-12-10，本机客户端 `Gateway.log`）
+#    `%APPDATA%\qianfan-desktop-app\log\desktop-main\Gateway.log` 的
+#    `To remote-llm: POST https://dumate-svc.baidu.com/gateway/apis/v1/
+#    chat/completions` 行记录了 dumate-main-server **真正发给网关**的请求：
+#      · User-Agent 末尾固定是 `DumateApp/1.0.101.613`（前缀是调用方，opencode
+#        走 `ai-sdk/...`，Go 侧走 `Go-http-client/1.1`）；
+#      · Baggage 带 `dumate.uid` / `dumate.request_id` / `dumate.session_id` /
+#        `user.id` / `dumate.device_id`（本机代理转发的那条全有，内部辅助调用
+#        只有 session_id）；
+#      · `X-Dumate-Request-Id`（可为空串）/ `X-Dumate-Session-Id` /
+#        `X-Dumate-Session-Title`（会话标题，样本里是「你好」「新任务」）；
+#      · body 固定带
+#        `extra_parameters: {"request_source":"qianfan-desk",
+#        "user_domain_id":"<bceAccountId>"}`——由
+#        `handler.injectExtraParameters` 注入，Go 二进制里 `request_source` /
+#        `user_domain_id` / `qianfan-desk` 三个字符串都在；
+#      · 出网头里**没有** `X-Requested-With` / `X-Dumate-Client-Type` /
+#        `dumate-version` / `X-Dumate-Channel`：那几项只出现在入站那一段。
+#      · 出网头里的 `X-Dumate-Request-Extra-Param`（`sandbox=true,
+#        sandboxType=light, source=title|memory`）是**辅助调用专用**：两个样本
+#        各是标题生成与用户记忆抽取，`source` 就是调用用途。普通对话没有可照抄
+#        的取值，本仓不发这个头（乱填一个把对话标成「记忆抽取」反而更糟）。
+#    同一份日志里网关返回 `X-Ratelimit-Limit-Requests: 200060`、
+#    `X-Ratelimit-Remaining-Requests: 199791`，正常使用全程 200，没有 429。
+#    本仓落点：`client._gateway_headers`（UA / Baggage / Session-Title）与
+#    `client._gateway_body`（extra_parameters，只补缺不覆盖）；测试见
+#    `test_gateway_headers_match_official_outbound_fingerprint` /
+#    `test_gateway_body_injects_extra_parameters`。
+#
+#  ⑤.2 用户级限流（`user_rate_limit_exceeded`）
+#    上游返回的 429 文案是 `user_rate_limit_exceeded. 用户级限流`，观测到的
+#    `Retry-After` 达 233 秒——按**用户维度**记滑动窗口，不是单账号并发闸门能
+#    挡住的形态。官方桌面客户端在一条会话里一次只发一个请求；本仓单账号并发
+#    放宽到 2 之后，几轮连发就会整窗口被拒。落点：`platforms/pacing.py` 的
+#    `RequestPacer`（按 uid 排「下一个可发起时刻」），间隔取
+#    `platforms.dumate.request_interval`（默认 500ms，0 = 关掉）。
+#
 #  ⑥ token
 #    `GET /api/dumate/app/token/get` → `{result:{token, expired_at}}`；
 #    实测有效期约 1 小时（例：签发后 `2026-12-01T01:00:50Z`），无 refresh token。

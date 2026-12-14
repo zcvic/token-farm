@@ -468,7 +468,9 @@ registry.register(FooAdapter())
   参数（见 `server/platforms/settings.py` 的 `_DUMATE`、`_MINIMAX`）。两边都支持
   网页登录：MiniMax Code 走 OAuth 设备码，DuMate 走百度 Passport 扫码（见下节）。
   DuMate 另有 `usage_ledger` / `usage_sync_days`（对话扣费入账）与
-  `auto_draw` / `auto_draw_hour`（每日自动抽奖，默认开、10 点）。
+  `auto_draw` / `auto_draw_hour`（每日自动抽奖，默认开、10 点），以及
+  `request_interval`（单账号对话请求最小间隔，默认 500ms；上游的
+  `user_rate_limit_exceeded` 按用户维度记滑动窗口，连发请求最容易踩）。
   DuMate 的凭证仍是网页 Cookie，手工导入后**不联网**校验，首次刷新或对话时才
   向上游换 token。
 - **Discovery / Kilo / Cline 的设置集**：同一组选号 / 缓存 / 冷却参数，集中在
@@ -948,11 +950,14 @@ Discovery 的目录是 OpenAI schema，`/v1/models` 同时承担**额度探针**
 缓存 → 降级」三级，平台设置里也刻意**不给** `catalog_ttl` / `catalog_retry_ttl`
 / `catalog_timeout`——露出来就是「保存成功但不生效」的假开关。
 
-内置 8 条：`auto`、`doubao-2.1-lite` / `pro`、`deepseek-v4-flash` / `pro`、
-`kimi-k3`、`kimi-k3.1-pro`、`kimi-k3.1-pro-fast`。上游实测报错的两个 GLM 模型
-不列进目录；需要直连时仍可显式发 `doubao/glm-5.3`，`upstream_model()` 对未收录
-的名字原样透传（与 Discovery 的 `force-model` 相反：**不改写**客户端要的模型，
-否则报错指不回适配器）。
+内置 18 条（2026-12-14 按 DoubaoWork 2.40.11 模型菜单抄录）：`auto`、
+`doubao-2.1-lite` / `pro`、`deepseek-v4-flash` / `pro`、`glm-5.4` / `5.3` /
+`5.3-flash`、`kimi-k3`、`kimi-k3.1-pro`、`kimi-k3.1-pro-fast`、`minimax-m4`、
+`mimo-v2.6-pro` / `flash`、`qwen4-max`、`qwen3.8-max` / `flash`、`step-5`。
+参考实现曾把两个 GLM 模型记为「上游报错」而不收录；复核发现是思考档位不合法
+（GLM 只认 3 / 5 / 7），按模型校验档位后可以正常调用。目录外的 `model_item_key`
+仍原样透传（与 Discovery 的 `force-model` 相反：**不改写**客户端要的模型，否则
+报错指不回适配器）。
 
 #### 灵犀的目录
 
@@ -1959,9 +1964,10 @@ Qoder 的协议包含 COSY 签名、设备指纹、OAuth 设备授权、模型�
 ### 14.2 对话协议
 
 `POST https://www.doubao.com/chat/completion`，查询参数是 `constants.QUERY`
-（`aid=582478`、`pc_version=2.32.6`、`runtime_version=3.42.0`、`language=zh` 等）
-加上逐请求的 `device_id` / `fp` / `tea_uuid` / `web_tab_id`；缺这些参数上游会按
-匿名网页会话处理，表现为「200 但没有正文」。
+（`aid=582478`、`os=windows`、`pc_version=2.40.11`、`runtime_version=3.49.5`、
+`language=zh` 等，2026-12-14 按本机 DoubaoWork 2.40.11 对齐）加上逐请求的
+`device_id` / `fp` / `tea_uuid` / `web_tab_id`；缺这些参数上游会按匿名网页会话
+处理，表现为「200 但没有正文」。
 
 请求体是豆包自己的「客户端消息 + option」结构，三条硬约束：
 
@@ -1986,17 +1992,24 @@ Qoder 的协议包含 COSY 签名、设备指纹、OAuth 设备授权、模型�
 
 | 上游事件 | 处理 |
 | --- | --- |
-| `CHUNK_DELTA.text` | 正文增量（首选） |
-| `STREAM_CHUNK` + `block_type=10000` | `text_block.text` 快照；用公共前缀算增量，`CHUNK_DELTA` 出现后不再使用 |
+| `CHUNK_DELTA.text` | 正文增量 |
+| `STREAM_CHUNK` + `block_type=10000` | `text_block.text` 可能是增量、也可能是累计快照，且与 `CHUNK_DELTA` 交替出现——两者都收；以已累计正文开头的按快照只发尾巴，与上一帧相同的丢弃。只收 `CHUNK_DELTA` 会丢掉夹在中间的片段（实测 Kimi / MiMo 回复中间少一句） |
 | `STREAM_CHUNK` + `block_type=10040` | `thinking_block.streaming_title`（或 `finish_title`）→ `reasoning_content`；标题去重、相邻标题用换行分隔 |
 | `STREAM_CHUNK` + `block_type=10019` | `file_operation_block.header.summary` → `reasoning_content`（`[...]`），正文不混入工具痕迹 |
-| `SSE_REPLY_END` | `end_type` 结束；**没有正文时**才用 `msg_finish_attr.brief` 兜底 |
+| `SSE_REPLY_END` | `end_type=1` 正常结束；`end_type=3` 是上游异常结束（限流 / 风控），无正文时按错误抛出。`msg_finish_attr.brief` 只是截断预览，**没有正文时**才兜底 |
+| `STREAM_ERROR` | `{error_code, error_msg}`；`710022004`（`rate limited`）→ 429，适配器据此冷却 / 换号。`extra.decision.type=verify` 是风控人机验证，错误文案会提示先去豆包网页 / 客户端完成验证。它不属于 `SSE_ERROR` 家族，漏判会静默变空回复 |
 | `SSE_ACK` | 只解析不保存（本轮不做上游会话复用） |
 
 流式出口是 `PlatformChat.stream`（OpenAI chunk dict），由 `platforms/sse.py` 拼帧；
 非流式则把整条 SSE 读完聚合成 `chat.completion`。上游错误帧（`error` /
-`SSE_ERROR`）翻成 `StreamError`，收尾后继续抛出，让 `openai_sse` 补一帧错误并让
-网关记 502——只设 `chat.error` 不抛，客户端会看到一条「正常结束的空流」。
+`SSE_ERROR` / `STREAM_ERROR`）翻成 `StreamError`，收尾后继续抛出，让 `openai_sse`
+补一帧错误；限流（`710022004`）映射 429，其余记 502——只设 `chat.error` 不抛，
+客户端会看到一条「正常结束的空流」。
+
+另外，`option.model_config.reasoning_effort` **按模型校验**：GLM 只认 3 / 5 / 7，
+Qwen 4 / 3.8 只认 3 / 5 / 6，Auto / 豆包 2.1 Lite 多一个 8。传了不支持的档位时
+上游不报参数错误，而是把正文换成「出了点问题，请稍后重试。」，所以
+`chat.normalize_effort` 会回落到该模型的默认档（见 `constants.MODEL_REASONING`）。
 
 ### 14.3 usage 是估算值
 
@@ -2051,8 +2064,9 @@ Qoder 的协议包含 COSY 签名、设备指纹、OAuth 设备授权、模型�
 - **扫码登录 / 批量注册**：见 §14.1。
 - **附件 / 图片**：本轮只做文本；模型条目 `attachment=False`，界面据此隐藏上传
   入口。
-- **GLM 模型进目录**：上游实测报错，不列；需要时显式发 `doubao/glm-5.3`，
-  `upstream_model()` 原样透传。
+- **GLM 模型进目录**：2026-12-14 复核后已收录。参考实现当年报错是因为思考档位
+  不合法（GLM 只认 3 / 5 / 7），按模型校验档位后 5.4 / 5.3 / 5.3 Flash 都能正常
+  回答，详见 §14.7。
 - **本地 Agent 桥接 / 沙箱**：参考实现可以在网关里执行豆包下发的 cmd_call，需要
   下发 `agent_task_param` / `general_task_param` / sandbox `client_option`。本仓是
   纯文本转发（`AGENT_TOOLS_ENABLED=False`），这些字段一律不下发；否则 headless
@@ -2060,12 +2074,12 @@ Qoder 的协议包含 COSY 签名、设备指纹、OAuth 设备授权、模型�
 
 ### 14.7 模型目录与积分倍率
 
-豆包没有在线模型目录接口，`catalog.py` 是内置快照（8 个模型；GLM 两个因上游
-报错不列）。每条包含 `model_item_key` / `memory_profile` / `total_window_size`
-以及 `ratio`（积分消耗倍率）。
+豆包没有在线模型目录接口，`catalog.py` 是内置快照（18 个模型，2026-12-14 按
+本机 DoubaoWork 2.40.11 的模型菜单抄录）。每条包含 `model_item_key` /
+`memory_profile` / `total_window_size` 以及 `ratio`（积分消耗倍率）。
 
-`ratio` 来自参考仓 `config.example.json` 的 `model_params[].ratio`（2026-12
-快照），对外映射成 `/v1/models` 的 `credit_ratio`（面板「积分倍率」列）：
+`ratio` 取自客户端模型标签（`0.80x` 这类），对外映射成 `/v1/models` 的
+`credit_ratio`（面板「积分倍率」列）：
 
 | 模型 | 倍率 |
 |---|---:|
@@ -2074,13 +2088,27 @@ Qoder 的协议包含 COSY 签名、设备指纹、OAuth 设备授权、模型�
 | `doubao-2.1-pro` | 0.65 |
 | `deepseek-v4-flash` | 0.01（限时） |
 | `deepseek-v4-pro` | 0.46 |
+| `glm-5.4` | 0.80 |
+| `glm-5.3` | 0.80 |
+| `glm-5.3-flash` | 0.08 |
 | `kimi-k3` | 1.48 |
 | `kimi-k3.1-pro` | 0.95 |
 | `kimi-k3.1-pro-fast` | 1.44 |
+| `minimax-m4` | 0.38 |
+| `mimo-v2.6-pro` | 0.07 |
+| `mimo-v2.6-flash` | 0.03 |
+| `qwen4-max` | 0.47 |
+| `qwen3.8-max` | 0.74 |
+| `qwen3.8-flash` | 0.05 |
+| `step-5` | 0.38 |
 
 约定：`0` = 明确免费，`null` = 未知（界面显示 `—`），两者不能混用。限时活动价
-会变，表里只是抓取时的快照；`item_id` 参考仓只用于面板展示，不参与
-`/chat/completion` 请求体，所以没有落进目录。
+会变，表里只是抓取时的快照；`item_id` 只用于面板展示，不参与 `/chat/completion`
+请求体，所以没有落进目录。
+
+思考档位同样按模型区分（`constants.MODEL_REASONING`）：GLM 5.4 / 5.3 / 5.3 Flash
+只认 `3 / 5 / 7`，Qwen 4 Max / 3.8 Max / 3.8 Flash 只认 `3 / 5 / 6`，Auto 与豆包
+2.1 Lite 支持 `8`，其余多为 `3~7`；默认档除 Auto / Lite 是 8 外都是 5。
 
 ---
 

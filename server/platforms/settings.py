@@ -1,12 +1,15 @@
 """平台运行参数：请求超时、换号次数与平台专属开关。
 
-## 和另外两个「平台设置」模块的分工
+## 和相关的几个模块的分工
 
   · `limiter.py`  —— **单账号**推理并发（每个账号同时有多少个上游请求在跑）；
+  · `pacing.py`   —— 单账号相邻对话请求的**最小间隔**（读本模块的 `request_interval`，
+    上游按用户维度限流时压突发）；
   · `checkinpacing.py` —— 批量签到的并发与账号间隔（一次性任务的节奏）；
   · 本模块 —— 单次请求的**时间预算**、缓存节奏、重试冷却与适配器兼容开关。
 
-三者都按平台分开存（`platforms.<name>.<field>`），但口径互不相干。放在同一个
+`limiter.py` / `checkinpacing.py` 与本模块都按平台分开存
+（`platforms.<name>.<field>`），但口径互不相干。放在同一个
 `/api/platforms/{name}/settings` 里返回，是因为界面把它们放在同一张「平台配置」
 表单上；后端仍各自校验、各自落库，改一个不会把另一个写回默认值。
 
@@ -133,7 +136,9 @@ _INT_FIELDS: dict[str, tuple[_IntDefault, int, int, str]] = {
     'cooldown_model_rate': (
         DEFAULT_COOLDOWN_MODEL_RATE, 0, 7200, '模型限流冷却'),
     # 同一账号相邻两个对话请求的最小发起间隔（毫秒）。官方桌面客户端一次只发
-    # 一个请求；0 = 不间隔（旧行为）。
+    # 一个请求；0 = 不间隔（旧行为）。小浣熊与 DuMate 共用这一个口径：
+    # 前者防 `user_model_rate_limited`，后者防 `user_rate_limit_exceeded`
+    # （都是上游按用户维度的滑动窗口）。
     'request_interval': (
         DEFAULT_REQUEST_INTERVAL, 0, 5000, '请求间隔'),
     # ── Trae：SOLO 通道默认输出预算 ──
@@ -246,8 +251,14 @@ _LOOMY = frozenset({
 # 但 **没有 `catalog_timeout`**：DuMate 的模型目录读的是本机客户端写下的快照
 # （`catalog.read_desktop_models()`），本进程根本不发目录请求，放出来就是一个
 # 改了也不会生效的字段。
+#
+# `request_interval` 是**单账号对话请求的最小间隔**：上游的「用户级限流」
+# (`user_rate_limit_exceeded`) 按用户维度记滑动窗口，官方客户端一次只发一个
+# 请求，本仓单账号并发放宽到 2 之后，连发几轮就会整窗口被拒几分钟。给它一个
+# 500ms 的下限（与小浣熊同口径），0 = 关掉。
 _DUMATE = (_LOOMY - {'min_credits', 'catalog_timeout'}) \
-    | {'usage_ledger', 'usage_sync_days', 'auto_draw', 'auto_draw_hour'}
+    | {'usage_ledger', 'usage_sync_days', 'auto_draw', 'auto_draw_hour',
+       'request_interval'}
 # MiniMax Code 同为原生选号 / 目录缓存 / 冷却，且目录是**真的**在线拉取
 # （`_live_models` 带 `catalog_timeout`），所以保留 Loomy 的整组字段。
 # 额外支持网页设备码登录（路由不按能力表过滤登录，这里只是保持与适配器声明

@@ -216,12 +216,30 @@ token 锁，同一把锁不可重入会死锁。所有写接口由路由记审�
   稳定的 `1|windows.<sha256>`）+ `X-Dumate-Account-Id`（`bceAccountId`，缺省
   `global`）。2026-12-10 实测 BG-* 缺设备号或来源头会回 400
   `required headers invalid: bad request`；旧模型带上无副作用。
-- **客户端指纹头**（2026-12 对齐官方 `dumate-main-server` 转发）：除身份头外还发
-  `dumate-version` / `X-Dumate-Channel` / `X-Requested-With: XMLHttpRequest` /
-  `X-Dumate-Request-Id` + `X-Bce-Request-Id`（每次新 UUID）/ `X-Dumate-Session-Id`
-  （由请求体的会话键派生，没有就不发）。网关按版本与渠道决定频控档位，缺这些头
-  会被当成「未知版本客户端」走更严的限流——这是「官方客户端不限流、转发却
-  限流」最主要的一处差异。
+- **按官方出网日志逐项对齐**（`Gateway.log` 的 `To remote-llm` 行，2026-12-10）：
+
+  | 出网字段 | token-farm 取值 |
+  | --- | --- |
+  | `User-Agent` | `<ai-sdk 前缀> DumateApp/1.0.101.613`，见 `constants.CHAT_UA` |
+  | `Baggage` | `dumate.uid` / `dumate.request_id` / `dumate.session_id` / `user.id` / `dumate.device_id` |
+  | `X-Dumate-Session-Title` | 首条用户消息的纯文本（≤60 字），见 `_session_title` |
+  | `X-Dumate-Request-Id` | 每次新 UUID（`X-Bce-Request-Id` 同值） |
+  | 体 `extra_parameters` | `{"request_source": "qianfan-desk", "user_domain_id": "<bceAccountId>"}` |
+
+  `extra_parameters` 是官方客户端固定注入的一块（`dumate-main-server` 的
+  `handler.injectExtraParameters`）：缺了它请求照样能跑，但网关认不出「来源是
+  官方桌面端、用户是谁」，配额与频控按匿名口径统计，`user_rate_limit_exceeded`
+  （用户级限流）会比官方客户端来得早得多。`Baggage` 则是网关的用户 / 会话计数
+  键。两者都**只补缺不覆盖**：调用方自己带的键原样保留。
+- **入站那一段的头**（`X-Requested-With` / `X-Dumate-Client-Type` /
+  `dumate-version` / `X-Dumate-Channel`）在出网日志里并没有出现：网关不依赖，
+  保留是因为多一个已知头不会更糟，删掉也换不来收益。
+- **请求节奏**：上游的「用户级限流」按**用户维度**记滑动窗口
+  （`user_rate_limit_exceeded`，实测 `Retry-After` 可达数分钟）。官方客户端在
+  一条会话里一次只发一个请求，而本仓单账号并发放宽到 2，连发几轮就会整窗口被
+  拒。因此对话请求在拿到并发名额之后还要按 `request_interval`（默认 500ms，
+  0 = 关掉）排队，见 `platforms/pacing.py`。调大它能进一步压 429，代价是单号
+  吞吐下降。
 - 思考档位只对同一后端的白名单模型生效，见 `server/platforms/dumate/reasoning.py`。
 
 ### 5.1 与官方客户端对照（抓包 / 落盘）
@@ -263,8 +281,9 @@ Cookie 归一与脱敏、目录降级、选号、token 缓存与 401 重试、`m
 钳制、SSE 扫描、签到与积分、成长任务（字段归一 / 自动完成 / 410121 /
 一键完成的跳过口径 / 限流重试 / 手动原因）、抽奖（请求体双幂等键、每次新
 UUID、空池）、邀请码（拒绝自己的码 / 大小写只 strip）、任务缓存的按路回落、
-本机客户端导入（AES-256-GCM 解密 / 多账号 / 设备号），以及百度扫码登录的
-事件 / 兑换解析与会话状态机。
+本机客户端导入（AES-256-GCM 解密 / 多账号 / 设备号）、网关指纹（UA /
+`Baggage` / 会话标题 / `extra_parameters` 补缺不覆盖）、对话请求间隔
+（默认 500ms、0 = 关掉），以及百度扫码登录的事件 / 兑换解析与会话状态机。
 
 `server/tests/test_platform_auto_draw.py` 覆盖每日自动抽奖的调度口径：
 到点、开关、同一小时只跑一次、失败不阻塞其它平台；抽奖循环本身（无次数不

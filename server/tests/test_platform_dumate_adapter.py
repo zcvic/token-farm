@@ -18,7 +18,7 @@ from unittest import mock
 import httpx
 
 from server import config, db
-from server.platforms.base import PlatformError
+from server.platforms.base import PlatformChat, PlatformError
 from server.platforms import settings as runtime_settings
 from server.platforms.dumate import catalog, client, constants as C, desktop, login, store
 from server.platforms.dumate.adapter import DumateAdapter, _scan_sse
@@ -296,6 +296,28 @@ class DumateGatewayDumpTest(unittest.TestCase):
         response = json.loads(next(self.dir.glob('response-*.json'))
                               .read_text(encoding='utf-8'))
         self.assertEqual(response['status'], 200)
+
+    def test_chat_sends_utf8_session_title(self) -> None:
+        """中文标题必须原样按 UTF-8 发出去（httpx 的 str 头只能 ASCII）。"""
+        seen: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            return httpx.Response(200, json={'choices': [], 'usage': {}})
+
+        with mock.patch.object(config, 'http_client',
+                               new=self._factory(handler)):
+            asyncio.run(client.chat(
+                'tok', {'model': 'model-text', 'messages': []}, timeout=5,
+                account_id='bce-1', device_id='1|windows.x',
+                session_id='ses_1', title='你好'))
+
+        raw = dict(seen[0].headers.raw)
+        self.assertEqual(raw[b'X-Dumate-Session-Title'],
+                         '你好'.encode('utf-8'))
+        dumped = json.loads(next(self.dir.glob('request-*.json'))
+                            .read_text(encoding='utf-8'))
+        self.assertEqual(dumped['headers']['X-Dumate-Session-Title'], '你好')
 
     def test_dump_disabled_writes_nothing(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=False):
@@ -810,6 +832,61 @@ class DumateAdapterTest(unittest.TestCase):
         self.assertEqual(captured['account_id'], 'bce-2')
         self.assertEqual(captured['device_id'], '1|windows.cafe')
 
+    def test_chat_passes_session_title_to_gateway_layer(self) -> None:
+        """标题只由适配器算一次（首条用户消息），协议层负责归一与限长。"""
+        self._seed(bceAccountId='bce-2')
+        captured: dict = {}
+
+        async def fake_token(cookie, **kwargs):
+            return {'token': 't', 'expired_at': '2099-01-01T00:00:00Z'}
+
+        async def fake_chat(token, body, **kwargs):
+            captured.update(kwargs)
+            return {'choices': []}
+
+        with mock.patch.object(client, 'fetch_token', new=fake_token), \
+                mock.patch.object(client, 'chat', new=fake_chat):
+            asyncio.run(self.adapter.chat('model-text', {
+                'messages': [{'role': 'system', 'content': 'sys'},
+                             {'role': 'user', 'content': '帮我看看限流'},
+                             {'role': 'user', 'content': '第二条不算'}],
+            }))
+        self.assertEqual(captured.get('title'), '帮我看看限流')
+
+    def test_request_pacer_spaces_requests_on_the_same_account(self) -> None:
+        """上游按用户维度记滑动窗口：同一账号连发要按 `request_interval` 排队。"""
+
+        async def run() -> list[float]:
+            stamps: list[float] = []
+
+            async def fake_chat_once(account, model, body, wrapper_model,
+                                     **_kwargs):
+                stamps.append(time.monotonic())
+                return PlatformChat(payload={'choices': []}, model='m',
+                                    account_hint=account.get('uid'))
+
+            with mock.patch.object(self.adapter, '_chat_once',
+                                   new=fake_chat_once), \
+                    mock.patch.object(self.adapter, '_candidates',
+                                      new=lambda *a, **k: [
+                                          {'uid': 'uid_1', 'cookie': _COOKIE},
+                                          {'uid': 'uid_1', 'cookie': _COOKIE}]):
+                runtime_settings.save('dumate', {'request_interval': 120})
+                for _ in range(2):
+                    await self.adapter.chat('model-text', {'messages': []})
+            return stamps
+
+        stamps = asyncio.run(run())
+        self.assertEqual(len(stamps), 2)
+        self.assertGreaterEqual(stamps[1] - stamps[0], 0.1)
+
+    def test_request_interval_defaults_to_500ms(self) -> None:
+        """默认与官方客户端「一次一个请求」对齐；0 = 关掉。"""
+        self.assertEqual(
+            runtime_settings.load('dumate')['request_interval'], 500)
+        runtime_settings.save('dumate', {'request_interval': 0})
+        self.assertEqual(runtime_settings.request_interval('dumate'), 0)
+
     def test_gateway_identity_derives_stable_device_id(self) -> None:
         """扫码 / 手工账号没有设备号：按 uid 派生稳定的 `1|windows.<sha256>`。"""
         self._seed(uid='dm_probe')
@@ -859,7 +936,7 @@ class DumateAdapterTest(unittest.TestCase):
         self.assertEqual(headers['X-Dumate-Request-Id'],
                          headers['X-Bce-Request-Id'])
         self.assertEqual(headers['X-Dumate-Session-Id'], 'ses_abc')
-        self.assertRegex(headers['traceparent'],
+        self.assertRegex(headers['Traceparent'],
                          r'^00-[0-9a-f]{32}-[0-9a-f]{16}-01$')
 
         # 显式传入的 request_id 原样使用；不传时两次调用不同。
@@ -868,6 +945,70 @@ class DumateAdapterTest(unittest.TestCase):
         a = client._gateway_headers('tok')['X-Dumate-Request-Id']
         b = client._gateway_headers('tok')['X-Dumate-Request-Id']
         self.assertNotEqual(a, b)
+
+    def test_gateway_headers_match_official_outbound_fingerprint(self) -> None:
+        """对齐官方出网头（`Gateway.log` 的 `To remote-llm` 行）。
+
+        UA 末尾的 `DumateApp/<版本>` 是网关识别官方客户端的标记；`Baggage`
+        携带用户 / 会话身份，是「用户级限流」的计数键。
+        """
+        headers = client._gateway_headers(
+            'tok', account_id='bce-9', device_id='1|windows.abc',
+            request_id='rid-1', session_id='ses_abc', title='  你好\n世界  ')
+        self.assertEqual(headers['User-Agent'], C.CHAT_UA)
+        self.assertTrue(headers['User-Agent'].endswith(
+            f'DumateApp/{C.APP_VERSION}.{C.APP_BUILD}'))
+        self.assertEqual(headers['Accept'], '*/*')
+        self.assertEqual(headers['Baggage'],
+                         'dumate.uid=bce-9,dumate.request_id=rid-1,'
+                         'dumate.session_id=ses_abc,user.id=bce-9,'
+                         'dumate.device_id=1|windows.abc')
+        # 标题按空白归一，不把换行塞进请求头；中文按 UTF-8 原样发（bytes）。
+        self.assertEqual(headers['X-Dumate-Session-Title'],
+                         '你好 世界'.encode('utf-8'))
+
+        bare = client._gateway_headers('tok')
+        self.assertNotIn('dumate.uid=', bare['Baggage'],
+                         '不知道账号时宁可不发身份，也不发错身份')
+        self.assertIn('dumate.request_id=', bare['Baggage'])
+        self.assertNotIn('X-Dumate-Session-Title', bare)
+
+    def test_gateway_body_injects_extra_parameters(self) -> None:
+        """对话体必须带官方客户端的 `extra_parameters`（否则按匿名口径限流）。"""
+        body = {'model': 'model-text', 'messages': []}
+        payload = client._gateway_body(body, 'bce-9')
+        self.assertEqual(payload['extra_parameters'],
+                         {'request_source': C.REQUEST_SOURCE,
+                          'user_domain_id': 'bce-9'})
+        self.assertNotIn('extra_parameters', body, '不能改调用方的请求体')
+
+        # 调用方自带的字段一个都不能丢，也不被默认值覆盖。
+        payload = client._gateway_body(
+            {'extra_parameters': {'request_source': 'custom',
+                                  'trace': 't1'}}, 'bce-9')
+        self.assertEqual(payload['extra_parameters'],
+                         {'request_source': 'custom', 'trace': 't1',
+                          'user_domain_id': 'bce-9'})
+
+        # `global` 是本地占位值，不是真实用户，不能当成 user_domain_id 发出去。
+        payload = client._gateway_body({}, C.ACCOUNT_ID)
+        self.assertEqual(payload['extra_parameters'],
+                         {'request_source': C.REQUEST_SOURCE})
+
+    def test_session_title_uses_first_user_message(self) -> None:
+        from server.platforms.dumate.adapter import _session_title
+        self.assertEqual(
+            _session_title({'messages': [
+                {'role': 'system', 'content': 'sys'},
+                {'role': 'user', 'content': [{'type': 'text', 'text': ' 写个\n标题 '},
+                                             {'type': 'image_url'}]},
+            ]}), '写个 标题')
+        self.assertEqual(_session_title({'messages': [
+            {'role': 'user', 'content': [{'type': 'image_url'}]}]}), '')
+        self.assertEqual(_session_title({}), '')
+        long_title = _session_title({'messages': [
+            {'role': 'user', 'content': 'x' * 200}]})
+        self.assertEqual(len(long_title), C.SESSION_TITLE_MAX)
 
     def test_session_id_for_uses_affinity_key(self) -> None:
         from server.platforms.dumate.adapter import _session_id_for
