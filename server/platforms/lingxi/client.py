@@ -18,9 +18,11 @@
 
 错误口径（`PROTOCOL.md` §5）：**只有明确的鉴权失败才报 401**；403 的诊断字段
 点名 `PermissionDenied` / `403000001` /「无权限」时是**账号对话通路被收回**，
-报 403 `permission_denied`（由适配层冷却）；其余 4xx 归 404，5xx 原样，兜底
-502。审核拦截是 400 `audit_blocked`，且只匹配诊断字段，不匹配模型正文（正文里
-出现 `sensitive` 这种普通英文词很常见）。
+报 403 `permission_denied`（由适配层冷却）；409 `ResourceConflict`「资源已存在」
+是会话 / run 被占用或已结束的**瞬时冲突**，报 409 `resource_conflict`（重建会话
+重试一次，不冷却账号）；其余 4xx 归 404，5xx 原样，兜底 502。审核拦截是 400
+`audit_blocked`，且只匹配诊断字段，不匹配模型正文（正文里出现 `sensitive` 这种
+普通英文词很常见）。
 """
 from __future__ import annotations
 
@@ -162,6 +164,12 @@ def classify(status: int, body: object, fallback: str) -> PlatformError:
                 f'换号 / 重贴 Cookie 无效）：{detail}',
                 status=403, code='permission_denied', payload=body)
         return PlatformError(message, status=404, code='model_not_found',
+                             payload=body)
+    if status == 409:
+        # 「资源已存在」= 会话 / run 已被别的请求占用或已结束。它是**瞬时冲突**，
+        # 不是账号问题（不该冷却），重试一次（重建会话）通常就过；重试后仍冲突
+        # 才上抛，状态码保持 409，别伪装成 502 让上层当服务端故障处理。
+        return PlatformError(message, status=409, code='resource_conflict',
                              payload=body)
     if status in (400, 404, 422):
         return PlatformError(message, status=404, code='bad_request',
@@ -942,6 +950,22 @@ async def _create_session(account: dict, base: str, *, proxy: str | None,
     return session_id.strip()
 
 
+# 领 run 的 `client_request_id` 是上游的**幂等键**：同一毫秒内的两个请求会生成
+# 同一个值，上游直接回 `409 ResourceConflict`「资源已存在」。所以这里保证
+# **进程内单调递增**（毫秒时间戳 + 自增计数），既保留「像客户端」的形态，
+# 又不会重复。
+_last_request_id = 0
+
+
+def _next_request_id() -> str:
+    global _last_request_id
+    stamp = int(time.time() * 1000)
+    if stamp <= _last_request_id:
+        stamp = _last_request_id + 1
+    _last_request_id = stamp
+    return str(stamp)
+
+
 async def _create_run(account: dict, base: str, session_id: str, model: str,
                       title: str, *, proxy: str | None,
                       timeout: float) -> dict:
@@ -949,7 +973,7 @@ async def _create_run(account: dict, base: str, session_id: str, model: str,
     payload = await _json_request(
         account, 'POST', f'{base}{C.RUNS_PATH}',
         body={
-            'client_request_id': str(int(time.time() * 1000)),
+            'client_request_id': _next_request_id(),
             'session_id': session_id,
             'model_provider': 'lingxi',
             'model_id': model,
@@ -977,119 +1001,186 @@ async def _create_run(account: dict, base: str, session_id: str, model: str,
     }
 
 
-# run 缓存（不计量模式）：同一账号 + 设备 + 模型在 TTL 内复用同一次「会话 + run」。
-# 每轮都重建会话会让上游不断新开 agent 会话（旧会话留在服务端），也丢掉
-# prompt cache 亲和；参考实现同样缓存 1 小时（`RUN_TTL_MS`）。
-_runs: dict[str, dict] = {}
-# 会话缓存（计量模式）：`delta` 复用会话、但仍每轮新建 run（run 才是计费单元）；
-# `detail` 每轮新建会话，保证 `transaction/expense` 只返回本次请求的流水。
-_sessions: dict[str, tuple[float, str]] = {}
+# 会话缓存：同一段对话（账号 + 设备 + 模型 + 会话键）在 TTL 内复用上游 agent
+# 会话，保住 prompt cache 亲和；每轮都重建会话会让上游不断新开 agent 会话
+# （旧会话留在服务端）。
+#
+# **run 不复用**：上游对同一个 run 只接受一次对话，复用 / 并发共用会让第二次
+# 请求回 `409 {"code":"ResourceConflict","message":"资源已存在"}`。参考实现
+# （magpie / lingxi2api）都是「会话缓存、每轮新建 run」——run 只是计费单元。
+_sessions: dict[str, tuple[float, str, str]] = {}
+# 会话缓存容量上限：会话键按对话分组，长尾部署里可能有很多段对话。超限时先清
+# 过期、再按最早缓存时间淘汰（与 `session_affinity` 同口径）。
+_SESSIONS_MAX = 4096
+# 在途会话：`session_id → 释放截止时间`。同一个 agent 会话也不能并发对话
+# （上游同样回 409），所以拿到缓存的会话时先**同步**占位；流关闭 / 客户端断开
+# 时释放，超时自动回收（调用方忘了关也不会永久占着）。
+_busy_sessions: dict[str, float] = {}
 
 # run 失效的文案特征（只在 404 时参与判定）：重建一次再试。
 _STALE_RUN = re.compile(r'run|会话|session|过期|expired|not\s*found|不存在',
                         re.I)
 
 
-def _run_key(account: dict, model: str) -> str:
+def _session_key(account: dict, model: str, conversation: str) -> str:
     return '|'.join((str(account.get('uid') or ''),
-                     store.device_of(account), str(model or '')))
+                     store.device_of(account), str(model or ''),
+                     str(conversation or '')))
 
 
-def forget_run(account: dict, model: str | None = None) -> None:
-    """丢掉某个账号（某个模型）的 run / 会话缓存；导入新 Cookie / 换设备时用。"""
-    if model is not None:
-        key = _run_key(account, C.upstream_model_id(model))
-        _runs.pop(key, None)
-        _sessions.pop(key, None)
+def forget_run(account: dict, model: str | None = None,
+               conversation: str | None = None) -> None:
+    """丢掉某个账号（某个模型 / 某段会话）的会话缓存。
+
+    导入新 Cookie、换设备、上游报会话失效 / 资源冲突时用。`model` 缺省清整个
+    账号；`conversation` 缺省清该模型下的所有会话。
+    """
+    uid = str(account.get('uid') or '')
+    if not uid:
         return
-    prefix = f'{str(account.get("uid") or "")}|'
-    for table in (_runs, _sessions):
-        for key in [k for k in table if k.startswith(prefix)]:
-            table.pop(key, None)
+    if model is not None and conversation is not None:
+        _sessions.pop(_session_key(account, C.upstream_model_id(model),
+                                   conversation), None)
+        return
+    prefix = f'{uid}|'
+    if model is not None:
+        prefix += f'{store.device_of(account)}|{C.upstream_model_id(model)}|'
+    for key in [k for k in _sessions if k.startswith(prefix)]:
+        _sessions.pop(key, None)
 
 
-def _cached_session(account: dict, model: str) -> str:
-    """TTL 内的会话号（先看旧 run 缓存，再看计量模式的会话缓存）。"""
-    key = _run_key(account, model)
-    hit = _runs.get(key)
-    if isinstance(hit, dict) and time.time() - float(hit.get('at') or 0) \
-            < C.RUN_TTL_SECONDS:
-        return str(hit.get('session_id') or '')
-    cached = _sessions.get(key)
-    if cached and time.time() - cached[0] < C.RUN_TTL_SECONDS:
-        return cached[1]
-    return ''
+def _remember_session(key: str, session_id: str, base: str) -> None:
+    now = time.time()
+    _sessions[key] = (now, session_id, base)
+    if len(_sessions) <= _SESSIONS_MAX:
+        return
+    for stale in [k for k, item in _sessions.items()
+                  if now - item[0] >= C.RUN_TTL_SECONDS]:
+        _sessions.pop(stale, None)
+    overflow = len(_sessions) - _SESSIONS_MAX
+    if overflow > 0:
+        oldest = sorted(_sessions.items(), key=lambda item: item[1][0])
+        for stale, _ in oldest[:overflow]:
+            _sessions.pop(stale, None)
 
 
-async def _ensure_run(account: dict, model: str, title: str, *,
-                      proxy: str | None, timeout: float) -> dict:
-    """取缓存的 run；过期 / 没有就按两个基址新建一次。"""
-    key = _run_key(account, model)
-    hit = _runs.get(key)
-    if isinstance(hit, dict) and time.time() - float(hit.get('at') or 0) \
-            < C.RUN_TTL_SECONDS:
-        return hit
+def _session_busy(session_id: str) -> bool:
+    until = _busy_sessions.get(session_id)
+    if until is None:
+        return False
+    if until <= time.time():
+        _busy_sessions.pop(session_id, None)
+        return False
+    return True
 
+
+def _claim_session(session_id: str) -> None:
+    """同步占住一个会话（调用前必须已经判过 `_session_busy`）。"""
+    if len(_busy_sessions) > 4096:
+        now = time.time()
+        for key in [k for k, until in _busy_sessions.items() if until <= now]:
+            _busy_sessions.pop(key, None)
+    _busy_sessions[session_id] = time.time() + C.CHAT_TIMEOUT
+
+
+def _release_session(session_id: str) -> None:
+    _busy_sessions.pop(session_id, None)
+
+
+def _releasing(response: httpx.Response, session_id: str) -> httpx.Response:
+    """把「释放会话占位」挂到响应关闭上：流跑完 / 客户端断开都会走到。"""
+    original = response.aclose
+
+    async def aclose() -> None:
+        try:
+            await original()
+        finally:
+            _release_session(session_id)
+
+    try:
+        response.aclose = aclose  # type: ignore[method-assign]
+    except (AttributeError, TypeError):  # pragma: no cover —— httpx 允许覆盖
+        _release_session(session_id)
+    return response
+
+
+def _run_of(session_id: str, created: dict, base: str) -> dict:
+    return {
+        'session_id': session_id,
+        'run_id': created['run_id'],
+        'group_id': created['group_id'],
+        'base': base,
+        'at': time.time(),
+    }
+
+
+async def _open_run(account: dict, model: str, title: str, *,
+                    conversation: str = '', reuse_session: bool = True,
+                    proxy: str | None, timeout: float) -> tuple[dict, str]:
+    """领一个 run，返回 `(run, 占住的 session_id)`。
+
+    **每轮新建 run**（见文件头 `_sessions` 的说明），会话按口径决定是否复用：
+
+      · `reuse_session=True` —— 复用 TTL 内的会话（同一段对话），只新建 run；
+      · `False` —— 连会话一起新建（计量 `detail`：`session_id` 是本次请求的
+        归属凭据，复用它会让 `transaction/expense` 混进别的请求）。
+
+    返回的会话已被占位，调用方**必须**在失败或流结束时释放（`_release_session`
+    / `_releasing`）。
+    """
+    key = _session_key(account, model, conversation)
     last: PlatformError | None = None
+
+    if reuse_session:
+        cached = _sessions.get(key)
+        if cached is not None and time.time() - cached[0] < C.RUN_TTL_SECONDS:
+            _at, session_id, base = cached
+            if not _session_busy(session_id):
+                # 同步占位：判空与占位之间不能有 await，否则两个协程会同时
+                # 拿到同一个会话，第二次对话就变成上游的 409。
+                _claim_session(session_id)
+                try:
+                    created = await _create_run(
+                        account, base, session_id, model, title,
+                        proxy=proxy, timeout=timeout)
+                except PlatformError as exc:
+                    _release_session(session_id)
+                    last = exc
+                    if exc.status not in (404, 409):
+                        # 429 / 5xx / 402 与「这个会话不好」无关：别丢掉缓存
+                        # 重建（那会白开一个会话，还搭上 prompt cache 亲和），
+                        # 交给上层换号 / 冷却。
+                        raise
+                    # 会话被上游回收 / 已结束：只丢这一条，下面重建。
+                    current = _sessions.get(key)
+                    if current is not None and current[1] == session_id:
+                        _sessions.pop(key, None)
+                else:
+                    return _run_of(session_id, created, base), session_id
+
     for base in _bases(account):
         try:
             session_id = await _create_session(
                 account, base, proxy=proxy, timeout=timeout)
-            created = await _create_run(
-                account, base, session_id, model, title,
-                proxy=proxy, timeout=timeout)
         except PlatformError as exc:
             last = exc
             if exc.status == 401:
                 raise
             continue
-        run = {
-            'session_id': session_id,
-            'run_id': created['run_id'],
-            'group_id': created['group_id'],
-            'base': base,
-            'at': time.time(),
-        }
-        _runs[key] = run
-        return run
-    raise last or PlatformError('无法建立灵犀会话', status=502,
-                                code='upstream_error')
-
-
-async def _meter_run(account: dict, model: str, title: str, *,
-                     proxy: str | None, timeout: float,
-                     reuse_session: bool) -> dict:
-    """计量模式：每轮新建 run（计费单元），会话按口径决定是否复用。
-
-    `reuse_session=True`（delta）复用 TTL 内的会话，只新建 run；
-    `False`（detail）连会话一起新建，`session_id` 即这次请求的归属凭据。
-    """
-    key = _run_key(account, model)
-    session_id = _cached_session(account, model) if reuse_session else ''
-    last: PlatformError | None = None
-    for base in _bases(account):
+        _claim_session(session_id)
         try:
-            if not session_id:
-                session_id = await _create_session(
-                    account, base, proxy=proxy, timeout=timeout)
             created = await _create_run(
                 account, base, session_id, model, title,
                 proxy=proxy, timeout=timeout)
         except PlatformError as exc:
+            _release_session(session_id)
             last = exc
-            session_id = ''  # 换基址后不能拿上一个基址创建的会话
             if exc.status == 401:
                 raise
             continue
-        run = {
-            'session_id': session_id,
-            'run_id': created['run_id'],
-            'group_id': created['group_id'],
-            'base': base,
-            'at': time.time(),
-        }
-        _sessions[key] = (run['at'], session_id)
-        return run
+        if reuse_session:
+            _remember_session(key, session_id, base)
+        return _run_of(session_id, created, base), session_id
     raise last or PlatformError('无法建立灵犀会话', status=502,
                                 code='upstream_error')
 
@@ -1132,55 +1223,86 @@ async def open_chat(account: dict, body: dict, model: str, *,
                     proxy: str | None = None,
                     idle_timeout: float = C.CHAT_IDLE_TIMEOUT,
                     connect_timeout: float = 15.0,
-                    meter: dict | None = None) -> httpx.Response:
+                    meter: dict | None = None,
+                    conversation: str = '') -> httpx.Response:
     """三步握手后发起对话，返回**未读取**的上游响应（调用方负责关闭）。
 
     正常情况下上游回 `text/event-stream`；Cookie 失效 / 参数错误时可能回
     HTTP 200 + JSON（错误体）。非 SSE 响应在这里一次性读完并按错误归类，
     避免把一段 JSON 当 SSE 解析。
 
-    `meter` 非空时进入「每请求计费」：每轮新建 run（`detail` 还会新建会话），
-    并在发对话前上报 `running`；会话 / run 标识回填进 `meter`，供收尾查流水。
-    `meter` 为 None 时维持旧行为（run 缓存 1 小时、不上报生命周期、不扣费）。
+    `conversation` 是**跨请求稳定**的会话标识（`session_affinity.affinity_key`）：
+    会话缓存按它分组，不同对话不会共用同一个 agent 会话。缺省时整个账号 +
+    模型共用一个会话槽（并发时自动另开，不会挤同一个会话）。
 
-    run 失效（404 且文案指向会话 / run 过期）时**丢缓存重试一次**：这是
-    参考实现的行为，否则一次服务端回收会话就得等 TTL 到期才能再对话。
+    `meter` 非空时进入「每请求计费」：在发对话前上报 `running`，会话 / run
+    标识回填进 `meter`，供收尾查流水。`meter` 为 None 时不上报生命周期、
+    不扣费。两种模式都是**每轮新建 run**（run 是计费单元，且上游一个 run
+    只接受一次对话）。
+
+    会话失效（404 且文案指向会话 / run 过期）或资源冲突（409 `ResourceConflict`
+    「资源已存在」）时**丢缓存重建一次**：否则一次服务端回收 / 并发占位就得等
+    TTL 到期才能再对话。
     """
     if not _cookie_of(account):
         raise PlatformError('WPS 灵犀账号缺少 Cookie', status=401,
                             code='auth_expired')
     model = C.upstream_model_id(model)
     title = _last_user_text(body.get('messages'))
+    # `detail` 口径每轮新建会话（会话就是这次请求的归属凭据），其余复用。
+    reuse_session = meter is None or str(meter.get('mode') or '') == 'delta'
 
     last: PlatformError | None = None
     for attempt in range(2):
-        if meter is None:
-            run = await _ensure_run(account, model, title, proxy=proxy,
-                                    timeout=C.WEB_TIMEOUT)
-        else:
-            run = await _meter_run(
-                account, model, title, proxy=proxy, timeout=C.WEB_TIMEOUT,
-                reuse_session=str(meter.get('mode') or '') == 'delta')
-            meter.update({key: run[key] for key in
-                          ('session_id', 'run_id', 'group_id', 'base')})
-            # running 必须在对话前上报：completed 是结算触发点，缺了 running
-            # 这条 run 在上游眼里不成立。
-            await report_status(account, run, 'running', proxy=proxy)
         try:
-            return await _send_chat(
+            run, session_id = await _open_run(
+                account, model, title, conversation=conversation,
+                reuse_session=reuse_session, proxy=proxy, timeout=C.WEB_TIMEOUT)
+        except PlatformError as exc:
+            # 领 run 本身也可能撞「资源已存在」（同一个 client_request_id 重提、
+            # 或会话上还挂着别的 run）。重建一次会话再试；仍冲突才上抛。
+            last = exc
+            if attempt == 0 and exc.status == 409:
+                forget_run(account, model, conversation)
+                continue
+            raise
+        chat_attempted = False
+        try:
+            if meter is not None:
+                meter.update({key: run[key] for key in
+                              ('session_id', 'run_id', 'group_id', 'base')})
+                # running 必须在对话前上报：completed 是结算触发点，缺了 running
+                # 这条 run 在上游眼里不成立。
+                await report_status(account, run, 'running', proxy=proxy)
+            chat_attempted = True
+            response = await _send_chat(
                 account, run, body, proxy=proxy,
                 idle_timeout=idle_timeout, connect_timeout=connect_timeout)
         except PlatformError as exc:
+            _release_session(session_id)
             last = exc
             if meter is not None:
                 # 这一轮没跑起来也要收尾，否则 run 会一直挂在进行中。
                 await report_status(account, run, 'completed', reason='failed',
                                     proxy=proxy)
             stale = exc.status == 404 and bool(_STALE_RUN.search(exc.message))
-            if attempt == 0 and stale:
-                forget_run(account, model)
+            # 409 一定是「资源已存在」（`classify` 只把 ResourceConflict 归到
+            # 409），不看文案：上游有时只给 code、message 为空，按文案判会漏。
+            conflict = exc.status == 409
+            # 只有「发对话」本身撞到的失效 / 冲突才值得重建重试；上报生命
+            # 周期失败换一个 run 也不会好，重试只是白跑一轮。
+            if attempt == 0 and chat_attempted and (stale or conflict):
+                # `detail` 每轮新建会话，重试本来就换新会话；但会话缓存里
+                # 可能还留着同一个 `session_id`，一并丢掉。
+                forget_run(account, model, conversation)
                 continue
             raise
+        except BaseException:
+            # 取消 / 其它异常也要把会话让出来，否则这个会话会一直等到占位超时。
+            _release_session(session_id)
+            raise
+        # 流跑完 / 客户端断开时释放会话占位。
+        return _releasing(response, session_id)
     raise last or PlatformError('灵犀对话失败', status=502,
                                 code='upstream_error')
 

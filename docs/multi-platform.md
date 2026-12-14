@@ -2143,15 +2143,21 @@ Qwen 4 / 3.8 只认 3 / 5 / 6，Auto / 豆包 2.1 Lite 多一个 8。传了不�
 
 1. `POST /api/aioffice/v1/cowork/sessions` 建会话，取 `data.session_id`；
 2. `POST /api/public/v1/credits/runs` 领 run，取 `data.run_id` / `group_id`；
+   `client_request_id` 是上游的幂等键——同一个值重复提交会回 409，本端按
+   毫秒时间戳单调递增生成，保证并发下不重复；
 3. `POST /api/public/v1/agent-runtime/chat/completions`（OpenAI 形状请求体）。
 
 部分账号的会话只在 `lingxi.kdocs.cn` 有效，建会话 / 领 run 按「主站 → 登录域」
 两个基址都试；**401 立即上抛**，不换基址也不重试。
 
-**没开实扣积分时**（默认）会话 + run 按「账号 + 设备 + 模型」缓存 1 小时
-（`constants.RUN_TTL_SECONDS`），与参考实现一致；run 失效（404 且文案含 run /
-会话 / 过期 / not found / 不存在）时丢掉缓存重建一次再试。开了实扣积分后 run
-必须每轮新建（见 §15.6）。对话头另带 `Accept: text/event-stream` /
+**run 每轮新建，会话按对话缓存 1 小时**（`constants.RUN_TTL_SECONDS`）：run
+是上游的计费单元，同一个 run 只接受一次对话——复用 / 并发共用会让第二次请求回
+`409 {"code":"ResourceConflict","message":"资源已存在"}`。会话按「账号 + 设备 +
+模型 + 会话键」缓存（保住 prompt cache 亲和），同一会话同一时刻只给一个在途
+请求用（并发时另开一个，流关闭 / 客户端断开即释放）。会话失效（404 且文案含
+run / 会话 / 过期 / not found / 不存在）或资源冲突（409）时丢缓存重建一次再试，
+且**不冷却账号**——那是瞬时冲突，不是账号问题。开实扣积分后会话口径按模式变
+（见 §15.6），run 仍然每轮新建。对话头另带 `Accept: text/event-stream` /
 `X-Client-Type` / `X-Client-Lang` / `X-Client-Language`（新老 app-server 各取
 其一，两个都发）/ `X-Cc-Session-ID` / `X-Cc-Run-ID` / `X-Request-Id`，Cookie 有
 `copilot_server_branch` 时再带 `X-Cc-Region`。

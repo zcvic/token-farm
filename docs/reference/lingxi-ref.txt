@@ -26,15 +26,23 @@
 #          → data.session_id
 #       2. POST /api/public/v1/credits/runs
 #          body: session_id / model_provider=lingxi / model_id /
-#                agent_input.text
+#                agent_input.text / client_request_id（**幂等键**：同一个值
+#                重复提交上游回 409 ResourceConflict，必须进程内单调递增）
 #          → data.run_id、data.group_id
 #       3. POST /api/public/v1/agent-runtime/chat/completions
 #          OpenAI 形状请求体，stream 固定 True
-#     → client.open_chat / _ensure_run / _send_chat
-#   · run 缓存：按「账号 + 设备 + 模型」缓存 1 小时（constants.RUN_TTL_SECONDS，
-#     与参考实现一致）。run 失效（404 且文案含 run / 会话 / 过期 / not found /
-#     不存在）时丢缓存重建一次再试；401 不重试。
-#     → client._runs / forget_run / _ensure_run
+#     → client.open_chat / _open_run / _send_chat
+#   · run 缓存：**run 不复用**，每轮对话新建一个 run（run 是计费单元，且上游
+#     对同一个 run 只接受一次对话——复用 / 并发共用同一个 run 会回
+#     409 {"code":"ResourceConflict","message":"资源已存在"}）。**会话**按
+#     「账号 + 设备 + 模型 + 会话键」缓存 1 小时（constants.RUN_TTL_SECONDS），
+#     保住 prompt cache 亲和；同一会话同一时刻只给一个在途请求用（并发时
+#     另开一个，流关闭 / 断开即释放）。会话失效（404 且文案含 run / 会话 /
+#     过期 / not found / 不存在）或资源冲突（409 ResourceConflict）时丢缓存
+#     重建一次再试；401 不重试。
+#     参考：magpie「按会话隔离 run，无稳定会话 ID 时每轮新建 run」、
+#     lingxi2api「会话缓存 1h、每轮新建 run」。
+#     → client._sessions / _busy_sessions / forget_run / _open_run
 #   · 实扣积分（可选，面板 credit_meter / TF_LINGXI_CREDIT_METER）：
 #       - 不上报 execution_status 的 run **永远不结算**；上报 running
 #         （lease_seconds=90）→ completed 才会扣积分，completed 是唯一结算触发点。
@@ -96,7 +104,9 @@
 #   · 错误映射：401/403 且文案匹配 /unauthor|登录|凭据|credential|cookie|sid|expired/i
 #     （或文案为空）→ 401 auth_expired；403 且诊断字段点名 PermissionDenied /
 #     403000001 /「无权限」→ 403 permission_denied（账号对话通路被收回，见下）；
-#     其余 403 → 404；400/404/422 → 404；5xx 原样；其它 → 502。
+#     其余 403 → 404；409 → 409 resource_conflict（会话 / run 被占用或已结束的
+#     瞬时冲突，重建会话重试一次，不冷却账号）；400/404/422 → 404；5xx 原样；
+#     其它 → 502。
 #     → client.classify / is_auth_failure / is_permission_denied
 #   · `PermissionDenied`（`403` / `403000001` / 文案「无权限」）是**账号对话
 #     通路权限被收回**，不是瞬时故障，也不是 cookie 失效：

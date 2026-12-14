@@ -18,11 +18,13 @@
 
 ## 对话
 
-每轮都带完整 messages（上游请求体是 OpenAI 形状，不依赖服务端记忆），但
-**会话 + run 会按「账号 + 设备 + 模型」缓存 1 小时**（与参考实现一致）：
-每轮重建会话会让上游不断新开 agent 会话，也丢掉 prompt cache 亲和。缓存
-过期或 run 失效（404 + 会话/run 过期文案）时重建一次再试。
-会话粘性只用于把**同一段对话钉到同一个账号**，与 run 缓存是两件事。
+每轮都带完整 messages（上游请求体是 OpenAI 形状，不依赖服务端记忆）。上游
+**每轮新建一个 run**：run 是计费单元，且同一个 run 只接受一次对话——复用 /
+并发共用会让第二次请求回 `409 ResourceConflict`「资源已存在」。**会话**按
+「账号 + 设备 + 模型 + 会话键」缓存 1 小时（保住 prompt cache 亲和），同一个
+会话同一时刻只给一个在途请求用（并发时另开一个，流结束 / 断开即释放）。
+会话失效（404）或资源冲突（409）时重建一次再试。
+会话粘性只用于把**同一段对话钉到同一个账号**，与上面的会话 / run 缓存是两件事。
 """
 from __future__ import annotations
 
@@ -268,7 +270,7 @@ class LingxiAdapter(PlatformAdapter):
         }
         self._probes.pop(uid, None)
         self._credits.pop(uid, None)
-        # 新 Cookie / 新设备可能对应新的上游会话，旧 run 缓存必须丢掉。
+        # 新 Cookie / 新设备可能对应新的上游会话，旧会话缓存必须丢掉。
         client.forget_run({'uid': uid})
         return store.public_account(store.save_account(account))
 
@@ -976,7 +978,10 @@ class LingxiAdapter(PlatformAdapter):
     async def _chat_accounts(self, model: str, body: dict) -> PlatformChat:
         wrapper_model = f'{self.model_prefix}{model}'
         runtime = runtime_settings.load(self.name)
-        affinity = affinity_key(body) if runtime['session_affinity'] else ''
+        # 会话键始终计算：它既决定「同一段对话钉到同一个账号」，也决定上游
+        # agent 会话 / run 的缓存分组（不同对话不能共用同一个会话）。
+        conversation = affinity_key(body)
+        affinity = conversation if runtime['session_affinity'] else ''
         if affinity:
             self._affinity.set_ttl(runtime['session_affinity_ttl'])
 
@@ -1003,7 +1008,7 @@ class LingxiAdapter(PlatformAdapter):
                 release = _lease_releaser(self._limiter, lease)
                 result = await self._chat_once(
                     account, model, body, wrapper_model,
-                    proxy=proxy, runtime=runtime)
+                    proxy=proxy, runtime=runtime, conversation=conversation)
             except PlatformError as exc:
                 release()
                 last_error = exc
@@ -1209,7 +1214,8 @@ class LingxiAdapter(PlatformAdapter):
 
     async def _chat_once(self, account: dict, model: str, body: dict,
                          wrapper_model: str, *, proxy: str | None,
-                         runtime: dict) -> PlatformChat:
+                         runtime: dict,
+                         conversation: str = '') -> PlatformChat:
         uid = str(account.get('uid') or '')
         if not self._cookie_of(account):
             raise PlatformError('WPS 灵犀账号缺少 Cookie', status=401,
@@ -1232,7 +1238,8 @@ class LingxiAdapter(PlatformAdapter):
         try:
             response = await client.open_chat(
                 account, payload, model, proxy=proxy,
-                idle_timeout=runtime['idle_timeout'], meter=meter_ids)
+                idle_timeout=runtime['idle_timeout'], meter=meter_ids,
+                conversation=conversation)
         except BaseException:
             self._meter_abort(account, meter)
             raise

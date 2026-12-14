@@ -4,7 +4,8 @@
 的事：
 
   · Cookie 只落盘、不出圈：对外结构只有摘要与尾部，明文只在 `export_accounts`；
-  · 一次对话是「建会话 → 领 run → SSE」，run 在 TTL 内复用、失效时重建一次；
+  · 一次对话是「建会话 → 领 run → SSE」，会话在 TTL 内复用、run 每轮新建，
+    会话失效 / 409 资源冲突时重建一次；
   · 请求体两条硬约束：`content` 必须展平成字符串、`tool_choice` 必须是字符串；
   · 正文在 `choices[].text`，没有 `[DONE]`，靠 `finish_reason` 收尾；
   · `usage.total_tokens` 是上下文大小，必须 `prompt + completion` 重算；
@@ -403,10 +404,10 @@ class LingxiTranslatorTest(unittest.TestCase):
 # ── 协议层 ──────────────────────────────────────────────────
 class LingxiClientTest(unittest.TestCase):
     def setUp(self) -> None:
-        client._runs.clear()
         client._sessions.clear()
-        self.addCleanup(client._runs.clear)
+        client._busy_sessions.clear()
         self.addCleanup(client._sessions.clear)
+        self.addCleanup(client._busy_sessions.clear)
 
     def _account(self) -> dict:
         return {'uid': 'lx_1', 'cookie': _COOKIE, 'deviceId': 'dev-1'}
@@ -427,6 +428,10 @@ class LingxiClientTest(unittest.TestCase):
         self.assertEqual((err.status, err.code), (404, 'model_not_found'))
         err = client.classify(400, {'code': 'InvalidArgument'}, '失败')
         self.assertEqual((err.status, err.code), (404, 'bad_request'))
+        err = client.classify(409, {'code': 'ResourceConflict',
+                                    'message': '资源已存在'}, '失败')
+        self.assertEqual((err.status, err.code), (409, 'resource_conflict'),
+                         '资源冲突是瞬时冲突，不该伪装成 502 让上层当服务端故障')
         err = client.classify(503, {'message': 'busy'}, '失败')
         self.assertEqual((err.status, err.code), (503, 'upstream_error'))
         err = client.classify(418, {'message': 'teapot'}, '失败')
@@ -530,7 +535,7 @@ class LingxiClientTest(unittest.TestCase):
         self.assertIn('x-kso-device-id=dev-1', cookie)
         self.assertEqual(seen['chat_body']['model'], 'deepseek-v4.1-flash')
 
-    def test_run_is_cached_and_invalidated_on_stale_404(self) -> None:
+    def test_session_is_cached_and_new_run_per_turn(self) -> None:
         calls = {'session': 0, 'run': 0, 'chat': 0}
 
         def reply(request):
@@ -561,7 +566,7 @@ class LingxiClientTest(unittest.TestCase):
 
         asyncio.run(first())
         self.assertEqual(calls, {'session': 2, 'run': 2, 'chat': 2},
-                         'run 失效要重建一次再试')
+                         '会话失效要重建一次再试')
 
         async def second():
             response = await client.open_chat(
@@ -569,8 +574,86 @@ class LingxiClientTest(unittest.TestCase):
             await response.aclose()
 
         asyncio.run(second())
-        self.assertEqual(calls, {'session': 2, 'run': 2, 'chat': 3},
-                         'TTL 内第二次对话必须复用缓存')
+        self.assertEqual(calls, {'session': 2, 'run': 3, 'chat': 3},
+                         'TTL 内复用会话，但每轮必须新建 run'
+                         '（复用同一个 run 上游回 409 资源已存在）')
+
+    def test_conflict_409_rebuilds_session_and_retries_once(self) -> None:
+        calls = {'session': 0, 'run': 0, 'chat': 0, 'sessions': []}
+
+        def reply(request):
+            path = request.url.path
+            if path == C.SESSIONS_PATH:
+                calls['session'] += 1
+                return httpx.Response(200, json={'data': {'session_id': f's{calls["session"]}'}})
+            if path == C.RUNS_PATH:
+                calls['run'] += 1
+                return httpx.Response(200, json={'data': {
+                    'run_id': f'r{calls["run"]}', 'group_id': 'g'}})
+            if path == C.CHAT_PATH:
+                calls['chat'] += 1
+                calls['sessions'].append(request.headers['x-cc-session-id'])
+                if calls['chat'] == 1:
+                    return httpx.Response(409, json={
+                        'code': 'ResourceConflict', 'message': '资源已存在'})
+                return httpx.Response(
+                    200, headers={'content-type': 'text/event-stream'},
+                    content=_sse({'code': 'Success',
+                                  'choices': [{'finish_reason': 'stop'}]}))
+            return httpx.Response(404, json={'message': 'not found'})
+
+        self._patch_http(reply)
+
+        async def go():
+            response = await client.open_chat(
+                self._account(), {'messages': []}, 'deepseek-v4.1-flash')
+            await response.aclose()
+
+        asyncio.run(go())
+        self.assertEqual(calls['chat'], 2, '409 冲突要重建一次再试')
+        self.assertNotEqual(calls['sessions'][0], calls['sessions'][1],
+                            '重试必须换一个会话，不能挤回冲突的那个')
+        self.assertEqual(client._busy_sessions, {}, '流关闭后会话占位要释放')
+
+    def test_concurrent_chats_never_share_a_session(self) -> None:
+        seen: list[str] = []
+        created = {'session': 0}
+
+        def reply(request):
+            path = request.url.path
+            if path == C.SESSIONS_PATH:
+                created['session'] += 1
+                return httpx.Response(200, json={'data': {
+                    'session_id': f's{created["session"]}'}})
+            if path == C.RUNS_PATH:
+                return httpx.Response(200, json={'data': {
+                    'run_id': 'r1', 'group_id': 'g'}})
+            if path == C.CHAT_PATH:
+                seen.append(request.headers['x-cc-session-id'])
+                return httpx.Response(
+                    200, headers={'content-type': 'text/event-stream'},
+                    content=_sse({'code': 'Success',
+                                  'choices': [{'finish_reason': 'stop'}]}))
+            return httpx.Response(404, json={'message': 'not found'})
+
+        self._patch_http(reply)
+
+        async def go():
+            # 先跑一轮，让会话进入缓存；再并发两个请求。
+            first = await client.open_chat(
+                self._account(), {'messages': []}, 'm')
+            await first.aclose()
+            responses = await asyncio.gather(
+                client.open_chat(self._account(), {'messages': []}, 'm'),
+                client.open_chat(self._account(), {'messages': []}, 'm'))
+            for response in responses:
+                await response.aclose()
+
+        asyncio.run(go())
+        self.assertEqual(len(seen), 3)
+        self.assertEqual(len(set(seen[1:])), 2,
+                         '同一时刻同一会话只能有一个在途请求，另一个要另开会话')
+        self.assertEqual(client._busy_sessions, {})
 
     # ── 每请求计费：生命周期上报 ─────────────────────────
     def _meter_reply(self, seen: dict):
@@ -710,6 +793,37 @@ class LingxiClientTest(unittest.TestCase):
         self.assertEqual(ctx.exception.status, 401)
         self.assertEqual(ctx.exception.code, 'auth_expired')
         self.assertEqual(calls['session'], 1, '401 不换基址、不重试')
+
+    def test_request_id_is_monotonic_so_it_never_collides(self) -> None:
+        seen: list[str] = []
+
+        def reply(request):
+            path = request.url.path
+            if path == C.SESSIONS_PATH:
+                return httpx.Response(200, json={'data': {'session_id': 's1'}})
+            if path == C.RUNS_PATH:
+                seen.append(json.loads(request.content)['client_request_id'])
+                return httpx.Response(200, json={'data': {
+                    'run_id': f'r{len(seen)}', 'group_id': 'g'}})
+            return httpx.Response(
+                200, headers={'content-type': 'text/event-stream'},
+                content=_sse({'code': 'Success',
+                              'choices': [{'finish_reason': 'stop'}]}))
+
+        self._patch_http(reply)
+
+        async def go():
+            for _ in range(5):
+                response = await client.open_chat(
+                    self._account(), {'messages': []}, 'm')
+                await response.aclose()
+
+        asyncio.run(go())
+        self.assertEqual(len(seen), 5)
+        self.assertEqual(len(set(seen)), 5,
+                         'client_request_id 是幂等键，同一毫秒的两个请求不能重复'
+                         '（重复即上游 409 资源已存在）')
+        self.assertEqual(seen, sorted(seen, key=int), '应保持单调递增')
 
     def test_non_sse_response_is_classified(self) -> None:
         def reply(request):
@@ -906,8 +1020,10 @@ class LingxiAdapterTest(unittest.TestCase):
         patch = mock.patch.object(config, 'DATA_DIR', Path(self.tmp.name))
         patch.start()
         self.addCleanup(patch.stop)
-        client._runs.clear()
-        self.addCleanup(client._runs.clear)
+        client._sessions.clear()
+        client._busy_sessions.clear()
+        self.addCleanup(client._sessions.clear)
+        self.addCleanup(client._busy_sessions.clear)
         self.adapter = LingxiAdapter()
 
     def tearDown(self) -> None:
