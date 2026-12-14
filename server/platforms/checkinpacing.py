@@ -13,7 +13,7 @@ Qoder 的活动平台还会按「人 / 设备」去重（见 `qoder_tasks.run_ch
 
   · `checkin_concurrency` —— 同时进行签到的账号数（1–8，默认 2）
   · `checkin_delay_min/max` —— 相邻两个账号**开始**签到之间的随机间隔
-    （0–60 秒，默认 2–5 秒）
+    （0–60 秒，默认 2–5 秒；Trae 默认 25–30 秒，见 `DEFAULT_DELAYS`）
 
 间隔为 0 表示「不间隔」，只受并发上限约束，与旧行为一致。
 
@@ -36,17 +36,28 @@ DEFAULT_CONCURRENCY = 2
 DEFAULT_DELAY_MIN = 2
 DEFAULT_DELAY_MAX = 5
 
+#: Trae 对**同一出口**的连续领取会在回 `code:0` 的同时静默丢弃，状态翻转还
+#: 滞后约 20 秒（参考仓 trae2api-hub issue #31，最小安全间隔 25 秒）。批量
+#: 签到的默认值因此按平台分开：其余平台仍是 2–5 秒，用户可自行调大 / 调小。
+DEFAULT_DELAYS = {'trae': (25, 30)}
+
 CONCURRENCY_MIN = 1
 CONCURRENCY_MAX = 8
 DELAY_MIN = 0
 DELAY_MAX = 60
 
 _FIELDS = ('checkin_concurrency', 'checkin_delay_min', 'checkin_delay_max')
-_DEFAULT = {
-    'checkin_concurrency': DEFAULT_CONCURRENCY,
-    'checkin_delay_min': DEFAULT_DELAY_MIN,
-    'checkin_delay_max': DEFAULT_DELAY_MAX,
-}
+
+
+def _defaults(platform: str) -> dict:
+    low, high = DEFAULT_DELAYS.get(platform, (DEFAULT_DELAY_MIN, DEFAULT_DELAY_MAX))
+    return {
+        'checkin_concurrency': DEFAULT_CONCURRENCY,
+        'checkin_delay_min': low,
+        'checkin_delay_max': high,
+    }
+
+
 _RANGE = {
     'checkin_concurrency': (CONCURRENCY_MIN, CONCURRENCY_MAX, '签到并发'),
     'checkin_delay_min': (DELAY_MIN, DELAY_MAX, '签到间隔'),
@@ -63,24 +74,26 @@ def _read(platform: str, field: str) -> int:
 
     读路径不抛异常：一条坏设置不该让「全部签到」整个不可用。
     """
-    raw = db.get_setting(_key(platform, field), _DEFAULT[field])
+    default = _defaults(platform)[field]
+    raw = db.get_setting(_key(platform, field), default)
     if isinstance(raw, bool):
-        return _DEFAULT[field]
+        return default
     try:
         value = int(raw)
     except (TypeError, ValueError):
-        return _DEFAULT[field]
+        return default
     low, high, _ = _RANGE[field]
-    return value if low <= value <= high else _DEFAULT[field]
+    return value if low <= value <= high else default
 
 
 def load(platform: str) -> dict:
     """当前生效的节奏 + 可填范围（界面据此校验）。"""
+    default = _defaults(platform)
     values = {field: _read(platform, field) for field in _FIELDS}
     if values['checkin_delay_min'] > values['checkin_delay_max']:
         # 历史数据里出现过交叉就整组回默认，避免读出一个「永远等不到」的区间。
-        values['checkin_delay_min'] = DEFAULT_DELAY_MIN
-        values['checkin_delay_max'] = DEFAULT_DELAY_MAX
+        values['checkin_delay_min'] = default['checkin_delay_min']
+        values['checkin_delay_max'] = default['checkin_delay_max']
     return {
         **values,
         'checkin_limits': {

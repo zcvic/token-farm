@@ -44,8 +44,8 @@
       "ref": "docs/reference/trae-ref.txt",
       "repo": "https://github.com/shuishuipingan/trae2api-hub",
       "branch": "main",
-      "anchor": "f7b75787680c7aded6b277aee05ddfc7fbac4ba8",
-      "checked": "f34ece19720407525738a2537fb012eadedb170f",
+      "anchor": "c53f13c273d3aa703963db1cb9bcad02f4d2154f",
+      "checked": "c53f13c273d3aa703963db1cb9bcad02f4d2154f",
       "adapter": "server/platforms/trae",
       "tests": [
         "server/tests/test_platform_trae_adapter.py",

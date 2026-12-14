@@ -80,6 +80,15 @@
 #     test_platform_trae_adapter.ChatRotationStopTest.test_endpoint_rate_limit_*
 #   · 只认结构化 code / 方括号 `[4011]` / 上游原文关键词，不做裸子串匹配：
 #     requestId / 时间戳里的 4011 不能把一次普通失败误判成端点级限流。
+#   · 签到领取（`trae2api-hub` `c53f13c273`，issue #31）：`POST …/checkin/claim`
+#     回 `code:0` **不等于已到账**——同一出口连续领取会被静默丢弃，且
+#     `checkin_status` 的 `checked_in` 翻转滞后约 20 秒。领取后状态没翻转要隔
+#     约 20 秒再领一次（幂等，最多 2 次尝试），不能把「上游还在处理」判成失败、
+#     让账号丢掉当天积分。本地落点：client.claim_checkin 的
+#     CHECKIN_CONFIRM_DELAY_SECONDS=20 / CHECKIN_CONFIRM_ATTEMPTS=2（可注入，
+#     测试不真的等）；到账额仍按当天签到权益包记账，不退回 credits 差额。
+#     批量签到默认间隔按平台分开：trae 默认 25–30 秒（同一出口的安全下限），
+#     其余平台仍是 2–5 秒（server/platforms/checkinpacing.py 的 DEFAULT_DELAYS）。
 
 # 有意偏离
 #   · 显式 path 导入与扫描页候选行：那是参考仓看板的导入入口，本地用
@@ -146,4 +155,18 @@
 #     三种，foreign 时不启动并报占用者。本仓是 Python 面板，没有第二份实例
 #     自检的需求，不移植。
 #   · 版本号 `f34ece1972` 提到 1.9.0：本仓版本线独立，不跟。
+
+# 已落地 / 未同步评估（trae，2026-12-14，checked c53f13c273）
+#   · 已落地：client.claim_checkin 的重领（协议事实见上「签到领取」）。回归：
+#     test_platform_trae_client.CheckinClaimTest 的静默丢弃后重领成功 / 重领仍
+#     失败 / 首次即成功不等待三例。
+#   · 已落地「同一出口最小间隔 25 秒」，但**没有**照搬参考仓对 `legacy_gap` 的
+#     静默抬升：本仓批量签到间隔是用户可改的平台设置，把用户填的 1 秒悄悄改成
+#     25 秒属于静默改设置。只把 trae 的**默认值**提到 25–30 秒（DEFAULT_DELAYS）。
+#     回归：test_platform_checkin_pacing 的默认值用例同时钉住 qoder 仍是 2–5 秒。
+#   · 未同步 `c53f13c273` 的 OpenCode 一键配置 `models` 映射（数组 → 按模型 id
+#     的对象、`limit.context/output`）：本仓没有 `_apply_opencode` 这类「改写
+#     用户本机客户端配置」的落点，面板走平台导入 / 网关地址，故不移植。
+#   · 未取同提交的 test_agent_opencode.py / test_issue_scheduling.py / CI：
+#     参考仓自带测试与工作流，本仓对应回归已写在 server/tests/ 下。
 

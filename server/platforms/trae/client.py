@@ -1587,8 +1587,16 @@ async def checkin_credited(account: dict, *, realm: str | None = None,
     return checkin_credited_from_usage(data, day=day)
 
 
+#: 同一出口连续领取时，上游会在回 `code:0` 的同时**静默丢弃**，状态翻转还会
+#: 滞后约 20 秒（参考仓 trae2api-hub 的 `CHECKIN_CONFIRM_DELAY_SECONDS`，issue
+#: #31）。隔一段时间再领一次，避免把本来能领到的当天积分判成失败。
+CHECKIN_CONFIRM_DELAY_SECONDS = 20.0
+CHECKIN_CONFIRM_ATTEMPTS = 2
+
+
 async def claim_checkin(account: dict, *, realm: str | None = None,
-                        timeout: float = 30) -> dict:
+                        timeout: float = 30, confirm_delay: float | None = None,
+                        attempts: int | None = None) -> dict:
     """领取签到（幂等），按**当天实际到账的签到权益包**记账。
 
     状态接口的 `credits` 只是基础额度，`extra_credits` 是会员加赠位的展示值，
@@ -1597,6 +1605,9 @@ async def claim_checkin(account: dict, *, realm: str | None = None,
 
     **不要**再用领取前后 `credits` 的差额：那是活动额度不是余额，前后不变，
     差额恒为 0（签到成功也会记成 0，积分收支里就看不到这笔收入）。
+
+    领取后状态没翻转时按 `confirm_delay` 重试一次（默认 2 次尝试）：上游对
+    同一出口的连续领取会静默丢弃，单次领取失败不代表当天真的领不到。
     """
     realm = normalize_realm(realm or account.get('realm'))
     before = await checkin_status(account, realm=realm, timeout=timeout)
@@ -1606,10 +1617,20 @@ async def claim_checkin(account: dict, *, realm: str | None = None,
                 'credits': before_reward, 'earned_credit': 0,
                 'message': f'今日已签到（基础奖励 {before_reward} 积分）',
                 'raw': before}
-    raw = await request_json(account, PATH_CHECKIN_CLAIM,
-                             {'req_source': _checkin_req_source(realm)},
-                             realm=realm, base='ug', timeout=timeout)
-    after = await checkin_status(account, realm=realm, timeout=timeout)
+    delay = (CHECKIN_CONFIRM_DELAY_SECONDS if confirm_delay is None
+             else float(confirm_delay))
+    tries = (CHECKIN_CONFIRM_ATTEMPTS if attempts is None
+             else max(1, int(attempts)))
+    raw = after = None
+    for attempt in range(tries):
+        raw = await request_json(account, PATH_CHECKIN_CLAIM,
+                                 {'req_source': _checkin_req_source(realm)},
+                                 realm=realm, base='ug', timeout=timeout)
+        after = await checkin_status(account, realm=realm, timeout=timeout)
+        if after.get('checked_in') is True:
+            break
+        if attempt + 1 < tries and delay > 0:
+            await asyncio.sleep(delay)
     after_reward = checkin_reward(after)
     ok = bool(after.get('checked_in')) and (
         not isinstance(raw, dict) or raw.get('code') in (0, None))

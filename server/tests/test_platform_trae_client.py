@@ -2564,7 +2564,10 @@ class CheckinClaimTest(unittest.TestCase):
 
     @staticmethod
     def _claim(statuses: list[dict], claim: dict | None = None,
-               credited: int | None = None) -> tuple[dict, Any, Any]:
+               credited: int | None = None, **kwargs: Any) -> tuple[dict, Any, Any]:
+        # 默认单次观测：这里的用例钉的是「读到的状态怎么记账」，重试另有用例。
+        kwargs.setdefault('confirm_delay', 0)
+        kwargs.setdefault('attempts', 1)
         fake_status = mock.AsyncMock(side_effect=statuses)
         fake_claim = mock.AsyncMock(return_value=claim or {'code': 0,
                                                           'message': 'success'})
@@ -2572,8 +2575,75 @@ class CheckinClaimTest(unittest.TestCase):
         with mock.patch.object(client, 'checkin_status', new=fake_status), \
                 mock.patch.object(client, 'request_json', new=fake_claim), \
                 mock.patch.object(client, 'checkin_credited', new=fake_credited):
-            out = _run(client.claim_checkin({'realm': 'cn'}))
+            out = _run(client.claim_checkin({'realm': 'cn'}, **kwargs))
         return out, fake_claim, fake_credited
+
+    def test_silent_drop_retries_once_and_earns(self) -> None:
+        """上游回 code:0 但状态没翻转：隔一段再领一次，第二次数到成功。"""
+        sleeps: list[float] = []
+
+        async def fake_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        fake_status = mock.AsyncMock(side_effect=[
+            {'checked_in': False, 'credits': 100},
+            {'checked_in': False, 'credits': 100},
+            {'checked_in': True, 'credits': 100},
+        ])
+        fake_claim = mock.AsyncMock(return_value={'code': 0, 'message': 'success'})
+        fake_credited = mock.AsyncMock(return_value=None)
+        with mock.patch.object(client, 'checkin_status', new=fake_status), \
+                mock.patch.object(client, 'request_json', new=fake_claim), \
+                mock.patch.object(client, 'checkin_credited', new=fake_credited), \
+                mock.patch.object(client.asyncio, 'sleep', new=fake_sleep):
+            out = _run(client.claim_checkin({'realm': 'cn'}))
+        self.assertTrue(out['ok'])
+        self.assertEqual(out['earned_credit'], 100)
+        self.assertEqual(fake_claim.await_count, 2)
+        self.assertEqual(sleeps, [client.CHECKIN_CONFIRM_DELAY_SECONDS])
+
+    def test_silent_drop_reports_failure_after_the_last_attempt(self) -> None:
+        sleeps: list[float] = []
+
+        async def fake_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        fake_status = mock.AsyncMock(side_effect=[
+            {'checked_in': False, 'credits': 100},
+            {'checked_in': False, 'credits': 100},
+            {'checked_in': False, 'credits': 100},
+        ])
+        fake_claim = mock.AsyncMock(return_value={'code': 0, 'message': 'success'})
+        with mock.patch.object(client, 'checkin_status', new=fake_status), \
+                mock.patch.object(client, 'request_json', new=fake_claim), \
+                mock.patch.object(client, 'checkin_credited',
+                                  new=mock.AsyncMock(return_value=None)), \
+                mock.patch.object(client.asyncio, 'sleep', new=fake_sleep):
+            out = _run(client.claim_checkin({'realm': 'cn'}))
+        self.assertFalse(out['ok'])
+        self.assertEqual(out['earned_credit'], 0)
+        self.assertEqual(fake_claim.await_count, 2)
+        self.assertEqual(sleeps, [client.CHECKIN_CONFIRM_DELAY_SECONDS])
+
+    def test_success_on_the_first_attempt_does_not_wait(self) -> None:
+        sleeps: list[float] = []
+
+        async def fake_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        with mock.patch.object(client, 'checkin_status',
+                               new=mock.AsyncMock(side_effect=[
+                                   {'checked_in': False, 'credits': 100},
+                                   {'checked_in': True, 'credits': 100},
+                               ])), \
+                mock.patch.object(client, 'request_json',
+                                  new=mock.AsyncMock(return_value={'code': 0})), \
+                mock.patch.object(client, 'checkin_credited',
+                                  new=mock.AsyncMock(return_value=None)), \
+                mock.patch.object(client.asyncio, 'sleep', new=fake_sleep):
+            out = _run(client.claim_checkin({'realm': 'cn'}))
+        self.assertTrue(out['ok'])
+        self.assertEqual(sleeps, [])
 
     def test_free_account_earns_base_not_the_sum(self) -> None:
         out, _, credited = self._claim([
