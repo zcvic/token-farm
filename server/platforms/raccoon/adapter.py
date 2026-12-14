@@ -40,6 +40,7 @@ from ...services.session_affinity import SessionAffinity, affinity_key
 from .. import settings as runtime_settings
 from ..base import ChatContext, PlatformAdapter, PlatformChat, PlatformError
 from ..limiter import AccountLimiter
+from ..pacing import RequestPacer
 from . import catalog, client, constants as C, store
 
 logger = logging.getLogger('workbuddy.platforms.raccoon')
@@ -52,37 +53,9 @@ SETTING_MODELS_ATTEMPT = 'platforms.raccoon.models_attempt'
 CREDITS_COOLDOWN_SECONDS = 600
 
 
-class _RequestPacer:
-    """按账号排「下一个可发起时刻」，让相邻对话请求至少相隔一段间隔。
-
-    官方桌面客户端一次只发一个请求；本仓单账号并发放宽后，短时间内的突发
-    请求正是把账号推进 `user_model_rate_limited` 的典型形态。与
-    `checkinpacing.StartPacer` 同一思路，但这里按 **uid** 分别排，且间隔是
-    固定毫秒（对话请求没有「随机抖动」的必要，固定间隔更好预期）。
-
-    调用方必须在**拿到并发名额之后**再 `await wait()`：否则排队中的请求会在
-    间隔结束时同时开跑，把一次突发变成一串突发，等于没加。
-    """
-
-    def __init__(self) -> None:
-        self._lock = asyncio.Lock()
-        self._next: dict[str, float] = {}
-
-    async def wait(self, uid: str, interval_ms: int) -> None:
-        if interval_ms <= 0 or not uid:
-            return
-        gap = interval_ms / 1000.0
-        async with self._lock:
-            now = time.monotonic()
-            start = max(now, self._next.get(uid, 0.0))
-            self._next[uid] = start + gap
-        remaining = start - time.monotonic()
-        if remaining > 0:
-            await asyncio.sleep(remaining)
-
-    def forget(self, uid: str) -> None:
-        """账号从池里消失（删号 / 停用）时丢掉它的排期，避免字典无限增长。"""
-        self._next.pop(str(uid or ''), None)
+# 对话请求节流器与小浣熊、DuMate 共用（见 `platforms/pacing.py`）：官方桌面
+# 客户端一次只发一个请求，本仓放宽并发后靠最小间隔压住突发。
+_RequestPacer = RequestPacer
 
 
 # ── 小工具 ──────────────────────────────────────────────────
