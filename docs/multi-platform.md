@@ -2661,7 +2661,7 @@ token 的寿命上游不回，无法当判据。
   （`client.chat_id_for`），同一对话跨轮复用；没有会话键时才随机。
 - **排队已满时先等再重扫**：所有候选账号都回 `TM.00001041` 时，按
   `QUEUE_RETRY_DELAY` / `QUEUE_WAIT_ROUNDS` 有界等待后重试，而不是立刻 429；
-  有其它账号可换时仍然先换号。单账号在途上限保持 ≤2（`max_in_flight`，默认 2）。
+  有其它账号可换时仍然先换号。单账号在途上限保持 ≤2（`max_in_flight`，默认 1）。
 - **上游永远走流式**：客户端要非流式时在适配器本地聚合（`client.aggregate`），
   不向上游要 JSON。
 - SSE 逐行 `data:` JSON（也兼容 `event:` + `data:`、裸 JSON 行）。

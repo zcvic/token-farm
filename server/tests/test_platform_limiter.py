@@ -10,8 +10,9 @@
   · `PoolLimiter`（Qoder）：内置网关自己选号，总闸门 = 单账号上限 × 可用
     账号数，账号数变化时按新值重建。
 
-0 仍然表示「不限」，但**未配置时默认 2**：多数上游对单账号的容忍度在 2–5
-之间，完全不限反而容易把号跑进冷却。老部署想恢复旧行为，保存一次 0 即可。
+0 仍然表示「不限」，但**未配置时默认 1**：官方客户端一条会话里一次只发一个
+请求，并发压在 2 时上游按用户维度的滑动窗口限流很容易整窗口被拒。老部署想
+放宽，保存一次 2（或 0 = 不限）即可。
 """
 from __future__ import annotations
 
@@ -47,14 +48,16 @@ class _DbCase(unittest.TestCase):
 
 
 class SettingsTest(_DbCase):
-    def test_default_is_two(self) -> None:
-        self.assertEqual(limiter.load_limit('trae'), 2)
+    def test_default_is_one(self) -> None:
+        self.assertEqual(limiter.load_limit('trae'), 1)
+        # raccoon 曾单独默认 1，现在与全局默认一致。
+        self.assertEqual(limiter.load_limit('raccoon'), 1)
 
     def test_save_and_read_back(self) -> None:
         self.assertEqual(limiter.save_limit('trae', 3), 3)
         self.assertEqual(limiter.load_limit('trae'), 3)
         # 按平台分开：改 Trae 不影响 Qoder。
-        self.assertEqual(limiter.load_limit('qoder'), 2)
+        self.assertEqual(limiter.load_limit('qoder'), 1)
 
     def test_explicit_zero_means_unlimited(self) -> None:
         self.assertEqual(limiter.save_limit('trae', 0), 0)
