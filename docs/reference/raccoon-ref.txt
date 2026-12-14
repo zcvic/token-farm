@@ -74,18 +74,30 @@
 # 模型目录
 #   · GET /api/web/llm/v2/model_catalog
 #     根上有 data 就用 data；**平铺所有 categories[].models[]**，不按
-#     category.type 过滤（参考实现口径）；同名模型首次出现者胜；
-#     `raccoon-work` 是应用内建 agent 路由位，跳过。
-#   · 模型 id 在 `name`（也兼容 model_name）；展示名优先 display_description
-#     （截 64）> description > name。
+#     category.type 过滤（参考实现口径；客户端自己的 hostedModelPresentation
+#     只查 type==='chat' 那一条，本仓宽松解析，多出来的条目照样能调用）；
+#     同名模型首次出现者胜；`raccoon-work` 是应用内建 agent 路由位，跳过。
+#   · 模型 id 在 `model_name`（也兼容 name）；展示名优先 description（短名，
+#     截 64）> display_description > name，`description` 字段存
+#     display_description 那句长卖点。真机里 `name` 就是 id、`description`
+#     是短名（`Raccoon-Work` / `GLM-5.3`）、`display_description` 是一整句
+#     中文卖点；客户端 UI 也是短名作标题、长句作副标题，本仓同口径。
 #   · context_window / max_tokens 先看顶层再看 params；
 #     billing_multiplier / billing_effective_multiplier / billing_status；
 #     billing_effective_multiplier=0 为限免。
 #   · params.raccoon_thinking = {supported, can_disable, display_levels[].value,
-#     default_level}；上游思考字段同名。
+#     default_level}；上游思考字段同名。档位不是统一五档：
+#     raccoon-* / sn-minimax-m4 是 1~5 五档且不可关（can_disable=false），
+#     sn-glm-5-3 / sn-glm-5-3-flash / sn-kimi-k3-1-pro 只有 1/3/5 三档，
+#     sn-sensenova-6-9-flash / sn-qwen4-max / sn-deepseek-v4-1-flash-1017 默认
+#     `off`（可关），sn-sensenova-6-8-flash-lite 是 1/2/4/5 四档。
 #   · **识图标签不可靠**：sn-glm-5-3 标 vision 实际丢图；sn-glm-5-3-flash /
 #     sn-deepseek-v4-1-flash 无标签却能识图。已实测模型以 constants.MEASURED_VISION
-#     为准，未测过才回退标签。
+#     为准，未测过才回退标签。模型改名后结论要跟着新 id 走
+#     （sn-kimi-k3 → sn-kimi-k3-1-pro、sn-deepseek-v4-1-flash →
+#     sn-deepseek-v4-1-flash-1017），旧 id 留在表里给过期缓存用。
+#     1.3.2 的标签已经和实测对齐（sn-glm-5-3 不再标 vision，其他视觉模型都
+#     带 vision），表仍保留：旧缓存 / 上游回滚可能重新给出错标签。
 #     → client.parse_catalog、catalog.normalize
 #   · **未知模型上游静默回落默认模型并返回 200**：必须本地按目录校验，并在首帧比对
 #     `model` 回显。
@@ -94,10 +106,26 @@
 #     调用（非流式/流式均 200）。校验前若本地目录为空或过期，先按 catalog_retry_ttl
 #     冷却地拉一次在线目录再判。
 #     → adapter._ensure_known_model、constants.DEFAULT_MODELS
+#   · 真机目录快照（2026-12-14，安装版 1.3.2，共 11 条，顺序即响应顺序）：
+#       raccoon-090dd3           Raccoon-Work            visible=false 1.0×
+#       raccoon-19b265           Raccoon-Work-260817-A   visible=false 1.0×
+#       raccoon-405a1c           Raccoon-Work-260817-B   visible=false 1.0×
+#       sn-sensenova-6-9-flash   SenseNova-6.9-Flash     限免 0.5→0
+#       sn-sensenova-6-8-flash-lite SenseNova-6.8-Flash-Lite 限免 0.5→0
+#                                （ctx 262144 / max 65536，其余多为 1M / 100k）
+#       sn-qwen4-max             Qwen4-Max              0.75×
+#       sn-minimax-m4            MiniMax-M4             1.0→0.8（discount，max 262144）
+#       sn-glm-5-3               GLM-5.3                0.75×
+#       sn-kimi-k3-1-pro         Kimi-K3.1-Pro          1.0×
+#       sn-glm-5-3-flash         GLM-5.3-Flash          0.2×
+#       sn-deepseek-v4-1-flash-1017 DeepSeek-V4.1-Flash-1017 0.25×
+#     已下线 / 已改名（不要再写进兜底目录）：sn-deepseek-v4-pro、sn-kimi-k3、
+#     sn-deepseek-v4-1-flash。`visible=false` 仍可调用。
 #   · 客户端 config.yaml：api_base=https://xiaohuanxiong.com/api/web/llm/v2，
-#     model=raccoon-090dd3，context=1,000,000，max output=100,000。目录默认模型
-#     raccoon-090dd3（Raccoon-Work，visible=false）、raccoon-19b265 / 405a1c 等；
-#     `visible=false` 仍可调用。
+#     model=**sn-deepseek-v4-1-flash-1017**（1.3.2 实测；1.3.0 时是
+#     raccoon-090dd3），context=1,000,000，max output=100,000。
+#     本仓 DEFAULT_MODEL 仍用限免的 sn-sensenova-6-8-flash-lite：改默认模型会
+#     改变「请求不带模型名」的计费与效果，属运行策略，未拍板前不跟客户端配置。
 
 # 对话
 #   · POST /api/web/llm/v2/chat/completions（v1 同路径在 /llm/v1）。

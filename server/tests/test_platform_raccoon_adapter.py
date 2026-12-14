@@ -117,8 +117,8 @@ class RaccoonCatalogTest(unittest.TestCase):
     def test_parse_catalog_flattens_all_categories(self) -> None:
         payload = {'code': 0, 'data': {'categories': [
             {'type': 'agent', 'models': [
-                {'name': 'sn-glm-5-3', 'display_description': 'GLM 5.3',
-                 'description': 'a much longer description',
+                {'name': 'sn-glm-5-3', 'description': 'GLM-5.3',
+                 'display_description': '适合复杂办公任务、代码开发和调试等任务',
                  'context_window': '200000', 'max_tokens': '8000',
                  'tags': ['reasoning'], 'billing_effective_multiplier': 0,
                  'params': {'raccoon_thinking': {
@@ -136,7 +136,9 @@ class RaccoonCatalogTest(unittest.TestCase):
         self.assertEqual([m['id'] for m in models],
                          ['sn-glm-5-3', 'sn-kimi-k3'])
         first = models[0]
-        self.assertEqual(first['name'], 'GLM 5.3')
+        self.assertEqual(first['name'], 'GLM-5.3', '展示名取短名 description')
+        self.assertEqual(first['description'],
+                         '适合复杂办公任务、代码开发和调试等任务')
         self.assertEqual(first['context_length'], 200000)
         self.assertEqual(first['max_tokens'], 8000)
         self.assertTrue(first['reasoning'])
@@ -152,6 +154,46 @@ class RaccoonCatalogTest(unittest.TestCase):
         # 安装版客户端 `config.yaml` 的默认模型必须能离线调用。
         self.assertIn('raccoon-090dd3', {m['id'] for m in models})
 
+    def test_default_models_match_the_2026_12_14_client_catalog(self) -> None:
+        """兜底目录是 2026-12-14 安装版 1.3.2 的 11 条快照。
+
+        钉住三件最容易过时、又直接影响可用性的事：
+          · 已下线的旧 id 不能留在兜底里（会被当成「小浣熊有模型」放行，
+            上游静默回落默认模型后首帧才报错）；
+          · 新 id 必须在（否则冷启动按真机模型名调用会被本地判死）；
+          · 上下文 / 输出上限照抄真机（`sn-sensenova-6-8-flash-lite` 是
+            262144 / 65536，旧值 256000 / 63999 会让按上限切分的请求失败）。
+        """
+        models = {m['id']: m for m in catalog.default_models()}
+        self.assertEqual(len(models), 11)
+        self.assertEqual(set(models), {
+            'raccoon-090dd3', 'raccoon-19b265', 'raccoon-405a1c',
+            'sn-sensenova-6-9-flash', 'sn-sensenova-6-8-flash-lite',
+            'sn-qwen4-max', 'sn-minimax-m4', 'sn-glm-5-3',
+            'sn-kimi-k3-1-pro', 'sn-glm-5-3-flash',
+            'sn-deepseek-v4-1-flash-1017',
+        })
+        self.assertNotIn('sn-deepseek-v4-pro', models, '旧 id 已下线')
+        self.assertNotIn('sn-deepseek-v4-1-flash', models, '旧 id 已改名')
+        self.assertEqual(
+            (models['sn-sensenova-6-8-flash-lite']['context_length'],
+             models['sn-sensenova-6-8-flash-lite']['max_tokens']),
+            (262144, 65536))
+        self.assertEqual(models['sn-minimax-m4']['max_tokens'], 262144)
+        # `visible=false` 的三条是客户端内建 agent 路由位，仍可调用。
+        self.assertEqual({m['id'] for m in models.values()
+                          if not m['visible']},
+                         {'raccoon-090dd3', 'raccoon-19b265',
+                          'raccoon-405a1c'})
+        # 思考档位来自 `params.raccoon_thinking`，界面按它渲染下拉。
+        self.assertEqual(models['sn-glm-5-3']['thinking']['levels'],
+                         ['level_1', 'level_3', 'level_5'])
+        self.assertEqual(
+            models['sn-sensenova-6-8-flash-lite']['thinking']['levels'],
+            ['level_1', 'level_2', 'level_4', 'level_5'])
+        self.assertEqual(models['sn-qwen4-max']['thinking']['default_level'],
+                         'off')
+
     def test_measured_vision_overrides_unreliable_tag(self) -> None:
         models = client.parse_catalog({'categories': [{'models': [
             {'name': 'sn-glm-5-3', 'tags': ['vision']},
@@ -160,6 +202,19 @@ class RaccoonCatalogTest(unittest.TestCase):
         by_id = {m['id']: m for m in models}
         self.assertNotIn('image', by_id['sn-glm-5-3']['modalities'])
         self.assertIn('image', by_id['sn-glm-5-3-flash']['modalities'])
+
+    def test_measured_vision_covers_renamed_ids(self) -> None:
+        """`sn-kimi-k3` / `sn-deepseek-v4-1-flash` 改名后结论要跟着走。
+
+        旧 id 的实测结论不能随改名丢掉：新 id 若不在表里，就会回退到目录标签，
+        而这张表存在的理由正是标签不可靠。
+        """
+        models = client.parse_catalog({'categories': [{'models': [
+            {'name': 'sn-kimi-k3-1-pro'},
+            {'name': 'sn-deepseek-v4-1-flash-1017'},
+        ]}]})
+        for model in models:
+            self.assertIn('image', model['modalities'], model['id'])
 
 
 class RaccoonProtocolTest(unittest.TestCase):
@@ -945,6 +1000,14 @@ class RaccoonAdapterTest(unittest.TestCase):
         self.assertIn('raccoon/sn-glm-5-3', ids)
         self.assertTrue(all(m['realm'] == 'cn' for m in models))
         self.assertIn('raccoon/sn-glm-5-3', self.adapter.cached_model_ids())
+        by_id = {m['id']: m for m in models}
+        # 展示名是客户端里的短名，长句放 description。
+        self.assertEqual(by_id['raccoon/sn-glm-5-3']['name'], 'GLM-5.3')
+        self.assertEqual(by_id['raccoon/sn-glm-5-3']['description'],
+                         '适合复杂办公任务、代码开发和调试等任务')
+        # `visible=false` 的三条仍要出现在列表里（可直接调用）。
+        self.assertFalse(by_id['raccoon/raccoon-090dd3']['visible'])
+        self.assertTrue(by_id['raccoon/sn-glm-5-3']['visible'])
 
     def test_list_models_saves_live_catalog(self) -> None:
         async def live(**kwargs):

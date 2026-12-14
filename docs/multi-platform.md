@@ -838,9 +838,9 @@ DuMate 的每日签到奖励由服务端 00:00 自动发放，手动签到时 `h
   只剥 `wps-lingxi/` / `lingxi/` 前缀；`default` 落到默认模型，未收录的名字
   原样透传。
 - `raccoon/<model>` 走商汤小浣熊（单区域，JWT 账号池）。目录里的 id 就是上游
-  `name`（`sn-glm-5-3` / `sn-kimi-k3` / `sn-deepseek-v4-1-flash` …）；`default`
-  落到内置默认模型，未收录的名字在本地就拒绝（上游会对未知模型静默回落默认
-  模型并返回 200）。
+  `model_name`（`sn-glm-5-3` / `sn-kimi-k3-1-pro` /
+  `sn-deepseek-v4-1-flash-1017` …）；`default` 落到内置默认模型，未收录的名字
+  在本地就拒绝（上游会对未知模型静默回落默认模型并返回 200）。
 - `codearts/<model>` 走华为云 CodeArts 码道（单区域，STS 临时凭据池）。目录
   里的 id 就是上游注册名（区分大小写：`GLM-5.2` / `glm-5.3-flash` /
   `deepseek-v4.1-flash-1017` …）；请求名先做大小写归一与静态别名（`snap-chat` /
@@ -2380,29 +2380,48 @@ API，协议事实来自其网页 / 桌面客户端共用的私有后端，核�
 在线目录是 `GET /api/web/llm/v2/model_catalog`：
 
 - 根上有 `data` 就用 `data`；**平铺所有 `categories[].models[]`**，不按
-  `category.type == "chat"` 过滤（参考实现口径）；同名模型首次出现者胜；
-  `raccoon-work` 是应用内建 agent 路由位，跳过。
-- 模型 id 在 `name`（也兼容 `model_name`）；展示名优先 `display_description`
-  （截 64）> `description` > `name`。
+  `category.type == "chat"` 过滤（参考实现口径；客户端自己的
+  `hostedModelPresentation` 只查 `type==="chat"` 那一条，本仓宽松解析，多出来
+  的条目照样能调用）；同名模型首次出现者胜；`raccoon-work` 是应用内建 agent
+  路由位，跳过。
+- 模型 id 在 `model_name`（也兼容 `name`）；展示名优先 `description`（短名，
+  截 64）> `display_description` > `name`，`description` 字段存
+  `display_description` 那句长卖点。真机里 `name` 就是 id、`description` 是
+  短名（`Raccoon-Work` / `GLM-5.3`）、`display_description` 是整句中文卖点；
+  客户端 UI 也是短名作标题、长句作副标题。
 - `context_window` / `max_tokens` 先看顶层再看 `params`；倍率字段
   `billing_multiplier` / `billing_effective_multiplier` / `billing_status`，
   `billing_effective_multiplier=0` 为限免。
 - 思考：`params.raccoon_thinking`（`supported` / `can_disable` /
-  `display_levels[].value` / `default_level`），上游思考字段同名。
+  `display_levels[].value` / `default_level`），上游思考字段同名。档位不是
+  统一五档：`raccoon-*` / `sn-minimax-m4` 是 1~5 五档且不可关
+  （`can_disable=false`）；`sn-glm-5-3` / `sn-glm-5-3-flash` /
+  `sn-kimi-k3-1-pro` 只有 1/3/5 三档；`sn-sensenova-6-9-flash` /
+  `sn-qwen4-max` / `sn-deepseek-v4-1-flash-1017` 默认 `off`（可关）；
+  `sn-sensenova-6-8-flash-lite` 是 1/2/4/5 四档。
 - **识图标签不可靠**：`sn-glm-5-3` 标 vision 实际丢图；`sn-glm-5-3-flash` /
   `sn-deepseek-v4-1-flash` 无标签却能识图。已实测模型以
   `constants.MEASURED_VISION` 为准，未测过才回退标签；只作展示参考，不用它
-  决定是否接受图片。
+  决定是否接受图片。模型改名后结论跟着新 id 走
+  （`sn-kimi-k3` → `sn-kimi-k3-1-pro`、`sn-deepseek-v4-1-flash` →
+  `sn-deepseek-v4-1-flash-1017`），旧 id 留在表里给过期缓存用。1.3.2 的目录
+  标签已经和实测对齐（`sn-glm-5-3` 不再标 vision，其他视觉模型都带 vision），
+  表仍保留：旧缓存 / 上游回滚可能重新给出错标签。
 
-读不到目录时回退 `constants.DEFAULT_MODELS`（逐字段抄自一次真实响应，并包含
-安装版客户端的默认模型 `raccoon-090dd3`）。目录缓存与刷退避走 `catalog_ttl`
-/ `catalog_retry_ttl` / `catalog_timeout`。
+读不到目录时回退 `constants.DEFAULT_MODELS`：**2026-12-14 安装版 1.3.2 的 11
+条真机快照**，含三条 `visible=false` 的内建 agent 路由位（`raccoon-090dd3` /
+`raccoon-19b265` / `raccoon-405a1c`，仍可调用）与客户端 `config.yaml` 当前的
+默认模型 `sn-deepseek-v4-1-flash-1017`。已下线 / 已改名的
+`sn-deepseek-v4-pro`、`sn-kimi-k3`、`sn-deepseek-v4-1-flash` 不再写进兜底。
+`sn-sensenova-6-8-flash-lite` 的上下文 / 输出上限按真机是 262144 / 65536，
+`sn-minimax-m4` 输出 262144。目录缓存与刷退避走 `catalog_ttl` /
+`catalog_retry_ttl` / `catalog_timeout`。
 
 **冷启动模型校验**：本地校验按目录拒绝未知模型，但缓存为空时兜底目录只有
-少数固定模型。发送对话前若模型不在已知清单里，先按 `catalog_retry_ttl` 冷却
-地拉一次在线目录再判——否则客户端默认名（`raccoon-090dd3`）和目录里的新模型
-会被本地误判成「小浣熊没有模型」。拉不到目录才按缓存结论拒绝，不盲目放行
-未知模型（上游会静默回落默认模型）。
+这 11 条固定模型。发送对话前若模型不在已知清单里，先按 `catalog_retry_ttl`
+冷却地拉一次在线目录再判——否则客户端默认名（`raccoon-090dd3`）和目录里的
+新模型会被本地误判成「小浣熊没有模型」。拉不到目录才按缓存结论拒绝，不盲目
+放行未知模型（上游会静默回落默认模型）。
 
 ### 16.5 签到与积分
 

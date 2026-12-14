@@ -141,6 +141,9 @@ BILLS_TIMEOUT = 20.0
 DEFAULT_MAX_TOKENS = 16_384
 DEFAULT_CONTEXT_WINDOW = 128_000
 # 上游没有目录时（新部署、目录接口失败）的兜底模型。
+# 安装版 1.3.2 的 `config.yaml` 现在写 `sn-deepseek-v4-1-flash-1017`，但兜底仍
+# 用限免的 flash-lite：改默认模型会改变「请求不带模型名」的计费与效果，属
+# 运行策略，未拍板前不跟客户端配置。
 DEFAULT_MODEL = 'sn-sensenova-6-8-flash-lite'
 
 # 账号级风控：HTTP 429 + `"type":"rate_limit_error"`，但**不是模型限流**。
@@ -175,45 +178,176 @@ AUTH_CODES = {200003}
 LOGIN_EXPIRED_CODES = {200035, 200822}
 
 # ── 模型目录（离线兜底）────────────────────────────────────
-# 2026-09 真机可见模型；新部署在第一次成功拉目录后会被线上目录覆盖。
+# 逐条抄自 **2026-12-14 安装版 1.3.2 的真机目录**（11 条，`GET /llm/v2/model_catalog`
+# 平铺 `categories[].models[]`）；新部署在第一次成功拉目录后会被线上目录覆盖。
+#
+# 字段口径与上游一致：`id` = 上游 `model_name`，`context_window` / `max_tokens`、
+# `tags`、`visible`、`billing_*`、`params.raccoon_thinking` 全部照抄。唯一的
+# 偏离是展示名：真机 `display_description` 是整句中文卖点（"适合复杂办公任务…"），
+# 兜底目录改用品牌短名（`Raccoon-Work` / `GLM-5.3`）当 `name`，把长句放
+# `description`——表格里读得出来，也不影响按 id 调用。
+#
+# `visible=false` 只是客户端列表里不展示，**仍可调用**（`raccoon-*` 三条都是）。
 DEFAULT_MODELS: list[dict] = [
-    # 安装版客户端 `config.yaml` 里的默认模型（Raccoon-Work）。目录接口不可用时
-    # 至少要能按客户端默认名调用，不能一上来就判「没有模型」。
     {'id': 'raccoon-090dd3', 'name': 'Raccoon-Work',
-     'context_length': 1000000, 'max_tokens': 100000,
+     'description': '适合复杂办公任务、代码开发、调试和图像识别等任务',
+     'context_window': 1000000, 'max_tokens': 100000,
      'tags': ['general', 'office', 'code', 'vision', 'debug', 'analysis',
               'html', 'reasoning', 'auto'],
-     'visible': True, 'reasoning': True, 'free': False},
-    {'id': 'sn-sensenova-6-8-flash-lite',
-     'name': 'SenseNova-6.8-Flash-Lite', 'context_length': 256000,
-     'max_tokens': 63999, 'tags': ['general', 'chat', 'vision'],
-     'visible': True, 'reasoning': False, 'free': True},
-    {'id': 'sn-glm-5-3', 'name': 'GLM-5-3', 'context_length': 1000000,
-     'max_tokens': 100000, 'tags': ['code', 'reasoning'], 'visible': True,
-     'reasoning': True, 'free': False},
-    {'id': 'sn-kimi-k3', 'name': 'Kimi-K3', 'context_length': 1000000,
-     'max_tokens': 100000, 'tags': ['general', 'vision', 'reasoning'],
-     'visible': True, 'reasoning': True, 'free': False},
-    {'id': 'sn-glm-5-3-flash', 'name': 'GLM-5-3-Flash',
-     'context_length': 1000000, 'max_tokens': 100000,
-     'tags': ['chat', 'fast'], 'visible': True, 'reasoning': True,
-     'free': False},
-    {'id': 'sn-deepseek-v4-pro', 'name': 'DeepSeek-V4-Pro',
-     'context_length': 1000000, 'max_tokens': 100000,
-     'tags': ['code', 'reasoning'], 'visible': True, 'reasoning': True,
-     'free': False},
-    {'id': 'sn-deepseek-v4-1-flash', 'name': 'DeepSeek-V4.1-Flash',
-     'context_length': 1000000, 'max_tokens': 100000,
-     'tags': ['general', 'fast'], 'visible': True, 'reasoning': True,
-     'free': False},
+     'visible': False, 'reasoning': True, 'free': False,
+     'billing_multiplier': 1, 'billing_effective_multiplier': 1,
+     'billing_status': 'normal',
+     'params': {'raccoon_thinking': {
+         'managed': True, 'supported': True, 'can_disable': False,
+         'display_levels': [{'value': 'level_1'}, {'value': 'level_2'},
+                            {'value': 'level_3'}, {'value': 'level_4'},
+                            {'value': 'level_5'}],
+         'default_level': 'level_1'}}},
+    {'id': 'raccoon-19b265', 'name': 'Raccoon-Work-260817-A',
+     'description': '适合复杂办公任务、代码开发和综合分析等任务',
+     'context_window': 1000000, 'max_tokens': 100000,
+     'tags': ['general', 'office', 'code', 'analysis'],
+     'visible': False, 'reasoning': True, 'free': False,
+     'billing_multiplier': 1, 'billing_effective_multiplier': 1,
+     'billing_status': 'normal',
+     'params': {'raccoon_thinking': {
+         'managed': True, 'supported': True, 'can_disable': False,
+         'display_levels': [{'value': 'level_1'}, {'value': 'level_2'},
+                            {'value': 'level_3'}, {'value': 'level_4'},
+                            {'value': 'level_5'}],
+         'default_level': 'level_1'}}},
+    {'id': 'raccoon-405a1c', 'name': 'Raccoon-Work-260817-B',
+     'description': '适合通用对话、轻量代码和内容处理等任务',
+     'context_window': 1000000, 'max_tokens': 100000,
+     'tags': ['general', 'chat', 'rewrite', 'summary', 'fast'],
+     'visible': False, 'reasoning': True, 'free': False,
+     'billing_multiplier': 1, 'billing_effective_multiplier': 1,
+     'billing_status': 'normal',
+     'params': {'raccoon_thinking': {
+         'managed': True, 'supported': True, 'can_disable': False,
+         'display_levels': [{'value': 'level_1'}, {'value': 'level_2'},
+                            {'value': 'level_3'}, {'value': 'level_4'},
+                            {'value': 'level_5'}],
+         'default_level': 'level_1'}}},
+    {'id': 'sn-sensenova-6-9-flash', 'name': 'SenseNova-6.9-Flash',
+     'description': '适合简单问答、内容改写和摘要等轻量任务，响应速度更快',
+     'context_window': 1000000, 'max_tokens': 100000,
+     'tags': ['general', 'chat', 'rewrite', 'summary', 'fast', 'vision'],
+     'visible': True, 'reasoning': True, 'free': True,
+     'billing_multiplier': 0.5, 'billing_effective_multiplier': 0,
+     'billing_status': 'limited_free',
+     'params': {'raccoon_thinking': {
+         'managed': True, 'supported': True, 'can_disable': True,
+         'display_levels': [{'value': 'level_1'}, {'value': 'level_3'},
+                            {'value': 'level_5'}],
+         'default_level': 'off'}}},
+    {'id': 'sn-sensenova-6-8-flash-lite', 'name': 'SenseNova-6.8-Flash-Lite',
+     'description': '适合简单问答、内容改写和摘要等轻量任务，响应速度更快',
+     'context_window': 262144, 'max_tokens': 65536,
+     'tags': ['general', 'chat', 'rewrite', 'summary', 'fast', 'vision'],
+     'visible': True, 'reasoning': True, 'free': True,
+     'billing_multiplier': 0.5, 'billing_effective_multiplier': 0,
+     'billing_status': 'limited_free',
+     'params': {'raccoon_thinking': {
+         'managed': True, 'supported': True, 'can_disable': True,
+         'display_levels': [{'value': 'level_1'}, {'value': 'level_2'},
+                            {'value': 'level_4'}, {'value': 'level_5'}],
+         'default_level': 'off'}}},
+    {'id': 'sn-qwen4-max', 'name': 'Qwen4-Max',
+     'description': '适合复杂办公、代码开发、分析和推理任务',
+     'context_window': 1000000, 'max_tokens': 100000,
+     'tags': ['general', 'office', 'code', 'analysis', 'html', 'reasoning',
+              'vision'],
+     'visible': True, 'reasoning': True, 'free': False,
+     'billing_multiplier': 0.75, 'billing_effective_multiplier': 0.75,
+     'billing_status': 'normal',
+     'params': {'raccoon_thinking': {
+         'managed': True, 'supported': True, 'can_disable': True,
+         'display_levels': [{'value': 'level_1'}, {'value': 'level_3'},
+                            {'value': 'level_5'}],
+         'default_level': 'off'}}},
+    {'id': 'sn-minimax-m4', 'name': 'MiniMax-M4',
+     'description': '适合复杂办公、代码开发、分析和推理任务',
+     'context_window': 1000000, 'max_tokens': 262144,
+     'tags': ['general', 'office', 'code', 'analysis', 'html', 'reasoning',
+              'vision'],
+     'visible': True, 'reasoning': True, 'free': False,
+     'billing_multiplier': 1, 'billing_effective_multiplier': 0.8,
+     'billing_status': 'discount',
+     'params': {'raccoon_thinking': {
+         'managed': True, 'supported': True, 'can_disable': False,
+         'display_levels': [{'value': 'level_1'}, {'value': 'level_2'},
+                            {'value': 'level_3'}, {'value': 'level_4'},
+                            {'value': 'level_5'}],
+         'default_level': 'level_1'}}},
+    {'id': 'sn-glm-5-3', 'name': 'GLM-5.3',
+     'description': '适合复杂办公任务、代码开发和调试等任务',
+     'context_window': 1000000, 'max_tokens': 100000,
+     'tags': ['general', 'office', 'code', 'debug', 'analysis', 'html',
+              'reasoning'],
+     'visible': True, 'reasoning': True, 'free': False,
+     'billing_multiplier': 0.75, 'billing_effective_multiplier': 0.75,
+     'billing_status': 'normal',
+     'params': {'raccoon_thinking': {
+         'managed': True, 'supported': True, 'can_disable': False,
+         'display_levels': [{'value': 'level_1'}, {'value': 'level_3'},
+                            {'value': 'level_5'}],
+         'default_level': 'level_1'}}},
+    {'id': 'sn-kimi-k3-1-pro', 'name': 'Kimi-K3.1-Pro',
+     'description': '适合复杂办公任务、代码开发、调试和图像识别等任务',
+     'context_window': 1000000, 'max_tokens': 100000,
+     'tags': ['general', 'office', 'code', 'vision', 'debug', 'analysis',
+              'html', 'reasoning'],
+     'visible': True, 'reasoning': True, 'free': False,
+     'billing_multiplier': 1, 'billing_effective_multiplier': 1,
+     'billing_status': 'normal',
+     'params': {'raccoon_thinking': {
+         'managed': True, 'supported': True, 'can_disable': False,
+         'display_levels': [{'value': 'level_1'}, {'value': 'level_3'},
+                            {'value': 'level_5'}],
+         'default_level': 'level_1'}}},
+    {'id': 'sn-glm-5-3-flash', 'name': 'GLM-5.3-Flash',
+     'description': '适合通用对话、轻量代码和内容处理等任务',
+     'context_window': 1000000, 'max_tokens': 100000,
+     'tags': ['general', 'chat', 'rewrite', 'summary', 'fast', 'vision',
+              'auto'],
+     'visible': True, 'reasoning': True, 'free': False,
+     'billing_multiplier': 0.2, 'billing_effective_multiplier': 0.2,
+     'billing_status': 'normal',
+     'params': {'raccoon_thinking': {
+         'managed': True, 'supported': True, 'can_disable': False,
+         'display_levels': [{'value': 'level_1'}, {'value': 'level_3'},
+                            {'value': 'level_5'}],
+         'default_level': 'level_1'}}},
+    {'id': 'sn-deepseek-v4-1-flash-1017', 'name': 'DeepSeek-V4.1-Flash-1017',
+     'description': '适合通用对话、代码开发、复杂分析和推理任务',
+     'context_window': 1000000, 'max_tokens': 100000,
+     'tags': ['general', 'code', 'html', 'analysis', 'reasoning', 'auto',
+              'vision'],
+     'visible': True, 'reasoning': True, 'free': False,
+     'billing_multiplier': 0.25, 'billing_effective_multiplier': 0.25,
+     'billing_status': 'normal',
+     'params': {'raccoon_thinking': {
+         'managed': True, 'supported': True, 'can_disable': True,
+         'display_levels': [{'value': 'level_1'}, {'value': 'level_3'},
+                            {'value': 'level_5'}],
+         'default_level': 'off'}}},
 ]
 
-# 识图能力**不能只看目录里的 `vision` 标签**：上游实测两个方向都错过。这份
-# 表是 2026-09 的真机结论，未测过的模型回退到目录标签。
+# 识图能力**不能只看目录里的 `vision` 标签**：上游实测两个方向都错过。表里的
+# 结论来自真机实测（2026-09 ~ 2026-12），未测过的模型回退到目录标签。
+#   · `sn-glm-5-3` 标签写 vision，实测丢图 → 必须按 False 拦；
+#   · `sn-glm-5-3-flash` 当时没有标签却能识图 → True（现在标签也补上了）；
+#   · `sn-kimi-k3` / `sn-deepseek-v4-1-flash` 的旧 id 保留给过期缓存，改名后的
+#     `sn-kimi-k3-1-pro` / `sn-deepseek-v4-1-flash-1017` 沿用同一结论（标签一致）。
+#   · 1.3.2 的目录标签已经和实测对齐（`sn-glm-5-3` 不再标 vision，其他视觉
+#     模型都带 vision），但旧缓存 / 上游回滚仍可能给出错标签，表继续保留。
 MEASURED_VISION: dict[str, bool] = {
     'sn-sensenova-6-8-flash-lite': True,
     'sn-glm-5-3': False,
-    'sn-kimi-k3': True,
     'sn-glm-5-3-flash': True,
+    'sn-kimi-k3': True,
+    'sn-kimi-k3-1-pro': True,
     'sn-deepseek-v4-1-flash': True,
+    'sn-deepseek-v4-1-flash-1017': True,
 }

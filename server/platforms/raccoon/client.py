@@ -555,10 +555,11 @@ def _modalities_of(model_id: str, tags: list[str]) -> list[str]:
 def parse_catalog(payload: object) -> list[dict]:
     """把上游目录归一成内部模型列表（坏条目丢弃）。
 
-    解析口径（与参考实现一致）：根上有 `data` 就用 `data`，否则把根当 data；
-    **平铺所有 `categories[].models[]`**，不按 `category.type` 过滤；同名模型
-    首次出现者胜；空 name 丢弃；`context_window` / `max_tokens` 先看顶层再
-    看 `params`；`visible` 缺省 true。
+    解析口径：根上有 `data` 就用 `data`，否则把根当 data；**平铺所有
+    `categories[].models[]`**，不按 `category.type` 过滤；模型 id 取
+    `model_name` / `name` / `id`，同名首次出现者胜；`context_window` /
+    `max_tokens` 先看顶层再看 `params`；展示名取短名 `description`，
+    `display_description`（整句卖点）存进 `description`；`visible` 缺省 true。
     """
     if not isinstance(payload, dict):
         return []
@@ -592,7 +593,11 @@ def parse_catalog(payload: object) -> list[dict]:
             params = raw.get('params') if isinstance(raw.get('params'), dict) else {}
             description = str(raw.get('description') or '').strip()
             display_description = str(raw.get('display_description') or '').strip()
-            display = _truncate(display_description or description or model_id, 64)
+            # 真机目录里 `description` 是短名（`Raccoon-Work` / `GLM-5.3`），
+            # `display_description` 是整句中文卖点；客户端 UI 前者作标题、
+            # 后者作副标题，本仓按同一口径取展示名（旧的「优先长句」会把
+            # 表格里的名字挤成一句话）。
+            display = _truncate(description or display_description or model_id, 64)
             context = raw.get('context_window')
             if context in (None, '', 0):
                 context = params.get('context_window')
@@ -608,7 +613,7 @@ def parse_catalog(payload: object) -> list[dict]:
             out.append({
                 'id': model_id,
                 'name': display,
-                'description': description,
+                'description': display_description,
                 'context_length': _int(context),
                 'max_tokens': _int(max_tokens),
                 'tags': tags,

@@ -1016,6 +1016,8 @@ class RaccoonAdapter(PlatformAdapter):
             'credit_ratio': multiplier,
             'free': bool(raw.get('free')),
             'badge': '限免' if raw.get('free') else '',
+            'visible': True if raw.get('visible') is None
+            else bool(raw.get('visible')),
             'description': str(raw.get('description') or ''),
             'thinking': thinking,
         }

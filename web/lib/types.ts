@@ -2467,6 +2467,11 @@ export interface PlatformModel {
    * 不要当成 0（0 会被读成「这个模型不扣积分」）。
    */
   credit_ratio?: number | null;
+  /**
+   * 客户端模型选择器里是否展示该模型。`false` 只是不展示，**仍可直接按 id
+   * 调用**（小浣熊的三个 `raccoon-*` 内建路由位就是这样）。缺省按展示处理。
+   */
+  visible?: boolean;
 }
 
 /**

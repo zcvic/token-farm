@@ -24,6 +24,14 @@
 
 ### 修复
 
+- **小浣熊的模型清单跟上客户端 1.3.2**：内置兜底目录换成这一版的 11 个模型，
+  新增 Qwen4 Max、MiniMax M4、SenseNova 6.9 Flash、Kimi K3.1 Pro、
+  DeepSeek V4.1 Flash 1017 等；目录里已经不再提供的 DeepSeek V4 Pro 和旧版
+  Kimi K3 / DeepSeek V4.1 Flash 名字不会再被当成可用模型。SenseNova 6.8
+  Flash Lite 的上下文与单次输出上限改成客户端显示的 26.2 万 / 6.5 万，不会
+  再因为旧上限把长请求切坏；模型列表里的名字也改回客户端里的短名（如
+  `GLM-5.3`），长描述放到副标题。客户端列表里不展示的三个 Raccoon-Work
+  路由位仍可直接按名字调用。
 - **豆包模型选择不再「选了 GLM / Qwen 却回豆包」**：内置模型清单补齐到桌面
   客户端当前的 18 个模型（GLM 5.4 / 5.3、Qwen 4 Max、Qwen 3.8、MiniMax M4、
   MiMo、Step 5 等）。清单外的名字之前会被原样发给上游，而上游对不认识的

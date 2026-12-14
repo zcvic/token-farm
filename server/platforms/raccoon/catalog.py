@@ -45,6 +45,11 @@ def normalize(models: object) -> list[dict]:
         if not isinstance(modalities, list) or not modalities:
             modalities = client._modalities_of(model_id, tags)
         visible = raw.get('visible')
+        thinking = raw.get('thinking')
+        if not isinstance(thinking, dict) or not thinking:
+            # 兜底目录与上游结构一样把档位放在 `params.raccoon_thinking`；
+            # 缓存里的内部结构则直接带 `thinking`。
+            thinking = client._thinking_of(raw)
         out.append({
             'id': model_id,
             'name': str(raw.get('name') or model_id),
@@ -62,8 +67,7 @@ def normalize(models: object) -> list[dict]:
                 raw.get('billing_effective_multiplier')),
             'billing_status': str(raw.get('billing_status') or ''),
             'free': bool(raw.get('free')),
-            'thinking': raw.get('thinking')
-            if isinstance(raw.get('thinking'), dict) else {},
+            'thinking': thinking,
         })
     return out
 
@@ -71,17 +75,8 @@ def normalize(models: object) -> list[dict]:
 def default_models() -> list[dict]:
     """内置兜底目录（在线目录可用后会被覆盖）。
 
-    `DEFAULT_MODELS` 用的是内部结构（`id` + 展示名 `name`），而
-    `parse_catalog` 的输入是上游结构（`name` = 模型 id，`display_description`
-    = 展示名）。这里做一次翻译，避免把展示名当成模型 id。
+    `DEFAULT_MODELS` 已经是内部结构（`id` + 展示名 `name` + 长描述
+    `description`），过一遍 `normalize` 只为统一补 `modalities` / 默认值，
+    不再经 `parse_catalog` 翻译——旧翻译路径会把 `context_length` 丢掉。
     """
-    translated: list[dict] = []
-    for model in C.DEFAULT_MODELS:
-        entry = dict(model)
-        entry['model_name'] = entry.get('id') or entry.get('model_name')
-        entry['display_description'] = (entry.get('name')
-                                        or entry['model_name'])
-        translated.append(entry)
-    return client.parse_catalog({
-        'categories': [{'models': translated}],
-    })
+    return normalize([dict(model) for model in C.DEFAULT_MODELS])
