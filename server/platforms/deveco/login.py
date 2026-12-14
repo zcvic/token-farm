@@ -11,8 +11,12 @@
      拿 `accessToken` / `refreshToken` / `userId`；
   5. 落到本平台账号目录，浏览器跳回华为的 `loginSuccess` / `loginFailed` 页。
 
-远程部署时浏览器回不到服务器上的 `127.0.0.1`：面板会停在错误页，但地址栏里的
-完整链接有效——把它粘回面板即可（`submit_callback`），走同一套校验与兑换。
+官方 appid 1008 的回调是**表单 POST**（`tempToken` / `siteId` / 可选
+`code` 都在请求体里，地址栏不会出现参数），所以远程部署时粘贴地址栏链接
+并不能兜底。面板内置登录中继（`relay.py`）：授权页及其依赖的华为静态资源
+经面板反代，页面里写死的 `http://localhost:<port>/callback` 被改写成
+`<面板>/cb/<port>/callback`，再由面板转发给本机回调服务。`direct_url` 仍
+保留直连授权页，供本机调试 / 兼容旧调用方。
 """
 from __future__ import annotations
 
@@ -25,6 +29,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+from ... import config
 from ..base import PlatformError
 from . import client, constants as C
 
@@ -121,6 +126,13 @@ def parse_callback_url(text: str) -> dict[str, str]:
     return params
 
 
+def _is_real_name(value: object) -> bool:
+    """上游把实名状态给成布尔 true 或字符串 "true"（两种都见过）。"""
+    if isinstance(value, bool):
+        return value
+    return str(value or '').strip().lower() == 'true'
+
+
 # ── 回调处理 ────────────────────────────────────────────────
 def _finish(session: dict[str, Any]) -> dict:
     """回调参数 → 账号：tempToken 换 jwt，再校验 jwt 并导入。"""
@@ -129,13 +141,16 @@ def _finish(session: dict[str, Any]) -> dict:
         raise PlatformError('登录回调参数异常', status=400,
                             code='callback_invalid')
     quit_value = str(params.get('quit') or '').strip().lower()
-    if quit_value in ('true', '1', 'access_denied'):
+    if quit_value in ('true', '1', 'quit', 'yes', 'access_denied'):
         raise PlatformError('用户在浏览器中取消了授权', status=400,
                             code='login_cancelled')
     site_id = str(params.get('siteId') or params.get('site_id') or '').strip()
-    if site_id and site_id != '1':
-        raise PlatformError(f'不支持的 region（siteId={site_id}），目前只支持'
-                            '中国区', status=400, code='login_region')
+    if site_id != '1':
+        if site_id:
+            raise PlatformError(f'不支持的 region（siteId={site_id}），目前只支持'
+                                '中国区', status=400, code='login_region')
+        raise PlatformError('回调缺少 siteId，请重新发起登录', status=400,
+                            code='login_region')
     temp_token = str(params.get('tempToken') or params.get('temp_token')
                      or '').split('&', 1)[0].strip()
     if not temp_token:
@@ -147,13 +162,47 @@ def _finish(session: dict[str, Any]) -> dict:
     if not isinstance(info, dict):
         raise PlatformError('登录响应缺少 userInfo', status=502,
                             code='bad_upstream')
+
+    national = str(info.get('nationalCode')
+                   or info.get('national_code') or '').strip().upper()
+    if national and national != 'CN':
+        raise PlatformError(f'该华为账号所属地区为 {national}，DevEco Code '
+                            '只支持中国大陆（CN）账号', status=403,
+                            code='login_region')
+
+    # 未实名时用 refresh=true 再问一次：jwToken/check 不带 refresh 可能返回
+    # 签发 JWT 时的旧状态（用户刚完成实名时尤其明显，参考 magpie / 官方客户端）。
+    if not _is_real_name(info.get('realName')):
+        try:
+            fresh = client.refresh_access_sync(jwt)
+        except PlatformError:
+            fresh = None
+        if isinstance(fresh, dict):
+            # 合并而不是替换：refresh 响应可能只带 token / 实名状态，丢掉
+            # 第一次响应里的 userId / name 会让账号列表没有名字。
+            info = {**info, **fresh}
+    if not _is_real_name(info.get('realName')):
+        raise PlatformError('该华为账号尚未完成实名认证，请先完成华为账号实名'
+                            '认证后重新登录', status=403,
+                            code='real_name_required')
+
     access = str(info.get('accessToken') or '').strip()
+    claims = client.jwt_claims(jwt)
+    user_id = str(info.get('userId') or claims.get('userId')
+                  or claims.get('user_id') or '').strip()
+    user_name = str(info.get('name') or info.get('userName')
+                    or claims.get('userName') or claims.get('name')
+                    or '').strip()
     payload: dict[str, Any] = {
         'jwtToken': jwt,
         'accessToken': access,
         'refreshToken': str(info.get('refreshToken') or '').strip(),
-        'userId': str(info.get('userId') or '').strip(),
-        'userName': str(info.get('name') or info.get('userName') or '').strip(),
+        'userId': user_id,
+        'userName': user_name,
+        # 面板展示名取 name / nickname；只写 userName 会让网页登录的账号在
+        # 列表里没有名字（导入逻辑分别读这三个字段）。
+        'name': user_name,
+        'nickname': user_name,
         'source': 'web',
         'loginState': '正常',
     }
@@ -198,11 +247,15 @@ def _handler_factory(login_id: str):
         def _collect(self, query: str) -> dict[str, str]:
             params = _query_params(query)
             if self.command in ('POST', 'PUT', 'PATCH'):
-                length = int(self.headers.get('Content-Length') or 0)
-                raw = self.rfile.read(min(length, 64 * 1024)).decode(
-                    'utf-8', errors='replace')
-                for key, value in _query_params(raw).items():
-                    params.setdefault(key, value)
+                try:
+                    length = int(self.headers.get('Content-Length') or 0)
+                except ValueError:
+                    length = 0
+                if length > 0:
+                    raw = self.rfile.read(min(length, 64 * 1024)).decode(
+                        'utf-8', errors='replace')
+                    # 表单体覆盖 query 里的同名参数（官方 1008 回调只有表单体）。
+                    params.update(_query_params(raw))
             return params
 
         def _handle(self, params: dict[str, str]) -> None:
@@ -227,19 +280,29 @@ def _handler_factory(login_id: str):
                 session['callback'] = params
                 session['updated'] = _now()
             quit_value = str(params.get('quit') or '').strip().lower()
-            location = (_FAILURE_PAGE if quit_value in ('true', '1',
-                                                        'access_denied')
-                        or not str(params.get('tempToken') or '')
-                        or str(params.get('siteId') or '1') != '1'
-                        else _SUCCESS_PAGE)
+            site_id = str(params.get('siteId') or '').strip()
+            failed = (quit_value in ('true', '1', 'quit', 'yes', 'access_denied')
+                      or not str(params.get('tempToken') or '').strip()
+                      or site_id != '1')
+            location = _FAILURE_PAGE if failed else _SUCCESS_PAGE
             self.send_response(302)
             self.send_header('Location', location)
             self.send_header('Cache-Control', 'no-store')
             self.end_headers()
 
+        def _callback_path(self) -> bool:
+            path = urllib.parse.urlsplit(self.path).path
+            if path == '/callback':
+                return True
+            self._respond(404, '页面不存在',
+                          '该地址只接受 /callback 授权回调。')
+            return False
+
         def do_GET(self) -> None:  # noqa: N802
             if not self._origin_allowed():
                 self._respond(403, '拒绝访问', '该地址只接受本机授权回调。')
+                return
+            if not self._callback_path():
                 return
             parts = urllib.parse.urlsplit(self.path)
             self._handle(self._collect(parts.query))
@@ -247,6 +310,8 @@ def _handler_factory(login_id: str):
         def do_POST(self) -> None:  # noqa: N802
             if not self._origin_allowed():
                 self._respond(403, '拒绝访问', '该地址只接受本机授权回调。')
+                return
+            if not self._callback_path():
                 return
             self._handle(self._collect(''))
 
@@ -277,11 +342,14 @@ def _bind_server(login_id: str) -> tuple[ThreadingHTTPServer, int]:
 
 # ── 对外接口 ────────────────────────────────────────────────
 def start(realm: str | None = None) -> dict[str, Any]:
-    """发起一次网页登录，返回 `{login_id, url, expires_in}`。"""
+    """发起一次网页登录，返回 `{login_id, url, relay_url, expires_in}`。"""
     login_id = uuid.uuid4().hex
     secret = secrets.token_hex(16)
+    relay_key = secrets.token_hex(16)
     server, port = _bind_server(login_id)
     url = client.login_url(port, secret)
+    relay_url = (f'{config.BASE_PATH}/api/platforms/deveco/login/relay/'
+                 f'{login_id}/entry?k={relay_key}')
 
     now = _now()
     with _lock:
@@ -294,6 +362,8 @@ def start(realm: str | None = None) -> dict[str, Any]:
             _sessions[login_id] = {
                 'id': login_id,
                 'secret': secret,
+                'relay_key': relay_key,
+                'relay_cookies': [],
                 'port': port,
                 'state': 'pending',
                 'error': '',
@@ -316,57 +386,63 @@ def start(realm: str | None = None) -> dict[str, Any]:
     timer = threading.Timer(LOGIN_TTL, _expire, args=(login_id,))
     timer.daemon = True
     timer.start()
-    return {'login_id': login_id, 'status': 'pending', 'url': url,
+    return {'login_id': login_id, 'status': 'pending', 'url': relay_url,
+            'relay_url': relay_url, 'direct_url': url,
             'expires_in': LOGIN_TTL, 'realm': 'cn'}
 
 
 def poll(login_id: str) -> dict[str, Any]:
-    """查询登录状态；收到回调后在这里完成兑换。"""
+    """查询登录状态；收到回调后在**第一个**轮询里唯一地完成兑换。
+
+    并发轮询（多标签页 / 前端重试）只能有一个把 pending 改成 exchanging；
+    其它请求直接读 exchanging/success/error，避免同一 tempToken 被兑换两次，
+    也避免后到的失败覆盖先到的成功。
+    """
     key = str(login_id or '')
+    snapshot: dict[str, Any] | None = None
+    server = None
     with _lock:
         session = _sessions.get(key)
         if not session:
             raise PlatformError('登录会话不存在或已过期', status=404,
                                 code='login_not_found')
-        snapshot = dict(session)
-        state = str(session.get('state') or 'pending')
+        if str(session.get('state') or 'pending') == 'pending' \
+                and session.get('callback'):
+            session['state'] = 'exchanging'
+            session['updated'] = _now()
+            snapshot = dict(session)
+            # 回调已收到，端口立即从会话摘掉；等兑换结束后统一关闭。
+            server = session.pop('server', None)
+            snapshot['server'] = None
 
-    if state == 'pending' and snapshot.get('callback'):
-        with _lock:
-            current = _sessions.get(key)
-            if current is not None and current.get('state') == 'pending':
-                current['state'] = 'exchanging'
-                current['updated'] = _now()
+    if snapshot is not None:
         try:
             account = _finish(snapshot)
         except PlatformError as exc:
             with _lock:
                 current = _sessions.get(key)
-                if current is not None:
+                if current is not None and current.get('state') == 'exchanging':
                     current['state'] = 'error'
                     current['error'] = exc.message
                     current['updated'] = _now()
-            _close_server(snapshot)
-            state = 'error'
         except Exception as exc:  # noqa: BLE001 —— 登录线程不能把异常抛给调用方
             with _lock:
                 current = _sessions.get(key)
-                if current is not None:
+                if current is not None and current.get('state') == 'exchanging':
                     current['state'] = 'error'
                     current['error'] = f'登录失败：{exc}'
                     current['updated'] = _now()
-            _close_server(snapshot)
-            state = 'error'
         else:
             with _lock:
                 current = _sessions.get(key)
-                if current is not None:
+                if current is not None and current.get('state') == 'exchanging':
                     current['state'] = 'success'
                     current['account'] = account
                     current['error'] = ''
                     current['updated'] = _now()
-            _close_server(snapshot)
-            state = 'success'
+        finally:
+            if server is not None:
+                _close_server({'server': server})
 
     with _lock:
         session = _sessions.get(key)

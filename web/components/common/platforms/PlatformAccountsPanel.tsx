@@ -180,6 +180,7 @@ const IMPORT_DESC_SUFFIX: Record<string, string> = {
   kilo: 'Kilo',
   cline: 'Cline',
   minimax: 'Minimax',
+  modelscope: 'Modelscope',
 };
 
 const IMPORT_PLACEHOLDER_SUFFIX = IMPORT_DESC_SUFFIX;
@@ -264,6 +265,7 @@ const IMPORT_NEEDS_SUFFIX: Record<string, string> = {
   mobook: 'MoBook',
   astudio: 'AStudio',
   meoo: 'Meoo',
+  modelscope: 'Modelscope',
 };
 
 /** 空账号态说明的平台 → i18n 键后缀（`platforms.noAccountsDesc<suffix>`）。 */
@@ -283,6 +285,7 @@ const NO_ACCOUNTS_SUFFIX: Record<string, string> = {
   meoo: 'Meoo',
   coze: 'Coze',
   runable: 'Runable',
+  modelscope: 'Modelscope',
 };
 
 /** 积分来源说明的平台 → i18n 键后缀（`platforms.creditsHint<suffix>`）。 */
@@ -300,6 +303,7 @@ const CREDITS_HINT_SUFFIX: Record<string, string> = {
   astudio: 'AStudio',
   meoo: 'Meoo',
   coze: 'Coze',
+  modelscope: 'Modelscope',
 };
 
 /**
@@ -1176,6 +1180,9 @@ export function PlatformAccountsPanel({
   const loginNeedsLoopback = supportsLoginCallback && platform !== 'loomy'
     // Tabbit 是「打开登录页 + 粘贴 Cookie」，没有回环回调，别提示「必须同机」。
     && platform !== 'tabbit'
+    // DevEco 虽然回调本机回环端口，但授权页与回调都由面板中继转发
+    // （/cb/<port>/callback），浏览器不需要直连服务器回环地址。
+    && platform !== 'deveco'
     // Discovery 是「打开登录页 + 自动读本机 Cookie」，读不到时粘贴也能用；
     // 同机只是自动读取更省事，不是硬性前提。
     && platform !== 'discovery'
@@ -1434,15 +1441,17 @@ export function PlatformAccountsPanel({
               onClick={() => void startWebLogin()}
               title={platform === 'dumate'
                 ? t('platforms.loginHintDumate')
-                : platform === 'tabbit'
-                  ? t('platforms.loginHintTabbit')
-                  : autoclawLogin
-                    ? (realmScope === 'cn'
-                      ? t('platforms.loginHintAutoclawSms')
-                      : t('platforms.loginHintAutoclaw'))
-                    : supportsLoginCallback
-                      ? t('platforms.loginHint')
-                      : t('platforms.loginHintDevice')}
+                : platform === 'deveco'
+                  ? t('platforms.loginHintDeveco')
+                  : platform === 'tabbit'
+                    ? t('platforms.loginHintTabbit')
+                    : autoclawLogin
+                      ? (realmScope === 'cn'
+                        ? t('platforms.loginHintAutoclawSms')
+                        : t('platforms.loginHintAutoclaw'))
+                      : supportsLoginCallback
+                        ? t('platforms.loginHint')
+                        : t('platforms.loginHintDevice')}
             >
               {loginStarting ? <Loader2 className="animate-spin" /> : <LogIn />}
               {t('platforms.login')}
@@ -2618,7 +2627,7 @@ export function PlatformAccountsPanel({
                 </Button>
               )}
               {login?.status === 'pending' && loginMode === 'qr'
-                && supportsLoginCallback && (
+                && supportsLoginCallback && platform !== 'deveco' && (
                 <div className="space-y-1.5">
                   <div className="text-[11px] font-medium text-foreground">
                     {platform === 'tabbit'

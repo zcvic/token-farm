@@ -85,6 +85,10 @@ runable.com 的**网页会话 token**（手工粘贴，没有 refresh、没有�
   凭证是 `accessToken`（Bearer）与 `jwtToken`（约 30 天，用于换发）；华为账号
   OAuth 回环回调登录，对话是 OpenAI 兼容 SSE（GLM-5.3 思维链在 `content` 里，
   以 `</think>` 为界）；没有签到、没有积分 / 余额接口。
+- **魔搭 ModelScope（魔搭社区）**（`modelscopecn/` / `modelscopeai/` 前缀，
+  旧 `modelscope/` 与 `modelscopecom/` 兼容，§28）：国内站与国际站双区，凭据
+  是 `ms-…` 访问令牌，两站不通用；对话 / 目录走 OpenAI 兼容推理网关，网页
+  Cookie 查魔粒余额与账单；按次注入 `usage.credit`，签到以账单流水核对到账。
 
 ---
 
@@ -1092,6 +1096,7 @@ data/platforms/trae/accounts/<uid>.json
 | 商汤小浣熊 | `platforms/raccoon/` | `rc_` | `token` / `refreshToken`（两个 JWT） |
 | 华为云 CodeArts 码道 | `platforms/codearts/` | `ca_` | `accessKeyId` / `secretAccessKey` / `securityToken`（STS）+ `refreshToken` + `dpopJwk` |
 | AutoClaw | `platforms/autoclaw/` | `ac_` | `accessToken` / `refreshToken`（两个 JWT）+ `deviceId` |
+| 魔搭 ModelScope | `platforms/modelscope/` | `ms_` | `apiKey`（`ms-…` 访问令牌，按 `realm` 分池） |
 
 三个新平台（Discovery / Kilo / Cline）与豆包都**没有** `desktopPath`：它们不读也
 不回写本机客户端，`import_from_desktop` 不存在，管理端的「从本机导入」入口不会
@@ -3760,3 +3765,67 @@ DevEco Code **没有签到、没有积分 / 余额接口**：`checkin` 明确返
 `entitlement.quota_known = false`，只给出脱敏后的 accessToken 预览。
 401 时先用 `jwtToken` 换发一次 accessToken 再重试同一账号；仍失败才交给
 选号层标记失效 / 换号。
+
+## 28. 魔搭 ModelScope（魔搭社区）
+
+原生实现，包 `server/platforms/modelscope/`（`constants.py` / `store.py` /
+`client.py` / `catalog.py` / `adapter.py`）。
+
+### 28.1 双站与凭证
+
+| 区域 | 网页 / 目录站 | 推理 API | 对话模型前缀 |
+| --- | --- | --- | --- |
+| 国内站 `cn` | `https://modelscope.cn` | `https://api-inference.modelscope.cn/v1` | `modelscopecn/` |
+| 国际站 `global` | `https://www.modelscope.ai` | `https://api-inference.modelscope.ai/v1` | `modelscopeai/` |
+
+旧式 `modelscope/` 按账号池自动选区域，`modelscopecom/` 视为国际站。两站
+账号体系独立，同一段 `ms-…` 令牌只对签发它的站点有效，因此 uid 种子包含区域
+（`ms_` 前缀 + 区域 + 令牌哈希），账号按 `realm` 分池，显式复用另一区 uid 会报
+`realm_mismatch`。
+
+鉴权使用同一段 `ms-…` 访问令牌：推理链路（对话 / 模型目录）用
+`Authorization: Bearer`；网页链路（签到 / 余额 / 账单 / 今日用量）用
+`Cookie: m_session_id=<token>`；`/openapi/v1/users/me` 用 Bearer。导入接受裸
+令牌、`Bearer …` 或整段 Cookie 并清洗；不做网页登录 / 扫码 / 自动注册。
+
+### 28.2 模型目录与计费
+
+- `GET {api}/models` 只返回模型 ID，命名空间与大小写敏感
+  （`Qwen/Qwen3.5-27B`、`zai-org/GLM-5.2`），对外 id 保留多斜杠形态，按
+  `realm` 独立缓存（`platforms.modelscope.models.<realm>`）。
+- 元数据（上下文窗口、多模态、是否思考、单次魔粒价格）来自实测快照
+  `_SEED_ROWS`，未知 ID 不猜；`HIDDEN_MODELS`（实测不可用）与
+  `IMAGE_MODELS`（图片生成 / 编辑）不进入对话目录。
+- 计费按 **魔粒 / 次**：已知单价的模型在成功响应中注入 `usage.credit`——
+  非流式写入 `usage.credit`，流式在携带 usage 的末帧写入，若上游未回 usage
+  帧则补发一帧 `choices: []` 的 OpenAI 形状末帧。未知单价（`rate=None`）不注入。
+
+### 28.3 签到、积分与用量
+
+| 用途 | 接口 | 口径 |
+| --- | --- | --- |
+| 触发签到 | `GET /api/v1/users/login/info`（Cookie） | 调用本身幂等触发当日发放 |
+| 核对到账 | `GET /openapi/v1/magicubes/transactions`（Cookie） | `type=EARN`、`rule_key ∈ {daily_active, aliyun_bindlogin}`、`gmt_created` 为北京时间当日 |
+| 余额 | `GET /openapi/v1/magicubes/balance` | 先 Bearer，401/403 回退 Cookie；取 `available_balance` / `total_balance` / `frozen_amount` |
+| 今日用量 | `GET /api/v1/inference/rate-limit`（Cookie） | `currentUsagePerDay` |
+| 用户信息 | `GET /openapi/v1/users/me`（Bearer） | 刷新时补昵称 / 邮箱 |
+
+签到先读账单：今日已有发放记录则直接返回 `already=True`、`earned_credit=0`；
+否则调用登录接口触发，再查账单核对实际到账（首次未查到会等待后复查一次）。
+**登录接口返回 200 不等于签到成功**：账单仍未查到发放记录时如实返回
+`ok=False`（`checked_in=False`），不写成功记录、不虚报收入；国际站没有账单
+回读时同样按未确认处理。
+
+### 28.4 错误与调度
+
+- 401 `Please bind your Alibaba Cloud account before use` → `aliyun_unbound`：
+  账号未绑阿里云，令牌可能有效，**不标过期**，换下一个账号重试。
+- 其余 401 → `login_expired`（令牌无效或站点不匹配），标失效并换号。
+- 403 → `risk_control`：风控拒绝，不冻号、不标过期，换号可能有效。
+- 404 → `model_not_found`：多为模型 ID 写错（大小写 / 命名空间），不换号重试。
+- 402 → `credits_exhausted`：冷却 10 分钟；429 → `rate_limited`：按
+  `Retry-After`（或平台默认）冷却；5xx → `upstream_error` 按 5xx 冷却。
+- 对话请求按 `realm` 选号，`modelscopecn/` 只选国内站账号，
+  `modelscopeai/` 只选国际站账号；旧 `modelscope/` 两区都在池里并优先认识该
+  模型的区域。流式经 `client.iter_chunks` 解析成 chunk dict 后由
+  `openai_sse` 组帧输出。

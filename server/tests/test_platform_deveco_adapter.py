@@ -16,17 +16,24 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import http.client
 import json
 import tempfile
+import threading
 import time
 import unittest
+import urllib.parse
 from pathlib import Path
 from unittest import mock
+
+import httpx
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 from server import config, db
 from server.platforms import registry
 from server.platforms.base import PlatformError
-from server.platforms.deveco import catalog, client, constants as C, login, store
+from server.platforms.deveco import catalog, client, constants as C, login, relay, store
 from server.platforms.deveco.adapter import DevecoAdapter
 
 
@@ -615,6 +622,7 @@ class DevecoLoginTest(unittest.TestCase):
             'id': login_id, 'secret': secret, 'port': 10101,
             'state': 'pending', 'error': '', 'account': None,
             'callback': callback, 'server': None,
+            'relay_key': 'relay-key', 'relay_cookies': [],
             'created': now, 'updated': now,
         }
         return login_id
@@ -627,21 +635,123 @@ class DevecoLoginTest(unittest.TestCase):
                 mock.patch.object(client, 'check_jwt_sync', return_value={
                     'accessToken': 'at-web',
                     'refreshToken': 'rt-web',
+                    'nationalCode': 'CN',
+                    'realName': True,
                     'userId': 'u-web', 'name': 'Web User'}):
             out = login.poll(login_id)
         self.assertEqual(out['status'], 'success')
         self.assertTrue(out['account']['has_token'])
         raw = store.read_account(out['account']['uid'])
         self.assertEqual(raw['accessToken'], 'at-web')
+        self.assertEqual(raw['name'], 'Web User')
         self.assertEqual(raw['source'], 'web')
         self.assertEqual(raw['loginState'], '正常')
 
     def test_poll_reports_cancelled(self) -> None:
+        for quit_value in ('true', 'quit', 'access_denied'):
+            with self.subTest(quit=quit_value):
+                login._sessions.clear()
+                login_id = self._session(callback={
+                    'code': 'sec', 'quit': quit_value, 'siteId': '1'})
+                out = login.poll(login_id)
+                self.assertEqual(out['status'], 'error')
+                self.assertIn('取消', out['message'])
+
+    def test_poll_requires_site_id_one(self) -> None:
+        for params in (
+                {'code': 'sec', 'tempToken': 'temp-1'},
+                {'code': 'sec', 'tempToken': 'temp-1', 'siteId': '2'}):
+            with self.subTest(params=params):
+                with self.assertRaises(PlatformError) as caught:
+                    login._finish({'callback': params})
+                self.assertEqual(caught.exception.code, 'login_region')
+
+    def test_poll_retries_real_name_with_refresh(self) -> None:
         login_id = self._session(callback={
-            'code': 'sec', 'quit': 'true', 'siteId': '1'})
-        out = login.poll(login_id)
+            'code': 'sec', 'tempToken': 'temp-1', 'siteId': '1'})
+        stale = {'accessToken': 'at-old', 'nationalCode': 'CN',
+                 'realName': False, 'userId': 'u-web', 'name': 'Web User'}
+        fresh = {'accessToken': 'at-new', 'nationalCode': 'CN',
+                 'realName': True}
+        with mock.patch.object(client, 'exchange_temp_token',
+                               return_value='a.b.c') as exchange, \
+                mock.patch.object(client, 'check_jwt_sync',
+                                  return_value=stale), \
+                mock.patch.object(client, 'refresh_access_sync',
+                                  return_value=fresh) as refresh:
+            out = login.poll(login_id)
+        self.assertEqual(out['status'], 'success')
+        exchange.assert_called_once()
+        refresh.assert_called_once()
+        raw = store.read_account(out['account']['uid'])
+        self.assertEqual(raw['accessToken'], 'at-new')
+        # refresh 响应没带 name / userId，合并后仍保留第一次响应的资料。
+        self.assertEqual(raw['name'], 'Web User')
+        self.assertEqual(raw['userId'], 'u-web')
+
+    def test_poll_rejects_unverified_real_name(self) -> None:
+        login_id = self._session(callback={
+            'code': 'sec', 'tempToken': 'temp-1', 'siteId': '1'})
+        stale = {'accessToken': 'at-old', 'nationalCode': 'CN',
+                 'realName': False}
+        with mock.patch.object(client, 'exchange_temp_token',
+                               return_value='a.b.c'), \
+                mock.patch.object(client, 'check_jwt_sync',
+                                  return_value=stale), \
+                mock.patch.object(client, 'refresh_access_sync',
+                                  return_value=stale):
+            out = login.poll(login_id)
         self.assertEqual(out['status'], 'error')
-        self.assertIn('取消', out['message'])
+        self.assertIn('实名', out['message'])
+
+    def test_poll_rejects_non_cn_account(self) -> None:
+        login_id = self._session(callback={
+            'code': 'sec', 'tempToken': 'temp-1', 'siteId': '1'})
+        info = {'accessToken': 'at', 'nationalCode': 'HK', 'realName': True}
+        with mock.patch.object(client, 'exchange_temp_token',
+                               return_value='a.b.c'), \
+                mock.patch.object(client, 'check_jwt_sync',
+                                  return_value=info), \
+                mock.patch.object(client, 'refresh_access_sync') as refresh:
+            out = login.poll(login_id)
+        self.assertEqual(out['status'], 'error')
+        self.assertIn('CN', out['message'])
+        refresh.assert_not_called()
+
+    def test_poll_concurrent_requests_exchange_once(self) -> None:
+        login_id = self._session(callback={
+            'code': 'sec', 'tempToken': 'temp-1', 'siteId': '1'})
+        started = threading.Event()
+        release = threading.Event()
+        calls: list[str] = []
+
+        def fake_exchange(token: str) -> str:
+            calls.append(token)
+            started.set()
+            release.wait(3)
+            return 'a.b.c'
+
+        results: list[dict] = []
+        info = {'accessToken': 'at-web', 'nationalCode': 'CN',
+                'realName': True, 'userId': 'u-web', 'name': 'Web User'}
+        with mock.patch.object(client, 'exchange_temp_token',
+                               side_effect=fake_exchange), \
+                mock.patch.object(client, 'check_jwt_sync',
+                                  return_value=info):
+            first = threading.Thread(target=lambda: results.append(
+                login.poll(login_id)))
+            first.start()
+            self.assertTrue(started.wait(2))
+            # 第二个并发轮询不能再次兑换，也不能把 exchanging 覆盖成 error。
+            second = login.poll(login_id)
+            self.assertEqual(second['status'], 'exchanging')
+            release.set()
+            first.join(3)
+            self.assertFalse(first.is_alive())
+            final = login.poll(login_id)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(results[0]['status'], 'success')
+        self.assertEqual(final['status'], 'success')
 
     def test_submit_callback_rejects_wrong_code(self) -> None:
         login_id = self._session()
@@ -657,3 +767,358 @@ class DevecoLoginTest(unittest.TestCase):
         with self.assertRaises(PlatformError) as caught:
             login.poll(login_id)
         self.assertEqual(caught.exception.code, 'login_not_found')
+
+    def _loopback_request(self, port: int, method: str, path: str,
+                          form: dict[str, str] | None = None,
+                          host: str | None = None) -> tuple[int, dict[str, str], str]:
+        conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+        body = urllib.parse.urlencode(form) if form is not None else None
+        headers = {'Host': host or f'127.0.0.1:{port}'}
+        if body is not None:
+            headers['Content-Type'] = 'application/x-www-form-urlencoded'
+        try:
+            conn.request(method, path, body=body, headers=headers)
+            response = conn.getresponse()
+            raw = response.read().decode('utf-8', errors='replace')
+            return response.status, dict(response.getheaders()), raw
+        finally:
+            conn.close()
+
+    def test_loopback_accepts_post_form_and_enforces_callback_path(self) -> None:
+        with mock.patch.object(C, 'CALLBACK_PORTS', (0,)):
+            started = login.start()
+        login_id = started['login_id']
+        self.addCleanup(login.cancel, login_id)
+        session = login._sessions[login_id]
+        port = int(session['port'])
+        secret = str(session['secret'])
+        self.assertIn('/login/relay/', started['url'])
+        self.assertIn('/entry?k=', started['url'])
+        self.assertIn('/console/DevEcoIDE/apply?', started['direct_url'])
+
+        status, _, _ = self._loopback_request(port, 'GET', '/other')
+        self.assertEqual(status, 404)
+
+        status, _, _ = self._loopback_request(
+            port, 'POST', '/callback',
+            {'code': 'wrong', 'tempToken': 't1', 'siteId': '1'})
+        self.assertEqual(status, 400)
+        self.assertIsNone(session.get('callback'))
+
+        status, headers, _ = self._loopback_request(
+            port, 'POST', '/callback',
+            {'code': secret, 'tempToken': 't1', 'siteId': '1'})
+        self.assertEqual(status, 302)
+        self.assertEqual(headers.get('Location'), login._SUCCESS_PAGE)
+        self.assertEqual(session['callback']['tempToken'], 't1')
+
+        with mock.patch.object(client, 'exchange_temp_token',
+                               return_value='a.b.c'), \
+                mock.patch.object(client, 'check_jwt_sync', return_value={
+                    'accessToken': 'at-web', 'nationalCode': 'CN',
+                    'realName': True, 'userId': 'u-web', 'name': 'Web User'}):
+            out = login.poll(login_id)
+        self.assertEqual(out['status'], 'success')
+
+    def test_loopback_cancel_redirects_to_failed_page(self) -> None:
+        with mock.patch.object(C, 'CALLBACK_PORTS', (0,)):
+            started = login.start()
+        login_id = started['login_id']
+        self.addCleanup(login.cancel, login_id)
+        session = login._sessions[login_id]
+        port = int(session['port'])
+        status, headers, _ = self._loopback_request(
+            port, 'POST', '/callback',
+            {'code': str(session['secret']), 'quit': 'quit'})
+        self.assertEqual(status, 302)
+        self.assertEqual(headers.get('Location'), login._FAILURE_PAGE)
+        out = login.poll(login_id)
+        self.assertEqual(out['status'], 'error')
+        self.assertIn('取消', out['message'])
+
+
+class DevecoRelayTest(unittest.TestCase):
+    """登录中继离线测试：改写规则、Cookie Jar、入口与回调链路。"""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self._orig_db = config.DB_PATH
+        self._orig_base = config.BASE_PATH
+        config.DB_PATH = Path(self.tmp.name) / 'relay.db'
+        db._conn = None
+        db.connect()
+        patch = mock.patch.object(config, 'DATA_DIR', Path(self.tmp.name))
+        patch.start()
+        self.addCleanup(patch.stop)
+        base_patch = mock.patch.object(config, 'BASE_PATH', '')
+        base_patch.start()
+        self.addCleanup(base_patch.stop)
+        login._sessions.clear()
+        self.addCleanup(login._sessions.clear)
+
+    def tearDown(self) -> None:
+        if db._conn is not None:
+            db._conn.close()
+        db._conn = None
+        config.DB_PATH = self._orig_db
+        config.BASE_PATH = self._orig_base
+
+    def _session(self, *, login_id: str = 'login-1', secret: str = 'sec',
+                 port: int = 10101, relay_key: str = 'relay-key') -> str:
+        now = time.time()
+        login._sessions[login_id] = {
+            'id': login_id, 'secret': secret, 'port': port,
+            'state': 'pending', 'error': '', 'account': None,
+            'callback': None, 'server': None,
+            'relay_key': relay_key, 'relay_cookies': [],
+            'created': now, 'updated': now,
+        }
+        return login_id
+
+    def _app_client(self) -> TestClient:
+        from server.routers import platforms as platforms_router
+        app = FastAPI()
+        app.include_router(platforms_router.relay_router)
+        return TestClient(app)
+
+    def test_rewrite_url_and_html(self) -> None:
+        self.assertEqual(
+            relay.rewrite_url(
+                'https://id1.cloud.huawei.com/CAS/portal/loginAuth.html?a=1'),
+            '/CAS/portal/loginAuth.html?a=1')
+        self.assertEqual(relay.rewrite_url('/already/relative'),
+                         '/already/relative')
+        self.assertEqual(
+            relay.rewrite_url('https://cn.devecostudio.huawei.com/console/x',
+                              '/token-farm'),
+            '/token-farm/console/x')
+        html = (
+            '<a href="https://cn.devecostudio.huawei.com/console/x">x</a>'
+            '<script src="/a.js" integrity="sha384-abc"></script>'
+            '<meta http-equiv="Content-Security-Policy" content="default-src \'self\'">')
+        out = relay.rewrite_html(html)
+        self.assertNotIn('cn.devecostudio.huawei.com', out)
+        self.assertNotIn('integrity', out)
+        self.assertNotIn('Content-Security-Policy', out)
+        self.assertIn('href="/console/x"', out)
+        self.assertEqual(
+            relay.rewrite_url(
+                'https://cn.devecostudio.huawei.com/console/DevEcoCode/loginSuccess'),
+            '/console/DevEcoCode/loginSuccess')
+
+    def test_rewrite_js_and_localhost_callback(self) -> None:
+        js = (r'location.replace("http://localhost:10101/callback?x=1"); '
+              r'location.replace("https://127.0.0.1:10102/callback"); '
+              r'fetch("https:\/\/id1.cloud.huawei.com\/CAS\/a")')
+        out = relay.rewrite_text_body(js, 'https://relay.example')
+        self.assertIn('https://relay.example/cb/10101/callback', out)
+        self.assertIn('https://relay.example/cb/10102/callback', out)
+        self.assertNotIn('localhost:10101', out)
+        self.assertNotIn('127.0.0.1:10102', out)
+        self.assertNotIn('id1.cloud.huawei.com', out)
+        out = relay.rewrite_text_body(js, 'https://relay.example', '/tf')
+        self.assertIn('https://relay.example/tf/cb/10101/callback', out)
+        self.assertIn('https://relay.example/tf', out)
+
+    def test_cookie_jar_domain_path_and_delete(self) -> None:
+        session: dict = {'relay_cookies': []}
+        relay.update_jar(session, 'id1.cloud.huawei.com', [
+            'A=1; Domain=.huawei.com; Path=/; Secure; HttpOnly',
+            'B=2; Path=/x',
+            'C=3; Path=/; Max-Age=3600',
+        ])
+        cookies = session['relay_cookies']
+        header = relay._jar_header(cookies, 'id1.cloud.huawei.com', '/a')
+        self.assertIn('A=1', header)
+        self.assertIn('C=3', header)
+        self.assertNotIn('B=2', header)
+        header_x = relay._jar_header(cookies, 'id1.cloud.huawei.com', '/x/y')
+        self.assertIn('B=2', header_x)
+        self.assertEqual(
+            relay._jar_header(cookies, 'evil.example', '/'), '')
+        relay.update_jar(session, 'id1.cloud.huawei.com', [
+            'A=; Domain=.huawei.com; Path=/; Max-Age=0'])
+        names = [c['name'] for c in session['relay_cookies']]
+        self.assertNotIn('A', names)
+        self.assertIn('B', names)
+
+    def test_route_for_prefixes(self) -> None:
+        self.assertEqual(relay.route_for('/console/x'),
+                         'https://cn.devecostudio.huawei.com')
+        self.assertEqual(relay.route_for('/oauth2/v3/loginCallback'),
+                         'https://oauth-login1.cloud.huawei.com')
+        self.assertEqual(relay.route_for('/oauth2/authorize'),
+                         'https://oauth-login.cloud.huawei.com')
+        self.assertEqual(relay.route_for('/CAS/login'), 'https://id1.cloud.huawei.com')
+        self.assertEqual(relay.route_for('/static_html/authorize-frontend-js/js-index.html'),
+                         'https://oauth-login.cloud.huawei.com')
+        self.assertEqual(relay.route_for('/static_rss_js/js/app.js'),
+                         'https://oauth-login.cloud.huawei.com')
+        self.assertEqual(relay.route_for('/ui/reportData'),
+                         'https://oauth-login.cloud.huawei.com')
+        self.assertEqual(relay.route_for('/unknown'), '')
+
+    def test_entry_redirect_sets_relay_cookie(self) -> None:
+        login_id = self._session(secret='sec-1')
+        client = self._app_client()
+        bad = client.get(
+            f'/api/platforms/deveco/login/relay/{login_id}/entry?k=wrong',
+            follow_redirects=False)
+        self.assertEqual(bad.status_code, 403)
+        non_ascii = client.get(
+            f'/api/platforms/deveco/login/relay/{login_id}/entry',
+            params={'k': '口令'}, follow_redirects=False)
+        self.assertEqual(non_ascii.status_code, 403)
+        ok = client.get(
+            f'/api/platforms/deveco/login/relay/{login_id}/entry?k=relay-key',
+            follow_redirects=False)
+        self.assertEqual(ok.status_code, 307)
+        location = ok.headers['location']
+        self.assertIn('/authrouter/forward?redirect_url=', location)
+        self.assertIn(
+            urllib.parse.quote(relay.apply_url(10101, 'sec-1'), safe=''),
+            location)
+        self.assertEqual(ok.cookies.get(relay.RELAY_COOKIE),
+                         f'{login_id}:relay-key')
+
+    def test_entry_and_finish_with_base_path(self) -> None:
+        login_id = self._session(secret='sec-1')
+        with mock.patch.object(config, 'BASE_PATH', '/tf'):
+            client = self._app_client()
+            ok = client.get(
+                f'/api/platforms/deveco/login/relay/{login_id}/entry?k=relay-key',
+                follow_redirects=False)
+            finish = client.get(
+                '/api/platforms/deveco/login/relay/not-a-session/finish',
+                follow_redirects=False)
+        self.assertEqual(ok.status_code, 307)
+        self.assertTrue(ok.headers['location'].startswith(
+            '/tf/authrouter/forward?redirect_url='))
+        self.assertEqual(finish.status_code, 404)
+
+    def test_finish_page_escapes_script_context(self) -> None:
+        # login_id 会进入 JS 字符串；必须用 JSON 编码，避免引号闭合造成注入。
+        login_id = 'evil";alert(1)//'
+        page = relay._finish_page_html(login_id=login_id)
+        self.assertIn(f'const loginId={json.dumps(login_id)};', page)
+        self.assertNotIn('const loginId="evil";', page)
+
+    def test_proxy_rewrites_source_headers_and_cookies(self) -> None:
+        login_id = self._session()
+        calls: list[tuple] = []
+
+        class FakeClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def request(self, method, url, headers=None, content=None):
+                calls.append((method, url, dict(headers or {}), content))
+                if len(calls) == 1:
+                    return httpx.Response(
+                        200,
+                        headers=[
+                            ('Content-Type', 'text/html; charset=utf-8'),
+                            ('Set-Cookie', 'SID=abc; Domain=.huawei.com; Path=/'),
+                            ('Content-Security-Policy', "default-src 'self'"),
+                            ('X-Upstream', '1'),
+                        ],
+                        content=b'<script src="/a.js" integrity="x"></script>'
+                                b'<script>location.href='
+                                b'"http://localhost:10101/callback"</script>')
+                return httpx.Response(
+                    302, headers=[('Location', 'https://id1.cloud.huawei.com/CAS/x')],
+                    content=b'')
+
+        def fake_http_client(*args, **kwargs):
+            return FakeClient()
+
+        client = self._app_client()
+        cookie = f'{relay.RELAY_COOKIE}={login_id}:relay-key'
+        with mock.patch.object(relay.config, 'http_client', fake_http_client):
+            first = client.get(
+                '/authrouter/forward?redirect_url=https%3A%2F%2Fexample',
+                headers={'Cookie': cookie,
+                         'Referer': 'http://testserver/authrouter/forward?x=1',
+                         'Origin': 'http://testserver'},
+                follow_redirects=False)
+            second = client.get(
+                '/CAS/x',
+                headers={'Cookie': cookie},
+                follow_redirects=False)
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(calls[0][0], 'GET')
+        self.assertEqual(
+            calls[0][1],
+            'https://cn.devecostudio.huawei.com/authrouter/forward'
+            '?redirect_url=https%3A%2F%2Fexample')
+        self.assertEqual(calls[0][2]['Host'], 'cn.devecostudio.huawei.com')
+        self.assertEqual(calls[0][2]['Referer'],
+                         'https://cn.devecostudio.huawei.com/authrouter/forward?x=1')
+        self.assertEqual(calls[0][2]['Origin'], 'https://cn.devecostudio.huawei.com')
+        body = first.text
+        self.assertIn('src="/a.js"', body)
+        self.assertNotIn('integrity', body)
+        self.assertIn('http://testserver/cb/10101/callback', body)
+        self.assertIn('unsafe-eval', first.headers['content-security-policy'])
+        self.assertIn('https:', first.headers['content-security-policy'])
+        self.assertIn("frame-ancestors 'self'", first.headers['content-security-policy'])
+        self.assertEqual(first.headers['x-frame-options'], 'SAMEORIGIN')
+        self.assertNotIn('set-cookie', first.headers)
+        self.assertEqual(first.headers['x-upstream'], '1')
+        self.assertEqual(second.status_code, 302)
+        self.assertEqual(second.headers['location'], '/CAS/x')
+        self.assertEqual(calls[1][2]['Cookie'], 'SID=abc')
+
+    def test_proxy_rejects_unauthenticated_request(self) -> None:
+        client = self._app_client()
+        response = client.get('/authrouter/forward', follow_redirects=False)
+        self.assertEqual(response.status_code, 403)
+
+    def test_relay_callback_forwards_to_loopback(self) -> None:
+        with mock.patch.object(C, 'CALLBACK_PORTS', (0,)):
+            started = login.start()
+        login_id = started['login_id']
+        self.addCleanup(login.cancel, login_id)
+        session = login._sessions[login_id]
+        port = int(session['port'])
+        api = self._app_client()
+        cookie = f'{relay.RELAY_COOKIE}={login_id}:{session["relay_key"]}'
+        denied = api.post(
+            f'/cb/{port}/callback',
+            data={'code': session['secret'], 'tempToken': 't', 'siteId': '1'},
+            follow_redirects=False)
+        self.assertEqual(denied.status_code, 403)
+        accepted = api.post(
+            f'/cb/{port}/callback',
+            data={'code': session['secret'], 'tempToken': 't1', 'siteId': '1'},
+            headers={'Cookie': cookie},
+            follow_redirects=False)
+        self.assertEqual(accepted.status_code, 303)
+        self.assertIn('/finish', accepted.headers['location'])
+        self.assertEqual(session['callback']['tempToken'], 't1')
+        finish = api.get(accepted.headers['location'])
+        self.assertEqual(finish.status_code, 200)
+        self.assertIn('DevEco Code', finish.text)
+        self.assertIn(login_id, finish.text)
+        with mock.patch.object(client, 'exchange_temp_token',
+                               return_value='a.b.c'), \
+                mock.patch.object(client, 'check_jwt_sync', return_value={
+                    'accessToken': 'at-web', 'nationalCode': 'CN',
+                    'realName': True, 'userId': 'u-web', 'name': 'Web User'}):
+            out = login.poll(login_id)
+        self.assertEqual(out['status'], 'success')
+
+    def test_relay_callback_rejects_wrong_port(self) -> None:
+        login_id = self._session(port=10101)
+        client = self._app_client()
+        cookie = f'{relay.RELAY_COOKIE}={login_id}:relay-key'
+        response = client.post(
+            '/cb/10102/callback',
+            data={'code': 'sec', 'tempToken': 't', 'siteId': '1'},
+            headers={'Cookie': cookie},
+            follow_redirects=False)
+        self.assertEqual(response.status_code, 404)

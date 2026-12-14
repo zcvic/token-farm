@@ -24,7 +24,8 @@ import time
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
+from fastapi.responses import Response
 
 from .. import config, db, security
 from ..platforms import PlatformAdapter, PlatformError, all_adapters, get as get_platform
@@ -34,6 +35,11 @@ from ..services import credits as creditsvc, renew
 logger = logging.getLogger('workbuddy.platforms')
 
 router = APIRouter(prefix='/api/platforms', tags=['platforms'])
+
+# DevEco 登录中继的根路径路由（`/authrouter/`、`/console/`、`/cb/` 等）。
+# 不放在 /api/platforms 前缀下，因为上游授权页里的地址是站点根路径；必须在
+# main.py 的静态 SPA 兜底之前注册。
+relay_router = APIRouter(tags=['platforms'])
 
 # 积分查询并发：只读状态接口，比签到宽松一档；账号很多时也不至于把站点打满。
 _CREDITS_CONCURRENCY = 4
@@ -478,7 +484,9 @@ async def login_start(name: str, body: dict | None = Body(None),
     Trae 走本机回环回调：回调服务由**后端**在 `127.0.0.1` 随机端口上临时起
     一个（授权页要求 `auth_callback_url` 严格是
     `http://127.0.0.1:<port>/authorize`），所以面板后端必须和浏览器在同一台
-    机器上。Qoder 走设备授权轮询，只有授权 URL，不需要回调。
+    机器上。Qoder 走设备授权轮询，只有授权 URL，不需要回调。DevEco 的授权页
+    与 POST 回调都由面板中继转发（见 `platforms/deveco/relay.py`），远程部署
+    时浏览器也不需要直连服务器回环端口。
     """
     adapter = _adapter(name)
     starter = getattr(adapter, 'login_start', None)
@@ -538,6 +546,53 @@ async def login_callback(name: str, login_id: str,
         raise _fail(exc) from exc
     security.audit(user, 'platform_login_callback', name, login_id)
     return {'platform': name, **out}
+
+
+# ── DevEco 登录中继（见 server/platforms/deveco/relay.py）──────────
+@relay_router.get('/api/platforms/deveco/login/relay/{login_id}/entry')
+def deveco_relay_entry(login_id: str, request: Request,
+                       k: str = Query('')) -> Response:
+    from ..platforms.deveco import relay as deveco_relay  # noqa: PLC0415
+    return deveco_relay.entry(login_id, k, request)
+
+
+@relay_router.get('/api/platforms/deveco/login/relay/{login_id}/finish')
+def deveco_relay_finish(login_id: str) -> Response:
+    from ..platforms.deveco import relay as deveco_relay  # noqa: PLC0415
+    return deveco_relay.finish(login_id)
+
+
+@relay_router.api_route('/cb/{port}/callback', methods=['GET', 'POST'])
+async def deveco_relay_callback(port: int, request: Request) -> Response:
+    from ..platforms.deveco import relay as deveco_relay  # noqa: PLC0415
+    return await deveco_relay.callback(port, request)
+
+
+async def _deveco_relay_proxy(request: Request) -> Response:
+    from ..platforms.deveco import relay as deveco_relay  # noqa: PLC0415
+    session = deveco_relay.session_from_request(request)
+    if session is None:
+        return Response('403 Forbidden: invalid relay session', status_code=403,
+                        media_type='text/plain; charset=utf-8')
+    return await deveco_relay._proxy_request(request, session)
+
+
+def _register_relay_proxy_routes() -> None:
+    from ..platforms.deveco.relay import PREFIX_ROUTES  # noqa: PLC0415
+    methods = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']
+    seen: set[str] = set()
+    for prefix, _base in PREFIX_ROUTES:
+        clean = prefix.rstrip('/')
+        for path in (clean, clean + '/{tail:path}'):
+            if path in seen:
+                continue
+            seen.add(path)
+            relay_router.add_api_route(
+                path, _deveco_relay_proxy, methods=methods,
+                include_in_schema=False)
+
+
+_register_relay_proxy_routes()
 
 
 @router.post('/{name}/login/{login_id}/send-code')

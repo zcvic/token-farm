@@ -48,7 +48,7 @@ class CookieImportCapabilityTest(unittest.TestCase):
 
     def test_other_platforms_do_not_advertise_cookie_import(self) -> None:
         for name in ('trae', 'qoder', 'loomy', 'minimax', 'discovery',
-                     'kilo', 'cline'):
+                     'kilo', 'cline', 'modelscope'):
             with self.subTest(platform=name):
                 self.assertFalse(self.items[name].get('supports_cookie_import'),
                                  name)
@@ -71,6 +71,7 @@ class CookieImportCapabilityTest(unittest.TestCase):
         self.assertEqual(self.items['meoo'].get('import_fields'),
                          ['key', 'project_ak', 'cookie'])
         self.assertEqual(self.items['tabbit'].get('import_fields'), [])
+        self.assertEqual(self.items['modelscope'].get('import_fields'), [])
         self.assertEqual(PlatformAdapter.import_fields, ())
 
     def test_platforms_advertise_homepage(self) -> None:
@@ -97,6 +98,7 @@ class CookieImportCapabilityTest(unittest.TestCase):
             'tabbit': ('https://web.tabbit.com', ''),
             'astudio': ('https://agent.xfyun.cn/xingchen-studio/', ''),
             'meoo': ('https://meoo.com', ''),
+            'modelscope': ('https://modelscope.cn', 'https://www.modelscope.ai'),
         }
         for name, (home, home_intl) in expected.items():
             with self.subTest(platform=name):
@@ -109,7 +111,8 @@ class CookieImportCapabilityTest(unittest.TestCase):
         # 单段裸凭据的平台按 `{key}` 提交；能力位默认关闭，避免普通平台把
         # 一段无关文本当成 token。
         self.assertIs(PlatformAdapter.supports_key_import, False)
-        for name in ('bailu', 'mobook', 'tabbit', 'astudio', 'meoo', 'runable'):
+        for name in ('bailu', 'mobook', 'tabbit', 'astudio', 'meoo', 'runable',
+                     'modelscope'):
             with self.subTest(platform=name):
                 self.assertTrue(self.items[name].get('supports_key_import'),
                                 name)

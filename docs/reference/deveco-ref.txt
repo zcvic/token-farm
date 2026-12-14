@@ -124,28 +124,55 @@
 #   2. 打开
 #      GET /console/DevEcoIDE/apply?port=<port>&appid=1008&code=<secret>
 #      用户在浏览器完成华为账号登录；
-#   3. 浏览器回调本机，带 `code` / `tempToken` / `siteId` / `quit`：
+#   3. 浏览器回调本机 `http://localhost:<port>/callback`，带 `code` /
+#      `tempToken` / `siteId` / `quit`：
+#        · 官方 appid 1008 授权页用**隐藏表单 POST**（表单体 urlencoded），
+#          参数不在地址栏里；1004/1005/1006 才是 GET 查询串；
 #        · `code` 必须等于本次登录的 secret；
-#        · `siteId` 只支持 "1"（中国区）；
-#        · `quit=true|access_denied` 表示用户取消；
+#        · `siteId` 只支持 "1"（中国区），缺失同样拒绝；
+#        · `quit=true|quit|access_denied` 表示用户取消；
 #   4. tempToken → jwtToken：
 #      GET /authrouter/auth/api/temptoken/check
 #          ?tempToken=<...>&site=CN&version=1.0.0&appid=1008
+#      请求头必须 `Accept: */*`（发 `application/json` 会被 406 拒绝）；
 #      响应是**裸 JWT 文本**（两个点），不是 JSON；
 #   5. jwtToken → userInfo：
 #      GET /authrouter/auth/api/jwToken/check
 #      headers: refresh: false | true, jwtToken: <jwt>
+#      必须是 GET（POST 回 401 124002）；
 #      响应 {status: true, userInfo: {accessToken, refreshToken, userId,
-#              name, realName}}；
+#              name, realName, nationalCode}}；
 #   6. 回调完成后浏览器跳到
 #      https://cn.devecostudio.huawei.com/console/DevEcoCode/loginSuccess
 #      失败跳 .../loginFailed。
 #
+# 远程部署的登录中继（参考 deveco2api-panel/internal/relay/relay.go）：
+#   · 授权页及其依赖的华为域名由面板反代到同源路径，Cookie Jar 按登录会话
+#     隔离；前缀映射（顺序敏感）：
+#       /console/ /authrouter/ /devspaceapi/        → cn.devecostudio.huawei.com
+#       /oauth2/ /static_rss_vue3/ /static_html/
+#       /static_rss_js/ /ui/                        → oauth-login.cloud.huawei.com
+#       /oauth2/v3/loginCallback                    → oauth-login1.cloud.huawei.com
+#       /CAS/ /DimensionalCode/ /IDMW/ /cch5/
+#       /uniportal/ /remoteLogin /AMW/              → id1.cloud.huawei.com
+#     `/static_html/`、`/static_rss_js/` 是旧浏览器兜底页与脚本，`/ui/` 是
+#     jsAnalysis 的埋点上报；漏掉它们会让页面 404 到面板 SPA 上。
+#   · HTML / JS / CSS 里的华为绝对地址改写为面板同源地址，剥掉上游 CSP /
+#     integrity；页面里写死的 `http://localhost:<port>/callback` 改写为
+#     `<面板>/cb/<port>/callback`，由中继转发到本机临时回调服务；
+#   · 入口 `/api/platforms/deveco/login/relay/<id>/entry?k=<relay_key>` 校验
+#     能力口令后写 HttpOnly Cookie，之后代理与回调请求凭 Cookie 找会话。
+#   · 官方回调是 POST 表单，地址栏拿不到参数，因此粘贴回调链接对 1008 无效；
+#     面板的网页登录默认走中继入口，`direct_url` 只保留给本机调试。
+#
 # 刷新：同一个 jwToken/check，`refresh: true` 会返回新的 accessToken（jwt 本身
 # 不轮换）。坏 token / 未实名可能返回 `status: false` 或 HTTP 4xx。
 #
-# 实名：userInfo.realName == "true" 才能正常调用内置模型；未实名的账号可能
-# 登录成功但对话 403。适配器不伪造实名状态，只把上游错误原样暴露。
+# 实名 / 地区：userInfo.nationalCode 非 CN 的账号拒绝；realName 不是 true 时
+# 先用 `refresh: true` 再查一次（刚完成实名时旧状态可能滞后），仍不是 true 则
+# 拒绝登录。适配器不伪造实名状态，只把上游错误原样暴露。
+# 并发轮询时只有第一个 poll 能把 pending 改成 exchanging 并兑换 tempToken，
+# 避免重复兑换或后到的失败覆盖成功。
 
 # ── 模型 / 限流 ────────────────────────────────────────────
 # 参考实现默认模型 GLM-5.1；需要思考链的模型是 GLM-5.3；视觉模型是
@@ -164,8 +191,9 @@
 # ── 本仓库的有意取舍 ────────────────────────────────────────
 #   · 导入接受 accessToken、jwtToken 或两者；只贴 jwtToken 时在导入阶段同步
 #     换一次 accessToken（失败不阻断，账号仍可点「刷新」再试）；
-#   · 网页登录实现了完整回环回调（参考实现的官方通道），同时支持远程部署时
-#     粘贴浏览器地址栏的回调链接（submit_callback）；
+#   · 网页登录实现了完整回环回调（参考实现的官方通道）+ 面板内登录中继，
+#     远程部署可直接在浏览器完成华为主导的 POST 回调流程，不再依赖粘贴
+#     地址栏链接；保留 submit_callback 兼容旧的 GET 回调粘贴调用方；
 #   · 401 时先用 jwtToken 换发一次 accessToken，再重试同一账号；仍失败才交给
 #     选号层标记失效 / 换号；
 #   · 目录在线拉取 + 本地缓存；拉不到时用内置快照，不把「目录失败」当成

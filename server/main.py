@@ -614,6 +614,9 @@ app.include_router(models.router)
 app.include_router(playground.router)
 # 多平台（Trae 等）：账号 / 签到 / 额度 / 模型目录，见 docs/multi-platform.md
 app.include_router(platforms_router.router)
+# DevEco 登录中继的根路径反代（/authrouter/、/console/、/cb/ 等），必须在
+# 后面的静态 SPA 兜底之前注册。
+app.include_router(platforms_router.relay_router)
 app.include_router(gateway.router)
 # 余额协议（/api/usage/token/ 与 /api/status）：客户端面板据此显示剩余额度
 app.include_router(balance.router)

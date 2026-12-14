@@ -688,7 +688,9 @@ export const platformApi = {
    * 发起「网页登录」：后端在 `127.0.0.1:<随机端口>` 起临时服务收回调，
    * 返回的 `url` 由前端打开（`window.open`）。
    *
-   * 只对 `supports_web_login` 的平台可用，且要求面板后端与浏览器同机。
+   * 只对 `supports_web_login` 的平台可用。Trae 等旧流程要求面板后端与
+   * 浏览器同机；DevEco 会把授权页和 POST 回调都经面板中继转发（`url` 即
+   * 中继入口），远程部署也能直接用。
    */
   loginStart: (name: string, realm = 'cn', mode: 'qr' | 'sms' = 'qr') =>
     post<PlatformLoginStart>(`${platformPath(name)}/login/start`, {realm, mode}),

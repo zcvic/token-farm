@@ -3231,6 +3231,8 @@ export interface PlatformLoginStart {
   message?: string;
   /** 登录方式：`qr` 扫码 / `sms` 短信验证码（Loomy，其它平台恒为 qr）。 */
   mode?: 'qr' | 'sms';
+  /** 直连上游的授权页地址（DevEco 调试 / 兼容用；正常走 `url` 中继入口）。 */
+  direct_url?: string;
   /** 会话有效期（秒） */
   expires_in: number;
 }

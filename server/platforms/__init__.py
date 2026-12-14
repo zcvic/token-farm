@@ -93,6 +93,12 @@
     （Bearer），由约 30 天有效的 `jwtToken` 换发；登录走华为账号 OAuth 回环
     回调 + tempToken 换 jwtToken。对话是 OpenAI Chat Completions 形状，但
     GLM-5.3 把思维链混在 `content` 里，适配器拆到 `reasoning_content`。
+  · 魔搭 ModelScope（modelscope）—— 原生实现（魔搭社区），分国内 / 国际两站，
+    模型名以 `modelscopecn/` / `modelscopeai/` 为前缀（旧式 `modelscope/` 与
+    `modelscopecom/` 兼容）。凭证是一段 `ms-...` 访问令牌：对话 / 模型目录走
+    `Authorization: Bearer`，签到 / 余额 / 账单走 `m_session_id` Cookie。
+    按次扣魔粒（`/v1/models` 不带单价，快照里没有的模型不猜）；签到以账单
+    `EARN` 流水核对实际到账，不把「登录接口 200」当成成功。
   · 组合（combo）—— **虚拟平台**：没有账号，只把 `combo/<name>` 按权重
     分发给上面这些真实平台。因此不在界面里露出（`ui_visible=False`）。
 """
@@ -126,6 +132,7 @@ from .astudio import adapter as astudio_adapter
 from .meoo import adapter as meoo_adapter
 from .coze import adapter as coze_adapter
 from .deveco import adapter as deveco_adapter
+from .modelscope import adapter as modelscope_adapter
 from .combo import adapter as combo_adapter
 
 # 注册内置平台。放在 import 之后而不是模块顶层逐个 register，是为了让
@@ -153,6 +160,7 @@ register(astudio_adapter)
 register(meoo_adapter)
 register(coze_adapter)
 register(deveco_adapter)
+register(modelscope_adapter)
 register(combo_adapter)
 
 __all__ = [
