@@ -81,11 +81,16 @@ class DumateCatalogTest(unittest.TestCase):
             'model-text': {'id': 'model-text',
                            'limit': {'context': 1000000, 'output': 384000},
                            'tool_call': True,
+                           'thinking': {'mode': 'never'},
                            'modalities': {'input': ['text', 'image']}},
             'glm-5-old': {'id': 'model-text',
                           'limit': {'context': 1, 'output': 1}},
             'dm-auto-model/text.L0': {'id': 'dm-auto-model/text.L0',
-                                      'limit': {'input': 1048576, 'output': 393216}},
+                                      'limit': {'input': 1048576, 'output': 393216},
+                                      'thinking': {'mode': 'switchable'}},
+            'minimax-m4': {'id': 'minimax-m4',
+                           'limit': {'context': 1000000, 'output': 128000},
+                           'thinking': {'mode': 'always'}},
             'some-embedding': {'id': 'some-embedding',
                                'limit': {'context': 10, 'output': 10}},
             'model-ocr': {'id': 'model-ocr',
@@ -95,12 +100,17 @@ class DumateCatalogTest(unittest.TestCase):
         models = catalog.import_models(config_json)
         ids = [m['id'] for m in models]
         # 别名指向真实条目 → 丢掉；embedding / model-ocr / 缺上限 → 丢掉
-        self.assertEqual(ids, ['model-text', 'dm-auto-model/text.L0'])
+        self.assertEqual(ids, ['model-text', 'dm-auto-model/text.L0', 'minimax-m4'])
         first = models[0]
         self.assertEqual(first['context_length'], 1000000)
         self.assertEqual(first['max_tokens'], 384000)
         self.assertTrue(first['attachment'])
+        self.assertFalse(first['reasoning'], 'thinking.mode=never 不算思考模型')
         self.assertEqual(models[1]['context_length'], 1048576)
+        self.assertTrue(models[1]['reasoning'],
+                        'thinking.mode=switchable 应标 reasoning')
+        self.assertTrue(models[2]['reasoning'],
+                        'thinking.mode=always 应标 reasoning')
 
     def test_import_models_rejects_wrong_shape(self) -> None:
         self.assertEqual(catalog.import_models({}), [])
@@ -118,7 +128,7 @@ class DumateCatalogTest(unittest.TestCase):
         self.assertTrue(all(m['type'] == 'chat' for m in models))
 
     def test_default_catalog_tracks_installed_app_models(self) -> None:
-        """内置快照按 2026-12-10 客户端 / 线上 `/models` 刷新（BG-* 新目录）。"""
+        """内置快照按 2026-12-14 客户端 / 线上 `/models` 刷新（1.0.102.652）。"""
         ids = {m['id'] for m in catalog.default_models()}
         for model_id in ('BG-5.6-S', 'BG-6-A', 'BG-6.1-S', 'minimax-m4',
                          'glm-54', 'qwen4-max'):
@@ -131,7 +141,16 @@ class DumateCatalogTest(unittest.TestCase):
         self.assertNotIn('glm-5', ids)
         self.assertNotIn('tmp1-model-text', ids,
                          '临时重复条目不应进内置目录')
-        self.assertEqual(C.CATALOG_AS_OF, '2026-12-10')
+        self.assertEqual(C.CATALOG_AS_OF, '2026-12-14')
+
+    def test_default_catalog_marks_thinking_models(self) -> None:
+        """客户端 `thinking.mode != never` 的模型在快照里都要标 reasoning。"""
+        models = {m['id']: m for m in catalog.default_models()}
+        for model_id in ('deepseek-v4-pro', 'dm-auto-model/text.L1',
+                         'dm-auto-model/text.L2', 'kimi-k31', 'minimax-m4',
+                         'qwen38-flash', 'qwen4-max'):
+            with self.subTest(model=model_id):
+                self.assertTrue(models[model_id]['reasoning'])
 
     def test_source_path_uses_env_override(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

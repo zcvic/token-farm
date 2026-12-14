@@ -62,6 +62,19 @@ def _modalities(value: object) -> list[str]:
     return out or ['text']
 
 
+def _thinking_on(value: dict) -> bool:
+    """客户端 `thinking.mode` 是否声明「会思考」：`switchable` / `always`。
+
+    桌面端 `opencode.json` 不给 `reasoning` 字段，思考能力只写在 `thinking.mode`
+    里（`never` / `switchable` / `always`）；只认后两种，`never` 不算。
+    """
+    thinking = value.get('thinking')
+    if not isinstance(thinking, dict):
+        return False
+    mode = str(thinking.get('mode') or '').strip().lower()
+    return mode in {'switchable', 'always'}
+
+
 def import_models(config: object) -> list[dict]:
     """把桌面端 `opencode.json` 过滤成纯模型清单（不做任何网络 / 落盘）。"""
     if not isinstance(config, dict):
@@ -106,6 +119,7 @@ def import_models(config: object) -> list[dict]:
             'tool_call': value.get('tool_call') is not False,
             'reasoning': (model_id == 'deepseek-v41-flash'
                           or value.get('reasoning') is True
+                          or _thinking_on(value)
                           or (isinstance(value.get('capabilities'), dict)
                               and value['capabilities'].get('reasoning') is True)),
             'attachment': any(x != 'text' for x in modalities),

@@ -145,7 +145,10 @@
 #   401 / 业务码 / 错误文案处理。读接口失败不拖垮整页：task_status 按路回落上次
 #   缓存，并把 `{endpoint, code, message}` 放进 errors。
 
-# 安装版客户端核对（DumateApp 1.0.99.581）
+# 安装版客户端核对（DumateApp 1.0.102.652）
+#   版本号取自 `resources/app.asar` 内 `package.json`（`version` / `buildVersion`），
+#   另有 `electron.log`（`Dumate starting, v1.0.102.652`）与 `Main.log`
+#   （`currentVersion="1.0.102.652"`）佐证。
 #   来源：`resources/app.asar` 解包 + `%APPDATA%\qianfan-desktop-app\log\
 #   desktop-main\*.log` + 运行中的
 #   `qianfan_desk_xdg/<account>/config/opencode/opencode.json`。
@@ -189,12 +192,15 @@
 #    的账号没有设备号时按 uid 派生稳定的 `1|windows.<sha256>`（网关只校验头
 #    存在与形状）。`X-Dumate-Client-Type: web` 保持不变，实测可用。
 #
-#  ⑤.1 官方出网头与请求体（2026-12-10，本机客户端 `Gateway.log`）
+#  ⑤.1 官方出网头与请求体（2026-12-10 样本 1.0.101.613；版本段已跟到
+#       1.0.102.652，字段集合未变）
 #    `%APPDATA%\qianfan-desktop-app\log\desktop-main\Gateway.log` 的
 #    `To remote-llm: POST https://dumate-svc.baidu.com/gateway/apis/v1/
 #    chat/completions` 行记录了 dumate-main-server **真正发给网关**的请求：
-#      · User-Agent 末尾固定是 `DumateApp/1.0.101.613`（前缀是调用方，opencode
-#        走 `ai-sdk/...`，Go 侧走 `Go-http-client/1.1`）；
+#      · User-Agent 末尾固定是 `DumateApp/<版本>.<构建>`（样本
+#        `DumateApp/1.0.101.613`，本仓按安装版发 `DumateApp/1.0.102.652`；
+#        前缀是调用方，opencode 走 `ai-sdk/...`，Go 侧走
+#        `Go-http-client/1.1`）；
 #      · Baggage 带 `dumate.uid` / `dumate.request_id` / `dumate.session_id` /
 #        `user.id` / `dumate.device_id`（本机代理转发的那条全有，内部辅助调用
 #        只有 session_id）；
@@ -239,6 +245,12 @@
 #    BG-6.2-A / BG-6.2-S（limit 1050000 / 128000，input text+image）。
 #    `tmp1-model-text` 是 `model-text` 的临时重复项，不收进目录。
 #    内置 `catalog.json` 已按这次线上清单刷新（asOf=2026-12-10）。
+#    2026-12-14 复核（客户端 1.0.102.652）：仍是 58 条 / 34 个对话模型；只有
+#    `dm-auto-model/text.L1` 与 `kimi-k31` 的 `limit.output` 从 1048576 变成
+#    128000。`reasoning` 标记改按客户端 `thinking.mode`（`switchable` /
+#    `always` 算，`never` 不算）判定，因此新增 `deepseek-v4-pro` /
+#    `dm-auto-model/text.L2` / `minimax-m4` / `qwen38-flash` / `qwen4-max`
+#    五个；快照 `asOf=2026-12-14`。
 #
 #  ⑧ 桌面凭据文件
 #    `%APPDATA%\qianfan-desktop-app\auth.json` 的 `cookies` 与历史
@@ -261,7 +273,7 @@
 #   · 不做批量注册、验证码绕过、风控规避；仅限本人及亲属授权账号。
 #   · 不引入参考仓的 HTTP 服务与面板，也不把它的账号目录格式搬过来。
 #   · 桌面端模型清单三级降级：本仓 catalog.py 已有等价链路（桌面 opencode.json →
-#     进程缓存 → 包内 catalog.json），快照已跟到 2026-12-07 的 33 条；不重复造一层。
+#     进程缓存 → 包内 catalog.json），快照已跟到 2026-12-14 的 34 条；不重复造一层。
 #   · 积分钱包分池与实测倍率探针：前者是参考仓面板的数据面（本仓积分口径已
 #     独立）；后者要真机打两次付费请求解斜率，不适合随包跑。
 #   · 参考仓的 qoder / workbuddy 四通道运行时增强（缓存作用域 / 路由组 / 风控页 /

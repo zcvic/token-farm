@@ -205,10 +205,14 @@ token 锁，同一把锁不可重入会死锁。所有写接口由路由记审�
 - 对外模型 id 统一加 `dumate/` 前缀（如 `dumate/model-text`）。
 - 模型清单优先读本机客户端 `qianfan_desk_xdg/<account>/config/opencode/opencode.json`
   ，其次读缓存，最后回落到包内 `catalog.json` 快照。
-- 内置快照按 2026-12-10 线上 `/models` + 客户端目录刷新（`asOf=2026-12-10`）：
-  新增 `BG-5.6-S` / `BG-5.6-T` / `BG-6-A` / `BG-6-S` / `BG-6.1-S` / `BG-6.2-A` /
-  `BG-6.2-S`，下线已不存在的 `gpt-5-6-*` / `gpt-6-*`；临时条目
-  `tmp1-model-text` 与 `model-text` 重复，不收进目录。
+- 内置快照按 2026-12-14 客户端目录（1.0.102.652）刷新（`asOf=2026-12-14`）：
+  共 34 个对话模型；`dm-auto-model/text.L1` 与 `kimi-k31` 的 `limit.output`
+  由 1048576 收到 128000。临时条目 `tmp1-model-text` 与 `model-text` 重复，
+  不收进目录；已下线的 `gpt-5-6-*` / `gpt-6-*` 也不再保留。
+- `reasoning` 标记取客户端 `thinking.mode`（`switchable` / `always` 算会思考，
+  `never` 不算）：2026-12-14 新增 `deepseek-v4-pro` / `dm-auto-model/text.L2` /
+  `minimax-m4` / `qwen38-flash` / `qwen4-max` 五个。它只影响模型列表的
+  「支持推理」标记与筛选；真正的档位下发仍只走 `reasoning.py` 的白名单。
 - 上游只认 `max_tokens`：`max_completion_tokens` 会先收敛成单一 `max_tokens`
   （两值不等取较大者），再按模型实测上限钳制。
 - 对话请求头对齐桌面客户端：`X-Dumate-Prd-Source: personal` +
@@ -216,11 +220,12 @@ token 锁，同一把锁不可重入会死锁。所有写接口由路由记审�
   稳定的 `1|windows.<sha256>`）+ `X-Dumate-Account-Id`（`bceAccountId`，缺省
   `global`）。2026-12-10 实测 BG-* 缺设备号或来源头会回 400
   `required headers invalid: bad request`；旧模型带上无副作用。
-- **按官方出网日志逐项对齐**（`Gateway.log` 的 `To remote-llm` 行，2026-12-10）：
+- **按官方出网日志逐项对齐**（`Gateway.log` 的 `To remote-llm` 行；字段集合取自
+  2026-12-10 的 1.0.101.613 样本，版本段已跟到安装版 1.0.102.652）：
 
   | 出网字段 | token-farm 取值 |
   | --- | --- |
-  | `User-Agent` | `<ai-sdk 前缀> DumateApp/1.0.101.613`，见 `constants.CHAT_UA` |
+  | `User-Agent` | `<ai-sdk 前缀> DumateApp/1.0.102.652`，见 `constants.CHAT_UA` |
   | `Baggage` | `dumate.uid` / `dumate.request_id` / `dumate.session_id` / `user.id` / `dumate.device_id` |
   | `X-Dumate-Session-Title` | 首条用户消息的纯文本（≤60 字），见 `_session_title` |
   | `X-Dumate-Request-Id` | 每次新 UUID（`X-Bce-Request-Id` 同值） |

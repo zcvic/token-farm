@@ -103,10 +103,12 @@ CLIENT_TYPE = 'web'
 # 部分新模型（BG-*）走更严的频控。这三项对旧接口无副作用，统一补齐。
 #
 # `APP_VERSION` 是应用版本（`DuMate.exe` 的 FileVersion），`APP_BUILD` 是构建号：
-# 官方出网 UA 写成 `DumateApp/1.0.101.613`，两段都来自本机客户端的
-# `Gateway.log`（`To remote-llm` 行），不是推测值。
-APP_VERSION = '1.0.101'
-APP_BUILD = '613'
+# 官方出网 UA 写成 `DumateApp/1.0.102.652`。1.0.102 的两段取自安装包
+# `resources/app.asar` 里的 `package.json`（`version` / `buildVersion`），并有
+# `electron.log`（`Dumate starting, v1.0.102.652`）、`Main.log`
+# （`currentVersion="1.0.102.652"`）两处独立佐证，不是推测值。
+APP_VERSION = '1.0.102'
+APP_BUILD = '652'
 CLIENT_CHANNEL = 'default'
 # 对话网关的 User-Agent。官方桌面客户端转发到 `dumate-svc` 时整串是
 # `<调用方 UA> DumateApp/<版本>.<构建>`（opencode 走 ai-sdk，出网日志里就是
@@ -223,4 +225,4 @@ def _load_catalog() -> list[dict]:
 
 
 CATALOG = _load_catalog()
-CATALOG_AS_OF = '2026-12-10'
+CATALOG_AS_OF = '2026-12-14'

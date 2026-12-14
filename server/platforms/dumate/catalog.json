@@ -1,6 +1,6 @@
 {
-  "asOf": "2026-12-10",
-  "source": "installed opencode.json QianfanPersonalQuota.models (client 2026-12-10) + live gateway /models (58 entries, 34 chat)",
+  "asOf": "2026-12-14",
+  "source": "installed opencode.json QianfanPersonalQuota.models (client 1.0.102.652; 58 entries, 34 chat)",
   "models": [
     {
       "id": "deepseek-v4-flash-0731",
@@ -20,7 +20,7 @@
       "context": 1000000,
       "output": 384000,
       "tool_call": true,
-      "reasoning": false,
+      "reasoning": true,
       "attachment": false,
       "input": [
         "text"
@@ -95,7 +95,7 @@
       "id": "dm-auto-model/text.L1",
       "name": "dm-auto-model/text.L1",
       "context": 1048576,
-      "output": 1048576,
+      "output": 128000,
       "tool_call": true,
       "reasoning": true,
       "attachment": true,
@@ -111,7 +111,7 @@
       "context": 983000,
       "output": 128000,
       "tool_call": true,
-      "reasoning": false,
+      "reasoning": true,
       "attachment": true,
       "input": [
         "text",
@@ -316,7 +316,7 @@
       "id": "kimi-k31",
       "name": "kimi-k31",
       "context": 1048576,
-      "output": 1048576,
+      "output": 128000,
       "tool_call": true,
       "reasoning": true,
       "attachment": true,
@@ -332,7 +332,7 @@
       "context": 1000000,
       "output": 256000,
       "tool_call": true,
-      "reasoning": false,
+      "reasoning": true,
       "attachment": true,
       "input": [
         "text",
@@ -421,7 +421,7 @@
       "context": 983000,
       "output": 128000,
       "tool_call": true,
-      "reasoning": false,
+      "reasoning": true,
       "attachment": true,
       "input": [
         "text",
@@ -435,7 +435,7 @@
       "context": 983000,
       "output": 128000,
       "tool_call": true,
-      "reasoning": false,
+      "reasoning": true,
       "attachment": true,
       "input": [
         "text",
