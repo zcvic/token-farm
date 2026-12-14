@@ -44,6 +44,10 @@ const (
 	ErrWafBlock         // 403 + 非业务信封体（APISIX WAF 拦截页/空体）→ 账号软冷却 + 抖动退避（WAF 403 修复 P0-1）
 	ErrPromptTooLong    // 11115「prompt is too long」→ 请求级错误（上下文超限是请求的问题非账号的问题）：不罚号、不轮转，末端透传原文
 	ErrImageInvalid     // 图片请求格式/数据无效 → 请求级错误：不罚号、不轮转，末端透传原文
+	// ErrUnsupportedContent 11101「unsupported content type」（input_audio / video
+	// 等）→ 请求级错误：同 body 换任何账号都是同一个解析错误，不罚号、不轮转，
+	// 末端 400 透传原文（issue #530：此前按 ErrBadParams 轮完整池，最后 503）。
+	ErrUnsupportedContent
 	ErrClient           // 其他 4xx / 业务错误
 	ErrToolCallMismatch // 11148 工具调用/结果历史错配 → 请求级错误：不罚号、不轮转
 	// ErrEmptyMessage 11151「a message has empty content」→ 请求级错误：同 body 换
@@ -105,6 +109,8 @@ func (k ErrKind) String() string {
 		return "prompt_too_long"
 	case ErrImageInvalid:
 		return "image_invalid"
+	case ErrUnsupportedContent:
+		return "unsupported_content"
 	case ErrEmptyMessage:
 		return "empty_message"
 	case ErrToolCallMismatch:
@@ -249,6 +255,22 @@ var contentBlockedRule = errorRule{kind: ErrContentBlocked, mode: matchLower, pa
 var badParamsRule = errorRule{kind: ErrBadParams, mode: matchExact, patterns: []string{
 	"Unmarshal chat params failed",
 	`"code":11101`,
+}}
+
+// unsupportedContentRule 11101 的**内容类型**形态（issue #530）：
+// `Parse message failed: unsupported content type at index N: input_audio`。
+//
+// 它与 invalidImageRule 同属「请求内容决定」的 400：同一 body 换任何账号都会得到
+// 同一个解析错误。此前它落 ErrBadParams（不罚号但**仍轮转**），一条 AstrBot 语音消息
+// 会把整池轮一遍，最后对外 503 no_healthy_account，错误码与真实原因不符，还白耗
+// N 个账号的上游配额。这里单独分类，handler 首遇即 400 透传原文、不换号。
+//
+// 不带 code 限制：11101 是上游的通用解析错误码，但这段文案本身已经足够具体；
+// 只认原文里的 "unsupported content type"，其余 11101（畸形 JSON / Unmarshal
+// chat params failed）继续走 ErrBadParams 的旧语义。
+var unsupportedContentRule = errorRule{kind: ErrUnsupportedContent, mode: matchFold, patterns: []string{
+	"unsupported content type",
+	"unsupported_content_type",
 }}
 
 // badParamsMarkers11129 11129「invalid function call parameters」（displayMsg
@@ -917,6 +939,12 @@ func Classify(status int, body string) ErrKind {
 	if status == http.StatusBadRequest && (invalidImageRule.hit(body, lower) || codeMarker(lower, "11135")) {
 		return ErrImageInvalid
 	}
+	// 11101 的「不支持的内容类型」形态（issue #530）：input_audio / video 等 part
+	// 由请求内容决定，同 body 换账号结果不变。首遇 fail-fast，不再按 ErrBadParams
+	// 轮完整池后把 400 包装成 503。
+	if status == http.StatusBadRequest && unsupportedContentRule.hit(body, lower) {
+		return ErrUnsupportedContent
+	}
 	// 11148 is deterministic for this request body, so switching accounts cannot fix it.
 	if status == http.StatusBadRequest && isToolCallMismatch(lower) {
 		return ErrToolCallMismatch
@@ -1031,12 +1059,12 @@ type Client struct {
 	ClientName string
 
 	// ClientVersion WorkBuddy 客户端版本段（出站 UA 的 `WorkBuddy/<ver>` + B 段的
-	// X-IDE-Version）。空 = 内置默认，**按 realm 分档**：CN 5.11.3 / GL 5.11.7
+	// X-IDE-Version）。空 = 内置默认，**按 realm 分档**：CN 5.12.3 / GL 5.12.4
 	// （defaultClientVersionCN/Global）。config upstream.client_version 覆盖。
 	ClientVersion string
 
 	// CliVersion 出站 UA 中 `CLI/<ver>` 段版本。空 = 内置默认，按 realm 分档：
-	// CN 2.176.0 / GL 2.176.0（各分发包内置 @genie/agent-cli）。
+	// CN 2.181.0 / GL 2.181.0（各分发包内置 @genie/agent-cli）。
 	// config upstream.cli_version 覆盖。
 	CliVersion string
 

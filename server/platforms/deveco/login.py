@@ -1,0 +1,422 @@
+"""DevEco Code 网页登录：华为账号 OAuth + 本机回环回调。
+
+协议（2026-10 由社区实现与官方客户端抓包确认，见 `docs/reference/deveco-ref.txt`）：
+
+  1. 生成 16 字节随机 `secret`，在本机固定端口（10101 / 34567-34570）之一起
+     一个临时 HTTP 服务；
+  2. 打开授权页
+     `{base}/console/DevEcoIDE/apply?port=<port>&appid=1008&code=<secret>`；
+  3. 华为账号登录完成后，浏览器带 `tempToken` / `siteId` / `quit` 回调本机；
+  4. 用 `tempToken` 调 `temptoken/check` 换 `jwtToken`，再调 `jwToken/check`
+     拿 `accessToken` / `refreshToken` / `userId`；
+  5. 落到本平台账号目录，浏览器跳回华为的 `loginSuccess` / `loginFailed` 页。
+
+远程部署时浏览器回不到服务器上的 `127.0.0.1`：面板会停在错误页，但地址栏里的
+完整链接有效——把它粘回面板即可（`submit_callback`），走同一套校验与兑换。
+"""
+from __future__ import annotations
+
+import logging
+import secrets
+import threading
+import time
+import urllib.parse
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+from ..base import PlatformError
+from . import client, constants as C
+
+logger = logging.getLogger('workbuddy.platforms.deveco')
+
+LOGIN_TTL = 15 * 60
+_KEEP_DONE = 600
+_MAX_PENDING = 4                 # 官方只有 5 个回调端口，留一个给手动重试
+_MAX_CALLBACK_LEN = 16 * 1024
+_LOOPBACK_HOSTS = {'127.0.0.1', 'localhost', '::1'}
+_SUCCESS_PAGE = f'{C.BASE_URL}/console/DevEcoCode/loginSuccess'
+_FAILURE_PAGE = f'{C.BASE_URL}/console/DevEcoCode/loginFailed'
+
+_sessions: dict[str, dict[str, Any]] = {}
+_lock = threading.Lock()
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _prune(now: float) -> None:
+    for key, sess in list(_sessions.items()):
+        if now - float(sess.get('updated') or sess.get('created') or now) \
+                > _KEEP_DONE:
+            _sessions.pop(key, None)
+
+
+def _close_server(session: dict[str, Any]) -> None:
+    server = session.get('server')
+    if server is None:
+        return
+    session['server'] = None
+    try:
+        server.shutdown()
+        server.server_close()
+    except Exception:  # noqa: BLE001 —— 关闭失败不该影响登录结果
+        logger.debug('deveco login server close failed', exc_info=True)
+
+
+def _expire(login_id: str) -> None:
+    with _lock:
+        session = _sessions.get(login_id)
+        if not session or session.get('state') != 'pending':
+            return
+        session['state'] = 'expired'
+        session['updated'] = _now()
+    _close_server(session)
+
+
+# ── 回调解析 ────────────────────────────────────────────────
+def _query_params(query: str) -> dict[str, str]:
+    return {key: (values[0] if values else '')
+            for key, values in urllib.parse.parse_qs(
+                query, keep_blank_values=True).items()}
+
+
+def parse_callback_url(text: str) -> dict[str, str]:
+    """从用户粘贴的地址里取出回调参数（只做形状校验）。"""
+    raw = str(text or '').strip()
+    if not raw:
+        raise PlatformError('请粘贴浏览器地址栏里的完整回调地址', status=400,
+                            code='callback_required')
+    if len(raw) > _MAX_CALLBACK_LEN:
+        raise PlatformError('回调地址过长', status=400, code='callback_too_long')
+
+    if '://' in raw:
+        parts = urllib.parse.urlsplit(raw)
+        host = str(parts.hostname or '').strip().lower()
+        if host and host not in _LOOPBACK_HOSTS:
+            raise PlatformError(
+                '回调地址应来自 127.0.0.1（浏览器地址栏里的链接）',
+                status=400, code='callback_host_invalid')
+        query = parts.query or parts.fragment
+    elif '?' in raw:
+        before, _, query = raw.partition('?')
+        authority = before.split('/', 1)[0]
+        host = (authority.rsplit(':', 1)[0].strip('[]').lower()
+                if ':' in authority else authority.strip('[]').lower())
+        if host and host not in _LOOPBACK_HOSTS:
+            raise PlatformError(
+                '回调地址应来自 127.0.0.1（浏览器地址栏里的链接）',
+                status=400, code='callback_host_invalid')
+    elif '=' in raw:
+        query = raw.lstrip('?')
+    else:
+        raise PlatformError('无法识别回调地址，请复制浏览器地址栏里的完整链接',
+                            status=400, code='callback_invalid')
+
+    params = _query_params(query)
+    if not params:
+        raise PlatformError('回调地址里没有参数，请复制包含 code 的完整链接',
+                            status=400, code='callback_invalid')
+    return params
+
+
+# ── 回调处理 ────────────────────────────────────────────────
+def _finish(session: dict[str, Any]) -> dict:
+    """回调参数 → 账号：tempToken 换 jwt，再校验 jwt 并导入。"""
+    params = session.get('callback') or {}
+    if not isinstance(params, dict):
+        raise PlatformError('登录回调参数异常', status=400,
+                            code='callback_invalid')
+    quit_value = str(params.get('quit') or '').strip().lower()
+    if quit_value in ('true', '1', 'access_denied'):
+        raise PlatformError('用户在浏览器中取消了授权', status=400,
+                            code='login_cancelled')
+    site_id = str(params.get('siteId') or params.get('site_id') or '').strip()
+    if site_id and site_id != '1':
+        raise PlatformError(f'不支持的 region（siteId={site_id}），目前只支持'
+                            '中国区', status=400, code='login_region')
+    temp_token = str(params.get('tempToken') or params.get('temp_token')
+                     or '').split('&', 1)[0].strip()
+    if not temp_token:
+        raise PlatformError('回调缺少 tempToken，请重新发起登录', status=400,
+                            code='login_no_credential')
+
+    jwt = client.exchange_temp_token(temp_token)
+    info = client.check_jwt_sync(jwt)
+    if not isinstance(info, dict):
+        raise PlatformError('登录响应缺少 userInfo', status=502,
+                            code='bad_upstream')
+    access = str(info.get('accessToken') or '').strip()
+    payload: dict[str, Any] = {
+        'jwtToken': jwt,
+        'accessToken': access,
+        'refreshToken': str(info.get('refreshToken') or '').strip(),
+        'userId': str(info.get('userId') or '').strip(),
+        'userName': str(info.get('name') or info.get('userName') or '').strip(),
+        'source': 'web',
+        'loginState': '正常',
+    }
+    from .. import registry  # noqa: PLC0415 —— 避免 adapter ↔ login 循环导入
+    adapter = registry.get('deveco')
+    if adapter is None:
+        raise PlatformError('DevEco 平台未注册', status=500,
+                            code='platform_missing')
+    return adapter.import_account(payload)
+
+
+_PAGE = ('<!doctype html><meta charset="utf-8"><title>{title}</title>'
+         '<body style="font-family:system-ui,sans-serif;padding:48px;line-height:1.6">'
+         '<h2>{title}</h2><p>{message}</p></body>')
+
+
+def _page(title: str, message: str) -> bytes:
+    return _PAGE.format(title=title, message=message).encode('utf-8')
+
+
+def _handler_factory(login_id: str):
+    class Handler(BaseHTTPRequestHandler):
+        def _respond(self, status: int, title: str, message: str) -> None:
+            body = _page(title, message)
+            self.send_response(status)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Pragma', 'no-cache')
+            self.send_header('Referrer-Policy', 'no-referrer')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _origin_allowed(self) -> bool:
+            address = getattr(self.server, 'server_address', ('127.0.0.1', 0))
+            port = int(address[1])
+            host = str(self.headers.get('Host') or '').strip().lower()
+            return host in {f'127.0.0.1:{port}', f'localhost:{port}',
+                            f'[::1]:{port}'}
+
+        def _collect(self, query: str) -> dict[str, str]:
+            params = _query_params(query)
+            if self.command in ('POST', 'PUT', 'PATCH'):
+                length = int(self.headers.get('Content-Length') or 0)
+                raw = self.rfile.read(min(length, 64 * 1024)).decode(
+                    'utf-8', errors='replace')
+                for key, value in _query_params(raw).items():
+                    params.setdefault(key, value)
+            return params
+
+        def _handle(self, params: dict[str, str]) -> None:
+            with _lock:
+                session = _sessions.get(login_id)
+                if session is None or session.get('state') != 'pending':
+                    self._respond(409, '登录会话已失效',
+                                  '请回到面板重新发起登录。')
+                    return
+                expected = str(session.get('secret') or '')
+            code = str(params.get('code') or '').strip()
+            if not expected or code != expected:
+                self._respond(400, '等待授权',
+                              'code 不匹配，仍在等待本次登录的回调。')
+                return
+            with _lock:
+                session = _sessions.get(login_id)
+                if session is None or session.get('state') != 'pending':
+                    self._respond(409, '登录会话已失效',
+                                  '请回到面板重新发起登录。')
+                    return
+                session['callback'] = params
+                session['updated'] = _now()
+            quit_value = str(params.get('quit') or '').strip().lower()
+            location = (_FAILURE_PAGE if quit_value in ('true', '1',
+                                                        'access_denied')
+                        or not str(params.get('tempToken') or '')
+                        or str(params.get('siteId') or '1') != '1'
+                        else _SUCCESS_PAGE)
+            self.send_response(302)
+            self.send_header('Location', location)
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+
+        def do_GET(self) -> None:  # noqa: N802
+            if not self._origin_allowed():
+                self._respond(403, '拒绝访问', '该地址只接受本机授权回调。')
+                return
+            parts = urllib.parse.urlsplit(self.path)
+            self._handle(self._collect(parts.query))
+
+        def do_POST(self) -> None:  # noqa: N802
+            if not self._origin_allowed():
+                self._respond(403, '拒绝访问', '该地址只接受本机授权回调。')
+                return
+            self._handle(self._collect(''))
+
+        def do_PUT(self) -> None:  # noqa: N802
+            self.do_POST()
+
+        def log_message(self, *args: object) -> None:  # noqa: D102
+            pass
+
+    return Handler
+
+
+def _bind_server(login_id: str) -> tuple[ThreadingHTTPServer, int]:
+    handler = _handler_factory(login_id)
+    ports = (*C.CALLBACK_PORTS, 0)
+    last: OSError | None = None
+    for port in ports:
+        try:
+            server = ThreadingHTTPServer(('127.0.0.1', int(port)), handler)
+        except OSError as exc:
+            last = exc
+            continue
+        server.daemon_threads = True
+        return server, int(server.server_address[1])
+    raise PlatformError(f'本机回调端口均不可用：{last}', status=503,
+                        code='login_port_unavailable')
+
+
+# ── 对外接口 ────────────────────────────────────────────────
+def start(realm: str | None = None) -> dict[str, Any]:
+    """发起一次网页登录，返回 `{login_id, url, expires_in}`。"""
+    login_id = uuid.uuid4().hex
+    secret = secrets.token_hex(16)
+    server, port = _bind_server(login_id)
+    url = client.login_url(port, secret)
+
+    now = _now()
+    with _lock:
+        _prune(now)
+        pending = sum(1 for item in _sessions.values()
+                      if str(item.get('state') or '')
+                      in ('pending', 'exchanging'))
+        reject = pending >= _MAX_PENDING
+        if not reject:
+            _sessions[login_id] = {
+                'id': login_id,
+                'secret': secret,
+                'port': port,
+                'state': 'pending',
+                'error': '',
+                'account': None,
+                'callback': None,
+                'server': server,
+                'created': now,
+                'updated': now,
+            }
+    if reject:
+        try:
+            server.server_close()
+        except Exception:  # noqa: BLE001
+            logger.debug('deveco login server close failed', exc_info=True)
+        raise PlatformError('同时进行的登录会话过多，请稍后重试',
+                            status=429, code='too_many_sessions')
+
+    threading.Thread(target=server.serve_forever,
+                     name='deveco-login-server', daemon=True).start()
+    timer = threading.Timer(LOGIN_TTL, _expire, args=(login_id,))
+    timer.daemon = True
+    timer.start()
+    return {'login_id': login_id, 'status': 'pending', 'url': url,
+            'expires_in': LOGIN_TTL, 'realm': 'cn'}
+
+
+def poll(login_id: str) -> dict[str, Any]:
+    """查询登录状态；收到回调后在这里完成兑换。"""
+    key = str(login_id or '')
+    with _lock:
+        session = _sessions.get(key)
+        if not session:
+            raise PlatformError('登录会话不存在或已过期', status=404,
+                                code='login_not_found')
+        snapshot = dict(session)
+        state = str(session.get('state') or 'pending')
+
+    if state == 'pending' and snapshot.get('callback'):
+        with _lock:
+            current = _sessions.get(key)
+            if current is not None and current.get('state') == 'pending':
+                current['state'] = 'exchanging'
+                current['updated'] = _now()
+        try:
+            account = _finish(snapshot)
+        except PlatformError as exc:
+            with _lock:
+                current = _sessions.get(key)
+                if current is not None:
+                    current['state'] = 'error'
+                    current['error'] = exc.message
+                    current['updated'] = _now()
+            _close_server(snapshot)
+            state = 'error'
+        except Exception as exc:  # noqa: BLE001 —— 登录线程不能把异常抛给调用方
+            with _lock:
+                current = _sessions.get(key)
+                if current is not None:
+                    current['state'] = 'error'
+                    current['error'] = f'登录失败：{exc}'
+                    current['updated'] = _now()
+            _close_server(snapshot)
+            state = 'error'
+        else:
+            with _lock:
+                current = _sessions.get(key)
+                if current is not None:
+                    current['state'] = 'success'
+                    current['account'] = account
+                    current['error'] = ''
+                    current['updated'] = _now()
+            _close_server(snapshot)
+            state = 'success'
+
+    with _lock:
+        session = _sessions.get(key)
+        if not session:
+            raise PlatformError('登录会话不存在或已过期', status=404,
+                                code='login_not_found')
+        if str(session.get('state') or '') == 'pending' \
+                and _now() - float(session.get('created') or 0) > LOGIN_TTL:
+            session['state'] = 'expired'
+            session['updated'] = _now()
+        return {
+            'login_id': key,
+            'status': str(session.get('state') or 'pending'),
+            'realm': 'cn',
+            'account': session.get('account'),
+            'message': str(session.get('error') or ''),
+        }
+
+
+def submit_callback(login_id: str, callback: str) -> dict[str, Any]:
+    """远程部署的兜底：接收用户粘贴的回调地址并完成兑换。"""
+    key = str(login_id or '')
+    params = parse_callback_url(callback)
+    with _lock:
+        session = _sessions.get(key)
+        if not session:
+            raise PlatformError('登录会话不存在或已过期', status=404,
+                                code='login_not_found')
+        if str(session.get('state') or '') != 'pending':
+            raise PlatformError('登录会话已结束，请重新发起登录', status=409,
+                                code='login_finished')
+        expected = str(session.get('secret') or '')
+    code = str(params.get('code') or '').strip()
+    if not expected or code != expected:
+        raise PlatformError('回调里的 code 与本次登录不匹配', status=400,
+                            code='callback_invalid')
+    with _lock:
+        session = _sessions.get(key)
+        if session is None or str(session.get('state') or '') != 'pending':
+            raise PlatformError('登录会话已结束，请重新发起登录', status=409,
+                                code='login_finished')
+        session['callback'] = params
+        session['updated'] = _now()
+    return poll(key)
+
+
+def cancel(login_id: str) -> bool:
+    with _lock:
+        session = _sessions.pop(str(login_id or ''), None)
+    if session is None:
+        return False
+    _close_server(session)
+    return True

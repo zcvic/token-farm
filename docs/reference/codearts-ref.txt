@@ -326,6 +326,14 @@
 #   · client_version = 26.11.300、clientType = "IDE"、
 #     inferhubBaseUrl = {SNAP_HOST}/api/v2/。
 
+# 出站工具 schema
+#   · `tools` / `functions` 的 pattern 清洗走共用 `server/platforms/toolschema.py`
+#     （协议事实与边界见 raccoon-ref.txt 的 `94c9e68b93`）：NUL 码位 / RE2 编不过
+#     （超大重复、深嵌套、lookaround、反向引用等）的 pattern 只删该键，不动兄弟
+#     字段，也不改 `properties` / `$defs` 下的属性名。上游会把一条坏 pattern 判成
+#     整个 tools 数组 11133/11129，属请求级失败，所以放在 `build_chat_body` 出站前。
+#     回归：`server/tests/test_tool_schema.py`。
+
 # 刻意不做
 #   · 不跟参考实现的 Go 运行时 / 账号池 / 轮询 / 冷却 / 前缀改写，那些由 token-farm
 #     自己负责。

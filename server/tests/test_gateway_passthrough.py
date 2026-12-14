@@ -188,6 +188,9 @@ class GatewayPassthroughTest(unittest.TestCase):
         #   · platforms/coze/client.py：Coze 没有原生 function calling，请求侧
         #     把 `tools` 清单压成一段文本提示词（与 runable/chat.py 同性质），
         #     上游只回单条文本；本文件只构造上行 content，不碰网关转发热路径。
+        #   · platforms/deveco/client.py：上游原生支持工具调用，`tool_calls` /
+        #     `tool_call_id` 只是消息字段白名单里的原样透传；本文件不解析、不
+        #     重写任何工具帧，转发仍是逐字节透传（思维链拆分只动 content）。
         allow = {'routers/anthropic.py', 'routers/responses.py', 'services/tencent.py',
                  'platforms/trae/chat.py', 'platforms/trae/client.py',
                  'tools/text_tools.py',
@@ -197,7 +200,7 @@ class GatewayPassthroughTest(unittest.TestCase):
                  'platforms/raccoon/client.py', 'platforms/codearts/client.py',
                  'platforms/accio/chat.py', 'platforms/accio/protocol.py',
                  'platforms/runable/chat.py', 'platforms/astudio/client.py',
-                 'platforms/coze/client.py'}
+                 'platforms/coze/client.py', 'platforms/deveco/client.py'}
         root = Path(__file__).resolve().parents[2] / 'server'
         # Qoder 的内置网关是**第三方源码副本**（vendor 自 qoder2api-hub），它的
         # `tool_calls` 处理属于 Qoder 私有协议 ↔ OpenAI 的翻译层，与 trae/chat.py

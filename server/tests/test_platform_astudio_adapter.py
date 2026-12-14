@@ -1182,5 +1182,59 @@ class AStudioAdapterTest(unittest.TestCase):
                          ('astudio', 'spark-x2.6', None))
 
 
+class AStudioReplySaidTest(unittest.TestCase):
+    """失败回复要带出应答自己的话，并遮住会话凭据（plugins#2342 / #2423）。"""
+
+    _SESSION = {'token': 'web-token-123456', 'ssoSessionId': 'sso-123456789',
+                'accountId': 'acc-123456789'}
+
+    def _run(self, handler):
+        import httpx
+
+        def factory(timeout, **kwargs):
+            return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+        with mock.patch.object(config, 'http_client', new=factory):
+            return asyncio.run(client._studio_json(
+                C.POINTS_BALANCE_PATH, self._SESSION))
+
+    def test_message_field_is_used_when_desc_missing(self) -> None:
+        import httpx
+
+        def handler(request):
+            return httpx.Response(200, json={'flag': False, 'code': 1,
+                                             'message': '每日登录失败'})
+
+        with self.assertRaises(PlatformError) as caught:
+            self._run(handler)
+        self.assertIn('每日登录失败', caught.exception.message)
+
+    def test_non_json_error_page_says_its_first_words(self) -> None:
+        import httpx
+
+        def handler(request):
+            return httpx.Response(502, text='<html><title>502 Bad Gateway'
+                                            '</title><body>nginx</body></html>')
+
+        with self.assertRaises(PlatformError) as caught:
+            self._run(handler)
+        self.assertIn('502 Bad Gateway', caught.exception.message)
+        self.assertNotIn('<', caught.exception.message)
+
+    def test_session_secret_is_masked(self) -> None:
+        import httpx
+
+        def handler(request):
+            return httpx.Response(200, json={
+                'flag': False, 'code': 2,
+                'message': 'bad sso=' + self._SESSION['ssoSessionId']})
+
+        with self.assertRaises(PlatformError) as caught:
+            self._run(handler)
+        self.assertNotIn(self._SESSION['ssoSessionId'],
+                         caught.exception.message)
+        self.assertIn('***', caught.exception.message)
+
+
 if __name__ == '__main__':
     unittest.main()

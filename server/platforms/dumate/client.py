@@ -325,8 +325,21 @@ async def _web_json(method: str, path: str, cookie: str, *,
                 f'{path} 返回非 JSON（HTTP {response.status_code}）',
                 status=502, code='bad_upstream',
                 payload=text[:300]) from exc
-        if index < len(bases) - 1 and _bare_forbidden(payload, response.status_code):
+        # GET 200 空 body 不能当成功（issue #26）：2026-12-11 起
+        # www.dumate.cn 的 quota_overview 回 content-length:0，同 cookie 换
+        # dumate.baidu.com 有完整 JSON。判成功会让下游把「查不到」显示成余额 0。
+        # 只对 GET 生效：POST 有副作用（签到/抽奖/任务），空 body 保持原语义、
+        # 不换域重放；204 属合法无内容，也不在此列。
+        empty_get = (method == 'GET' and response.status_code == 200
+                     and not text.strip())
+        if index < len(bases) - 1 and (
+                _bare_forbidden(payload, response.status_code) or empty_get):
             continue
+        if empty_get:
+            raise PlatformError(
+                f'{path} 上游返回空响应（HTTP {response.status_code}）',
+                status=502, code='empty_upstream_response',
+                payload=text[:300])
         _raise_web(payload, response.status_code, path)
         return payload if isinstance(payload, dict) else {}
     return {}

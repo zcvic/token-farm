@@ -13,12 +13,80 @@ BAILU / MoBook / Meoo / Tabbit / AStudio 的对话端点形状基本一致（`PO
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 import httpx
 
 from .. import config
 from .base import PlatformError
+
+
+# 上游错误体经常被原样拼进账号卡片 / magpie 日志，可能把请求自己的令牌回显出来。
+# 这里统一遮住令牌形状的串（JWT、Bearer、token=…、sk-…），只保留诊断字段
+# （plugins#2342 / #2423）。显式传入的 secrets 由 `mask_secrets` 逐值替换。
+_SECRET_RE = re.compile(
+    r'(eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9._-]{10,}[A-Za-z0-9._-]*'
+    r'|Bearer\s+[A-Za-z0-9._~+/-]{12,}'
+    r'|(?:uaa[-_]?token|refresh[-_]?token|access[-_]?token|id[-_]?token)'
+    r'\s*[=:]\s*[A-Za-z0-9._~+/-]{12,}'
+    r'|sk-[A-Za-z0-9-]{8,})',
+    re.IGNORECASE,
+)
+
+_HTML_SCRIPT_RE = re.compile(r'<(script|style)[^>]*>.*?</\1>', re.IGNORECASE | re.DOTALL)
+_HTML_TAG_RE = re.compile(r'<[^>]*>')
+
+
+def mask_secrets(text: object, *secrets: object) -> str:
+    """遮住应答里的凭据：显式 secrets（整串 / Cookie 每个值）+ 令牌形状串。"""
+    out = str(text or '')
+    for secret in secrets:
+        for part in str(secret or '').split(';'):
+            value = part.split('=', 1)[1].strip() if '=' in part else part.strip()
+            if len(value) >= 8:
+                out = out.replace(value, '***')
+    return _SECRET_RE.sub('***', out)
+
+
+def body_said(text: object, *, secrets: tuple[object, ...] = (),
+              max_len: int = 200) -> str:
+    """失败应答正文的一句话：HTML 去标签、空白折叠、遮凭据、按字数封顶。
+
+    空 body 返回空串——调用方据此保留原来的固定文案。非 JSON 的错误页（nginx /
+    Cloudflare）以前会整段 HTML 塞进错误消息，现在只留前几句话。
+    """
+    raw = str(text or '').strip()
+    if not raw:
+        return ''
+    # 错误信封优先取它自己的 message / msg / desc；没有才退回正文开头。
+    if raw[:1] in '{[':
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            parsed = None
+        said = error_text(parsed, '') if parsed is not None else ''
+        if said:
+            raw = said
+    head = raw[:16384]
+    if head.lstrip().startswith('<'):
+        head = _HTML_SCRIPT_RE.sub(' ', head)
+        head = _HTML_TAG_RE.sub(' ', head)
+    said = re.sub(r'\s+', ' ', mask_secrets(head, *secrets)).strip()
+    if len(said) > max_len:
+        said = said[:max_len].rstrip() + '…'
+    return said
+
+
+def field_said(value: object, *, secrets: tuple[object, ...] = (),
+               max_len: int = 200) -> str:
+    """JSON 信封里的一句 message/msg/desc：折叠空白、遮凭据、封顶。"""
+    if not isinstance(value, str):
+        return ''
+    said = re.sub(r'\s+', ' ', mask_secrets(value, *secrets)).strip()
+    if len(said) > max_len:
+        said = said[:max_len].rstrip() + '…'
+    return said
 
 
 def selected_proxy(proxy: str | None) -> str:
@@ -73,16 +141,22 @@ def retry_after(response: httpx.Response) -> int | None:
 
 
 def response_error(response: httpx.Response, text: str,
-                   payload: object = None) -> PlatformError:
+                   payload: object = None, *,
+                   secrets: tuple[object, ...] = ()) -> PlatformError:
     """HTTP 状态 → `PlatformError`。
 
     401 / 403 = 凭据失效（换号不冷却）；
     402 = 额度 / 余额不足；
     429 = 限流（带 `retry_after`）；
     5xx = 上游故障。
+
+    `secrets` 是请求自己带的凭据（token / Cookie / API Key）：上游错误页若回显，
+    错误消息里会遮掉（plugins#2342 / #2423）。正文里的 HTML 也会被去掉。
     """
-    message = error_text(payload, (text or '')[:200]
-                         or f'上游 HTTP {response.status_code}')
+    fallback = body_said(text, secrets=secrets) \
+        or f'上游 HTTP {response.status_code}'
+    message = error_text(payload, fallback)
+    message = body_said(message, secrets=secrets) or fallback
     status = response.status_code
     if status in (401, 403):
         return PlatformError(message, status=401, code='login_expired',

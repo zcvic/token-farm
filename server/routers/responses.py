@@ -174,6 +174,11 @@ class _ToolBridge:
                     or {'type': 'object', 'properties': {}},
                 },
             }
+            # Responses / Chat 的 function tool 都支持 strict；上游是否强制执行
+            # 取决于它自己的实现，但网关不该把这个请求字段静默丢掉。
+            strict = _tool_inner(tool).get('strict')
+            if isinstance(strict, bool):
+                spec['function']['strict'] = strict
             if restored_kind == 'custom':
                 self.custom_names.add(chat_name)
                 spec['function']['description'] += (
@@ -1274,6 +1279,23 @@ def _usage_object(usage: dict) -> dict:
     }
 
 
+_RESPONSE_ECHO_FIELDS = (
+    'instructions', 'max_output_tokens', 'temperature', 'top_p',
+    'tools', 'tool_choice', 'metadata', 'user', 'reasoning', 'text',
+)
+
+
+def _response_echo(request: dict | None) -> dict:
+    """把客户端请求里官方 Response 物件会回显的字段带回响应。
+
+    只回显**我们真的收到并理解**的字段；`store` / `previous_response_id`
+    这类本层没有状态语义的字段不在此列，避免让客户端误以为可以凭 ID 接续。
+    """
+    if not isinstance(request, dict):
+        return {}
+    return {key: request[key] for key in _RESPONSE_ECHO_FIELDS if key in request}
+
+
 def _message_phase(finish: str | None, has_tools: bool) -> str:
     # Chat has no native assistant phase. Tool preambles belong to the working
     # timeline; only a complete, tool-free answer closes the assistant turn.
@@ -1407,6 +1429,7 @@ def to_responses_object(
     custom_tool_names: set[str] | None = None,
     bridge: _ToolBridge | None = None,
     parallel_tool_calls: bool | None = None,
+    request: dict | None = None,
 ) -> dict:
     """Chat Completions 非流式响应 → Responses 响应体。"""
     custom_tool_names = custom_tool_names or set()
@@ -1468,9 +1491,15 @@ def to_responses_object(
             _normalize_tool_arguments(fn.get('arguments')),
             namespace,
         ))
-    status, incomplete = ('completed', None) if finish != 'length' else (
-        'incomplete', {'reason': 'max_output_tokens'})
-    return {
+    if finish == 'length':
+        status, incomplete = 'incomplete', {'reason': 'max_output_tokens'}
+    elif finish == 'content_filter':
+        # OpenAI Responses 把安全拦截表达成 incomplete/content_filter，
+        # 不能当成正常 completed —— 否则客户端会把空回答当成成功。
+        status, incomplete = 'incomplete', {'reason': 'content_filter'}
+    else:
+        status, incomplete = 'completed', None
+    result = {
         'id': resp_id,
         'object': 'response',
         'created_at': int(time.time()),
@@ -1485,6 +1514,8 @@ def to_responses_object(
         'incomplete_details': incomplete,
         'usage': _usage_object(data.get('usage') or {}),
     }
+    result.update(_response_echo(request))
+    return result
 
 
 # ── 流式：Chat Completions SSE → Responses 事件流 ──────────────
@@ -1508,10 +1539,12 @@ class _StreamTranslator:
         custom_tool_names: set[str] | None = None,
         bridge: _ToolBridge | None = None,
         defer_finish: bool = False,
+        request: dict | None = None,
     ) -> None:
         self.model = model
         self.resp_id = resp_id
         self.created_at = int(time.time())
+        self.request = request or {}
         self.started = False
         self.finished = False
         self.next_index = 0
@@ -1551,17 +1584,27 @@ class _StreamTranslator:
 
     def _created(self) -> list[bytes]:
         self.started = True
-        return [_event('response.created', {
-            'type': 'response.created',
-            'response': {
-                'id': self.resp_id,
-                'object': 'response',
-                'created_at': self.created_at,
-                'status': 'in_progress',
-                'model': self.model,
-                'output': [],
-            },
-        })]
+        response = {
+            'id': self.resp_id,
+            'object': 'response',
+            'created_at': self.created_at,
+            'status': 'in_progress',
+            'model': self.model,
+            'output': [],
+        }
+        response.update(_response_echo(self.request))
+        # 官方流在 created 之后会再发一条 in_progress，部分 SDK 会等它；
+        # 补上不改变任何内容语义，只是让事件序列更接近官方。
+        return [
+            _event('response.created', {
+                'type': 'response.created',
+                'response': response,
+            }),
+            _event('response.in_progress', {
+                'type': 'response.in_progress',
+                'response': response,
+            }),
+        ]
 
     def _open_reason(self) -> list[bytes]:
         self.reason_buf = ''
@@ -1927,6 +1970,7 @@ class _StreamTranslator:
                         'message': str(exc),
                     },
                     'usage': _usage_object(self.usage),
+                    **_response_echo(self.request),
                 },
             }))
             return out
@@ -1934,23 +1978,28 @@ class _StreamTranslator:
         if finish_reason == 'length':
             status, event_name = 'incomplete', 'response.incomplete'
             incomplete_details: dict | None = {'reason': 'max_output_tokens'}
+        elif finish_reason == 'content_filter':
+            status, event_name = 'incomplete', 'response.incomplete'
+            incomplete_details = {'reason': 'content_filter'}
         else:
             status, event_name = 'completed', 'response.completed'
             incomplete_details = None
 
+        response = {
+            'id': self.resp_id,
+            'object': 'response',
+            'created_at': self.created_at,
+            'status': status,
+            'model': self.model,
+            'output': self.items,
+            'incomplete_details': incomplete_details,
+            'error': None,
+            'usage': _usage_object(self.usage),
+        }
+        response.update(_response_echo(self.request))
         out.append(_event(event_name, {
             'type': event_name,
-            'response': {
-                'id': self.resp_id,
-                'object': 'response',
-                'created_at': self.created_at,
-                'status': status,
-                'model': self.model,
-                'output': self.items,
-                'incomplete_details': incomplete_details,
-                'error': None,
-                'usage': _usage_object(self.usage),
-            },
+            'response': response,
         }))
         return out
 
@@ -1963,7 +2012,8 @@ MAX_SSE_BUFFER = 1 << 20
 async def _stream_events(*, chunks, model: str, resp_id: str,
                          custom_tool_names: set[str], bridge, started: float,
                          state: dict,
-                         request: Request | None = None) -> AsyncIterator[bytes]:
+                         request: Request | None = None,
+                         body: dict | None = None) -> AsyncIterator[bytes]:
     """把上游 OpenAI SSE 字节流翻译成 Responses 事件流。
 
     `state` 由调用方在结束后读取：`usage` / `error` / `first_token`。抽成独立
@@ -1974,7 +2024,7 @@ async def _stream_events(*, chunks, model: str, resp_id: str,
     pending = ''
     translator = _StreamTranslator(
         model, resp_id, custom_tool_names=custom_tool_names, bridge=bridge,
-        defer_finish=True)
+        defer_finish=True, request=body)
     error_text: str | None = None
     first_token_ms: int | None = None
     # 首帧延迟：第一个**带负载的 `data:` 帧**到达时刻（不区分 role/推理/正文，
@@ -2139,7 +2189,7 @@ async def _platform_response(*, body: dict, stream: bool, key: dict, ip: str,
         try:
             return JSONResponse(to_responses_object(
                 data, model, resp_id, custom_tool_names, bridge,
-                body.get('parallel_tool_calls')))
+                body.get('parallel_tool_calls'), request=body))
         except (CustomToolArgumentsError, ToolSearchArgumentsError) as exc:
             return _failed(
                 str(exc), 502, 'api_error',
@@ -2158,7 +2208,7 @@ async def _platform_response(*, body: dict, stream: bool, key: dict, ip: str,
         events = _stream_events(
             chunks=call.stream, model=model, resp_id=resp_id,
             custom_tool_names=custom_tool_names, bridge=bridge,
-            started=started, state=state, request=request)
+            started=started, state=state, request=request, body=body)
         try:
             # 适配器的 dict chunk 已被 `platformcall` 编码成 SSE 字节，WorkBuddy
             # 的原始字节流原样返回——两条来源在这里汇成同一个解析器。
@@ -2301,7 +2351,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 # stream 就会还原**——同一个请求换个标志就得到两套工具名，
                 # 客户端按名字回传下一轮时会匹配不上。
                 to_responses_object(data, model, resp_id, custom_tool_names, bridge,
-                                    body.get('parallel_tool_calls'))
+                                    body.get('parallel_tool_calls'), request=body)
             )
         except (CustomToolArgumentsError, ToolSearchArgumentsError) as exc:
             return _failed(
@@ -2358,7 +2408,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
         events = _stream_events(
             chunks=resp.aiter_bytes(), model=model, resp_id=resp_id,
             custom_tool_names=custom_tool_names, bridge=bridge,
-            started=started, state=state, request=request)
+            started=started, state=state, request=request, body=body)
         try:
             async for event in events:
                 yield event

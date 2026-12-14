@@ -529,6 +529,18 @@ class ChatRotationStopTest(_Base):
         self.assertFalse(store.is_cooling(account),
                          '额度用尽是暂时的，账号本身没坏，不该冻结')
 
+    def test_endpoint_rate_limit_stops_rotation_without_cooling(self) -> None:
+        """4011 是整条通路限流：换号 / 换模型都无效，也不能罚号。"""
+        err, tried = self._chat(PlatformError(
+            'Trae 端点级限流（4011），请稍后重试',
+            status=503, code='endpoint_rate_limited'))
+        self.assertEqual(err.status, 503)
+        self.assertEqual(err.code, 'endpoint_rate_limited')
+        self.assertEqual(len(tried), 1, f'端点级限流不该换号，实际打了 {tried}')
+        account = store.read_account(tried[0])
+        self.assertFalse(store.is_cooling(account),
+                         '端点级限流不是账号问题，不该冻结账号')
+
     def test_credential_error_still_rotates(self) -> None:
         """对照组：401 才该换号——把「停止轮转」限制在风控 / 额度两类。"""
         err, tried = self._chat(PlatformError(

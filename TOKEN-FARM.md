@@ -6,8 +6,9 @@
 **豆包（Doubao）**、**WPS 灵犀（Lingxi）**、**商汤小浣熊（Raccoon）**、
 **华为云 CodeArts 码道（CodeArts Agent）**、**AutoClaw（智谱 / Z.ai）**、
 **Accio（阿里国际站 AI 电商工作台）**、**Runable**、**白鹿（BAILU）**、
-**墨宝（MoBook）**、**Tabbit**、**讯飞星辰（AStudio）**、**秒悟（Meoo）** 与
-**Coze（火山引擎 Coze Claw）** 二十二类账号，统一对外提供 OpenAI 兼容接口。
+**墨宝（MoBook）**、**Tabbit**、**讯飞星辰（AStudio）**、**秒悟（Meoo）**、
+**Coze（火山引擎 Coze Claw）** 与 **华为 DevEco Code（DevEco Studio 内置 AI）**
+二十三类账号，统一对外提供 OpenAI 兼容接口。
 
 本项目派生自 [`workbuddy-manager`](https://github.com/ithtelab/workbuddy-manager)
 （MIT）。上游的全部能力都保留且行为不变 —— 账号池、扫码纳管、签到保活、密钥分发、
@@ -15,13 +16,13 @@ IP / 模型白名单、用量与日志。在此之上新增：
 
 | 新增 | 位置 | 说明 |
 |---|---|---|
-| 平台适配层 | `server/platforms/` | 以 `Platform` 契约为边界，WorkBuddy 仍委托给 `workbuddy2api`，Trae / Loomy / DuMate / MiniMax Code / Discovery / Kilo / Cline / 豆包 / 灵犀 / 小浣熊 / CodeArts / AutoClaw / Accio / Runable / 白鹿 / 墨宝 / Tabbit / AStudio / Meoo / Coze 为原生实现（后六者共用 `keystore.py` / `gateway.py` / `openai_gateway.py` 骨架），Qoder 用内置网关 |
+| 平台适配层 | `server/platforms/` | 以 `Platform` 契约为边界，WorkBuddy 仍委托给 `workbuddy2api`，Trae / Loomy / DuMate / MiniMax Code / Discovery / Kilo / Cline / 豆包 / 灵犀 / 小浣熊 / CodeArts / AutoClaw / Accio / Runable / 白鹿 / 墨宝 / Tabbit / AStudio / Meoo / Coze / DevEco 为原生实现（后七者共用 `keystore.py` / `gateway.py` / `openai_gateway.py` 骨架），Qoder 用内置网关 |
 | Trae 适配器 | `server/platforms/trae/` | 账号存储 / 令牌刷新 / 签到 / 额度 / 模型 / 对话（SSE → OpenAI chunk） |
 | Qoder 适配器 | `server/platforms/qoder/` | 账号 / 签到 / 额度 / 模型 / 对话；协议层内置在 `_vendor/`，无需额外部署 |
 | Loomy 适配器 | `server/platforms/loomy/` | 账号 / 微信扫码登录（含手机号补绑）/ 手机验证码登录 / 本机会话导入 / 签到 / 积分 / 模型 / 对话；账号服务与 OpenAI 兼容网关均为原生实现，无额外部署 |
 | DuMate 适配器 | `server/platforms/dumate/` | 账号（网页 Cookie）/ 百度 Passport 扫码登录 / token 兑换与缓存 / 签到 / 积分 / 模型（桌面端 → 缓存 → 快照）/ 对话；网关 OpenAI 兼容，单区域前缀 `dumate/` |
 | MiniMax Code 适配器 | `server/platforms/minimax/` | 账号（OAuth 设备码 + 一次性 refresh token）/ 双区（`minimaxcn/`、`minimaxcom/`）/ 签到 / 积分 / M Plan 窗口 / 模型 / 对话；Anthropic Messages 端点由适配器内部翻译成 OpenAI 形状 |
-| Discovery 适配器 | `server/platforms/discovery/` | 账号（API Key + 控制台 `uaa-token`，可只给一种）/ `/v1/models` 额度探针（耗尽 → 402 冻 1 小时）/ 控制台墨点余额（5h/7d 窗口 + 墨点包）/ 每月免费墨点签到（幂等）/ 模型（在线目录 → 内置 8 条）/ 对话；单区域前缀 `discovery/`，无网页登录 |
+| Discovery 适配器 | `server/platforms/discovery/` | 账号（API Key + 控制台 `uaa-token`，可只给一种）/ `/v1/models` 额度探针（耗尽 → 402 冻 1 小时）/ 控制台墨点余额（5h/7d 窗口 + 墨点包）/ 每月免费墨点签到（幂等）/ 网页登录（打开控制台登录页 + 自动读取本机 Chrome / Edge / Brave / Chromium 的 `uaa-token`，自动创建 / 复用 API Key，读不到时粘贴 Cookie 兜底）/ 模型（在线目录 → 内置 8 条）/ 对话；单区域前缀 `discovery/` |
 | Kilo 适配器 | `server/platforms/kilo/` | 账号（官方设备授权码 → 一年期 token）/ 资料与余额（**美元**）/ 模型（免鉴权 OpenRouter schema → 自动路由兜底）/ 对话；单区域前缀 `kilo/`，无签到、无 refresh |
 | Cline 适配器 | `server/platforms/cline/` | 账号（WorkOS 设备码 → 一次性 refresh token）/ token 轮换（先落盘再使用）/ 模型（免费档 + 全量合并）/ 对话；免费档强制流式并聚合，伪装限流判成 429；单区域前缀 `cline/` |
 | 豆包适配器 | `server/platforms/doubao/` | 账号（网页 Cookie，抓包导入）/ 设备指纹 / 签到 / 额度（`window_limits` 汇总）/ 模型（内置快照）/ 对话（固定 SSE → OpenAI chunk）；上游无 usage，按字符 ÷1.7 估算；单区域前缀 `doubao/`，无扫码登录 |
@@ -37,7 +38,8 @@ IP / 模型白名单、用量与日志。在此之上新增：
 | AStudio 适配器 | `server/platforms/astudio/` | 账号（模型凭据 + 网页会话 Cookie，可只给一种）/ OpenAI **Responses** 网关 / 积分余额 `totalBalance` / 会员与每日登录配置 / 签到以「每日登录赠送」流水为唯一判据（弹窗 complete 后轮询）/ 只有模型凭据的账号 `checkin_eligible=False`；单区域前缀 `astudio/` |
 | Meoo 适配器 | `server/platforms/meoo/` | 账号（个人 AK + 项目 AK + 可选网页 Cookie）/ 个人 AK 查身份与积分（`availableBalance`）/ 项目 AK 自动开通并落盘 / OpenAI 兼容网关，请求体 1 MiB 上限按字节预算裁剪 / 每日登录积分需网页 Cookie（设备授权拿不到）；单区域前缀 `meoo/` |
 | Coze 适配器 | `server/platforms/coze/` | 账号（整段 `.coze.cn` 网页 Cookie，可手工粘贴 / 本机 Coze 桌面端一键导入，Chromium v10/v11 AES-256-GCM 解密）/ 三步轮询对话（`select_model` → `message/chat` 拿 `message_id` → 轮询 `message/list` 按 `reply_to_message_id` 取 reply，正文二次 JSON 解析，不传 `device_info`）/ 额度 `GET /agent/quota`（剩余次数）/ 目录 `resource/get_model_list` + 内置 10 个模型兜底 / 流式由整段回复切成 chunk（伪流式）；单区域前缀 `coze/`，无签到、无原生 function calling |
-| 网关分流 | `server/routers/gateway.py` | 模型名带 `traecn/` / `traecom/` / `qodercn/` / `qodercom/` / `loomy/` / `dumate/` / `minimaxcn/` / `minimaxcom/` / `discovery/` / `kilo/` / `cline/` / `doubao/` / `lingxi/` / `raccoon/` / `codearts/` / `autoclawcn/` / `autoclawcom/` / `acciocn/` / `acciocom/` / `runable/` / `bailu/` / `mobook/` / `tabbit/` / `astudio/` / `meoo/` / `coze/` 前缀走对应平台（旧式 `trae/` / `qoder/` / `minimax/` / `autoclaw/` / `accio/` 继续兼容），其余保持原样走 WorkBuddy |
+| DevEco 适配器 | `server/platforms/deveco/` | 账号（DevEco Code `accessToken` + `jwtToken`，可只给一种，只给 JWT 时导入阶段换一次 accessToken）/ 华为账号 OAuth 回环回调网页登录（固定端口 + 远程粘回调）/ JWT 换发 accessToken 与 401 自动续期重试 / 在线模型目录（`/codeGenie/modelConfig`，黑名单过滤）+ 内置快照 / OpenAI 兼容对话（流式 / 非流式双路径，请求体白名单、多模态降级、GLM-5.3 `</think>` 思维链拆分）/ 错误三形态归一；单区域前缀 `deveco/`，无签到、无积分 / 余额接口 |
+| 网关分流 | `server/routers/gateway.py` | 模型名带 `traecn/` / `traecom/` / `qodercn/` / `qodercom/` / `loomy/` / `dumate/` / `minimaxcn/` / `minimaxcom/` / `discovery/` / `kilo/` / `cline/` / `doubao/` / `lingxi/` / `raccoon/` / `codearts/` / `autoclawcn/` / `autoclawcom/` / `acciocn/` / `acciocom/` / `runable/` / `bailu/` / `mobook/` / `tabbit/` / `astudio/` / `meoo/` / `coze/` / `deveco/` 前缀走对应平台（旧式 `trae/` / `qoder/` / `minimax/` / `autoclaw/` / `accio/` 继续兼容），其余保持原样走 WorkBuddy |
 | 多平台接口 | `server/routers/platforms.py` | `/api/platforms/*`：账号、导入、刷新、签到、额度、模型 |
 | 多平台页面 | `web/app/(main)/accounts/page.tsx`、`models/page.tsx` | 顶部平台下拉切换；账号 / 模型页随平台更换数据源，分版本的平台（Trae / Qoder / MiniMax Code）再按国内版 / 国际版过滤，统计与日志按平台过滤 |
 | 设计文档 | [`docs/multi-platform.md`](docs/multi-platform.md) | 契约、路由、凭据安全、已知限制 |
@@ -347,7 +349,7 @@ MANAGER_REPO = os.environ.get('WB_MANAGER_REPO') or 'zcvic/token-farm'
 | `dumate-ref` | [dumate2api](https://github.com/wearetheone777/dumate2api)（MIT） | DuMate 协议事实来源，**原生重写**、无副本 | 对照端点与业务码，改 `server/platforms/dumate/`，永不 merge |
 | `minimax-ref` | [opencode-minimax-auth](https://www.npmjs.com/package/@magpie-community/opencode-minimax-auth)（MIT） | MiniMax Code 协议事实来源，**原生重写**、无副本 | 对照 OAuth / 签名 / 对话形状，改 `server/platforms/minimax/` |
 | `discovery-ref` | [discovery2api](https://github.com/ZFXing-lite/discovery2api)（MIT） | Discovery 对话 / 探针 / 目录的协议事实来源，**原生重写**、无副本 | 对照 Key 池 / 额度探针 / 目录，改 `server/platforms/discovery/` |
-| `inkstone-ref` | [magpie-community/plugins](https://github.com/magpie-community/plugins)（MIT） | 书生·端砚控制台（墨点余额 / 7d / 5h 窗口 / 免费墨点签到）的协议事实来源，**原生重写**、无副本 | 对照 `packages/inkstone/lib/protocol.mjs`、`quota.mjs`，改同一适配器 |
+| `inkstone-ref` | [magpie-community/plugins](https://github.com/magpie-community/plugins)（MIT） | 书生·端砚控制台（墨点余额 / 7d / 5h 窗口 / 免费墨点签到 / API Key 管理 / 网页登录）的协议事实来源，**原生重写**、无副本 | 对照 `packages/inkstone/lib/protocol.mjs`、`keys.mjs`，改同一适配器 |
 | `kilo-ref` | [kilocode](https://github.com/Kilo-Org/kilocode)（Apache-2.0） | Kilo **官方客户端**的协议事实来源，**原生重写**、无副本 | 对照 `packages/kilo-gateway` 的设备码 / 余额 / 目录，改 `server/platforms/kilo/` |
 | `cline-ref` | [cline2api](https://github.com/luawei1/cline2api)（MIT） | Cline 协议事实来源，**原生重写**、无副本 | 对照 `worker.js` 的设备码 / 伪装头 / 强制流式，改 `server/platforms/cline/` |
 | `doubao-ref` | [doubao2api](https://github.com/yyydsz/doubao2api)（MIT） | 豆包协议事实来源，**原生重写**、无副本 | 对照 Cookie 鉴权 / SSE 事件 / 签到 / 额度，改 `server/platforms/doubao/` |

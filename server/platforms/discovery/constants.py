@@ -34,13 +34,21 @@ BASE_URL = 'https://discovery-api.intern-ai.org.cn'
 CHAT_PATH = '/v1/chat/completions'
 MODELS_PATH = '/v1/models'
 
-# ── 控制台（墨点余额 / 免费墨点签到）────────────────────────
+# ── 控制台（墨点余额 / 免费墨点签到 / API Key 管理）──────────
 CONSOLE_URL = 'https://discovery.intern-ai.org.cn'
+CONSOLE_LOGIN_URL = f'{CONSOLE_URL}/token-plan/home'
 CONSOLE_API = '/api/tokenplan/v1'
 CREDITS_BALANCE_PATH = f'{CONSOLE_API}/credits/balance'
 CREDITS_PACKAGES_PATH = f'{CONSOLE_API}/credits/packages'
 FREE_GRANT_PATH = f'{CONSOLE_API}/users/free-grant'
 USERS_VALIDATE_PATH = f'{CONSOLE_API}/users/validate'
+# Key 管理只认会话 Cookie（`Cookie: uaa-token=…`），额度接口则只认
+# `Authorization: Bearer`——两套头不能混用。
+CONSOLE_KEYS_PATH = f'{CONSOLE_API}/keys'
+CONSOLE_KEY_LIMIT = 10
+# 控制台会话 Cookie 的域与名字：浏览器登录自动抓取时按它筛选。
+CONSOLE_COOKIE_DOMAIN = 'intern-ai.org.cn'
+CONSOLE_COOKIE_NAME = 'uaa-token'
 
 # 控制台前端的来源标记：缺了 origin / referer / sec-fetch-* 会被 WAF 拒。
 CONSOLE_REFERER = f'{CONSOLE_URL}/token-plan/home'
@@ -51,6 +59,13 @@ CONSOLE_TIMEOUT = 20.0
 # 控制台业务码：HTTP 200 + 非 0 code 也是错误。
 CODE_PHONE_REQUIRED = -15900
 CODE_NOT_AUTH = -10002
+# Key 管理（2026-11 实测 + 参考实现 inkstone keys.mjs）：
+#   -15100 创建 Key 被软风控（稍后重试即可）；
+#   -15108 创建成功但响应没带明文（只能让用户去控制台复制）；
+#   -15109 Key 名已被占用（换一个名字重试）。
+CODE_KEY_RATE_LIMITED = -15100
+CODE_KEY_NO_PLAINTEXT = -15108
+CODE_KEY_NAME_CONFLICT = -15109
 
 # 参考实现的 `default-model`：上游只暴露一个聚合模型时，这个值永远可用。
 DEFAULT_MODEL = 'auto'

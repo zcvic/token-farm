@@ -85,8 +85,17 @@
 #     足够且有界。
 #   · `.gitignore` 补 `.env` / 配置备份 / `backups/`：本仓 `.gitignore` 已覆盖运行时
 #     数据目录，配置与密钥有独立存放约定。
-#   · 不实现签到：上游没有签到入口（`supports_checkin=False`）。
-#   · 不实现网页登录：凭证只能从控制台复制（`supports_web_login=False`）。
+#   · 签到 / 墨点：参考仓没有这些入口。本仓补了控制台 `uaa-token` 一侧的墨点
+#     余额、免费墨点领取与签到（`supports_checkin=True`）；对话仍只用 API Key。
+#   · 网页登录：控制台登录页 `https://discovery.intern-ai.org.cn/token-plan/home`
+#     只认浏览器会话（`intern-ai.org.cn` 下的 `uaa-token` Cookie），没有设备码 /
+#     回环回调。本仓的「网页登录」打开该页，后台只读轮询本机 Chrome / Edge /
+#     Brave / Chromium 的 Cookie 库取会话；校验 `users/validate` 后自动创建或复用
+#     一把 TokenPlan API Key，落盘成普通账号。读不到本机 Cookie（面板不在本机 /
+#     `v20` app-bound 加密）时，粘贴整段 Cookie 或 `uaa-token` 走同一条流程。
+#     Key 管理（`GET/POST/DELETE /api/tokenplan/v1/keys`）只认 Cookie，
+#     额度接口只认 `Authorization: Bearer`，两套头不能混用；单账号上限 10 把，
+#     Key 名上限 20 字符，创建支持 `Idempotency-Key`。
 
 # 同类实现（阅读用，不引入代码）
 #   · Intern-AI 的 TokenPlan 控制台是唯一的凭证来源（API Key 页）。

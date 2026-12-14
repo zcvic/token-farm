@@ -99,3 +99,12 @@
 #   · 不为拿 API Key 伪造 / 新建设备（参考实现同样不这么做）。
 #   · 网页会话不支持 tools 与图片输入：目录里 `tool_call=false`，图片输入
 #     需要 API Key，取不到就明确报错，不静默丢图。
+
+# 2026-12-13 同步（magpie-community/plugins ..882c929d4a）
+#   · 已取 `88fb5c943f`（mobook 0.9.2）：签到遇到 5xx 必须判失败，并把回复
+#     正文摘要带上（HTML 剥离 / 脱敏 / 长度封顶）。落点
+#     server/platforms/mobook 的 `_web_error`，复用 openai_gateway 清洗器；
+#     回归 server/tests/test_platform_gateway_sanitizer.py 与 mobook 套件。
+#   · 其余本批 mobook 提交（含 `9cd8120e8d` 跨插件脱敏）：发版 / 注册表条目，
+#     或已由共用清洗器覆盖。
+

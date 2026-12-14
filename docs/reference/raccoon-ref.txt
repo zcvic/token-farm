@@ -288,6 +288,7 @@
 #       ② `enabled && claimable` 且账单今天没有发放时，只有在账号上显式保存了
 #          `captchaParam`（人工逃生口）才 prepare → claim；否则**不空打**上游
 #          （会 503），直接报「需要在客户端领取并完成验证码」；
+#          （2026-12 实测服务端提交 captcha_param 大概率 1000201，见下条）
 #       ③ `claimed` + 账单有今天的 daily_grant = 今天已签（earned 只记一次）；
 #       ④ `enabled=false` 完全走老口径（popups / bills），不能被当成「今天没发」。
 #       结果里多带 `claim_status`，并落盘到账号 `checkin.claim_status`。
@@ -302,6 +303,24 @@
 #       test_checkin_reports_captcha_error_without_marking_success、
 #       test_checkin_treats_already_claimed_as_today_claimed、
 #       test_checkin_keeps_legacy_flow_when_daily_claim_is_disabled。
+#   · 2026-12 起服务端裸领失效（raccoon/coding2api `8d43b9768d`，三真号实测）：
+#       上游把阿里云滑块验证与领取写死在官方前端的同一个回调里
+#       （`captchaVerifyCallback` 内部直接调 `claimDailyPoints`）。服务端自己拼
+#       `captcha_param` 再 POST `daily-claim` 一律 400 1000201；阿里云在本地就判
+#       轨迹不合格，只发 Log3 设备日志、根本不发验证请求。旧「侧车取参数 →
+#       主服务领取」链路 0/3 成功；改为官方网页 UI 点真实「领取积分」后 3/3 各
+#       +300。只注入 cookie 也无效（`xhx_token` / `raccoon_token` / `user_id`
+#       补齐后页面仍是未登录态、看不到领取卡片），侧车必须手机号 + 密码真登录；
+#       登录 cookie 要经 CDP `Network.getAllCookies` 读取（`context.cookies()`
+#       实测为空）。「已领」以 `setting_info.daily_point_claim` 判定，不看首页
+#       文案（领完后卡片整块消失，会被误判成「找不到入口」）。
+#       本仓未接浏览器侧车：保留 `captchaParam` 人工逃生口，但服务端提交已知
+#       大概率 1000201；失败文案指向客户端网页领取，不把失败伪装成成功。
+#   · 流式 usage（raccoon/coding2api `3657a12f94`）：上游只在请求带
+#       `stream_options.include_usage=true` 时回末帧 usage；本仓 gateway 出口已
+#       统一注入（gateway.py / anthropic.py / responses.py），raccoon client 的
+#       `verbose: true` 是官方客户端另一条字段，两者都要保留。
+
 #   · 客户端 1.3.0 的领取调用（asar 实证）：
 #       ① 登录发放：`fetchWithAuth` POST /api/web/desktop/v1/login/points/grant，
 #          头只带 X-Client-Platform（按 UA 归一 desktop-windows）、
@@ -496,9 +515,11 @@
 #     （含超大重复次数 / 超深嵌套）时，上游会把**整个 tools 数组**判成 11133/11129，
 #     整请求失败且与账号无关。修法是出站前只删 `pattern` 字段：`properties` /
 #     `$defs` / `definitions` 下的键是属性名（`properties.pattern` 是用户数据，不能
-#     删），`enum` / `const` / `default` / `examples` 下是字面值不递归。本仓 Python
-#     网关没有统一的 schema 清洗钩子（Go 侧 upstream/internal/upstream/
-#     schema_normalize.go 是另一套运行时），留作候选，不只为 raccoon 单独挂。
+#     删），`enum` / `const` / `default` / `examples` 下是字面值不递归。2026-12-12
+#     已落 Python 侧共用钩子 `server/platforms/toolschema.py`：CodeArts / Raccoon
+#     在 `build_chat_body` / `chat_body` 出站前清洗（正常 pattern 不动，坏 pattern
+#     只删该键、不伤兄弟字段）；`patternProperties` 的键与非字符串 `pattern` 一并
+#     处理，回归 `server/tests/test_tool_schema.py`。
 #   · `3a3c96b22d` CodeBuddy 11133（图片 / 工具格式被拒）分类：本仓
 #     client.classify 已把任何 4xx / code!=0 归 400 bad_request（请求级、不冷却、
 #     不换号），语义已覆盖；参考仓额外的图片 mime 白名单不取——本仓 raccoon
@@ -521,3 +542,36 @@
 #     `8b78a7708a` / `f191fbee18` / `2fe48ea526` / `64077fc759`）：参考仓自己的
 #     统计口径、Web UI、日志页、watchdog / launchd、部署文档与 provider 目录，
 #     本仓没有对应运行时或已有等价实现，不适用。
+
+# 未同步评估（coding2api，2026-12-11，checked edce0fdf4b）
+#   · 协议事实已取：`a643cdbffd` TRAE 4011 端点级限流 → 落 server/platforms/
+#     trae/chat.py + adapter.py，事实与测试见 trae-ref.txt。
+#   · 协议事实已取：`8d43b9768d` 小浣熊签到服务端裸领失效（官方网页 UI 才走得通）、
+#     `3657a12f94` 流式 usage 需 include_usage → 记入本文件「签到口径」与
+#     「流式 usage」；本仓未接浏览器侧车，代码只保留 captchaParam 逃生口。
+#   · `8259013fac` / `ca09ad959c`：侧车浏览器登录页改版、无滑块时 1000201 抛出。
+#     本仓没有 bridge/raccoon_captcha 浏览器运行时，不适用。
+#   · `8a444cb4f6` cache_creation token 全链路采集与单独计价：参考仓的统计库 /
+#     价表 / Anthropic 出口三层改造。本仓网关已有 cached_tokens 口径但没有
+#     cache_creation 列与 cache_write 价，属新功能而非协议修正，不取。
+#   · `edce0fdf4b` x-ratelimit-* 出口响应头、`aa24f0fc2e` 签到计数审计、
+#     `c679e81b39` 成本档选号、`602e751163` cost/latency 选号、`ef15ff49b6`
+#     unpriced_requests、`6f080864f1` 月度账单、清理脚本 / 告警 / Web UI /
+#     发布提交：参考仓的配额 / 统计 / 运维产品面，本仓运行时不同，不适用。
+
+# 未同步评估（coding2api，2026-12-13，checked 3a8ae60bac）
+#   · 已取 `ac14ba273c3`（COD-223）：chat 出口补 `choice.logprobs=null`。OpenAI
+#     schema 明确该键可空，客户端按「键存在」判断；参考仓在合成流每帧与
+#     aggregate 完整体都补。落点 server/platforms/raccoon/client.py 的
+#     synthesize_stream / sse_to_completion，回归
+#     server/tests/test_platform_raccoon_adapter.py::RaccoonOpenAISchemaTest。
+#   · 未取 `99b114a466e`（COD-210 x-ratelimit-* tokens 快照）：本仓密钥配额是
+#     keysvc 本地口径，不读参考仓入口的 x-ratelimit 响应头做快照。
+#   · 未取 `aa1c2d53c1b`（COD-229 配额窗口单位收敛）、`49c127d388`（COD-205
+#     scope 枚举）、`14dd6929b27`（COD-224 Key 级模型别名）：都是参考仓
+#     admin_credentials / key_quota 内部数据模型，本仓没有对应表结构。
+#   · 其余本批提交（COD-191..232：失败账本 / 清理脚本审计 / 签到审计仓库 /
+#     x-ratelimit 快照 / 成本与延迟档缓存基类 / 文档口径等）：参考仓统计与运维
+#     产品面，本仓没有对应运行时或已用本地实现等价覆盖，不取。
+
+

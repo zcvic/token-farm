@@ -87,6 +87,37 @@ class HttpErrorTest(unittest.TestCase):
         self.assertEqual(err.message, text)
 
 
+class EndpointRateLimitTest(unittest.TestCase):
+    """4011 是端点级限流：整条通路对调用方限流，不是账号故障。"""
+
+    def test_structured_code_maps_to_endpoint_limited(self) -> None:
+        err = chatmod.error_from_event({
+            'code': 4011,
+            'message': "We're sorry, your requests have exceeded the rate limit.",
+        })
+        self.assertEqual(err.status, 503)
+        self.assertEqual(err.code, 'endpoint_rate_limited')
+        self.assertIn('4011', err.message)
+        self.assertIn('换号', err.message)
+
+    def test_bracketed_code_in_message_is_recognized(self) -> None:
+        self.assertTrue(chatmod.is_endpoint_error(
+            {'message': '[4011] rate limit'}))
+        self.assertTrue(chatmod.is_endpoint_error(
+            "We're sorry, your requests have exceeded the rate limit."))
+
+    def test_bare_code_in_unrelated_text_is_not_endpoint(self) -> None:
+        """requestId / 时间戳里的 4011 不能被当成端点级限流（会误停整次请求）。"""
+        self.assertFalse(chatmod.is_endpoint_error(
+            {'code': 500, 'message': 'request 4011 failed at 40110'}))
+        self.assertFalse(chatmod.is_endpoint_error('{"code": 500}'))
+
+    def test_4011_is_not_risk_or_quota(self) -> None:
+        data = {'code': 4011, 'message': 'rate limit'}
+        self.assertFalse(chatmod.is_risk_error(data))
+        self.assertFalse(chatmod.is_quota_error(data))
+
+
 class AuthHeadersTest(unittest.TestCase):
     """设备头必须跟着账号走：网页登录绑定的设备不能被 uid 派生值替换。"""
 

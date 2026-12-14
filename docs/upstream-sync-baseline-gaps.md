@@ -552,8 +552,8 @@ toggle 的存储形态值得先定下来：`stateAccount` 加 `model_off`
 
 ### G-P2-4　登录链路版本对齐（`cmd/login`）
 
-Python 登录链已对齐（2026-11-14 / 2026-11-18）：`server/services/realm.py` 的
-`LOGIN_VERSION_CN = '5.11.3'` / `LOGIN_VERSION_GLOBAL = '5.9.4'`、
+Python 登录链已对齐（2026-12-13 复核）：`server/services/realm.py` 的
+`LOGIN_VERSION_CN = '5.12.3'` / `LOGIN_VERSION_GLOBAL = '5.12.4'`、
 `login_session_id()`（只 CN 给 uuid）、`login_platform()`（CN `workbuddy` /
 GL `workbuddy-ai`）、`decorate_auth_url()` 只补缺不覆盖。
 

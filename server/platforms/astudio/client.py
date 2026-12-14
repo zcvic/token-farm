@@ -497,6 +497,12 @@ def _cookie(session: dict) -> str:
     return '; '.join(parts)
 
 
+def _session_secrets(session: dict) -> tuple[object, ...]:
+    """失败消息要遮住的会话凭据（plugins#2342）。"""
+    return (session.get('token'), session.get('ssoSessionId'),
+            session.get('accountId'))
+
+
 async def _studio_json(path: str, session: dict, *, method: str = 'GET',
                        body: dict | None = None, proxy: str | None = None,
                        timeout: float = C.REQUEST_TIMEOUT) -> object:
@@ -537,16 +543,26 @@ async def _studio_json(path: str, session: dict, *, method: str = 'GET',
         if code == 80000 or '重新登录' in str(envelope.get('desc') or ''):
             raise PlatformError('AStudio 会话已失效，请重新登录', status=401,
                                 code='login_expired')
-        desc = str(envelope.get('desc') or '')
+        # desc 优先、照旧原样；没有时才补 message / msg——以前这两个字段被丢掉，
+        # 失败的签到在卡片 / magpie 日志里只剩一个状态码（plugins#2342）。
+        # 非 JSON 回复（nginx / Cloudflare 错误页）给正文开头几句话，去标签。
+        secrets = _session_secrets(session)
+        said = str(envelope.get('desc') or '')
+        said = (gw.mask_secrets(said, *secrets) if said else '') \
+            or gw.field_said(envelope.get('message') or envelope.get('msg'),
+                             secrets=secrets)
+        if not said and payload is None:
+            said = gw.body_said(response.text, secrets=secrets)
         raise PlatformError(
             f'AStudio {path} 失败（HTTP {response.status_code}'
-            + (f'：{desc}' if desc else '') + '）',
+            + (f'：{said}' if said else '') + '）',
             status=502 if response.status_code >= 500 else 400,
             code='upstream_error', payload=payload)
     return envelope.get('data')
 
 
-def _bearer_from_response(response: httpx.Response, *, label: str) -> str:
+def _bearer_from_response(response: httpx.Response, *, label: str,
+                          secrets: tuple[object, ...] = ()) -> str:
     """换发接口的响应 → `modelBearerToken`；失败按账号面同一口径抛错。"""
     if response.status_code in (401, 403):
         raise PlatformError('AStudio 会话已失效，请重新登录', status=401,
@@ -559,10 +575,15 @@ def _bearer_from_response(response: httpx.Response, *, label: str) -> str:
         if code == 80000 or '重新登录' in str(envelope.get('desc') or ''):
             raise PlatformError('AStudio 会话已失效，请重新登录', status=401,
                                 code='login_expired')
-        desc = str(envelope.get('desc') or '')
+        said = str(envelope.get('desc') or '')
+        said = (gw.mask_secrets(said, *secrets) if said else '') \
+            or gw.field_said(envelope.get('message') or envelope.get('msg'),
+                             secrets=secrets)
+        if not said and payload is None:
+            said = gw.body_said(response.text, secrets=secrets)
         raise PlatformError(
             f'AStudio {label}失败（HTTP {response.status_code}'
-            + (f'：{desc}' if desc else '') + '）',
+            + (f'：{said}' if said else '') + '）',
             status=502 if response.status_code >= 500 else 400,
             code='upstream_error', payload=payload)
     data = envelope.get('data')
@@ -620,7 +641,8 @@ def exchange_model_token_sync(session: dict, *, proxy: str | None = None,
             response = client.post(url, headers=headers)
     except httpx.HTTPError as exc:
         raise gw.network_error('AStudio 换发模型凭据', exc) from exc
-    return _bearer_from_response(response, label='换发模型凭据')
+    return _bearer_from_response(response, label='换发模型凭据',
+                                 secrets=(cookie,))
 
 
 async def fetch_balance(session: dict, *, proxy: str | None = None,

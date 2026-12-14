@@ -368,7 +368,15 @@ func (p *Pool) upsertLocked(a *auth.Auth) {
 		// 已在池：原地采纳磁盘上更新的字段，**不换 *Auth 指针**——在途请求与令牌刷新
 		// 共享这个对象，换指针会把刚刷新的令牌盖回文件里的旧值（热重载每 5s 一轮，
 		// 撞上刷新窗口的机会不小）。credits/cooling 等运行状态本就挂在 entry 上。
+		beforeAT := e.a.AccessTokenValue()
 		e.a.AdoptNewer(a)
+		// 换上更新凭证（典型为面板重登 / 外部重新登录后落盘）⇒ RT 链路重新被证明：
+		// 撤掉 12153 连坐计数。只清「令牌确实换了」这一种，昵称 / 线路 / 权重等
+		// 非令牌字段的采纳不算复活（issue #370）。不撤的话重登后的号还挂着连败计数，
+		// 再撞一次 12153 就被禁用，永远等不到那次能清它的 refresh。
+		if e.a.AccessTokenValue() != beforeAT {
+			p.clearSessionDeadLocked(e)
+		}
 		return
 	}
 	p.byUID[a.UID] = &entry{a: a}

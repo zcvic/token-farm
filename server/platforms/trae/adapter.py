@@ -144,6 +144,19 @@ def _is_quota_terminal(exc: PlatformError) -> bool:
     return chatmod.is_quota_error({'code': exc.code, 'message': exc.message})
 
 
+def _is_endpoint_limited(exc: PlatformError) -> bool:
+    """4011 端点级限流：整条通路对调用方限流，不是账号的问题。
+
+    命中后必须终止整次请求且**不冷却、不换号**：同池零消耗的冷号也会被拒，
+    换号只会让同一份拒绝在多个号上各撞一次，还会把整池推进冷却
+    （raccoon/coding2api a643cdbffd，issue #205）。
+    """
+    if str(exc.code or '').strip() in ('endpoint_rate_limited',
+                                       chatmod.ENDPOINT_CODE):
+        return True
+    return chatmod.is_endpoint_error({'code': exc.code, 'message': exc.message})
+
+
 def _credit_expiries(ent_usage: object, *, now: float | None = None) -> list[dict]:
     """把权益包拆成 `[{amount, expire_at, label}]`，按到期时间升序。
 
@@ -1207,6 +1220,10 @@ class TraeAdapter(PlatformAdapter):
                     # 4008 额度用尽：额度会随套餐重置恢复，账号本身没坏 —— 不冷却、
                     # 不换号，直接把 429 交给客户端按限流退避。
                     if _is_quota_terminal(exc):
+                        raise
+                    # 4011 端点级限流：整条通路被限流，换号 / 换模型 / 重登都无效；
+                    # 不写任何冷却或累计，直接终止本次请求（503 语义，等上游放量）。
+                    if _is_endpoint_limited(exc):
                         raise
                     # 只有「凭据不可用」才换号；429/5xx 换号往往只是把限流扩散到更多账号
                     if exc.status in (401, 403):

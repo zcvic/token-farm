@@ -1873,5 +1873,34 @@ class RaccoonAdapterTest(unittest.TestCase):
         self.assertFalse(store.read_account('rc_1').get('coolingUntil'))
 
 
+class RaccoonOpenAISchemaTest(unittest.TestCase):
+    """合成出口的 choice 显式带 `logprobs: null`，对齐 OpenAI schema（COD-223）。
+
+    严格按 schema 反序列化的客户端缺少该字段会直接报错，即使上游不回 logprobs。
+    """
+
+    def test_synthesized_stream_chunks_carry_null_logprobs(self) -> None:
+        payload = {'id': 'chatcmpl-1', 'created': 1, 'model': 'sn-glm-5-3',
+                   'choices': [{'index': 0, 'finish_reason': 'stop',
+                                'message': {'role': 'assistant',
+                                            'content': 'hi'}}]}
+
+        async def collect() -> list[dict]:
+            return [chunk async for chunk in
+                    client.synthesize_stream(payload, 'raccoon/sn-glm-5-3')]
+
+        for frame in asyncio.run(collect()):
+            self.assertEqual(frame['choices'][0]['logprobs'], None)
+            self.assertIn('logprobs', frame['choices'][0])
+
+    def test_aggregated_completion_carries_null_logprobs(self) -> None:
+        out = client.sse_to_completion(
+            [{'id': 'c1', 'choices': [{'delta': {'content': 'x'},
+                                       'finish_reason': 'stop'}]}],
+            'raccoon/sn-glm-5-3')
+        self.assertEqual(out['choices'][0]['logprobs'], None)
+        self.assertIn('logprobs', out['choices'][0])
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -81,6 +81,10 @@ runable.com 的**网页会话 token**（手工粘贴，没有 refresh、没有�
   `.coze.cn` 网页 Cookie（可手工粘贴，也可从本机客户端只读解密导入）；对话走
   `select_model` → `message/chat` → 轮询 `message/list` 三步链路，额度是
   `GET /agent/quota` 的剩余次数；没有签到端点，流式由整段回复切成 chunk。
+- **华为 DevEco Code**（`deveco/` 前缀，§27）：DevEco Studio 内置 AI 编码后端，
+  凭证是 `accessToken`（Bearer）与 `jwtToken`（约 30 天，用于换发）；华为账号
+  OAuth 回环回调登录，对话是 OpenAI 兼容 SSE（GLM-5.3 思维链在 `content` 里，
+  以 `</think>` 为界）；没有签到、没有积分 / 余额接口。
 
 ---
 
@@ -646,9 +650,35 @@ Cline 的登录是两段：先 WorkOS 授权，再用 WorkOS token 换 Cline 凭
   靠它，WorkOS token **不进账号文件**；
 - 换来的 refresh token 一次性轮换：适配器每次刷新都先落盘新的，再拿去发请求。
 
-三个新平台都不实现 `login_submit_callback` / `login_submit_code`，所以前端不会
-显示「粘回调 / 粘验证码」的输入框，也不会提示「必须与浏览器同机」——这两项能力
-是按 `hasattr(adapter, ...)` 推导的，不是按平台名硬编码。
+三个新平台都不实现 `login_submit_code`，所以前端不会显示「粘验证码」的输入框。
+Kilo 与 Cline 也不实现 `login_submit_callback`（没有可粘贴的回调），Discovery
+则实现了它：本机 Cookie 读不到时粘贴控制台 Cookie 兜底。这些能力是按
+`hasattr(adapter, ...)` 推导的，不是按平台名硬编码。
+
+### 网页登录（Discovery，打开控制台登录页 + 读本机浏览器 Cookie）
+
+书生·端砚控制台的登录态是一枚 `uaa-token` Cookie，没有设备码、没有回环回调，
+也没有可供本仓兑换的 OAuth 授权页。所以「网页登录」分两段：
+
+- `login_start()` 返回控制台登录页 `https://discovery.intern-ai.org.cn/token-plan/home`，
+  前端用浏览器打开；用户在页面里用密码 / 短信 / 扫码完成登录。
+- 后台线程每 1.5 秒**只读**扫描本机 Chrome / Edge / Brave / Chromium 的
+  `User Data/*/Network/Cookies`，筛出 `intern-ai.org.cn` 域下的 `uaa-token`。
+  Cookie 值是 `v10` / `v11` + AES-256-GCM，master key 从 `Local State` 的
+  `os_crypt.encrypted_key` 经 DPAPI 解出；Chromium ≥ 130 明文前 32 字节是
+  `sha256(host_key)`，剥掉才是真正的值。`v20`（app-bound）解不了，直接跳过。
+- 读到新 token 后调 `users/validate` 校验会话；按「会话 → 手机号 → 邮箱」找同一条
+  账号，已有 Key 还能用就复用，否则在控制台 `POST /api/tokenplan/v1/keys` 新建一把
+  （Key 名 `tf-<指纹4>-<随机4>`，带 `Idempotency-Key`）。账号上限 10 把 Key，达到
+  上限时只保存控制台会话并提示去控制台删一把或手工粘贴现有 Key。
+- `login_submit_callback()` 接受整段 Cookie、`uaa-token=…`、裸 token，或
+  `{"api_key": "…", "uaa_token": "…"}` JSON，走同一条校验 / 建 Key 流程；面板与
+  浏览器不在同一台机器时靠它完成登录。
+
+Cookie 库被浏览器占用时，实现用共享读把 `Cookies` 及其 WAL 复制到临时目录再查，
+不修改浏览器文件。`DISCOVERY_BROWSER_DATA_DIR` 可覆盖 User Data 目录（测试 / 非标准
+安装）。这条路径**不是** `import_from_desktop`：它只读浏览器 Cookie，不读也不回写
+任何桌面客户端。
 
 ### 前端：国内版 / 国际版切换（Trae）
 
@@ -1049,7 +1079,7 @@ data/platforms/trae/accounts/<uid>.json
 | Loomy | `platforms/loomy/` | `s_` | `session` |
 | DuMate | `platforms/dumate/` | `dm_` | `cookie`（BDUSS 为核心） |
 | MiniMax Code | `platforms/minimax/` | `mm_` | `token` / `refreshToken` |
-| Discovery | `platforms/discovery/` | `dc_` | `apiKey`（对话）+ `uaaToken`（控制台：墨点 / 签到），可只给一种 |
+| Discovery | `platforms/discovery/` | `dc_` | `apiKey`（对话）+ `uaaToken`（控制台：墨点 / 签到），可只给一种；网页登录会自动读本机浏览器 Cookie 并建 Key |
 | Kilo | `platforms/kilo/` | `kl_` | `token`（一年期，无 refresh） |
 | Cline | `platforms/cline/` | `cl_` | `refreshToken`（+ 缓存的 `token`） |
 | 豆包 | `platforms/doubao/` | `db_` | `cookie`（`sessionid` 为稳定标识） |
@@ -1060,7 +1090,8 @@ data/platforms/trae/accounts/<uid>.json
 
 三个新平台（Discovery / Kilo / Cline）与豆包都**没有** `desktopPath`：它们不读也
 不回写本机客户端，`import_from_desktop` 不存在，管理端的「从本机导入」入口不会
-出现。
+出现。Discovery 的网页登录会另读本机**浏览器** Cookie（见上文），那是登录流程的
+一部分，不是账号文件层面的桌面导入。
 
 单账号文件字段：
 
@@ -3568,3 +3599,94 @@ function calling）。
 不用于余额。Coze **没有签到端点**：`/passport/token/beat/v2/` 只是保活，
 不能算签到。模型目录 `POST /api/coze_claw/resource/get_model_list` `{claw_id}`
 给 `data.models[]`，`name` 就是线上模型名；拉不到时用内置 10 个模型兜底。
+
+## 27. DevEco Code（华为 DevEco Studio 内置 AI 编码）
+
+原生实现，包 `server/platforms/deveco/`。协议事实来自社区实现
+[`misakano7545/deveco2api-panel`](https://github.com/misakano7545/deveco2api-panel)
+（Go，2026-10 核对），并用 `CC11001100/DevEcoCodeGenie2Api`、`XxxXTeam/deveco2api`
+等实现交叉核对；来源与锚点见 `docs/reference/refs.json` 的 `sources.deveco`，
+逐条协议笔记见 `docs/reference/deveco-ref.txt`。
+
+### 27.1 单区域与凭证
+
+模型名前缀 `deveco/`，单区域（`cn.devecostudio.huawei.com`，没有国际站）。
+凭证是华为账号的 **`accessToken`**（对话与模型目录的 `Authorization: Bearer`），
+以及约 30 天有效的 **`jwtToken`**（用于换发 accessToken）。导入接受：
+
+- `accessToken` 单独（能对话，过期后重新导入）；
+- `jwtToken` 单独（导入阶段同步换一次 accessToken；换发失败不阻断导入，
+  账号仍可点「刷新」再试）；
+- 两者一起：`{"accessToken": "...", "jwtToken": "...", "refreshToken": "...", "userId": "..."}`。
+
+`refreshToken` 一起落盘，但参考实现只用 JWT 续期。换发端点是
+`GET /authrouter/auth/api/jwToken/check`（`refresh: true` + `jwtToken` 请求头），
+返回 `{status, userInfo:{accessToken, refreshToken, userId, name, realName}}`。
+`realName` 为 `false`（未实名）时可能登录成功但对话 403，适配器不伪造实名状态，
+只把上游错误原样暴露。
+
+### 27.2 网页登录（OAuth 回环回调）
+
+1. 生成 16 字节随机 `code`，在本机 `10101` / `34567`–`34570` 上按顺序起回调
+   HTTP 服务（全被占用时回落随机端口）；
+2. 打开
+   `/console/DevEcoIDE/apply?port=<port>&appid=1008&code=<secret>`，
+   用户在浏览器完成华为账号登录；
+3. 浏览器回调本机，带 `code` / `tempToken` / `siteId` / `quit`。`code` 必须
+   与本次 secret 一致，`siteId` 只支持 `1`（中国区），`quit` 表示用户取消；
+4. `tempToken` → `jwtToken`：`GET /authrouter/auth/api/temptoken/check`，
+   响应是**裸 JWT 文本**；
+5. `jwtToken` → `userInfo`：同上的 `jwToken/check`；
+6. 回环不可达时（远程部署），界面支持把浏览器地址栏的完整回调链接粘回来
+   （`login_submit_callback`）。
+
+### 27.3 对话与协议翻译
+
+流式与非流式是两个路径：
+
+- `POST /sse/codeGenie/maas/v2/chat/completions`
+- `POST /sse/codeGenie/maas/v2/no-stream/chat/completions`
+
+请求头除 `Authorization` 外还要 `Chat-Id`（32 位小写 hex）、`Session-Id`、
+`x-deveco-client: cli`、`x-deveco-project: global`、`x-deveco-request`（每条消息
+唯一）、`x-deveco-session`、`User-Agent: deveco/0.2.0`、`lang: en`。ID 由时间戳
+生成：`ses_` / `msg_` + 12 位 hex + 14 位 base62。
+
+请求体只保留白名单字段：`model`、`messages`、`max_tokens`（默认 32000）、
+`stream`、`stream_options{include_usage}`、`tools`、`tool_choice`（只认字符串
+`none` / `auto` / `required`，对象形式归一）、`temperature`、`top_p`、
+`frequency_penalty`、`presence_penalty`、`stop`、`seed`。消息只保留
+`role` / `content` / `name` / `tool_calls` / `tool_call_id` / `function_call`。
+
+多模态只有 `Qwen3_VL_235B_A22B_Instruct` 收 `image_url`；其余模型带图会 403
+`ModelServiceError`，适配器把 content 数组压成纯文本（图片写成 `[image: url]`）。
+
+GLM-5.3 把思维链写在 `content` 里，以 `</think>` 为界：流式先缓冲到标记，之前
+的内容转成 `reasoning_content` 帧，之后的正文保留在 `content`；没有标记时整段
+仍按 `content` 发出，不丢字。非流式原地拆分到 `message.reasoning_content`。
+SSE 里可能出现的 `id: N` 行会被丢掉，其余帧重新序列化为标准 `data: {...}`。
+
+错误有三种形态：HTTP 4xx/5xx + JSON、HTTP 200 + SSE `error` 帧、HTTP 200 +
+裸 JSON error。`error.type == "UserSessionLimitExceeded"` 映射 429；错误 `code`
+是 400..599 时原样透传；其余 502。
+
+### 27.4 模型目录与限流
+
+`GET /codeGenie/modelConfig?localVersion=0&pluginVersion=CLI.0.2.0` 返回
+`{success, body:{inner_models:[{group_name, model_configs:[{model_id, ...}],
+task_default_model_map:{blacklist}}]}}`；`blacklist` 是逗号分隔的模型名，命中
+的模型不下发。`thinking_mode == "on"` 或 `reasoning_effort` 非空即标记为支持
+思考。目录拉不到时回退内置快照（GLM-5.1 / GLM-5.3 / deepseek-v4-flash /
+Qwen3-VL-235B），不把「目录失败」当成「账号失效」。
+
+上游按「新建会话」限流：新会话约 5 次/分就会 429，复用同一 `Session-Id` +
+`Chat-Id` 才能接近官方 50 次/分。本适配层默认**不复用会话**（与参考实现默认
+一致），每次请求新建会话，由选号层负责换号 / 冷却。
+
+### 27.5 任务与余额
+
+DevEco Code **没有签到、没有积分 / 余额接口**：`checkin` 明确返回
+`checkin_unsupported`，`credits` 报不支持，`usage` 返回
+`entitlement.quota_known = false`，只给出脱敏后的 accessToken 预览。
+401 时先用 `jwtToken` 换发一次 accessToken 再重试同一账号；仍失败才交给
+选号层标记失效 / 换号。
