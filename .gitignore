@@ -144,6 +144,8 @@ dev/.new-controls
 dev/.shots-new-controls
 # DeviceTokenTest 的临时文件现场（test_outbound_alignment.py，只清文件、目录保留）
 server/tests/_dt_tmp/
+# 开发期一次性调试脚本（_db_*、_dsml_*、_stream_debug*、_ast_* 等），用完即弃，不入库
+dev/.tmp/
 
 # ── 本机部署产物（严禁提交：含账号授权凭据与体积庞大的工具链）─────
 # upstream/ 是随包分发的 Go 源码，**已经入库**（同一棵树、同一份历史）。
