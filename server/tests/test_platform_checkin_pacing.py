@@ -252,6 +252,58 @@ class ManualCheckinLogTest(_DbCase):
         self.assertEqual(rows[0]['credits'], 200)
 
 
+class ManualCheckinCaptchaParamTest(_DbCase):
+    """签到路由可选透传 `captcha_param`（小浣熊显式领取的逃生口）。
+
+    只有平台自己的 `checkin` 声明了这个参数才透传；其它平台收到同名字段要
+    静默忽略——多传一个字段不该变成 500。
+    """
+
+    class _WithCaptcha:
+        name = 'with-captcha'
+        label = 'WithCaptcha'
+
+        def __init__(self) -> None:
+            self.seen: list[str] = []
+
+        def list_accounts(self) -> list[dict]:
+            return [{'uid': 'u1'}]
+
+        async def checkin(self, account_id: str, *,
+                          captcha_param: str = '') -> dict:
+            self.seen.append(captcha_param)
+            return {'uid': account_id, 'ok': True, 'earned_credit': 300,
+                    'credits': 300, 'message': '签到成功'}
+
+    class _WithoutCaptcha:
+        name = 'plain'
+        label = 'Plain'
+
+        def list_accounts(self) -> list[dict]:
+            return [{'uid': 'u1'}]
+
+        async def checkin(self, account_id: str) -> dict:
+            return {'uid': account_id, 'ok': True, 'earned_credit': 100,
+                    'credits': 100, 'message': '签到成功'}
+
+    def _run(self, adapter) -> dict:  # noqa: ANN001
+        with mock.patch.object(platforms_router, '_adapter',
+                               return_value=adapter):
+            return asyncio.run(platforms_router.checkin(
+                adapter.name, 'u1', body={'captcha_param': 'cap-1'},
+                user={'role': 'admin'}))
+
+    def test_captcha_param_is_forwarded_when_supported(self) -> None:
+        adapter = self._WithCaptcha()
+        out = self._run(adapter)
+        self.assertEqual(adapter.seen, ['cap-1'])
+        self.assertTrue(out['result']['ok'])
+
+    def test_captcha_param_is_ignored_by_other_platforms(self) -> None:
+        out = self._run(self._WithoutCaptcha())
+        self.assertEqual(out['result']['earned_credit'], 100)
+
+
 class AccountCheckinLockTest(_DbCase):
     """同一个账号的签到必须串行：手动与定时同时进来时只能有一次带收入。
 

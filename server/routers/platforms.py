@@ -984,8 +984,20 @@ def _log_platform_checkin(name: str, account: dict, result: dict,
 
 @router.post('/{name}/accounts/{account_id}/checkin')
 async def checkin(name: str, account_id: str,
+                  body: dict | None = Body(None),
                   user: dict = Depends(security.require_admin)) -> dict:
+    """执行一次签到。
+
+    `body.captcha_param`（可选）：小浣熊 1.3.0+ 的显式领取需要阿里云滑块，
+    无头环境过不了；用户在官方客户端过完滑块后可以把 `captcha_param` 提交进来，
+    服务端立刻 prepare + claim 一次。其它平台忽略该字段。
+    """
     adapter = _adapter(name)
+    # 直接调用（测试 / 内部）时 `body` 可能是 FastAPI 的默认 `Body` 对象，
+    # 不一定是 dict；统一归一，避免 AttributeError。
+    payload = body if isinstance(body, dict) else {}
+    captcha = str(payload.get('captcha_param')
+                  or payload.get('captchaParam') or '').strip()
     try:
         # 只为拿昵称 / 版本写签到记录；列表失败不应挡在签到前面（签到本身
         # 会给出真正的错误），记录里缺这些字段也能落库。
@@ -998,7 +1010,14 @@ async def checkin(name: str, account_id: str,
         account = {'uid': str(account_id or '')}
     try:
         async with _checkin_lock(name, account_id):
-            result = await adapter.checkin(account_id)
+            # 只有平台自己接受 `captcha_param` 时才透传；其它平台照常无参签到。
+            accepts_captcha = 'captcha_param' in inspect.signature(
+                adapter.checkin).parameters
+            if captcha and accepts_captcha:
+                result = await adapter.checkin(account_id,
+                                               captcha_param=captcha)
+            else:
+                result = await adapter.checkin(account_id)
             _log_platform_checkin(name, account, result, 'platform-manual')
     except PlatformError as exc:
         _log_platform_checkin(name, account, {'ok': False, 'message': exc.message},

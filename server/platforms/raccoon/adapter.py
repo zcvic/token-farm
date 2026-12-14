@@ -542,47 +542,63 @@ class RaccoonAdapter(PlatformAdapter):
             return ''
 
     async def _try_daily_claim(self, account: dict, access: str, *,
-                               proxy: str | None, timeout: float) -> dict:
+                               proxy: str | None, timeout: float,
+                               captcha: str = '') -> dict:
         """v1.3.0 的显式领取（`v2/daily-claim`，需要阿里云滑块验证码）。
 
-        `captcha_param` 只能由前端完成验证后产出，无头环境拿不到。只有账号上
-        显式保存了 `captchaParam`（人工在有效期内填进去的逃生口）才尝试；没有
-        就直接交给调用方报「需要人工领取」，**不要**用空验证码硬打——上游会回
+        `captcha_param` 只能由前端完成验证后产出，无头环境拿不到。来源有两条：
+        调用方本次显式传入（`checkin(captcha_param=...)`，人工在客户端过完滑块
+        后立刻提交），或账号上预存的 `captchaParam`（逃生口）。两者都没有就直接
+        交给调用方报「需要人工领取」，**不要**用空验证码硬打——上游会回
         `claim_busy`（503），既拿不到分还会给账号添一次失败记录。
 
-        返回 `{ok, attempted, points, message}`；鉴权 / 风控等真正的错误照常
-        抛出，只有「验证码 / 系统繁忙 / 今天已领」这三类在本地消化。
+        返回 `{ok, attempted, points, message, clear_captcha}`；鉴权 / 风控等真正
+        的错误照常抛出，只有「验证码 / 系统繁忙 / 今天已领 / 业务失败」这几类在
+        本地消化。`clear_captcha=True` 表示预存的那份验证码已经作废（一次性），
+        调用方要把它从账号上删掉，否则之后每次签到都会拿它撞同一个 1000201。
         """
-        captcha = str(account.get('captchaParam')
+        captcha = str(captcha or account.get('captchaParam')
                       or account.get('captcha_param') or '').strip()
         if not captcha:
             return {'ok': False, 'attempted': False, 'points': 0,
-                    'message': ''}
+                    'message': '', 'clear_captcha': False}
         try:
+            # 客户端领取请求写死 15s（`claimDailyPoints` 的 `timeout:15e3`）：
+            # `claim_token` 寿命短，等超过这个时长只会白占签到锁。
+            claim_timeout = min(timeout, C.DAILY_CLAIM_TIMEOUT)
             prep = await client.daily_claim_prepare(
-                account, access, proxy=proxy, timeout=timeout)
+                account, access, proxy=proxy, timeout=claim_timeout)
             result = await client.daily_claim(
                 account, access, prep.get('claim_token') or '', captcha,
-                proxy=proxy, timeout=timeout)
+                proxy=proxy, timeout=claim_timeout)
         except PlatformError as exc:
             if exc.code == 'daily_claim_already_claimed':
                 return {'ok': True, 'attempted': True, 'points': 0,
-                        'message': ''}
+                        'message': '', 'clear_captcha': True}
             if exc.code == 'daily_claim_captcha_invalid':
+                # 验证码是一次性的：这份已经作废，留着只会让后续签到继续失败。
                 return {'ok': False, 'attempted': True, 'points': 0,
-                        'message': '每日积分领取验证码无效或已过期，请重新验证'}
+                        'message': '每日积分领取验证码无效或已过期，请重新验证',
+                        'clear_captcha': True}
+            if exc.code == 'daily_claim_claim_failed':
+                # 1000206：验证码**已经通过**，是业务侧领取失败。提示用户重试
+                # 验证码是错的（再滑一次也没用），也不能记成「今天没发」。
+                return {'ok': False, 'attempted': True, 'points': 0,
+                        'message': '小浣熊每日领取未成功（验证已通过，业务侧失败），请稍后重试',
+                        'clear_captcha': True}
             if exc.code in ('daily_claim_captcha_unavailable',
                             'daily_claim_claim_busy',
                             'daily_claim_claim_processing',
                             'daily_claim_claim_expired'):
                 return {'ok': False, 'attempted': True, 'points': 0,
-                        'message': '小浣熊每日领取暂时不可用，请稍后重试'}
+                        'message': '小浣熊每日领取暂时不可用，请稍后重试',
+                        'clear_captcha': False}
             raise
         return {'ok': True, 'attempted': True,
                 'points': int(result.get('granted_points') or 0),
-                'message': ''}
+                'message': '', 'clear_captcha': True}
 
-    async def checkin(self, account_id: str) -> dict:
+    async def checkin(self, account_id: str, *, captcha_param: str = '') -> dict:
         """每日积分：触发上游发放，再按账单核对今天的 `daily_grant`。
 
         两个入口**都要打**（`client.claim_daily_grant` 已串好）：桌面端
@@ -604,6 +620,9 @@ class RaccoonAdapter(PlatformAdapter):
         表示今天需要在小浣熊客户端点「领取」并过阿里云滑块（无头环境做不到），
         这时失败提示必须指向「客户端领取」而不是「去登录」；`claimed` 则是今天
         已领，照常按账单核对。详见 `_try_daily_claim`。
+
+        `captcha_param` 是可选的显式逃生口：用户在客户端过完滑块后，把
+        `captcha_param` 提交进来，这里会立刻 prepare + claim 一次。
         """
         account = self._require(account_id)
         uid = str(account.get('uid') or '')
@@ -611,12 +630,16 @@ class RaccoonAdapter(PlatformAdapter):
         # 各自领取一次，把同一笔收入重复写进流水。
         async with self._checkin_lock(uid):
             fresh = store.read_account(uid) or account
-            return await self._checkin_locked(fresh)
+            return await self._checkin_locked(
+                fresh, captcha_param=captcha_param)
 
-    async def _checkin_locked(self, account: dict) -> dict:
+    async def _checkin_locked(self, account: dict, *,
+                              captcha_param: str = '') -> dict:
         uid = str(account.get('uid') or '')
         cached = self._cached_checkin(account)
-        if cached is not None:
+        # 显式带了验证码 = 用户刚在客户端过完滑块，必须真的去打一次领取；
+        # 命中「今日已签」缓存会把它吞掉，用户会以为点了没反应。
+        if cached is not None and not captcha_param:
             return cached
 
         proxy = self._proxy_for(account)
@@ -650,9 +673,19 @@ class RaccoonAdapter(PlatformAdapter):
         # points=0 的占位值），对外统一报空串，别让界面显示成「今天已领」。
         claim_status = ''
         claim_points = 0
+        # 这份领取状态属于哪一天（`business_date_timestamp`，北京时间）。
+        # 客户端的每日去重键就带它；宽限窗口里上游可能还挂着**昨天**的
+        # `claimable`，把它当今天会误报「待领取」。
+        claim_day = str(claim.get('business_date') or '').strip()
+        claim_stale = bool(claim_day) and claim_day != client.beijing_date()
         if claim_enabled:
             claim_status = str(claim.get('status') or '').strip()
             claim_points = int(claim.get('points') or 0)
+            if claim_stale:
+                # 昨天的遗留状态：不参与今天的判定（`claimed` 不能说明今天已领，
+                # `claimable` 也不能说明今天还要领）。
+                claim_status = ''
+                claim_points = 0
         claim_error = ''
         fresh_grant = False
         # 今天的发放已经在账上就不用再领（宽限窗口里只到账昨天那笔时要领）。
@@ -660,7 +693,15 @@ class RaccoonAdapter(PlatformAdapter):
             and not (reward > 0 and counted_day == today)
         if pending_claim:
             outcome = await self._try_daily_claim(
-                account, access, proxy=proxy, timeout=timeout)
+                account, access, proxy=proxy, timeout=timeout,
+                captcha=captcha_param)
+            if outcome.get('clear_captcha') and not captcha_param:
+                # 预存的验证码是一次性的，失败/用掉后必须删掉，否则之后每次
+                # 签到都会拿同一份废码去撞 1000201。
+                try:
+                    store.patch_account(uid, {'captchaParam': ''})
+                except (ValueError, OSError):
+                    pass
             if outcome.get('ok'):
                 claim_status = 'claimed'
                 points = int(outcome.get('points') or 0)
@@ -687,6 +728,10 @@ class RaccoonAdapter(PlatformAdapter):
                 fresh_grant = points > 0
             else:
                 claim_error = str(outcome.get('message') or '')
+                if outcome.get('attempted'):
+                    # 真的打了上游、只是没领到：状态已经不再是「待领取」，
+                    # 报同一句「请去客户端领取」会让用户重复做无效动作。
+                    claim_status = 'failed' if claim_error else claim_status
         # 「本次触发」的三种证据，按可信度从高到低：
         #   ① 上游明说这次请求发了分（`granted`）；
         #   ② 弹窗里带了积分（弹窗只在真发分时出现）；
@@ -715,14 +760,15 @@ class RaccoonAdapter(PlatformAdapter):
                 counted_day = counted_day or today
                 fresh_grant = True
         ok = reward > 0
-        if claim_enabled and claim_status == 'claimable':
+        if claim_enabled and claim_status in ('claimable', 'failed'):
             if counted_day == today:
                 # 今天确实到账了（哪怕上游还标着 claimable）：按已领记，避免
                 # 界面同时显示「已签到」和「待领取」。
                 claim_status = 'claimed'
             else:
-                # 显式领取没完成（没验证码 / 验证失败）= 今天确实没领到。
-                # `status` 是权威信号：宽限窗口里看到的昨天那笔不能算今天已签。
+                # 显式领取没完成（没验证码 / 验证失败 / 业务失败）= 今天确实
+                # 没领到。`status` 是权威信号：宽限窗口里看到的昨天那笔不能
+                # 算今天已签。
                 ok = False
                 reward = 0
                 counted_day = None
@@ -745,15 +791,22 @@ class RaccoonAdapter(PlatformAdapter):
             # 并过阿里云滑块；再提示「去登录客户端」只会让用户做无效操作。
             message = ('今日积分需要在小浣熊客户端点「领取」并完成验证码'
                        f'（约 {claim_points or 300} 分）')
+        elif claim_enabled and claim_status == 'failed' and not ok:
+            message = '今日积分领取未成功（验证已通过，业务侧失败），请稍后重试'
         elif claim_enabled and claim_status == 'claimed' and not ok:
             message = '今日积分已在客户端领取，但账单尚未入账（稍后重试）'
+        elif claim_enabled and claim_stale and not ok:
+            # 上游还挂着昨天的领取状态：今天到底要不要领还没算出来。让用户
+            # 打开客户端看一眼即可，别断言「今天没发」。
+            message = '今日领取状态尚未刷新，请打开小浣熊客户端确认领取'
         else:
             message = (str(grant.get('toast') or '')
                        or ('今日已签到' if already else
                            ('签到成功' if ok else
                             '今日每日积分尚未发放（需当天登录小浣熊客户端）')))
-        if not ok and not claim_error and not (
-                claim_enabled and claim_status in ('claimable', 'claimed')):
+        if not ok and not claim_error and not claim_stale and not (
+                claim_enabled and claim_status in ('claimable', 'claimed',
+                                                   'failed')):
             # 「今天没到账」有两种截然不同的原因：上游还没发（等一等就好），
             # 与这个会话已经不被上游信任（再点多少次都不会发，必须网页重登）。
             # 只有会话状态接口知道后者，读不到就保持上面那句中性提示。
@@ -839,8 +892,9 @@ class RaccoonAdapter(PlatformAdapter):
     async def credits(self, account_id: str) -> dict:
         """积分余额 + 到期明细快照（默认 60 秒缓存）。
 
-        余额来自 `points/v1/balance`；到期明细来自 `points/v1/bills?type=income`
-        的发放条目（`expire_at`）。`daily_points` 是会过期那一池的剩余数，
+        余额来自 `points/v1/balance`；到期明细来自积分账单的发放条目
+        （`client.bills`：官方客户端走 `points/v2/bills` + cursor，本仓 v2 优先、
+        404/405 才退回 v1）的 `expire_at`。`daily_points` 是会过期那一池的剩余数，
         与账单发放总额的差值就是已消耗部分，按最早到期先扣（FIFO）后才是
         每个到期时刻真正还能花的金额。
         """

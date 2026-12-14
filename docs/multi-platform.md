@@ -2432,8 +2432,9 @@ API，协议事实来自其网页 / 桌面客户端共用的私有后端，核�
   `data.{available_points,daily_points,monthly_points,reward_points,topup_points}`
   （数字或字符串，统一转数值）。`credits()` 返回 `credits` / `remain` /
   `daily_points` / `monthly_points` 等，默认 60 秒缓存。
-- 明细 = `GET /api/web/points/v1/bills?paging.limit=&paging.offset=0`（v2 是
-  `.../points/v2/bills`，字段相同），列表在 `data.items[]`，字段
+- 明细 = `GET /api/web/points/v2/bills?paging.limit=&type=income[&cursor=]`
+  （官方客户端 1.3.2 走 v2 + cursor；v1 `.../points/v1/bills` 仍可用、字段相同，
+  本仓 v2 优先、404/405 才退回 v1），列表在 `data.items[]`，字段
   `bill_id/client_type/event_name/biz_type/points/created_at`，发放条目另有
   `grant_at` / `expire_at`；`type=income` 只看发放。签到与到期明细都用它。
 - **到期明细**：每日 `daily_grant` 300 分带 `expire_at`（`grant_at` + 168h
@@ -2453,16 +2454,25 @@ API，协议事实来自其网页 / 桌面客户端共用的私有后端，核�
     `data.daily_point_claim={enabled,status,points,business_date}`，只有
     `enabled===true && status==="claimable"` 才表示今天还没领；`claimed` 是已领
     （登录发放或显式领取都算），`enabled=false` 只是没有这个入口，**不能**当成
-    「今天没发」。真要领取需先 `POST /api/web/points/v2/daily-claim/prepare`
+    「今天没发」。`business_date_timestamp` 是这份状态**属于哪一天**（客户端用它
+    做 localStorage 每日去重键），宽限窗口里指向昨天的遗留状态不参与今天的判定。
+    真要领取需先 `POST /api/web/points/v2/daily-claim/prepare`
     拿 `claim_token`，再带阿里云滑块产出的 `captcha_param` 调
     `POST /api/web/points/v2/daily-claim`（成功回
     `{status:"claimed",granted_points,available_points,expire_at}`）。滑块无头
-    环境拿不到，所以只在账号上显式存了 `captchaParam`（人工逃生口）时才尝试；
-    否则如实提示「需要客户端人工领取」，**不空打**上游——空验证码会回
-    `1000208 claim_busy`，既拿不到分还多一次失败记录。错误码 1000201~1000208，
-    其中 `1000204 already_claimed` 当「今天已领」处理，不记失败。
+    环境拿不到，所以只在拿到验证码时才尝试——来源是签到接口的
+    `body.captcha_param`，或账号上预存的 `captchaParam`（人工逃生口）。预存的
+    验证码是一次性的，领取成功 / 1000201 / 1000206 后立刻清空。没有验证码就
+    如实提示「需要客户端人工领取」，**不空打**上游（空值会回 `1000208`
+    `claim_busy`，既拿不到分还多一次失败记录）。客户端错误表只有
+    1000201~1000207：`1000204 already_claimed` 当「今天已领」处理；
+    `1000206 failed` 是验证码已过、业务侧失败，提示「稍后重试」而不是让用户再滑
+    一次；服务端另可能回 `1000208 claim_busy`（并发领取），映射成 503 可重试。
+    显式带 `captcha_param` 的调用会跳过「今日已签」缓存，保证用户过完滑块后真的
+    打一次领取。
   - **账单核对**：`checkin` 先打 grant、没发分再读 setting_info，然后查
-    `bills(type=income)`，
+    `bills(type=income)`（官方客户端 1.3.2 走 `points/v2/bills` + cursor；
+    本仓 v2 优先、404/405 才退回 v1），
     **只认 `biz_type=daily_grant`** 且
     `points > 0` 的条目：`reward_grant`（登录奖励 / 新人礼包）与
     `daily_makeup:*`（补签）都不是当天签到，不能算。归属日优先 `grant_at`

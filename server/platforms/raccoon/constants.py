@@ -57,6 +57,10 @@ DAILY_CLAIM_PATH = '/daily-claim'
 DAILY_CLAIM_CAPTCHA_SCENE = '1pkmy0x3'
 DAILY_CLAIM_CAPTCHA_PREFIX = 'hk1r5l'
 #: `daily-claim` 的业务错误码（客户端 `account.dailyClaim.errors` 同一套）。
+#: 1.3.2 的 asar 只有 1000201~1000207 七个码，其中 `1000206 claim_failed` 是
+#: 「验证码过了、但业务侧领取失败」，**不是**验证码问题，不能提示用户重试
+#: 验证码。1000208 不在客户端错误表里，但历史上见过并发领取回 busy；保留映射
+#: 成 503，最坏情况也只是被当成可重试，不会误判成参数错误。
 #: 值是我们内部用的稳定错误码，`already_claimed` 由适配器当成「今天已领」。
 DAILY_CLAIM_CODES: dict[int, str] = {
     1000201: 'captcha_invalid',
@@ -134,6 +138,9 @@ CHAT_TIMEOUT = 600.0
 CHAT_IDLE_TIMEOUT = 120.0
 BALANCE_TIMEOUT = 20.0
 BILLS_TIMEOUT = 20.0
+# 显式领取的请求超时：客户端 `claimDailyPoints` 写死 `timeout:15e3`。领取
+# `claim_token` 寿命很短，等太久没有意义，也只会让签到串行锁多占一会儿。
+DAILY_CLAIM_TIMEOUT = 15.0
 
 # ── 对话默认值 ─────────────────────────────────────────────
 # 参考实现实测：给上游预留过大的输出预算更容易触发风控，默认 16k 是折中；

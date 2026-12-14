@@ -25,6 +25,7 @@ import time
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, AsyncIterator
+from urllib.parse import urlencode
 
 import httpx
 
@@ -1233,6 +1234,11 @@ def daily_claim_state(data: object) -> dict:
     客户端只在 `enabled === true && status === "claimable"` 时显示「领取」按钮：
     `claimed` 表示当天已领（无论是登录发放还是显式领取），`enabled=false` 表示
     这个账号 / 版本没有显式领取入口，**不能**当成「今天没发」。
+
+    `business_date` 是这份状态**属于哪一天**（客户端拿它做 localStorage 的
+    每日去重键 `office:daily-claim:<owner>:<business_date_timestamp>`）。它是
+    「今天的 claimable」还是「昨天遗留的 claimable」的权威判据：凌晨宽限窗口
+    里账单可能只到账昨天那笔，只看 `status` 会把昨天的待领取当成今天的。
     """
     raw = data.get('daily_point_claim') if isinstance(data, dict) else None
     raw = raw if isinstance(raw, dict) else {}
@@ -1302,7 +1308,7 @@ async def _grant_via_setting_info(account: dict, token: str, *,
 
 async def daily_claim_prepare(account: dict, token: str, *,
                               proxy: str | None = None,
-                              timeout: float = C.BALANCE_TIMEOUT) -> dict:
+                              timeout: float = C.DAILY_CLAIM_TIMEOUT) -> dict:
     """`POST /api/web/points/v2/daily-claim/prepare`（1.3.0 显式领取第一步）。
 
     返回 `{claim_token, points, business_date, registered_at}`。`claim_token`
@@ -1341,7 +1347,7 @@ async def daily_claim_prepare(account: dict, token: str, *,
 async def daily_claim(account: dict, token: str, claim_token: str,
                       captcha_param: str, *,
                       proxy: str | None = None,
-                      timeout: float = C.BALANCE_TIMEOUT) -> dict:
+                      timeout: float = C.DAILY_CLAIM_TIMEOUT) -> dict:
     """`POST /api/web/points/v2/daily-claim`：带验证码真正领取。
 
     `captcha_param` 是阿里云验证码 2.0（popup 滑块）验证通过后的 token，
@@ -1409,9 +1415,18 @@ def _daily_claim_error(payload: object, fallback: str) -> PlatformError | None:
 
 
 async def bills(token: str, *, limit: int = 20, kind: str = 'all',
-                proxy: str | None = None,
+                cursor: str = '', proxy: str | None = None,
                 timeout: float = C.BILLS_TIMEOUT) -> list[dict]:
     """积分账单列表（`data.items[]`）。
+
+    官方客户端（1.3.2 asar `getBills`）走的是 **v2 + cursor**：
+
+        GET /api/web/points/v2/bills?paging.limit=<n>&type=<t>[&cursor=<c>]
+
+    响应用 `data.next_cursor` / `data.has_more` 翻页。旧实现用
+    `points/v1/bills?paging.offset=0`——v1 仍然可用且字段相同，但 offset
+    分页在发放条目变多后会漏页（签到只看第一页的 `daily_grant`）。这里改走
+    v2：拉不到（老账号 / 灰度）时再退回 v1，保证签到核对不因接口版本差异中断。
 
     `kind` 对应上游 `type`：`all` / `income`（只看发放） / `expense`。签到与
     到期明细只看发放，用 `income` 可以避免大量消耗记录把发放条目挤出第一页。
@@ -1420,6 +1435,37 @@ async def bills(token: str, *, limit: int = 20, kind: str = 'all',
     kind = str(kind or 'all').strip()
     if kind not in ('all', 'income', 'expense'):
         kind = 'all'
+    query = {'paging.limit': str(limit), 'type': kind}
+    if cursor:
+        query['cursor'] = cursor
+    url = f'{C.POINTS_V2_BASE}{C.BILLS_PATH}?{urlencode(query)}'
+    try:
+        response = await _request(
+            'GET', url, token=token, headers=_headers({}, token),
+            proxy=proxy, timeout=timeout)
+    except httpx.HTTPError as exc:
+        raise _network_error(exc) from exc
+    payload = _json(response)
+    error = classify(response.status_code, payload, '查询小浣熊积分账单失败')
+    if error is not None:
+        # v2 不存在 / 未对账号开放时才退回 v1：鉴权、风控与 5xx 必须如实上报，
+        # 否则会拿一个空账单把签到判成「今天没发」。
+        if response.status_code in (404, 405) and not cursor:
+            return await _bills_v1(
+                token, limit=limit, kind=kind, proxy=proxy, timeout=timeout)
+        raise error
+    body = payload if isinstance(payload, dict) else {}
+    data = body.get('data') if isinstance(body.get('data'), dict) else {}
+    items = data.get('items')
+    if not isinstance(items, list):
+        items = body.get('items')
+    return [item for item in items if isinstance(item, dict)] \
+        if isinstance(items, list) else []
+
+
+async def _bills_v1(token: str, *, limit: int, kind: str,
+                    proxy: str | None, timeout: float) -> list[dict]:
+    """老接口兜底：`points/v1/bills?paging.offset=0`（字段与 v2 相同）。"""
     url = (f'{C.POINTS_BASE}{C.BILLS_PATH}'
            f'?paging.limit={limit}&paging.offset=0&type={kind}')
     try:

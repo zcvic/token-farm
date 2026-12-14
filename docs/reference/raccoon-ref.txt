@@ -206,12 +206,15 @@
 #     data.{available_points,daily_points,monthly_points,reward_points,
 #     topup_points}（数字或字符串）。`daily_points` 是「会过期那一池」的剩余数。
 #     → client.balance、adapter.credits
-#   · 账单：GET /api/web/points/v1/bills?paging.limit=&paging.offset=0
-#     （v2 是 .../points/v2/bills，两者字段相同）
+#   · 账单：GET /api/web/points/v2/bills?paging.limit=&type=income[&cursor=]
+#     官方客户端 1.3.2 的 `getBills` 走 **v2 + cursor**：limit 在
+#     `paging.limit`，翻页用响应里的 data.next_cursor / data.has_more，不再是
+#     `paging.offset`。v1（/api/web/points/v1/bills?paging.limit=&paging.offset=0）
+#     仍可用且字段相同，本仓只在 v2 回 404/405 时退回 v1。
 #     列表在 data.items[]；字段 bill_id/client_type/event_name/biz_type/points/
 #     created_at，发放条目另有 grant_at / expire_at。
 #     `type=income` 只返回发放、`expense` 只返回消耗。
-#     → client.bills(kind=...)
+#     → client.bills(kind=..., cursor=...)（v2 优先，_bills_v1 兜底）
 #   · 到期：`daily_grant`（每日 300 分）带 expire_at，为 grant_at + 168h - 1s
 #     （北京时间第 7 天 23:59:59，grant_at 为当天 00:00:00）；`reward_grant`
 #     （登录奖励 / 新人礼包）没有 expire_at，不过期。`daily_points` 与发放总额的差值
@@ -289,6 +292,25 @@
 #       created_at=12:39:24、grant_at=当天 00:00、expire_at=+6d 23:59:59。
 #       此时 POST /api/web/desktop/v1/login/points/grant 仍回 granted=false。
 #       → 「已领」与「本次没发」必须靠 daily_point_claim.status 区分。
+#   · 真机样本（2026-12-14，安装版 1.3.2 / box-agent-runtime 1.0.8，个人版）：
+#       balance: available_points=6712、daily_points=712、monthly_points=0、
+#       reward_points=6000。
+#       bills：points/v1/bills 与 points/v2/bills 返回**同形状**（data.items[]，
+#       16 条），v1 路径仍有效；官方客户端已改走 v2 + cursor。
+#       POST points/v2/daily-claim/prepare：只带 Authorization + 浏览器 UA
+#       （不带 X-Client-*、不带 X-Org-Code）也回 200，data={claim_token,
+#       business_date:"2026-12-14", points:300, registered_at}。
+#       POST points/v2/daily-claim 带假验证码 → 400 code=1000201、
+#       biz_code=POINTS_DAILY_CLAIM_CAPTCHA_INVALID、"验证失败，请重新验证"
+#       （账号当天已领也仍回验证码错 → 验证码校验先于「已领」判定）。
+#       POST desktop/v1/login/points/grant 在最小头 / 渲染器头 / 本仓现状头
+#       三种组合下都回 200 {"granted":false,"popup":null}：grant 已不按头族
+#       区分，多带 X-Client-Device-ID / Accept-Language / 空 X-Org-Code 无害。
+#       GET office/v3/setting_info 最小头 200：
+#       daily_point_claim={enabled:true,status:"claimed",points:300,
+#       business_date_timestamp:1797177600000}（=2026-12-14 00:00+08:00）。
+#       本仓 adapter.checkin() 实跑：ok=true、already=true、reward=300、
+#       earned_credit=300、claim_status=claimed、bills_scanned=16。
 #   · 1.3.0 显式领取链路（真机 2026-12-10 实测；此前 ref 记的 404 已过时）：
 #       POST /api/web/points/v2/daily-claim/prepare   body {}
 #         → {claim_token:"97be…", business_date:"2026-12-10", points:300,
@@ -302,33 +324,53 @@
 #         captcha_param=""      → HTTP 400 code=100000 request_body_error
 #         captcha_param="x"*32  → HTTP 400 code=1000201 captcha_invalid
 #         缺 captcha_param 键    → HTTP 503 code=1000208 claim_busy
-#       业务错误码（客户端 account.dailyClaim.errors 同一套）：
-#         1000201 captcha_invalid      验证码错 → 重新验证
+#       业务错误码（客户端 account.dailyClaim.errors 同一套；1.3.2 asar 里只有
+#       1000201~1000207 七个，1000208 只出现在服务端响应）：
+#         1000201 captcha_invalid      验证码错 → 重新验证（**优先于「已领」**：
+#                                      今天已领但验证码错，回的仍是 1000201）
 #         1000202 captcha_unavailable  验证码服务不可用
 #         1000203 / 1000207 expired    claim_token 过期 → 重新 prepare
 #         1000204 already_claimed      今天已领 → 当成成功
 #         1000205 processing           处理中 → 稍后查状态
-#         1000206 failed               领取失败
-#         1000208 claim_busy           系统繁忙 → 稍后重试
+#         1000206 failed               验证码已过、业务侧领取失败 → 不能提示
+#                                      「重新验证」（再滑也没用），保留状态待重试
+#         1000208 claim_busy           系统繁忙 / 并发领取 → 稍后重试
 #       → client.daily_claim_state / daily_claim_prepare / daily_claim
-#   · 签到口径（adapter.checkin，1.3.0）：
+#   · 签到口径（adapter.checkin，1.3.x）：
 #       ① 先 grant + setting_info（老链路照旧），拿到 daily_point_claim；
-#       ② `enabled && claimable` 且账单今天没有发放时，只有在账号上显式保存了
-#          `captchaParam`（人工逃生口）才 prepare → claim；否则**不空打**上游
-#          （会 503），直接报「需要在客户端领取并完成验证码」；
+#          `business_date_timestamp` 是这份状态**属于哪一天**（客户端用它做
+#          localStorage 每日去重键），宽限窗口里指向昨天的遗留状态不参与今天
+#          的判定（`claimed` 不能说明今天已领，`claimable` 也不能说明今天要领）。
+#       ② `enabled && claimable`（且是今天）且账单今天没有发放时，只有拿到了
+#          `captcha_param` 才 prepare → claim；来源是本次显式入参（checkin 路由
+#          `body.captcha_param`）或账号上预存的 `captchaParam`（人工逃生口）。
+#          两者都没有就**不空打**上游（会 503），直接报「需要在客户端领取并
+#          完成验证码」。
 #          （2026-12 实测服务端提交 captcha_param 大概率 1000201，见下条）
-#       ③ `claimed` + 账单有今天的 daily_grant = 今天已签（earned 只记一次）；
-#       ④ `enabled=false` 完全走老口径（popups / bills），不能被当成「今天没发」。
-#       结果里多带 `claim_status`，并落盘到账号 `checkin.claim_status`。
+#       ③ 预存的验证码是一次性的：领取成功 / 1000201 / 1000206 之后清空账号上
+#          的 `captchaParam`，否则之后每次签到都拿同一份废码撞 1000201。
+#       ④ `claimed` + 账单有今天的 daily_grant = 今天已签（earned 只记一次）；
+#          `1000204 already_claimed` 同样按今天已领处理并重读账单。
+#       ⑤ `enabled=false` 完全走老口径（popups / bills），不能被当成「今天没发」。
+#       结果里多带 `claim_status`（`claimable` / `claimed` / `failed` / 空），
+#       并落盘到账号 `checkin.claim_status`。
+#       显式带 `captcha_param` 调用时**跳过**「今日已签」缓存：用户刚过完滑块，
+#       必须真的打一次领取，否则会以为点了没反应。领取请求超时按客户端的 15s
+#       （`claimDailyPoints` 的 `timeout:15e3`）封顶。
 #     → 回归：test_setting_info_parses_daily_point_claim_state、
 #       test_daily_claim_maps_business_codes、
 #       test_daily_claim_rejects_missing_captcha_locally、
+#       test_bills_uses_official_v2_cursor_endpoint、
+#       test_bills_falls_back_to_v1_only_when_v2_is_absent、
 #       test_checkin_reports_client_claim_when_daily_claim_is_claimable、
 #       test_checkin_accepts_claimed_daily_points_from_bills、
 #       test_checkin_reports_claimed_but_missing_bill、
 #       test_checkin_normalizes_claimable_when_points_already_landed、
 #       test_checkin_claims_when_captcha_param_is_available、
 #       test_checkin_reports_captcha_error_without_marking_success、
+#       test_checkin_marks_business_failure_after_captcha_passed、
+#       test_checkin_ignores_stale_daily_claim_business_date、
+#       test_checkin_explicit_captcha_bypasses_today_cache、
 #       test_checkin_treats_already_claimed_as_today_claimed、
 #       test_checkin_keeps_legacy_flow_when_daily_claim_is_disabled。
 #   · 2026-12 起服务端裸领失效（raccoon/coding2api `8d43b9768d`，三真号实测）：
@@ -342,22 +384,28 @@
 #       登录 cookie 要经 CDP `Network.getAllCookies` 读取（`context.cookies()`
 #       实测为空）。「已领」以 `setting_info.daily_point_claim` 判定，不看首页
 #       文案（领完后卡片整块消失，会被误判成「找不到入口」）。
-#       本仓未接浏览器侧车：保留 `captchaParam` 人工逃生口，但服务端提交已知
+#       本仓未接浏览器侧车：保留 `captcha_param` 人工逃生口（账号字段
+#       `captchaParam` 或签到接口 `body.captcha_param`），但服务端提交已知
 #       大概率 1000201；失败文案指向客户端网页领取，不把失败伪装成成功。
 #   · 流式 usage（raccoon/coding2api `3657a12f94`）：上游只在请求带
 #       `stream_options.include_usage=true` 时回末帧 usage；本仓 gateway 出口已
 #       统一注入（gateway.py / anthropic.py / responses.py），raccoon client 的
 #       `verbose: true` 是官方客户端另一条字段，两者都要保留。
 
-#   · 客户端 1.3.0 的领取调用（asar 实证）：
+#   · 客户端 1.3.2 的领取调用（asar 实证；1.3.0 起就是这套）：
 #       ① 登录发放：`fetchWithAuth` POST /api/web/desktop/v1/login/points/grant，
 #          头只带 X-Client-Platform（按 UA 归一 desktop-windows）、
-#          X-Client-Version=v<clientInfo.version>（1.3.0 即 v1.3.0）、有 orgCode
+#          X-Client-Version=v<clientInfo.version>（1.3.2 即 v1.3.2）、有 orgCode
 #          才带 X-Org-Code；**不带请求体**。仅当 data.granted 为真才弹 popup。
 #       ② 显式领取：daily_point_claim 为 enabled && claimable 时用户点「领取」→
 #          初始化阿里云滑块 → 验证通过拿 captcha_param → prepare → claim；
 #          客户端只在 status==="claimed" 且 granted_points / available_points 都是
 #          数字时认账，否则按「结果未确认」重试（52462 chunk 的状态机）。
+#          `prepareDailyClaim` / `claimDailyPoints` 只额外带 X-Org-Code（且仅
+#          org 模式），`claimDailyPoints` 写死 `timeout:15e3`。
+#       ③ 每日弹窗去重：localStorage 键 `office:daily-claim:<owner>[:pro]` 记
+#          `business_date_timestamp`，同一天同一业务日只弹一次；`qualification`
+#          变化会重置本地 claim 状态。
 
 # 账号导入
 #   · 桌面客户端登录态（安装版 1.2.x / 1.3.x）：
