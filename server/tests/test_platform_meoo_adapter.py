@@ -105,11 +105,8 @@ class MeooClientTest(unittest.TestCase):
         body = client.fit_body(
             {'messages': [{'role': 'user', 'content': 'x' * 200_000}]}, 5_000)
         content = body['messages'][0]['content']
-        self.assertLessEqual(len(json.dumps(body, ensure_ascii=False).encode()),
-                             len(json.dumps({'messages': [{'role': 'user',
-                                                           'content': content}]},
-                                            ensure_ascii=False).encode()))
-        self.assertIn('omitted', content)
+        self.assertIn('已截断', content)
+        self.assertLessEqual(len(content.encode('utf-8')), 5_000)
 
     def test_fit_body_keeps_last_message(self) -> None:
         body = client.fit_body({'messages': [
@@ -121,6 +118,69 @@ class MeooClientTest(unittest.TestCase):
     def test_fit_body_leaves_small_body_untouched(self) -> None:
         payload = {'messages': [{'role': 'user', 'content': 'hi'}]}
         self.assertEqual(client.fit_body(payload, 100_000), payload)
+
+    def test_fit_body_never_splits_a_multibyte_character(self) -> None:
+        """裁剪按字节做，但不能切出半个码点（中文 3 字节、emoji 4 字节）。"""
+        body = client.fit_body(
+            {'messages': [{'role': 'user', 'content': '中文😀' * 20_000}]}, 4_001)
+        content = body['messages'][0]['content']
+        self.assertLessEqual(len(content.encode('utf-8')), 4_001)
+        self.assertNotIn('\ufffd', content)          # 没有替换字符
+        self.assertIn('已截断', content)
+
+    def test_fit_body_keeps_tools_even_when_body_is_trimmed(self) -> None:
+        tools = [{'type': 'function',
+                  'function': {'name': 'f', 'parameters': {'type': 'object'}}}]
+        body = client.fit_body({'messages': [
+            {'role': 'user', 'content': 'a' * 50_000},
+            {'role': 'user', 'content': 'final'},
+        ], 'tools': tools}, 2_000)
+        self.assertEqual(body['tools'], tools)
+        self.assertEqual(body['messages'][-1]['content'], 'final')
+
+    def test_fit_body_drops_history_images_before_whole_messages(self) -> None:
+        """历史 base64 图最占地方：先去掉图，别把整段对话都丢了。"""
+        image = 'data:image/png;base64,' + 'A' * 200_000
+        body = client.fit_body({'messages': [
+            {'role': 'user', 'content': [
+                {'type': 'text', 'text': '看图'},
+                {'type': 'image_url', 'image_url': {'url': image}},
+            ]},
+            {'role': 'assistant', 'content': '看到了'},
+        ]}, 8_000)
+        self.assertEqual(len(body['messages']), 2)
+        self.assertEqual(body['messages'][0]['content'],
+                         [{'type': 'text', 'text': '看图'}])
+
+    def test_fit_body_drops_tool_pair_together(self) -> None:
+        """带 tool_calls 的 assistant 和它的 tool 结果一起丢，不留孤立 tool。"""
+        body = client.fit_body({'messages': [
+            {'role': 'system', 'content': 's'},
+            {'role': 'user', 'content': 'q'},
+            {'role': 'assistant', 'content': '', 'tool_calls': [
+                {'id': 'c1', 'type': 'function',
+                 'function': {'name': 'f', 'arguments': '{}'}}]},
+            {'role': 'tool', 'tool_call_id': 'c1', 'content': 'r' * 5000},
+            {'role': 'assistant', 'content': 'a'},
+            {'role': 'user', 'content': 'final'},
+        ]}, 900)
+        roles = [(m['role'], m.get('tool_call_id')) for m in body['messages']]
+        self.assertNotIn(('tool', 'c1'), roles)
+        self.assertFalse(any(m.get('tool_calls') for m in body['messages']))
+        self.assertEqual(body['messages'][-1]['content'], 'final')
+        self.assertEqual(body['messages'][0]['content'], client.HISTORY_NOTE)
+
+    def test_fit_body_keeps_tool_turn_intact_when_it_reaches_the_end(self) -> None:
+        """本轮刚执行完工具：结果一直延伸到末尾，不能把这一轮拆坏。"""
+        body = client.fit_body({'messages': [
+            {'role': 'system', 'content': 's'},
+            {'role': 'assistant', 'content': '', 'tool_calls': [
+                {'id': 'c1', 'type': 'function',
+                 'function': {'name': 'f', 'arguments': '{}'}}]},
+            {'role': 'tool', 'tool_call_id': 'c1', 'content': 'r' * 300},
+        ]}, 400)
+        self.assertEqual([m['role'] for m in body['messages']],
+                         ['system', 'assistant', 'tool'])
 
     def test_chat_body_fills_default_model(self) -> None:
         payload = {'messages': [{'role': 'user', 'content': 'hi'}]}

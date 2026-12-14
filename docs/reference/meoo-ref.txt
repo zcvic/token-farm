@@ -22,8 +22,11 @@
 #       POST /chat/completions   Authorization: Bearer <projectAk>
 #     请求头 `X-Meoo-Client: cli`，UA 固定 Chrome/147。
 #     → client.chat / open_chat / fetch_models + catalog.from_gateway
-#   · 请求体硬上限：网关单请求体 1 MiB，超了 413。`fit_body` 先按字节预算
-#     （900 KiB）裁剪最长文本、保留 system 与最后一条消息；仍 413 时压一半重试。
+#   · 请求体硬上限：网关单请求体 1 MiB，超了 413。`fit_body` 逐级加重、每步
+#     达标即停：① 去掉非最后一条消息里的图片；② 单条超 48 KiB 掐头去尾；
+#     ③ 从最旧一端整条丢（保留开头 system 与最后一条），带 `tool_calls` 的
+#     assistant 与配对的 `tool` 结果成组删除，结果延伸到末尾时停手；④ 最后一条
+#     的图片也去掉；⑤ 按剩余预算精确截断文本。仍 413 时压一半重试。
 #     → client.fit_body + constants.MAX_BODY_BYTES
 #   · CLI 兼容通道：https://meoo.com/open/v1/cli-compat
 #       GET  account/identity          身份
@@ -73,4 +76,19 @@
 #     每日积分错误路径，复用 openai_gateway 清洗器。
 #   · 已取 `9cd8120e8d`（meoo 0.1.2 等）：错误正文统一剥 HTML / 脱敏 / 封顶，
 #     落点同上；回归 server/tests/test_platform_gateway_sanitizer.py。
+
+# 已落地 / 未同步评估（meoo，2026-12-14，checked 45c4d5e3c7）
+#   · 已落地 `0ba441a1b0`（meoo 0.1.3）的项目选择链（协议事实见上）：落点
+#     client.select_project_candidates / default_project_of；adapter 开通项目 AK
+#     时带上账号上次的 `project` 与 identity 给的 `defaultProject`，刷新时把
+#     identity 的默认项目落盘。回归：test_platform_meoo_adapter 的项目选择顺序 /
+#     显式落空报错 / 显式项目读不到 AK 不回退 / 属主隔离 / 默认项目优先 /
+#     刷新落盘默认项目 / 对话时透传上次与默认项目用例。
+#   · 已落地 `be2f1e1d15`（meoo 0.1.4）的半成品项目复用：落点
+#     client.half_made_projects + ensure_project_ak；开通逻辑抽到 _cloud_project_ak
+#     供新建与复用共用。回归：半建项目复用用例。
+#   · 已落地同批 body-shrink：`fit_body` 由「反复对半裁最长文本」改为分级策略
+#     （见上「请求体硬上限」），历史图片不再只能靠丢整段历史解决。回归：图片与
+#     tool 成组裁剪 / 多字节码点不切半 / tools 始终保留用例。
+#   · 未取同批 packages/agy-tui、mclaw、registry 等提交：与本平台无关。
 

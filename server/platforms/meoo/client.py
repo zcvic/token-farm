@@ -6,8 +6,9 @@
 三条链路：
 
   · **模型网关**（`api.meoo.host/meoo-ai/compatible-mode/v1`，**项目 AK**）：
-    OpenAI 兼容对话 + 模型目录。单请求体有 1 MiB 硬上限，这里按字节预算裁剪
-    并在 413 时再压一半重试一次。
+    OpenAI 兼容对话 + 模型目录。单请求体有 1 MiB 硬上限，这里按字节预算分级
+    裁剪（先删历史图片，再掐长单条，最后才丢最旧消息），并在 413 时再压一半
+    重试一次。
   · **CLI 兼容通道**（`meoo.com/open/v1/cli-compat`，个人 AK）：身份、积分、
     项目开通（项目 AK 的来源）。
   · **网页侧**（`meoo.com`，Cookie）：每日登录积分（签到）。设备授权不返回
@@ -73,33 +74,102 @@ async def _web_get(path: str, cookie: str, *, proxy: str | None,
 
 
 # ── 模型网关（项目 AK）─────────────────────────────────────
-def _text_of(content: object) -> str:
-    if isinstance(content, str):
-        return content
-    if not isinstance(content, list):
-        return ''
-    parts: list[str] = []
-    for part in content:
-        if isinstance(part, str):
-            parts.append(part)
-        elif isinstance(part, dict):
-            if isinstance(part.get('text'), str):
-                parts.append(part['text'])
-    return '\n'.join(parts)
+#: 单条消息的软上限：超过就掐头去尾。整条丢老消息之前先做这一步，避免一条
+#: 大段工具输出把整段历史都挤掉（参考仓 meoo 0.1.3 的 body-shrink）。
+MAX_MESSAGE_BYTES = 48 * 1024
+TRUNC_NOTE = '\n…[本条消息过长，已截断（Meoo 网关单请求上限）]…\n'
+IMAGE_OMIT_NOTE = '[图片已省略：Meoo 网关请求体上限]'
+HISTORY_NOTE = '[更早的对话因 Meoo 网关请求体上限被省略]'
 
 
-def _clip(text: str, budget: int) -> str:
-    if budget <= 0:
+def _byte_len(text: object) -> int:
+    return len(str(text if text is not None else '').encode('utf-8'))
+
+
+def _slice_bytes(text: str, max_bytes: int, *, from_end: bool = False) -> str:
+    """按 UTF-8 字节切前缀/后缀，不切开码点（中文 3 字节、emoji 4 字节）。
+
+    切点落在码点中间时，`decode(errors='ignore')` 会丢掉那几个残字节——正好
+    是我们想要的「宁可少一个字，也不发半个码点」。
+    """
+    if max_bytes <= 0 or not text:
         return ''
-    if len(text) <= budget:
+    raw = text.encode('utf-8')
+    if len(raw) <= max_bytes:
         return text
-    note = f'\n[… {len(text)} characters omitted …]\n'
-    room = budget - len(note)
+    chunk = raw[-max_bytes:] if from_end else raw[:max_bytes]
+    return chunk.decode('utf-8', 'ignore')
+
+
+def _head_tail_bytes(text: str, limit: int) -> str:
+    """掐头去尾：保 60% 头 + 40% 尾，中间放省略标记，结果不超过 limit 字节。"""
+    if _byte_len(text) <= limit:
+        return text
+    room = max(0, limit - _byte_len(TRUNC_NOTE))
     if room <= 0:
-        return text[:budget]
-    head = (room * 2 + 2) // 3
+        return _slice_bytes(text, limit)
+    head = int(room * 0.6)
     tail = room - head
-    return text[:head] + note + (text[-tail:] if tail else '')
+    return (_slice_bytes(text, head) + TRUNC_NOTE
+            + (_slice_bytes(text, tail, from_end=True) if tail > 0 else ''))
+
+
+def _image_part(part: object) -> bool:
+    return (isinstance(part, dict)
+            and part.get('type') in ('image_url', 'image'))
+
+
+def _strip_images(content: object) -> object:
+    if not isinstance(content, list):
+        return content
+    parts = [part for part in content if not _image_part(part)]
+    if len(parts) == len(content):
+        return content
+    return parts or [{'type': 'text', 'text': IMAGE_OMIT_NOTE}]
+
+
+def _elide_content(content: object, limit: int) -> object:
+    if isinstance(content, str):
+        return _head_tail_bytes(content, limit)
+    if isinstance(content, list):
+        return [{**part, 'text': _head_tail_bytes(part['text'], limit)}
+                if isinstance(part, dict) and isinstance(part.get('text'), str)
+                else part for part in content]
+    return content
+
+
+def _elide_message(message: dict) -> dict:
+    """单条消息超过 `MAX_MESSAGE_BYTES` 就掐头去尾，短消息原样返回。"""
+    content = message.get('content')
+    if isinstance(content, str):
+        if _byte_len(content) > MAX_MESSAGE_BYTES:
+            return {**message,
+                    'content': _head_tail_bytes(content, MAX_MESSAGE_BYTES)}
+        return message
+    if isinstance(content, list):
+        changed = False
+        parts = []
+        for part in content:
+            if (isinstance(part, dict) and isinstance(part.get('text'), str)
+                    and _byte_len(part['text']) > MAX_MESSAGE_BYTES):
+                changed = True
+                parts.append({**part, 'text': _head_tail_bytes(
+                    part['text'], MAX_MESSAGE_BYTES)})
+            else:
+                parts.append(part)
+        if changed:
+            return {**message, 'content': parts}
+    return message
+
+
+def _blank_content(content: object) -> object:
+    if isinstance(content, str):
+        return ''
+    if isinstance(content, list):
+        return [{**part, 'text': ''}
+                if isinstance(part, dict) and isinstance(part.get('text'), str)
+                else part for part in content]
+    return content
 
 
 def _size(payload: dict) -> int:
@@ -107,37 +177,102 @@ def _size(payload: dict) -> int:
 
 
 def fit_body(payload: dict, limit: int = C.MAX_BODY_BYTES) -> dict:
-    """把请求体压到字节预算内：优先裁剪最长的那条文本，最后才丢老消息。
+    """把请求体压到字节预算内（逐级加重，每步达标就停）。
 
     Meoo 网关对单个请求体有 1 MiB 硬上限（超了 413），长会话（历史图片 / 大段
-    工具输出 / 大 schema）序列化后轻易超过。`tools` 与最后一条消息永远保留。
+    工具输出 / 大 schema）序列化后轻易超过。只动 `messages`，`tools` 等字段
+    永远保留——工具定义丢了 function calling 就废了。
+
+      1. 去掉除最后一条以外消息里的图片（历史 base64 图最占地方）；
+      2. 单条超过 48 KiB 的消息掐头去尾；
+      3. 从最旧一端整条丢，保留开头 system 与最后一条；带 `tool_calls` 的
+         assistant 连同它配对的 `tool` 结果一起丢，不留孤立的 tool 消息。
+         若这些结果一直延伸到末尾，说明本轮就是「刚执行完工具」，此时停手；
+      4. 连最后一条的图片也去掉（保留文字）；
+      5. 兜底：按剩余字节预算精确截断所有文本，保证落进 limit。
+
+    分级策略与省略文案来自参考仓 `magpie-community/plugins` 的
+    `packages/meoo/src/body-shrink.mjs`（MIT，2026-12 核对）。
     """
-    body = dict(payload)
-    messages = [dict(m) for m in body.get('messages') or []
-                if isinstance(m, dict)]
-    body['messages'] = messages
-    rounds = 0
-    while _size(body) > limit and rounds < 60:
-        rounds += 1
-        index, longest = -1, 0
-        for i, message in enumerate(messages):
-            length = len(_text_of(message.get('content')))
-            if length > longest:
-                index, longest = i, length
-        if index < 0:
-            break
-        message = dict(messages[index])
-        target = longest // 2
-        if target < 64:
-            # 短到不值得再裁：整条删掉（但保留最后一条）。
-            if index < len(messages) - 1:
-                messages.pop(index)
-            else:
+    if not isinstance(payload, dict):
+        return payload
+    original = payload.get('messages')
+    if not isinstance(original, list) or not original:
+        return payload
+    if _size(payload) <= limit:
+        return payload
+    head = original[0]
+    head_count = 1 if isinstance(head, dict) and head.get('role') == 'system' else 0
+    messages = [dict(m) if isinstance(m, dict) else m for m in original]
+
+    def size_of(items: list) -> int:
+        return _size({**payload, 'messages': items})
+
+    # 1) 历史图片只留文字（最后一条不动：本轮用户可能刚发图）。
+    messages = [{**m, 'content': _strip_images(m.get('content'))}
+                if isinstance(m, dict) and i < len(messages) - 1 else m
+                for i, m in enumerate(messages)]
+    if size_of(messages) <= limit:
+        return {**payload, 'messages': messages}
+
+    # 2) 单条超长消息掐头去尾。
+    messages = [_elide_message(m) if isinstance(m, dict) else m
+                for m in messages]
+    if size_of(messages) <= limit:
+        return {**payload, 'messages': messages}
+
+    # 3) 从最旧一端整条丢。
+    while len(messages) > head_count + 1 and size_of(messages) > limit:
+        drop = head_count
+        dropped = messages[drop]
+        calls = (dropped.get('tool_calls')
+                 if isinstance(dropped, dict)
+                 and dropped.get('role') == 'assistant' else None)
+        ids = ({str(t.get('id')) for t in calls
+                if isinstance(t, dict) and t.get('id')}
+               if isinstance(calls, list) else set())
+        if ids:
+            nxt = drop + 1
+            while (nxt < len(messages) and isinstance(messages[nxt], dict)
+                   and messages[nxt].get('role') == 'tool'
+                   and str(messages[nxt].get('tool_call_id') or '') in ids):
+                nxt += 1
+            if nxt >= len(messages):
                 break
-            continue
-        message['content'] = _clip(_text_of(message.get('content')), target)
-        messages[index] = message
-    return body
+            messages = messages[:drop] + messages[nxt:]
+        else:
+            messages = messages[:drop] + messages[drop + 1:]
+
+    if len(messages) < len(original):
+        first = messages[0] if messages else None
+        already = (head_count == 0 and isinstance(first, dict)
+                   and first.get('role') == 'system'
+                   and first.get('content') == HISTORY_NOTE)
+        if not already:
+            messages = [{'role': 'system', 'content': HISTORY_NOTE}, *messages]
+    if size_of(messages) <= limit:
+        return {**payload, 'messages': messages}
+
+    # 4) 最后一条的图片也去掉。
+    messages = [{**m, 'content': _strip_images(m.get('content'))}
+                if isinstance(m, dict) and i == len(messages) - 1 else m
+                for i, m in enumerate(messages)]
+    if size_of(messages) <= limit:
+        return {**payload, 'messages': messages}
+
+    # 5) 兜底：按剩余预算精确截断所有文本。
+    empty = {**payload, 'messages': [
+        {**m, 'content': _blank_content(m.get('content'))}
+        if isinstance(m, dict) else m for m in messages]}
+    text_budget = max(0, limit - _size(empty))
+    n_parts = 0
+    for m in messages:
+        content = m.get('content') if isinstance(m, dict) else None
+        n_parts += max(1, len(content)) if isinstance(content, list) else 1
+    per_part = max(1, text_budget // max(n_parts, 1))
+    messages = [{**m, 'content': _elide_content(m.get('content'), per_part)}
+                if isinstance(m, dict) else m for m in messages]
+    return {**payload, 'messages': messages}
 
 
 def _gateway_key(auth: object) -> str:

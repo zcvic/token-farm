@@ -3586,8 +3586,9 @@ AStudio 的 Responses 通道只翻文本、不转发 `tools`，DeepSeek 系模�
 
 ### 25.3 请求体预算与签到
 
-- 网关单请求体 **1 MiB** 硬上限（超限 413）。`fit_body` 按 900 KiB 预算裁剪最长
-  文本、保留 system 与最后一条消息；仍 413 时压一半重试一次；
+- 网关单请求体 **1 MiB** 硬上限（超限 413）。`fit_body` 按 900 KiB 预算分级裁剪
+  （去历史图片 → 单条掐头去尾 → 成组丢最旧消息 → 最后一条也去图 → 按字节兜底），
+  `tools` 与最后一条消息始终保留；仍 413 时压一半重试一次；
 - 签到：`GET /api/mc/entitlement/init`（Cookie）→ `dailyLoginGranted` /
   `dailyLoginSkipReason`（`ALREADY_GRANTED_TODAY` = 今日已领）；Cookie 为空直接
   `unsupported`，绝不请求；

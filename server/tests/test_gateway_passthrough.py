@@ -191,6 +191,10 @@ class GatewayPassthroughTest(unittest.TestCase):
         #   · platforms/deveco/client.py：上游原生支持工具调用，`tool_calls` /
         #     `tool_call_id` 只是消息字段白名单里的原样透传；本文件不解析、不
         #     重写任何工具帧，转发仍是逐字节透传（思维链拆分只动 content）。
+        #   · platforms/meoo/client.py：**请求体瘦身**——网关 1 MiB 上限要求
+        #     丢最旧消息时，带 `tool_calls` 的 assistant 必须和它配对的 `tool`
+        #     结果一起丢，否则上游会因「工具结果没有对应调用」整轮拒绝。它只
+        #     决定丢哪几条历史，不改写任何工具帧，也不碰响应路径。
         allow = {'routers/anthropic.py', 'routers/responses.py', 'services/tencent.py',
                  'platforms/trae/chat.py', 'platforms/trae/client.py',
                  'tools/text_tools.py',
@@ -200,7 +204,8 @@ class GatewayPassthroughTest(unittest.TestCase):
                  'platforms/raccoon/client.py', 'platforms/codearts/client.py',
                  'platforms/accio/chat.py', 'platforms/accio/protocol.py',
                  'platforms/runable/chat.py', 'platforms/astudio/client.py',
-                 'platforms/coze/client.py', 'platforms/deveco/client.py'}
+                 'platforms/coze/client.py', 'platforms/deveco/client.py',
+                 'platforms/meoo/client.py'}
         root = Path(__file__).resolve().parents[2] / 'server'
         # Qoder 的内置网关是**第三方源码副本**（vendor 自 qoder2api-hub），它的
         # `tool_calls` 处理属于 Qoder 私有协议 ↔ OpenAI 的翻译层，与 trae/chat.py
