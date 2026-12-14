@@ -33,13 +33,15 @@ QUOTA_PATH = '/alice/commerce/sale/subscription/quota/summary/'
 # 这个（参考实现的 `default_model`）。
 DEFAULT_MODEL = 'deepseek-v4-flash'
 
-# 客户端版本：活动 / 模型按版本放行。参考仓 README 记录的实测值为
-# 2.32.6 / 3.42.0（config.example.json 里的 2.30.1 / 3.37.4 是旧值）。
-PC_VERSION = '2.32.6'
-RUNTIME_VERSION = '3.42.0'
+# 客户端版本：活动 / 模型按版本放行。2026-12-14 按本机 DoubaoWork 2.40.11
+# 的真实出网请求对齐（`pc_version=2.40.11` / `runtime_version=3.49.5`，UA 带
+# `SamanthaDoubao/2.40.11`）。参考仓 README 记的 2.32.6 / 3.42.0 与
+# config.example.json 里的 2.30.1 / 3.37.4 都是旧值。
+PC_VERSION = '2.40.11'
+RUNTIME_VERSION = '3.49.5'
 
 UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-      '(KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36 SamanthaDoubao/2.32.6')
+      '(KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36 SamanthaDoubao/2.40.11')
 
 # `/chat/completion` 与两个 alice 接口共用的查询参数。参考实现从
 # `upstream.query` 原样带过来；缺少这些参数时上游会按「网页匿名会话」处理。
@@ -50,6 +52,8 @@ QUERY: dict[str, str] = {
     'client_platform': 'pc_client',
     'device_platform': 'web',
     'doubao_device_platform': 'desktop',
+    # 桌面端每条请求都带；缺了不影响正文，但与客户端形态一致能少一次风险判定。
+    'os': 'windows',
     'doubao_pc_version': PC_VERSION,
     'pc_version': PC_VERSION,
     'pkg_type': 'release_version',
@@ -109,16 +113,19 @@ QUOTA_TIMEOUT = 20.0
 # 随模型不同（写错窗口上游会报错）。`context_length` 只用于 `/v1/models`
 # 展示与面板提示。
 #
-# `ratio` 是**积分消耗倍率**（同一 prompt 在该模型上的扣费倍数），来自参考仓
-# `config.example.json` 的 `model_params[].ratio`（2026-12 快照）。约定：
+# `ratio` 是**积分消耗倍率**（同一 prompt 在该模型上的扣费倍数）。约定：
 #   · 0.0 = 明确免费（如 `auto`），不是「未知」；
 #   · `None` 才是未知（面板显示 `—`，不能当成 0）；
-#   · 「限时 0.01x」这类活动价会变，`0.01` 只是快照值。
-# `item_id` 参考仓只用于面板展示，不参与 `/chat/completion` 请求体，因此不落目录。
+#   · 「限时优惠 0.01x」这类活动价会变，`0.01` 只是快照值。
+# `item_id`（auto=9 / doubao-2.1-pro=5 / 其余 10001）参考仓只用于面板展示，
+# 不参与 `/chat/completion` 请求体，因此不落目录。
 #
-# 已知上游报错的两个 GLM 模型（`person-glm-5-3-*`）**不放进目录**：列出来
-# 只会让用户选中一个必然失败的模型。需要直连时仍可显式发
-# `doubao/glm-5.3`，`upstream_model()` 会把它原样交给上游。
+# 这张表对齐的是**桌面客户端 DoubaoWork 2.40.11 的模型菜单**（2026-12-14 从
+# 客户端本地配置 `support_models` + `item_list` 抄下来的 18 条），而不是参考仓
+# 的旧快照。`model_item_key` 写错时上游**不会报错**，而是静默用默认模型回答
+# （实测：随便编一个 key 也能返回正文），所以没列进目录的模型只能靠猜 key，
+# 表现为「选了 GLM / Qwen 却回豆包」。新增模型时按客户端里的
+# `model_item_key` / `model_extra_params` 原样抄。
 DEFAULT_MODELS: list[dict] = [
     {'id': 'auto', 'name': '自动（豆包）',
      'model_item_key': '9',
@@ -140,6 +147,18 @@ DEFAULT_MODELS: list[dict] = [
      'model_item_key': 'person-deepseek-v4-pro-ga-260813',
      'memory_profile': '300k_230', 'total_window_size': '300000',
      'context_length': 300000, 'reasoning': True, 'ratio': 0.46},
+    {'id': 'glm-5.4', 'name': 'GLM 5.4',
+     'model_item_key': 'person-glm-5-4',
+     'memory_profile': '300k_230', 'total_window_size': '300000',
+     'context_length': 300000, 'reasoning': True, 'ratio': 0.80},
+    {'id': 'glm-5.3', 'name': 'GLM 5.3',
+     'model_item_key': 'person-glm-5-3-261111',
+     'memory_profile': '300k_230', 'total_window_size': '300000',
+     'context_length': 300000, 'reasoning': True, 'ratio': 0.80},
+    {'id': 'glm-5.3-flash', 'name': 'GLM 5.3 Flash',
+     'model_item_key': 'person-glm-5-3-flash-261111',
+     'memory_profile': '300k_230', 'total_window_size': '300000',
+     'context_length': 300000, 'reasoning': True, 'ratio': 0.08},
     {'id': 'kimi-k3', 'name': 'Kimi K3',
      'model_item_key': 'person-kimi-k3-261111',
      'memory_profile': '300k_230', 'total_window_size': '300000',
@@ -152,7 +171,67 @@ DEFAULT_MODELS: list[dict] = [
      'model_item_key': 'person-kimi-k3-1-pro-highspeed-261111',
      'memory_profile': '300k_230', 'total_window_size': '300000',
      'context_length': 300000, 'reasoning': True, 'ratio': 1.44},
+    {'id': 'minimax-m4', 'name': 'MiniMax M4',
+     'model_item_key': 'person-minimax-m4',
+     'memory_profile': '300k_230', 'total_window_size': '300000',
+     'context_length': 300000, 'reasoning': True, 'ratio': 0.38},
+    {'id': 'mimo-v2.6-pro', 'name': 'MiMo V2.6 Pro',
+     'model_item_key': 'person-mimo-v2-6-pro',
+     'memory_profile': '300k_230', 'total_window_size': '300000',
+     'context_length': 300000, 'reasoning': True, 'ratio': 0.07},
+    {'id': 'mimo-v2.6-flash', 'name': 'MiMo V2.6 Flash',
+     'model_item_key': 'person-mimo-v2-6-flash',
+     'memory_profile': '300k_230', 'total_window_size': '300000',
+     'context_length': 300000, 'reasoning': True, 'ratio': 0.03},
+    {'id': 'qwen4-max', 'name': 'Qwen 4 Max',
+     'model_item_key': 'person-qwen4-max',
+     'memory_profile': '300k_230', 'total_window_size': '300000',
+     'context_length': 300000, 'reasoning': True, 'ratio': 0.47},
+    {'id': 'qwen3.8-max', 'name': 'Qwen 3.8 Max',
+     'model_item_key': 'person-qwen3-8-max',
+     'memory_profile': '300k_230', 'total_window_size': '300000',
+     'context_length': 300000, 'reasoning': True, 'ratio': 0.74},
+    {'id': 'qwen3.8-flash', 'name': 'Qwen 3.8 Flash',
+     'model_item_key': 'person-qwen3-8-flash',
+     'memory_profile': '300k_230', 'total_window_size': '300000',
+     'context_length': 300000, 'reasoning': True, 'ratio': 0.05},
+    {'id': 'step-5', 'name': 'Step 5',
+     'model_item_key': 'person-step-5',
+     'memory_profile': '300k_230', 'total_window_size': '300000',
+     'context_length': 300000, 'reasoning': True, 'ratio': 0.38},
 ]
+
+# 每个模型支持的**思考档位**与默认档（2026-12-14 从 DoubaoWork 2.40.11 的
+# `reasoning_effort_config` 抄下）。档位不是全局统一的：GLM 只有 3/5/7，
+# Qwen 4 是 3/5/6，豆包 2.1 Lite / 自动多一个 8。传了模型不支持的档位时
+# 上游**不会**报参数错误，而是回正文「出了点问题，请稍后重试。」，看起来
+# 像模型答错。`chat.normalize_effort` 依据这张表校验 / 回落。
+MODEL_REASONING: dict[str, tuple[str, tuple[int, ...]]] = {
+    'auto': ('8', (8, 3, 4, 5)),
+    'doubao-2.1-lite': ('8', (8, 3, 4, 5)),
+    'doubao-2.1-pro': ('5', (3, 4, 5)),
+    'deepseek-v4-flash': ('5', (3, 4, 5, 6, 7)),
+    'deepseek-v4-pro': ('5', (3, 4, 5, 6, 7)),
+    'glm-5.4': ('5', (3, 5, 7)),
+    'glm-5.3': ('5', (3, 5, 7)),
+    'glm-5.3-flash': ('5', (3, 5, 7)),
+    'kimi-k3': ('5', (3, 4, 5, 6, 7)),
+    'kimi-k3.1-pro': ('5', (3, 4, 5, 6, 7)),
+    'kimi-k3.1-pro-fast': ('5', (3, 4, 5, 6, 7)),
+    'minimax-m4': ('5', (3, 4, 5, 6, 7)),
+    'mimo-v2.6-pro': ('5', (3, 4, 5)),
+    'mimo-v2.6-flash': ('5', (3, 4, 5)),
+    'qwen4-max': ('5', (3, 5, 6)),
+    'qwen3.8-max': ('5', (3, 5, 6)),
+    'qwen3.8-flash': ('5', (3, 5, 6)),
+    'step-5': ('5', (3, 4, 5, 6, 7)),
+}
+
+for _entry in DEFAULT_MODELS:
+    _default_effort, _levels = MODEL_REASONING[_entry['id']]
+    _entry['reasoning_effort'] = _default_effort
+    _entry['reasoning_levels'] = _levels
+del _entry, _default_effort, _levels
 
 # 兼容别名（参考实现的 `model_aliases`）：客户端写 `doubao` / `deepseek`
 # 时都落到默认的 DeepSeek Flash。
@@ -172,10 +251,17 @@ COMPACT_RETRY_HISTORY_CHARS = 10000
 
 
 def model_entry(name: object) -> dict:
-    """模型名 → 目录条目；未知名字按默认窗口兜底。"""
+    """模型名 → 目录条目；未知名字按默认窗口兜底。
+
+    既认目录里的短名（`glm-5.4`），也认上游的 `model_item_key`
+    （`person-glm-5-4`）：用户直接透传 key 时也能拿到正确的窗口与思考档位。
+    """
     text = str(name or '').strip().lower()
     for entry in DEFAULT_MODELS:
         if entry['id'].lower() == text:
+            return entry
+    for entry in DEFAULT_MODELS:
+        if str(entry.get('model_item_key') or '').lower() == text:
             return entry
     if text in MODEL_ALIASES:
         key = MODEL_ALIASES[text]
