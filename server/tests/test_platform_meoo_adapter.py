@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -27,6 +28,13 @@ from server.platforms.meoo.adapter import MeooAdapter
 
 _API_KEY = 'meoo_ak_personal1234'
 _COOKIE = 'session=web-cookie'
+
+
+def _row(url_id: str, name: str, *, owner: str = 'u1', enabled: bool = True,
+         ak: str = 'active') -> dict:
+    return {'url_id': url_id, 'name': name, 'creator_user_id': owner,
+            'custom_conf': {'service_access': {'enabled': enabled,
+                                               'ak_status': ak}}}
 
 
 class FakeResponse:
@@ -179,13 +187,112 @@ class MeooClientTest(unittest.TestCase):
         self.assertGreater(rows[0]['expires'], 0)
 
     def test_ensure_project_ak_reuses_existing(self) -> None:
+        async def fake_rows(api_key, **kwargs):
+            return [{'url_id': 'p1', 'name': 'AI 项目', 'creator_user_id': 'u1',
+                     'custom_conf': {'service_access': {
+                         'enabled': True, 'ak_status': 'active'}}}]
+
         async def fake_reuse(api_key, user_id, **kwargs):
             return {'project': 'p1', 'projectAk': 'pk', 'reused': True}
 
-        with mock.patch.object(client, '_reusable_project', new=fake_reuse):
+        with mock.patch.object(client, '_project_rows_or_empty', new=fake_rows), \
+                mock.patch.object(client, '_reusable_project', new=fake_reuse):
             got = asyncio.run(client.ensure_project_ak(_API_KEY, 'u1'))
         self.assertEqual(got['projectAk'], 'pk')
         self.assertTrue(got['reused'])
+
+    def test_half_made_project_is_reused_instead_of_recreated(self) -> None:
+        """建到一半的项目（云服务没开通）下次直接复用，不再新建。
+
+        旧实现每次拉模型列表都建一个，直到上游回 `QUOTA_EXCEEDED`
+        （magpie plugins#2480）。
+        """
+        rows = [_row('p-half', 'token-farm-meoo-1234', enabled=False,
+                     ak='pending')]
+        calls: list[tuple[str, str]] = []
+
+        async def fake_rows(api_key, **kwargs):
+            return rows
+
+        async def fake_reuse(api_key, user_id, **kwargs):
+            return None
+
+        async def fake_cloud(api_key, project, name, **kwargs):
+            calls.append((project, name))
+            return {'project': project, 'projectAk': 'pk-half'}
+
+        async def no_create(*args, **kwargs):
+            raise AssertionError('不该新建项目')
+
+        with mock.patch.dict(os.environ, {'MEOO_PROJECT_ID': ''}), \
+                mock.patch.object(client, '_project_rows_or_empty', new=fake_rows), \
+                mock.patch.object(client, '_reusable_project', new=fake_reuse), \
+                mock.patch.object(client, '_cloud_project_ak', new=fake_cloud), \
+                mock.patch.object(config, 'http_client', new=no_create):
+            got = asyncio.run(client.ensure_project_ak(_API_KEY, 'u1'))
+        self.assertEqual(got['projectAk'], 'pk-half')
+        self.assertTrue(got['reused'])
+        self.assertEqual(calls, [('p-half', 'token-farm-meoo-1234')])
+
+    def test_project_selection_order(self) -> None:
+        rows = [_row('p1', '随手建的项目'), _row('p2', 'AI 助手'),
+                _row('p3', '别的项目')]
+        got = client.select_project_candidates(
+            rows, user_id='u1', last_project='p3')
+        self.assertEqual([p['urlId'] for p in got], ['p3', 'p2', 'p1'])
+        got = client.select_project_candidates(
+            rows, user_id='u1', env_project_id='p1', last_project='p3')
+        self.assertEqual(got[0]['urlId'], 'p1')
+        got = client.select_project_candidates(
+            rows, user_id='u1', default_project='p3')
+        self.assertEqual(got[0]['urlId'], 'p3')
+
+    def test_explicit_project_that_is_unusable_raises(self) -> None:
+        """显式指定却没匹配到可用项目时报错，绝不静默换一个项目。"""
+        rows = [_row('p1', 'AI 助手'), _row('p2', '我的', enabled=False)]
+        with self.assertRaises(PlatformError) as ctx:
+            client.select_project_candidates(rows, user_id='u1',
+                                             env_project_id='p2')
+        self.assertEqual(ctx.exception.code, 'project_not_found')
+
+    def test_explicit_project_without_credentials_raises(self) -> None:
+        """显式项目在列表里但读不到 AK：报错，不回退到列表里的下一个项目。"""
+        rows = [_row('p1', 'AI 助手'), _row('p2', '我的项目')]
+        read: list[str] = []
+
+        async def fake_rows(api_key, **kwargs):
+            return rows
+
+        async def fake_cli(path, api_key, **kwargs):
+            read.append(path)
+            if '/p1/' in path:
+                return {'meooProjectApiKey': 'pk1'}
+            raise PlatformError('no key', status=502, code='bad_upstream')
+
+        with mock.patch.dict(os.environ, {'MEOO_PROJECT_ID': 'p2'}), \
+                mock.patch.object(client, '_project_rows_or_empty', new=fake_rows), \
+                mock.patch.object(client, '_cli_call', new=fake_cli):
+            with self.assertRaises(PlatformError) as ctx:
+                asyncio.run(client.ensure_project_ak(_API_KEY, 'u1'))
+        self.assertEqual(ctx.exception.code, 'project_not_found')
+        self.assertEqual(len(read), 1)
+
+    def test_default_project_from_identity_is_used(self) -> None:
+        self.assertEqual(client.default_project_of(
+            {'defaultProject': {'url_id': 'p7'}}), 'p7')
+        self.assertEqual(client.default_project_of({'projectId': 'p8'}), 'p8')
+        self.assertEqual(client.default_project_of({}), '')
+        self.assertEqual(client.default_project_of(None), '')
+        rows = [_row('p1', '随手建'), _row('p7', '别的')]
+        got = client.select_project_candidates(rows, user_id='u1',
+                                               default_project='p7')
+        self.assertEqual(got[0]['urlId'], 'p7')
+
+    def test_project_rows_are_scoped_to_the_owner(self) -> None:
+        rows = [_row('p1', 'AI', owner='u2'), _row('p2', 'AI', owner='u1')]
+        self.assertEqual([p['urlId'] for p in client.usable_projects(rows, 'u1')],
+                         ['p2'])
+        self.assertEqual(client.usable_projects(rows, ''), [])
 
     def test_ensure_project_ak_resolves_on_auth(self) -> None:
         saved: dict = {}
@@ -201,6 +308,19 @@ class MeooClientTest(unittest.TestCase):
         self.assertEqual(key, 'pk9')
         self.assertEqual(saved['key'], 'pk9')
         self.assertEqual(auth['projectAk'], 'pk9')
+
+    def test_gateway_key_resolution_passes_last_project(self) -> None:
+        """现场开通项目 AK 时带上账号上次选中的项目（参考仓 0.1.3 的选择链）。"""
+        seen: dict = {}
+
+        async def fake_ensure(api_key, user_id='', **kwargs):
+            seen.update(kwargs)
+            return {'project': 'p2', 'projectAk': 'pk2', 'reused': True}
+
+        auth = {'apiKey': _API_KEY, 'userId': 'u1', 'project': 'p2'}
+        with mock.patch.object(client, 'ensure_project_ak', new=fake_ensure):
+            asyncio.run(client._resolve_gateway_key(auth, proxy=None))
+        self.assertEqual(seen.get('last_project'), 'p2')
 
 
 class MeooAdapterTest(unittest.TestCase):
@@ -340,6 +460,31 @@ class MeooAdapterTest(unittest.TestCase):
                 'qwen3.8-flash', {'messages': [{'role': 'user', 'content': 'hi'}]}))
         self.assertEqual(seen['auth']['apiKey'], _API_KEY)
         self.assertEqual(result.payload['choices'][0]['message']['content'], 'ok')
+
+    def test_auth_passes_last_and_default_project(self) -> None:
+        """对话现场开通项目 AK 时要把上次的项目与账号默认项目一起带下去。"""
+        auth = self.adapter._auth({'uid': 'me_1', 'apiKey': _API_KEY,
+                                   'project': 'p1', 'defaultProject': 'p2'})
+        self.assertEqual(auth['project'], 'p1')
+        self.assertEqual(auth['defaultProject'], 'p2')
+
+    def test_refresh_persists_default_project_from_identity(self) -> None:
+        self._seed()
+
+        async def fake_identity(auth, **kwargs):
+            return {'userId': 'u1', 'username': 'n',
+                    'defaultProject': {'url_id': 'p9'}}
+
+        async def fake_ensure(*args, **kwargs):
+            return {'project': 'p9', 'projectAk': 'pk9'}
+
+        with mock.patch.object(client, 'fetch_identity', new=fake_identity), \
+                mock.patch.object(client, 'ensure_project_ak', new=fake_ensure):
+            asyncio.run(self.adapter.refresh_account('me_1'))
+        raw = store.read_account('me_1')
+        self.assertEqual(raw['defaultProject'], 'p9')
+        self.assertEqual(raw['projectAk'], 'pk9')
+        self.assertEqual(raw['project'], 'p9')
 
     def test_capabilities_and_registry(self) -> None:
         self.assertTrue(self.adapter.supports_checkin)

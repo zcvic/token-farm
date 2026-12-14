@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import re
 from typing import Any, AsyncIterator
 from urllib.parse import quote
 
@@ -28,7 +30,9 @@ from ..base import PlatformError
 from . import catalog, constants as C
 
 __all__ = ['chat', 'open_chat', 'fetch_models', 'fetch_identity', 'fetch_points',
-           'ensure_project_ak', 'daily_login', 'point_grants', 'fit_body']
+           'ensure_project_ak', 'daily_login', 'point_grants', 'fit_body',
+           'select_project_candidates', 'usable_projects',
+           'half_made_projects', 'default_project_of']
 
 
 # ── 通用请求 ────────────────────────────────────────────────
@@ -149,14 +153,15 @@ async def _resolve_gateway_key(auth: object, *, proxy: str | None) -> str:
     if not api_key:
         raise PlatformError('Meoo 账号还没有项目 AK，也没有个人 AK 可开通项目',
                             status=401, code='login_expired')
-    got = await ensure_project_ak(api_key,
-                                  str((auth or {}).get('userId') or ''),
-                                  proxy=proxy)
+    auth_dict = auth if isinstance(auth, dict) else {}
+    got = await ensure_project_ak(
+        api_key, str(auth_dict.get('userId') or ''), proxy=proxy,
+        last_project=str(auth_dict.get('project') or ''),
+        default_project=str(auth_dict.get('defaultProject') or ''))
     key = str(got.get('projectAk') or '')
     if not key:
         raise PlatformError('Meoo 项目 AK 开通失败', status=502,
                             code='bad_upstream')
-    auth_dict = auth if isinstance(auth, dict) else {}
     auth_dict['projectAk'] = key
     callback = auth_dict.get('onProjectAk')
     if callable(callback):
@@ -326,97 +331,200 @@ async def fetch_points(auth: object, *, proxy: str | None = None,
 
 
 # ── 项目 AK（调模型网关的凭证）──────────────────────────────
-async def _reusable_project(api_key: str, user_id: str, *,
-                            proxy: str | None,
-                            timeout: float) -> dict | None:
-    if not user_id:
+#: 上游 0.1.3 起项目选择链是显式的：`MEOO_PROJECT_ID` > 上次选中的项目 >
+#: 账号默认项目 > 名字像 AI 项目的 > 第一个可用项目。显式指定却没匹配到
+#: 可用项目时**必须报错**，不能静默换一个项目——用户以为自己锁定了项目。
+PREFERRED_PROJECT_NAME = re.compile(r'AI|模型|model|claude|会话', re.I)
+PROJECT_NAME_PREFIX = 'token-farm-meoo-'
+PROJECT_LIST_LIMIT = 10
+
+
+def _project_rows(data: object) -> list[dict]:
+    rows = data.get('list') if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return []
+    return [row for row in rows if isinstance(row, dict)]
+
+
+def usable_projects(rows: list[dict], user_id: str) -> list[dict]:
+    """本人创建、云服务已开通（`service_access.enabled`）、项目 AK 为 active。"""
+    owner = str(user_id or '')
+    if not owner:
+        return []
+    out: list[dict] = []
+    seen: set[str] = set()
+    for row in rows if isinstance(rows, list) else []:
+        if len(out) >= PROJECT_LIST_LIMIT:
+            break
+        if not isinstance(row, dict):
+            continue
+        url_id = str(row.get('url_id') or '')
+        conf = row.get('custom_conf')
+        access = (conf.get('service_access') if isinstance(conf, dict) else None)
+        access = access if isinstance(access, dict) else {}
+        if not url_id or url_id in seen:
+            continue
+        if str(row.get('creator_user_id') or '') != owner:
+            continue
+        if (access.get('enabled') is not True
+                or str(access.get('ak_status') or '') != 'active'):
+            continue
+        seen.add(url_id)
+        out.append({'urlId': url_id, 'id': str(row.get('id') or ''),
+                    'name': str(row.get('name') or '')})
+    return out
+
+
+def half_made_projects(rows: list[dict], user_id: str) -> list[dict]:
+    """上一次建到一半的项目：本人创建、名字是 `token-farm-meoo-*`、还没开通好。
+
+    建项目成功但开通云服务失败时，旧实现每次拉模型列表都会再建一个，直到
+    上游回 `QUOTA_EXCEEDED`（magpie plugins#2480）。这里把它们找出来复用。
+    """
+    owner = str(user_id or '')
+    if not owner:
+        return []
+    usable = {p['urlId'] for p in usable_projects(rows, owner)}
+    mine = f'{PROJECT_NAME_PREFIX}{owner[-4:] or "x"}'
+    out: list[dict] = []
+    seen: set[str] = set()
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        url_id = str(row.get('url_id') or '')
+        name = str(row.get('name') or '')
+        if not url_id or url_id in seen or url_id in usable:
+            continue
+        if str(row.get('creator_user_id') or '') != owner:
+            continue
+        if not name.startswith(PROJECT_NAME_PREFIX):
+            continue
+        seen.add(url_id)
+        out.append({'urlId': url_id, 'id': str(row.get('id') or ''), 'name': name})
+    return ([p for p in out if p['name'] == mine]
+            + [p for p in out if p['name'] != mine])
+
+
+def select_project_candidates(rows: list[dict], *, user_id: str,
+                              env_project_id: str = '', last_project: str = '',
+                              default_project: str = '') -> list[dict]:
+    """按优先级给出候选项目；显式 `MEOO_PROJECT_ID` 落空时抛错（不静默换）。"""
+    usable = usable_projects(rows, user_id)
+
+    def match(ref: object) -> dict | None:
+        value = str(ref if ref is not None else '').strip()
+        if not value:
+            return None
+        for key in ('urlId', 'id', 'name'):
+            for project in usable:
+                if project[key] == value:
+                    return project
         return None
+
+    explicit = str(env_project_id or '').strip()
+    if explicit and match(explicit) is None:
+        raise PlatformError(
+            f'MEOO_PROJECT_ID={explicit} 没有匹配到可用的 Meoo 项目'
+            '（需本人创建、云服务已开通且 ak_status=active）',
+            status=400, code='project_not_found')
+
+    ordered: list[dict] = []
+
+    def push(project: dict | None) -> None:
+        if project and project not in ordered:
+            ordered.append(project)
+
+    push(match(explicit))
+    push(match(last_project))
+    push(match(default_project))
+    for project in usable:
+        if PREFERRED_PROJECT_NAME.search(project['name']):
+            push(project)
+    for project in usable:
+        push(project)
+    return ordered
+
+
+def default_project_of(who: object) -> str:
+    """identity 返回值里的「账号默认项目」；没有就返回空串，不臆造字段。"""
+    if not isinstance(who, dict):
+        return ''
+    project = who.get('defaultProject')
+    project = project if isinstance(project, dict) else {}
+    snake = who.get('default_project')
+    snake = snake if isinstance(snake, dict) else {}
+    refs = (who.get('defaultProjectId'), who.get('default_project_id'),
+            who.get('project_id'), who.get('projectId'),
+            project.get('url_id'), snake.get('url_id'),
+            project.get('id'), snake.get('id'))
+    for ref in refs:
+        value = ref.strip() if isinstance(ref, str) else ''
+        if value:
+            return value
+    return ''
+
+
+async def _project_rows_or_empty(api_key: str, *, proxy: str | None,
+                                 timeout: float) -> list[dict]:
+    """项目列表读不出不算失败：交给正常开通流程（建项目时会再报错）。"""
     try:
         data = await _cli_call(f'{C.PROJECTS_PATH}?page=1&page_size=20', api_key,
                                proxy=proxy, timeout=timeout,
                                what='读取已有项目')
     except PlatformError:
+        return []
+    return _project_rows(data)
+
+
+async def _reusable_project(api_key: str, user_id: str, *,
+                            proxy: str | None,
+                            timeout: float,
+                            rows: list[dict] | None = None,
+                            last_project: str = '',
+                            default_project: str = '') -> dict | None:
+    if rows is None:
+        rows = await _project_rows_or_empty(api_key, proxy=proxy, timeout=timeout)
+    explicit = _explicit_project_id()
+    if not user_id and not explicit:
+        # 没有账号 uid 就没有「本人项目」可言，也没有显式指令：直接交给新建。
+        # （有显式指令时要让选择链照常抛错，不能悄悄忽略用户指定。）
         return None
-    rows = data.get('list') if isinstance(data, dict) else None
-    seen = 0
-    for row in rows if isinstance(rows, list) else []:
-        if seen >= 10:
-            break
-        if not isinstance(row, dict):
-            continue
-        project = str(row.get('url_id') or '')
-        access = (row.get('custom_conf') or {}).get('service_access') or {}
-        if not project or str(row.get('creator_user_id') or '') != user_id:
-            continue
-        if access.get('enabled') is not True or str(access.get('ak_status') or '') != 'active':
-            continue
-        seen += 1
+    candidates = select_project_candidates(
+        rows, user_id=user_id, env_project_id=explicit,
+        last_project=last_project, default_project=default_project)
+    # 显式指定时只认这一个项目：读不到凭证就报错，绝不回退到列表里的下一个。
+    if explicit:
+        candidates = candidates[:1]
+    for project in candidates:
         try:
             env = await _cli_call(
-                C.PROJECT_ENV_PATH.format(project=quote(project, safe='')),
+                C.PROJECT_ENV_PATH.format(project=quote(project['urlId'], safe='')),
                 api_key, proxy=proxy, timeout=timeout, what='读取项目凭证')
         except PlatformError:
             continue
         key = str((env or {}).get('meooProjectApiKey') or '')
         if key:
-            return {'project': project, 'projectAk': key, 'reused': True}
+            return {'project': project['urlId'], 'projectAk': key,
+                    'reused': True}
+    if explicit and candidates:
+        raise PlatformError(
+            f'MEOO_PROJECT_ID={explicit} 指向的项目（{candidates[0]["urlId"]}）'
+            '读不到 meooProjectApiKey；显式指定时不会回退到其它项目，'
+            '请确认该项目云服务已开通，或取消该环境变量',
+            status=400, code='project_not_found')
     return None
 
 
-async def ensure_project_ak(api_key: str, user_id: str = '', *,
-                            proxy: str | None = None,
-                            timeout: float = C.REQUEST_TIMEOUT,
-                            retry_delay: float = 2.0,
-                            tries: int = 5) -> dict:
-    """确保有项目 AK：先复用已开通项目，没有再建项目 + 开通云服务。
+def _explicit_project_id() -> str:
+    """用户的显式指令（`MEOO_PROJECT_ID`）；未设置时保持旧的静默兜底行为。"""
+    return str(os.environ.get('MEOO_PROJECT_ID') or '').strip()
 
-    云额度满（`QUOTA_EXCEEDED`）时只读地复用本人已有项目，绝不删除或改动远端。
-    """
-    api_key = str(api_key or '').strip()
-    if not api_key:
-        raise _expired()
-    reusable = await _reusable_project(api_key, user_id, proxy=proxy,
-                                       timeout=timeout)
-    if reusable:
-        return reusable
 
-    name = f'token-farm-meoo-{(user_id or "x")[-4:]}'
-    url = C.ORIGIN + C.PROJECTS_PATH
+async def _cloud_project_ak(api_key: str, project: str, name: str, *,
+                            proxy: str | None, timeout: float,
+                            retry_delay: float, tries: int) -> dict:
+    """开通项目云服务并读出项目 AK：新建的项目与建了一半的项目都走这里。"""
     headers = {**_bearer(api_key), 'Content-Type': 'application/json'}
-    try:
-        async with config.http_client(
-                httpx.Timeout(timeout, connect=10),
-                proxy=gw.selected_proxy(proxy), lane='meoo') as client:
-            response = await client.post(
-                url, headers=headers,
-                content=json.dumps({'name': name, 'type': 'create-desktop'},
-                                   ensure_ascii=False).encode('utf-8'))
-    except httpx.HTTPError as exc:
-        raise gw.network_error('Meoo 建项目', exc) from exc
-    if response.status_code in (401, 403):
-        raise _expired()
-    created = gw.json_or_none(response)
-    code = ''
-    if isinstance(created, dict):
-        error = created.get('error')
-        code = str((error or {}).get('code') if isinstance(error, dict)
-                   else created.get('code') or '')
-    if code == 'QUOTA_EXCEEDED':
-        fallback = await _reusable_project(api_key, user_id, proxy=proxy,
-                                           timeout=timeout)
-        if fallback:
-            return fallback
-        raise PlatformError('Meoo 云服务额度已满，且没有可复用的已开通项目',
-                            status=402, code='credits_exhausted')
-    if not response.is_success:
-        raise gw.response_error(response, response.text, created,
-                                secrets=(api_key,))
-    data = created.get('data') if isinstance(created, dict) else None
-    project = str((data or {}).get('url_id') or '')
-    if not project:
-        raise PlatformError('Meoo 建项目响应缺少 url_id', status=502,
-                            code='bad_upstream')
-
     cloud_url = C.ORIGIN + C.PROJECT_CLOUD_PATH.format(
         project=quote(project, safe=''))
     try:
@@ -449,11 +557,91 @@ async def ensure_project_ak(api_key: str, user_id: str = '', *,
             continue
         key = str((env or {}).get('meooProjectApiKey') or '')
         if key:
-            return {'project': project, 'projectAk': key, 'reused': False}
+            return {'project': project, 'projectAk': key}
         last_error = PlatformError('Meoo 项目凭证尚未生成（云服务初始化中）',
                                    status=502, code='bad_upstream')
     raise last_error or PlatformError('Meoo 读取项目凭证失败', status=502,
                                       code='bad_upstream')
+
+
+async def ensure_project_ak(api_key: str, user_id: str = '', *,
+                            proxy: str | None = None,
+                            timeout: float = C.REQUEST_TIMEOUT,
+                            retry_delay: float = 2.0,
+                            tries: int = 5,
+                            last_project: str = '',
+                            default_project: str = '') -> dict:
+    """确保有项目 AK：先复用已开通项目，再复用建了一半的项目，最后才新建。
+
+    云额度满（`QUOTA_EXCEEDED`）时只读地复用本人已有项目，绝不删除或改动远端。
+    建了一半的项目（云服务没开通 / AK 不是 active）会被**复用重试**，不再每次
+    都新建一个（magpie plugins#2480）。
+    """
+    api_key = str(api_key or '').strip()
+    if not api_key:
+        raise _expired()
+    rows = await _project_rows_or_empty(api_key, proxy=proxy, timeout=timeout)
+    reusable = await _reusable_project(api_key, user_id, proxy=proxy,
+                                       timeout=timeout, rows=rows,
+                                       last_project=last_project,
+                                       default_project=default_project)
+    if reusable:
+        return reusable
+
+    half_made = half_made_projects(rows, user_id)[:1]
+    if half_made:
+        got = await _cloud_project_ak(
+            api_key, half_made[0]['urlId'],
+            half_made[0]['name'] or PROJECT_NAME_PREFIX,
+            proxy=proxy, timeout=timeout, retry_delay=retry_delay, tries=tries)
+        return {**got, 'reused': True}
+
+    name = f'{PROJECT_NAME_PREFIX}{(user_id or "x")[-4:]}'
+    url = C.ORIGIN + C.PROJECTS_PATH
+    headers = {**_bearer(api_key), 'Content-Type': 'application/json'}
+    try:
+        async with config.http_client(
+                httpx.Timeout(timeout, connect=10),
+                proxy=gw.selected_proxy(proxy), lane='meoo') as client:
+            response = await client.post(
+                url, headers=headers,
+                content=json.dumps({'name': name, 'type': 'create-desktop'},
+                                   ensure_ascii=False).encode('utf-8'))
+    except httpx.HTTPError as exc:
+        raise gw.network_error('Meoo 建项目', exc) from exc
+    if response.status_code in (401, 403):
+        raise _expired()
+    created = gw.json_or_none(response)
+    code = ''
+    if isinstance(created, dict):
+        error = created.get('error')
+        code = str((error or {}).get('code') if isinstance(error, dict)
+                   else created.get('code') or '')
+    if code == 'QUOTA_EXCEEDED':
+        # 云额度满：重新读一次列表（上一次可能失败过），只读地复用，不动远端。
+        fallback_rows = await _project_rows_or_empty(api_key, proxy=proxy,
+                                                    timeout=timeout)
+        fallback = await _reusable_project(api_key, user_id, proxy=proxy,
+                                           timeout=timeout, rows=fallback_rows,
+                                           last_project=last_project,
+                                           default_project=default_project)
+        if fallback:
+            return fallback
+        raise PlatformError('Meoo 云服务额度已满，且没有可复用的已开通项目',
+                            status=402, code='credits_exhausted')
+    if not response.is_success:
+        raise gw.response_error(response, response.text, created,
+                                secrets=(api_key,))
+    data = created.get('data') if isinstance(created, dict) else None
+    project = str((data or {}).get('url_id') or '')
+    if not project:
+        raise PlatformError('Meoo 建项目响应缺少 url_id', status=502,
+                            code='bad_upstream')
+
+    got = await _cloud_project_ak(api_key, project, name, proxy=proxy,
+                                  timeout=timeout, retry_delay=retry_delay,
+                                  tries=tries)
+    return {**got, 'reused': False}
 
 
 # ── 网页侧（Cookie）：每日登录积分 / 积分批次 ────────────────

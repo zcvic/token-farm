@@ -71,6 +71,8 @@ class MeooAdapter(GatewayAdapter):
             'apiKey': str(account.get('apiKey') or '').strip(),
             'cookie': str(account.get('cookie') or '').strip(),
             'userId': str(account.get('userId') or '').strip(),
+            'project': str(account.get('project') or '').strip(),
+            'defaultProject': str(account.get('defaultProject') or '').strip(),
             'onProjectAk': _persist,
         }
 
@@ -185,13 +187,20 @@ class MeooAdapter(GatewayAdapter):
                                or who.get('name') or '')
                 if nickname and not str(account.get('nickname') or ''):
                     patch['nickname'] = nickname
+                default_project = client.default_project_of(who)
+                if default_project and not str(account.get('defaultProject') or ''):
+                    patch['defaultProject'] = default_project
 
             # 缺项目 AK 时用个人 AK 现场开通（失败不致命，下次对话再试）。
             if not account.get('projectAk') and not invalid:
                 try:
                     got = await client.ensure_project_ak(
-                        api_key, str(account.get('userId') or ''), proxy=proxy,
-                        timeout=timeout)
+                        api_key, str(patch.get('userId')
+                                     or account.get('userId') or ''), proxy=proxy,
+                        timeout=timeout,
+                        last_project=str(account.get('project') or ''),
+                        default_project=str(patch.get('defaultProject')
+                                            or account.get('defaultProject') or ''))
                 except PlatformError:
                     pass
                 else:

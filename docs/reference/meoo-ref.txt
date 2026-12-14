@@ -34,8 +34,15 @@
 #       POST projects/<id>/cloud       开通云服务（409 = 已开通）
 #       GET  projects/<id>/cloud/environment → data.meooProjectApiKey（异步，退避
 #                                          重试）
+#     项目选择链：`MEOO_PROJECT_ID` > 上次选中的项目 > 账号默认项目（identity
+#     返回的 `defaultProject*`）> 名字像 AI 项目（AI/模型/model/claude/会话）>
+#     第一个可用项目。显式指定时**只认这一个**：列表里没匹配到、或匹配到但
+#     读不到 `meooProjectApiKey`，都报 `project_not_found`，不回退到其它项目。
+#     建到一半的项目（本人创建、名字是 `token-farm-meoo-*`、云服务未开通）会被
+#     复用重试，不再每次新建。
 #     `QUOTA_EXCEEDED` 时只读复用已有项目，绝不删除或改动远端。
-#     → client.fetch_identity / fetch_points / ensure_project_ak
+#     → client.fetch_identity / fetch_points / ensure_project_ak /
+#       select_project_candidates / half_made_projects / default_project_of
 #   · 签到（网页 Cookie）：GET /api/mc/entitlement/init
 #       data.dailyLoginGranted / dailyLoginGrantAmount / dailyLoginSkipReason /
 #       dailyLoginBalanceAfter；`ALREADY_GRANTED_TODAY` = 今天已领。

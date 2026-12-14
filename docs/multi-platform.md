@@ -3573,10 +3573,16 @@ AStudio 的 Responses 通道只翻文本、不转发 `tools`，DeepSeek 系模�
 | `projectAk` | 项目 AK，调模型网关；缺失时用个人 AK 现场开通并落盘 |
 | `cookie` | 网页 Cookie（可选），**只有它能签到**；设备授权拿不到 |
 
-项目 AK 开通：`GET projects` 复用已开通项目（本人 + `service_access.enabled` +
-`ak_status=active`）→ `POST projects` 建项目 → `POST projects/<id>/cloud`
-（409 = 已开通）→ `GET projects/<id>/cloud/environment` 异步取
-`meooProjectApiKey`。`QUOTA_EXCEEDED` 时只读复用，绝不改动远端。
+项目 AK 开通：`GET projects` 按选择链复用已开通项目（本人 + `service_access.enabled`
++ `ak_status=active`）→ 复用建了一半的 `token-farm-meoo-*` 项目 → `POST projects`
+建项目 → `POST projects/<id>/cloud`（409 = 已开通）→
+`GET projects/<id>/cloud/environment` 异步取 `meooProjectApiKey`。
+`QUOTA_EXCEEDED` 时只读复用，绝不改动远端。
+
+项目选择链：`MEOO_PROJECT_ID` > 上次选中的项目 > 账号默认项目（identity 的
+`defaultProject*`）> 名字像 AI 项目 > 第一个可用项目。显式指定时只认那一个：
+列表里没匹配到、或匹配到但读不到 `meooProjectApiKey`，都直接报错，不会悄悄换成
+别的项目。
 
 ### 25.3 请求体预算与签到
 

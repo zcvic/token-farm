@@ -457,8 +457,8 @@
       "ref": "docs/reference/meoo-ref.txt",
       "repo": "https://github.com/magpie-community/plugins",
       "branch": "main",
-      "anchor": "9cd8120e8db1b77d874715b316819b59cf5948e3",
-      "checked": "882c929d4aa85f15276683f035cd98c9d6eaa26b",
+      "anchor": "be2f1e1d15ab633a78144cf2922a3e4ad58a30b0",
+      "checked": "45c4d5e3c7cbc32ff4941dd490b7d1c807cbb7b3",
       "adapter": "server/platforms/meoo",
       "tests": [
         "server/tests/test_platform_meoo_adapter.py"
