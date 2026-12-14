@@ -244,7 +244,7 @@
       "repo": "https://github.com/RobbsLuo/Coding2API",
       "branch": "main",
       "anchor": "ac14ba273c30e5fc8c8d9c4fe240239659af4897",
-      "checked": "3a8ae60bacefd0be2bd65722ffd22ee3d3871dca",
+      "checked": "faf10aa4835daa59e853ae4f6733a3af3e9e851f",
       "adapter": "server/platforms/raccoon",
       "tests": [
         "server/tests/test_platform_raccoon_adapter.py"
@@ -385,7 +385,7 @@
       "repo": "https://github.com/magpie-community/plugins",
       "branch": "main",
       "anchor": "9cd8120e8db1b77d874715b316819b59cf5948e3",
-      "checked": "882c929d4aa85f15276683f035cd98c9d6eaa26b",
+      "checked": "45c4d5e3c7cbc32ff4941dd490b7d1c807cbb7b3",
       "adapter": "server/platforms/discovery",
       "tests": [
         "server/tests/test_platform_discovery_adapter.py"
@@ -402,7 +402,7 @@
       "repo": "https://github.com/magpie-community/plugins",
       "branch": "main",
       "anchor": "7f3ef2227d2f37febb3a2aa51d178b833c942163",
-      "checked": "882c929d4aa85f15276683f035cd98c9d6eaa26b",
+      "checked": "45c4d5e3c7cbc32ff4941dd490b7d1c807cbb7b3",
       "adapter": "server/platforms/bailu",
       "tests": [
         "server/tests/test_platform_bailu_adapter.py"
@@ -416,7 +416,7 @@
       "repo": "https://github.com/magpie-community/plugins",
       "branch": "main",
       "anchor": "88fb5c943fe2735c74638dc97d36cf56495aec52",
-      "checked": "882c929d4aa85f15276683f035cd98c9d6eaa26b",
+      "checked": "45c4d5e3c7cbc32ff4941dd490b7d1c807cbb7b3",
       "adapter": "server/platforms/mobook",
       "tests": [
         "server/tests/test_platform_mobook_adapter.py"
@@ -430,7 +430,7 @@
       "repo": "https://github.com/magpie-community/plugins",
       "branch": "main",
       "anchor": "9cd8120e8db1b77d874715b316819b59cf5948e3",
-      "checked": "882c929d4aa85f15276683f035cd98c9d6eaa26b",
+      "checked": "45c4d5e3c7cbc32ff4941dd490b7d1c807cbb7b3",
       "adapter": "server/platforms/tabbit",
       "tests": [
         "server/tests/test_platform_tabbit_adapter.py"
@@ -444,7 +444,7 @@
       "repo": "https://github.com/magpie-community/plugins",
       "branch": "main",
       "anchor": "f94ec26730819234bfe2542179f10254c257ad3c",
-      "checked": "882c929d4aa85f15276683f035cd98c9d6eaa26b",
+      "checked": "45c4d5e3c7cbc32ff4941dd490b7d1c807cbb7b3",
       "adapter": "server/platforms/astudio",
       "tests": [
         "server/tests/test_platform_astudio_adapter.py"

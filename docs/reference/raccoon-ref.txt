@@ -574,4 +574,15 @@
 #     x-ratelimit 快照 / 成本与延迟档缓存基类 / 文档口径等）：参考仓统计与运维
 #     产品面，本仓没有对应运行时或已用本地实现等价覆盖，不取。
 
+# 未同步评估（coding2api，2026-12-14，checked faf10aa483）
+#   · `7c6cbc285f`（SQLite 连接 fd 泄漏：线程本地连接登记表只存强引用，线程
+#     退出后无人关闭，长跑累积到 EMFILE）：**本仓不适用**。本仓 server/db.py 是
+#     单条全局连接（`check_same_thread=False` + `_lock` RLock 串行化），没有
+#     「每线程一条连接」的登记表，线程退出不会留下连接；其余 sqlite3.connect
+#     调用点（keyimport / trae / tabbit / discovery 读本机浏览器库）都是
+#     短生命周期 + try/finally close。
+#   · `27742cb8c4`（COD-236 测试改用登记项扫描）、`8970df533c`（COD-234 覆盖计数
+#     分子）、`faf10aa483`（COD-235 样本目录非空校验）：参考仓自己的测试与样本
+#     目录统计口径，本仓没有对应测试基建，不取。
+
 
