@@ -739,7 +739,8 @@ class DoubaoAdapter(PlatformAdapter):
                 async for event, data in client.iter_events(response):
                     translator.feed(event, data)
             except chatproto.StreamError as exc:
-                raise PlatformError(exc.message, status=502,
+                raise PlatformError(exc.message,
+                                    status=429 if exc.code == 'rate_limited' else 502,
                                     code=exc.code) from exc
             finally:
                 await _close()
@@ -769,8 +770,10 @@ class DoubaoAdapter(PlatformAdapter):
                 finished = True
             except chatproto.StreamError as exc:
                 chat.error = exc.message
-                failure = PlatformError(exc.message, status=502,
-                                        code=exc.code)
+                failure = PlatformError(
+                    exc.message,
+                    status=429 if exc.code == 'rate_limited' else 502,
+                    code=exc.code)
             except PlatformError as exc:
                 chat.error = exc.message
                 failure = exc

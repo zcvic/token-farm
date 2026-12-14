@@ -148,6 +148,13 @@ class DoubaoBuildBodyTest(unittest.TestCase):
         self.assertEqual(extra['memory_profile'], '256k')
         self.assertEqual(extra['total_window_size'], '256000')
 
+    def test_upstream_model_key_resolves_to_the_same_entry(self) -> None:
+        """直接透传上游 key 时也要拿到该模型的窗口 / 思考档位。"""
+        entry = C.model_entry('person-glm-5-4')
+        self.assertEqual(entry['id'], 'glm-5.4')
+        body = self._body(model='person-glm-5-4', effort='4')
+        self.assertEqual(body['option']['model_config']['reasoning_effort'], 5)
+
     def test_history_is_flattened_into_the_last_user_turn(self) -> None:
         body = self._body(messages=[
             {'role': 'system', 'content': '你是助手'},
@@ -169,12 +176,21 @@ class DoubaoBuildBodyTest(unittest.TestCase):
             self._body(messages=[{'role': 'system', 'content': 'x'}])
         self.assertEqual(ctx.exception.status, 400)
 
-    def test_effort_accepts_digits_only(self) -> None:
-        self.assertEqual(self._body(effort='2')['option']['model_config']
-                         ['reasoning_effort'], 2)
-        default = int(C.REASONING_EFFORT)
-        self.assertEqual(self._body(effort='high')['option']['model_config']
-                         ['reasoning_effort'], default)
+    def test_effort_is_validated_per_model(self) -> None:
+        # DeepSeek 支持 3~7：显式给的合法档位原样透传。
+        self.assertEqual(self._body(effort='6')['option']['model_config']
+                         ['reasoning_effort'], 6)
+        # GLM 只认 3 / 5 / 7。传 4 时上游不报参数错误，而是把正文换成
+        # 「出了点问题，请稍后重试。」，所以必须回落到该模型的默认档 5。
+        glm = self._body(model='glm-5.4', effort='4')
+        self.assertEqual(glm['option']['model_config']['reasoning_effort'], 5)
+        self.assertEqual(glm['option']['aggregate_params']
+                         ['reasoning_effort'], '5')
+        self.assertEqual(glm['option']['conversation_init_ext']
+                         ['reasoning_effort'], '5')
+        # 非数字沿用该模型的默认档；auto 的默认档是 8（客户端同款）。
+        self.assertEqual(self._body(model='auto', effort='high')['option']
+                         ['model_config']['reasoning_effort'], 8)
 
     def test_work_mode_fields_are_present_and_sandbox_is_not_requested(self) -> None:
         option = self._body()['option']
@@ -243,6 +259,40 @@ class DoubaoTranslatorTest(unittest.TestCase):
         self.assertEqual(second, [], '同一份快照不能重复发')
         self.assertEqual(tr.text, '你好世界')
 
+    def test_stream_chunk_fragments_survive_between_chunk_deltas(self) -> None:
+        """两种正文事件会交替出现：夹在中间的 STREAM_CHUNK 片段不能丢。
+
+        实测 Kimi / MiMo 会先发几段 `STREAM_CHUNK` 增量，再切到
+        `CHUNK_DELTA`，随后又回到 `STREAM_CHUNK`。旧实现一旦见过
+        `CHUNK_DELTA` 就丢弃后续 `STREAM_CHUNK`，回复中间会少一整句。
+        """
+        tr = chat.StreamTranslator('doubao/x')
+
+        def frame(text: str) -> dict:
+            return {'patch_op': [{'patch_value': {'content_block': [
+                {'block_type': 10000,
+                 'content': {'text_block': {'text': text}}}]}}]}
+
+        tr.feed('STREAM_CHUNK', frame('杭州是浙江省会，'))
+        tr.feed('CHUNK_DELTA', {'text': '地处江南，'})
+        tr.feed('STREAM_CHUNK', frame('以西湖闻名。'))
+        tr.feed('CHUNK_DELTA', {'text': '结束'})
+        self.assertEqual(tr.text, '杭州是浙江省会，地处江南，以西湖闻名。结束')
+
+    def test_cumulative_snapshot_after_delta_appends_only_the_tail(self) -> None:
+        tr = chat.StreamTranslator('doubao/x')
+
+        def frame(text: str) -> dict:
+            return {'patch_op': [{'patch_value': {'content_block': [
+                {'block_type': 10000,
+                 'content': {'text_block': {'text': text}}}]}}]}
+
+        tr.feed('STREAM_CHUNK', frame('你好'))
+        tr.feed('CHUNK_DELTA', {'text': '世界'})
+        chunks = tr.feed('STREAM_CHUNK', frame('你好世界！'))
+        self.assertEqual(chunks[0]['choices'][0]['delta']['content'], '！')
+        self.assertEqual(tr.text, '你好世界！')
+
     def test_thinking_block_becomes_reasoning_content(self) -> None:
         tr = chat.StreamTranslator('doubao/x')
         frame = {'patch_op': [{'patch_value': {'content_block': [
@@ -304,6 +354,35 @@ class DoubaoTranslatorTest(unittest.TestCase):
         with self.assertRaises(chat.StreamError):
             tr.feed('CHUNK_DELTA', {'error': {'message': '额度不足',
                                               'code': 'quota'}})
+
+    def test_stream_error_event_is_mapped_to_rate_limited(self) -> None:
+        """`STREAM_ERROR` 是豆包自己的错误事件，不能当未知事件跳过。"""
+        tr = chat.StreamTranslator('doubao/x')
+        with self.assertRaises(chat.StreamError) as ctx:
+            tr.feed('STREAM_ERROR', {
+                'error_code': 710022004, 'error_msg': 'rate limited',
+                'extra': {'decision': '{}'}})
+        self.assertEqual(ctx.exception.code, 'rate_limited')
+        self.assertIn('rate limited', ctx.exception.message)
+
+    def test_verify_decision_is_explained_in_the_error(self) -> None:
+        """限流里 `type=verify` 是人机验证：告诉用户去客户端过验证，别只说限流。"""
+        tr = chat.StreamTranslator('doubao/x')
+        decision = json.dumps({
+            'type': 'verify', 'verify_scene': 'doubao_message_web'})
+        with self.assertRaises(chat.StreamError) as ctx:
+            tr.feed('STREAM_ERROR', {
+                'error_code': 710022004, 'error_msg': 'rate limited',
+                'extra': {'decision': decision}})
+        self.assertEqual(ctx.exception.code, 'rate_limited')
+        self.assertIn('风控验证', ctx.exception.message)
+        self.assertIn('doubao_message_web', ctx.exception.message)
+
+    def test_end_type_3_without_body_raises_instead_of_empty_reply(self) -> None:
+        tr = chat.StreamTranslator('doubao/x')
+        with self.assertRaises(chat.StreamError) as ctx:
+            tr.feed('SSE_REPLY_END', {'end_type': 3})
+        self.assertEqual(ctx.exception.code, 'empty_response')
 
 
 # ── 协议层 ──────────────────────────────────────────────────
@@ -631,7 +710,7 @@ class DoubaoAdapterTest(unittest.TestCase):
         models = asyncio.run(self.adapter.list_models())
         ids = {m['id'] for m in models}
         self.assertIn('doubao/deepseek-v4-flash', ids)
-        self.assertNotIn('doubao/glm-5.3', ids, '上游报错的模型不进目录')
+        self.assertIn('doubao/glm-5.3', ids, '补齐思考档位后 GLM 可以正常调用')
         self.assertTrue(all(m['realm'] == 'cn' for m in models))
         self.assertTrue(all(m['attachment'] is False for m in models))
         self.assertIn('doubao/auto', self.adapter.cached_model_ids())
@@ -663,7 +742,9 @@ class DoubaoAdapterTest(unittest.TestCase):
         self.assertEqual(self.adapter.upstream_model('doubao'),
                          'person-deepseek-v4-1-flash-261017')
         self.assertEqual(self.adapter.upstream_model('glm-5.3'),
-                         'glm-5.3', '未收录的 key 原样透传')
+                         'person-glm-5-3-261111')
+        self.assertEqual(self.adapter.upstream_model('vendor-custom-key-9000'),
+                         'vendor-custom-key-9000', '目录外的 key 原样透传')
 
     # ── 选号 / 冷却 ───────────────────────────────────────
     def test_candidates_skip_disabled_checkin_only_and_cooling(self) -> None:
@@ -829,6 +910,26 @@ class DoubaoAdapterTest(unittest.TestCase):
                 asyncio.run(collect())
         self.assertEqual(ctx.exception.status, 502)
         self.assertIn('额度不足', ctx.exception.message)
+
+    def test_stream_rate_limit_error_reaches_the_caller_as_429(self) -> None:
+        """限流发生在流内：必须抛 429，而不是伪装成正常结束的空回复。"""
+        self._seed()
+
+        async def fake_open(account, body, **kwargs):
+            return _FakeResponse(_sse(('STREAM_ERROR', {
+                'error_code': 710022004, 'error_msg': 'rate limited'})))
+
+        async def collect():
+            result = await self.adapter.chat('auto', {
+                'stream': True,
+                'messages': [{'role': 'user', 'content': 'hi'}]})
+            return [c async for c in result.stream]
+
+        with mock.patch.object(client, 'open_chat', new=fake_open):
+            with self.assertRaises(PlatformError) as ctx:
+                asyncio.run(collect())
+        self.assertEqual(ctx.exception.status, 429)
+        self.assertEqual(ctx.exception.code, 'rate_limited')
 
     def test_stream_network_error_becomes_502(self) -> None:
         """流中途断网：原始 httpx 异常要翻成 502 的 `network_error`。"""

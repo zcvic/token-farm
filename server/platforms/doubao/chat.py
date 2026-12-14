@@ -5,9 +5,10 @@
   · 请求：OpenAI `messages` → 豆包 `content_block[block_type=10000]`。豆包没有
     「多轮消息数组」这个概念，历史只能压成一段文本（参考实现的
     `flatten_history`）。工具 / 图片本轮不支持，`tools` 等字段不会下发。
-  · 响应：豆包 SSE 事件 → OpenAI chunk / Chat Completion。正文取
-    `CHUNK_DELTA.text`，没有它时退回 `STREAM_CHUNK` 里 `block_type=10000` 的
-    `text_block.text`；`block_type=10040` 是思考过程（标题级），
+  · 响应：豆包 SSE 事件 → OpenAI chunk / Chat Completion。正文同时取
+    `CHUNK_DELTA.text` 与 `STREAM_CHUNK` 里 `block_type=10000` 的
+    `text_block.text`（两种事件会在同一条流里交替出现，谁都不是完整的）；
+    `block_type=10040` 是思考过程（标题级），
     `block_type=10019` 是文件 / 沙箱操作摘要（折叠成 reasoning）。
 
 上游**不返回 usage**，参考实现按字符 ÷1.7 估算。这里沿用同一口径，并把这个
@@ -59,14 +60,26 @@ def _text_of(content: object) -> str:
     return '\n'.join(p for p in parts if p)
 
 
-def normalize_effort(raw: object) -> str:
-    """思考强度：只接受数字（上游要 `"4"` 这类值），其余用默认。
+def normalize_effort(raw: object, entry: object = None) -> str:
+    """思考强度：只接受该模型支持的档位，其余用模型默认档。
 
     OpenAI 的 `low/medium/high` 与豆包的档位没有公开映射，猜一个数字比忽略
-    更难解释；所以只在客户端显式给了数字时透传。
+    更难解释；所以只在客户端显式给了数字、且这个模型确实支持该档位时透传。
+
+    档位**必须按模型校验**：GLM 只认 3 / 5 / 7，Qwen 4 只认 3 / 5 / 6，
+    豆包 2.1 Lite 还多一个 8。传了不支持的档位时上游不会报参数错误，而是
+    回一句正文「出了点问题，请稍后重试。」（实测 GLM 5.4 + effort=4），
+    看起来像模型答错，其实请求根本没被执行。
     """
     text = str(raw or '').strip()
-    return text if text.isdigit() else C.REASONING_EFFORT
+    info = entry if isinstance(entry, dict) else {}
+    default = str(info.get('reasoning_effort') or C.REASONING_EFFORT)
+    levels = info.get('reasoning_levels')
+    if not text.isdigit():
+        return default
+    if levels and text not in {str(level) for level in levels}:
+        return default
+    return text
 
 
 def _clip_head_tail(text: str, max_chars: int) -> str:
@@ -284,7 +297,7 @@ def build_body(messages: object, model_key: str, entry: dict, *,
     message_id = str(uuid.uuid4())
     local_conversation = 'local_' + _random_digits(16)
     now_ms = int(time.time() * 1000)
-    effort_text = normalize_effort(effort)
+    effort_text = normalize_effort(effort, entry)
     memory = str(entry.get('memory_profile') or C.MEMORY_PROFILE)
     window = str(entry.get('total_window_size') or C.TOTAL_WINDOW_SIZE)
 
@@ -477,6 +490,38 @@ def _estimate_tokens(chars: int) -> int:
     return int(chars / C.CHARS_PER_TOKEN)
 
 
+# 流内错误事件。`STREAM_ERROR` 是豆包自己的形状：`{"error_code": 710022004,
+# "error_msg": "rate limited", ...}`，名字不在 `SSE_ERROR` 家族里，旧实现会把它
+# 当未知事件跳过——用户侧表现就是「空响应」，日志里还是 200。
+_ERROR_EVENTS = frozenset({
+    'SSE_ERROR', 'ERROR', 'SSE_FAIL', 'FAIL', 'STREAM_ERROR', 'STREAM_FAIL',
+})
+# 上游用它表达「请求太频繁」；映射成 429 让适配器走冷却 / 换号。
+_RATE_LIMIT_CODES = frozenset({'710022004'})
+
+
+def _decision_of(payload: dict) -> dict:
+    """`STREAM_ERROR.extra.decision` 是一段**字符串化的 JSON**。"""
+    extra = payload.get('extra')
+    raw = extra.get('decision') if isinstance(extra, dict) else None
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (TypeError, ValueError):
+            return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _rate_limit_message(payload: dict, message: str) -> str:
+    """限流文案：`type=verify` 是风控人机验证，等冷却也不会自己好。"""
+    decision = _decision_of(payload)
+    if str(decision.get('type') or '').strip() == 'verify':
+        scene = str(decision.get('verify_scene') or '').strip()
+        hint = '豆包触发风控验证，请先在豆包网页或客户端完成一次验证再重试'
+        return hint + (f'（{scene}）' if scene else '')
+    return '豆包限流：' + message
+
+
 class StreamTranslator:
     """豆包 SSE 事件 → OpenAI chunk / Chat Completion。
 
@@ -497,7 +542,6 @@ class StreamTranslator:
         self._reasoning: list[str] = []
         self._brief = ''
         self._role_sent = False
-        self._saw_chunk_delta = False
         self._last_snapshot = ''
         self._last_title = ''
         self.finish_reason: str | None = None
@@ -512,20 +556,34 @@ class StreamTranslator:
         return ''.join(self._reasoning)
 
     def _append_snapshot(self, value: str) -> str:
-        """`STREAM_CHUNK` 可能是累计快照也可能是增量：两种形状都兼容。
+        """`STREAM_CHUNK` 的正文去重：同一段文本的增量与累计快照都要兼容。
 
-        参考实现只在没有 `CHUNK_DELTA` 时使用 `text_block.text`，但没说明它是
-        增量还是快照。这里用「上一份快照的公共前缀」判断：如果新文本以旧文本
-        开头，就只发新增部分；否则当作增量原样发。
+        上游会在同一条流里混用两种形状：`CHUNK_DELTA` 给增量片段，
+        `STREAM_CHUNK` 的 `text_block.text` **也可能**是增量（实测多数模型），
+        偶尔是「到目前为止的完整正文」。这里拿它和**已累计的正文**比对：
+
+          · 以已累计正文开头 → 只取多出来的尾巴（累计快照）；
+          · 与已累计正文相同、或与上一帧相同 → 丢弃（重复帧）；
+          · 其余 → 当作增量原样收下。
+
+        旧实现只在还没出现 `CHUNK_DELTA` 时读 `STREAM_CHUNK`，一旦两种事件
+        交替出现，夹在中间的 `STREAM_CHUNK` 片段会被整段丢掉——表现为回复
+        中间少一句（如 Kimi / MiMo），但首尾完好、也不报错。
         """
         if not value:
             return ''
         if value == self._last_snapshot:
             return ''
-        delta = value
-        if self._last_snapshot and value.startswith(self._last_snapshot):
-            delta = value[len(self._last_snapshot):]
         self._last_snapshot = value
+        current = self.text
+        if not current:
+            delta = value
+        elif value == current:
+            return ''
+        elif value.startswith(current):
+            delta = value[len(current):]
+        else:
+            delta = value
         if not delta:
             return ''
         self._text.append(delta)
@@ -595,15 +653,18 @@ class StreamTranslator:
             else:
                 message, code = str(error), 'upstream_error'
             raise StreamError(message, code=code)
-        if event.upper() in ('SSE_ERROR', 'ERROR', 'SSE_FAIL', 'FAIL'):
-            message = str(payload.get('message') or payload.get('msg')
-                          or '上游返回错误')
-            raise StreamError(message)
+        if event.upper() in _ERROR_EVENTS:
+            message = str(payload.get('error_msg') or payload.get('message')
+                          or payload.get('msg') or '上游返回错误')
+            code = str(payload.get('error_code') or payload.get('code') or '')
+            if code in _RATE_LIMIT_CODES or 'rate limit' in message.lower():
+                raise StreamError(_rate_limit_message(payload, message),
+                                  code='rate_limited')
+            raise StreamError(message, code=code or 'upstream_error')
 
         if event == 'CHUNK_DELTA':
             text = payload.get('text')
             if isinstance(text, str) and text:
-                self._saw_chunk_delta = True
                 self._text.append(text)
                 return [self._chunk({'content': text})]
             return []
@@ -622,7 +683,7 @@ class StreamTranslator:
                     kind = block.get('block_type')
                     content = block.get('content')
                     content = content if isinstance(content, dict) else {}
-                    if kind == _BLOCK_TEXT and not self._saw_chunk_delta:
+                    if kind == _BLOCK_TEXT:
                         text_block = content.get('text_block')
                         if isinstance(text_block, dict):
                             delta = self._append_snapshot(
@@ -663,12 +724,17 @@ class StreamTranslator:
             attr = attr if isinstance(attr, dict) else {}
             self._brief = str(attr.get('brief') or '')
             self.finish_reason = 'stop'
-            # 只有没拿到正文时才用 brief 兜底：它是完整答案，但正常路径上
-            # CHUNK_DELTA 已经发过了，再发一遍就会重复。
+            # 只有没拿到正文时才用 brief 兜底：它是上游的**截断预览**
+            # （约 100 字），不是完整答案；正常路径上正文已经发过，再发一遍
+            # 会重复。因此有正文时绝不把它拼进来。
             if not self._text and self._brief:
                 self._text.append(self._brief)
                 return [self._chunk({'content': self._brief})]
-            _ = end_type  # 保留解析，便于将来区分异常结束
+            # end_type=3 = 上游异常结束（限流 / 风控最常见）。此时既没有正文
+            # 也没有 brief，继续当正常流结束会让客户端拿到一条空回复。
+            if not self._text and end_type == 3:
+                raise StreamError('豆包没有返回内容（上游异常结束）',
+                                  code='empty_response')
             return []
 
         if event == 'SSE_ACK':

@@ -41,8 +41,10 @@
 #     `x-flow-trace: 04-<32位>-<16位>-01`、`Referer: https://www.doubao.com/`、
 #     `User-Agent`（桌面端 UA，带 `SamanthaDoubao/<pc_version>`）。
 #     → client._chat_headers
-#   · 查询参数：`aid=582478` / `pc_version=2.32.6` / `runtime_version=3.42.0` 等一批
-#     固定值（config.example.json 里的 2.30.1 / 3.37.4 是旧值），外加逐请求的
+#   · 查询参数：`aid=582478` / `os=windows` / `pc_version=2.40.11` /
+#     `runtime_version=3.49.5` 等一批固定值（2026-12-14 本机 DoubaoWork 2.40.11
+#     实测；参考仓 README 的 2.32.6 / 3.42.0 与 config.example.json 里的
+#     2.30.1 / 3.37.4 都是旧值），外加逐请求的
 #     `device_id` / `fp=verify_<dev>` / `tea_uuid=<dev>` / `web_tab_id=<uuid>`，
 #     账号有 `web_id` 时再带 `web_id`。`device_id` 缺省由 Cookie 哈希派生（参考实现
 #     `shortHash`），同一个账号每次换设备指纹等于自己制造风控特征。
@@ -52,14 +54,26 @@
 #     → client.open_chat（URL 里不追加签名参数）
 #   · 响应事件（顺序：`SSE_HEARTBEAT` → `SSE_ACK` → `FULL_MSG_NOTIFY` →
 #     `STREAM_MSG_NOTIFY` → `STREAM_CHUNK` → `CHUNK_DELTA` → `SSE_REPLY_END`）：
-#       - `CHUNK_DELTA.text`          正文增量（首选）
+#       - `CHUNK_DELTA.text`          正文增量
 #       - `STREAM_CHUNK` block_type=10000 的 `text_block.text`
-#                                     正文快照（无 CHUNK_DELTA 时兜底）
+#                                     正文，**有时是增量、有时是累计快照**，且会与
+#                                     `CHUNK_DELTA` 交替出现。两者都要收：只收
+#                                     `CHUNK_DELTA` 会丢掉夹在中间的片段（实测
+#                                     Kimi / MiMo 回复中间少一句）。去重按「是否
+#                                     以已累计正文开头 / 与上一帧相同」判断。
 #       - `STREAM_CHUNK` block_type=10040 的 `thinking_block`
 #                                     思考过程（`streaming_title` / `finish_title`）
-#       - `SSE_REPLY_END.end_type=1`  正常结束；`msg_finish_attr.brief` 是完整答案
-#                                     （**只在没有正文时**兜底）
+#       - `SSE_REPLY_END.end_type=1`  正常结束；`end_type=3` = 上游异常结束
+#                                     （限流 / 风控），无正文时按错误抛出而不是
+#                                     伪装成空回复。`msg_finish_attr.brief` 只是
+#                                     **截断的预览**，仅在没有正文时兜底。
 #       - `SSE_ACK.ack_client_meta`   会话 id（本轮只解析不保存）
+#       - `STREAM_ERROR`              `{error_code, error_msg}`；`710022004` =
+#                                     `rate limited`，映射成 429 让适配器冷却 / 换号。
+#                                     `extra.decision` 里 `type=verify` 是风控人机
+#                                     验证（`verify_scene=doubao_message_web`），
+#                                     需要先到网页 / 客户端手动过一次验证。
+#                                     它不是 `SSE_ERROR` 家族，漏判会静默变空回复。
 #     → chat.StreamTranslator.feed
 #   · 历史压平：豆包没有多轮消息数组，历史按「用户：/ 助手：/ 系统指令：」拼成一段
 #     放在最后一条 user 之前（参考实现 `flattenHistory`）。`6f26ba01d2` 修正的两个
@@ -111,17 +125,27 @@
 #     （`constants.CHARS_PER_TOKEN`），并在代码 / 文档里标明这是估算值、不能拿去对账。
 #     → chat.StreamTranslator.usage_dict
 #   · 模型表：豆包**没有公开的模型列表接口**，可调用模型由客户端版本与账号权益决定，
-#     名字是内部的 `model_item_key`。所以本仓的目录是**内置快照**（8 条），平台设置里
-#     不给 `catalog_*`（那会是假开关）。参考实现实测报错的两个 GLM 模型
-#     （`glm-5.3` / `glm-5.3-flash`）**不列进目录**；需要直连时显式发
-#     `doubao/glm-5.3`，`upstream_model()` 对未收录的名字原样透传。
-#     每条目录项带 `ratio`（积分消耗倍率），来自 `config.example.json`
-#     `model_params[].ratio`（2026-12 快照）：auto 免费=0、doubao-2.1-lite 限时
-#     0.01、doubao-2.1-pro 0.65、deepseek-v4-flash 限时 0.01、deepseek-v4-pro
-#     0.46、kimi-k3 1.48、kimi-k3.1-pro 0.95、kimi-k3.1-pro-fast 1.44。对外映射
-#     为 `/v1/models` 的 `credit_ratio`：0 = 明确免费，null = 未知（界面 `—`），
-#     两者不能混用。`item_id`（auto=9 / pro=5 / 其余 10001）参考仓只用于面板
-#     展示，不参与 `/chat/completion` 请求体，因此不落目录。
+#     名字是内部的 `model_item_key`。所以本仓的目录是**内置快照**，平台设置里
+#     不给 `catalog_*`（那会是假开关）。2026-12-14 按本机 DoubaoWork 2.40.11 的
+#     模型菜单补齐到 18 条（auto / 豆包 2.1 Lite·Pro / DeepSeek V4.1 Flash·V4 Pro /
+#     GLM 5.4·5.3·5.3 Flash / Kimi K3·K3.1 Pro·K3.1 Pro 高速 / MiniMax M4 /
+#     MiMo V2.6 Pro·Flash / Qwen 4 Max·3.8 Max·3.8 Flash / Step 5）。
+#     每条目录项带 `ratio`（积分消耗倍率，取自客户端标签：auto 免费=0、
+#     doubao-2.1-lite 限时 0.01、doubao-2.1-pro 0.65、deepseek-v4-flash 限时 0.01、
+#     deepseek-v4-pro 0.46、glm-5.4/5.3 0.80、glm-5.3-flash 0.08、kimi-k3 1.48、
+#     kimi-k3.1-pro 0.95、kimi-k3.1-pro-fast 1.44、minimax-m4 0.38、
+#     mimo-v2.6-pro 0.07 / flash 0.03、qwen4-max 0.47、qwen3.8-max 0.74 /
+#     flash 0.05、step-5 0.38）。对外映射为 `/v1/models` 的 `credit_ratio`：
+#     0 = 明确免费，null = 未知（界面 `—`），两者不能混用。`item_id`
+#     （auto=9 / pro=5 / 其余 10001）只用于面板展示，不参与请求体，因此不落目录。
+#   · **思考档位按模型校验**（2026-12-14 从客户端 `reasoning_effort_config` 抄下）：
+#     GLM 只认 3 / 5 / 7，Qwen 4 / 3.8 只认 3 / 5 / 6，Auto / 豆包 2.1 Lite 多一个 8，
+#     其余多为 3~7。传了不支持的档位时上游**不报参数错误**，而是回正文
+#     「出了点问题，请稍后重试。」（实测 GLM 5.4 + effort=4），必须回落到该模型
+#     的默认档（除 Auto/Lite=8 外都是 5）。→ constants.MODEL_REASONING、
+#     chat.normalize_effort
+#     参考实现旧快照里 GLM 5.3 报错、所以没列进目录；实测那是档位不合法所致，
+#     按档位校验后可以正常调用，现已收录。
 #     → constants.DEFAULT_MODELS、catalog.normalize、adapter._public_model
 
 # 未同步评估（2026-12-04，checked cdfce2f4..ec9103516c）
