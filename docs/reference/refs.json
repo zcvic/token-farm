@@ -267,8 +267,8 @@
       "ref": "docs/reference/raccoon-ref.txt",
       "source": "local-installed-client",
       "path": "D:/Program Files/@raccoonoffice-desktop/resources/app.asar + box-agent-runtime/bin/box-agent-acp.exe",
-      "version": "1.3.0",
-      "checked": "2026-12-11",
+      "version": "1.3.2",
+      "checked": "2026-12-14",
       "adapter": "server/platforms/raccoon",
       "tests": [
         "server/tests/test_platform_raccoon_adapter.py"

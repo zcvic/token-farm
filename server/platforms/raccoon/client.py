@@ -761,7 +761,7 @@ def _chat_headers(account: dict, token: str, stream: bool) -> dict[str, str]:
         `User-Agent: AsyncOpenAI/Python 2.8.0`、`X-Stainless-*`、`Authorization`；
       · `ClientInfo.headers_for_url(api_base)`（仅在 xiaohuanxiong.com 上附加）：
         `x-client-name=@raccoon/office-desktop`、`x-client-platform=desktop-windows-x64`、
-        `x-client-version=v1.3.0`、`x-client-os-version=10.0.19045`、
+        `x-client-version=v1.3.2`、`x-client-os-version=10.0.19045`、
         `x-client-channel=official`。
 
     **不要**把渲染器签到接口的 `X-Client-Device-ID` / `Accept-Language` /

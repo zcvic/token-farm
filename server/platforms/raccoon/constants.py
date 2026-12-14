@@ -80,11 +80,11 @@ USER_AGENT = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
               'Chrome/131.0.0.0 Safari/537.36')
 
 # 桌面端「渲染器」接口（每日积分触发 / 显式领取等）会校验客户端头。安装版
-# 1.3.0 的领取接口按 UA 归一出 `desktop-windows`，版本号直接透传 `v1.3.0`；
+# 1.3.2 的领取接口按 UA 归一出 `desktop-windows`，版本号直接透传 `v1.3.2`；
 # `X-Client-Device-ID` 优先用客户端自己的 `clientDeviceId`
 # （见 desktop.read_device_id）。版本号只是声明，上游不按它做严格校验。
 CLIENT_PLATFORM = 'desktop-windows'
-CLIENT_VERSION = 'v1.3.0'
+CLIENT_VERSION = 'v1.3.2'
 # 日志 / host_client_info 里的完整平台标识，仅作记录。
 CLIENT_HOST_PLATFORM = 'desktop-windows-x64'
 RACCOON_LANGUAGE = 'zh'
