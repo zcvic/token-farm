@@ -445,6 +445,23 @@ class DiscoveryAdapter(PlatformAdapter):
             cached = self._cached_checkin(fresh)
             if cached is not None:
                 return cached
+            if not client.token_fresh(console):
+                message = '控制台会话已过期，请重新登录后再领取免费墨点'
+                try:
+                    store.patch_account(uid, {
+                        'loginState': '登录已失效',
+                        'consoleState': 'expired',
+                        'checkin': {
+                            'last_at': int(time.time()),
+                            'last_result': 'error',
+                            'reward': 0,
+                            'message': message,
+                        },
+                    })
+                except (FileNotFoundError, ValueError, OSError):
+                    pass
+                raise PlatformError(message, status=401,
+                                    code='login_expired')
             proxy = self._proxy_for(account)
             timeout = runtime_settings.credits_timeout(self.name)
             try:

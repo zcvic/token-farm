@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import sqlite3
 import tempfile
@@ -168,6 +169,23 @@ class DiscoveryClientErrorTest(unittest.TestCase):
             secrets=('abcdef0123456789',))
         self.assertNotIn('abcdef0123456789', exc.message)
         self.assertIn('***', exc.message)
+
+    def test_jwt_exp_and_token_fresh(self) -> None:
+        def _jwt(payload: dict) -> str:
+            body = base64.urlsafe_b64encode(
+                json.dumps(payload).encode('utf-8')).decode('ascii').rstrip('=')
+            return f'eyJhbGciOiJIUzI1NiJ9.{body}.sig'
+
+        expired = _jwt({'exp': 1_700_000_000})
+        future = _jwt({'exp': 4_000_000_000})
+        self.assertEqual(client.jwt_exp(expired), 1_700_000_000.0)
+        self.assertFalse(client.token_fresh(expired, now=1_700_000_000))
+        self.assertTrue(client.token_fresh(future, now=1_700_000_000))
+        # 非 JWT / 形状异常 / 无 exp 都按「未知 → 可用」交给上游 401。
+        for token in ('uaa-opaque', 'a.b', 'a.!!!.c',
+                      _jwt({'sub': 'x'}), _jwt({'exp': True})):
+            self.assertTrue(client.token_fresh(token, now=1_700_000_000),
+                            token)
 
 
 class DiscoveryAdapterTest(unittest.TestCase):
@@ -762,6 +780,45 @@ class DiscoveryAdapterTest(unittest.TestCase):
             with self.assertRaises(PlatformError) as ctx:
                 asyncio.run(self.adapter.checkin('dc_1'))
         self.assertEqual(ctx.exception.code, 'ineligible')
+
+    def test_checkin_skips_expired_console_token(self) -> None:
+        """会话已过期的控制台 Token 不 POST free-grant（inkstone 0.1.18）。"""
+        def _jwt(exp: int) -> str:
+            body = base64.urlsafe_b64encode(
+                json.dumps({'exp': exp}).encode('utf-8')).decode('ascii').rstrip('=')
+            return f'eyJhbGciOiJIUzI1NiJ9.{body}.sig'
+
+        self._seed(uaaToken=_jwt(int(time.time()) - 60))
+        routes = {
+            C.FREE_GRANT_PATH: lambda r: self._ok({'has_received': True}),
+        }
+        seen: list = []
+        with self._console_http(routes, seen):
+            with self.assertRaises(PlatformError) as ctx:
+                asyncio.run(self.adapter.checkin('dc_1'))
+        self.assertEqual(ctx.exception.status, 401)
+        self.assertEqual(ctx.exception.code, 'login_expired')
+        self.assertIn('重新登录', ctx.exception.message)
+        self.assertEqual(seen, [], '过期 Token 不该再打上游')
+        saved = store.read_account('dc_1')
+        self.assertEqual(saved['consoleState'], 'expired')
+        self.assertEqual(saved['loginState'], '登录已失效')
+        self.assertEqual(saved['checkin']['last_result'], 'error')
+
+    def test_checkin_allows_unexpired_jwt_token(self) -> None:
+        def _jwt(exp: int) -> str:
+            body = base64.urlsafe_b64encode(
+                json.dumps({'exp': exp}).encode('utf-8')).decode('ascii').rstrip('=')
+            return f'eyJhbGciOiJIUzI1NiJ9.{body}.sig'
+
+        self._seed(uaaToken=_jwt(int(time.time()) + 3600))
+        routes = {
+            C.FREE_GRANT_PATH: lambda r: self._ok({'has_received': True}),
+        }
+        with self._console_http(routes):
+            out = asyncio.run(self.adapter.checkin('dc_1'))
+        self.assertTrue(out['ok'])
+        self.assertEqual(store.read_account('dc_1')['consoleState'], 'ok')
 
     def test_console_rejects_expired_token_as_401(self) -> None:
         self._seed(uaaToken='uaa-expired')

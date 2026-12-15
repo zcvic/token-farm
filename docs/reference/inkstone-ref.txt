@@ -53,6 +53,16 @@
   - 幂等领取当月免费墨点；`data.has_received` 为 true = 已领取，
     false = 本月尚未开放。
   - 未绑定手机号回 `code = -15900`。
+  - 控制台 Token（`uaa-token`）是 JWT 时可在本地读 `exp` 先判过期：已过期
+    就不 POST `free-grant`，直接报控制台会话过期、请重新登录，并标
+    `consoleState=expired`；读不出 `exp` 的令牌按未过期处理，仍由上游 401
+    判定。已落地（`657539dbef` / inkstone 0.1.18）：
+    `server/platforms/discovery/client.py::jwt_exp / token_fresh` +
+    `adapter.checkin`；回归
+    `server/tests/test_platform_discovery_adapter.py` 的
+    `test_jwt_exp_and_token_fresh` /
+    `test_checkin_skips_expired_console_token` /
+    `test_checkin_allows_unexpired_jwt_token`。
 - 公共模型元数据（免登录）：
   `GET /api/tokenplan/v1/public/models?page=1&page_size=50`
   - 本仓库暂未用它替换聊天目录；`/v1/models`（Key 能实际调用）才是权威清单。
@@ -115,5 +125,12 @@
   JWT/Bearer/token 形状与显式请求凭据、约 200 字符封顶；落点同上，回归
   `server/tests/test_platform_gateway_sanitizer.py`。
 - 其余本批 inkstone 提交：发版 / 注册表条目，或已由共用清洗器覆盖。
+
+未同步评估（inkstone，2026-12-15，checked ee3aa8af5a）
+------------------------------------------------
+
+- `ed01870d0c`（inkstone 0.1.19）：登录与续期共用 Chromium 运行时启动、profile
+  锁、无头重开读 Cookie。本仓 Discovery 网页登录是 Python 直接只读本机 Cookie
+  库（`browser.py`），没有 Node 插件运行时或受控浏览器窗口生命周期，不适用。
 
 

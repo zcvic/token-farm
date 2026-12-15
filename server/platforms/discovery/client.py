@@ -24,7 +24,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import json
+import time
 from typing import Any
 from urllib.parse import quote
 
@@ -39,7 +42,8 @@ __all__ = ['probe', 'fetch_models', 'chat', 'open_chat', 'parse_error',
            'normalize_body', 'is_transient_rejection',
            'fetch_credits', 'claim_free_grant', 'validate_console_token',
            'list_keys', 'create_key', 'delete_key',
-           'parse_balance', 'parse_packages']
+           'parse_balance', 'parse_packages',
+           'jwt_exp', 'token_fresh']
 
 
 # ── 请求方言归一 ────────────────────────────────────────────
@@ -156,6 +160,44 @@ def _error_text(payload: object, fallback: str) -> str:
             if payload.get(key):
                 return str(payload[key])
     return fallback
+
+
+def jwt_exp(token: str) -> float:
+    """JWT 的 `exp`（Unix 秒）；不是 JWT / 读不出返回 0。
+
+    控制台 Token（uaa-token）是 JWT 时可以在本地判断是否已过期，不必先打
+    上游再吃 401；读不出 exp 的令牌按「未知 → 未过期」处理，最终仍由上游
+    401 判定。
+    """
+    parts = str(token or '').strip().split('.')
+    if len(parts) != 3:
+        return 0.0
+    payload = parts[1]
+    try:
+        payload += '=' * (-len(payload) % 4)
+        data = json.loads(
+            base64.urlsafe_b64decode(payload.encode('ascii')).decode('utf-8'))
+    except (ValueError, TypeError, UnicodeError, binascii.Error):
+        return 0.0
+    if not isinstance(data, dict):
+        return 0.0
+    exp = data.get('exp')
+    if isinstance(exp, bool):
+        return 0.0
+    try:
+        value = float(exp)
+    except (TypeError, ValueError):
+        return 0.0
+    return value if value > 0 else 0.0
+
+
+def token_fresh(token: str, *, now: float | None = None) -> bool:
+    """控制台 Token 是否还没过期（没有可解析 exp 时视为可用）。"""
+    exp = jwt_exp(token)
+    if not exp:
+        return True
+    current = time.time() if now is None else now
+    return exp > current
 
 
 def parse_error(payload: object) -> str:
