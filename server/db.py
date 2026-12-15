@@ -422,6 +422,26 @@ CREATE TABLE IF NOT EXISTS api_tokens (
 );
 CREATE INDEX IF NOT EXISTS idx_tokens_prefix ON api_tokens(prefix);
 
+-- 本地登录器的设备令牌（见 server/loginclient.py 与 docs/local-login-client.md）。
+--
+-- 与 api_tokens **刻意分表**：那张表是「脚本 / CI 调管理面」的全功能令牌，这张
+-- 表只授权「发起平台登录 / 提交回调 / 导入账号」三类动作。分表的意义是让
+-- 「登录器被拿走」与「管理面令牌泄露」是两件事，吊销其一不影响另一件。
+-- 同样只存 SHA-256、可吊销、可过期、全程审计。
+CREATE TABLE IF NOT EXISTS login_clients (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  name         TEXT    NOT NULL,
+  token_hash   TEXT    NOT NULL,
+  prefix       TEXT    NOT NULL,
+  enabled      INTEGER NOT NULL DEFAULT 1,
+  expires_at   INTEGER,
+  created_at   INTEGER NOT NULL,
+  created_by   TEXT    NOT NULL DEFAULT '',
+  last_used_at INTEGER,
+  last_used_ip TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_login_clients_prefix ON login_clients(prefix);
+
 -- 红包：一次创建 N 个密钥，额度按拼手气或均分分配（见 server/redpacket.py）。
 --
 -- 为什么只记「这批是怎么来的」，不重复存密钥信息：密钥本体（配额、用量、

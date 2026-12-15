@@ -584,7 +584,10 @@ def start(realm: str = 'cn') -> dict[str, Any]:
     timer = threading.Timer(LOGIN_TTL, _expire, args=(login_id,))
     timer.daemon = True
     timer.start()
-    return {'login_id': login_id, 'url': url, 'expires_in': LOGIN_TTL}
+    return {'login_id': login_id, 'url': url, 'expires_in': LOGIN_TTL,
+            # 见 server/loginclient.py：服务端的回环收不到远程浏览器的回调，
+            # 客户端照这个地址在**用户本机**监听并把原始回调交回来。
+            'callback_url': f'http://127.0.0.1:{port}/authorize'}
 
 
 def poll(login_id: str) -> dict[str, Any]:

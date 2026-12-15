@@ -333,10 +333,16 @@ class DiscoveryAdapter(PlatformAdapter):
 
     # ── 网页登录 ──────────────────────────────────────────
     def login_start(self, *, realm: str | None = None,
-                    mode: str | None = None) -> dict:
-        """打开控制台登录页；后台自动读取本机浏览器里的 `uaa-token`。"""
+                    mode: str | None = None,
+                    auto: bool = True) -> dict:
+        """打开控制台登录页；后台自动读取本机浏览器里的 `uaa-token`。
+
+        `auto=False` 关掉那条后台轮询：它读的是**本机**的浏览器，而用本地
+        登录器时浏览器在用户自己的电脑上，服务端读不到（见
+        `server/routers/login_client.py` 里对 `auto` 的处理）。
+        """
         from . import login as loginmod  # noqa: PLC0415 —— login 反向依赖 adapter
-        return loginmod.start(realm, mode or '')
+        return loginmod.start(realm, mode or '', auto=auto)
 
     def login_poll(self, login_id: str) -> dict:
         from . import login as loginmod  # noqa: PLC0415

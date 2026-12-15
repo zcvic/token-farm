@@ -346,6 +346,14 @@ class WriteEndpointScopeMatrixTest(unittest.TestCase):
         'POST /api/platforms/{name}/login/{login_id}/send-code',
         'POST /api/platforms/{name}/login/{login_id}/code',
         'DELETE /api/platforms/{name}/login/{login_id}',
+        # 本地登录器（见 docs/local-login-client.md）：生成配对码等于签发一枚
+        # 新设备令牌，停用 / 删除设备等于吊销别人的令牌——都是「真人坐在面板前
+        # 做」的动作，泄露的 API Token 不该能做。客户端自己调用的 `/pair`、
+        # `/login/*`、`/accounts/import` 走 `wbc_` 设备令牌（也不接受会话），
+        # 不在这套 token 作用域里，所以不在本清单。
+        'POST /api/login-client/pairing',
+        'PATCH /api/login-client/devices/{client_id}',
+        'DELETE /api/login-client/devices/{client_id}',
     }
     # 写方法但只要求「已登录」——只读令牌也能调。必须逐个有理由。
     ANY_LOGGED_IN = {

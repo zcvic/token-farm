@@ -466,7 +466,10 @@ def start(realm: str | None = None) -> dict[str, Any]:
     timer = threading.Timer(LOGIN_TTL, _expire, args=(login_id,))
     timer.daemon = True
     timer.start()
-    return {'login_id': login_id, 'url': url, 'expires_in': LOGIN_TTL}
+    return {'login_id': login_id, 'url': url, 'expires_in': LOGIN_TTL,
+            # 远程部署时这个回环地址只有用户自己的机器能到：本地登录器照它
+            # 监听并回传原始回调（见 server/loginclient.py）。
+            'callback_url': f'http://127.0.0.1:{port}{C.REDIRECT_PATH}'}
 
 
 def _poll_ticket(session: dict[str, Any]) -> dict | None:

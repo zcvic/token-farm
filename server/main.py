@@ -20,7 +20,8 @@ from .iputil import client_ip
 from .stdio_utf8 import force_utf8_stdio
 from .routers import (
     accounts, accountrisk as accountrisk_router, anthropic, auth, balance, gateway,
-    keys, logs, metrics as metrics_router, models, playground,
+    keys, login_client as login_client_router, logs, metrics as metrics_router,
+    models, playground,
     pgsync as pgsync_router, platforms as platforms_router, redpackets,
     responses, security as security_router,
     proxies, settings, stats, system, tokens, upstreams, watchdog as watchdog_router,
@@ -614,6 +615,7 @@ app.include_router(models.router)
 app.include_router(playground.router)
 # 多平台（Trae 等）：账号 / 签到 / 额度 / 模型目录，见 docs/multi-platform.md
 app.include_router(platforms_router.router)
+app.include_router(login_client_router.router)
 # DevEco 登录中继的根路径反代（/authrouter/、/console/、/cb/ 等），必须在
 # 后面的静态 SPA 兜底之前注册。
 app.include_router(platforms_router.relay_router)

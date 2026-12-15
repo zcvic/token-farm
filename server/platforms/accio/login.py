@@ -414,6 +414,9 @@ def start(realm: str | None = None) -> dict[str, Any]:
     timer.daemon = True
     timer.start()
     return {'login_id': login_id, 'url': url, 'realm': region,
+            # 回环回调地址：远程部署时服务端自己收不到，由本地登录器在用户机器上
+            # 照这个端口监听，再把原始回调交回来（见 server/loginclient.py）。
+            'callback_url': redirect_uri,
             'expires_in': C.LOGIN_TIMEOUT}
 
 
