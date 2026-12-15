@@ -92,3 +92,9 @@
 #     tool 成组裁剪 / 多字节码点不切半 / tools 始终保留用例。
 #   · 未取同批 packages/agy-tui、mclaw、registry 等提交：与本平台无关。
 
+# 未同步评估（meoo，2026-12-15，checked ee3aa8af5a）
+#   · `c78554154c`（meoo 0.1.5）：一次性登录窗口改用共享 Chromium 运行时启动 /
+#     Cookie 读取（保留 Windows App Paths 与地区浏览器候选）。本仓 Meoo 不支持
+#     网页登录（supports_web_login=False），网页 Cookie 由用户手工粘贴，没有受控
+#     浏览器窗口或 Node 插件运行时，不适用。
+

@@ -47,3 +47,11 @@
 #   · 其余本批 bailu 提交（`9cd8120e8d` 跨插件脱敏修复由共用清洗器覆盖）：
 #     面板 / 发版 / 注册表条目，不适用。
 
+# 未同步评估（bailu，2026-12-15，checked ee3aa8af5a）
+#   · `72262b2684`（bailucode 0.6.6）：门户网页登录改用共享 Chromium 运行时、
+#     临时 profile 与运行时 Cookie API，并要求 Cookie 域名按
+#     `(^|\.)bailucode\.com$` 边界匹配（旧终点匹配会把 `evilbailucode.com` 的
+#     Cookie 也并进门户头）。本仓 BAILU 不支持网页登录
+#     （supports_web_login=False），门户 Cookie 由用户手工粘贴，没有浏览器
+#     Cookie 侧车或受控窗口，不引入 Node 插件运行时，不适用。
+

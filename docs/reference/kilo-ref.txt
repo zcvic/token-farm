@@ -132,3 +132,11 @@
 #     packages/kilo-gateway/** 内。本仓只用 device-auth 换来的 API key 直连
 #     `api.kilo.ai` / `ai-gateway`，不实现 UTS 受管账户登录，无落点。
 
+# 未同步评估（kilo，2026-12-15，checked e967b0f46e）
+#   · `e967b0f46e`（CLI 账号状态展示所选组织）、`19e7d715e4` / `bf4e30e62e` /
+#     `16c7bbb3f8` / `aa3f13fd6f`（kilo-docs 费用与 Desktop 引擎说明）、
+#     `30e365119a`（kilo-docs v2 文档骨架）、`ed0811c34c`（CI）以及对应 merge：
+#     改动在 `packages/opencode/**`、`packages/kilo-docs/**`、`.github/**` 与
+#     文档 / changeset，不在 watch 的 `packages/kilo-gateway/**` 内；不改变
+#     `api.kilo.ai` / `ai-gateway` 协议形状，本仓适配层不跟。
+

@@ -88,3 +88,9 @@
 #   · 其余本批 astudio 提交（含 `9cd8120e8d` 跨插件脱敏）：已由共用清洗器覆盖
 #     或属发版 / 注册表条目。
 
+# 未同步评估（astudio，2026-12-15，checked ee3aa8af5a）
+#   · `f0eea20716`（astudio 0.2.10）：浏览器登录改用共享 Chromium 运行时
+#     （CDP pipe / 临时 profile 生命周期），保留插件自己的 Cookie 选择与锁位置。
+#     本仓 AStudio 不支持网页登录（supports_web_login=False），只支持粘贴模型
+#     凭据或网页 Cookie，没有受控浏览器窗口或 Node 插件运行时，不适用。
+
