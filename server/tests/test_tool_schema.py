@@ -195,6 +195,102 @@ class SanitizeToolsTest(unittest.TestCase):
         self.assertEqual(body, {'model': 'm', 'messages': []})
 
 
+class FlattenToolSchemasTest(unittest.TestCase):
+    """灵犀上游只认朴素 JSON Schema，组合关键字与 $ref 必须压平。"""
+
+    def test_combinators_refs_type_arrays_and_missing_type(self) -> None:
+        params = {
+            'type': 'object',
+            'properties': {
+                'target': {
+                    'anyOf': [
+                        {'type': 'null'},
+                        {'type': 'object', 'properties': {
+                            'path': {'type': 'string'},
+                            'mode': {'const': 'fast'},
+                        }, 'required': ['path']},
+                        {'type': 'string'},
+                    ],
+                },
+                'ids': {'type': ['array', 'null'],
+                        'items': {'type': 'string'}},
+                'note': {'description': '只有描述'},
+                'from_ref': {'$ref': '#/$defs/item'},
+            },
+            '$defs': {
+                'item': {'type': 'object', 'properties': {
+                    'id': {'type': 'integer'}}},
+            },
+        }
+        tool = {'type': 'function', 'function': {
+            'name': 'f', 'strict': True, 'parameters': params}}
+        toolschema.flatten_tool_schemas({'tools': [tool]})
+
+        flat = tool['function']['parameters']
+        self.assertNotIn('$defs', flat)
+        self.assertEqual(tool['function']['strict'], True)
+        target = flat['properties']['target']
+        self.assertNotIn('anyOf', target)
+        self.assertEqual(target['type'], 'object')
+        self.assertEqual(target['required'], ['path'])
+        self.assertEqual(target['properties']['mode'],
+                         {'enum': ['fast'], 'type': 'string'})
+        self.assertEqual(flat['properties']['ids']['type'], 'array')
+        self.assertEqual(flat['properties']['note']['type'], 'string')
+        self.assertEqual(flat['properties']['from_ref']['type'], 'object')
+
+    def test_all_of_merges_properties_and_required(self) -> None:
+        flat = toolschema.flatten_schema({'allOf': [
+            {'type': 'object', 'properties': {'a': {'type': 'string'}},
+             'required': ['a']},
+            {'properties': {'b': {'type': 'integer'}}, 'required': ['b']},
+        ]})
+        self.assertEqual(flat['type'], 'object')
+        self.assertEqual(set(flat['properties']), {'a', 'b'})
+        self.assertEqual(flat['required'], ['a', 'b'])
+
+    def test_ref_and_sibling_keys_are_merged_with_sibling_winning(self) -> None:
+        flat = toolschema.flatten_schema({
+            'type': 'object',
+            '$defs': {'base': {
+                'type': 'object',
+                'properties': {'a': {'type': 'string'},
+                               'shared': {'type': 'string'}},
+                'required': ['a'],
+            }},
+            '$ref': '#/$defs/base',
+            'properties': {'b': {'type': 'integer'},
+                           'shared': {'type': 'integer'}},
+            'required': ['b'],
+        })
+        self.assertEqual(set(flat['properties']), {'a', 'b', 'shared'})
+        self.assertEqual(flat['properties']['shared']['type'], 'integer')
+        self.assertEqual(flat['required'], ['a', 'b'])
+
+    def test_ref_cycles_and_external_refs_fall_back_to_string(self) -> None:
+        for ref in ('#/$defs/a', 'https://example.test/schema', '#/missing'):
+            with self.subTest(ref=ref):
+                flat = toolschema.flatten_schema({
+                    '$ref': ref,
+                    '$defs': {'a': {'$ref': '#/$defs/a'}},
+                })
+                self.assertEqual(flat['type'], 'string')
+
+    def test_over_deep_schemas_still_carry_a_type(self) -> None:
+        node: dict = {'type': 'string'}
+        for _ in range(80):
+            node = {'type': 'object', 'properties': {'p': node}}
+        flat = toolschema.flatten_schema(node)
+        while 'properties' in flat:
+            flat = flat['properties']['p']
+        self.assertEqual(flat['type'], 'string')
+
+    def test_no_tools_is_a_noop(self) -> None:
+        body = {'model': 'm', 'messages': []}
+        self.assertIs(toolschema.flatten_tool_schemas(body), body)
+        self.assertEqual(body, {'model': 'm', 'messages': []})
+
+
 class AdapterIntegrationTest(unittest.TestCase):
     def test_codearts_build_chat_body_sanitizes_tools(self) -> None:
         tool = _tool(r'a{1001}')

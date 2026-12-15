@@ -19,10 +19,14 @@
 """
 from __future__ import annotations
 
+import copy
+import json
+import re
 import time
 import uuid
 from typing import Any
 
+from .. import toolschema
 from ..base import PlatformError
 from . import constants as C
 
@@ -123,7 +127,8 @@ def build_body(body: dict, model: str) -> tuple[dict, int]:
 
     tools = body.get('tools')
     if isinstance(tools, list) and tools:
-        out['tools'] = tools
+        # tools 会经过清洗（pattern / 组合关键字），深拷贝避免改写调用方的请求体。
+        out['tools'] = copy.deepcopy(tools)
         choice = normalize_tool_choice(body.get('tool_choice'))
         if choice is not None:
             out['tool_choice'] = choice
@@ -147,7 +152,50 @@ def build_body(body: dict, model: str) -> tuple[dict, int]:
         out['reasoning_effort'] = effort
         out['llm_arguments'] = {'reasoning_effort': effort}
 
+    # 上游对工具参数有两层硬约束：pattern 必须能被它的正则引擎编译（否则整包
+    # tools 被拒），schema 只认朴素 JSON Schema（anyOf / oneOf / allOf / not /
+    # const / $ref、type 数组、缺 type 都会让整轮对话回 AIError 或
+    # InvalidArgument）。先清 pattern，再压平组合关键字。
+    toolschema.sanitize_tools(out)
+    toolschema.flatten_tool_schemas(out)
     return out, dropped
+
+
+# ── 提示词体积估算 ──────────────────────────────────────────
+# 上游按 token 限量，超了只回 `AIError / AI服务异常`（usage 全 0），不会说
+# 「太长」。这里按实测比例粗估，只用于错误提示，不参与裁剪或拒绝：
+# 中文 ≈1.9 字符/token，英文 ≈4.5 字符/token。
+_CJK = re.compile(
+    r'[\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff'
+    r'\ufe30-\ufe4f\uff00-\uffef\u3000-\u303f]')
+
+
+def estimate_tokens(text: object) -> int:
+    if not isinstance(text, str) or not text:
+        return 0
+    cjk = len(_CJK.findall(text))
+    other = len(text) - cjk
+    return int(cjk / 1.9 + other / 4.5) + 1
+
+
+def estimate_request_tokens(body: object) -> int:
+    """估一轮请求的 prompt token（messages + tools）；只用于诊断提示。"""
+    if not isinstance(body, dict):
+        return 0
+    total = 0
+    messages = body.get('messages')
+    if isinstance(messages, list):
+        for message in messages:
+            if isinstance(message, dict):
+                total += estimate_tokens(message.get('content'))
+                calls = message.get('tool_calls')
+                if calls:
+                    total += estimate_tokens(json.dumps(calls, ensure_ascii=False))
+                total += 4  # role / 分隔符的固定开销
+    tools = body.get('tools')
+    if tools:
+        total += estimate_tokens(json.dumps(tools, ensure_ascii=False))
+    return total
 
 
 # ── SSE → OpenAI ────────────────────────────────────────────
@@ -217,9 +265,11 @@ class StreamTranslator:
       · 非流式：照常 `feed()`，最后用 `completion()` 取聚合结果。
     """
 
-    def __init__(self, model: str, usage: dict | None = None) -> None:
+    def __init__(self, model: str, usage: dict | None = None, *,
+                 prompt_tokens: int = 0) -> None:
         self.model = model
         self.usage = usage if isinstance(usage, dict) else {}
+        self.prompt_tokens = max(0, int(prompt_tokens or 0))
         self.id = f'chatcmpl-lingxi-{uuid.uuid4().hex[:24]}'
         self.created = int(time.time())
         self._text: list[str] = []
@@ -286,6 +336,16 @@ class StreamTranslator:
     def _fail(self, exc: StreamError) -> None:
         raise exc
 
+    def _ai_error_hint(self) -> str:
+        """AIError 是上游兜底码；补一句最可能的触发原因，日志里能直接定位。"""
+        limit = C.MAX_PROMPT_TOKENS
+        if self.prompt_tokens >= int(limit * 0.9):
+            return (f'（本轮提示词约 {self.prompt_tokens // 1000} 千 token，'
+                    f'接近 {limit // 1000} 千上限；灵犀不会自动裁剪，'
+                    '请新开会话或清理历史）')
+        return ('（上游未开始生成；常见原因是工具 schema 不被上游支持，'
+                '或输入超过上下文上限）')
+
     def _merge_call(self, index: int, raw: dict) -> None:
         current = self._calls.setdefault(
             index, {'id': '', 'name': '', 'arguments': ''})
@@ -346,9 +406,12 @@ class StreamTranslator:
                 f'换号 / 重贴 Cookie 无效）：{_text_of(frame) or "上游错误"}',
                 code='permission_denied'))
         if not _success_code(frame.get('code')):
-            self._fail(StreamError(
-                f'灵犀上游返回 {frame.get("code")}：'
-                f'{_text_of(frame) or "上游错误"}'))
+            text = _text_of(frame) or '上游错误'
+            message = f'灵犀上游返回 {frame.get("code")}：{text}'
+            if str(frame.get('code') or '').strip().lower() == 'aierror' \
+                    or 'AI服务异常' in text:
+                message += self._ai_error_hint()
+            self._fail(StreamError(message))
 
         usage = normalize_usage(frame.get('usage'))
         if usage is not None:

@@ -240,6 +240,77 @@ class LingxiBuildBodyTest(unittest.TestCase):
         }, 'x')
         self.assertEqual(body['tool_choice'], 'none')
 
+    def test_tool_schemas_are_flattened_for_upstream(self) -> None:
+        tool = {'type': 'function', 'function': {
+            'name': 'f',
+            'strict': True,
+            'parameters': {
+                'type': 'object',
+                'properties': {
+                    'target': {'anyOf': [
+                        {'type': 'null'},
+                        {'type': 'object', 'properties': {
+                            'path': {'type': 'string'}}},
+                        {'type': 'string'},
+                    ]},
+                    'mode': {'const': 'fast'},
+                    'ids': {'type': ['array', 'null'],
+                            'items': {'type': 'string'}},
+                    'note': {'description': '只有描述'},
+                    'from_ref': {'$ref': '#/$defs/item'},
+                },
+                '$defs': {'item': {'type': 'object', 'properties': {
+                    'id': {'type': 'integer'}}}},
+            },
+        }}
+        body, _ = chat.build_body({
+            'model': 'x',
+            'messages': [{'role': 'user', 'content': 'hi'}],
+            'tools': [tool],
+        }, 'deepseek-v4.1-flash')
+
+        params = body['tools'][0]['function']['parameters']
+        self.assertNotIn('$defs', params)
+        self.assertEqual(body['tools'][0]['function']['strict'], True)
+        self.assertNotIn('anyOf', params['properties']['target'])
+        self.assertEqual(params['properties']['target']['type'], 'object')
+        self.assertEqual(params['properties']['mode']['enum'], ['fast'])
+        self.assertEqual(params['properties']['ids']['type'], 'array')
+        self.assertEqual(params['properties']['note']['type'], 'string')
+        self.assertEqual(params['properties']['from_ref']['type'], 'object')
+
+    def test_build_body_does_not_mutate_source_tools(self) -> None:
+        tool = {'type': 'function', 'function': {
+            'name': 'f',
+            'parameters': {'anyOf': [
+                {'type': 'string'}, {'type': 'number'}]},
+        }}
+        chat.build_body({
+            'model': 'x',
+            'messages': [{'role': 'user', 'content': 'hi'}],
+            'tools': [tool],
+        }, 'x')
+        self.assertIn('anyOf', tool['function']['parameters'])
+
+    def test_bad_tool_pattern_is_cleaned(self) -> None:
+        tool = {'type': 'function', 'function': {
+            'name': 'f',
+            'parameters': {
+                'type': 'object',
+                'properties': {
+                    'id': {'type': 'string', 'pattern': r'a{1001}'},
+                },
+            },
+        }}
+        body, _ = chat.build_body({
+            'model': 'x',
+            'messages': [{'role': 'user', 'content': 'hi'}],
+            'tools': [tool],
+        }, 'x')
+        self.assertNotIn(
+            'pattern',
+            body['tools'][0]['function']['parameters']['properties']['id'])
+
     def test_max_tokens_goes_into_base_llm_arguments(self) -> None:
         body, _ = chat.build_body({
             'model': 'x',
@@ -365,6 +436,51 @@ class LingxiTranslatorTest(unittest.TestCase):
         with self.assertRaises(chat.StreamError) as ctx:
             tr.feed({'code': 'InternalError', 'msg': 'boom'})
         self.assertEqual(ctx.exception.code, 'upstream_error')
+
+    def test_ai_error_carries_actionable_hint(self) -> None:
+        frames = [
+            {'code': 'AIError', 'message': 'AI服务异常',
+             'usage': {'completion_tokens': 0, 'prompt_tokens': 0,
+                       'total_tokens': 0, 'cached_tokens': 0},
+             'choices': [], 'external_id': ''},
+            # 上游偶尔回别的错误码，但文案仍是同一个兜底句。
+            {'code': 'Error', 'message': 'AI服务异常'},
+        ]
+        for frame in frames:
+            with self.subTest(frame=frame):
+                tr = chat.StreamTranslator('lingxi/x')
+                with self.assertRaises(chat.StreamError) as ctx:
+                    tr.feed(frame)
+                self.assertEqual(ctx.exception.code, 'upstream_error')
+                self.assertIn('AI服务异常', ctx.exception.message)
+                self.assertIn('工具 schema', ctx.exception.message)
+
+    def test_ai_error_near_the_limit_reports_estimated_tokens(self) -> None:
+        tr = chat.StreamTranslator(
+            'lingxi/x', prompt_tokens=chat.C.MAX_PROMPT_TOKENS)
+        with self.assertRaises(chat.StreamError) as ctx:
+            tr.feed({'code': 'AIError', 'message': 'AI服务异常'})
+        self.assertIn('千 token', ctx.exception.message)
+        self.assertIn('不会自动裁剪', ctx.exception.message)
+
+    def test_prompt_estimate_uses_cjk_and_ascii_ratios(self) -> None:
+        self.assertEqual(chat.estimate_tokens('中' * 190), 101)
+        self.assertEqual(chat.estimate_tokens('a' * 450), 101)
+        self.assertEqual(chat.estimate_tokens(''), 0)
+        self.assertEqual(chat.estimate_tokens(None), 0)  # type: ignore[arg-type]
+
+    def test_prompt_estimate_counts_tool_call_arguments(self) -> None:
+        call = {'id': 'c1', 'type': 'function', 'function': {
+            'name': 'f', 'arguments': '{"q": "' + 'x' * 450 + '"}'}}
+        with_calls = chat.estimate_request_tokens({'messages': [
+            {'role': 'user', 'content': 'hi'},
+            {'role': 'assistant', 'content': '', 'tool_calls': [call]},
+        ]})
+        without = chat.estimate_request_tokens({'messages': [
+            {'role': 'user', 'content': 'hi'},
+            {'role': 'assistant', 'content': ''},
+        ]})
+        self.assertGreater(with_calls - without, 90)
 
     def test_audit_never_matches_model_body(self) -> None:
         """正文里出现 `sensitive` 这种普通英文词不能判成审核拦截。"""

@@ -1247,7 +1247,9 @@ class LingxiAdapter(PlatformAdapter):
             meter.session_id = str(meter_ids.get('session_id') or '')
             meter.run_id = str(meter_ids.get('run_id') or '')
             meter.group_id = str(meter_ids.get('group_id') or '')
-        translator = chatproto.StreamTranslator(wrapper_model)
+        translator = chatproto.StreamTranslator(
+            wrapper_model,
+            prompt_tokens=chatproto.estimate_request_tokens(payload))
         usage = translator.usage
         closed = False
 

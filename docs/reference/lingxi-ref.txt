@@ -78,11 +78,19 @@
 #   · 设备号默认由 Cookie 稳定派生（constants.device_id_for），账号里有 deviceId 则
 #     优先用账号值；同一个账号每次换设备号等于自己制造风控特征。
 #     → store.device_of
-#   · 请求体硬约束（实测违反即 400 InvalidArgument）：
+#   · 请求体硬约束（实测违反即 400 InvalidArgument 或 AIError）：
 #       - `content` **只能是字符串**：分段数组（[{type:"text",text}]）任何角色都 400；
 #         developer 角色换成 system。
 #       - `tool_choice` **只能是字符串**：对象形式降级成 required / auto；
 #         tools[].function.strict 原样保留。
+#       - 工具参数 schema 只认朴素 JSON Schema：`anyOf` / `oneOf` / `allOf` /
+#         `not` / `const` / `$ref` 会让整轮对话回 AIError（HTTP 200 错误帧，
+#         usage 全 0）；`type` 写成数组回 400 InvalidArgument；节点缺 `type`
+#         同样回 AIError。出站前压平：组合关键字取信息量最大的非 null 分支、
+#         allOf 合并、$ref 按 JSON Pointer 解析（防环）、const 转 enum、type
+#         数组取单值、缺 type 按 properties / items / enum 推断；pattern 同时
+#         按 RE2 口径清洗。
+#         → platforms/toolschema.py:sanitize_tools / flatten_tool_schemas
 #       - `max_tokens` 写进 base_llm_arguments.max_tokens。
 #       - `reasoning_effort` 同时写顶层与 llm_arguments.reasoning_effort（只写一处
 #         上游行为不稳定）。
@@ -123,6 +131,13 @@
 #         （同池账号通常同源，反复重撞是上游判「自动化」的证据）。成功一次清零。
 #     → client.classify / chat.StreamTranslator.feed /
 #       adapter._cool_down / PERMISSION_DENIED_COOLDOWN_*
+#   · `AIError`（`code:"AIError"`、`message:"AI服务异常"`、usage 全 0、
+#     choices 空、external_id 空）：上游 AI 网关的兜底拒绝，模型没有开始生成。
+#     已实测的两个确定触发点：工具 schema 含组合关键字 / $ref / 缺 type；输入
+#     超过模型上下文（上游不报「太长」，同一帧）。前者在出站前压平；后者不
+#     裁剪、不压缩，只在错误文案里按 messages + tools 粗估 prompt token（中文
+#     ≈1.9 字符/token、英文 ≈4.5 字符/token），接近 1M 上限时给出提示。
+#     → chat.estimate_request_tokens / StreamTranslator._ai_error_hint
 #   · 模型目录：GET /api/aioffice/v1/sessions/plans → data.plans[] + data.models[]，
 #     顺序保持；字段 key / name / desc / tag / intro / multiplier /
 #     support_multimodal / max_context_tokens / max_input_tokens / max_new_tokens /

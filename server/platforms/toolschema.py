@@ -27,7 +27,7 @@ import re
 import warnings
 from typing import Any
 
-__all__ = ['sanitize_tools']
+__all__ = ['sanitize_tools', 'flatten_schema', 'flatten_tool_schemas']
 
 # 键是用户数据 / 取值数据，不能当 schema 关键字递归。
 _DATA_KEYS = frozenset({'default', 'const', 'enum', 'example', 'examples'})
@@ -321,4 +321,213 @@ def sanitize_tools(body: Any) -> Any:
         if isinstance(items, list):
             for item in items:
                 _clean_tool(item)
+    return body
+
+
+# ── 灵犀：组合关键字 / $ref / type 数组压平 ─────────────────
+# 上游 agent-runtime 的 schema 转换器只认朴素 JSON Schema：anyOf / oneOf /
+# allOf / not / const / $ref 会让整轮对话回 AIError（AI服务异常）；type 写成
+# 数组回 400 InvalidArgument；节点缺 type 同样回 AIError。这里只放宽约束，
+# 不改工具名与参数语义：组合关键字取信息量最大的非 null 分支，const 转 enum，
+# $ref 按 JSON Pointer 解析（防环），type 数组取第一个非 null 值，缺 type 按
+# properties / items / enum 推断。
+_COMBINE_ONE = frozenset({'anyOf', 'oneOf'})
+_COMBINE_ALL = frozenset({'allOf'})
+_DROP_SCHEMA_KEYS = frozenset({'not', '$defs', 'definitions'})
+
+
+def _resolve_ref(ref: object, root: dict, seen: set[str],
+                 depth: int) -> dict:
+    """解析 ``#/...`` JSON Pointer；外部引用 / 环 / 坏路径一律回空 schema。"""
+    if not isinstance(ref, str) or not ref.startswith('#/'):
+        return {}
+    if ref in seen:
+        return {}
+    target: Any = root
+    for token in ref[2:].split('/'):
+        if not isinstance(target, dict):
+            return {}
+        key = token.replace('~1', '/').replace('~0', '~')
+        target = target.get(key)
+    if not isinstance(target, dict):
+        return {}
+    seen.add(ref)
+    try:
+        resolved = _flatten_schema(target, root, seen, depth + 1)
+    finally:
+        seen.discard(ref)
+    return resolved if isinstance(resolved, dict) else {}
+
+
+def _schema_rank(node: dict) -> int:
+    """组合分支的取舍顺序：对象 > 数组 > 其它。"""
+    if node.get('type') == 'object' or node.get('properties'):
+        return 3
+    if node.get('type') == 'array' or node.get('items'):
+        return 2
+    return 1
+
+
+def _infer_schema_type(node: dict) -> str:
+    """缺 type 时按结构补一个上游能接受的单值类型。"""
+    if node.get('properties') or node.get('required') \
+            or node.get('additionalProperties'):
+        return 'object'
+    if node.get('items'):
+        return 'array'
+    enum = node.get('enum')
+    if isinstance(enum, list):
+        sample = next((item for item in enum if item is not None), None)
+        if isinstance(sample, bool):
+            return 'boolean'
+        if isinstance(sample, (int, float)):
+            return 'number'
+    return 'string'
+
+
+def _merge_schema_into(target: dict, extra: dict) -> None:
+    """合并两个 schema：``properties`` 合表、``required`` 取并集，其余后者优先。"""
+    for key, value in extra.items():
+        current = target.get(key)
+        if key in ('properties', 'patternProperties') \
+                and isinstance(current, dict) and isinstance(value, dict):
+            current.update(value)
+        elif key == 'required' and isinstance(current, list) \
+                and isinstance(value, list):
+            for item in value:
+                if item not in current:
+                    current.append(item)
+        else:
+            target[key] = value
+
+
+def _flatten_schema(node: Any, root: dict, seen: set[str],
+                    depth: int = 0) -> Any:
+    if depth > _MAX_SCHEMA_DEPTH:
+        # 超深时兜底成带 type 的空 schema：留 `{}` 会让上游再报 AIError。
+        return {'type': 'string'}
+    if isinstance(node, list):
+        return [_flatten_schema(item, root, seen, depth + 1) for item in node]
+    if not isinstance(node, dict):
+        return node
+
+    out: dict[str, Any] = {}
+    refs: dict[str, Any] = {}
+    one: list[Any] = []
+    every: list[Any] = []
+    for key, value in list(node.items()):
+        if key in _COMBINE_ONE:
+            if isinstance(value, list):
+                one.extend(value)
+            continue
+        if key in _COMBINE_ALL:
+            if isinstance(value, list):
+                every.extend(value)
+            continue
+        if key in _DROP_SCHEMA_KEYS:
+            continue
+        if key == 'const':
+            out['enum'] = [value]
+            continue
+        if key == '$ref':
+            resolved = _resolve_ref(value, root, seen, depth)
+            if resolved:
+                _merge_schema_into(refs, resolved)
+            continue
+        if key in _SCHEMA_MAP_KEYS:
+            if isinstance(value, dict):
+                children = {
+                    name: _flatten_schema(child, root, seen, depth + 1)
+                    for name, child in value.items()
+                }
+                current = out.get(key)
+                if isinstance(current, dict):
+                    current.update(children)
+                else:
+                    out[key] = children
+            else:
+                out[key] = value
+            continue
+        if key in _NAME_LIST_KEYS or key in _DATA_KEYS:
+            out[key] = value
+            continue
+        if key == _DEPENDENCIES_KEY and isinstance(value, dict):
+            children = {
+                name: (_flatten_schema(child, root, seen, depth + 1)
+                       if isinstance(child, dict) else child)
+                for name, child in value.items()
+            }
+            current = out.get(key)
+            if isinstance(current, dict):
+                current.update(children)
+            else:
+                out[key] = children
+            continue
+        out[key] = _flatten_schema(value, root, seen, depth + 1)
+
+    # allOf 全都要满足，合并；anyOf / oneOf 只能留一支。节点自身的键最优先，
+    # 其次是 anyOf/oneOf 里信息量最大的分支，再次是 allOf，最后是 $ref。
+    merged: dict[str, Any] = {}
+    _merge_schema_into(merged, refs)
+    for branch in every:
+        flat = _flatten_schema(branch, root, seen, depth + 1)
+        if isinstance(flat, dict):
+            _merge_schema_into(merged, flat)
+    picked: dict[str, Any] | None = None
+    for branch in one:
+        flat = _flatten_schema(branch, root, seen, depth + 1)
+        if not isinstance(flat, dict) or flat.get('type') == 'null':
+            continue
+        if picked is None or _schema_rank(flat) > _schema_rank(picked):
+            picked = flat
+    if picked:
+        _merge_schema_into(merged, picked)
+    _merge_schema_into(merged, out)
+
+    type_value = merged.get('type')
+    if isinstance(type_value, list):
+        single = next((item for item in type_value if item != 'null'), None)
+        if single is None:
+            merged.pop('type', None)
+        else:
+            merged['type'] = single
+    elif type_value == 'null':
+        merged.pop('type', None)
+    if 'type' not in merged:
+        merged['type'] = _infer_schema_type(merged)
+    return merged
+
+
+def flatten_schema(schema: Any) -> Any:
+    """把单个 schema 压成上游能接受的形状（不修改入参）。"""
+    if not isinstance(schema, dict):
+        return schema
+    return _flatten_schema(schema, schema, set())
+
+
+def flatten_tool_schemas(body: Any) -> Any:
+    """把 ``tools`` / ``functions`` 的参数 schema 压成灵犀上游能接受的形状。
+
+    只改 ``parameters`` / ``input_schema``，工具名、描述、``strict`` 等原样保留；
+    不删除工具。函数原地改写传入的 body，schema 本身重新构造；调用方若要保留
+    原始对象，先自行拷贝。
+    """
+    if not isinstance(body, dict):
+        return body
+    for key in ('tools', 'functions'):
+        items = body.get(key)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            holders = [item]
+            function = item.get('function')
+            if isinstance(function, dict):
+                holders.append(function)
+            for holder in holders:
+                for name in ('parameters', 'input_schema'):
+                    schema = holder.get(name)
+                    if isinstance(schema, dict):
+                        holder[name] = flatten_schema(schema)
     return body

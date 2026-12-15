@@ -2168,12 +2168,18 @@ run / 会话 / 过期 / not found / 不存在）或资源冲突（409）时丢�
 其一，两个都发）/ `X-Cc-Session-ID` / `X-Cc-Run-ID` / `X-Request-Id`，Cookie 有
 `copilot_server_branch` 时再带 `X-Cc-Region`。
 
-请求体本身是 OpenAI 形状，但实测有两条硬约束（`chat.build_body`）：
+请求体本身是 OpenAI 形状，但实测有几条硬约束（`chat.build_body`）：
 
 - `content` **只能是字符串**：分段数组（`[{type:"text",text}]`）任何角色都
   400 `InvalidArgument`，逐条展平；`developer` 角色换成 `system`。
 - `tool_choice` **只能是字符串**：对象形式（指定具体函数）同样 400，降级成
   `required` / `auto`；`tools[].function.strict` 原样保留。
+- 工具参数 schema 只认朴素 JSON Schema：`anyOf` / `oneOf` / `allOf` / `not` /
+  `const` / `$ref` 会让整轮对话回 `AIError：AI服务异常`（HTTP 200 错误帧，
+  usage 全 0）；`type` 写成数组回 400 `InvalidArgument`；节点缺 `type` 也回
+  `AIError`。出站前压平组合关键字、解析 `$ref`、`const` 转 `enum`、`type`
+  数组取单值、缺 `type` 按结构补全，同时按 RE2 口径清洗 `pattern`
+  （`platforms/toolschema.py`）。
 
 另外 `max_tokens` 要写进 `base_llm_arguments.max_tokens`，`reasoning_effort`
 同时写顶层与 `llm_arguments.reasoning_effort`（只写一处上游行为不稳定）。
@@ -2198,6 +2204,12 @@ run / 会话 / 过期 / not found / 不存在）或资源冲突（409）时丢�
 `errmsg` / `error_msg` / `error` / `detail` / `reason` 等诊断字段（以及顶层的
 纯字符串 `data`），**不看模型正文**——正文里出现 `sensitive` 这种普通英文词
 曾被误判成审核拦截。
+
+`AIError` / `AI服务异常`（usage 全 0、choices 空）是上游 AI 网关的兜底拒绝，
+模型没有开始生成。最常见的是工具 schema 写法不被支持，或输入超过模型上下文
+（上游不会报「太长」，同一帧）。本仓不裁剪历史，只按 messages + tools 粗估
+prompt token（中文 ≈1.9 字符/token、英文 ≈4.5 字符/token），接近 1M 上限时
+在错误文案里提示新开会话或清理历史。
 
 ### 15.4 模型目录
 
