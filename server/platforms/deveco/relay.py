@@ -1,10 +1,10 @@
 """DevEco Code 登录中继：把华为授权页反代到面板同源路径下。
 
-官方 appid 1008 的授权页由浏览器直接访问 `cn.devecostudio.huawei.com` 与
-`id1.cloud.huawei.com`，登录完成后再让页面里的表单 POST 到
-`http://localhost:<port>/callback`。远程部署时浏览器访问不到服务器上的
-127.0.0.1，表单体里也没有可粘贴的地址栏参数，所以仅靠「粘贴回调链接」无法
-完成登录。
+官方 authorize 页（appid 1009 / 1008 同一个入口）由浏览器直接访问
+`cn.devecostudio.huawei.com` 与 `id1.cloud.huawei.com`，登录完成后再让页面里的
+表单 POST 到 `http://localhost:<port>/callback`。远程部署时浏览器访问不到服务器
+上的 127.0.0.1，表单体里也没有可粘贴的地址栏参数，所以仅靠「粘贴回调链接」
+无法完成登录。
 
 这里的做法与 `misakano7545/deveco2api-panel/internal/relay/relay.go` 一致：
 
@@ -39,7 +39,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from ... import config
-from . import login as loginmod
+from . import constants as C, login as loginmod
 
 HOST_ID1 = 'id1.cloud.huawei.com'
 HOST_OAUTH = 'oauth-login.cloud.huawei.com'
@@ -119,9 +119,10 @@ def route_for(path: str) -> str:
 
 
 def apply_url(port: int, secret: str) -> str:
+    """授权页地址；appid / 路径与 `client.login_url` 共用常量，别各写一份。"""
     code = urllib.parse.quote(str(secret), safe='')
-    return (f'https://{HOST_DEVECO}/console/DevEcoIDE/apply'
-            f'?port={int(port)}&appid=1008&code={code}')
+    return (f'{C.BASE_URL}{C.AUTH_APPLY_PATH}'
+            f'?port={int(port)}&appid={C.APP_ID}&code={code}')
 
 
 def _with_base(path: str, base_path: str) -> str:

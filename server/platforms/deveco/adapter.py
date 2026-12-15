@@ -7,6 +7,8 @@
   · 模型目录在线拉取，拉不到时用内置快照；
   · 对话是 OpenAI Chat Completions 形状，`client.py` 负责请求体白名单、思维链
     拆分与 SSE 错误映射；
+  · 凭据可以手贴，也可以从本机官方 CLI（`devecocli auth login`）一键读取
+    （`desktop.py`：解 AES-256-GCM 的 `token.enc`，只读不写）；
   · 没有签到、没有积分 / 余额接口，`checkin` / `credits` 明确报「不支持」。
 
 DevEco Code 是单区域平台（`realm_aware=False`），模型名前缀 `deveco/`。
@@ -19,7 +21,7 @@ from typing import Any
 from .. import settings as runtime_settings
 from ..base import PlatformError
 from ..gateway import GatewayAdapter
-from . import catalog, client, constants as C, store
+from . import catalog, client, constants as C, desktop, store
 
 
 def _pick(raw: dict, *keys: str) -> str:
@@ -42,6 +44,7 @@ class DevecoAdapter(GatewayAdapter):
     supports_web_login = True
     supports_key_import = True
     supports_cookie_import = False
+    supports_desktop_import = True
     import_fields = ('key', 'jwt_token')
     realm_aware = False
     homepage = 'https://developer.huawei.com/consumer/cn/deveco-studio/'
@@ -141,6 +144,36 @@ class DevecoAdapter(GatewayAdapter):
                 return existing
         # 有 userId 时用它派生：accessToken / jwtToken 都会轮换，只有 userId 稳定。
         return store.derive_uid(user_id or jwt or access)
+
+    # ── 本机导入 ──────────────────────────────────────────
+    def import_from_desktop(self, *, realm: str | None = None) -> dict:
+        """一键导入本机官方 CLI（`devecocli auth login`）已登录的账号。
+
+        单区域平台，`realm` 忽略。CLI 只存 jwtToken，导入时照常走「先换成
+        accessToken」那条路；换发失败不阻断（错误写进 `lastRefreshError`，
+        账号仍可点刷新再试）。某个来源解不开不影响其它来源。
+        """
+        imported: list[dict] = []
+        failed: list[dict] = []
+        for entry in desktop.read_accounts():
+            path = str(entry.get('path') or '')
+            if entry.get('error'):
+                failed.append({'uid': path, 'error': str(entry['error'])})
+                continue
+            try:
+                imported.append(self.import_account({
+                    'jwtToken': str(entry.get('jwtToken') or ''),
+                    'source': 'desktop',
+                }))
+            except (PlatformError, ValueError) as exc:
+                failed.append({'uid': path,
+                               'error': getattr(exc, 'message', str(exc))})
+        return {
+            'platform': self.name,
+            'sources': [item['path'] for item in desktop.storage_paths()],
+            'imported': imported,
+            'failed': failed,
+        }
 
     # ── 刷新 / 探活 ───────────────────────────────────────
     async def refresh_account(self, account_id: str, *,

@@ -16,7 +16,7 @@
 #
 # 形态：原生重写（httpx + 标准库，不新增依赖）。落点：
 #   server/platforms/deveco/
-#     {constants,store,client,catalog,adapter,login}.py
+#     {constants,store,client,catalog,adapter,login,relay,desktop}.py
 # 来源 / 锚点 / 测试见 docs/reference/refs.json 的 `sources.deveco`。
 
 # ── 上游 ────────────────────────────────────────────────────
@@ -118,22 +118,24 @@
 #   · jwtToken：约 30 天有效，用来换发 accessToken；
 #   · refreshToken：一起落盘，但参考实现没有用它续期。
 #
-# 官方登录流程（2026-10）：
-#   1. 生成 16 字节随机 `code`（回调校验用），在本机固定端口
-#      10101 / 34567-34570 之一起回调 HTTP 服务；
+# 官方登录流程（2026-10；appid / 端口 / 成功页按官方 CLI 1.3.1 核对）：
+#   1. 生成 16 字节随机 `code`（回调校验用，常量时间比较），在本机起回调 HTTP
+#      服务：先 `listen(0)` 让内核分配端口（CLI 的做法），失败才回落固定端口
+#      10101 / 34567-34570（IDE 插件的习惯）；
 #   2. 打开
-#      GET /console/DevEcoIDE/apply?port=<port>&appid=1008&code=<secret>
-#      用户在浏览器完成华为账号登录；
+#      GET /console/DevEcoIDE/apply?port=<port>&appid=1009&code=<secret>
+#      用户在浏览器完成华为账号登录。appid 1009 属于官方 CLI（deveco-cli），
+#      1008 属于 IDE 内置插件；两者是同一张授权页、同一个华为账号，实测
+#      两边返回的页面一致，登录成功页路径不同（DevEcoCLI / DevEcoCode）；
 #   3. 浏览器回调本机 `http://localhost:<port>/callback`，带 `code` /
 #      `tempToken` / `siteId` / `quit`：
-#        · 官方 appid 1008 授权页用**隐藏表单 POST**（表单体 urlencoded），
-#          参数不在地址栏里；1004/1005/1006 才是 GET 查询串；
+#        · 授权页用**隐藏表单 POST**（表单体 urlencoded），参数不在地址栏里；
 #        · `code` 必须等于本次登录的 secret；
 #        · `siteId` 只支持 "1"（中国区），缺失同样拒绝；
 #        · `quit=true|quit|access_denied` 表示用户取消；
 #   4. tempToken → jwtToken：
 #      GET /authrouter/auth/api/temptoken/check
-#          ?tempToken=<...>&site=CN&version=1.0.0&appid=1008
+#          ?tempToken=<...>&site=CN&version=1.0.0&appid=1009
 #      请求头必须 `Accept: */*`（发 `application/json` 会被 406 拒绝）；
 #      响应是**裸 JWT 文本**（两个点），不是 JSON；
 #   5. jwtToken → userInfo：
@@ -143,8 +145,9 @@
 #      响应 {status: true, userInfo: {accessToken, refreshToken, userId,
 #              name, realName, nationalCode}}；
 #   6. 回调完成后浏览器跳到
-#      https://cn.devecostudio.huawei.com/console/DevEcoCode/loginSuccess
-#      失败跳 .../loginFailed。
+#      https://cn.devecostudio.huawei.com/console/DevEcoCLI/loginSuccess
+#      失败跳 .../console/DevEcoCLI/loginFailed（IDE 的对应页是 DevEcoCode/…，
+#      两套路径都还在线，本仓库跟 CLI 走）。
 #
 # 远程部署的登录中继（参考 deveco2api-panel/internal/relay/relay.go）：
 #   · 授权页及其依赖的华为域名由面板反代到同源路径，Cookie Jar 按登录会话
@@ -162,7 +165,7 @@
 #     `<面板>/cb/<port>/callback`，由中继转发到本机临时回调服务；
 #   · 入口 `/api/platforms/deveco/login/relay/<id>/entry?k=<relay_key>` 校验
 #     能力口令后写 HttpOnly Cookie，之后代理与回调请求凭 Cookie 找会话。
-#   · 官方回调是 POST 表单，地址栏拿不到参数，因此粘贴回调链接对 1008 无效；
+#   · 回调是 POST 表单，地址栏拿不到参数，因此粘贴回调链接不适用于 1009；
 #     面板的网页登录默认走中继入口，`direct_url` 只保留给本机调试。
 #
 # 刷新：同一个 jwToken/check，`refresh: true` 会返回新的 accessToken（jwt 本身
@@ -188,9 +191,41 @@
 #
 # 没有签到、没有积分 / 余额接口：`checkin` / `credits` 明确报「不支持」。
 
+# ── 官方 CLI（本机安装包 @deveco/deveco-cli 1.3.1-stable）──────
+# 本机 `devecocli` 的 dist/cli.js 是**登录 / 令牌 / 本机凭据**部分的最终事实
+# 来源（对话与模型目录它没有实现，那部分仍以社区实现为准）：
+#   · APP_ID = "1009"，API_VERSION = "1.0.0"，UA = Chrome 131（accept-language
+#     zh-CN），代理关闭；
+#   · 端点表：
+#       LOGIN_SUCCESS_PATH = console/DevEcoCLI/loginSuccess
+#       LOGIN_FAILED_PATH  = console/DevEcoCLI/loginFailed
+#       LOGOUT_PATH        = authrouter/auth/api/logout
+#   · 登出：GET {base}/{LOGOUT_PATH}?jwtToken=<jwt>，5 秒超时，失败忽略；
+#   · 团队列表（本仓库未使用）：
+#       GET https://connect-api.cloud.huawei.com/api/ups/
+#           user-permission-service/v1/user-team-list
+#       请求头 oauth2Token / uid / source: cli / lang: zh_CN；
+#   · 本机凭据（「从本机导入」的数据源）：
+#       <config>/token.enc    jwtToken 的 AES-256-GCM 信封
+#       <config>/token.dek    被 KEK 包裹的 32 字节 DEK（同一信封格式 + kekId）
+#       <keys>/<kekId>.bin    32 字节 KEK，kekId ∈ kek-v1 / kek-v2 / kek-v3
+#     <config> = $DEVECO_CLI_DATA_DIR 或 ~/.config/deveco-cli；
+#     <keys>   = ~/.local/share/deveco-cli/keys（**不**随 config 目录走）；
+#     $DEVECO_CLI_AUTH_SOURCE=deveco-code 时改读 $DEVECO_CODE_AUTH_DIR（CLI 的
+#     auth-source 是二选一，不并行读两份），KEK 在 <该目录>/keys（DevEco Code
+#     插件托管的会话）。
+#     信封字段：{version, algorithm: "aes-256-gcm", ciphertext, iv(12 字节),
+#     authTag(16 字节), timeStamp, kekId}，密文与 iv / tag 都是 base64，AAD 为空。
+#     全部是普通本机文件，没有 DPAPI / 系统钥匙串参与，所以纯标准库（仓库里
+#     qoder/_vendor 的纯 Python AES-GCM）就能解开；面板只读，不写回客户端。
+
 # ── 本仓库的有意取舍 ────────────────────────────────────────
 #   · 导入接受 accessToken、jwtToken 或两者；只贴 jwtToken 时在导入阶段同步
 #     换一次 accessToken（失败不阻断，账号仍可点「刷新」再试）；
+#   · 登录跟官方 CLI 对齐：appid 1009、成功页 DevEcoCLI、回调端口先 listen(0)；
+#     回调 `code` 用常量时间比较（`hmac.compare_digest`）；
+#   · 「从本机导入」只读 CLI 的 token.enc / token.dek / keys，解开后不写回客户端；
+#     DEVECO_CLI_AUTH_SOURCE=deveco-code 时只读插件托管的那一份；
 #   · 网页登录实现了完整回环回调（参考实现的官方通道）+ 面板内登录中继，
 #     远程部署可直接在浏览器完成华为主导的 POST 回调流程，不再依赖粘贴
 #     地址栏链接；保留 submit_callback 兼容旧的 GET 回调粘贴调用方；

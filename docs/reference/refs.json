@@ -483,6 +483,19 @@
         "internal/session/**",
         "config.example.json"
       ]
+    },
+    "deveco/official-cli": {
+      "kind": "local",
+      "ref": "docs/reference/deveco-ref.txt",
+      "source": "local-installed-client",
+      "path": "D:/nvm4w/nodejs/node_modules/@deveco/deveco-cli/dist/cli.js",
+      "version": "1.3.1-stable",
+      "checked": "2026-12-15",
+      "adapter": "server/platforms/deveco",
+      "tests": [
+        "server/tests/test_platform_deveco_adapter.py"
+      ],
+      "note": "登录 / 令牌 / 本机凭据的事实来源：dist/cli.js 的 be（APP_ID=1009、CONFIG_DIR_NAME、TOKEN_FILE_NAME、KEY_FILE_NAME、API_VERSION）、Y（apply / temptoken / jwToken / loginSuccess / loginFailed / logout / AGC team list 端点）、Mn（AES-256-GCM 与 kek-v1..v3）与 LocalCrypto（token.enc / token.dek / keys/<kekId>.bin 的加解密与路径）。对话与模型目录 CLI 没有实现，仍以社区实现为准。"
     }
   }
 }

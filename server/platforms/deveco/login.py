@@ -1,25 +1,28 @@
 """DevEco Code 网页登录：华为账号 OAuth + 本机回环回调。
 
-协议（2026-10 由社区实现与官方客户端抓包确认，见 `docs/reference/deveco-ref.txt`）：
+协议（2026-10 由社区实现与官方客户端抓包确认，2026-12 按本机官方 CLI
+1.3.1 核对；见 `docs/reference/deveco-ref.txt`）：
 
-  1. 生成 16 字节随机 `secret`，在本机固定端口（10101 / 34567-34570）之一起
-     一个临时 HTTP 服务；
+  1. 生成 16 字节随机 `secret`，在本机起一个临时 HTTP 服务：先试内核分配的
+     空闲端口（官方 CLI 的 `listen(0)`），失败才回落到固定端口；
   2. 打开授权页
-     `{base}/console/DevEcoIDE/apply?port=<port>&appid=1008&code=<secret>`；
-  3. 华为账号登录完成后，浏览器带 `tempToken` / `siteId` / `quit` 回调本机；
+     `{base}/console/DevEcoIDE/apply?port=<port>&appid=1009&code=<secret>`；
+  3. 华为账号登录完成后，浏览器带 `code` / `tempToken` / `siteId` / `quit`
+     回调本机；
   4. 用 `tempToken` 调 `temptoken/check` 换 `jwtToken`，再调 `jwToken/check`
      拿 `accessToken` / `refreshToken` / `userId`；
   5. 落到本平台账号目录，浏览器跳回华为的 `loginSuccess` / `loginFailed` 页。
 
-官方 appid 1008 的回调是**表单 POST**（`tempToken` / `siteId` / 可选
-`code` 都在请求体里，地址栏不会出现参数），所以远程部署时粘贴地址栏链接
-并不能兜底。面板内置登录中继（`relay.py`）：授权页及其依赖的华为静态资源
-经面板反代，页面里写死的 `http://localhost:<port>/callback` 被改写成
+appid 1009 的回调同样是**表单 POST**（`code` / `tempToken` / `siteId` 都在请求体里，
+地址栏不会出现参数），所以远程部署时粘贴地址栏链接并不能
+兜底。面板内置登录中继（`relay.py`）：授权页及其依赖的华为静态资源经面板
+反代，页面里写死的 `http://localhost:<port>/callback` 被改写成
 `<面板>/cb/<port>/callback`，再由面板转发给本机回调服务。`direct_url` 仍
 保留直连授权页，供本机调试 / 兼容旧调用方。
 """
 from __future__ import annotations
 
+import hmac
 import logging
 import secrets
 import threading
@@ -37,11 +40,13 @@ logger = logging.getLogger('workbuddy.platforms.deveco')
 
 LOGIN_TTL = 15 * 60
 _KEEP_DONE = 600
-_MAX_PENDING = 4                 # 官方只有 5 个回调端口，留一个给手动重试
+# 同时挂着的登录会话上限。回调端口是内核分配的，不再受「官方只有 5 个端口」
+# 约束；这里只是防止有人反复点「登录」把线程和监听 socket 堆起来。
+_MAX_PENDING = 8
 _MAX_CALLBACK_LEN = 16 * 1024
 _LOOPBACK_HOSTS = {'127.0.0.1', 'localhost', '::1'}
-_SUCCESS_PAGE = f'{C.BASE_URL}/console/DevEcoCode/loginSuccess'
-_FAILURE_PAGE = f'{C.BASE_URL}/console/DevEcoCode/loginFailed'
+_SUCCESS_PAGE = C.BASE_URL + C.LOGIN_SUCCESS_PATH
+_FAILURE_PAGE = C.BASE_URL + C.LOGIN_FAILED_PATH
 
 _sessions: dict[str, dict[str, Any]] = {}
 _lock = threading.Lock()
@@ -85,6 +90,19 @@ def _query_params(query: str) -> dict[str, str]:
     return {key: (values[0] if values else '')
             for key, values in urllib.parse.parse_qs(
                 query, keep_blank_values=True).items()}
+
+
+def _code_ok(expected: object, code: object) -> bool:
+    """常量时间比较回调 `code` 与本次登录的 secret。
+
+    `code` 是本次登录的能力口令：普通字符串比较会按首个不同字符提前返回，
+    理论上可以逐位试出来。两边都先编码成 bytes，非 ASCII 的伪造值也能比较。
+    """
+    left = str(expected or '')
+    right = str(code or '').strip()
+    if not left or not right:
+        return False
+    return hmac.compare_digest(left.encode('utf-8'), right.encode('utf-8'))
 
 
 def parse_callback_url(text: str) -> dict[str, str]:
@@ -254,7 +272,7 @@ def _handler_factory(login_id: str):
                 if length > 0:
                     raw = self.rfile.read(min(length, 64 * 1024)).decode(
                         'utf-8', errors='replace')
-                    # 表单体覆盖 query 里的同名参数（官方 1008 回调只有表单体）。
+                    # 表单体覆盖 query 里的同名参数（官方回调只有表单体）。
                     params.update(_query_params(raw))
             return params
 
@@ -267,7 +285,7 @@ def _handler_factory(login_id: str):
                     return
                 expected = str(session.get('secret') or '')
             code = str(params.get('code') or '').strip()
-            if not expected or code != expected:
+            if not _code_ok(expected, code):
                 self._respond(400, '等待授权',
                               'code 不匹配，仍在等待本次登录的回调。')
                 return
@@ -325,10 +343,14 @@ def _handler_factory(login_id: str):
 
 
 def _bind_server(login_id: str) -> tuple[ThreadingHTTPServer, int]:
+    """绑本机回调端口：先让内核分配空闲端口，再回落固定端口。
+
+    固定端口（10101 / 34567-34570）是 IDE 插件的习惯，本机装了两份客户端时
+    很容易被占；官方 CLI 现在就是 `listen(0)`，端口写进授权 URL，谁都不冲突。
+    """
     handler = _handler_factory(login_id)
-    ports = (*C.CALLBACK_PORTS, 0)
     last: OSError | None = None
-    for port in ports:
+    for port in C.CALLBACK_PORTS:
         try:
             server = ThreadingHTTPServer(('127.0.0.1', int(port)), handler)
         except OSError as exc:
@@ -476,7 +498,7 @@ def submit_callback(login_id: str, callback: str) -> dict[str, Any]:
                                 code='login_finished')
         expected = str(session.get('secret') or '')
     code = str(params.get('code') or '').strip()
-    if not expected or code != expected:
+    if not _code_ok(expected, code):
         raise PlatformError('回调里的 code 与本次登录不匹配', status=400,
                             code='callback_invalid')
     with _lock:

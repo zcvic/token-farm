@@ -462,7 +462,8 @@ async def import_from_desktop(name: str, realm: str | None = Query(None),
                               user: dict = Depends(security.require_session_account_adder)) -> dict:
     """从本机客户端一键导入（Trae：读 `%APPDATA%\\Trae CN` 里已登录的账号；
     Qoder：读官方桌面 App 与 CLI 的登录态，双区一起导入；Loomy：读
-    `C:\\Users\\Public\\Loomy` 下各安装的会话文件）。
+    `C:\\Users\\Public\\Loomy` 下各安装的会话文件；DevEco：读官方 CLI
+    （`devecocli auth login`）加密保存的 jwtToken）。
 
     凭据只从磁盘进内存、再落到本平台的账号目录；接口返回的是**脱敏后**的
     账号结构，和手工导入完全一致。

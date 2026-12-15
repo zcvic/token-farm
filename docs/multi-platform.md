@@ -82,9 +82,10 @@ runable.com 的**网页会话 token**（手工粘贴，没有 refresh、没有�
   `select_model` → `message/chat` → 轮询 `message/list` 三步链路，额度是
   `GET /agent/quota` 的剩余次数；没有签到端点，流式由整段回复切成 chunk。
 - **华为 DevEco Code**（`deveco/` 前缀，§27）：DevEco Studio 内置 AI 编码后端，
-  凭证是 `accessToken`（Bearer）与 `jwtToken`（约 30 天，用于换发）；华为账号
-  OAuth 回环回调登录，对话是 OpenAI 兼容 SSE（GLM-5.3 思维链在 `content` 里，
-  以 `</think>` 为界）；没有签到、没有积分 / 余额接口。
+  凭证是 `accessToken`（Bearer）与 `jwtToken`（约 30 天，用于换发），也可从
+  本机官方 CLI（`devecocli auth login`）只读导入；华为账号 OAuth 回环回调登录，
+  对话是 OpenAI 兼容 SSE（GLM-5.3 思维链在 `content` 里，以 `</think>` 为界）；
+  没有签到、没有积分 / 余额接口。
 - **魔搭 ModelScope（魔搭社区）**（`modelscopecn/` / `modelscopeai/` 前缀，
   旧 `modelscope/` 与 `modelscopecom/` 兼容，§28）：国内站与国际站双区，凭据
   是 `ms-…` 访问令牌，两站不通用；对话 / 目录走 OpenAI 兼容推理网关，网页
@@ -3680,8 +3681,9 @@ function calling）。
 原生实现，包 `server/platforms/deveco/`。协议事实来自社区实现
 [`misakano7545/deveco2api-panel`](https://github.com/misakano7545/deveco2api-panel)
 （Go，2026-10 核对），并用 `CC11001100/DevEcoCodeGenie2Api`、`XxxXTeam/deveco2api`
-等实现交叉核对；来源与锚点见 `docs/reference/refs.json` 的 `sources.deveco`，
-逐条协议笔记见 `docs/reference/deveco-ref.txt`。
+等实现交叉核对；登录 / 令牌部分另外按本机安装的官方 CLI（`@deveco/deveco-cli`）
+对齐。来源与锚点见 `docs/reference/refs.json` 的 `sources.deveco`，逐条协议
+笔记见 `docs/reference/deveco-ref.txt`。
 
 ### 27.1 单区域与凭证
 
@@ -3694,6 +3696,11 @@ function calling）。
   账号仍可点「刷新」再试）；
 - 两者一起：`{"accessToken": "...", "jwtToken": "...", "refreshToken": "...", "userId": "..."}`。
 
+也可以点「从本机导入」直接读本机官方 CLI（`devecocli auth login`）的登录态：
+CLI 把 jwtToken 加密存在 `~/.config/deveco-cli/token.enc`（AES-256-GCM，
+数据密钥再由 `~/.local/share/deveco-cli/keys/<kekId>.bin` 包裹），面板只读
+解开、取出 jwtToken，再按上面的「只贴 jwtToken」路径导入。
+
 `refreshToken` 一起落盘，但参考实现只用 JWT 续期。换发端点是
 `GET /authrouter/auth/api/jwToken/check`（`refresh: true` + `jwtToken` 请求头），
 返回 `{status, userInfo:{accessToken, refreshToken, userId, name, realName}}`。
@@ -3702,18 +3709,21 @@ function calling）。
 
 ### 27.2 网页登录（OAuth 回环回调）
 
-1. 生成 16 字节随机 `code`，在本机 `10101` / `34567`–`34570` 上按顺序起回调
-   HTTP 服务（全被占用时回落随机端口）；
+1. 生成 16 字节随机 `code`，起一个本机回调 HTTP 服务。端口先让内核分配空闲
+   端口（与官方 CLI 的 `listen(0)` 一致），失败才回落到 `10101` / `34567`–`34570`；
 2. 打开
-   `/console/DevEcoIDE/apply?port=<port>&appid=1008&code=<secret>`，
-   用户在浏览器完成华为账号登录；
+   `/console/DevEcoIDE/apply?port=<port>&appid=1009&code=<secret>`，
+   用户在浏览器完成华为账号登录（`appid` 1009 是官方 CLI、1008 是 IDE 插件，
+   登的是同一个账号、同一张授权页）；
 3. 浏览器回调本机，带 `code` / `tempToken` / `siteId` / `quit`。`code` 必须
-   与本次 secret 一致，`siteId` 只支持 `1`（中国区），`quit` 表示用户取消；
+   与本次 secret 一致（常量时间比较），`siteId` 只支持 `1`（中国区），
+   `quit` 表示用户取消；
 4. `tempToken` → `jwtToken`：`GET /authrouter/auth/api/temptoken/check`，
    响应是**裸 JWT 文本**；
 5. `jwtToken` → `userInfo`：同上的 `jwToken/check`；
-6. 回环不可达时（远程部署），界面支持把浏览器地址栏的完整回调链接粘回来
-   （`login_submit_callback`）。
+6. 回调是**表单 POST**，地址栏里没有参数。界面默认走面板内登录中继
+   （授权页与回调都经面板转发，远程部署也能用）；把浏览器地址栏的完整回调
+   链接粘回来（`login_submit_callback`）只作兜底。
 
 ### 27.3 对话与协议翻译
 

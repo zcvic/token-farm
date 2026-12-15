@@ -3,6 +3,8 @@
 协议事实来自社区实现 `misakano7545/deveco2api-panel`（Go，2026-10 核对）的
 `internal/upstream`、`internal/auth` 与 `internal/session`，并用
 `CC11001100/DevEcoCodeGenie2Api`、`XxxXTeam/deveco2api` 的文档交叉核对。
+登录 / 令牌部分另外按**本机安装的官方 CLI**（`@deveco/deveco-cli`，
+`dist/cli.js` 里的 `APP_ID` / 端点表）对齐，见 `deveco-ref.txt` 末节。
 这里只放地址、默认值与稳定常量；协议细节在 `client.py`。
 
 已确认的事实：
@@ -34,11 +36,35 @@ MODEL_CONFIG_QUERY = 'localVersion=0&pluginVersion=CLI.0.2.0'
 AUTH_APPLY_PATH = '/console/DevEcoIDE/apply'
 TEMP_TOKEN_PATH = '/authrouter/auth/api/temptoken/check'
 JWT_CHECK_PATH = '/authrouter/auth/api/jwToken/check'
-APP_ID = '1008'
+# CLI 的登出端点（GET ?jwtToken=…）。面板删账号只删本地文件、不吊销上游，
+# 所以这里暂时只登记协议事实，没有接进适配器。
+LOGOUT_PATH = '/authrouter/auth/api/logout'
+# 授权页的 appid：官方 CLI（deveco-cli）用 1009，IDE 内置插件用 1008。
+# 两者登的是同一个华为账号、同一张授权页，差别只在成功页路径；本平台按 CLI
+# 对齐（`auth login` 就是我们要复刻的入口）。
+APP_ID = '1009'
+APP_ID_IDE = '1008'
+LOGIN_SUCCESS_PATH = '/console/DevEcoCLI/loginSuccess'
+LOGIN_FAILED_PATH = '/console/DevEcoCLI/loginFailed'
 SITE = 'CN'
 AUTH_VERSION = '1.0.0'
-# 官方客户端的本机回调端口；第一个被占用时依次回落到其余端口。
-CALLBACK_PORTS = (10101, 34567, 34568, 34569, 34570)
+# 本机回调端口。首项 0 = 让内核分配空闲端口（官方 CLI 的 `listen(0)`），
+# 这样多次登录、同机其它程序都不会抢占；固定端口仅作兜底保留。
+CALLBACK_PORTS = (0, 10101, 34567, 34568, 34569, 34570)
+
+# ── 官方 CLI 的本机凭据（用于「从本机导入」）─────────────────
+# 布局（Linux / macOS / Windows 相同，都是相对家目录）：
+#   <config>/token.enc   AES-256-GCM 加密的 jwtToken（JSON 信封）
+#   <config>/token.dek   被 KEK 包裹的 32 字节 DEK（同样带 kekId）
+#   <keys>/<kekId>.bin   32 字节 KEK，kekId ∈ CLI_KEK_VERSIONS
+# `<config>` 默认 `~/.config/deveco-cli`（`DEVECO_CLI_DATA_DIR` 可覆盖）；
+# `<keys>` 固定 `~/.local/share/deveco-cli/keys`（不随 config 目录走）。
+CLI_CONFIG_DIR = '.config'
+CLI_APP_NAME = 'deveco-cli'
+CLI_TOKEN_FILE = 'token.enc'
+CLI_KEY_FILE = 'token.dek'
+CLI_KEK_DIR = ('.local', 'share', 'deveco-cli', 'keys')
+CLI_KEK_VERSIONS = ('kek-v1', 'kek-v2', 'kek-v3')
 
 # ── 客户端身份 ──────────────────────────────────────────────
 CLIENT = 'cli'

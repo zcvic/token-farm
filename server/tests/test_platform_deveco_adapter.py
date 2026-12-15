@@ -18,6 +18,7 @@ import asyncio
 import base64
 import http.client
 import json
+import os
 import tempfile
 import threading
 import time
@@ -33,7 +34,8 @@ from fastapi.testclient import TestClient
 from server import config, db
 from server.platforms import registry
 from server.platforms.base import PlatformError
-from server.platforms.deveco import catalog, client, constants as C, login, relay, store
+from server.platforms.deveco import (catalog, client, constants as C, desktop,
+                                     login, relay, store)
 from server.platforms.deveco.adapter import DevecoAdapter
 
 
@@ -566,6 +568,132 @@ class DevecoAdapterTest(unittest.TestCase):
         self.assertFalse(caps['credits_timeout'])
 
 
+# 本机 CLI 凭据的固定样本：KEK = 0x11 * 32，DEK = 0x22 * 32，jwt 是个两点的假串。
+# `token.dek` / `token.enc` 由 node 的 crypto 按 CLI 同一格式（AES-256-GCM +
+# 固定 IV）生成后原样钉在这里，测试不需要加密实现，也不会联网。
+_KEK_BYTES = base64.b64decode(
+    'ERERERERERERERERERERERERERERERERERERERERERE=')
+_DEK_FILE = base64.b64decode(
+    'ewogICJ2ZXJzaW9uIjogMSwKICAiYWxnb3JpdGhtIjogImFlcy0yNTYtZ2NtIiwKICAiY2lw'
+    'aGVydGV4dCI6ICJaSkdpL3F3aDd1NGpLb3Y4alpOVW43MWtBYUdVemRpQmVpT1ByZGI2dExj'
+    'PSIsCiAgIml2IjogIkFRRUJBUUVCQVFFQkFRRUIiLAogICJhdXRoVGFnIjogIkVnaTYxVkRN'
+    'aS92VFU3dnFzRkRUZVE9PSIsCiAgInRpbWVTdGFtcCI6IDE3OTcwMDAwMDAwMDAsCiAgImtl'
+    'a0lkIjogImtlay12MSIKfQ==')
+_TOKEN_FILE = base64.b64decode(
+    'ewogICJ2ZXJzaW9uIjogMSwKICAiYWxnb3JpdGhtIjogImFlcy0yNTYtZ2NtIiwKICAiY2lw'
+    'aGVydGV4dCI6ICJFNmUzZVFqYWpOL21KQUU4RTVLbGZnQ3pLdFJBSzBJR25rUS9ETU9QdWI3'
+    'c0RTMlQxRnpBd1Vkc1hxTWVkQnRhMTMwekdkR254SXEyZThLSEc3Vll0VjZWRThaYUV5UWRx'
+    'Rk5NazF4dks1YTNRenlIcXdqSFJVa0JCS0E9IiwKICAiaXYiOiAiQWdJQ0FnSUNBZ0lDQWdJ'
+    'QyIsCiAgImF1dGhUYWciOiAianhmdW0yTndPS0FEa0IzZkdnZnUrZz09IiwKICAidGltZVN0'
+    'YW1wIjogMTc5NzAwMDAwMDAwMAp9')
+_CLI_JWT = ('eyJhbGciOiJub25lIn0.'
+            'eyJleHAiOjQwMDAwMDAwMDAsInVzZXJJZCI6InUxMjMiLCJuYW1lIjoiVGVzdCBVc2VyIn0.')
+
+
+def _write_cli_store(root: Path, *, kek: bytes | None = _KEK_BYTES,
+                     dek: bytes | None = _DEK_FILE,
+                     token: bytes | None = _TOKEN_FILE,
+                     config: Path | None = None,
+                     keys: Path | None = None) -> tuple[Path, Path]:
+    """在临时家目录里摆一份 CLI 凭据；`keys` 可由调用方指定（deveco-code 布局）。"""
+    config = config or root / '.config' / 'deveco-cli'
+    keys = keys or root / '.local' / 'share' / 'deveco-cli' / 'keys'
+    config.mkdir(parents=True, exist_ok=True)
+    keys.mkdir(parents=True, exist_ok=True)
+    if dek is not None:
+        (config / 'token.dek').write_bytes(dek)
+    if token is not None:
+        (config / 'token.enc').write_bytes(token)
+    if kek is not None:
+        (keys / 'kek-v1.bin').write_bytes(kek)
+    return config, keys
+
+
+class DevecoDesktopTest(unittest.TestCase):
+    """从本机 deveco-cli 导入：只读解开 AES-256-GCM 的 `token.enc`。"""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        env = mock.patch.dict(os.environ, {
+            'HOME': str(self.root),
+            'USERPROFILE': str(self.root),
+            'DEVECO_CLI_DATA_DIR': '',
+            'DEVECO_CODE_AUTH_DIR': '',
+            'DEVECO_CLI_AUTH_SOURCE': '',
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        data = mock.patch.object(config, 'DATA_DIR', self.root / 'data')
+        data.start()
+        self.addCleanup(data.stop)
+
+    def test_reads_jwt_from_local_cli(self) -> None:
+        _write_cli_store(self.root)
+        out = desktop.read_accounts()
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]['jwtToken'], _CLI_JWT)
+        self.assertEqual(out[0]['source'], 'cli')
+        self.assertNotIn('error', out[0])
+        self.assertEqual(len(desktop.storage_paths()), 1)
+
+    def test_missing_store_is_silently_skipped(self) -> None:
+        self.assertEqual(desktop.read_accounts(), [])
+        self.assertEqual(desktop.storage_paths(), [])
+
+    def test_config_dir_env_override_keeps_kek_at_home(self) -> None:
+        custom = self.root / 'custom-cli'
+        _write_cli_store(self.root, config=custom)
+        os.environ['DEVECO_CLI_DATA_DIR'] = str(custom)
+        out = desktop.read_accounts()
+        self.assertEqual([item.get('jwtToken') for item in out], [_CLI_JWT])
+
+    def test_deveco_code_source_reads_keys_beside_config(self) -> None:
+        auth_dir = self.root / 'deveco-code-auth'
+        _write_cli_store(self.root, config=auth_dir, keys=auth_dir / 'keys')
+        os.environ['DEVECO_CLI_AUTH_SOURCE'] = 'deveco-code'
+        os.environ['DEVECO_CODE_AUTH_DIR'] = str(auth_dir)
+        out = desktop.read_accounts()
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]['jwtToken'], _CLI_JWT)
+        self.assertEqual(out[0]['source'], 'deveco-code')
+
+    def test_wrong_kek_reports_error(self) -> None:
+        _write_cli_store(self.root, kek=b'\x33' * 32)
+        out = desktop.read_accounts()
+        self.assertEqual(len(out), 1)
+        self.assertNotIn('jwtToken', out[0])
+        self.assertIn('解密失败', out[0]['error'])
+
+    def test_unknown_kek_id_reports_error(self) -> None:
+        _write_cli_store(self.root, dek=_DEK_FILE.replace(b'kek-v1', b'kek-v9'))
+        out = desktop.read_accounts()
+        self.assertEqual(len(out), 1)
+        self.assertIn('kekId', out[0]['error'])
+
+    def test_adapter_imports_from_desktop(self) -> None:
+        _write_cli_store(self.root)
+        with mock.patch.object(client, 'refresh_access_sync', return_value={
+                'accessToken': 'at-desk', 'userId': 'u-desk',
+                'name': 'Desk User'}):
+            out = DevecoAdapter().import_from_desktop()
+        self.assertEqual(len(out['imported']), 1)
+        self.assertEqual(out['failed'], [])
+        self.assertEqual(len(out['sources']), 1)
+        raw = store.read_account(out['imported'][0]['uid'])
+        self.assertEqual(raw['accessToken'], 'at-desk')
+        self.assertEqual(raw['source'], 'desktop')
+        self.assertEqual(raw['jwtToken'], _CLI_JWT)
+
+    def test_adapter_reports_unreadable_store(self) -> None:
+        _write_cli_store(self.root, kek=b'\x33' * 32)
+        out = DevecoAdapter().import_from_desktop()
+        self.assertEqual(out['imported'], [])
+        self.assertEqual(len(out['failed']), 1)
+        self.assertIn('解密失败', out['failed'][0]['error'])
+
+
 class DevecoLoginTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -590,8 +718,11 @@ class DevecoLoginTest(unittest.TestCase):
         url = client.login_url(10101, 'secret-code')
         self.assertIn('/console/DevEcoIDE/apply?', url)
         self.assertIn('port=10101', url)
-        self.assertIn('appid=1008', url)
+        # 与官方 CLI（deveco-cli）一致；IDE 插件才用 1008。
+        self.assertIn('appid=1009', url)
         self.assertIn('code=secret-code', url)
+        self.assertIn('/console/DevEcoCLI/loginSuccess', login._SUCCESS_PAGE)
+        self.assertIn('/console/DevEcoCLI/loginFailed', login._FAILURE_PAGE)
 
     def test_parse_callback_url(self) -> None:
         params = login.parse_callback_url(
@@ -904,8 +1035,8 @@ class DevecoRelayTest(unittest.TestCase):
         self.assertIn('href="/console/x"', out)
         self.assertEqual(
             relay.rewrite_url(
-                'https://cn.devecostudio.huawei.com/console/DevEcoCode/loginSuccess'),
-            '/console/DevEcoCode/loginSuccess')
+                'https://cn.devecostudio.huawei.com/console/DevEcoCLI/loginSuccess'),
+            '/console/DevEcoCLI/loginSuccess')
 
     def test_rewrite_js_and_localhost_callback(self) -> None:
         js = (r'location.replace("http://localhost:10101/callback?x=1"); '
