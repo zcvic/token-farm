@@ -86,6 +86,9 @@ upstream repo is gone, and its source is now maintained here.
 - **Account groups** — several pools side by side; lists, check-in and keys stay per-group
 - **Credits & expiry** — live balance, graded colouring, countdown for soon-to-expire credits
 - **Task history** — check-in / travel / activity / keep-alive results and credit flow, paged
+- **Local login client** — on a remote deployment, platform login callbacks land on a small
+  Windows tool running on your own PC and are handed back to the panel
+  (see [local login client](docs/local-login-client.md))
 
 ### Gateway (`/v1`)
 
@@ -240,6 +243,8 @@ Threat model and hardening notes: [security notes](docs/security-notes.md) and t
 - [Account proxy routes](docs/account-proxy-routes.md) — per-account egress
 - [Web search passthrough](docs/web-search-passthrough.md) — `POST /v1/tools/search` on the same key
 - [API tokens](docs/api-tokens.md) — read-only tokens and scopes
+- [Local login client](docs/local-login-client.md) — carry platform login callbacks back to the
+  panel from a Windows PC
 - [Page watchdog](docs/watchdog.md) — upstream page change detection, LLM triage, email / QQ / webhook alerts
 - [Prometheus metrics](docs/metrics.md) — scrape config, metric semantics and auth
 - [Qoder](docs/qoder.md) — CN / international editions, model prefixes and the built-in gateway

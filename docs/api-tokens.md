@@ -71,6 +71,10 @@ CREATE INDEX IF NOT EXISTS idx_tokens_prefix ON api_tokens(prefix);
 
 - 明文形如 `wbt_<43 字符 base64url>`。前缀 `wbt_` 与网关密钥 `wbk_` **刻意区分**，
   避免两类凭据在同一处被混用。
+- 还有第三类前缀 `wbc_`（**本地登录器的设备令牌**）：同样只存哈希、可吊销、
+  分表存放在 `login_clients`，但它**不参与** `current_user` 的 Bearer 分支——
+  只由 `/api/login-client/*` 自己的依赖校验，权限面仅限「发起登录 / 提交回调 /
+  导入账号」。三者互不通用，见 [`docs/local-login-client.md`](local-login-client.md)。
 - 定位方式与网关密钥一致：**先按 `prefix` 取出候选行，再对哈希做常量时间比较**
   （`secrets.compare_digest`），不全表扫描、不用 `==` 比哈希。
 - **token 不绑定用户**。鉴权时角色由 `scope` 决定（`readonly` → viewer，

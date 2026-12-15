@@ -112,7 +112,7 @@ jobs:
           # server/tests/test_docs_packaging.py 双向守着（README 链到的必须
           # 在名单里；名单里不许有 README 链不到的）。
           # docs-pack:begin
-          DOCS_LIST="usage.md features.md screenshots.md development.md security-notes.md api-tokens.md account-proxy-routes.md web-search-passthrough.md SECURITY-AUDIT.md release-signing.md watchdog.md qq-bot.md metrics.md qoder.md loomy.md dumate.md multi-platform.md"
+          DOCS_LIST="usage.md features.md screenshots.md development.md security-notes.md api-tokens.md account-proxy-routes.md web-search-passthrough.md SECURITY-AUDIT.md release-signing.md watchdog.md qq-bot.md metrics.md qoder.md loomy.md dumate.md multi-platform.md local-login-client.md"
           mkdir -p "$STAGE/docs"
           for f in $DOCS_LIST; do
             cp "docs/$f" "$STAGE/docs/" || { echo "::error::发布包缺少用户文档 docs/$f"; exit 1; }
@@ -516,11 +516,20 @@ jobs:
           $has = Test-Path 'windows/launcher/build.ps1'
           "has_launcher=$($has.ToString().ToLower())" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
           if (-not $has) { "::warning::这个 tag 里没有 windows/launcher，跳过安装器构建" }
+          # 本地登录器同理：老 tag 里没有 client/，补产物时跳过。
+          $hasClient = Test-Path 'client/build.ps1'
+          "has_client=$($hasClient.ToString().ToLower())" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+          if (-not $hasClient) { "::warning::这个 tag 里没有 client，跳过登录器构建" }
 
       - name: 构建安装器（含上游编译与预置运行时）
         if: steps.check.outputs.has_launcher == 'true'
         shell: pwsh
         run: windows/launcher/build.ps1
+
+      - name: 构建本地登录器
+        if: steps.check.outputs.has_client == 'true'
+        shell: pwsh
+        run: client/build.ps1 -Version "${{ needs.release.outputs.tag }}"
 
       - name: 记录安装器摘要
         if: steps.check.outputs.has_launcher == 'true'
@@ -537,19 +546,47 @@ jobs:
           "installer_exe=$exe" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
         id: hash
 
+      - name: 记录登录器摘要
+        if: steps.check.outputs.has_client == 'true'
+        shell: pwsh
+        run: |
+          $exe = 'client/dist/TokenFarmLogin.exe'
+          if (-not (Test-Path $exe)) { throw '构建脚本没有产出登录器' }
+          $hash = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower()
+          $size = (Get-Item $exe).Length
+          "登录器：$exe（{0:N0} KB）" -f ($size / 1KB) | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
+          "sha256：$hash" | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
+          "$hash  TokenFarmLogin.exe" | Set-Content -Encoding ascii "$exe.sha256"
+
       - name: 挂到 Release 上（已发布则不覆盖）
-        if: steps.check.outputs.has_launcher == 'true'
+        if: steps.check.outputs.has_launcher == 'true' || steps.check.outputs.has_client == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${{ needs.release.outputs.tag }}"
-          if gh release view "$TAG" --json assets -q '.assets[].name' | grep -qx 'TokenFarmSetup.exe'; then
-            echo "Release $TAG 上已有 TokenFarmSetup.exe —— 不覆盖（换掉同名资产会让已下载的人对不上摘要）"
-            echo "  确需重出：先删掉该资产（gh release delete-asset）再重跑本作业"
+          # 换掉同名资产会让已下载的人对不上摘要，所以按单个文件判断是否已存在。
+          names="$(gh release view "$TAG" --json assets -q '.assets[].name')"
+          files=()
+          if [ "${{ steps.check.outputs.has_launcher }}" = "true" ]; then
+            if grep -qx 'TokenFarmSetup.exe' <<< "$names"; then
+              echo "Release $TAG 上已有 TokenFarmSetup.exe —— 不覆盖"
+            else
+              files+=(windows/launcher/dist/TokenFarmSetup.exe \
+                      windows/launcher/dist/TokenFarmSetup.exe.sha256)
+            fi
+          fi
+          if [ "${{ steps.check.outputs.has_client }}" = "true" ]; then
+            if grep -qx 'TokenFarmLogin.exe' <<< "$names"; then
+              echo "Release $TAG 上已有 TokenFarmLogin.exe —— 不覆盖"
+            else
+              files+=(client/dist/TokenFarmLogin.exe \
+                      client/dist/TokenFarmLogin.exe.sha256)
+            fi
+          fi
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "没有需要补的资产"
             exit 0
           fi
-          gh release upload "$TAG" \
-            windows/launcher/dist/TokenFarmSetup.exe \
-            windows/launcher/dist/TokenFarmSetup.exe.sha256
-          echo "已上传 Windows 安装器（含 .sha256）"
+          gh release upload "$TAG" "${files[@]}"
+          echo "已上传：${files[*]}"

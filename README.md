@@ -78,6 +78,7 @@
 - **账号分组** —— 多个账号池分组管理，列表、签到、密钥各自独立
 - **积分与到期** —— 实时余额、按余额分级着色、快过期积分倒计时
 - **任务记录** —— 签到 / 旅行 / 活跃 / 保活的执行结果与积分流水分页可查
+- **本地登录器** —— 远程部署时，平台登录的回调由你电脑上的小工具接住并交回面板（Windows，见 [本地登录器](docs/local-login-client.md)）
 
 ### 反代网关（对外 `/v1`）
 
@@ -249,6 +250,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/zcvic/token-farm/main/deploy
 - [账号出口线路](docs/account-proxy-routes.md) —— 每个账号走不同代理出口
 - [Web 搜索透传](docs/web-search-passthrough.md) —— 同一把密钥调 `/v1/tools/search`
 - [API 令牌](docs/api-tokens.md) —— 只读令牌与作用域
+- [本地登录器](docs/local-login-client.md) —— 远程部署时把平台登录的回调带回面板（Windows）
 - [页面监控](docs/watchdog.md) —— 上游网页改版检测、LLM 判读与邮件 / QQ / Webhook 通知
 - [Prometheus 指标](docs/metrics.md) —— 抓取配置、指标口径与鉴权
 - [Qoder 接入](docs/qoder.md) —— 国内版 / 国际版、模型前缀与内置网关

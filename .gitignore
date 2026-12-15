@@ -165,6 +165,7 @@ local-ops/
 LOCAL_DEPLOY_NOTES.md
 # 安装器构建产物（windows\launcher\build.ps1 输出）
 /windows/launcher/dist/
+/client/dist/
 start-all.cmd
 stop-all.cmd
 dev/.weight-task
