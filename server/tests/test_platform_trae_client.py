@@ -142,6 +142,55 @@ class AuthHeadersTest(unittest.TestCase):
         self.assertEqual(headers['X-Device-Id'], '42')
 
 
+class SoloDeviceIdTest(unittest.TestCase):
+    """Trae CN 聊天端点的 X-Device-Id 必须是 <= 2^52-2 的十进制。"""
+
+    MAX = client.fingerprint.TRAE_DEVICE_ID_MAX
+
+    def test_legal_decimal_is_kept(self) -> None:
+        self.assertEqual(
+            client.fingerprint.normalize_device_id(' 123 '), '123')
+        self.assertEqual(
+            client.fingerprint.normalize_device_id(str(self.MAX)),
+            str(self.MAX))
+        headers = client.solo_headers({
+            'uid': '1839902393428953', 'token': 't'})
+        self.assertEqual(headers['X-Device-Id'], '1839902393428953')
+
+    def test_invalid_raw_derives_legal_stable_id(self) -> None:
+        for raw in ('d' * 32, '0', str(self.MAX + 1), ''):
+            with self.subTest(raw=raw):
+                first = client.fingerprint.normalize_device_id(
+                    raw, uid='u1', token='tok')
+                self.assertTrue(first.isdigit())
+                self.assertGreater(int(first), 0)
+                self.assertLessEqual(int(first), self.MAX)
+                self.assertEqual(first, client.fingerprint.normalize_device_id(
+                    raw, uid='u1', token='tok'))
+                self.assertNotEqual(
+                    first, client.fingerprint.normalize_device_id(
+                        raw, uid='u2', token='tok'))
+
+    def test_fallback_seeds_and_empty(self) -> None:
+        fn = client.fingerprint.normalize_device_id
+        self.assertEqual(fn('x', uid='u1', token='t'),
+                         fn('y', uid='u1', token='t'))
+        self.assertEqual(fn('x'), fn('x', token='t'))
+        self.assertTrue(fn('', token='tok').isdigit())
+        self.assertEqual(fn(''), '')
+
+    def test_solo_headers_normalize_derived_device_id(self) -> None:
+        # 非数字 uid 的旧派生出 19 位（必超上限）；聊天头必须归一且稳定。
+        for uid in ('user@example.com', str(self.MAX + 1)):
+            with self.subTest(uid=uid):
+                headers = client.solo_headers({'uid': uid, 'token': 't'})
+                device = headers['X-Device-Id']
+                self.assertTrue(device.isdigit())
+                self.assertTrue(0 < int(device) <= self.MAX)
+                again = client.solo_headers({'uid': uid, 'token': 't'})
+                self.assertEqual(again['X-Device-Id'], device)
+
+
 class BodyTest(unittest.TestCase):
     def test_normalize_content(self) -> None:
         self.assertEqual(client.normalize_content('hi'),

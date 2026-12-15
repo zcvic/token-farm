@@ -673,4 +673,13 @@
 #     分子）、`faf10aa483`（COD-235 样本目录非空校验）：参考仓自己的测试与样本
 #     目录统计口径，本仓没有对应测试基建，不取。
 
+# 未同步评估（coding2api，2026-12-15，checked cdd3543568）
+#   · `1330bdc165`（COD-240 cleanup 脚本 `--help` 快照执行顺序）、
+#     `d3045c829e`（COD-238 purge 参数无效独立落 invalid_arg exit 2）、
+#     `17b0544ddf`（COD-239 非空库 no_matches 文案）：参考仓运维 / 清理脚本的
+#     命令行行为，本仓没有这些脚本与运维产品面，不适用。
+#   · `cdd3543568`（#257）：Trae CN `llm_utils_chat` 的 `X-Device-Id` 必须为
+#     纯十进制且 `0 < int <= 2^52-2`，否则稳定 4011。这是 Trae 协议事实，已记在
+#     trae-ref.txt 并落到 server/platforms/trae（不属于小浣熊运行时）。
+
 

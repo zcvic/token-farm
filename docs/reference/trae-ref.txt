@@ -80,6 +80,19 @@
 #     test_platform_trae_adapter.ChatRotationStopTest.test_endpoint_rate_limit_*
 #   · 只认结构化 code / 方括号 `[4011]` / 上游原文关键词，不做裸子串匹配：
 #     requestId / 时间戳里的 4011 不能把一次普通失败误判成端点级限流。
+#   · 聊天端点 `X-Device-Id` 合法十进制（raccoon/coding2api `cdd3543568`，
+#     2026-12-14）：Trae CN 自 2026-12-10 起校验 `llm_utils_chat` 的
+#     `X-Device-Id`，必须是纯十进制且 `0 < int <= 2^52-2`，否则稳定返回
+#     4011（不是额度 / 风控，换号也没用）。已落地：
+#     server/platforms/trae/fingerprint.py 的 `TRAE_DEVICE_ID_MAX` /
+#     `normalize_device_id`（合法值保留；越界或非十进制按 uid → raw →
+#     token 前 32 位稳定种子派生，同一账号设备号不变）与
+#     client.solo_headers（只归一这条聊天通道；IDE 数据面仍原样使用登录
+#     设备记录，登录 / 落盘设备号生成规则不动——聊天端点不读账号 `deviceId`，
+#     国际版登录设备号还绑着 DeviceInfo 签名）。回归：
+#     server/tests/test_platform_trae_client.py 的
+#     SoloDeviceIdTest（合法十进制保留 / 上限边界 / 非十进制与越界派生 /
+#     稳定且随 uid 互异 / 空种子）。
 #   · 签到领取（`trae2api-hub` `c53f13c273`，issue #31）：`POST …/checkin/claim`
 #     回 `code:0` **不等于已到账**——同一出口连续领取会被静默丢弃，且
 #     `checkin_status` 的 `checked_in` 翻转滞后约 20 秒。领取后状态没翻转要隔

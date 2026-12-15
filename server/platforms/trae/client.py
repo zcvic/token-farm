@@ -1314,14 +1314,20 @@ def solo_headers(account: dict) -> dict[str, str]:
     `X-App-Version / X-Ide-Version-Code` 显式上报成 Agent 客户端，且
     `X-Uid` 必填。照抄客户端的版本号是安全的（它本来就是公开常量），
     设备号仍然按 uid 派生——随机设备号才是风控靶子。
+
+    `X-Device-Id` 必须是合法十进制且 <= 2^52-2，否则上游稳定 4011
+    （raccoon/coding2api `cdd3543568`）；按 uid 派生的值越界时在
+    `fingerprint.normalize_device_id` 归一，保持同一账号稳定。
     """
     token = str(account.get('token') or '').strip()
     if not token:
         raise PlatformError('账号缺少 access token（先导入或刷新）',
                             status=401, code='no_token')
     uid = str(account.get('uid') or '')
-    headers = fingerprint.device_headers(uid)
-    return {
+    device_headers = fingerprint.device_headers(uid)
+    device_id = fingerprint.normalize_device_id(
+        device_headers['X-Device-Id'], uid=uid, token=token)
+    headers = {
         'Accept': 'text/event-stream',
         'Content-Type': 'application/json',
         'User-Agent': 'Trae/0.1.61 antigravity-cockpit-tools',
@@ -1329,8 +1335,7 @@ def solo_headers(account: dict) -> dict[str, str]:
         'X-Cloudide-Token': token,
         'X-Ide-Token': token,
         'X-Uid': uid,
-        'X-Machine-Id': headers['X-Machine-Id'],
-        'X-Device-Id': headers['X-Device-Id'],
+        'X-Machine-Id': device_headers['X-Machine-Id'],
         'X-App-Id': APP_ID,
         'X-App-Version': 'default',
         'X-Ide-Version': '0.1.61',
@@ -1344,6 +1349,9 @@ def solo_headers(account: dict) -> dict[str, str]:
         'X-Device-Brand': '83DG',
         'Request-Traffic-Type': 'prod',
     }
+    if device_id:
+        headers['X-Device-Id'] = device_id
+    return headers
 
 
 def build_solo_body(model: str, messages: object, body: dict,

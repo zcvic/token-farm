@@ -15,6 +15,10 @@ import os
 import urllib.parse
 import uuid
 
+# Trae CN 自 2026-12-10 起校验聊天端点（llm_utils_chat）的 X-Device-Id：
+# 必须为纯十进制且 0 < int <= 2^52-2，否则稳定返回 4011。
+TRAE_DEVICE_ID_MAX = (1 << 52) - 2
+
 
 def machine_id(uid: str) -> str:
     """64 位十六进制的 machineId（与官方客户端同形）。"""
@@ -34,6 +38,25 @@ def device_id(uid: str) -> str:
     digest = int(hashlib.sha256(('trae-device:%s' % (raw or 'anonymous'))
                                .encode('utf-8')).hexdigest()[:16], 16)
     return str(10 ** 18 + digest % (9 * 10 ** 18))
+
+
+def normalize_device_id(raw: str, *, uid: str = '', token: str = '') -> str:
+    """把 X-Device-Id 归一为合法十进制（Trae CN chat 端点的硬要求）。
+
+    合法值（纯十进制、0 < int <= TRAE_DEVICE_ID_MAX）原样保留；旧凭证 /
+    非数字 uid 派生的越界值按 uid → raw → token 前缀的稳定种子派生，保证
+    同一账号设备号不变。全空返回空串（调用方不发送该头）。
+    事实来源：raccoon/coding2api `cdd3543568`。
+    """
+    value = str(raw or '').strip()
+    if value.isdigit() and 0 < int(value) <= TRAE_DEVICE_ID_MAX:
+        return value
+    seed = (str(uid or '').strip() or value
+            or str(token or '').strip()[:32])
+    if not seed:
+        return ''
+    digest = hashlib.sha256(f'trae-device:{seed}'.encode('utf-8')).hexdigest()
+    return str(int(digest[:13], 16) % TRAE_DEVICE_ID_MAX + 1)
 
 
 @functools.lru_cache(maxsize=1)
