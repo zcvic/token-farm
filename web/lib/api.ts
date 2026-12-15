@@ -28,6 +28,8 @@ import type {
   ProxySettings,
   CreatedApiToken,
   CreatedRedPacket,
+  LoginClient,
+  LoginClientPairing,
   CreditExpiry,
   CreditsMeta,
   DrawResult,
@@ -1027,6 +1029,22 @@ export const tokenApi = {
     expires_at?: number | null;
   }) => patch<ApiToken>(`/api/tokens/${id}`, body),
   remove: (id: number) => del<{ok: boolean}>(`/api/tokens/${id}`),
+};
+
+/* ── 本地登录器（Windows 客户端）─────────────────────────
+ * 契约见 docs/local-login-client.md。
+ *
+ * 与 tokenApi 的分工：令牌给脚本 / CI 免登录调管理接口；登录器给**用户自己
+ * 电脑上的那个程序**——它拿到的是一枚窄作用域的设备令牌，只能发起登录 /
+ * 提交回调 / 导入账号。 */
+export const loginClientApi = {
+  /** 生成一次性配对码（面板侧生成，客户端拿去换设备令牌）。 */
+  createPairing: () => post<LoginClientPairing>('/api/login-client/pairing', {}),
+  /** 列出已配对的登录器（不含明文与哈希）。 */
+  list: () => get<LoginClient[]>('/api/login-client/devices'),
+  update: (id: number, body: {enabled?: boolean}) =>
+    patch<{id: number; enabled: boolean}>(`/api/login-client/devices/${id}`, body),
+  remove: (id: number) => del<{id: number; deleted: boolean}>(`/api/login-client/devices/${id}`),
 };
 
 /* ── 日志 ───────────────────────────────────────────── */

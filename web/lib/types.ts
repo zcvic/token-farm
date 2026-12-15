@@ -697,6 +697,39 @@ export interface CreatedApiToken extends ApiToken {
   token: string;
 }
 
+/**
+ * 本地登录器设备（见 docs/local-login-client.md）。
+ *
+ * 与 ApiToken 是两套凭据：那个授权管理接口，这个只授权「发起登录 / 提交回调 /
+ * 导入账号」，且**只接受设备令牌**（不接受会话）。
+ */
+export interface LoginClient {
+  id: number;
+  name: string;
+  /** 明文前缀（`wbc_…`），只用于让人认得出是哪一台 */
+  prefix: string;
+  enabled: boolean;
+  /** 到期时刻（epoch 秒）；null = 永不过期 */
+  expires_at: number | null;
+  created_at: number;
+  /** 配对者（用户名或 `pair:<username>`） */
+  created_by: string;
+  last_used_at: number | null;
+  last_used_ip: string | null;
+}
+
+/**
+ * 配对码生成结果：八位字母数字，10 分钟内有效、**只能用一次**。
+ *
+ * 这是给人抄到登录器里的，所以它带分隔符（`AB12-CD34`）——
+ * 少抄一位的概率明显下降。
+ */
+export interface LoginClientPairing {
+  code: string;
+  /** 有效秒数 */
+  expires_in: number;
+}
+
 export interface RequestLog {
   id: number;
   ts: number;

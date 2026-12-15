@@ -58,6 +58,7 @@ import {PgSyncPanel} from '@/components/common/settings/PgSyncPanel';
 import {GatewayCorsPanel} from '@/components/common/settings/GatewayCorsPanel';
 import {ProxyPanel} from '@/components/common/settings/ProxyPanel';
 import {TokensPanel} from '@/components/common/settings/TokensPanel';
+import {LoginClientsPanel} from '@/components/common/settings/LoginClientsPanel';
 import {ChangelogPanel} from '@/components/common/settings/ChangelogPanel';
 import {WatchdogPanel} from '@/components/common/settings/WatchdogPanel';
 import {PricingPanel} from '@/components/common/settings/PricingPanel';
@@ -2410,6 +2411,9 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
 
         <TabsContent value="tokens" className="mt-4 space-y-4">
           <TokensPanel />
+          {/* 本地登录器：与「访问令牌」是两件不同的事（设备令牌 vs API Token），
+              刻意分开成两块而不是并进同一张表——见 LoginClientsPanel 的注释。 */}
+          <LoginClientsPanel />
         </TabsContent>
 
         {/* ═══ 系统更新 ═══ */}
