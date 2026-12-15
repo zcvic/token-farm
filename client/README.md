@@ -1,0 +1,53 @@
+# token-farm 本地登录器
+
+远程部署的 token-farm 收不到平台登录的回调（浏览器跳回的是**你自己电脑**的
+`127.0.0.1`）。这个 Windows 小程序在本机接住回调，再把原始回调交给面板——
+平台协议、token 兑换与账号落盘仍然只在服务器上。
+
+完整契约、manifest 字段、安全边界与排障见
+[`docs/local-login-client.md`](../docs/local-login-client.md)。
+
+## 构建
+
+```powershell
+# 在仓库根目录
+powershell -ExecutionPolicy Bypass -File client\build.ps1
+```
+
+产物：
+
+| 文件 | 说明 |
+|---|---|
+| `client\dist\TokenFarmLogin.exe` | 单文件客户端（.NET Framework 4.x，Windows 自带；约 45 KB） |
+| `client\dist\TokenFarmLogin.exe.sha256` | 与发布页同口径的摘要，可 `certutil -hashfile TokenFarmLogin.exe SHA256` 核对 |
+
+构建依赖只要 `.NET Framework 4.x` 的 `csc.exe`（Windows 自带），不装 SDK、
+不需要 Node/Python/Go。发布作业会把 exe 与 `.sha256` 一起挂到 Release。
+
+## 使用
+
+1. 面板「设置 → 访问令牌」页的下半部分「本地登录器」里点「生成配对码」，
+   抄下来（只能用一次，10 分钟失效）；也可以直接在客户端里用 admin / operator
+   账号的用户名 + 密码配对；
+2. 运行 `TokenFarmLogin.exe`，填面板地址、本机名称、配对码 → 配对；
+3. 选平台（分版本平台先选区域）→ 开始登录 → 按平台的形态收尾：
+
+   | 形态 | 平台 | 收尾动作 |
+   |---|---|---|
+   | 本机回调 | Trae / Accio / CodeArts / AutoClaw 国际站 | 什么都不用做，登录器自动接住回调 |
+   | 浏览器授权（服务端中继） | DevEco | 什么都不用做，登录器轮询结果 |
+   | 设备码 | Qoder / Kilo / Cline / MiniMax | 登录器弹出设备码（已复制到剪贴板） |
+   | 扫码 | Loomy / DuMate | 登录器弹出二维码；微信若要绑手机号会接着收验证码 |
+   | 网页登录 + 粘贴 Cookie | Tabbit / Discovery | 登录后点「粘贴 Cookie」贴整段 Cookie |
+   | 网页 Cookie / 凭据 | 豆包、灵犀、ModelScope 等 | 点「导入凭据」粘贴整段 Cookie 或账号 JSON |
+   | 分项导入 | 白鹿、墨宝、AStudio、Meoo | API Key 与网页 Cookie 各填一项 |
+
+设备令牌存在 `%APPDATA%\token-farm-login\device.json`，**不存密码**。面板里可以
+随时停用或删除这台设备。
+
+## 边界
+
+- 只做「占回调端口 + 提交凭据」，不实现任何平台协议；
+- 设备令牌只能发起登录、提交回调、导入账号，读不到日志 / 密钥 / 设置；
+- 不自动点选页面、不碰人机验证；
+- 目前只有 Windows 版（跨平台的关键成本在 Cookie 读取，不在回调）。
