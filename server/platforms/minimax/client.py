@@ -18,6 +18,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import re
 import secrets
 import sys
@@ -372,6 +373,25 @@ def _os_name() -> str:
     return 'unknown'
 
 
+def _browser_platform() -> str:
+    """`navigator.platform` 的近似值（渲染进程 web 口径会带上它）。"""
+    platform = sys.platform.lower()
+    if platform.startswith('win'):
+        return 'Win32'
+    if platform == 'darwin':
+        return 'MacIntel'
+    if platform.startswith('linux'):
+        return 'Linux x86_64'
+    return ''
+
+
+# 渲染进程的稳定设备身份：`uuid` 取自 localStorage（首次启动生成后长期不变），
+# `device_id` 是首启时随机生成的 8 位数字（1e7 ~ 9.9e7，存在 sessionStorage）。
+# 服务端进程内只要保持稳定即可，不落盘。
+_WEB_UUID = str(uuid.uuid4())
+_WEB_DEVICE_ID = str(10_000_000 + secrets.randbelow(90_000_000))
+
+
 def _signed_call(info: dict, path: str, params: dict[str, str], *,
                  now: int, access: str, body: object = None,
                  ) -> tuple[str, dict[str, str], str | None]:
@@ -467,9 +487,10 @@ def web_request(info: dict, path: str, *, access: str, user_id: object = '',
                 now_ms: int | None = None) -> tuple[str, dict[str, str], str | None]:
     """渲染进程 web 口径请求（签到 / 积分明细）。
 
-    参考前端 `requestParams` 生成器：`device_platform=web`、
+    参考前端 `requestParams` 生成器（`mC`）：`device_platform=web`、
     `client=desktop`、`is_desktop=1`、`desktop_version=<appVersion>`，
-    并带 `os_name` / `browser_name`；`region` 由域名决定，不放进查询。
+    并带 `os_name` / `browser_name` / `uuid` / 随机 8 位 `device_id` 与屏幕参数。
+    `region` 由域名决定，不放进查询（与渲染进程一致）。
     """
     now = int(now_ms if now_ms is not None else time.time() * 1000)
     params: dict[str, str] = {
@@ -486,9 +507,16 @@ def web_request(info: dict, path: str, *, access: str, user_id: object = '',
         'desktop_version': C.DESKTOP_VERSION,
         'sys_language': info['lang'],
         'lang': info['lang'],
-        'device_id': '0',
+        'uuid': _WEB_UUID,
+        'device_id': _WEB_DEVICE_ID,
         'os_name': _os_name(),
         'browser_name': 'Chrome',
+        'browser_language': 'zh-CN' if info['lang'] == 'zh' else 'en-US',
+        'browser_platform': _browser_platform(),
+        'device_memory': '8',
+        'cpu_core_num': str(min(8, os.cpu_count() or 4)),
+        'screen_width': '1920',
+        'screen_height': '1080',
         'user_id': str(user_id or '').strip() or '0',
         'client': 'desktop',
     })
@@ -799,15 +827,29 @@ def _ms(value: object) -> int:
 
 
 def parse_plan(payload: object) -> list[dict]:
-    """把 M Plan 的 `model_remains` 压成展示用的窗口列表。"""
+    """把 M Plan 的 `model_remains` 压成展示用的窗口列表。
+
+    两个接口的字段口径不同（见客户端 `subscription-quota/projection.js`）：
+
+      · `/backend/account/token_plan/remains_percent` 给 `*_used_percent` /
+        `*_remaining_percent` 与 `end_time`；
+      · `/v1/api/openplatform/coding_plan/remains` 只给计数，且
+        `current_*_usage_count` 是**剩余**（不是已用），重置时间在
+        `remains_time`（毫秒时长，不是时间戳）。
+
+    两种都要能读出「已用 / 剩余」，否则回退路径会显示成「一点没用」。
+    """
     body = payload if isinstance(payload, dict) else {}
     base = body.get('base_resp')
     if isinstance(base, dict) and _int_or_zero(base.get('status_code')):
         raise PlatformError(f"套餐额度：{_error_text(base, '读取失败')}",
                             status=502, code='plan_error', payload=payload)
-    items = body.get('model_remains')
+    data = body.get('data') if isinstance(body.get('data'), dict) else {}
+    items = data.get('model_remains') if isinstance(data.get('model_remains'), list) \
+        else body.get('model_remains')
     if not isinstance(items, list):
         return []
+    now_ms = int(time.time() * 1000)
     out: list[dict] = []
     for raw in items:
         if not isinstance(raw, dict):
@@ -819,9 +861,21 @@ def parse_plan(payload: object) -> list[dict]:
             used = _num(raw.get(f'{prefix}_used_percent'))
             remaining = _num(raw.get(f'{prefix}_remaining_percent'))
             total = _num(raw.get(f'{prefix}_total_percent'))
-            if status == 3 and used is None and remaining is None:
+            used_count = _num(raw.get(f'{prefix}_used_count'))
+            total_count = _num(raw.get(f'{prefix}_total_count'))
+            if status == 3:
+                # status=3 是「不限量」，计数字段没有意义，别拿它折算百分比。
                 out.append({'name': name, 'kind': kind, 'unlimited': True})
                 continue
+            if used_count is None and total_count:
+                left = _num(raw.get(f'{prefix}_usage_count'))
+                if left is not None:
+                    used_count = max(0.0, total_count - left)
+            # 只有计数时按计数折算百分比；两个字段都缺就跳过这个窗口。
+            if used is None and remaining is None and total_count \
+                    and used_count is not None:
+                used = used_count / total_count * 100.0
+                remaining = max(0.0, 100.0 - used)
             if used is None and remaining is None:
                 continue
             record: dict[str, Any] = {
@@ -834,10 +888,14 @@ def parse_plan(payload: object) -> list[dict]:
                 'exhausted': status == 2,
             }
             end = _ms(raw.get('weekly_end_time' if weekly else 'end_time'))
+            if not end:
+                # `remains_time` 是「还有多久重置」的毫秒时长。
+                span = _num(raw.get('weekly_remains_time' if weekly
+                                    else 'remains_time'))
+                if span is not None and span >= 0:
+                    end = now_ms + int(span)
             if end:
                 record['resets_at'] = end
-            used_count = _num(raw.get(f'{prefix}_used_count'))
-            total_count = _num(raw.get(f'{prefix}_total_count'))
             if total_count:
                 record['used_count'] = int(used_count or 0)
                 record['total_count'] = int(total_count)

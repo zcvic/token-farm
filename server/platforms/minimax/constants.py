@@ -63,8 +63,9 @@ SIGN_BIZ_ID = '3'
 SIGN_APP_ID = '3001'
 
 # 客户端版本：桌面端会把 `window.electronPlatform.appVersion` 放进
-# `desktop_version`（3.1.19 的构建号）。签到 / 积分明细等 web 口径接口依赖它。
-DESKTOP_VERSION = '3.1.19'
+# `desktop_version`。签到 / 积分明细等 web 口径接口依赖它。
+# 3.1.26 是当前安装包的版本（`package.json` 与前端 `__MAVIS_VERSION__` 同值）。
+DESKTOP_VERSION = '3.1.26'
 
 # 签到 / 积分明细等 minimax-cloud 端点要求的桌面 web 查询参数。
 # 其余公共参数（unix / timezone_offset / os_name / browser_name / client /
@@ -100,34 +101,54 @@ TOKEN_FALLBACK_SECONDS = 3600
 DEVICE_TTL_SECONDS = 600
 
 # ── 模型快照（离线兜底）──────────────────────────────────────
-# 与 3.1.19 客户端首次启动时的模型目录一致；在线目录拿不到时用它。
-# 客户端目录声明 `limit.context=512000` / `limit.output=128000`，这里保留
-# 声明值，真正可用的更大上限由 OUTPUT_CAPS / CONTEXT_CAPS 覆盖。
+# 与 3.1.26 客户端首次启动时的模型目录（@mavis/config 的
+# `MINIMAX_MODELS`）一致；在线目录拿不到时用它。
+# 客户端目录声明 `limit.context=512000`（M4 为 400000）/ `limit.output=128000`，
+# 这里保留声明值，真正可用的更大上限由 OUTPUT_CAPS / CONTEXT_CAPS 覆盖。
+#
+# `thinking_mode` 取自 `thinking_config.mode`：
+#   · `forced_on`   —— 始终思考，`efforts` 就是 `thinking.effortOptions`；
+#   · `switchable`  —— 有 on/off 开关、没有档位（M3）；
+# 两者都能在客户端里选 `none-thinking` / `thinking` 变体。
 DEFAULT_MODELS: list[dict[str, Any]] = [
     {
         'id': 'MiniMax-M3.1-Flash', 'name': 'M3.1-Flash',
         'context_length': 512000, 'max_tokens': 128000,
         'modalities': ['text', 'image', 'video'],
-        'reasoning': True,
+        'reasoning': True, 'thinking_mode': 'forced_on',
         'efforts': ['default', 'low', 'medium', 'high', 'xhigh', 'max'],
+        'default_effort': 'default',
+    },
+    {
+        'id': 'MiniMax-M4', 'name': 'M4',
+        'context_length': 400000, 'max_tokens': 128000,
+        'modalities': ['text', 'image', 'video'],
+        'reasoning': True, 'thinking_mode': 'forced_on',
+        'efforts': ['default', 'low', 'medium', 'high', 'xhigh', 'max'],
+        'default_effort': 'default',
     },
     {
         'id': 'MiniMax-M3', 'name': 'MiniMax-M3',
         'context_length': 512000, 'max_tokens': 128000,
         'modalities': ['text', 'image', 'video'],
-        'reasoning': True, 'efforts': [],
+        'reasoning': True, 'thinking_mode': 'switchable',
+        'efforts': [],
     },
 ]
 
 # 端点真正接受的上限（参考实现里用大请求实测过：M3 家族 1,048,576 / 524,288）。
 # 模型目录里的 512K/128K 是客户端的保守声明，照着它钳会把输出预算砍掉一半。
+# M4 没有实测数据，输出保留目录声明的 128K；上下文按客户端可选项
+# （`contextWindowOptions = [400000, 1000000]`）取 1M，不凭空放大。
 OUTPUT_CAPS: dict[str, int] = {
     'MiniMax-M3.1-Flash-Preview': 524288,
     'MiniMax-M3.1-Flash': 524288,
     'MiniMax-M3': 524288,
+    'MiniMax-M4': 128000,
 }
 CONTEXT_CAPS: dict[str, int] = {
     'MiniMax-M3.1-Flash-Preview': 1048576,
     'MiniMax-M3.1-Flash': 1048576,
     'MiniMax-M3': 1048576,
+    'MiniMax-M4': 1000000,
 }

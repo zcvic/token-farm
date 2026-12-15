@@ -58,6 +58,8 @@ def normalize(models: object) -> list[dict]:
         output = int(C.OUTPUT_CAPS.get(model_id, output) or 0)
         efforts = raw.get('efforts')
         if not isinstance(efforts, list):
+            efforts = raw.get('effort_options')
+        if not isinstance(efforts, list):
             efforts = []
         out.append({
             'id': model_id,
@@ -66,7 +68,9 @@ def normalize(models: object) -> list[dict]:
             'max_tokens': output,
             'modalities': _inputs(raw),
             'reasoning': bool(raw.get('reasoning', True)),
+            'thinking_mode': str(raw.get('thinking_mode') or '').strip(),
             'efforts': [str(x) for x in efforts if str(x or '').strip()],
+            'default_effort': str(raw.get('default_effort') or '').strip(),
             'tool_call': bool(raw.get('tool_call', True)),
             'attachment': bool(raw.get('attachment', False)),
             'type': 'chat',
@@ -98,17 +102,27 @@ def parse_models(payload: object) -> list[dict]:
             continue
         thinking = raw.get('thinking_config') if isinstance(raw.get('thinking_config'), dict) else {}
         mode = str(thinking.get('mode') or '')
+        detail = raw.get('thinking') if isinstance(raw.get('thinking'), dict) else {}
+        # 在线目录（3.1.26）把档位放在顶层 `effort_options`；客户端快照与更早的
+        # 目录放在 `thinking.effortOptions`，两种都认。
         efforts = raw.get('efforts')
         if not isinstance(efforts, list):
-            detail = raw.get('thinking') if isinstance(raw.get('thinking'), dict) else {}
+            efforts = raw.get('effort_options')
+        if not isinstance(efforts, list):
             efforts = (detail.get('effortOptions')
                        if isinstance(detail.get('effortOptions'), list)
                        else detail.get('effort_options')
                        if isinstance(detail.get('effort_options'), list) else [])
-        # 客户端把 `default` 也当成一个可选 effort（M3.1-Flash 的默认项），
+        # 客户端把 `default` 也当成一个可选 effort（M3.1-Flash / M4 的默认项），
         # 只丢掉空值与禁用项 `none`。
         efforts = [str(x) for x in efforts
                    if isinstance(x, str) and x not in ('', 'none')]
+        # 没给 `thinking_config.mode` 但声明了档位：等价于「始终思考、档位可调」。
+        if not mode and efforts and raw.get('reasoning') is not False:
+            mode = 'forced_on'
+        default_effort = (raw.get('default_effort')
+                          or detail.get('defaultEffort') or detail.get('default_effort')
+                          or '')
         limit = raw.get('limit') if isinstance(raw.get('limit'), dict) else {}
         item: dict[str, Any] = {
             'id': model_id,
@@ -117,7 +131,9 @@ def parse_models(payload: object) -> list[dict]:
             'max_tokens': _num(limit.get('output')) or 0,
             'modalities': _inputs(raw),
             'reasoning': mode != 'forced_off' and raw.get('reasoning') is not False,
+            'thinking_mode': mode,
             'efforts': efforts,
+            'default_effort': str(default_effort or '').strip(),
             'tool_call': True,
             'attachment': bool(raw.get('attachment')),
             'type': 'chat',

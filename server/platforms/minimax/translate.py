@@ -24,6 +24,62 @@ _STOP_REASONS = {
     'refusal': 'content_filter',
 }
 
+# 「打开 / 关闭思考」的写法：OpenAI 的 `reasoning_effort`、Anthropic 的
+# `thinking.type`，以及部分客户端自己加的 `enable_thinking`。
+_EFFORT_OFF = {'none', 'off', 'disabled', 'false', '0'}
+# 上游只认 default/low/medium/high/xhigh/max；`minimal` 归到最低可用档。
+_EFFORT_ALIASES = {'minimal': 'low', 'lowest': 'low'}
+
+
+def _budget_effort(budget: object) -> str | None:
+    """按预算大小分档（与 routers/anthropic.py 同口径）。"""
+    if isinstance(budget, bool) or not isinstance(budget, (int, float)) or budget <= 0:
+        return None
+    if budget < 4096:
+        return 'low'
+    if budget < 16384:
+        return 'medium'
+    if budget < 65536:
+        return 'high'
+    return 'max'
+
+
+def _wanted_effort(body: dict) -> tuple[str | None, bool]:
+    """从 OpenAI 请求体里读思考档位，返回 `(effort, 是否显式关闭)`。
+
+    认这些写法（优先级从高到低）：`reasoning_effort`、`reasoning.effort`、
+    `thinking`（Anthropic 形状：`type` + 可选 `budget_tokens`），
+    以及布尔型的 `enable_thinking=false`。认不出时返回 `(None, False)`——
+    不擅自改动上游默认行为。
+    """
+    raw = body.get('reasoning_effort')
+    if not isinstance(raw, str) or not raw.strip():
+        reasoning = body.get('reasoning')
+        if isinstance(reasoning, dict):
+            value = reasoning.get('effort')
+            raw = value if isinstance(value, str) else None
+    if isinstance(raw, str) and raw.strip():
+        effort = raw.strip().lower()
+        if effort in _EFFORT_OFF:
+            return None, True
+        return _EFFORT_ALIASES.get(effort, effort), False
+
+    thinking = body.get('thinking')
+    if isinstance(thinking, dict):
+        kind = str(thinking.get('type') or '').strip().lower()
+        if kind == 'disabled':
+            return None, True
+        budget = thinking.get('budget_tokens')
+        effort = _budget_effort(budget)
+        if effort:
+            return effort, False
+        if kind in ('enabled', 'adaptive'):
+            return None, False
+
+    if body.get('enable_thinking') is False:
+        return None, True
+    return None, False
+
 
 def _text_of(content: object) -> str:
     if isinstance(content, str):
@@ -112,8 +168,15 @@ def _merge(messages: list[dict], role: str, blocks: list[dict]) -> None:
 
 
 def to_anthropic(body: dict, *, default_max_tokens: int = 8192,
-                 output_cap: int = 0) -> dict:
-    """OpenAI 请求体 → Anthropic Messages 请求体。"""
+                 output_cap: int = 0, thinking_mode: str = '',
+                 efforts: list[str] | None = None) -> dict:
+    """OpenAI 请求体 → Anthropic Messages 请求体。
+
+    `thinking_mode` / `efforts` 来自模型目录（见 `catalog.py`）：MiniMax Code
+    的思考开关与档位走 Anthropic 形状的 `thinking` + `output_config.effort`
+    （客户端的 `openplatform-thinking-patcher` 同口径），不是 OpenAI 的
+    `reasoning_effort`——后者只在这里被读走、翻译，不会原样发给上游。
+    """
     body = body if isinstance(body, dict) else {}
     system_parts: list[str] = []
     messages: list[dict] = []
@@ -228,9 +291,39 @@ def to_anthropic(body: dict, *, default_max_tokens: int = 8192,
                 if name:
                     out['tool_choice'] = {'type': 'tool', 'name': name}
 
+    if body.get('reasoning_effort') is not None or body.get('reasoning') is not None \
+            or body.get('thinking') is not None or body.get('enable_thinking') is not None:
+        _apply_thinking(out, body, thinking_mode, efforts)
+
     if body.get('stream'):
         out['stream'] = True
     return out
+
+
+def _apply_thinking(out: dict, body: dict, thinking_mode: str,
+                    efforts: list[str] | None) -> None:
+    """把请求里的思考档位翻成上游的 `thinking` / `output_config`。
+
+    · `forced_on` / `switchable`：`thinking.type` 取 `adaptive`（关掉时 `disabled`）；
+    · 有档位表（M3.1-Flash / M4）且请求的档位合法：`output_config.effort`。
+      `M3` 只有开关、没有档位，不写 `output_config`。
+    """
+    mode = str(thinking_mode or '').strip().lower()
+    if mode not in ('forced_on', 'switchable'):
+        return
+    effort, off = _wanted_effort(body)
+    out['thinking'] = {'type': 'disabled' if off else 'adaptive'}
+    if off:
+        return
+    allowed = [str(x).strip().lower() for x in (efforts or [])
+               if str(x or '').strip()]
+    if not effort:
+        return
+    if not allowed or effort not in allowed:
+        # 模型没有档位表（M3 只有开关），或档位不被该模型支持：宁可不发，
+        # 让上游按默认档跑，也不要把 400 带回来。
+        return
+    out['output_config'] = {'effort': effort}
 
 
 def _usage(payload: dict) -> dict:

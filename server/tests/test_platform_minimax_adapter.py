@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import tempfile
 import time
 import unittest
@@ -137,12 +138,68 @@ class MinimaxCatalogTest(unittest.TestCase):
         models = catalog.parse_models(payload)
         self.assertEqual(models[0]['efforts'], ['default', 'low'])
 
+    def test_parse_live_top_level_effort_options(self) -> None:
+        """3.1.26 在线目录把档位放在顶层 `effort_options`（实测形状）。"""
+        payload = {'providers': [{'providerId': 'minimax', 'config': {
+            'model_order': ['MiniMax-M4'],
+            'models': {'MiniMax-M4': {
+                'name': 'M4',
+                'reasoning': True,
+                'limit': {'context': 400000, 'output': 128000},
+                'effort_options': ['low', 'medium', 'high', 'xhigh',
+                                   'max', 'default'],
+                'thinking_config': {'mode': 'forced_on'},
+            }},
+        }}]}
+        m4 = catalog.parse_models(payload)[0]
+        self.assertEqual(m4['efforts'],
+                         ['low', 'medium', 'high', 'xhigh', 'max', 'default'])
+        self.assertEqual(m4['thinking_mode'], 'forced_on')
+
     def test_default_catalog_has_m3(self) -> None:
         models = catalog.default_models()
         ids = {m['id'] for m in models}
         self.assertIn('MiniMax-M3', ids)
         self.assertIn('MiniMax-M3.1-Flash', ids)
+        # 3.1.26 客户端新增 M4（上下文可选 1M、输出 128K、档位同 M3.1-Flash）。
+        self.assertIn('MiniMax-M4', ids)
         self.assertTrue(all(m['type'] == 'chat' for m in models))
+
+    def test_parse_live_m4_keeps_limits_and_thinking_mode(self) -> None:
+        payload = {'providers': [{
+            'providerId': 'minimax',
+            'config': {'models': {
+                'MiniMax-M4': {
+                    'name': 'M4',
+                    'attachment': True,
+                    'reasoning': True,
+                    'modalities': {'input': ['text', 'image', 'video'],
+                                   'output': ['text']},
+                    'limit': {'context': 400000, 'output': 128000},
+                    'contextWindowOptions': [400000, 1000000],
+                    'thinking': {'effortOptions': ['default', 'low', 'high'],
+                                 'defaultEffort': 'default'},
+                    'thinking_config': {'mode': 'forced_on'},
+                },
+                'MiniMax-M3': {
+                    'name': 'MiniMax-M3',
+                    'limit': {'context': 512000, 'output': 128000},
+                    'thinking_config': {'mode': 'switchable',
+                                        'default_value': 'true'},
+                },
+            }},
+        }]}
+        by_id = {m['id']: m for m in catalog.parse_models(payload)}
+        m4 = by_id['MiniMax-M4']
+        # 上下文按客户端可选项取 1M；输出保留声明的 128K（没有实测更大值）。
+        self.assertEqual(m4['context_length'], 1_000_000)
+        self.assertEqual(m4['max_tokens'], 128_000)
+        self.assertEqual(m4['thinking_mode'], 'forced_on')
+        self.assertEqual(m4['efforts'], ['default', 'low', 'high'])
+        self.assertEqual(m4['default_effort'], 'default')
+        self.assertTrue(m4['reasoning'])
+        self.assertEqual(by_id['MiniMax-M3']['thinking_mode'], 'switchable')
+        self.assertEqual(by_id['MiniMax-M3']['efforts'], [])
 
 
 class MinimaxTranslateTest(unittest.TestCase):
@@ -191,6 +248,56 @@ class MinimaxTranslateTest(unittest.TestCase):
             {'messages': [{'role': 'user', 'content': 'hi'}],
              'max_tokens': 1_000_000}, output_cap=524288)
         self.assertEqual(out['max_tokens'], 524288)
+
+    def test_reasoning_effort_maps_to_output_config(self) -> None:
+        """OpenAI 的 `reasoning_effort` → 上游 `thinking` + `output_config.effort`。"""
+        body = {'messages': [{'role': 'user', 'content': 'hi'}],
+                'reasoning_effort': 'xhigh'}
+        efforts = ['default', 'low', 'medium', 'high', 'xhigh', 'max']
+        out = translate.to_anthropic(body, thinking_mode='forced_on',
+                                     efforts=efforts)
+        self.assertEqual(out['thinking'], {'type': 'adaptive'})
+        self.assertEqual(out['output_config'], {'effort': 'xhigh'})
+        self.assertNotIn('reasoning_effort', out)
+
+    def test_minimal_effort_falls_back_to_low(self) -> None:
+        out = translate.to_anthropic(
+            {'messages': [{'role': 'user', 'content': 'hi'}],
+             'reasoning': {'effort': 'minimal'}},
+            thinking_mode='forced_on', efforts=['low', 'high'])
+        self.assertEqual(out['output_config'], {'effort': 'low'})
+
+    def test_none_effort_disables_thinking(self) -> None:
+        out = translate.to_anthropic(
+            {'messages': [{'role': 'user', 'content': 'hi'}],
+             'reasoning_effort': 'none'},
+            thinking_mode='switchable', efforts=[])
+        self.assertEqual(out['thinking'], {'type': 'disabled'})
+        self.assertNotIn('output_config', out)
+
+    def test_unsupported_effort_is_not_forwarded(self) -> None:
+        out = translate.to_anthropic(
+            {'messages': [{'role': 'user', 'content': 'hi'}],
+             'reasoning_effort': 'max'},
+            thinking_mode='forced_on', efforts=['low', 'high'])
+        self.assertNotIn('output_config', out)
+        self.assertEqual(out['thinking'], {'type': 'adaptive'})
+
+    def test_switchable_model_ignores_effort_without_options(self) -> None:
+        """M3 只有开关、没有档位：档位不往下发，避免无意义的 output_config。"""
+        out = translate.to_anthropic(
+            {'messages': [{'role': 'user', 'content': 'hi'}],
+             'reasoning_effort': 'high'},
+            thinking_mode='switchable', efforts=[])
+        self.assertEqual(out['thinking'], {'type': 'adaptive'})
+        self.assertNotIn('output_config', out)
+
+    def test_unknown_thinking_mode_keeps_payload_untouched(self) -> None:
+        out = translate.to_anthropic(
+            {'messages': [{'role': 'user', 'content': 'hi'}],
+             'reasoning_effort': 'high'}, thinking_mode='')
+        self.assertNotIn('thinking', out)
+        self.assertNotIn('output_config', out)
 
     def test_anthropic_response_to_openai(self) -> None:
         response = {
@@ -286,10 +393,24 @@ class MinimaxClientSigningTest(unittest.TestCase):
         self.assertIsNone(body)
         self.assertIn('device_platform=web', url)
         self.assertIn('client=desktop', url)
-        self.assertIn('desktop_version=3.1.19', url)
+        self.assertIn('desktop_version=3.1.26', url)
         self.assertIn('os_name=', url)
         self.assertIn('browser_name=Chrome', url)
         self.assertIn('user_id=u1', url)
+        # 渲染进程的稳定身份：uuid 与 8 位随机 device_id（不再是 '0'）。
+        self.assertIn('uuid=', url)
+        self.assertNotIn('device_id=0', url)
+        match = re.search(r'device_id=(\d+)', url)
+        self.assertIsNotNone(match)
+        self.assertEqual(len(match.group(1)), 8)
+        self.assertIn('browser_language=', url)
+        self.assertIn('screen_width=1920', url)
+        # 渲染进程的 web 口径不带 region（由域名决定）。
+        self.assertNotIn('region=', url)
+        again = client.web_request(
+            client.site('cn'), C.CHECKIN_STATUS_PATH, access='a', user_id='u1',
+            query=dict(C.CHECKIN_QUERY), now_ms=1700000000000)
+        self.assertIn('uuid=', again[0])
 
     def test_plan_quota_fallback_sends_required_query(self) -> None:
         """coding_plan/remains 必须带 business=Agent&device_platform=desktop。"""
@@ -329,6 +450,27 @@ class MinimaxClientSigningTest(unittest.TestCase):
         self.assertEqual(windows[0]['used_percent'], 30)
         self.assertEqual(windows[0]['resets_at'], 1765000000000)
         self.assertTrue(windows[1]['unlimited'])
+
+    def test_parse_plan_from_counts_in_fallback_payload(self) -> None:
+        """`coding_plan/remains` 的计数口径：`usage_count` 是剩余、`remains_time` 是时长。"""
+        windows = client.parse_plan({'model_remains': [{
+            'model_name': 'general',
+            'current_interval_status': 1,
+            'current_interval_total_count': 200,
+            'current_interval_usage_count': 50,     # 剩余 50（不是已用）
+            'remains_time': 3_600_000,
+            'current_weekly_status': 1,
+            'current_weekly_total_count': 1000,
+            'current_weekly_usage_count': 1000,
+        }]})
+        self.assertEqual(len(windows), 2)
+        interval = windows[0]
+        self.assertEqual(interval['used_count'], 150)
+        self.assertEqual(interval['total_count'], 200)
+        self.assertEqual(interval['used_percent'], 75.0)
+        self.assertEqual(interval['remaining_percent'], 25.0)
+        self.assertGreater(interval['resets_at'], time.time() * 1000)
+        self.assertEqual(windows[1]['used_percent'], 0.0)
 
     def test_amount_parsing(self) -> None:
         self.assertEqual(_amount('1,200.5'), 1200.5)
@@ -400,6 +542,19 @@ class MinimaxAdapterTest(unittest.TestCase):
         self.assertIn('minimaxcom/MiniMax-M3', ids)
         self.assertTrue(all(m['platform'] == 'minimax' for m in models))
         self.assertIn('minimaxcn/MiniMax-M3', self.adapter.cached_model_ids())
+
+    def test_list_models_exposes_efforts(self) -> None:
+        """前端 `PlatformModel.efforts` 决定思考档位选择器；缺了等于没档位。"""
+        models = asyncio.run(self.adapter.list_models())
+        flash = next(m for m in models
+                     if m['id'] == 'minimaxcn/MiniMax-M3.1-Flash')
+        self.assertEqual(flash['efforts'],
+                         ['default', 'low', 'medium', 'high', 'xhigh', 'max'])
+        m4 = next(m for m in models if m['id'] == 'minimaxcn/MiniMax-M4')
+        self.assertEqual(m4['context_window'], 1_000_000)
+        self.assertEqual(m4['max_tokens'], 128_000)
+        m3 = next(m for m in models if m['id'] == 'minimaxcn/MiniMax-M3')
+        self.assertEqual(m3['efforts'], [])
 
     def test_list_models_prefers_live_catalog(self) -> None:
         live = [{'id': 'only-live', 'name': 'only', 'context_length': 10,
@@ -575,6 +730,26 @@ class MinimaxAdapterTest(unittest.TestCase):
         self.assertEqual(result.realm, 'cn')
         self.assertEqual(result.payload['choices'][0]['message']['content'], 'ok')
         self.assertEqual(result.usage['completion_tokens'], 2)
+
+    def test_chat_forwards_reasoning_effort(self) -> None:
+        """对话必须把档位翻译成上游的 thinking / output_config。"""
+        self._seed()
+        captured: dict = {}
+
+        async def fake_chat(realm, token, body, **kwargs):
+            captured.update(body)
+            return {'id': 'msg_1', 'content': [{'type': 'text', 'text': 'ok'}],
+                    'stop_reason': 'end_turn',
+                    'usage': {'input_tokens': 1, 'output_tokens': 1}}
+
+        with mock.patch.object(client, 'chat', new=fake_chat):
+            asyncio.run(self.adapter.chat('MiniMax-M4', {
+                'messages': [{'role': 'user', 'content': 'hi'}],
+                'reasoning_effort': 'high',
+            }))
+        self.assertEqual(captured['thinking'], {'type': 'adaptive'})
+        self.assertEqual(captured['output_config'], {'effort': 'high'})
+        self.assertNotIn('reasoning_effort', captured)
 
     def test_chat_retries_once_after_401_with_rotated_token(self) -> None:
         self._seed()

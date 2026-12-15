@@ -41,7 +41,9 @@
 #     POST /matrix/api/v1/commerce/get_membership_info。
 #   · 签到：GET /minimax-cloud/api/v1/signin/status、
 #     POST /minimax-cloud/api/v1/signin/claim，
-#     query device_platform=web、is_desktop=1、desktop_version=0.6.12。
+#     query device_platform=web、is_desktop=1、desktop_version=3.1.26
+#     （渲染进程 web 口径，还带 uuid / 8 位随机 device_id / os_name /
+#      browser_name / screen_*，见 client.web_request）。
 #   · 积分明细：GET /minimax-cloud/api/v1/credit/details
 #     （page_number / page_size / include_expired）。
 #     条目：credit_type（1 / 2 为积分池，其余忽略）、granted_amount /
@@ -51,10 +53,23 @@
 #     「积分有效期」整列静默变空。
 #   · 套餐窗口：GET {platform}/backend/account/token_plan/remains_percent，
 #     回退 GET {platform}/v1/api/openplatform/coding_plan/remains，
-#     需要 X-Group-Id。→ client.plan_quota / parse_plan
-#   · 模型快照：MiniMax-M3.1-Flash-Preview、MiniMax-M3
-#     （1048576 / 524288，text/image/video）、MiniMax-M2.7、
-#     MiniMax-M2.7-highspeed（200000 / 128000，text）。
+#     需要 X-Group-Id。两个接口口径不同：
+#       remains_percent → *_used_percent / *_remaining_percent / end_time；
+#       coding_plan/remains → current_*_usage_count 是**剩余**（不是已用），
+#       重置时间在 remains_time（毫秒时长，不是时间戳）。
+#     → client.plan_quota / parse_plan
+#   · 模型目录档位（3.1.26）：在线快照在模型条目顶层放 `effort_options`
+#     （M4 / M3.1-Flash / DeepSeek-Flash：low/medium/high/xhigh/max/default），
+#     客户端首次启动的 `@mavis/config.MINIMAX_MODELS` 则放在
+#     `thinking.effortOptions`；`thinking_config.mode` 为 `forced_on`
+#     （始终思考）/ `switchable`（M3 只有开关、默认值 true、无档位）。
+#     对话请求把档位翻成 Anthropic 形状：`thinking.type=adaptive|disabled`，
+#     有档位表时再加 `output_config.effort`。→ catalog / translate._apply_thinking
+#   · 模型快照：MiniMax-M3.1-Flash、MiniMax-M4（上下文可选 1M、输出 128K、
+#     text/image/video）、MiniMax-M3（text/image/video）。
+#     目录声明的 512K/128K 是客户端保守值；M3 家族实测上限 1048576 / 524288，
+#     M4 没有实测数据，输出保留 128K、上下文取可选项 1M。
+#     → constants.DEFAULT_MODELS / OUTPUT_CAPS / CONTEXT_CAPS
 #   · 国际站跨站 307：agent.minimax.io 在 Akamai 后面，中国大陆出口的请求会被
 #     307 到 agent.minimaxi.com（X-From: ak），国内站拒绝国际站 token。
 #     httpx 默认不跟重定向，表现为 HTTP 307 / 400；跟了会把国内站的

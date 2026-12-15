@@ -782,6 +782,8 @@ class MinimaxAdapter(PlatformAdapter):
             'context_window': int(_num(raw.get('context_length')) or 0),
             'max_tokens': int(_num(raw.get('max_tokens')) or 0),
             'supports_reasoning': bool(raw.get('reasoning')),
+            'efforts': [str(x) for x in (raw.get('efforts') or [])
+                        if str(x or '').strip()],
             'modalities': {'input': [str(x) for x in modalities]},
             'model_name': model_id,
             'tool_call': bool(raw.get('tool_call', True)),
@@ -812,6 +814,21 @@ class MinimaxAdapter(PlatformAdapter):
                 value = _num(item.get('max_tokens'))
                 return int(value) if value and value > 0 else 0
         return 0
+
+    def _model_info(self, model: str) -> dict:
+        """模型目录条目（在线缓存的优先，离线快照兜底）。
+
+        `_chat_once` 用它取 `thinking_mode` / `efforts`：对话可能发生在
+        目录刷新之前，不能只依赖 `_model_meta`。
+        """
+        target = str(model or '').strip().lower()
+        entry = self._model_meta.get(target)
+        if isinstance(entry, dict) and entry:
+            return entry
+        for item in catalog.default_models():
+            if str(item.get('id') or '').strip().lower() == target:
+                return item
+        return {}
 
     # ── 账号调度参数 ──────────────────────────────────────
     def set_account_options(self, account_id: str, *, weight=None) -> dict:
@@ -1044,7 +1061,12 @@ class MinimaxAdapter(PlatformAdapter):
         uid = str(account.get('uid') or '')
         token = await self._token_for(account, proxy=proxy, force=force_token)
         cap = self._output_cap(model)
-        payload = translate.to_anthropic(body, output_cap=cap)
+        info = self._model_info(model)
+        payload = translate.to_anthropic(
+            body, output_cap=cap,
+            thinking_mode=str(info.get('thinking_mode') or ''),
+            efforts=[str(x) for x in (info.get('efforts') or [])
+                     if str(x or '').strip()])
         payload['model'] = self.upstream_model(model)
         # 会话 id 用亲和键的稳定派生值：既是同一段对话的粘性标识，又不会把
         # 原始 prompt 哈希 / 用户输入直接塞进上游请求头。
