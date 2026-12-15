@@ -375,6 +375,40 @@ class DumateGatewayDumpTest(unittest.TestCase):
         self.assertEqual(payload, {'status': 502, 'body': 'upstream exploded'})
 
 
+class DumateRetryAfterTest(unittest.TestCase):
+    """429 的等待时间：标准头优先，其次网关 guard 的毫秒提示。"""
+
+    @staticmethod
+    def _error(headers: dict | None = None, payload: object = None):
+        body = json.dumps(payload) if payload is not None else '{}'
+        response = httpx.Response(429, headers=headers or {}, content=body)
+        return client._chat_error(response, body)
+
+    def test_reads_standard_retry_after_seconds(self) -> None:
+        error = self._error({'Retry-After': '233'})
+        self.assertEqual(error.status, 429)
+        self.assertEqual(error.retry_after, 233)
+
+    def test_reads_guard_retry_after_milliseconds(self) -> None:
+        error = self._error({'guard-retry-after-ms': '3600000'},
+                            {'error': {'code': 'user_rate_limit_exceeded'}})
+        self.assertEqual(error.retry_after, 3600,
+                         '1 小时的模型级限流不能按「无等待时间」丢掉')
+
+    def test_reads_retry_after_ms_from_body(self) -> None:
+        error = self._error(payload={'error': {'retry_after_ms': 300000}})
+        self.assertEqual(error.retry_after, 300)
+
+    def test_standard_header_wins_over_guard_hint(self) -> None:
+        error = self._error({'Retry-After': '60',
+                             'guard-retry-after-ms': '3600000'})
+        self.assertEqual(error.retry_after, 60)
+
+    def test_other_429_without_hint_keeps_none(self) -> None:
+        error = self._error(payload={'error': {'code': 'rate_limited'}})
+        self.assertIsNone(error.retry_after)
+
+
 class DumateDesktopTest(unittest.TestCase):
     """本机客户端导入：解密、Cookie 选择与凭据落盘，全部离线。"""
 
@@ -754,6 +788,42 @@ class DumateAdapterTest(unittest.TestCase):
 
         self.assertEqual(caught.exception.status, 429)
         self.assertEqual(caught.exception.retry_after, 3)
+
+    def test_guarded_model_is_sent_as_same_backend_alias(self) -> None:
+        """`deepseek-v41-flash` 有独立小时级额度，出网换成同后端的 model-text。"""
+        self.assertEqual(self.adapter.upstream_model('deepseek-v41-flash'),
+                         'model-text')
+        self.assertEqual(self.adapter.upstream_model(' DeepSeek-V41-Flash '),
+                         'model-text')
+        self.assertEqual(self.adapter.upstream_model('glm-53'), 'glm-53')
+        body = self.adapter.chat_body('deepseek-v41-flash',
+                                      {'messages': [{'role': 'user',
+                                                     'content': 'hi'}]})
+        self.assertEqual(body['model'], 'model-text')
+
+    def test_chat_keeps_outward_model_when_sending_alias(self) -> None:
+        """别名只改上游 model；对外与记账仍是 `dumate/deepseek-v41-flash`。"""
+        self._seed()
+        sent: dict = {}
+
+        async def fake_token(*_args, **_kwargs):
+            return {'token': 't', 'expired_at': '2099-01-01T00:00:00Z'}
+
+        async def fake_chat(_token, body, **kwargs):
+            sent.update(body)
+            return {'choices': [{'message': {'content': 'ok'}}],
+                    'usage': {'prompt_tokens': 1, 'completion_tokens': 1}}
+
+        with mock.patch.object(client, 'fetch_token', new=fake_token), \
+                mock.patch.object(client, 'chat', new=fake_chat):
+            result = asyncio.run(self.adapter.chat(
+                'deepseek-v41-flash',
+                {'messages': [{'role': 'user', 'content': 'hi'}]}))
+
+        self.assertEqual(sent['model'], 'model-text')
+        self.assertEqual(result.model, 'dumate/deepseek-v41-flash')
+        self.assertEqual(result.payload['model'], 'dumate/deepseek-v41-flash',
+                         '响应里的 model 回填成对外名字')
 
     # ── token / 对话 ──────────────────────────────────────
     def test_token_is_cached_until_skew(self) -> None:

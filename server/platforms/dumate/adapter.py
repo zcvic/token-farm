@@ -1626,6 +1626,16 @@ class DumateAdapter(PlatformAdapter):
         return {self.public_model_id(str(m.get('id') or ''), 'cn')
                 for m in models if m.get('id')}
 
+    def upstream_model(self, model: str) -> str:
+        """出网模型名归一：被上游小时级限流的名字换到同后端别名。
+
+        只改**发往上游**的 `model`（`PlatformAdapter.chat_body` 是唯一写它
+        的地方）；对外的 `dumate/<名字>`、密钥白名单与记账名保持原样。
+        证据与别名表见 `constants.MODEL_ALIASES`。
+        """
+        name = str(model or '').strip()
+        return C.MODEL_ALIASES.get(name.lower(), name)
+
     def _output_cap(self, model: str) -> int:
         target = str(model or '').strip()
         if target in C.OUTPUT_CAPS:
@@ -1945,6 +1955,9 @@ class DumateAdapter(PlatformAdapter):
                 timeout=runtime['request_timeout'],
                 account_id=account_id, device_id=device_id,
                 session_id=session_id, title=title)
+            # 出网可能走了同后端别名（`constants.MODEL_ALIASES`），响应里的
+            # `model` 要回填成调用方请求的名字，客户端才看不出路由变化。
+            data['model'] = wrapper_model
             usage = data.get('usage') if isinstance(data.get('usage'), dict) else {}
             return PlatformChat(payload=data, usage=usage, model=wrapper_model,
                                 account_hint=uid, realm='cn')

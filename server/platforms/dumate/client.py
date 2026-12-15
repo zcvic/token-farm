@@ -948,6 +948,48 @@ async def redeem_invitation_code(cookie: str, code: str, *,
 
 
 # ── 对话 ────────────────────────────────────────────────────
+def _retry_after_seconds(response: httpx.Response,
+                         payload: object) -> int | None:
+    """429 的等待秒数：标准 `Retry-After` 优先，其次网关 guard 的毫秒提示。
+
+    DuMate 的模型级限流不回 `Retry-After`，只回 `guard-retry-after-ms`
+    （响应头）或 `retry_after_ms`（错误体）；不读它们，调用方会把一小时的
+    窗口当成「没有等待时间」立刻重试。响应头与错误体都是毫秒，换算成秒
+    交给上层（`PlatformError.retry_after` / OpenAI 错误体）。
+    """
+
+    def seconds(value: object, *, millis: bool) -> int | None:
+        try:
+            number = float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return None
+        if millis:
+            number /= 1000.0
+        if number <= 0:
+            return None
+        return max(1, int(round(number)))
+
+    raw = response.headers.get('retry-after')
+    value = seconds(raw, millis=False)
+    if value is not None:
+        return value
+    value = seconds(response.headers.get('guard-retry-after-ms'), millis=True)
+    if value is not None:
+        return value
+    if isinstance(payload, dict):
+        holders = (payload, payload.get('error'))
+        for holder in holders:
+            if not isinstance(holder, dict):
+                continue
+            value = seconds(holder.get('retry_after_ms'), millis=True)
+            if value is not None:
+                return value
+            value = seconds(holder.get('retry_after'), millis=False)
+            if value is not None:
+                return value
+    return None
+
+
 def _chat_error(response: httpx.Response, text: str) -> PlatformError:
     """把网关错误映射成带「该不该换号」语义的状态码。
 
@@ -968,11 +1010,7 @@ def _chat_error(response: httpx.Response, text: str) -> PlatformError:
         return PlatformError(message, status=402, code='quota_exceeded',
                              payload=payload)
     if status == 429:
-        retry = response.headers.get('retry-after')
-        try:
-            retry_after = int(float(retry)) if retry else None
-        except (TypeError, ValueError):
-            retry_after = None
+        retry_after = _retry_after_seconds(response, payload)
         return PlatformError(message, status=429, code='rate_limited',
                              retry_after=retry_after, payload=payload)
     if status >= 500:

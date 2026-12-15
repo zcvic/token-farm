@@ -209,6 +209,25 @@ OUTPUT_CAPS = {
     'glm-5': 131072,
 }
 
+# 出网模型名别名（对外名字不变，只改发往上游的 `model`）。
+#
+# 2026-12-15 真机实测（个人账号，`guard-retry-after-ms` / `retry_after_ms`）：
+#   · `deepseek-v41-flash` 有独立的小时级额度：同一账号连续两次请求，第一发
+#     200、第二发立刻 429 `user_rate_limit_exceeded. 用户级限流`，响应只给
+#     `guard-retry-after-ms≈3600000`（没有标准 `Retry-After`）；空闲一段时间
+#     后再发又能 200，随后立刻再发仍是 429 —— 是「窗口内只放行很少次数」，
+#     不是请求形态导致的匿名限流；
+#   · `model-text` / `dm-auto-model/text.L0` 与它**同一后端**
+#     （`X-Dumate-Gw-Realmodel: deepseek-v4.1-flash-low-latency-1017`），
+#     上下文 / 图像 / 工具 / 思考档位与价格一致（dumate2api 的 `BACKEND_OF`
+#     也把这三个名字合并成一行），但没有这个小时级限制；
+#   · 官方桌面端自己的对话用的就是 `model-text` / `dm-auto-model/text.L0`
+#     （`Gateway.log` 的 `To remote-llm`），从不发 `deepseek-v41-flash`。
+#
+# 所以出网时把被限流的名字换成同后端别名，对外仍暴露 `dumate/deepseek-v41-flash`
+# （客户端配置、密钥白名单和记账名都不变）。
+MODEL_ALIASES = {'deepseek-v41-flash': 'model-text'}
+
 _CATALOG_FILE = Path(__file__).with_name('catalog.json')
 
 

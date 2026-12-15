@@ -263,6 +263,20 @@ token 锁，同一把锁不可重入会死锁。所有写接口由路由记审�
   拒。因此对话请求在拿到并发名额之后还要按 `request_interval`（默认 500ms，
   0 = 关掉）排队，见 `platforms/pacing.py`。调大它能进一步压 429，代价是单号
   吞吐下降。
+- **模型级小时额度**：`deepseek-v41-flash` 除用户级滑动窗口外，还另有一层很小
+  的独立额度（2026-12-15 实测）：同一账号先成功后立刻再发就会 429
+  `user_rate_limit_exceeded. 用户级限流`，响应只给 `guard-retry-after-ms`
+  ≈ 3600000（没有标准 `Retry-After`）；空闲几分钟后再发又能成功一次。它和
+  `model-text` / `dm-auto-model/text.L0` 是同一后端
+  （`X-Dumate-Gw-Realmodel: deepseek-v4.1-flash-low-latency-1017`，价格与能力
+  一致），官方桌面端自己对话也只发这两个名字，所以出网时按
+  `constants.MODEL_ALIASES` 换成 `model-text`；对外的
+  `dumate/deepseek-v41-flash` 与记账名不变。其它模型的 429 仍按上面的请求
+  节奏处理。
+- **429 的等待时间**：除标准 `Retry-After` 外，还读取网关的
+  `guard-retry-after-ms`（响应头）和 `retry_after_ms`（错误体），把毫秒换算成
+  秒交给客户端；模型级限流只回这两个字段，不读就会把一小时的窗口当作「立刻可
+  重试」。
 - 思考档位只对同一后端的白名单模型生效，见 `server/platforms/dumate/reasoning.py`。
 
 ### 5.1 与官方客户端对照（抓包 / 落盘）
