@@ -94,6 +94,19 @@ class GatewayScalingTest(_DbCase):
         # 30 + 5 = 35：同一把密钥跨平台调用时仍然是一个统一口径。
         self.assertAlmostEqual(self._fresh(key)['used_credit'], 35.0, places=6)
 
+    def test_modelscope_credits_can_be_scaled(self) -> None:
+        """魔搭的扣费是魔粒 / 次，走同一条记账路径，倍率必须生效。
+
+        ModelScope 是后补进能力表的平台：这条断言防止它再次落回 `_GENERIC`
+        —— 那样「积分换算」不会出现，倍率永远读成默认 1。
+        """
+        runtime_settings.save('modelscope', {'credit_scale': 2})
+        key = self._key()
+        self._record(key, 'modelscopecn/Qwen/Qwen3.5-27B', 10.0)
+        log = db.query_one('SELECT credit, platform FROM request_logs')
+        self.assertAlmostEqual(float(log['credit']), 20.0, places=6)
+        self.assertEqual(log['platform'], 'modelscope')
+
     def test_missing_credit_stays_none(self) -> None:
         runtime_settings.save('trae', {'credit_scale': 100})
         key = self._key()

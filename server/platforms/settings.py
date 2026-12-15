@@ -328,6 +328,10 @@ _COZE = _NATIVE_POOL
 # 所以去掉 `credits_*`：放出来就是「保存成功但行为不变」的假开关。刷新用
 # `request_timeout`，登录取回环回调，不需要 `credits_timeout`。
 _DEVECO = _NATIVE_POOL - {'credits_ttl', 'credits_timeout'}
+# 魔搭 ModelScope 是原生选号 / 按区域的在线目录 / 签到 / 魔粒余额，与 Loomy
+# 同一组策略；没有「保底积分」选号实现，也没有桌面端回写。适配器会把快照里
+# 已知的单次魔粒价写进 `usage.credit`（网关据此记账），所以积分倍率必须能设。
+_MODELSCOPE = _NATIVE_POOL
 # 组合是虚拟平台，没有自己的账号 / 目录，但**会话粘性**直接决定它会不会把
 # 同一段对话拆到多个成员平台（缓存作废，上下文被反复重读）。它与 Trae /
 # Loomy 用同一组开关，运维可以关掉或调整时长，而不必改代码 / 重启。
@@ -355,6 +359,7 @@ _BY_PLATFORM: dict[str, frozenset[str]] = {
     'meoo': _MEOO,
     'coze': _COZE,
     'deveco': _DEVECO,
+    'modelscope': _MODELSCOPE,
     'combo': _COMBO,
 }
 

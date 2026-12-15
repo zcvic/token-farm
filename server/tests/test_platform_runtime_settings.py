@@ -182,6 +182,18 @@ class DefaultsTest(_DbCase):
         self.assertFalse(autoclaw['credit_meter'])
         self.assertFalse(autoclaw['desktop_sync'])
         self.assertFalse(autoclaw['usage_ledger'])
+        # 魔搭 ModelScope 也是 `_NATIVE_POOL`：按区域的在线目录 / 签到 / 魔粒
+        # 余额。它把单次魔粒价写进 `usage.credit`，漏掉能力表会让「积分换算」
+        # 整块不出现，倍率也就永远停在默认 1。
+        modelscope = runtime_settings.capabilities('modelscope')
+        self.assertTrue(modelscope['max_accounts_try'])
+        self.assertTrue(modelscope['session_affinity'])
+        self.assertTrue(modelscope['catalog_timeout'])
+        self.assertTrue(modelscope['credits_ttl'])
+        self.assertTrue(modelscope['credits_timeout'])
+        self.assertTrue(modelscope['credit_scale'])
+        self.assertFalse(modelscope['min_credits'])
+        self.assertFalse(modelscope['desktop_sync'])
         # Qoder 的目录 / 冷却 / 换号都在内置网关里，适配器只做透传。
         self.assertFalse(qoder['catalog_ttl'])
         self.assertFalse(qoder['cooldown_429'])
@@ -778,7 +790,8 @@ class CreditScaleTest(_DbCase):
         self.assertIsNone(runtime_settings.scale_credit('trae', None))
 
     def test_capabilities_only_for_real_platforms(self) -> None:
-        for name in ('trae', 'qoder', 'loomy', 'dumate', 'lingxi', 'accio'):
+        for name in ('trae', 'qoder', 'loomy', 'dumate', 'lingxi', 'accio',
+                     'modelscope'):
             self.assertTrue(runtime_settings.capabilities(name)['credit_scale'],
                             name)
         # WorkBuddy 走默认上游口径；组合是虚拟平台，请求最终落到成员平台。
