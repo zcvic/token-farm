@@ -186,6 +186,61 @@ class CozeProtocolTest(unittest.TestCase):
         self.assertEqual(reply['content'], 'HTTP 404 表示找不到资源')
 
 
+class CozeCreditBalanceTest(unittest.TestCase):
+    """`credit/balance` 的解析口径（纯函数，离线）。"""
+
+    def test_parse_normalized_and_expiries(self) -> None:
+        data = {
+            'total_remain_normalized': '125.5',
+            'total_balance_normalized': '200',
+            'items': [
+                {'source': 21, 'remaining_normalized': '100',
+                 'total_normalized': '150', 'expired_at': 2000,
+                 'title': '订阅积分包'},
+                {'source': 24, 'remaining_normalized': '25.5',
+                 'total_normalized': '50', 'expired_at': 1000},
+                # 只有旧字段时按 remaining / total 回退。
+                {'source': 22, 'remaining': '5', 'total': '5',
+                 'expired_at': 1000},
+                # 已过期 / 无余额的包不进 expires。
+                {'source': 21, 'remaining_normalized': '9',
+                 'expired_at': 100},
+                {'source': 24, 'remaining_normalized': '0',
+                 'expired_at': 3000},
+            ],
+        }
+        out = client.parse_credit_balance(data, now=500)
+        self.assertEqual(out['remaining'], 125.5)
+        self.assertEqual(out['total'], 200.0)
+        self.assertEqual(out['used'], 74.5)
+        self.assertEqual(out['status'], 'normal')
+        self.assertEqual([e['expire_at'] for e in out['expires']],
+                         [1000, 1000, 2000])
+        self.assertEqual(out['expires'][0]['label'], '活动积分')
+        self.assertEqual(out['expires'][1]['label'], '购买积分')
+        self.assertEqual(out['expires'][2]['label'], '订阅积分包')
+
+    def test_parse_falls_back_to_items(self) -> None:
+        # 顶层字段缺失（旧账号）时，按 items 汇总，单位混用也能算。
+        data = {'items': [
+            {'source': 21, 'remaining': '7', 'total': '10'},
+            {'source': 22, 'remaining': 3, 'total': '5'},
+        ]}
+        out = client.parse_credit_balance(data, now=0)
+        self.assertEqual(out['remaining'], 10.0)
+        self.assertEqual(out['total'], 15.0)
+        self.assertEqual(out['used'], 5.0)
+        self.assertEqual(out['expires'], [])
+
+    def test_parse_exhausted(self) -> None:
+        out = client.parse_credit_balance(
+            {'total_remain_normalized': '0',
+             'total_balance_normalized': '50'}, now=0)
+        self.assertEqual(out['remaining'], 0.0)
+        self.assertEqual(out['used'], 50.0)
+        self.assertEqual(out['status'], 'exhausted')
+
+
 class _FakeResponse:
     def __init__(self, payload: dict, status: int = 200) -> None:
         self._payload = payload
@@ -233,15 +288,50 @@ class CozeClientAsyncTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data['choices'][0]['message']['content'],
                          'HTTP 404 表示找不到资源')
 
-    async def test_fetch_usage(self) -> None:
-        async def fake_get(path, cookie, *, proxy, timeout, what='Coze'):
-            self.assertEqual(path, C.QUOTA_PATH)
-            return {'code': 0, 'data': {'total': 3, 'used': 2,
-                                        'remaining': 1, 'status': 'normal'}}
+    async def test_fetch_usage_reads_credit_balance(self) -> None:
+        # 积分来自 marketplace 的交易接口，不是 agent/quota；个人号 account_type=2。
+        calls: list[tuple[str, dict | None]] = []
+
+        async def fake_get(path, cookie, *, proxy, timeout, params=None,
+                           what='Coze'):
+            calls.append((path, params))
+            return {'code': 0, 'data': {
+                'total_remain_normalized': '18.5',
+                'total_balance_normalized': '20',
+                'items': [],
+            }}
 
         with mock.patch.object(client, '_get', side_effect=fake_get):
-            quota = await client.fetch_usage({'cookie': _COOKIE}, proxy='')
-        self.assertEqual(quota['remaining'], 1)
+            quota = await client.fetch_usage(
+                {'cookie': _COOKIE, 'userId': 'u-1'}, proxy='')
+        self.assertEqual(quota['remaining'], 18.5)
+        self.assertEqual(quota['total'], 20.0)
+        self.assertEqual(quota['used'], 1.5)
+        self.assertEqual(quota['account_id'], 'u-1')
+        self.assertEqual(calls, [(C.CREDIT_BALANCE_PATH, {
+            'account_type': C.ACCOUNT_TYPE_PERSONAL,
+            'coze_account_id': 'u-1',
+        })])
+
+    async def test_fetch_credit_balance_resolves_user_id(self) -> None:
+        # auth 上没有 userId 时，先用 /passport/account/info/v2 的 user_id_str。
+        async def fake_login(auth, *, proxy=None, timeout=30.0):
+            return {'user_id': 'resolved-1'}
+
+        seen: dict = {}
+
+        async def fake_get(path, cookie, *, proxy, timeout, params=None,
+                           what='Coze'):
+            seen.update(params or {})
+            return {'code': 0, 'data': {'total_remain_normalized': '0'}}
+
+        with mock.patch.object(client, 'probe_login', side_effect=fake_login), \
+             mock.patch.object(client, '_get', side_effect=fake_get):
+            out = await client.fetch_credit_balance(
+                {'cookie': _COOKIE}, proxy='')
+        self.assertEqual(seen['coze_account_id'], 'resolved-1')
+        self.assertEqual(out['account_id'], 'resolved-1')
+        self.assertEqual(out['remaining'], 0.0)
 
     async def test_business_code_error(self) -> None:
         # 设备不在线（1007005）要映射成 401 → 适配器换号，而不是当成 400。
@@ -304,6 +394,40 @@ class CozeAdapterTest(unittest.TestCase):
         # 同一 Cookie 重复导入命中同一 uid。
         again = coze_singleton.import_account({'cookie': _COOKIE})
         self.assertEqual(again['uid'], pub['uid'])
+
+    def test_credits_reads_credit_balance(self) -> None:
+        adapter = CozeAdapter()
+        uid = adapter.import_account({'cookie': _COOKIE})['uid']
+        fake = {
+            'account_id': 'real-user-1', 'total': 20.0, 'remaining': 18.0,
+            'used': 2.0, 'status': 'normal',
+            'expires': [{'amount': 18.0, 'expire_at': 4102444800,
+                         'label': '订阅积分'}],
+        }
+        calls: list[dict] = []
+
+        async def fake_balance(auth, **kwargs):
+            calls.append({'auth': auth, **kwargs})
+            return fake
+
+        with mock.patch.object(client, 'fetch_credit_balance',
+                               side_effect=fake_balance):
+            out = asyncio.run(adapter.credits(uid))
+        self.assertEqual(out['credits'], 18)
+        self.assertEqual(out['remain'], 18.0)
+        self.assertEqual(out['limit'], 20.0)
+        self.assertEqual(out['used'], 2.0)
+        self.assertEqual(out['source'], 'coze/credit_balance')
+        self.assertEqual(out['next_expire_at'], 4102444800)
+        self.assertEqual(calls[0]['account_type'], C.ACCOUNT_TYPE_PERSONAL)
+        # 查到的真实 user_id 会登记到账号上，供后续请求复用。
+        self.assertEqual(store.read_account(uid)['userId'], 'real-user-1')
+        # 第二次命中缓存，不再打上游。
+        with mock.patch.object(client, 'fetch_credit_balance',
+                               side_effect=fake_balance):
+            again = asyncio.run(adapter.credits(uid))
+        self.assertEqual(again['credits'], 18)
+        self.assertEqual(len(calls), 1)
 
 
 if __name__ == '__main__':

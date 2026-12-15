@@ -13,8 +13,10 @@
     `message_id` → 轮询 `message/list` 取 reply，正文是二次 JSON 字符串；
   · `message/chat` **不能**带 `device_info`（本地设备不在线会报 1007005，
     `{"deviceType":"cloud"}` 报 1000001），也不依赖在线设备；
-  · 额度是 `GET /api/coze_claw/agent/quota`（`total/used/remaining/status`），
-    POST 会 404；无签到端点，token/beat 只是保活不是签到。
+  · 额度和积分是两个概念：`GET /api/coze_claw/agent/quota` 只是「Agent 额度」
+    （能跑几个 Agent）；桌面端卡片上的「剩余积分」来自
+    `GET /api/marketplace/trade/credit/balance`（`total_remain*` / `items[]`），
+    两者不能混用。无签到端点，token/beat 只是保活不是签到。
 """
 from __future__ import annotations
 
@@ -33,8 +35,18 @@ CHAT_PATH = '/api/coze_claw/message/chat'
 MESSAGE_LIST_PATH = '/api/coze_claw/message/list'
 QUOTA_PATH = '/api/coze_claw/agent/quota'
 DEVICE_QUOTA_PATH = '/api/coze_claw/device/agent_computer/quota'
+# 真正的「剩余积分」：网页 / 桌面端积分卡片走的是 marketplace 交易接口，
+# 不是上面的 agent quota（那个是「Agent 额度」）。
+CREDIT_BALANCE_PATH = '/api/marketplace/trade/credit/balance'
 ACCOUNT_INFO_PATH = '/passport/account/info/v2/'
 TOKEN_BEAT_PATH = '/passport/token/beat/v2/'
+
+# ── 积分账号类型 ────────────────────────────────────────────
+# 桌面端 `AccountType` 枚举：Unknown=0 / Organization=1 / Personal=2。
+# `credit/balance` 的 `account_type` 参数用它；个人号固定 PERSONAL。
+ACCOUNT_TYPE_UNKNOWN = 0
+ACCOUNT_TYPE_ORGANIZATION = 1
+ACCOUNT_TYPE_PERSONAL = 2
 
 # ── 默认 claw（agent）与会话 ────────────────────────────────
 # 桌面端左侧「Coze Claw」主 agent；账号没有显式给 claw_id 时从

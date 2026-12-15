@@ -37,9 +37,9 @@ from .. import openai_gateway as gw
 from ..base import PlatformError
 from . import catalog, constants as C
 
-__all__ = ['chat', 'fetch_models', 'fetch_usage', 'fetch_identity',
-           'fetch_agents', 'probe_login', 'flatten', 'to_completion',
-           'to_chunks']
+__all__ = ['chat', 'fetch_models', 'fetch_usage', 'fetch_credit_balance',
+           'parse_credit_balance', 'fetch_identity', 'fetch_agents',
+           'probe_login', 'flatten', 'to_completion', 'to_chunks']
 
 
 # ── 凭据 / 请求 ──────────────────────────────────────────────
@@ -98,13 +98,15 @@ async def _post(path: str, body: dict | None, cookie: str, *,
 
 
 async def _get(path: str, cookie: str, *, proxy: str | None,
-               timeout: float, what: str = 'Coze') -> dict:
+               timeout: float, params: dict | None = None,
+               what: str = 'Coze') -> dict:
     url = C.BASE + path
     try:
         async with config.http_client(
                 httpx.Timeout(timeout, connect=10),
                 proxy=gw.selected_proxy(proxy), lane='coze') as client:
-            response = await client.get(url, headers=_headers(cookie))
+            response = await client.get(url, headers=_headers(cookie),
+                                        params=params)
     except httpx.HTTPError as exc:
         raise gw.network_error(what, exc) from exc
     payload = gw.json_or_none(response)
@@ -162,17 +164,151 @@ async def fetch_agents(auth: object, *, proxy: str | None = None,
     return [a for a in agents if isinstance(a, dict)]
 
 
-async def fetch_usage(auth: object, *, proxy: str | None = None,
-                      timeout: float = C.CREDITS_TIMEOUT) -> dict:
-    """`GET /api/coze_claw/agent/quota` → `{total, used, remaining, status}`。"""
+# ── 积分余额 ────────────────────────────────────────────────
+# 桌面端 1.1.53 里「Agent 额度」和「积分」是两回事：
+#   · `GET /api/coze_claw/agent/quota` → `{total, used, remaining, status}`，
+#     UI 只在「运行更多 Agent」时显示，量纲是 agent 个数；
+#   · `GET /api/marketplace/trade/credit/balance` → 真正的「剩余积分」，
+#     参数 `account_type`（个人号 2）+ `coze_account_id`，后者就是
+#     `/passport/account/info/v2/` 的 `user_id_str`。
+# 响应顶层 `total_remain_normalized` / `total_balance_normalized` 是改版后的
+# 新积分单位（旧积分 ÷ 25），与桌面端「剩余积分」卡片口径一致；缺失时回退
+# 旧字段 `total_remain` / `total_balance`，再缺失时按 `items[]` 求和。
+_CREDIT_LABELS = {
+    21: '订阅积分', 25: '订阅积分', 28: '订阅积分', 29: '订阅积分',
+    22: '购买积分', 26: '购买积分', 24: '活动积分', 27: '退款积分',
+}
+
+
+def _number(value: object) -> float | None:
+    """宽松转 float；非法 / NaN / inf 一律当缺失。"""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number or number in (float('inf'), float('-inf')):
+        return None
+    return number
+
+
+def _credit_amount(item: dict) -> float | None:
+    """一个积分包当前剩余量：优先新单位 normalized，再回退旧字段。"""
+    value = _number(item.get('remaining_normalized'))
+    if value is None:
+        value = _number(item.get('remaining'))
+    return value
+
+
+def parse_credit_balance(data: object, *,
+                         now: float | None = None) -> dict:
+    """把 `credit/balance` 的 `data` 归一成适配器用的余额快照。
+
+    返回 `total` / `used` / `remaining` / `status` / `items` / `expires`。
+    `expires` 只保留「还有余额且尚未到期」的积分包，与其它平台给界面画
+    倒计时的口径一致；`items` 一并保留，方便排查来源构成。
+    """
+    raw = data if isinstance(data, dict) else {}
+    raw_items = raw.get('items') if isinstance(raw.get('items'), list) else []
+    items: list[dict] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        amount = _credit_amount(item)
+        total = _number(item.get('total_normalized'))
+        if total is None:
+            total = _number(item.get('total'))
+        try:
+            source = int(item.get('source') or 0)
+        except (TypeError, ValueError):
+            source = 0
+        items.append({
+            'source': source,
+            'title': str(item.get('title') or item.get('show_name') or ''),
+            'total': total,
+            'remaining': amount,
+            'started_at': _number(item.get('started_at')),
+            'expired_at': _number(item.get('expired_at')),
+            'status': item.get('status'),
+            'display_status': item.get('display_status'),
+        })
+
+    remaining = _number(raw.get('total_remain_normalized'))
+    if remaining is None:
+        remaining = _number(raw.get('total_remain'))
+    total = _number(raw.get('total_balance_normalized'))
+    if total is None:
+        total = _number(raw.get('total_balance'))
+    if remaining is None:
+        remaining = sum(item['remaining'] or 0.0 for item in items)
+    if total is None:
+        total = sum(item['total'] or 0.0 for item in items)
+    remaining = max(0.0, remaining)
+    total = max(0.0, total)
+
+    moment = time.time() if now is None else now
+    expires: list[dict] = []
+    for item in items:
+        amount = item['remaining'] or 0.0
+        expire_at = item['expired_at']
+        if amount <= 0 or not expire_at or expire_at <= moment:
+            continue
+        label = item['title'] or _CREDIT_LABELS.get(item['source'], '积分')
+        expires.append({'amount': amount, 'expire_at': int(expire_at),
+                        'label': label[:120]})
+    expires.sort(key=lambda entry: entry['expire_at'])
+
+    return {
+        'total': total,
+        'used': max(0.0, total - remaining),
+        'remaining': remaining,
+        'status': 'exhausted' if total > 0 and remaining <= 0 else 'normal',
+        'items': items,
+        'expires': expires,
+    }
+
+
+async def fetch_credit_balance(auth: object, *, coze_account_id: str = '',
+                               account_type: int = C.ACCOUNT_TYPE_PERSONAL,
+                               enterprise_id: str = '',
+                               proxy: str | None = None,
+                               timeout: float = C.CREDITS_TIMEOUT) -> dict:
+    """`GET /api/marketplace/trade/credit/balance` → 真实积分余额。
+
+    `coze_account_id` 缺省时回退 `auth['userId']`，再缺就用
+    `/passport/account/info/v2/` 的 `user_id_str` 现查一次；返回值额外带
+    `account_id`，适配器可顺手把它登记到账号上，避免每次都多一次探活。
+    """
     cookie = _cookie(auth)
     if not cookie:
         raise PlatformError('Coze 账号缺少 Cookie', status=401,
                             code='login_expired')
-    payload = await _get(C.QUOTA_PATH, cookie, proxy=proxy, timeout=timeout)
+    account_id = str(coze_account_id
+                     or (auth or {}).get('userId') or '').strip()
+    if not account_id:
+        info = await probe_login(auth, proxy=proxy, timeout=timeout)
+        account_id = str(info.get('user_id') or '').strip()
+    if not account_id:
+        raise PlatformError('Coze 账号信息里没有用户 ID，无法查询积分',
+                            status=502, code='bad_upstream')
+    params = {
+        'account_type': int(account_type or C.ACCOUNT_TYPE_PERSONAL),
+        'coze_account_id': account_id,
+    }
+    if enterprise_id:
+        params['enterprise_id'] = enterprise_id
+    payload = await _get(C.CREDIT_BALANCE_PATH, cookie, proxy=proxy,
+                         timeout=timeout, params=params,
+                         what='Coze 积分余额')
     data = payload.get('data') if isinstance(payload.get('data'), dict) else {}
-    quota = data.get('quota') if isinstance(data.get('quota'), dict) else data
-    return quota
+    out = parse_credit_balance(data)
+    out['account_id'] = account_id
+    return out
+
+
+async def fetch_usage(auth: object, *, proxy: str | None = None,
+                      timeout: float = C.CREDITS_TIMEOUT) -> dict:
+    """真实积分余额（保留旧函数名兼容适配器调用）。"""
+    return await fetch_credit_balance(auth, proxy=proxy, timeout=timeout)
 
 
 async def fetch_models(auth: object, *, proxy: str | None = None,

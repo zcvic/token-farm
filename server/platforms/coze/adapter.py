@@ -6,8 +6,9 @@
   · 唯一凭据是整段 `.coze.cn` 网页 Cookie，手工粘贴 / 本机桌面端一键导入都支持；
   · 对话是三步轮询链路（选模型 → 发消息 → 轮询 reply），由 `client.chat` 翻译成
     OpenAI Chat Completion；流式由 `to_chunks` 做伪流式（上游没有 SSE 端点）；
-  · 额度是 `GET /api/coze_claw/agent/quota`（剩余次数），无签到端点——
-    `/passport/token/beat/v2/` 只是保活，不能算签到。
+  · 积分是 `GET /api/marketplace/trade/credit/balance`（桌面端卡片上的
+    「剩余积分」）；`GET /api/coze_claw/agent/quota` 只是 Agent 额度，不能用
+    来表示积分。无签到端点——`/passport/token/beat/v2/` 只是保活。
 
 Coze 是单区域平台（`realm_aware=False`），模型名前缀 `coze/`。
 """
@@ -60,6 +61,8 @@ class CozeAdapter(GatewayAdapter):
         return {
             'cookie': str(account.get('cookie') or '').strip(),
             'clawId': str(account.get('clawId') or '').strip(),
+            # 积分接口的 `coze_account_id`：桌面端个人号用 user_id_str。
+            'userId': str(account.get('userId') or '').strip(),
         }
 
     def _credential(self, account: dict) -> str:
@@ -198,27 +201,39 @@ class CozeAdapter(GatewayAdapter):
         cached = self._quota.get(uid)
         if cached and cached[0] > time.time():
             return cached[1]
-        quota = await client.fetch_usage(
-            self._auth(account), proxy=self._proxy_for(account),
-            timeout=runtime_settings.credits_timeout(self.name))
         try:
-            used = float(quota.get('used') or 0)
-            total = float(quota.get('total') or 0)
-            remaining = quota.get('remaining')
-            remain = float(remaining) if remaining is not None else max(0.0, total - used)
+            account_type = int(account.get('accountType')
+                               or C.ACCOUNT_TYPE_PERSONAL)
         except (TypeError, ValueError):
-            used = total = remain = 0.0
+            account_type = C.ACCOUNT_TYPE_PERSONAL
+        usage = await client.fetch_credit_balance(
+            self._auth(account), account_type=account_type,
+            enterprise_id=str(account.get('enterpriseId') or ''),
+            proxy=self._proxy_for(account),
+            timeout=runtime_settings.credits_timeout(self.name))
+        # 首次查询可能借 `/passport/account/info/v2/` 现查 user_id_str；
+        # 顺手记到账号上，后续不必重复探活。
+        coze_uid = str(usage.get('account_id') or '')
+        if coze_uid and coze_uid != str(account.get('userId') or ''):
+            try:
+                store.patch_account(uid, {'userId': coze_uid})
+            except (FileNotFoundError, ValueError, OSError):
+                pass
+        total = float(usage.get('total') or 0)
+        remain = float(usage.get('remaining') or 0)
+        used = float(usage.get('used') or 0)
+        expiries = usage.get('expires') or []
         out = {
             'uid': uid,
             'realm': store.STORE.realm,
-            'credits': int(remain),
+            'credits': int(round(remain)),
             'remain': remain,
             'limit': total if total > 0 else None,
             'used': used,
             'unit': 'credits',
-            'expires': [],
-            'next_expire_at': None,
-            'source': 'coze/agent_quota',
+            'expires': expiries,
+            'next_expire_at': expiries[0]['expire_at'] if expiries else None,
+            'source': 'coze/credit_balance',
         }
         self._quota[uid] = (time.time() + runtime_settings.credits_ttl(self.name), out)
         return out
@@ -236,7 +251,8 @@ class CozeAdapter(GatewayAdapter):
         try:
             snap = await self.credits(account_id)
         except PlatformError as exc:
-            out['errors'].append({'endpoint': 'agent_quota', 'code': exc.code,
+            out['errors'].append({'endpoint': 'credit_balance',
+                                  'code': exc.code,
                                   'message': exc.message})
         else:
             out['session_usage'] = {'available': snap['remain'],
