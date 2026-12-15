@@ -70,6 +70,38 @@ def _gateway_identity(account: dict) -> tuple[str, str]:
     return account_id, device_id
 
 
+def _identity_patch(info: object) -> dict[str, str]:
+    """`client.fetch_user_info` 结果 → 可落盘的网关身份字段。
+
+    `bceAccountId` 是网关的用户维度（官方出网头、Baggage、`user_domain_id`
+    全用这一个值）；`userId` / `passportId` 只做辅助信息，方便排障时对照。
+    只返回拿到的字段，空值不覆盖账号里已有内容。
+    """
+    if not isinstance(info, dict):
+        return {}
+    raw = info.get('raw') if isinstance(info.get('raw'), dict) else {}
+
+    def pick(*keys: str) -> str:
+        for source in (info, raw):
+            for key in keys:
+                value = source.get(key)
+                if value not in (None, ''):
+                    return str(value).strip()
+        return ''
+
+    patch: dict[str, str] = {}
+    bce = pick('bce_account_id', 'bceAccountId', 'bceUserId', 'bce_user_id')
+    if bce:
+        patch['bceAccountId'] = bce
+    user_id = pick('user_id', 'userId')
+    if user_id:
+        patch['userId'] = user_id
+    passport = pick('passport_id', 'passportId', 'passport_id')
+    if passport:
+        patch['passportId'] = passport
+    return patch
+
+
 def _session_id_for(body: dict, affinity: str) -> str:
     """请求 → 网关 `X-Dumate-Session-Id`。
 
@@ -442,8 +474,13 @@ class DumateAdapter(PlatformAdapter):
             'source': _pick(raw, 'source') or str(old.get('source') or 'manual'),
             # 本机客户端导入带出来的身份字段（桌面网关会用到设备号；当前
             # token-farm 仍按网页 Cookie 出网，字段先落盘备查，不参与签名）。
-            'bceAccountId': _pick(raw, 'bceAccountId', 'bceUserId', 'accountId')
+            'bceAccountId': _pick(raw, 'bceAccountId', 'bceUserId',
+                                  'bce_account_id', 'accountId')
             or str(old.get('bceAccountId') or ''),
+            'userId': _pick(raw, 'userId', 'user_id')
+            or str(old.get('userId') or ''),
+            'passportId': _pick(raw, 'passportId', 'passport_id')
+            or str(old.get('passportId') or ''),
             'deviceId': _pick(raw, 'deviceId', 'device_id')
             or str(old.get('deviceId') or ''),
             'desktopPath': _pick(raw, 'desktopPath')
@@ -527,6 +564,10 @@ class DumateAdapter(PlatformAdapter):
         nickname = str(info.get('nickname') or '').strip()
         if nickname:
             patch['nickname'] = nickname
+        # 探活同时把网关身份补进账号文件：早期手工 / 扫码账号没有
+        # `bceAccountId`，出网会发 `X-Dumate-Account-Id: global`，被归到同一个
+        # 匿名用户维度。`_identity_patch` 只返回拿到的字段，不会用空值覆盖。
+        patch.update(_identity_patch(info))
         self._credits.pop(uid, None)
         return store.public_account(store.patch_account(uid, patch))
 
@@ -912,7 +953,7 @@ class DumateAdapter(PlatformAdapter):
             'max_tokens': 128,
         }
         token = await self._token_for(account, proxy=proxy)
-        account_id, device_id = _gateway_identity(account)
+        account_id, device_id = await self._ensure_identity(account, proxy=proxy)
         try:
             await client.chat(token, body, proxy=proxy,
                               timeout=self._session_timeout(),
@@ -1729,6 +1770,40 @@ class DumateAdapter(PlatformAdapter):
             return False
         return True
 
+    async def _ensure_identity(self, account: dict, *,
+                               proxy: str | None) -> tuple[str, str]:
+        """账号 → `(bceAccountId, deviceId)`；缺 `bceAccountId` 时在线补一次。
+
+        手工粘贴 Cookie / 早期扫码导入的账号文件里没有 `bceAccountId`，直接
+        出网会发 `X-Dumate-Account-Id: global`，被网关归进同一个匿名用户维度，
+        `user_rate_limit_exceeded` 自然比官方客户端来得早。官方桌面端的账号
+        id 来自登录态本身（`DUMATE_ACCOUNT_ID` → `cfg._AppCfg`），网页
+        `/api/dumate/user/info` 也回同一个 `bceAccountId`，所以这里拿它补齐并
+        落盘：成功一次之后账号永久带真实身份，不再重复探。
+        """
+        account_id, device_id = _gateway_identity(account)
+        if account_id:
+            return account_id, device_id
+        cookie = str(account.get('cookie') or '').strip()
+        uid = str(account.get('uid') or '').strip()
+        if not cookie or not uid:
+            return account_id, device_id
+        try:
+            info = await client.fetch_user_info(
+                cookie, proxy=proxy, timeout=self._session_timeout())
+        except Exception:  # noqa: BLE001 —— 补身份是尽力而为，失败不阻断对话
+            # 网络错误 / 上游异常 / 形状不符都沿用旧兜底，下次再补。
+            return account_id, device_id
+        patch = _identity_patch(info)
+        if not patch.get('bceAccountId'):
+            return account_id, device_id
+        try:
+            store.patch_account(uid, patch)
+        except (FileNotFoundError, ValueError, OSError):
+            return account_id, device_id
+        account.update(patch)
+        return _gateway_identity(account)
+
     # ── 对话 ──────────────────────────────────────────────
     async def chat(self, model: str, body: dict,
                    ctx: ChatContext | None = None) -> PlatformChat:
@@ -1841,7 +1916,7 @@ class DumateAdapter(PlatformAdapter):
             raise PlatformError('DuMate 账号缺少 Cookie', status=401,
                                 code='login_expired')
         token = await self._token_for(account, proxy=proxy)
-        account_id, device_id = _gateway_identity(account)
+        account_id, device_id = await self._ensure_identity(account, proxy=proxy)
         session_id = _session_id_for(body, session_key)
 
         payload = self.chat_body(model, body)

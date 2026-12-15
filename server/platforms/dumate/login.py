@@ -497,14 +497,16 @@ def _finish(login_id: str, http: httpx.Client, temp_bduss: str) -> None:
     except Exception as exc:  # noqa: BLE001 —— 网络异常按可保存处理
         warning = str(exc)[:200]
 
-    nickname = str(info.get('nickname') or '').strip()
-    if not nickname:
-        try:
-            user = _await_on(session, client.fetch_user_info(cookie),
-                             timeout=C.TOKEN_TIMEOUT + 15)
-            nickname = str(user.get('nickname') or '').strip()
-        except Exception:  # noqa: BLE001 —— 昵称只是展示，拿不到不影响登录
-            nickname = ''
+    # 用户信息不只是昵称：`bceAccountId` 是网关的用户维度（官方出网头与
+    # `extra_parameters.user_domain_id` 都用它）。扫码账号在这里一并取回，
+    # 导入后账号就带真实身份，不会退化成 `X-Dumate-Account-Id: global`。
+    user: dict = {}
+    try:
+        user = _await_on(session, client.fetch_user_info(cookie),
+                         timeout=C.TOKEN_TIMEOUT + 15)
+    except Exception:  # noqa: BLE001 —— 用户信息拿不到不影响登录
+        user = {}
+    nickname = str(info.get('nickname') or user.get('nickname') or '').strip()
 
     adapter = registry.get('dumate')
     if adapter is None:
@@ -518,6 +520,14 @@ def _finish(login_id: str, http: httpx.Client, temp_bduss: str) -> None:
     }
     if nickname:
         payload['nickname'] = nickname
+    identity = {
+        'bceAccountId': str(user.get('bce_account_id')
+                            or user.get('bceAccountId') or '').strip(),
+        'userId': str(user.get('user_id') or user.get('userId') or '').strip(),
+        'passportId': str(user.get('passport_id')
+                          or user.get('passportId') or '').strip(),
+    }
+    payload.update({key: value for key, value in identity.items() if value})
     account = adapter.import_account(payload)
     # 登录即探活成功：记一次刷新时间，避免账号页显示「从未刷新」。
     if not warning:

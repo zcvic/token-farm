@@ -64,6 +64,13 @@ token 约 1 小时，进程内缓存并在提前 5 分钟刷新；解析失败�
 `bceAccountId` / `deviceId` 带进网关身份头（见 §5）：BG-* 这批新模型只认
 `X-Dumate-Prd-Source: personal` + `X-Dumate-Device-Id`，缺了会 400。
 
+`bceAccountId` 不只用于 BG-* 的必备头，它还是网关的**用户维度**。扫码 / 手工
+Cookie 导入时如果账号文件里没有它，适配器会在探活（`refresh_account`）或首次
+对话前用网页 `GET /api/dumate/user/info` 补一次并落盘（`bceAccountId` /
+`userId` / `passportId`），之后出网头、`Baggage` 与 `extra_parameters.user_domain_id`
+都使用真实 id；只有补失败时才退回本地占位 `global`。否则所有没有桌面身份的
+账号会共用同一个匿名限流桶，`user_rate_limit_exceeded` 来得比官方客户端早得多。
+
 ---
 
 ## 3. 积分 / 签到
@@ -217,8 +224,9 @@ token 锁，同一把锁不可重入会死锁。所有写接口由路由记审�
   （两值不等取较大者），再按模型实测上限钳制。
 - 对话请求头对齐桌面客户端：`X-Dumate-Prd-Source: personal` +
   `X-Dumate-Device-Id`（账号里的 `deviceId`；扫码 / 手工账号没有时按 uid 派生
-  稳定的 `1|windows.<sha256>`）+ `X-Dumate-Account-Id`（`bceAccountId`，缺省
-  `global`）。2026-12-10 实测 BG-* 缺设备号或来源头会回 400
+  稳定的 `1|windows.<sha256>`）+ `X-Dumate-Account-Id`（`bceAccountId`；扫码 /
+  手工账号会先从 `/user/info` 补齐并落盘，见 §2，只有补失败时才用 `global`
+  占位）。2026-12-10 实测 BG-* 缺设备号或来源头会回 400
   `required headers invalid: bad request`；旧模型带上无副作用。
 - **按官方出网日志逐项对齐**（`Gateway.log` 的 `To remote-llm` 行；字段集合取自
   2026-12-10 的 1.0.101.613 样本，版本段已跟到安装版 1.0.102.652）：
@@ -230,12 +238,22 @@ token 锁，同一把锁不可重入会死锁。所有写接口由路由记审�
   | `X-Dumate-Session-Title` | 首条用户消息的纯文本（≤60 字），见 `_session_title` |
   | `X-Dumate-Request-Id` | 每次新 UUID（`X-Bce-Request-Id` 同值） |
   | 体 `extra_parameters` | `{"request_source": "qianfan-desk", "user_domain_id": "<bceAccountId>"}` |
+  | 体 `stream_options` | `stream:true` 时补 `include_usage:true`（官方后端同口径） |
 
   `extra_parameters` 是官方客户端固定注入的一块（`dumate-main-server` 的
   `handler.injectExtraParameters`）：缺了它请求照样能跑，但网关认不出「来源是
   官方桌面端、用户是谁」，配额与频控按匿名口径统计，`user_rate_limit_exceeded`
   （用户级限流）会比官方客户端来得早得多。`Baggage` 则是网关的用户 / 会话计数
   键。两者都**只补缺不覆盖**：调用方自己带的键原样保留。
+
+  2026-12-14 用安装版 `dumate-main-server.exe`（1.0.102.652）反汇编复核：
+  `handler.extractAndOverrideLLMRequest` 注入的 `request_source` 固定为
+  `qianfan-desk`，`user_domain_id` 取后端 `DUMATE_ACCOUNT_ID`（即登录态里的
+  `bceAccountId`）；`helpers.AddDumateHeaders` 从登录态设置
+  `X-Dumate-Account-Id` / `X-Appbuilder-Dumate-Account-Id` /
+  `X-Dumate-Prd-Source` / `Authorization` / `X-Dumate-Device-Id`，并把
+  `DumateApp/<版本>` 追加到 `User-Agent`。官方侧没有 `global` 这类占位账号，
+  所以本仓把「补不齐真实 `bceAccountId`」视为身份缺失，而不是换一个假用户。
 - **入站那一段的头**（`X-Requested-With` / `X-Dumate-Client-Type` /
   `dumate-version` / `X-Dumate-Channel`）在出网日志里并没有出现：网关不依赖，
   保留是因为多一个已知头不会更糟，删掉也换不来收益。
@@ -287,7 +305,8 @@ Cookie 归一与脱敏、目录降级、选号、token 缓存与 401 重试、`m
 一键完成的跳过口径 / 限流重试 / 手动原因）、抽奖（请求体双幂等键、每次新
 UUID、空池）、邀请码（拒绝自己的码 / 大小写只 strip）、任务缓存的按路回落、
 本机客户端导入（AES-256-GCM 解密 / 多账号 / 设备号）、网关指纹（UA /
-`Baggage` / 会话标题 / `extra_parameters` 补缺不覆盖）、对话请求间隔
+`Baggage` / 会话标题 / `extra_parameters` 补缺不覆盖 / `stream_options`）、
+身份补齐（缺 `bceAccountId` 时从 `/user/info` 落盘真实 id）、对话请求间隔
 （默认 500ms、0 = 关掉），以及百度扫码登录的事件 / 兑换解析与会话状态机。
 
 `server/tests/test_platform_auto_draw.py` 覆盖每日自动抽奖的调度口径：

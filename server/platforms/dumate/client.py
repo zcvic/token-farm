@@ -274,6 +274,14 @@ def _gateway_body(body: dict, account_id: str) -> dict:
     if account and account != C.ACCOUNT_ID:
         extra.setdefault('user_domain_id', account)
     payload['extra_parameters'] = extra
+    # 官方后端在 `stream:true` 时补 `stream_options.include_usage=true`
+    # （`handler.extractAndOverrideLLMRequest`）：上游才会在最后一个 chunk
+    # 带 `usage`，记账不丢。调用方显式给了值就不覆盖。
+    if payload.get('stream'):
+        options = payload.get('stream_options')
+        merged = dict(options) if isinstance(options, dict) else {}
+        merged.setdefault('include_usage', True)
+        payload['stream_options'] = merged
     return payload
 
 
@@ -490,10 +498,19 @@ async def fetch_user_info(cookie: str, *, proxy: str | None = None,
                               proxy=proxy, timeout=timeout)
     result = pick_result(payload)
     data = result if isinstance(result, dict) else {}
+    # `bceAccountId` 是网关真正认的用户维度：官方桌面端出网时
+    # `X-Dumate-Account-Id` / `X-Appbuilder-Dumate-Account-Id` / `Baggage`
+    # 全用它，后台的 `user_domain_id` 也取自同一个值。网页 `/user/info`
+    # 直接回这个字段（真机实测），导入 / 探活时落盘，避免退化成 `global`。
     return {
         'uid': str(data.get('uid') or data.get('userId') or ''),
         'nickname': str(data.get('nickname') or data.get('displayName')
                         or data.get('name') or ''),
+        'bce_account_id': str(data.get('bceAccountId')
+                              or data.get('bce_account_id') or ''),
+        'user_id': str(data.get('userId') or data.get('user_id') or ''),
+        'passport_id': str(data.get('passportId')
+                           or data.get('passport_id') or ''),
         'raw': data,
     }
 

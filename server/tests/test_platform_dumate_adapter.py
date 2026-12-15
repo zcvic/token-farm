@@ -182,6 +182,31 @@ class DumateWebFallbackTest(unittest.TestCase):
             return asyncio.run(client._web_json(
                 method, path, _COOKIE, body=body))
 
+    def test_user_info_exposes_bce_identity(self) -> None:
+        """`/user/info` 的 `bceAccountId` 要暴露给导入 / 探活层落盘。"""
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            self.assertEqual(request.url.path, C.USER_INFO_PATH)
+            return httpx.Response(200, json={
+                'code': 0,
+                'result': {
+                    'bceAccountId': 'bce-real',
+                    'userId': 'user-real',
+                    'passportId': 'pass-real',
+                    'displayName': '昵称',
+                },
+            })
+
+        def factory(timeout, **kwargs):
+            return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+        with mock.patch.object(config, 'http_client', new=factory):
+            info = asyncio.run(client.fetch_user_info(_COOKIE))
+        self.assertEqual(info['bce_account_id'], 'bce-real')
+        self.assertEqual(info['user_id'], 'user-real')
+        self.assertEqual(info['passport_id'], 'pass-real')
+        self.assertEqual(info['nickname'], '昵称')
+
     def test_bare_forbidden_retries_fallback_host(self) -> None:
         seen: list[httpx.Request] = []
 
@@ -506,6 +531,18 @@ class DumateAdapterTest(unittest.TestCase):
         self.addCleanup(patch.stop)
         self.adapter = DumateAdapter()
 
+        # 账号缺 `bceAccountId` 时，对话 / 任务链路会先用网页 `/user/info`
+        # 补一次身份。离线单测默认让它「拿不到身份」，避免真的访问 dumate.cn；
+        # 需要验证补齐逻辑的用例再局部覆盖这个 mock。
+        async def _no_identity(*_args, **_kwargs):
+            return {'uid': '', 'nickname': '', 'bce_account_id': '',
+                    'user_id': '', 'passport_id': '', 'raw': {}}
+
+        self._user_info_patch = mock.patch.object(
+            client, 'fetch_user_info', new=_no_identity)
+        self._user_info_patch.start()
+        self.addCleanup(self._user_info_patch.stop)
+
     def tearDown(self) -> None:
         if db._conn is not None:
             db._conn.close()
@@ -550,6 +587,67 @@ class DumateAdapterTest(unittest.TestCase):
         self.assertEqual(raw['loginState'], '待验证')
         self.assertEqual(raw['lastRefreshError'], '上游 502')
         self.assertEqual(public['login_state'], '待验证')
+
+    def test_import_persists_gateway_identity_fields(self) -> None:
+        """导入时带 `bceAccountId` / `userId` / `passportId` 就落盘（脱敏不回明文）。"""
+        public = self.adapter.import_account({
+            'cookie': _COOKIE,
+            'bceAccountId': 'bce-1',
+            'userId': 'user-1',
+            'passportId': 'passport-1',
+        })
+        raw = store.read_account(public['uid'])
+        self.assertEqual(raw['bceAccountId'], 'bce-1')
+        self.assertEqual(raw['userId'], 'user-1')
+        self.assertEqual(raw['passportId'], 'passport-1')
+
+    def test_refresh_account_persists_gateway_identity(self) -> None:
+        """`/user/info` 探活要把真实 `bceAccountId` 补进账号文件。"""
+        self._seed(uid='dm_refresh')
+
+        async def fake_token(*_args, **_kwargs):
+            return {'token': 't', 'expired_at': '2099-01-01T00:00:00Z'}
+
+        async def fake_info(*_args, **_kwargs):
+            return {'nickname': '新昵称', 'bce_account_id': 'bce-real',
+                    'user_id': 'user-real', 'passport_id': 'pass-real',
+                    'raw': {}}
+
+        with mock.patch.object(client, 'fetch_token', new=fake_token), \
+                mock.patch.object(client, 'fetch_user_info', new=fake_info):
+            asyncio.run(self.adapter.refresh_account('dm_refresh'))
+
+        raw = store.read_account('dm_refresh')
+        self.assertEqual(raw['bceAccountId'], 'bce-real')
+        self.assertEqual(raw['userId'], 'user-real')
+        self.assertEqual(raw['passportId'], 'pass-real')
+        self.assertEqual(raw['nickname'], '新昵称')
+
+    def test_chat_backfills_missing_gateway_identity(self) -> None:
+        """老账号没有 `bceAccountId`：出网前补一次，避免落到 `global` 匿名桶。"""
+        self._seed(uid='dm_legacy')
+        captured: dict = {}
+
+        async def fake_token(*_args, **_kwargs):
+            return {'token': 't', 'expired_at': '2099-01-01T00:00:00Z'}
+
+        async def fake_info(*_args, **_kwargs):
+            return {'bce_account_id': 'bce-real', 'user_id': 'user-real',
+                    'raw': {'bceAccountId': 'bce-real'}}
+
+        async def fake_chat(_token, _body, **kwargs):
+            captured.update(kwargs)
+            return {'choices': []}
+
+        with mock.patch.object(client, 'fetch_token', new=fake_token), \
+                mock.patch.object(client, 'fetch_user_info', new=fake_info), \
+                mock.patch.object(client, 'chat', new=fake_chat):
+            asyncio.run(self.adapter.chat('model-text', {
+                'messages': [{'role': 'user', 'content': 'hi'}]}))
+
+        self.assertEqual(captured['account_id'], 'bce-real')
+        self.assertEqual(store.read_account('dm_legacy')['bceAccountId'],
+                         'bce-real')
 
     # ── 模型目录 ──────────────────────────────────────────
     def test_list_models_adds_platform_prefix(self) -> None:
@@ -1013,6 +1111,19 @@ class DumateAdapterTest(unittest.TestCase):
         payload = client._gateway_body({}, C.ACCOUNT_ID)
         self.assertEqual(payload['extra_parameters'],
                          {'request_source': C.REQUEST_SOURCE})
+
+        # 官方后端在 `stream:true` 时补 `stream_options.include_usage`；
+        # 非流式不动，调用方显式给的值也不覆盖。
+        streamed = client._gateway_body({'stream': True}, '')
+        self.assertEqual(streamed['stream_options'],
+                         {'include_usage': True})
+        kept = client._gateway_body(
+            {'stream': True, 'stream_options': {'include_usage': False,
+                                                'trace': 't'}}, '')
+        self.assertEqual(kept['stream_options'],
+                         {'include_usage': False, 'trace': 't'})
+        self.assertNotIn('stream_options',
+                         client._gateway_body({'stream': False}, ''))
 
     def test_session_title_uses_first_user_message(self) -> None:
         from server.platforms.dumate.adapter import _session_title
