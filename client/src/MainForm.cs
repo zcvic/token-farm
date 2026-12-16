@@ -27,6 +27,19 @@ namespace TokenFarmLogin
         // 写提示。**不在这里判断哪个平台该填什么**——那是 manifest 的事。
         public readonly List<string> ImportFields = new List<string>();
 
+        // 回调形状（manifest 的 `callback`）。`Mode` 决定端口谁说了算：
+        //   · `server_assigns` —— 服务端给 `callback_url`，客户端照抄端口；
+        //   · `fixed_ports`    —— 端口白名单，客户端逐个占；
+        //   · `client_chooses` —— 客户端自己占端口，把端口号交给服务端。
+        public string CallbackMode = "";
+        public string CallbackPath = "";
+        public string CallbackPathPrefix = "";
+        public string CallbackMethod = "";
+
+        // 「从本机读文件导入」的清单（manifest 的 `local_import`）：客户端只
+        // 负责按路径把文件读成 base64，怎么解由服务端决定。
+        public readonly List<LocalFile> LocalImportFiles = new List<LocalFile>();
+
         public string FlowFor(string realm)
         {
             string flow;
@@ -36,6 +49,24 @@ namespace TokenFarmLogin
             }
             return DefaultFlow;
         }
+
+        /// <summary>这个平台的回调是否由登录器自己占端口。</summary>
+        public bool ClientHostsCallback
+        {
+            get { return CallbackMode == "client_chooses"; }
+        }
+    }
+
+    /// <summary>manifest 里要求客户端读取的一个本机文件。</summary>
+    internal sealed class LocalFile
+    {
+        public string Name = "";
+        public string Path = "";
+        public bool Required;
+        // 可选的环境变量覆盖：用户机器上设了它时改读
+        // `<env 值>[/<Subdir>]/<Name>`。官方 CLI 的 config 目录就靠这个定位。
+        public string Env = "";
+        public string Subdir = "";
     }
 
     internal sealed class MainForm : Form
@@ -56,6 +87,7 @@ namespace TokenFarmLogin
         private Button _startButton;
         private Button _pasteButton;
         private Button _importButton;
+        private Button _localButton;
         private Label _statusLabel;
         private TextBox _logBox;
         private Label _modeLabel;
@@ -105,24 +137,29 @@ namespace TokenFarmLogin
             conn.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             Controls.Add(conn);
 
-            AddLabel(conn, "面板地址", 14, 26);
-            _serverBox = AddBox(conn, 84, 22, 300);
+            // 标签宽度按「用户名」「密码」这类 3 字标题算：WinForms 的 Label
+            // 不会自动让位，宽度不够就直接把后面的输入框盖住（实测 x=316 的
+            // 「用户名」与 x=366 的输入框重叠了 20 px）。
+            AddLabel(conn, "面板地址", 14, 26, 66);
+            _serverBox = AddBox(conn, 84, 24, 288);
             _serverBox.Text = "http://127.0.0.1:7864";
 
-            AddLabel(conn, "本机名称", 396, 26);
-            _nameBox = AddBox(conn, 462, 22, 170);
+            AddLabel(conn, "本机名称", 384, 26, 66);
+            _nameBox = AddBox(conn, 452, 24, 176);
             _nameBox.Text = Environment.MachineName;
 
-            AddLabel(conn, "配对码", 14, 60);
-            _codeBox = AddBox(conn, 84, 56, 140);
-            AddButton(conn, "配对", 232, 55, 70, PairWithCode);
+            AddLabel(conn, "配对码", 14, 60, 66);
+            _codeBox = AddBox(conn, 84, 58, 140);
+            AddButton(conn, "配对", 232, 56, 76, PairWithCode);
 
-            AddLabel(conn, "用户名", 316, 60);
-            _userBox = AddBox(conn, 366, 56, 120);
-            AddLabel(conn, "密码", 494, 60);
-            _passBox = AddBox(conn, 532, 56, 100);
+            AddLabel(conn, "用户名", 320, 60, 50);
+            _userBox = AddBox(conn, 374, 58, 116);
+            AddLabel(conn, "密码", 500, 60, 38);
+            _passBox = AddBox(conn, 542, 58, 96);
             _passBox.UseSystemPasswordChar = true;
-            AddButton(conn, "用密码配对", 638, 55, 70, PairWithPassword);
+            // 「用密码配对」6 个字按 9pt 微软雅黑量出来约 78 px：给 70 会把
+            // 末尾的字切掉（PreferredSize 已实测）。这里给 92 并贴右边界。
+            AddButton(conn, "用密码配对", 644, 56, 92, PairWithPassword);
 
             _connLabel = new Label();
             _connLabel.SetBounds(14, 92, 690, 20);
@@ -149,7 +186,7 @@ namespace TokenFarmLogin
             _list.SelectedIndexChanged += delegate { SelectPlatform(); };
             platform.Controls.Add(_list);
 
-            AddLabel(platform, "区域", 12, 204);
+            AddLabel(platform, "区域", 12, 204, 34);
             _realmBox = new ComboBox();
             _realmBox.DropDownStyle = ComboBoxStyle.DropDownList;
             _realmBox.SetBounds(50, 200, 150, 24);
@@ -165,12 +202,17 @@ namespace TokenFarmLogin
 
             // 按钮排第二行：既要放「粘贴回调」，又要放「导入凭据」——有些平台
             // 两条路都走得通（既能网页登录，也能手工导入 Cookie / Key）。
+            // 「从本机导入」只在 manifest 给了 `local_import` 时出现（DevEco：
+            // 读用户电脑上官方 CLI 加密保存的 jwtToken）。
             _pasteButton = AddButton(platform, "粘贴回调", 12, 232, 100, PasteCallback);
             _pasteButton.Visible = false;
             _importButton = AddButton(platform, "导入凭据", 120, 232, 100, ImportCredential);
             _importButton.Visible = false;
-            AddButton(platform, "刷新", 228, 232, 56, RefreshManifest);
-            _startButton = AddButton(platform, "开始登录", 292, 232, 140, StartLogin);
+            _localButton = AddButton(platform, "从本机导入", 228, 232, 110,
+                                     ImportFromLocal);
+            _localButton.Visible = false;
+            AddButton(platform, "刷新", 346, 232, 56, RefreshManifest);
+            _startButton = AddButton(platform, "开始登录", 410, 232, 140, StartLogin);
             _startButton.Enabled = false;
 
             GroupBox logGroup = new GroupBox();
@@ -201,17 +243,25 @@ namespace TokenFarmLogin
             _pollTimer.Tick += delegate { Poll(); };
         }
 
-        private static void AddLabel(Control parent, string text, int x, int y)
+        /// <summary>
+        /// 加一个标签。宽度必须显式给足：WinForms 的 Label 不会自动让位，
+        /// 宽度不够就直接盖住后面那个输入框（实测「用户名」压了输入框 20 px）。
+        /// 不要提供「默认宽度」的重载——这些标签大多只有 3~4 个字，默认 70
+        /// 反而更容易压到紧邻后面的控件（例如 x=12 的「区域」压住 x=50 的下拉框）。
+        /// </summary>
+        private static void AddLabel(Control parent, string text, int x, int y, int width)
         {
             Label label = new Label();
             label.Text = text;
-            label.SetBounds(x, y, 70, 20);
+            label.SetBounds(x, y, width, 20);
             parent.Controls.Add(label);
         }
 
         private static TextBox AddBox(Control parent, int x, int y, int width)
         {
             TextBox box = new TextBox();
+            // 单行 TextBox 的高度由字体决定（SetBounds 里的高度会被 WinForms
+            // 按字体重算成 23），这里只关心 x / y / width；高度照常见值给 24。
             box.SetBounds(x, y, width, 24);
             parent.Controls.Add(box);
             return box;
@@ -621,6 +671,10 @@ namespace TokenFarmLogin
                         ApiClient.Str(realm, "value"), ApiClient.Str(realm, "label")));
                 }
                 Dictionary<string, object> callback = ApiClient.Dict(item, "callback");
+                info.CallbackMode = ApiClient.Str(callback, "mode");
+                info.CallbackPath = ApiClient.Str(callback, "path");
+                info.CallbackPathPrefix = ApiClient.Str(callback, "path_prefix");
+                info.CallbackMethod = ApiClient.Str(callback, "method");
                 // 只取固定端口（AutoClaw）。动态端口的平台由服务端在 `login/start`
                 // 里回一个完整 `callback_url`，客户端从那里读端口——manifest 里的
                 // `dynamic` 标记客户端用不上，所以不投影。
@@ -630,6 +684,26 @@ namespace TokenFarmLogin
                     if (int.TryParse(Convert.ToString(portRaw), out port) && port > 0)
                     {
                         info.CallbackPorts.Add(port);
+                    }
+                }
+                Dictionary<string, object> local = ApiClient.Dict(item, "local_import");
+                foreach (object fileRaw in ApiClient.Arr(local, "files"))
+                {
+                    Dictionary<string, object> file = fileRaw as Dictionary<string, object>;
+                    if (file == null)
+                    {
+                        continue;
+                    }
+                    LocalFile entry = new LocalFile();
+                    entry.Name = ApiClient.Str(file, "name");
+                    entry.Path = ApiClient.Str(file, "path");
+                    entry.Env = ApiClient.Str(file, "env");
+                    entry.Subdir = ApiClient.Str(file, "subdir");
+                    entry.Required = ApiClient.Bool(file, "required");
+                    if (entry.Name.Length > 0
+                        && (entry.Path.Length > 0 || entry.Env.Length > 0))
+                    {
+                        info.LocalImportFiles.Add(entry);
                     }
                 }
                 parsed.Add(info);
@@ -757,6 +831,7 @@ namespace TokenFarmLogin
                 _modeLabel.Text = "";
                 _pasteButton.Visible = false;
                 _importButton.Visible = false;
+                _localButton.Visible = false;
                 return;
             }
             string realmValue = SelectedRealm(info);
@@ -771,6 +846,10 @@ namespace TokenFarmLogin
             // 导入凭据（DuMate 能贴 Cookie、DevEco 能贴 Token）。这时把导入按钮
             // 也亮出来——否则用户只有扫码这一条路，上游二维码过期了就没辙。
             _importButton.Visible = !importIsTheFlow && CanImport(info);
+            // 「从本机导入」只在 manifest 给了 `local_import` 时出现。它读的是
+            // **用户这台电脑**上的文件（DevEco 官方 CLI 的 token.enc），比让
+            // 用户手抄 token 靠谱得多。
+            _localButton.Visible = info.LocalImportFiles.Count > 0;
             // 换平台时把上一次登录留下的「粘贴回调」收起来：它是按
             // `client_loopback` / `web_paste` 才需要的按钮，留着会让用户以为
             // 当前这次登录也能粘（粘进去只会得到「会话不存在」）。
@@ -842,12 +921,67 @@ namespace TokenFarmLogin
             // `web_paste`（Tabbit / Discovery）同样是「打开登录页」起步，区别只在
             // 收尾：回调不是地址而是**整段 Cookie**，由用户在页面里复制后粘回来。
             // 传给 `mode` 的仍是 `qr`——这些适配器的 `mode` 只是路由统一签名的一部分。
+            //
+            // DevEco（`callback.mode == "client_chooses"`）先在本机占一个端口，
+            // 再把端口号交给服务端写进授权页：浏览器登录完成后直接 POST 到用户
+            // 电脑上，不必经面板中继改写华为页面。端口占不到就退回中继（不传
+            // `callback_port`，服务端照旧绑端口 / 给中继入口）。
+            int callbackPort = 0;
+            if (info.ClientHostsCallback)
+            {
+                callbackPort = TryStartListener(info);
+                if (callbackPort > 0)
+                {
+                    Log("本机接管回调端口 " + callbackPort);
+                }
+                else
+                {
+                    Log("本机没有可用回调端口，改用面板中继");
+                }
+            }
+            int port = callbackPort;
             Run("开始登录", delegate
             {
-                Dictionary<string, object> started =
-                    _api.StartLogin(info.Name, realm, "qr");
+                Dictionary<string, object> started;
+                try
+                {
+                    started = _api.StartLogin(info.Name, realm, "qr", port);
+                }
+                catch (Exception)
+                {
+                    // 发起失败就别一直占着刚才那个回调端口。
+                    if (info.ClientHostsCallback)
+                    {
+                        StopListeners();
+                    }
+                    throw;
+                }
                 ApplyStarted(info, realm, flow, started);
             });
+        }
+
+        /// <summary>
+        /// 在用户本机占一个空闲端口（端口由内核分配），返回真正拿到的端口。
+        /// 失败返回 0，由调用方退回「面板中继」。
+        /// </summary>
+        private int TryStartListener(PlatformInfo info)
+        {
+            StopListeners();
+            try
+            {
+                CallbackServer server = new CallbackServer(0, info.CallbackPath,
+                                                           info.CallbackPathPrefix);
+                server.Hit += OnCallbackHit;
+                server.Start();
+                _listeners.Add(server);
+                return server.Port;
+            }
+            catch (Exception ex)
+            {
+                Log("占回调端口失败（" + ex.Message + "）");
+                StopListeners();
+                return 0;
+            }
         }
 
         private void ApplyStarted(PlatformInfo info, string realm, string flow,
@@ -860,11 +994,24 @@ namespace TokenFarmLogin
             _bindPrompted = false;
             _shownQr = "";
             _shownUserCode = "";
-
-            StopListeners();
-            string callbackUrl = ApiClient.Str(started, "callback_url");
-            if (flow == "client_loopback")
+            // 服务端认了 `callback_port` 才会回 `client_hosted`。老服务端不认识
+            // 这个字段时会照旧给中继入口——那刚才占的端口就没人会用，收掉它，
+            // 状态提示也按中继那条路走（轮询照样能拿到结果）。
+            bool clientHosted = ApiClient.Bool(started, "client_hosted");
+            if (info.ClientHostsCallback && !clientHosted)
             {
+                StopListeners();
+            }
+
+            // 监听器只在「服务端指定端口」的形态下由这里拉起：
+            //   · `client_loopback` —— 服务端给 `callback_url`（随机端口），或
+            //     manifest 给了固定端口白名单（AutoClaw），客户端逐个占；
+            //   · `client_chooses`  —— 端口已经在 `StartLogin` 里占好了
+            //     （服务端照着它写授权页），这里不能再重开一个：重开会换端口，
+            //     授权页指向的那个端口就没人监听了。
+            if (flow == "client_loopback" && !info.ClientHostsCallback)
+            {
+                string callbackUrl = ApiClient.Str(started, "callback_url");
                 List<int> ports = new List<int>();
                 Uri parsed;
                 if (callbackUrl.Length > 0
@@ -877,7 +1024,7 @@ namespace TokenFarmLogin
                 {
                     ports.AddRange(info.CallbackPorts);
                 }
-                StartListeners(ports);
+                StartListeners(ports, info);
             }
 
             string url = ApiClient.Str(started, "url");
@@ -915,7 +1062,15 @@ namespace TokenFarmLogin
                     _shownUserCode = userCode;
                     ShowDeviceCode(userCode, url);
                 }
-                if (flow == "client_loopback")
+                if (clientHosted && _listeners.Count > 0)
+                {
+                    // 端口由登录器自己占着（DevEco）：浏览器直接 POST 到本机。
+                    // 不要露「粘贴回调」——它的回调是表单 POST，地址栏里
+                    // 根本没有可粘贴的东西。
+                    _pasteButton.Visible = false;
+                    SetStatus("在浏览器里完成华为账号登录，登录器会在本机接住回调");
+                }
+                else if (flow == "client_loopback")
                 {
                     _pasteButton.Visible = true;
                     _pasteButton.Text = "粘贴回调";
@@ -1058,18 +1213,20 @@ namespace TokenFarmLogin
             });
         }
 
-        private void StartListeners(List<int> ports)
+        private void StartListeners(List<int> ports, PlatformInfo info)
         {
             StopListeners();
+            string path = info == null ? "" : info.CallbackPath;
+            string prefix = info == null ? "" : info.CallbackPathPrefix;
             foreach (int port in ports)
             {
                 try
                 {
-                    CallbackServer server = new CallbackServer(port);
+                    CallbackServer server = new CallbackServer(port, path, prefix);
                     server.Hit += OnCallbackHit;
                     server.Start();
                     _listeners.Add(server);
-                    Log("本机监听回调端口 " + port);
+                    Log("本机监听回调端口 " + server.Port);
                 }
                 catch (Exception ex)
                 {
@@ -1308,6 +1465,143 @@ namespace TokenFarmLogin
                 SetStatus("已导入" + (uid.Length > 0 ? "：" + Mask(uid) : ""));
                 Log("导入成功（" + info.Label + "）");
             });
+        }
+
+        /// <summary>
+        /// 从**用户这台电脑**读取 manifest 指定的凭据文件，交给服务端解密导入。
+        ///
+        /// 为什么不让客户端自己解：DevEco 官方 CLI 把 jwtToken 存成 AES-256-GCM
+        /// 信封（`token.enc` + `token.dek` + `keys/kek-vN.bin`）。客户端的加密
+        /// 知识必须是零——信封换版本时只发服务端，不必重发一个 exe。这里只做
+        /// 「按路径读成 base64」，字段含义、解密、换发 accessToken 全在适配器里。
+        /// </summary>
+        private void ImportFromLocal(object sender, EventArgs e)
+        {
+            PlatformInfo info = SelectedPlatform();
+            if (info == null || info.LocalImportFiles.Count == 0)
+            {
+                return;
+            }
+            if (_token.Length == 0)
+            {
+                MessageBox.Show(this, "先配对再导入", AppTitle);
+                return;
+            }
+            List<object> files = new List<object>();
+            // 同一个文件名可能有多处候选（CLI 与插件各存一份、kek-v1..v3 里只有
+            // 一份是真的）。全部读上来交给服务端试，客户端不判断「哪份才对」。
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            List<string> found = new List<string>();
+            List<string> missing = new List<string>();
+            foreach (LocalFile entry in info.LocalImportFiles)
+            {
+                string path = ResolveLocalPath(entry);
+                if (path.Length == 0)
+                {
+                    continue;
+                }
+                if (missing.Contains(path))
+                {
+                    continue;
+                }
+                byte[] data;
+                try
+                {
+                    if (!File.Exists(path))
+                    {
+                        missing.Add(path);
+                        continue;
+                    }
+                    data = File.ReadAllBytes(path);
+                }
+                catch (Exception ex)
+                {
+                    Log("读取 " + path + " 失败：" + ex.Message);
+                    missing.Add(path);
+                    continue;
+                }
+                string key = entry.Name + "|" + Convert.ToBase64String(data);
+                if (!seen.Add(key))
+                {
+                    continue;
+                }
+                Dictionary<string, object> file = new Dictionary<string, object>();
+                // 只发**文件名**：服务端按名字找 kek-vN.bin，路径是用户电脑上
+                // 的私事，没必要（也不该）传到服务器。
+                file["name"] = entry.Name;
+                file["data"] = Convert.ToBase64String(data);
+                files.Add(file);
+                found.Add(path);
+            }
+            if (files.Count == 0)
+            {
+                MessageBox.Show(this,
+                    "没找到本机凭据文件。请先在本机登录一次官方客户端 / CLI"
+                    + "（DevEco：`devecocli auth login`），或改用「导入凭据」手贴 token。"
+                    + Environment.NewLine + Environment.NewLine
+                    + "找过的位置：" + Environment.NewLine
+                    + string.Join(Environment.NewLine, missing.ToArray()),
+                    AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            Log("读到本机凭据文件：" + string.Join("、", found.ToArray()));
+            Run("从本机导入", delegate
+            {
+                Dictionary<string, object> outObj = _api.ImportLocal(info.Name, files);
+                Dictionary<string, object> imported = ApiClient.Dict(outObj, "imported");
+                string uid = ApiClient.Str(imported, "uid");
+                string name = ApiClient.Str(imported, "name");
+                string label = name.Length > 0 ? name : Mask(uid);
+                SetStatus("已从本机导入" + (label.Length > 0 ? "：" + label : ""));
+                Log("从本机导入成功（" + info.Label + "）");
+            });
+        }
+
+        /// <summary>
+        /// 按 manifest 的一条记录算出要读的绝对路径。
+        ///
+        /// `env` 优先：用户机器上设了那个环境变量时，用它当目录（官方 CLI 的
+        /// `DEVECO_CLI_DATA_DIR` / `DEVECO_CODE_AUTH_DIR` 就靠这个）。没设时
+        /// 用 `path` 模板，`~` 展开成用户主目录。
+        /// </summary>
+        private static string ResolveLocalPath(LocalFile entry)
+        {
+            if (entry.Env.Length > 0)
+            {
+                string raw = Environment.GetEnvironmentVariable(entry.Env);
+                if (!string.IsNullOrEmpty(raw))
+                {
+                    string dir = raw.Trim();
+                    if (entry.Subdir.Length > 0)
+                    {
+                        dir = System.IO.Path.Combine(dir, entry.Subdir);
+                    }
+                    return ExpandHome(System.IO.Path.Combine(dir, entry.Name));
+                }
+            }
+            if (entry.Path.Length == 0)
+            {
+                return "";
+            }
+            return ExpandHome(entry.Path);
+        }
+
+        /// <summary>把 manifest 里的 `~/…` 展开成当前用户的主目录。</summary>
+        private static string ExpandHome(string path)
+        {
+            string text = (path ?? "").Trim();
+            if (text.Length == 0)
+            {
+                return text;
+            }
+            if (text == "~" || text.StartsWith("~/", StringComparison.Ordinal)
+                || text.StartsWith("~\\", StringComparison.Ordinal))
+            {
+                string home = Environment.GetFolderPath(
+                    Environment.SpecialFolder.UserProfile);
+                text = home + text.Substring(1);
+            }
+            return text.Replace('/', Path.DirectorySeparatorChar);
         }
 
         /// <summary>分项导入：manifest 给了几个字段就画几个框。</summary>

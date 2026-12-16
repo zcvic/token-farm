@@ -32,7 +32,7 @@ from typing import Any
 from ..qoder._vendor.qoder_sign import aes_gcm_decrypt
 from . import constants as C
 
-__all__ = ['stores', 'storage_paths', 'read_accounts']
+__all__ = ['stores', 'storage_paths', 'read_accounts', 'decode_bundle']
 
 _DEK_LEN = 32
 _AUTH_SOURCE_DEVECO_CODE = 'deveco-code'
@@ -110,6 +110,22 @@ def _read_json(path: Path) -> object:
         raise ValueError(f'读取 {path.name} 失败：{exc}') from exc
 
 
+def _unwrap(wrapper: object, kek: bytes, cipher: object) -> str:
+    """加密信封 + KEK + 密文 → jwtToken 明文（磁盘版与上传版共用的最后三步）。"""
+    if len(kek) != _DEK_LEN:
+        raise ValueError(f'KEK 长度不对（{len(kek)} 字节）')
+    dek = _decrypt(wrapper, kek)
+    if len(dek) != _DEK_LEN:
+        raise ValueError('DEK 长度不对')
+    try:
+        jwt = _decrypt(cipher, dek).decode('utf-8').strip()
+    except UnicodeDecodeError as exc:
+        raise ValueError('jwtToken 不是合法文本') from exc
+    if jwt.count('.') != 2:
+        raise ValueError('解出来的 jwtToken 格式不对')
+    return jwt
+
+
 def _read_jwt(store: dict[str, Any]) -> str:
     """`token.enc` → jwtToken。信封 / 密钥 / 明文格式任何一步不对都抛 ValueError。"""
     config = Path(store['config'])
@@ -122,18 +138,7 @@ def _read_jwt(store: dict[str, Any]) -> str:
         kek = kek_path.read_bytes()
     except OSError as exc:
         raise ValueError(f'读取 KEK 失败：{kek_path}') from exc
-    if len(kek) != _DEK_LEN:
-        raise ValueError(f'KEK 长度不对（{len(kek)} 字节）')
-    dek = _decrypt(wrapper, kek)
-    if len(dek) != _DEK_LEN:
-        raise ValueError('DEK 长度不对')
-    try:
-        jwt = _decrypt(_read_json(_token_path(store)), dek).decode('utf-8').strip()
-    except UnicodeDecodeError as exc:
-        raise ValueError('jwtToken 不是合法文本') from exc
-    if jwt.count('.') != 2:
-        raise ValueError('解出来的 jwtToken 格式不对')
-    return jwt
+    return _unwrap(wrapper, kek, _read_json(_token_path(store)))
 
 
 def read_accounts() -> list[dict[str, str]]:
@@ -156,3 +161,72 @@ def read_accounts() -> list[dict[str, str]]:
             out.append({'jwtToken': jwt, 'path': str(path),
                         'source': store['source']})
     return out
+
+
+def _json_blob(raw: object, name: str) -> object:
+    if not raw:
+        raise ValueError(f'缺少 {name}')
+    try:
+        return json.loads(bytes(raw).decode('utf-8'))  # type: ignore[arg-type]
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f'{name} 不是合法的 JSON') from exc
+
+
+def decode_bundle(files: object) -> str:
+    """客户端上传的本机凭据文件（base64）→ jwtToken。
+
+    登录器装在**用户自己的电脑**上，服务端读不到那些文件；它按 manifest 的
+    `local_import` 把文件原样读成 base64 发上来，解密仍只在这里做一次——
+    客户端不理解 AES-GCM，信封换版本时只发服务端。
+
+    `files` 形状：`[{name, data}, …]`，`name` 只取**文件名**（`token.enc` /
+    `kek-v1.bin`）。同一个名字可以出现多次（CLI 与插件各存一份、`kek-v1..v3`
+    里只有一份是真的）：这里按名字分组，把「信封 × KEK × 密文」的组合挨个试，
+    第一个解得开的就用——客户端因此不需要知道该读哪一个目录。
+    """
+    if not isinstance(files, (list, tuple)) or not files:
+        raise ValueError('缺少本机凭据文件')
+    if len(files) > 24:
+        raise ValueError('本机凭据文件过多')
+    blobs: dict[str, list[bytes]] = {}
+    total = 0
+    for item in files:
+        if not isinstance(item, dict):
+            continue
+        raw_name = str(item.get('name') or '').strip().replace('\\', '/')
+        name = raw_name.rsplit('/', 1)[-1]
+        if not name:
+            continue
+        data = _b64(item.get('data'), name)
+        total += len(data)
+        if total > 256 * 1024:
+            raise ValueError('本机凭据文件过大')
+        blobs.setdefault(name, []).append(data)
+
+    wrappers = [_json_blob(raw, C.CLI_KEY_FILE)
+                for raw in blobs.get(C.CLI_KEY_FILE, ())]
+    ciphers = [_json_blob(raw, C.CLI_TOKEN_FILE)
+               for raw in blobs.get(C.CLI_TOKEN_FILE, ())]
+    if not wrappers:
+        raise ValueError(f'缺少 {C.CLI_KEY_FILE}')
+    if not ciphers:
+        raise ValueError(f'缺少 {C.CLI_TOKEN_FILE}')
+    keks: list[bytes] = []
+    for wrapper in wrappers:
+        kek_id = str(wrapper.get('kekId') or '') if isinstance(wrapper, dict) else ''
+        if kek_id not in C.CLI_KEK_VERSIONS:
+            continue
+        keks.extend(blobs.get(f'{kek_id}.bin', ()))
+    if not keks:
+        raise ValueError('缺少 KEK 密钥文件（kek-v1/v2/v3.bin）')
+
+    first_error: ValueError | None = None
+    for wrapper in wrappers:
+        for cipher in ciphers:
+            for kek in keks:
+                try:
+                    return _unwrap(wrapper, kek, cipher)
+                except ValueError as exc:
+                    if first_error is None:
+                        first_error = exc
+    raise first_error or ValueError('本机凭据解不开')

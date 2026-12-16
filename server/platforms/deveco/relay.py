@@ -479,6 +479,13 @@ def entry(login_id: str, key: str, request: Request) -> Response:
     if session is None:
         return Response('403 Forbidden: invalid relay key', status_code=403,
                         media_type='text/plain; charset=utf-8')
+    if session.get('client_hosted'):
+        # 这条会话的回调端口在**用户本机**（登录器占着），服务端没有监听：
+        # 继续走中继只会把回调转给一个不存在的本地端口。明确要求回登录器。
+        return Response(
+            '409 Conflict: 这次登录由本机登录器接管，请在登录器里等待结果，'
+            '或重新发起一次登录', status_code=409,
+            media_type='text/plain; charset=utf-8')
     state = str(session.get('state') or 'pending')
     if state in ('exchanging', 'success', 'error', 'expired') \
             or session.get('callback'):
@@ -505,6 +512,9 @@ async def callback(port: int, request: Request) -> Response:
     session = session_from_request(request)
     if session is None:
         return Response('403 Forbidden: invalid relay session', status_code=403,
+                        media_type='text/plain; charset=utf-8')
+    if session.get('client_hosted'):
+        return Response('409 Conflict: 回调由本机登录器接收', status_code=409,
                         media_type='text/plain; charset=utf-8')
     expected_port = int(session.get('port') or 0)
     if int(port) != expected_port:

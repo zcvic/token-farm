@@ -370,6 +370,84 @@ class ClientApiRouteTest(_RouteTest):
         self.assertFalse(start.call_args.kwargs.get('auto', True),
                          '登录器发起登录时必须关掉服务端浏览器轮询')
 
+    # ── 客户端托管回调（DevEco）────────────────────────────────
+    def test_start_forwards_callback_port(self) -> None:
+        """`callback_port` 必须原样转到适配器：它就是授权页里的那个端口。"""
+        token = self._pair_device()
+        r = self.c.post('/api/login-client/login/start',
+                        json={'platform': 'deveco', 'realm': 'cn',
+                              'mode': 'qr', 'callback_port': 24717},
+                        headers=self._bearer(token))
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertEqual(body['callback_url'], 'http://127.0.0.1:24717/callback')
+        self.assertIn('port=24717', body['url'])
+        self.assertNotIn('/login/relay/', body['url'])
+        # 用完就取消，别让会话占着名额。
+        self.c.delete('/api/login-client/login/' + body['login_id']
+                      + '?platform=deveco', headers=self._bearer(token))
+
+    def test_start_without_callback_port_keeps_relay(self) -> None:
+        """没给端口时照旧走中继：旧客户端不认 `callback_port`，不能坏。"""
+        token = self._pair_device()
+        r = self.c.post('/api/login-client/login/start',
+                        json={'platform': 'deveco', 'realm': 'cn'},
+                        headers=self._bearer(token))
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertIn('/login/relay/', body['url'])
+        self.assertNotIn('callback_url', body)
+        self.c.delete('/api/login-client/login/' + body['login_id']
+                      + '?platform=deveco', headers=self._bearer(token))
+
+    def test_start_rejects_a_privileged_callback_port(self) -> None:
+        token = self._pair_device()
+        r = self.c.post('/api/login-client/login/start',
+                        json={'platform': 'deveco', 'callback_port': 80},
+                        headers=self._bearer(token))
+        self.assertEqual(r.status_code, 400, r.text)
+
+    def test_manifest_declares_client_hosted_callback(self) -> None:
+        """客户端要据 `callback.mode` 决定「自己占端口」还是「等中继」。"""
+        token = self._pair_device()
+        r = self.c.get('/api/login-client/manifest', headers=self._bearer(token))
+        self.assertEqual(r.status_code, 200, r.text)
+        deveco = next(p for p in r.json()['platforms'] if p['name'] == 'deveco')
+        self.assertEqual(deveco['callback']['mode'], 'client_chooses')
+        self.assertEqual(deveco['callback']['method'], 'POST')
+        self.assertEqual(deveco['callback']['path'], '/callback')
+
+    def test_manifest_declares_local_import(self) -> None:
+        """`local_import` 是客户端读用户电脑文件的唯一依据。"""
+        token = self._pair_device()
+        r = self.c.get('/api/login-client/manifest', headers=self._bearer(token))
+        deveco = next(p for p in r.json()['platforms'] if p['name'] == 'deveco')
+        spec = deveco['local_import']
+        self.assertIsNotNone(spec)
+        self.assertEqual(spec['endpoint'],
+                         '/api/login-client/accounts/import-local')
+        names = {item['name'] for item in spec['files']}
+        self.assertIn('token.enc', names)
+        # 其它平台没有这个能力：字段在但为 null，客户端据此不显示按钮。
+        trae = next(p for p in r.json()['platforms'] if p['name'] == 'trae')
+        self.assertIsNone(trae['local_import'])
+
+    def test_import_local_rejects_garbage(self) -> None:
+        token = self._pair_device()
+        r = self.c.post('/api/login-client/accounts/import-local',
+                        json={'platform': 'deveco', 'files': []},
+                        headers=self._bearer(token))
+        self.assertEqual(r.status_code, 400, r.text)
+        r = self.c.post('/api/login-client/accounts/import-local',
+                        json={'platform': 'trae', 'files': []},
+                        headers=self._bearer(token))
+        self.assertEqual(r.status_code, 400, r.text)
+
+    def test_import_local_requires_device_token(self) -> None:
+        r = self.c.post('/api/login-client/accounts/import-local',
+                        json={'platform': 'deveco', 'files': []})
+        self.assertEqual(r.status_code, 401, r.text)
+
 
 if __name__ == '__main__':
     unittest.main()

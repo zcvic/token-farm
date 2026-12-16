@@ -153,6 +153,11 @@ async def login_start(body: dict = Body(...), device: dict = Depends(require_cli
 
     对回环回调的平台，`callback_url` 是**服务端自己收不到**的那个地址；
     客户端照它的端口在本机监听，把浏览器送来的原始回调再 POST 回来。
+
+    `callback_port` 只给「端口由客户端决定」的平台用（manifest 里
+    `callback.mode == "client_chooses"`，当前是 DevEco）：客户端先在本机占好
+    端口再发起登录，服务端把它写进授权页，回调直接落到用户电脑上——不必经
+    面板中继改写华为页面。没给这个字段时照旧由服务端绑端口 / 走中继。
     """
     payload = _body(body)
     name = str(payload.get('platform') or '').strip()
@@ -166,19 +171,27 @@ async def login_start(body: dict = Body(...), device: dict = Depends(require_cli
     try:
         import inspect  # noqa: PLC0415 —— 只在需要判断签名时用
         params = inspect.signature(starter).parameters
+        extra: dict[str, Any] = {}
+        if 'callback_port' in params:
+            port = payload.get('callback_port')
+            if port not in (None, '', 0):
+                extra['callback_port'] = port
         if 'auto' in params:
             # `auto=True` 会让适配器去读**服务端这台机器**上的浏览器
             # （Discovery 的 `browser.read_tokens`）。登录器场景下浏览器在
             # 用户自己电脑上，服务端读不到——那条后台线程只会白轮询到超时，
             # 还让人以为「服务端已经接手了」。所以这里显式关掉，凭据一律
             # 由客户端粘回来。
-            out = starter(realm=realm, mode=mode, auto=False)
+            out = starter(realm=realm, mode=mode, auto=False, **extra)
         elif 'mode' in params:
-            out = starter(realm=realm, mode=mode)
+            out = starter(realm=realm, mode=mode, **extra)
         else:
-            out = starter(realm=realm)
+            out = starter(realm=realm, **extra)
     except PlatformError as exc:
         raise _fail(exc) from exc
+    except ValueError as exc:
+        # 适配器按 `ValueError` 报「端口不合法」时也要给 400，而不是 500。
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     security.audit(device, 'login_client_start', name, f'{realm}/{mode}')
     return {'platform': name, **out}
 
@@ -311,5 +324,34 @@ async def import_account(body: dict = Body(...),
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     security.audit(device, 'login_client_import', name,
+                   str(imported.get('uid') or '') if isinstance(imported, dict) else '')
+    return {'platform': name, 'imported': imported}
+
+
+@router.post('/accounts/import-local')
+async def import_local(body: dict = Body(...),
+                       device: dict = Depends(require_client)) -> dict:
+    """把客户端从**用户本机**读到的凭据文件交上来导入。
+
+    与 `/accounts/import` 分开是因为形状完全不同：这里传的是「文件名的
+    base64 内容」，解密与字段提取都在适配器里（`import_local_bundle`）。
+    客户端因此不需要理解任何加密格式——manifest 的 `local_import` 只告诉它
+    「读哪几个文件」。
+    """
+    payload = _body(body)
+    name = str(payload.get('platform') or '').strip()
+    adapter = _adapter(name)
+    importer = getattr(adapter, 'import_local_bundle', None)
+    if importer is None:
+        raise HTTPException(status_code=400,
+                            detail=f'{adapter.label} 不支持从本机文件导入')
+    files = payload.get('files')
+    try:
+        imported = await asyncio.to_thread(importer, files)
+    except PlatformError as exc:
+        raise _fail(exc) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    security.audit(device, 'login_client_import_local', name,
                    str(imported.get('uid') or '') if isinstance(imported, dict) else '')
     return {'platform': name, 'imported': imported}

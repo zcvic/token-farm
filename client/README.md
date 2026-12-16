@@ -18,7 +18,7 @@ powershell -ExecutionPolicy Bypass -File client\build.ps1
 
 | 文件 | 说明 |
 |---|---|
-| `client\dist\TokenFarmLogin.exe` | 单文件客户端（.NET Framework 4.x，Windows 自带；约 45 KB） |
+| `client\dist\TokenFarmLogin.exe` | 单文件客户端（.NET Framework 4.x，Windows 自带；约 50 KB） |
 | `client\dist\TokenFarmLogin.exe.sha256` | 与发布页同口径的摘要，可 `certutil -hashfile TokenFarmLogin.exe SHA256` 核对 |
 
 构建依赖只要 `.NET Framework 4.x` 的 `csc.exe`（Windows 自带），不装 SDK、
@@ -34,13 +34,14 @@ powershell -ExecutionPolicy Bypass -File client\build.ps1
 
    | 形态 | 平台 | 收尾动作 |
    |---|---|---|
-   | 本机回调 | Trae / Accio / CodeArts / AutoClaw 国际站 | 什么都不用做，登录器自动接住回调 |
-   | 浏览器授权（服务端中继） | DevEco | 什么都不用做，登录器轮询结果 |
+   | 本机回调 | Trae / Accio / CodeArts / AutoClaw 国际站 / DevEco | 什么都不用做，登录器自动接住回调 |
+   | 浏览器授权（服务端中继） | 没装登录器、或本机端口占不到时 | 什么都不用做，登录器轮询结果 |
    | 设备码 | Qoder / Kilo / Cline / MiniMax | 登录器弹出设备码（已复制到剪贴板） |
    | 扫码 | Loomy / DuMate | 登录器弹出二维码；微信若要绑手机号会接着收验证码 |
    | 网页登录 + 粘贴 Cookie | Tabbit / Discovery | 登录后点「粘贴 Cookie」贴整段 Cookie |
    | 网页 Cookie / 凭据 | 豆包、灵犀、ModelScope 等 | 点「导入凭据」粘贴整段 Cookie 或账号 JSON |
-   | 分项导入 | 白鹿、墨宝、AStudio、Meoo | API Key 与网页 Cookie 各填一项 |
+   | 分项导入 | 白鹿、墨宝、AStudio、Meoo、DevEco | 每个字段一个框（DevEco 是 accessToken / jwtToken） |
+   | 从本机导入 | DevEco | 直接读本机官方 CLI 的加密登录态，不用手抄 token |
 
 设备令牌存在 `%APPDATA%\token-farm-login\device.json`，**不存密码**。面板里可以
 随时停用或删除这台设备。

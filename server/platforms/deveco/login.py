@@ -19,6 +19,13 @@ appid 1009 的回调同样是**表单 POST**（`code` / `tempToken` / `siteId` �
 反代，页面里写死的 `http://localhost:<port>/callback` 被改写成
 `<面板>/cb/<port>/callback`，再由面板转发给本机回调服务。`direct_url` 仍
 保留直连授权页，供本机调试 / 兼容旧调用方。
+
+**客户端托管回调（`callback_port`）**：本地登录器在**用户本机**占一个端口、
+把收到的表单原样交回面板时，服务端不绑任何端口——端口由客户端选、写进授权页
+（`apply?port=<客户端端口>`），浏览器登录完成后直接 POST 到客户端。这条链路
+不需要改写华为页面，因此比中继更稳；中继仍是「没装登录器 / 端口都占不到」时
+的兜底。两条路的回调参数与状态机完全一样，`code` 一律按本次登录的 secret
+做常量时间比较。
 """
 from __future__ import annotations
 
@@ -363,15 +370,47 @@ def _bind_server(login_id: str) -> tuple[ThreadingHTTPServer, int]:
 
 
 # ── 对外接口 ────────────────────────────────────────────────
-def start(realm: str | None = None) -> dict[str, Any]:
-    """发起一次网页登录，返回 `{login_id, url, relay_url, expires_in}`。"""
+def _client_port(value: object) -> int:
+    """校验客户端申请的回调端口。
+
+    1024 以下需要管理员权限，1280 / 4096 之类还会被系统保留；这里只放行
+    常规高位端口，越界就明确报错，而不是让客户端在错误的端口上白等。
+    """
+    try:
+        port = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise PlatformError('callback_port 必须是整数', status=400,
+                            code='callback_port_invalid') from exc
+    if port < 1024 or port > 65535:
+        raise PlatformError('callback_port 必须在 1024–65535 之间', status=400,
+                            code='callback_port_invalid')
+    return port
+
+
+def start(realm: str | None = None, *,
+          callback_port: int | None = None) -> dict[str, Any]:
+    """发起一次网页登录。
+
+    返回 `{login_id, url, relay_url, expires_in}`；给 `callback_port` 时走
+    「客户端托管回调」：服务端不绑端口，授权页直接指向客户端选的端口，
+    浏览器把表单 POST 到**用户本机**，再由客户端把 `{url, body}` 交回
+    `submit_callback`。
+    """
     login_id = uuid.uuid4().hex
     secret = secrets.token_hex(16)
     relay_key = secrets.token_hex(16)
-    server, port = _bind_server(login_id)
-    url = client.login_url(port, secret)
+    client_hosted = callback_port is not None
+    server: ThreadingHTTPServer | None = None
+    if client_hosted:
+        port = _client_port(callback_port)
+    else:
+        server, port = _bind_server(login_id)
+    direct_url = client.login_url(port, secret)
     relay_url = (f'{config.BASE_PATH}/api/platforms/deveco/login/relay/'
                  f'{login_id}/entry?k={relay_key}')
+    # 客户端托管时授权页直接指向本报本机端口（无需中继改写）；
+    # 服务端托管时浏览器访问不到服务器的 127.0.0.1，只能走中继入口。
+    url = direct_url if client_hosted else relay_url
 
     now = _now()
     with _lock:
@@ -392,25 +431,34 @@ def start(realm: str | None = None) -> dict[str, Any]:
                 'account': None,
                 'callback': None,
                 'server': server,
+                'client_hosted': client_hosted,
                 'created': now,
                 'updated': now,
             }
     if reject:
-        try:
-            server.server_close()
-        except Exception:  # noqa: BLE001
-            logger.debug('deveco login server close failed', exc_info=True)
+        if server is not None:
+            try:
+                server.server_close()
+            except Exception:  # noqa: BLE001
+                logger.debug('deveco login server close failed', exc_info=True)
         raise PlatformError('同时进行的登录会话过多，请稍后重试',
                             status=429, code='too_many_sessions')
 
-    threading.Thread(target=server.serve_forever,
-                     name='deveco-login-server', daemon=True).start()
+    if server is not None:
+        threading.Thread(target=server.serve_forever,
+                         name='deveco-login-server', daemon=True).start()
     timer = threading.Timer(LOGIN_TTL, _expire, args=(login_id,))
     timer.daemon = True
     timer.start()
-    return {'login_id': login_id, 'status': 'pending', 'url': relay_url,
-            'relay_url': relay_url, 'direct_url': url,
-            'expires_in': LOGIN_TTL, 'realm': 'cn'}
+    out = {'login_id': login_id, 'status': 'pending', 'url': url,
+           'relay_url': relay_url, 'direct_url': direct_url,
+           'expires_in': LOGIN_TTL, 'realm': 'cn',
+           'client_hosted': client_hosted}
+    if client_hosted:
+        # 客户端要按这个地址在本机监听，并原样把「地址 + 表单体」交回来。
+        out['callback_url'] = f'http://127.0.0.1:{port}/callback'
+        out['callback_method'] = 'POST'
+    return out
 
 
 def poll(login_id: str) -> dict[str, Any]:

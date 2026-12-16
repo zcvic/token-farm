@@ -175,6 +175,56 @@ class DevecoAdapter(GatewayAdapter):
             'failed': failed,
         }
 
+    def import_local_bundle(self, files: object) -> dict:
+        """远程部署时的「从本机导入」：客户端把本机 CLI 的加密信封发上来。
+
+        登录器在**用户本机**只能按 manifest 给的路径把文件原样读成 base64，
+        解 AES-GCM 信封仍然只在这里做一次——客户端的加密知识为零，平台换
+        信封版本时只发服务端。
+        """
+        if not isinstance(files, list) or not files:
+            raise ValueError('缺少本机凭据文件')
+        jwt = desktop.decode_bundle(files)
+        return self.import_account({'jwtToken': jwt, 'source': 'desktop'})
+
+    @staticmethod
+    def local_import_spec() -> list[dict[str, str]]:
+        """manifest 里「从本机读哪些文件」的清单（由客户端读、服务端解）。
+
+        路径是**用户电脑**上的模板（`~` 由客户端展开成用户主目录）；`env` 是
+        可选覆盖：该环境变量在用户机器上存在时，改读
+        `<env 值>[/<subdir>]/<name>`。官方 CLI 的三个路径来源都覆盖到了：
+
+          · `DEVECO_CLI_DATA_DIR` —— config 目录（默认 `~/.config/deveco-cli`）；
+          · `DEVECO_CODE_AUTH_DIR` —— `auth-source=deveco-code` 时插件托管的
+            目录，KEK 在 `<该目录>/keys`；
+          · KEK 默认固定 `~/.local/share/deveco-cli/keys`（**不**跟着 config 走）。
+
+        同一个 `name` 允许多个候选（`token.enc` 就有两处）：客户端把找到的
+        都发上来，服务端按 `kekId` 挨个试——这样客户端不需要理解「哪个目录
+        才对」，也不需要知道信封结构。
+        """
+        config = '~/.config/deveco-cli'
+        keys = '~/.local/share/deveco-cli/keys'
+        entries: list[dict[str, str]] = [
+            {'name': C.CLI_TOKEN_FILE, 'path': f'{config}/{C.CLI_TOKEN_FILE}',
+             'env': 'DEVECO_CLI_DATA_DIR'},
+            {'name': C.CLI_KEY_FILE, 'path': f'{config}/{C.CLI_KEY_FILE}',
+             'env': 'DEVECO_CLI_DATA_DIR'},
+        ]
+        for kek in C.CLI_KEK_VERSIONS:
+            entries.append({'name': f'{kek}.bin', 'path': f'{keys}/{kek}.bin'})
+        # 插件托管的会话（auth-source=deveco-code）：config 与 keys 都在
+        # `DEVECO_CODE_AUTH_DIR` 下，优先于上面的默认路径（服务端会两个都试）。
+        entries.append({'name': C.CLI_TOKEN_FILE, 'path': '',
+                        'env': 'DEVECO_CODE_AUTH_DIR'})
+        entries.append({'name': C.CLI_KEY_FILE, 'path': '',
+                        'env': 'DEVECO_CODE_AUTH_DIR'})
+        for kek in C.CLI_KEK_VERSIONS:
+            entries.append({'name': f'{kek}.bin', 'path': '',
+                            'env': 'DEVECO_CODE_AUTH_DIR', 'subdir': 'keys'})
+        return entries
+
     # ── 刷新 / 探活 ───────────────────────────────────────
     async def refresh_account(self, account_id: str, *,
                               force: bool = False) -> dict:
@@ -297,9 +347,10 @@ class DevecoAdapter(GatewayAdapter):
         }
 
     # ── 网页登录 ──────────────────────────────────────────
-    def login_start(self, *, realm: str | None = None) -> dict:
+    def login_start(self, *, realm: str | None = None,
+                    callback_port: int | None = None) -> dict:
         from . import login as loginmod  # noqa: PLC0415 —— 避免循环导入
-        return loginmod.start(realm)
+        return loginmod.start(realm, callback_port=callback_port)
 
     def login_poll(self, login_id: str) -> dict:
         from . import login as loginmod  # noqa: PLC0415

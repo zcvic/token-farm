@@ -73,6 +73,12 @@ _FLOWS: dict[str, str] = {
     'trae': CLIENT_LOOPBACK,
     'accio': CLIENT_LOOPBACK,
     'codearts': CLIENT_LOOPBACK,
+    # DevEco 的回调是**表单 POST**（地址栏里没有参数），「粘贴回调」走不通。
+    # 它的 `callback.mode` 是 `client_chooses`：新客户端先在本机占端口、把端口
+    # 交给服务端写进授权页，浏览器直接 POST 到用户电脑；占不到端口、或是旧
+    # 客户端（不认 `callback.mode`）时，服务端照旧给中继入口，只打开链接 +
+    # 轮询即可。所以这里声明 `server_relay` 是**兜底形态**，实际路径由
+    # `callback.mode` 决定——旧客户端因此不会看到一个它接不住的回调端口。
     'deveco': SERVER_RELAY,
     'qoder': DEVICE_CODE,
     'kilo': DEVICE_CODE,
@@ -106,26 +112,46 @@ _REALMS: dict[str, tuple[tuple[str, str], ...]] = {
     'modelscope': (('cn', '国内版'), ('global', '国际版')),
 }
 
-# 回环回调的端口来源。`dynamic` 的平台由服务端在 `login/start` 里给出完整
-# `callback_url`（随机端口），客户端照那个端口监听；固定端口的平台把端口
-# 全列出来，客户端逐个占（只有一个会收到回调）。
+# 回环回调的端口来源：
+#   · `server_assigns` —— 服务端在 `login/start` 里给出完整 `callback_url`
+#     （随机端口），客户端照那个端口监听；
+#   · `fixed_ports`   —— 端口是平台注册过的白名单，客户端逐个占；
+#   · `client_chooses` —— 客户端自己占一个空闲端口、把端口号交给服务端，
+#     服务端再把它写进授权页。DevEco 走这条：授权页可以直连，不必经中继。
+#
+# `mode` 是**增量字段**：老客户端只读 `ports` / `callback_url`，看到
+# `client_chooses` 会继续按 `server_relay` 打开中继页——那是同一个平台的中继
+# 兜底，不会坏。所以这里不需要上调 `client.min_version`。
 _CALLBACKS: dict[str, dict[str, Any]] = {
-    'trae': {'dynamic': True, 'hosts': ['127.0.0.1'], 'path': '/authorize'},
-    'accio': {'dynamic': True, 'hosts': ['127.0.0.1'], 'path': '/auth/callback'},
-    'codearts': {'dynamic': True, 'hosts': ['127.0.0.1'], 'path': '/oauth/callback'},
+    'trae': {'mode': 'server_assigns', 'dynamic': True,
+             'hosts': ['127.0.0.1'], 'path': '/authorize'},
+    'accio': {'mode': 'server_assigns', 'dynamic': True,
+              'hosts': ['127.0.0.1'], 'path': '/auth/callback'},
+    'codearts': {'mode': 'server_assigns', 'dynamic': True,
+                 'hosts': ['127.0.0.1'], 'path': '/oauth/callback'},
     'autoclaw': {
+        'mode': 'fixed_ports',
         'dynamic': False,
         # 官方 client 的注册白名单，不能随便换（见 platforms/autoclaw/constants.py）
         'ports': [18432, 19654, 19723, 53699],
         'hosts': ['localhost'],
         'path_prefix': '/auth/callback-',
     },
+    'deveco': {
+        'mode': 'client_chooses',
+        'dynamic': False,
+        'hosts': ['127.0.0.1'],
+        'path': '/callback',
+        # 华为 appid 1009 的回调是**表单 POST**：地址栏里没有参数，客户端
+        # 必须把请求体一起交回来（见 server/routers/login_client.py）。
+        'method': 'POST',
+        'min_port': 1024,
+    },
 }
 
 _lock = threading.Lock()
 _codes: dict[str, dict[str, Any]] = {}
 _fails: dict[str, list[float]] = {}
-
 
 class PairError(ValueError):
     """配对失败。`status` 直接当 HTTP 状态码，`message` 直接给用户看。
@@ -380,6 +406,31 @@ def _realms(adapter: Any) -> list[dict[str, str]]:
             for value, label in _REALMS.get(name, ())]
 
 
+def _local_import(adapter: Any) -> dict[str, Any] | None:
+    """「从用户本机读文件导入」的清单（当前只有 DevEco）。
+
+    客户端装在**用户自己的电脑**上，服务端读不到那些文件；manifest 把路径
+    写出来，客户端只负责把文件原样读成 base64 发上来。加密信封由服务端解
+    （`adapter.import_local_bundle`）——客户端不理解 AES-GCM，信封换版本时
+    只发服务端。
+
+    路径用 `~` 开头的模板：客户端展开成用户主目录即可，不需要知道
+    `%APPDATA%` / `$HOME` 之外的东西。平台没实现这个钩子就是 `null`。
+    """
+    spec = getattr(adapter, 'local_import_spec', None)
+    if not callable(spec):
+        return None
+    try:
+        files = list(spec() or ())
+    except Exception:  # noqa: BLE001 —— 清单失败不该让整个 manifest 500
+        logger.debug('local_import spec failed for %s', adapter, exc_info=True)
+        return None
+    if not files:
+        return None
+    return {'files': files,
+            'endpoint': '/api/login-client/accounts/import-local'}
+
+
 def manifest() -> dict[str, Any]:
     platforms: list[dict[str, Any]] = []
     for adapter in registry.all_adapters():
@@ -400,6 +451,7 @@ def manifest() -> dict[str, Any]:
             'cookie_import': bool(getattr(adapter, 'supports_cookie_import', False)),
             'key_import': bool(getattr(adapter, 'supports_key_import', False)),
             'import_fields': list(getattr(adapter, 'import_fields', ()) or ()),
+            'local_import': _local_import(adapter),
         })
     return {
         'manifest_version': MANIFEST_VERSION,

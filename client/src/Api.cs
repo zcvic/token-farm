@@ -80,10 +80,23 @@ namespace TokenFarmLogin
         // ── 登录 ──────────────────────────────────────────────
         public Dictionary<string, object> StartLogin(string platform, string realm, string mode)
         {
+            return StartLogin(platform, realm, mode, 0);
+        }
+
+        /// <summary>发起登录；`callbackPort &gt; 0` 表示「端口由客户端决定」。</summary>
+        public Dictionary<string, object> StartLogin(string platform, string realm, string mode,
+                                                     int callbackPort)
+        {
             Dictionary<string, object> body = new Dictionary<string, object>();
             body["platform"] = platform;
             body["realm"] = realm;
             body["mode"] = mode;
+            if (callbackPort > 0)
+            {
+                // 只有 manifest 里 `callback.mode == "client_chooses"` 的平台才传：
+                // 老服务端不认识这个字段会直接忽略，认识它的会跳过绑端口/中继。
+                body["callback_port"] = callbackPort;
+            }
             return Post("/api/login-client/login/start", body);
         }
 
@@ -136,6 +149,15 @@ namespace TokenFarmLogin
             body["platform"] = platform;
             body["account"] = account;
             return Post("/api/login-client/accounts/import", body);
+        }
+
+        /// <summary>把从本机读到的凭据文件（base64）交上去导入。</summary>
+        public Dictionary<string, object> ImportLocal(string platform, IList<object> files)
+        {
+            Dictionary<string, object> body = new Dictionary<string, object>();
+            body["platform"] = platform;
+            body["files"] = files;
+            return Post("/api/login-client/accounts/import-local", body);
         }
 
         // ── 传输 ──────────────────────────────────────────────

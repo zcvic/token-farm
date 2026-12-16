@@ -693,6 +693,61 @@ class DevecoDesktopTest(unittest.TestCase):
         self.assertEqual(len(out['failed']), 1)
         self.assertIn('解密失败', out['failed'][0]['error'])
 
+    # ── 登录器「从本机读文件」：客户端只读文件，服务端解信封 ──
+    def _bundle(self, **kwargs) -> list[dict[str, str]]:
+        config, keys = _write_cli_store(self.root, **kwargs)
+        files: list[dict[str, str]] = []
+        for path in (config / 'token.enc', config / 'token.dek',
+                     keys / 'kek-v1.bin'):
+            files.append({'name': path.name,
+                          'data': base64.b64encode(
+                              path.read_bytes()).decode()})
+        return files
+
+    def test_decode_bundle_unwraps_uploaded_files(self) -> None:
+        files = self._bundle()
+        self.assertEqual(desktop.decode_bundle(files), _CLI_JWT)
+
+    def test_decode_bundle_tries_every_candidate(self) -> None:
+        """同名文件可以有多份（CLI 与插件各存一份）：错的在前也能解开。"""
+        files = self._bundle()
+        wrong_kek = {'name': 'kek-v1.bin',
+                     'data': base64.b64encode(b'\x33' * 32).decode()}
+        self.assertEqual(desktop.decode_bundle([wrong_kek] + files), _CLI_JWT)
+
+    def test_decode_bundle_reports_missing_pieces(self) -> None:
+        files = self._bundle()
+        only_token = [item for item in files if item['name'] == 'token.enc']
+        with self.assertRaises(ValueError) as caught:
+            desktop.decode_bundle(only_token)
+        self.assertIn('token.dek', str(caught.exception))
+        with self.assertRaises(ValueError):
+            desktop.decode_bundle([])
+
+    def test_adapter_imports_from_uploaded_bundle(self) -> None:
+        files = self._bundle()
+        with mock.patch.object(client, 'refresh_access_sync', return_value={
+                'accessToken': 'at-up', 'userId': 'u-up', 'name': 'Up User'}):
+            out = DevecoAdapter().import_local_bundle(files)
+        self.assertTrue(out['has_token'])
+        raw = store.read_account(out['uid'])
+        self.assertEqual(raw['accessToken'], 'at-up')
+        self.assertEqual(raw['jwtToken'], _CLI_JWT)
+        self.assertEqual(raw['source'], 'desktop')
+
+    def test_local_import_spec_points_at_real_cli_layout(self) -> None:
+        """清单是**用户电脑**上的路径：客户端只按它读，不该有服务端路径。"""
+        entries = DevecoAdapter.local_import_spec()
+        names = {item['name'] for item in entries}
+        self.assertIn('token.enc', names)
+        self.assertIn('token.dek', names)
+        self.assertIn('kek-v1.bin', names)
+        for item in entries:
+            self.assertTrue(item['path'] or item.get('env'), item)
+            # 路径必须是 `~` 模板：绝对路径会指向服务端那台机器。
+            self.assertFalse(item['path'].startswith('/'), item)
+            self.assertNotIn(':\\\\', item['path'])
+
 
 class DevecoLoginTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -966,6 +1021,59 @@ class DevecoLoginTest(unittest.TestCase):
         out = login.poll(login_id)
         self.assertEqual(out['status'], 'error')
         self.assertIn('取消', out['message'])
+
+    # ── 客户端托管回调：端口由登录器选，服务端不绑任何端口 ──
+    def test_client_hosted_start_does_not_bind_a_port(self) -> None:
+        started = login.start(callback_port=24717)
+        login_id = started['login_id']
+        self.addCleanup(login.cancel, login_id)
+        self.assertTrue(started['client_hosted'])
+        self.assertIsNone(login._sessions[login_id]['server'])
+        # 授权页直接指向**用户本机**的端口：浏览器登录完成后 POST 到那里，
+        # 不需要经面板中继改写华为页面。
+        self.assertIn('port=24717', started['url'])
+        self.assertIn('/console/DevEcoIDE/apply?', started['url'])
+        self.assertEqual(started['callback_url'],
+                         'http://127.0.0.1:24717/callback')
+        self.assertEqual(started['callback_method'], 'POST')
+        # 中继入口仍然给出来：登录器占不到端口时它就是兜底。
+        self.assertIn('/login/relay/', started['relay_url'])
+
+    def test_client_hosted_rejects_privileged_ports(self) -> None:
+        for port in (0, 80, 1023, 70000):
+            with self.subTest(port=port):
+                with self.assertRaises(PlatformError) as caught:
+                    login.start(callback_port=port)
+                self.assertEqual(caught.exception.code, 'callback_port_invalid')
+
+    def test_client_hosted_relay_entry_is_refused(self) -> None:
+        """客户端托管时服务端没有监听：中继入口必须明确拒绝，而不是转给死端口。"""
+        started = login.start(callback_port=24718)
+        login_id = started['login_id']
+        self.addCleanup(login.cancel, login_id)
+        session = login._sessions[login_id]
+        with mock.patch.object(relay, 'authorize_login', return_value=session):
+            response = relay.entry(login_id, 'relay-key',
+                                   mock.Mock(headers={}, url=None))
+        self.assertEqual(response.status_code, 409)
+        self.assertIn('登录器', response.body.decode('utf-8'))
+
+    def test_client_hosted_submit_callback_completes(self) -> None:
+        """登录器把浏览器 POST 过来的表单交回：`url?body` 一条路径就能解析。"""
+        started = login.start(callback_port=24719)
+        login_id = started['login_id']
+        self.addCleanup(login.cancel, login_id)
+        secret = str(login._sessions[login_id]['secret'])
+        callback = (f'http://127.0.0.1:24719/callback?'
+                    f'code={secret}&tempToken=t1&siteId=1')
+        with mock.patch.object(client, 'exchange_temp_token',
+                               return_value='a.b.c'), \
+                mock.patch.object(client, 'check_jwt_sync', return_value={
+                    'accessToken': 'at-web', 'nationalCode': 'CN',
+                    'realName': True, 'userId': 'u-web', 'name': 'Web User'}):
+            out = login.submit_callback(login_id, callback)
+        self.assertEqual(out['status'], 'success')
+        self.assertTrue(out['account']['has_token'])
 
 
 class DevecoRelayTest(unittest.TestCase):
