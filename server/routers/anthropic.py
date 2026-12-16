@@ -142,12 +142,23 @@ def _usage_fields(usage: dict) -> dict:
     write = _as_int(usage.get('prompt_cache_write_tokens'))
     # 钳到非负：上游若给了畸形的命中数（> prompt），相减会得到负数，
     # 客户端拿到负的 input_tokens 会算出更离谱的上下文余量。
-    return {
+    out = {
         'input_tokens': max(0, prompt - hit - write),
         'cache_read_input_tokens': hit,
         'cache_creation_input_tokens': write,
         'output_tokens': completion,
     }
+    # thinking token（raccoon/coding2api `e87b9894c54f`）：上游在
+    # `completion_tokens_details.reasoning_tokens` 里报了思考量时，透传给
+    # Anthropic 的 `output_tokens_details.thinking_tokens`，Claude Code 的
+    # 用量展示才认思考部分。**未上报不拿 0 占位**——写 0 会让客户端显示
+    # 「0 thinking」而不是「未知」。`output_tokens` 已含思考量（Anthropic
+    # 口径里 thinking 属于 output），这里只加明细位，不加总和。
+    details = usage.get('completion_tokens_details')
+    thinking = _as_int(details.get('reasoning_tokens')) if isinstance(details, dict) else 0
+    if thinking > 0:
+        out['output_tokens_details'] = {'thinking_tokens': thinking}
+    return out
 
 
 def _token_candidates(request: Request) -> list[str]:

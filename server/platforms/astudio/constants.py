@@ -8,6 +8,16 @@
 
   · 模型调用走 OpenAI **Responses**：`POST .../model-gateway/v1/responses`，
     `Authorization: Bearer <modelBearerToken>`（JWT，实测 3 年有效）。
+    桌面端 3.7.3 的内置模型连接**每个 /responses 请求**都带 `clientType` /
+    `studioVersion` 两个头，并在请求体里放 `user: <uid>`（uid 取凭据 JWT，
+    盖过调用方自带的；参考仓 astudio 0.2.11，plugins#2535）。
+  · 账号没有该模型的有效订单 / 额度时，网关**仍回 HTTP 200**，在流里发一个
+    `error`（或 `response.failed`）事件，消息含 `no valid authorization: the
+    account lacks an active order…`。桌面端把它归为 `insufficient_quota`
+    （429）：「当前模型配额已用尽」。通常是这个账号对**该模型**没有订单 /
+    额度；但 plugins#2535 的报告人连限免的 Spark-X2.6-Lite 都这样报，
+    换成桌面端登录态重新添加同一个账号就通了（astudio 0.2.13）——所以
+    所有模型都这样报时，更可能是这份凭据的问题，不是模型没额度。
   · 模型目录 `GET .../api/v1/model-manager/models`（同一 Bearer）。
   · 账号面（积分 / 签到）走 `https://agent.xfyun.cn/xingchen-studio/`，Cookie
     会话鉴权：`ssoSessionId` + `account_id`（`token` 可选）。必须带桌面端身份头
@@ -42,7 +52,19 @@ MIGRATION_RETRY_STATUS = (408, 425, 429)
 # ── 账号面（积分 / 签到）────────────────────────────────────
 STUDIO_API_BASE = 'https://agent.xfyun.cn/xingchen-studio/'
 CLIENT_TYPE = '21'          # 桌面端身份：21 = Windows，22 = macOS
-STUDIO_VERSION = '3.5.5'
+STUDIO_VERSION = '3.5.5'    # 桌面端身份头取值（与官方插件同步，2026-12 核对）
+
+# 网关对「账号没有该模型有效订单 / 额度」的拒绝文案（HTTP 200 的流里发
+# `error` / `response.failed` 事件）。桌面端把它当 insufficient_quota，回 429。
+NO_ORDER_RE = r'no valid authorization'
+# 我们给客户端的同义提示（口径对齐桌面端「当前模型配额已用尽，请切换其他模型
+# 继续使用」）。astudio 0.2.13 补了凭据那条路：报告人所有模型（含限免）都报
+# 这句话，重新用桌面端登录态添加同一账号即通（plugins#2535），所以提示里要
+# 把「所有模型都这样 = 凭据问题、重新导入」说出来，不能让用户以为凭据一定没坏。
+NO_ORDER_HINT = ('AStudio：这个账号没有该模型的有效订单或额度（桌面端同样报'
+                 '「当前模型配额已用尽，请切换其他模型继续使用」）；可在 '
+                 'AStudio 积分页查看订单与积分。如果限免的 Spark-X2.6-Lite 也这样报，'
+                 '多半是这份凭据的问题：用桌面端登录态（Cookie 导入）重新添加这个账号')
 
 # ── 账号面路径 ──────────────────────────────────────────────
 # 换发模型凭据：桌面端启动时用网页会话 Cookie 调一次，返回 modelBearerToken

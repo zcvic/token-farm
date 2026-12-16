@@ -166,6 +166,16 @@ GATEWAY_TRANSIENT_MARKERS = (
 # 华为 CloudWAF 显式拦截页：本次请求的终点，换号只会再被拦一次。
 WAF_BLOCK_CODE = 'inferhub.maas.003002002.502'
 WAF_BLOCK_MARKERS = ('cloudwaf', '访问被拦截')
+# 内容安全拒答（raccoon/coding2api `c006bd1e5b9f`）：CodeArts 的
+# `InferHub.ModelArts.81011.403` 是**请求内容**触发的拒答，与账号状态无关。
+# 命中后不得换号 / 冷却 / 禁用账号：按客户端问题回 400、归因发起者。
+# 判据用完整错误码 + 拒答文案，**不做裸数字子串匹配**——错误体里的
+# requestId / traceid 常带数字串，裸匹配 "81011" 会把正常失败误判成内容拒答。
+CONTENT_REJECTION_CODE = 'inferhub.modelarts.81011.403'
+CONTENT_REJECTION_MARKERS = (
+    'content safety', '内容安全', '内容审核', '违规内容', '拒绝生成',
+    '敏感内容', '不合规',
+)
 # refresh token 终态失效：继续重试没有意义，必须重新登录。
 REFRESH_EXPIRED_MARKERS = (
     'invalid_grant', 'expiredrefreshtoken', 'invaliddpopheader',
@@ -208,6 +218,17 @@ def is_waf_block(text: object) -> bool:
     low = str(text or '').lower()
     return WAF_BLOCK_CODE in low and any(
         marker in low for marker in WAF_BLOCK_MARKERS)
+
+
+def is_content_rejection(text: object) -> bool:
+    """内容安全拒答：请求内容触发、与账号无关，不得换号 / 冷却 / 禁用。
+
+    只认完整错误码（`InferHub.ModelArts.81011.403`）或明确拒答文案；
+    **不做裸数字子串匹配**（请求 id 里的数字串会误命中）。
+    """
+    low = str(text or '').lower()
+    return CONTENT_REJECTION_CODE in low or any(
+        marker in low for marker in CONTENT_REJECTION_MARKERS)
 
 
 def is_refresh_expired(text: object) -> bool:

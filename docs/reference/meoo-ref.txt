@@ -98,3 +98,28 @@
 #     网页登录（supports_web_login=False），网页 Cookie 由用户手工粘贴，没有受控
 #     浏览器窗口或 Node 插件运行时，不适用。
 
+# 2026-12-16 同步（magpie-community/plugins ee3aa8af..29812460）
+#   · 已取 `9d9f656952d`（meoo 0.1.7）开通失败不再滚进新项目：
+#     · 云环境额度满时 Meoo 回 **HTTP 200 + `{success:false,
+#       errCode:"QUOTA_EXCEEDED"}`**——只按 HTTP 状态判成败会把失败当成功。
+#       本仓 `_biz_error` / `_quota_like` 认 `success is False` 与 errCode 文案，
+#       失败即停在该项目、不再「下次刷新又建一个新项目」。
+#     · 账号有冻结项目时给 `frozen` 错误、不新建：`frozen_projects` 扫
+#       `status=frozen`，`frozen_error` 汇总前 3 个；开通命中配额类错误时优先
+#       报冻结而不是继续建项目。
+#     · 开通失败后每个用户 10 分钟**内存冷却**（ENABLE_FAILED_COOLDOWN=600s），
+#       期间不再创建新项目。
+#     · 项目列表 `page_size=100`（CLI `/projects` 的 `page` 参数无效，只有
+#       page_size 生效），CLI 列表超一页时改用 Cookie 读网页列表，老项目能被
+#       找到并复用。
+#     · 模型网关回 401/403 是**项目 AK 被拒**（项目被删 / 冻结、AK 已轮换），
+#       不是登录失效：`_renew_project_ak` 重读一次云环境凭证并落盘，仍被拒才报
+#       `project_ak_rejected`（403），不把账号标成需要重新登录。
+#     → client.py 的 `_persist_project_ak` / `_renew_project_ak` /
+#       `PROJECT_PAGE_SIZE` / `frozen_projects` / `frozen_error` / `_quota_like` /
+#       `ENABLE_FAILED_COOLDOWN` / `fetch_models` 重试；回归
+#       test_platform_meoo_adapter（QUOTA_EXCEEDED / 冻结项目 / project_ak_rejected
+#       等用例）。
+#   · 未取 `130575c790c`（meoo 0.1.6 签到恢复隔离 Chromium 会话）：浏览器
+#     Cookie 侧车生命周期，本仓 Meoo 不支持网页登录，不适用。
+

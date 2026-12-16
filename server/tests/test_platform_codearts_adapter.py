@@ -822,6 +822,60 @@ class ChatProtocolTest(unittest.TestCase):
         self.assertTrue(C.is_queue_limit('tm.00001041 并发会话超限'))
         self.assertTrue(C.is_queue_limit('inferhub.modelarts.81111.429'))
 
+    def test_content_rejection_is_terminal_client_error(self) -> None:
+        """`InferHub.ModelArts.81011.403` = 内容安全拒答，不是账号故障。
+
+        轮转循环对 400 直接 raise：不换号、不冷却、不禁用账号、不解绑亲和
+        （raccoon/coding2api `c006bd1e5b9f`）。
+        """
+        err = client.classify(403, {'error_code': 'InferHub.ModelArts.81011.403',
+                                    'error_msg': 'content safety'})
+        self.assertIsNotNone(err)
+        self.assertEqual(err.status, 400)
+        self.assertEqual(err.code, 'content_rejected')
+        # 普通 403 仍按「该账号不能做这件事」走原轮转语义。
+        plain = client.classify(403, {'error_code': 'InferHub.MaaS.003002002.403',
+                                      'error_msg': 'no permission'})
+        self.assertEqual(plain.status, 403)
+        self.assertEqual(plain.code, 'forbidden')
+
+    def test_content_rejection_marker_matching_is_not_bare_numeric(self) -> None:
+        """裸数字串不误命中：错误体里 requestId / traceid 常带 81011 之类的串。"""
+        self.assertFalse(C.is_content_rejection(
+            'requestId=abc81011def traceid=810119999'))
+        self.assertFalse(C.is_content_rejection('inferhub.modelarts.81011.429'))
+        self.assertTrue(C.is_content_rejection(
+            'InferHub.ModelArts.81011.403'))
+        self.assertTrue(C.is_content_rejection('内容安全审核未通过'))
+
+    def test_oversized_image_body_rejected_locally(self) -> None:
+        """图片 base64 总量超限在出站前本地 400，不发给上游等 413。"""
+        big = 'A' * (client.IMAGE_BODY_LIMIT_BYTES + 1)
+        messages = [{'role': 'user', 'content': [
+            {'type': 'image_url',
+             'image_url': {'url': f'data:image/png;base64,{big}'}}]}]
+        with self.assertRaises(PlatformError) as cm:
+            client.build_chat_body(messages, 'GLM-5.2', 'a' * 32)
+        self.assertEqual(cm.exception.status, 400)
+        self.assertEqual(cm.exception.code, 'image_too_large')
+
+    def test_image_body_counting_ignores_remote_urls_and_under_limit(self) -> None:
+        """远程 http(s) 图片不在请求体里，不计入；阈值内正常出站。"""
+        small = 'A' * (client.IMAGE_BODY_LIMIT_BYTES - 10)
+        messages = [{'role': 'user', 'content': [
+            {'type': 'image_url',
+             'image_url': {'url': f'data:image/png;base64,{small}'}},
+            {'type': 'image_url', 'image_url': {'url': 'https://x/y.png'}},
+            {'type': 'input_image',
+             'image_url': {'url': 'data:image/jpeg;base64,QUJD'}},
+        ]}]
+        body = client.build_chat_body(messages, 'GLM-5.2', 'a' * 32)
+        self.assertEqual(body['model'], 'GLM-5.2')
+        # 总量只算 data URL 的 base64 载荷（远程不计；input_image 的 QUJD = 4 字节）。
+        self.assertEqual(
+            client._image_body_bytes(messages),
+            client.IMAGE_BODY_LIMIT_BYTES - 10 + 4)
+
     def test_normalize_token_response_reads_credentials(self) -> None:
         out = client.normalize_token_response({
             'user_id': 'u-1', 'user_name': 'alice', 'domain_id': 'd-1',

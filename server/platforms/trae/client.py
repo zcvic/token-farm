@@ -1511,9 +1511,13 @@ def _checkin_req_source(realm: str) -> int:
 async def checkin_status(account: dict, *, realm: str | None = None,
                          timeout: float = 30) -> dict:
     realm = normalize_realm(realm or account.get('realm'))
+    # X-Device-Id 是签到端点的隐藏必填项（raccoon/coding2api `e76fb4d08d1b`，
+    # COD-244）：每次用新生成的签到号，不随数据面稳定号 / 登录 deviceId 走。
     data = await request_json(account, PATH_CHECKIN_STATUS,
                               {'req_source': _checkin_req_source(realm)},
-                              realm=realm, base='ug', timeout=timeout)
+                              realm=realm, base='ug', timeout=timeout,
+                              headers={'X-Device-Id':
+                                       fingerprint.checkin_device_id()})
     return data if isinstance(data, dict) else {}
 
 
@@ -1633,7 +1637,9 @@ async def claim_checkin(account: dict, *, realm: str | None = None,
     for attempt in range(tries):
         raw = await request_json(account, PATH_CHECKIN_CLAIM,
                                  {'req_source': _checkin_req_source(realm)},
-                                 realm=realm, base='ug', timeout=timeout)
+                                 realm=realm, base='ug', timeout=timeout,
+                                 headers={'X-Device-Id':
+                                          fingerprint.checkin_device_id()})
         after = await checkin_status(account, realm=realm, timeout=timeout)
         if after.get('checked_in') is True:
             break

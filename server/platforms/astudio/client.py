@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import time
 import uuid
 from typing import Any, AsyncIterator
@@ -46,12 +47,45 @@ def _model_key(auth: object) -> str:
 
 
 def _model_headers(token: str) -> dict[str, str]:
+    """模型网关出站头：Bearer + 桌面端内置连接的两个身份头。
+
+    官方插件只发 Bearer 时，网关对体验号回的那句话与桌面端不同
+    （plugins#2535）；桌面端内置连接（model-gateway coordinator）每个
+    /responses 请求都带 `clientType` / `studioVersion`（参考仓 astudio 0.2.11）。
+    """
     return {
         'Authorization': f'Bearer {token}',
         'Accept': 'text/event-stream',
         'Content-Type': 'application/json',
         'User-Agent': C.UA,
+        'clientType': C.CLIENT_TYPE,
+        'studioVersion': C.STUDIO_VERSION,
     }
+
+
+def _model_uid(auth: object) -> str:
+    """`/responses` 体里 `user` 的取值：凭据 JWT 的 uid，其次 auth 手带的 uid。
+
+    与迁移链同口径（`uid_from_model_token`）：**不能用手填值**，桌面端
+    `projectedBody` 用 `builtinUid` 盖过调用方的 `user`。
+    """
+    key = _model_key(auth)
+    return uid_from_model_token(key) or str((auth or {}).get('uid') or '').strip()
+
+
+_NO_ORDER = re.compile(C.NO_ORDER_RE, re.I)
+
+
+def _no_order(said: object) -> bool:
+    """错误文案是不是「该账号没有此模型的有效订单 / 额度」。"""
+    return bool(_NO_ORDER.search(str(said or '')))
+
+
+def _no_order_error(said: str) -> PlatformError:
+    """把 no-order 拒绝归成桌面端同口径的 429（配额用尽），附上语义提示。"""
+    text = str(said or '').strip() or 'no valid authorization'
+    return PlatformError(f'{text} —— {C.NO_ORDER_HINT}', status=429,
+                         code='quota_exceeded')
 
 
 def uid_from_model_token(token: object) -> str:
@@ -183,9 +217,15 @@ def _rescue_calls(text: str, names: list[str]) -> tuple[str, list[dict]]:
     } for index, call in enumerate(calls)]
 
 
-def responses_body(payload: dict) -> dict:
-    """Chat 请求体 → Responses 请求体（只翻文本，工具不翻）。"""
+def responses_body(payload: dict, user: str = '') -> dict:
+    """Chat 请求体 → Responses 请求体（只翻文本，工具不翻）。
+
+    `user` 非空时写进体里：桌面端内置连接用 `user: <uid>` 声明调用者
+    （`builtinUid` 盖过请求自带的），参考仓 astudio 0.2.11。
+    """
     body: dict[str, Any] = {'model': str(payload.get('model') or '')}
+    if user:
+        body['user'] = user
     instructions: list[str] = []
     inputs: list[dict] = []
     for message in payload.get('messages') or []:
@@ -247,11 +287,19 @@ async def _open_responses(auth: object, payload: dict, *, proxy: str | None,
     if not key:
         raise PlatformError('AStudio 账号缺少模型凭据', status=401,
                             code='login_expired')
-    return await gw.open_stream(
-        C.MODEL_GATEWAY_BASE + C.RESPONSES_PATH,
-        headers=_model_headers(key), body=responses_body(payload),
-        proxy=proxy, idle_timeout=idle_timeout, lane='astudio',
-        label='AStudio')
+    try:
+        return await gw.open_stream(
+            C.MODEL_GATEWAY_BASE + C.RESPONSES_PATH,
+            headers=_model_headers(key),
+            body=responses_body(payload, _model_uid(auth)),
+            proxy=proxy, idle_timeout=idle_timeout, lane='astudio',
+            label='AStudio')
+    except PlatformError as exc:
+        # 非 SSE 的 JSON 错误体（凭据 / 额度问题可能回 4xx 或 200+JSON）：
+        # 「无有效订单」按桌面端口径归 429，而不是 502 上游故障。
+        if _no_order(exc.message):
+            raise _no_order_error(exc.message) from exc
+        raise
 
 
 async def _events(response: httpx.Response) -> AsyncIterator[dict]:
@@ -296,13 +344,52 @@ def _error_text(obj: dict) -> str:
     return str(obj.get('message') or '')
 
 
-async def _collect(response: httpx.Response) -> tuple[str, str, dict, str, str]:
+async def _replay(pending: list[dict],
+                  rest: AsyncIterator[dict]) -> AsyncIterator[dict]:
+    """把 peek 读到的开头事件原样吐回，再接着读剩下的。"""
+    for obj in pending:
+        yield obj
+    async for obj in rest:
+        yield obj
+
+
+async def _peek_stream(response: httpx.Response) -> AsyncIterator[dict]:
+    """看流开头到第一个正文事件：no-order 拒绝 → 429，其余原样接回。
+
+    桌面端口径（参考仓 astudio 0.2.11）：`response.created` /
+    `response.in_progress` 之后继续看；先遇到的 `error` / `response.failed`
+    若说「no valid authorization」就是账号没有该模型的有效订单 / 额度，
+    归成 429 `insufficient_quota`。第一个正文事件之后一律放行（与上游
+    「其余流原样透传」一致）。只看事件的 `type` 字段：Responses 事件的
+    SSE `event:` 名与 `type` 同值，`_events` 已经按 data 解析。
+    """
+    gen = _events(response)
+    pending: list[dict] = []
+    while True:
+        try:
+            obj = await gen.__anext__()
+        except StopAsyncIteration:
+            break
+        pending.append(obj)
+        kind = str(obj.get('type') or '')
+        if kind in ('response.created', 'response.in_progress'):
+            continue
+        if kind in ('error', 'response.failed'):
+            said = _error_text(obj)
+            if _no_order(said):
+                await gen.aclose()
+                raise _no_order_error(said)
+        break
+    return _replay(pending, gen)
+
+
+async def _collect(events: AsyncIterator[dict]) -> tuple[str, str, dict, str, str]:
     text = ''
     reasoning = ''
     usage: dict = {}
     finish = 'stop'
     error = ''
-    async for obj in _events(response):
+    async for obj in events:
         kind = str(obj.get('type') or '')
         if kind == 'response.output_text.delta':
             text += str(obj.get('delta') or '')
@@ -347,10 +434,12 @@ _DEGENERATE_MESSAGE = ('模型只给出了工具调用标签/半截调用，没�
 
 class _AStudioStream:
     def __init__(self, response: httpx.Response, model: str, *,
-                 tool_names: object = ()) -> None:
+                 tool_names: object = (),
+                 events: AsyncIterator[dict] | None = None) -> None:
         self._response = response
         self._model = model
         self._closed = False
+        self._events = events if events is not None else _events(response)
         # 只有客户端真的声明了 tools，正文里的调用才可能是「模型想调工具」；
         # 没声明工具的请求按纯文本处理，一个字都不改写。
         self._names = list(tool_names or ())
@@ -378,7 +467,7 @@ class _AStudioStream:
         parts: list[str] = []
         try:
             yield _chunk(self._model, {'role': 'assistant', 'content': ''})
-            async for obj in _events(self._response):
+            async for obj in self._events:
                 kind = str(obj.get('type') or '')
                 if kind == 'response.output_text.delta':
                     value = str(obj.get('delta') or '')
@@ -432,8 +521,18 @@ async def open_chat(auth: object, payload: dict, *, proxy: str | None = None,
                     idle_timeout: float = C.STREAM_TIMEOUT) -> _AStudioStream:
     response = await _open_responses(auth, payload, proxy=proxy,
                                      idle_timeout=idle_timeout)
+    try:
+        events = await _peek_stream(response)
+    except Exception:
+        # peek 期间就判定失败的（no-order → 429）也要关掉上游连接。
+        try:
+            await response.aclose()
+        except Exception:  # noqa: BLE001
+            pass
+        raise
     return _AStudioStream(response, str(payload.get('model') or ''),
-                          tool_names=declared_tool_names(payload.get('tools')))
+                          tool_names=declared_tool_names(payload.get('tools')),
+                          events=events)
 
 
 async def chat(auth: object, payload: dict, *, proxy: str | None = None,
@@ -442,7 +541,8 @@ async def chat(auth: object, payload: dict, *, proxy: str | None = None,
                                      idle_timeout=max(timeout,
                                                       C.STREAM_TIMEOUT))
     try:
-        text, reasoning, usage, finish, error = await _collect(response)
+        events = await _peek_stream(response)
+        text, reasoning, usage, finish, error = await _collect(events)
     finally:
         try:
             await response.aclose()

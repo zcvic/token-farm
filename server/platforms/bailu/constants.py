@@ -8,10 +8,14 @@
 
   · 对话 / 模型目录走 OpenAI 兼容网关 `https://bailucode.com/openapi/v1`，
     `Authorization: Bearer sk-…`；`GET /models` 返回目录。
-  · 积分 / 签到走**门户页面** `https://bailucode.com/auth/`：页面内嵌
-    `var S = {...}`（`code.planRemain` / `code.addonTokens`、`api.usedEff` 等），
-    签到 `POST /api/auth {action:"claim_daily_checkin"}`；`addonTokens ÷ 1000`
-    才是积分，`creditsLeft = planRemain + addonCredits`。
+  · 积分 / 签到走**门户页面** `https://bailucode.com/auth/`：页面内嵌钱包数据
+    （`code.planRemain` / `code.addonTokens`、`api.usedEff`、`claims`、`packs` 等），
+    签到 `POST /api/auth {action:"claim_daily_checkin"}`。
+    2026-12-14（页面 v=202612140002）起钱包数据搬进
+    `<script id="wl-boot-data" type="application/json">{version, tokensPerCredit,
+    state}</script>`，且**每积分的 token 数随页面下发**（旧页面固定 1000）；
+    两种形态都认，见 `client._extract_boot`。
+    `creditsLeft = planRemain + addonTokens / tokensPerCredit`。
   · 门户会话 Cookie 才是签到凭据；`302` = 会话过期，`403` = Cloudflare 挑战。
     签到带 Cap 人机验证 ticket（`captcha_ticket`），无 ticket 被拒时如实报
     「需人机验证」，不伪造成功。
@@ -64,5 +68,7 @@ SEED_MODELS: list[dict] = [
      'context_length': 131072, 'max_tokens': 32768},
 ]
 
-# `addonTokens` 到积分的换算：参考实现按 1000 tokens = 1 积分。
+# `addonTokens` 到积分的换算**旧口径**：1000 tokens = 1 积分。
+# 2026-12-14 起页面下发 `tokensPerCredit`（随账号浮动），只有旧页面 / 取不到
+# 下发值时才用这个 1000 兜底（见 `client._extract_boot` / `credits_from_state`）。
 ADDON_TOKENS_PER_CREDIT = 1000.0

@@ -94,3 +94,30 @@
 #     本仓 AStudio 不支持网页登录（supports_web_login=False），只支持粘贴模型
 #     凭据或网页 Cookie，没有受控浏览器窗口或 Node 插件运行时，不适用。
 
+# 2026-12-16 同步（magpie-community/plugins ee3aa8af..29812460）
+#   · 已取 `d72de6cfcbb`（astudio 0.2.11）模型请求按桌面端口径 + no-order 归 429：
+#     · 桌面端 3.7.3 的内置模型连接（model-gateway coordinator）**每个**
+#       `/responses` 请求都带 `clientType`（21 = Windows / 22 = macOS）与
+#       `studioVersion` 两个头，并在请求体里写 `user: <uid>`；`builtinUid`
+#       会盖过调用方自带的 `user`，所以 uid 必须取**凭据 JWT 里的**，
+#       不能用手填值（可能是手机号）。落点 astudio/client.py 的
+#       `_model_headers` / `_model_uid` / `responses_body(user=)`，
+#       constants.CLIENT_TYPE / STUDIO_VERSION；adapter._auth 带上 account.uid
+#       只作兜底。
+#     · 账号没有该模型的有效订单 / 额度时，网关**仍回 HTTP 200**，在流里发
+#       `error`（或 `response.failed`）事件，文案
+#       `no valid authorization: the account lacks an active order…`。
+#       桌面端把它归成 `insufficient_quota`（429）；本仓 `_no_order` /
+#       `_no_order_error` 照此映射，`_peek_stream` 只看流开头（`response.created`
+#       / `response.in_progress` 之后、第一个正文事件之前）判断，命中即
+#       aclose 上游并抛 429。回归 test_platform_astudio_adapter 的
+#       test_peek_stream_maps_no_order_to_429 / test_chat_no_order_stream_raises_quota
+#       / test_open_chat_no_order_raises_quota 与 headers 两例。
+#   · 已取 `d2d161b2e85`（astudio 0.2.13）no-order 提示补充：报告人连限免的
+#     Spark-X2.6-Lite 都报同一句，换成「读取 AStudio 桌面端登录态」重新添加
+#     同一账号就通了——所以**所有模型都这样报时，更可能是这份凭据的问题**，
+#     不是模型没额度。本仓 C.NO_ORDER_HINT 已把这句话写进 429 提示。
+#   · 未取 `359cb23ca5c`（astudio 0.2.12 隔离 Chromium 会话在用量 / 签到时
+#     恢复）：浏览器 Cookie 侧车生命周期，本仓 AStudio 不支持网页登录
+#     （supports_web_login=False），不适用。
+

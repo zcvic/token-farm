@@ -1059,12 +1059,12 @@ type Client struct {
 	ClientName string
 
 	// ClientVersion WorkBuddy 客户端版本段（出站 UA 的 `WorkBuddy/<ver>` + B 段的
-	// X-IDE-Version）。空 = 内置默认，**按 realm 分档**：CN 5.12.3 / GL 5.12.4
+	// X-IDE-Version）。空 = 内置默认，**按 realm 分档**：CN 5.13.1 / GL 5.12.5
 	// （defaultClientVersionCN/Global）。config upstream.client_version 覆盖。
 	ClientVersion string
 
 	// CliVersion 出站 UA 中 `CLI/<ver>` 段版本。空 = 内置默认，按 realm 分档：
-	// CN 2.181.0 / GL 2.181.0（各分发包内置 @genie/agent-cli）。
+	// CN 2.185.0 / GL 2.181.0（各分发包内置 @genie/agent-cli）。
 	// config upstream.cli_version 覆盖。
 	CliVersion string
 
@@ -2309,6 +2309,11 @@ func (c *Client) UserResourceDetailed(a *auth.Auth, soon time.Duration) (remain 
 		return 0, CreditBuckets{}, err
 	}
 	for _, acct := range resp.Response.Data.Accounts {
+		// 资源点包（CapacityUnit=point，如「Buddy AI体验版资源点包」）不是
+		// 对话积分，不能计入余额与分桶（issue #534，与面板同口径）。
+		if !isCreditPackage(acct.CapacityUnit, acct.OriginUnit) {
+			continue
+		}
 		r, _, _ := packageRemainUsed(respAccount{
 			CapacityRemain:      acct.CapacityRemain,
 			CapacityUsed:        acct.CapacityUsed,
@@ -2351,6 +2356,8 @@ type userResourceResp struct {
 				CycleCapacitySize   int64  `json:"CycleCapacitySize"`
 				CycleCapacityRemain int64  `json:"CycleCapacityRemain"`
 				CycleCapacityUsed   int64  `json:"CycleCapacityUsed"`
+				CapacityUnit        string `json:"CapacityUnit"`
+				OriginUnit          string `json:"OriginUnit"`
 			} `json:"Accounts"`
 		} `json:"Data"`
 	} `json:"Response"`
@@ -2392,7 +2399,12 @@ func (c *Client) ResourceSummary(a *auth.Auth) (remain, used, size int64, packs 
 	if err != nil {
 		return 0, 0, 0, 0, err
 	}
+	packs = 0
 	for _, acct := range resp.Response.Data.Accounts {
+		if !isCreditPackage(acct.CapacityUnit, acct.OriginUnit) {
+			continue
+		}
+		packs++
 		r, u, s := packageRemainUsed(respAccount{
 			CapacityRemain:      acct.CapacityRemain,
 			CapacityUsed:        acct.CapacityUsed,
@@ -2405,7 +2417,6 @@ func (c *Client) ResourceSummary(a *auth.Auth) (remain, used, size int64, packs 
 		used += u
 		size += s
 	}
-	packs = len(resp.Response.Data.Accounts)
 	// TotalDosage 作 size 下限（历史口径：已消耗的不该比总剂量小）。
 	if size > 0 {
 		if derived := size - remain; derived > used {
@@ -2422,6 +2433,17 @@ func (c *Client) ResourceSummary(a *auth.Auth) (remain, used, size int64, packs 
 }
 
 // respAccount 供 packageRemainUsed 解析的套餐字段（与 cmd/credit resourcePackage 同构）。
+func isCreditPackage(capacityUnit, originUnit string) bool {
+	unit := strings.TrimSpace(capacityUnit)
+	if unit == "" {
+		unit = strings.TrimSpace(originUnit)
+	}
+	if unit == "" {
+		return true
+	}
+	return strings.EqualFold(unit, "credits") || strings.EqualFold(unit, "credit")
+}
+
 type respAccount struct {
 	CapacityRemain      int64
 	CapacityUsed        int64

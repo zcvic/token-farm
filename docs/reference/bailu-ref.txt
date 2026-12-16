@@ -55,3 +55,22 @@
 #     （supports_web_login=False），门户 Cookie 由用户手工粘贴，没有浏览器
 #     Cookie 侧车或受控窗口，不引入 Node 插件运行时，不适用。
 
+# 2026-12-16 同步（magpie-community/plugins ee3aa8af..29812460）
+#   · 已取 `9338e8c484d`（bailucode 0.6.8）门户启动数据形态：
+#     2026-12-14（页面 `v=202612140002`）起 `/auth/` 把启动数据放进
+#     `<script id="wl-boot-data" type="application/json">{version,
+#     tokensPerCredit, state}</script>`，且**每积分对应的 token 数随页面下发**
+#     （旧页面固定 1000）。旧形态 `var S = {...}` 仍然认。落点
+#     server/platforms/bailu/client.py 的 `_extract_boot`（两种形态都解析，
+#     取不到 tokensPerCredit 回落 C.ADDON_TOKENS_PER_CREDIT=1000，注入私有键
+#     `_tokensPerCredit` 随钱包状态传下去）+ `_wallet_credits` 用它做
+#     `addonTokens ÷ tokensPerCredit`。
+#     同提交的 `api.quota` 兜底口径：页面只在部分账号下 `api.quotaEff`，
+#     没有时按 `max(api.quota, api.usedEff) + api.addonRem` 估算（否则进度条
+#     分母为 0）；`fmtCredits` 只影响参考仓面板显示（0.1 位、整数省略 .0），
+#     本仓不复制展示格式。回归 server/tests/test_platform_bailu_client.py。
+#   · 未取 `75fcd50bbdb`（bailucode 0.6.7 隔离外部 Chromium 钱包并在重启后
+#     恢复）与 `b503b10771c`（0.6.9 登录窗口在账号页出现后自关，Windows 也
+#     生效）：都是浏览器 Cookie 侧车生命周期，本仓 BAILU 不支持网页登录
+#     （supports_web_login=False），没有受控浏览器窗口或 Node 运行时，不适用。
+

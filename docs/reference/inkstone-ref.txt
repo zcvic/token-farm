@@ -133,4 +133,12 @@
   锁、无头重开读 Cookie。本仓 Discovery 网页登录是 Python 直接只读本机 Cookie
   库（`browser.py`），没有 Node 插件运行时或受控浏览器窗口生命周期，不适用。
 
+未同步评估（inkstone，2026-12-16，checked 29812460fe）
+------------------------------------------------
+
+- `b3bb9f4a6ff`（inkstone 0.1.20）：重启后续期隔离的外部 Chromium 会话
+  （#2552）。同样是插件自己的浏览器会话生命周期（profile 隔离 + 重启恢复），
+  本仓 Discovery 的 Cookie 读取是一次性只读本机库，不维护会话，不适用。
+- 同批其余插件提交（agy-cli / agy-tui / chat / qoder 等）与本平台无关。
+
 

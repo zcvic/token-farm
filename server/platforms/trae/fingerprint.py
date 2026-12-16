@@ -1,8 +1,12 @@
-"""Trae 设备指纹：全部由 uid 单向派生。
+"""Trae 设备指纹：数据面设备头全部由 uid 单向派生。
 
 为什么不用随机值：官方客户端在同一个账号上长期复用同一组设备头，跨账号绝不
 共享。随机设备号会让账号的历史设备画像每次调用都断裂，是最容易被风控标记的
 特征之一。这里所有派生都是纯函数——同一 uid 恒等，不同 uid 互异。
+
+唯一例外是签到端点（api.trae.cn /ug/checkin_credits/*）：`X-Device-Id` 只是
+该校验参数，上游按 uid 记账、换号不影响发放，且**复用**（含按 uid 派生的
+稳定号）是 9074 的可疑诱因，因此每次生成新号（见 `checkin_device_id`）。
 
 参考实现：`trae2api-hub/trae_fingerprint.py`（MIT）。这里只保留数据面真正
 需要的 5 个字段（X-Device-*），不包含其看板的虚拟机检测逻辑。
@@ -12,12 +16,15 @@ from __future__ import annotations
 import functools
 import hashlib
 import os
+import secrets
 import urllib.parse
 import uuid
 
 # Trae CN 自 2026-12-10 起校验聊天端点（llm_utils_chat）的 X-Device-Id：
 # 必须为纯十进制且 0 < int <= 2^52-2，否则稳定返回 4011。
 TRAE_DEVICE_ID_MAX = (1 << 52) - 2
+#: 签到号与登录设备号的合法区间下限：16 位十进制（官方客户端同形）。
+CHECKIN_DEVICE_ID_MIN = 10 ** 15
 
 
 def machine_id(uid: str) -> str:
@@ -33,11 +40,30 @@ def device_id(uid: str) -> str:
     是纯数字，此时从 sha256 稳定取 19 位数字，**不要**退化成随机设备号。
     """
     raw = str(uid or '').strip()
-    if raw.isdigit():
+    # 只认 ASCII 数字：`isdigit()` 对全角 / 阿拉伯-印度数字也返回 True，
+    # 但那种 uid 塞进 HTTP 头会抛 UnicodeEncodeError。
+    if raw.isascii() and raw.isdigit():
         return raw
     digest = int(hashlib.sha256(('trae-device:%s' % (raw or 'anonymous'))
                                .encode('utf-8')).hexdigest()[:16], 16)
     return str(10 ** 18 + digest % (9 * 10 ** 18))
+
+
+def _is_legal_device_id(raw: str) -> bool:
+    """设备号合法性单一真源：纯 **ASCII** 十进制、int() 可解析且 <= 2^52-2。
+
+    `str.isdigit()` 对全角 / 阿拉伯-印度数字（如 `'١٢٣'`）也返回 True，但
+    HTTP 头只能放 ASCII——透传出去会抛 UnicodeEncodeError；超长数字串
+    （≥ 4300 位）则会让 int() 抛 ValueError。聊天与签到共用这个口径，
+    避免两处漂移。事实来源：raccoon/coding2api `ca753dff67`（COD-258）。
+    """
+    if not raw or not raw.isascii() or not raw.isdigit():
+        return False
+    try:
+        value = int(raw)
+    except ValueError:
+        return False
+    return 0 < value <= TRAE_DEVICE_ID_MAX
 
 
 def normalize_device_id(raw: str, *, uid: str = '', token: str = '') -> str:
@@ -46,10 +72,10 @@ def normalize_device_id(raw: str, *, uid: str = '', token: str = '') -> str:
     合法值（纯十进制、0 < int <= TRAE_DEVICE_ID_MAX）原样保留；旧凭证 /
     非数字 uid 派生的越界值按 uid → raw → token 前缀的稳定种子派生，保证
     同一账号设备号不变。全空返回空串（调用方不发送该头）。
-    事实来源：raccoon/coding2api `cdd3543568`。
+    事实来源：raccoon/coding2api `cdd3543568`；ASCII 口径收紧见 `ca753dff67`。
     """
     value = str(raw or '').strip()
-    if value.isdigit() and 0 < int(value) <= TRAE_DEVICE_ID_MAX:
+    if _is_legal_device_id(value):
         return value
     seed = (str(uid or '').strip() or value
             or str(token or '').strip()[:32])
@@ -57,6 +83,22 @@ def normalize_device_id(raw: str, *, uid: str = '', token: str = '') -> str:
         return ''
     digest = hashlib.sha256(f'trae-device:{seed}'.encode('utf-8')).hexdigest()
     return str(int(digest[:13], 16) % TRAE_DEVICE_ID_MAX + 1)
+
+
+def checkin_device_id() -> str:
+    """签到端点（api.trae.cn /ug/checkin_credits/*）的 X-Device-Id。
+
+    与数据面不同，签到号**不是**持久设备身份：它是签到 API 的隐藏必填项
+    （不带会直接回 9004 参数错误），上游按 uid 记账、换号不影响发放，所以
+    每次调用生成一个全新的 `[10^15, 2^52-2]` 十进制串。**不要**复用数据面
+    的稳定号或登录凭证里的 deviceId（登录 URL 那个是 hex32，拿它调 claim
+    会得 9074）——复用正是 9074 的可疑诱因，换成没用过的号当次即成功。
+    上限与聊天侧统一（TRAE_DEVICE_ID_MAX）：签到端未见不校验上限的反证，
+    宁可也让签到号落在安全区间。事实来源：raccoon/coding2api `e76fb4d08d1b`
+    （COD-244）。
+    """
+    return str(secrets.randbelow(TRAE_DEVICE_ID_MAX - CHECKIN_DEVICE_ID_MIN + 1)
+               + CHECKIN_DEVICE_ID_MIN)
 
 
 @functools.lru_cache(maxsize=1)

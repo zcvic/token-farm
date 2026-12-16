@@ -24,6 +24,13 @@ var sanitizeFeatures = []string{
 	"11128",                                           // 上游反探测：裸数字错误码
 	"workspace root",                                  // DSH file-reference 提示词（上游 2026-10-27 新增词，见 CangShui/workbuddy-gateway#28）
 	"Tokens prefixed with @",                          // DSH file-reference 提示词首句（issue #321）
+	// DSH 文件工具指导段（2026-12-15/16 国内站新增的「指令文本指纹」，见
+	// sanitizeDshToolGuidance）。用强特征短语做门控，命中才进入段落摘除。
+	"non-zero exits are reported as",
+	"not shell commands like cat",
+	"prefer apply_patch over separate edit calls",
+	"not shell find",
+	"not shell grep",
 }
 
 // sanitizeExtraFeatures 运行期从 config 追加的特征（features.sanitize_extra_features）。
@@ -174,6 +181,77 @@ var sanitizeDshGuiRe = regexp.MustCompile(`(?i)DeepSeek Harness Web GUI`)
 // sanitizeDshGuiRepl 替换串：保留品牌可读性，仅插入一个连字符。
 const sanitizeDshGuiRepl = "DeepSeek-Harness Web GUI"
 
+// DSH 文件工具指导段指纹（2026-12-15/16 国内站 11128 新增第三类文本指纹）。
+//
+// 上游不只按品牌名拦，它还按「指令文本指纹」识别第三方 agent 框架：DSH 系统
+// 提示里的文件工具指导段整段命中即整单拒绝（与请求规模、tools、stream 无关）。
+// 旧清单只覆盖 `@` 路径首句（见 sanitizeRewrites / sanitizeFeatures），其余
+// 指导段漏网。来源：raccoon/coding2api `5601666441`（COD-260 同批）。
+//
+// 判据分强弱两级，避免误伤普通系统提示词：
+//   - 强特征：段落命中即证明「这段 text 是 DSH 的部署指令」，可以动手摘段；
+//   - 弱特征：只有同一 text 里已有强特征时才一起摘（一句孤立的「先读再改」
+//     规约不该被删）。
+//
+// 摘完变空则保留原文——不能把整个 system prompt 清空。`@` 路径那段**不算**
+// 强特征：本仓早已用「把 @ 换成 the at-sign」的一词改写验证过能过审
+// （issue #321），整段删掉反而丢掉用户真实需要的 file-reference 语义。
+var dshToolStrongMarkers = [][2]string{
+	{"non-zero exits are reported as", "[exit code: n]"},
+	{"use the read tool", "not shell commands like cat"},
+	{"prefer apply_patch over separate edit calls", ""},
+	{"use the glob tool", "not shell find"},
+	{"use the grep tool", "not shell grep"},
+}
+
+var dshToolWeakMarkers = [][2]string{
+	{"read an existing file before overwriting it with write", ""},
+	{"read a file before editing it unless you just created", ""},
+}
+
+// matchesDshMarker 判断段落（已小写）是否命中 (anchor, extra) 短语对；
+// extra 为空只看 anchor。
+func matchesDshMarker(paragraph string, markers [][2]string) bool {
+	for _, m := range markers {
+		if strings.Contains(paragraph, m[0]) &&
+			(m[1] == "" || strings.Contains(paragraph, m[1])) {
+			return true
+		}
+	}
+	return false
+}
+
+// sanitizeDshToolGuidance 按空行分段摘掉 DSH 文件工具指导段。
+// 参数与返回值都是原文（不改大小写）；未命中强特征时原样返回。
+func sanitizeDshToolGuidance(text string) string {
+	normalized := strings.ReplaceAll(text, "\r\n", "\n")
+	paragraphs := strings.Split(normalized, "\n\n")
+	strong := false
+	for _, p := range paragraphs {
+		if matchesDshMarker(strings.ToLower(p), dshToolStrongMarkers) {
+			strong = true
+			break
+		}
+	}
+	if !strong {
+		return text
+	}
+	kept := make([]string, 0, len(paragraphs))
+	for _, p := range paragraphs {
+		lower := strings.ToLower(p)
+		if matchesDshMarker(lower, dshToolStrongMarkers) ||
+			matchesDshMarker(lower, dshToolWeakMarkers) {
+			continue
+		}
+		kept = append(kept, p)
+	}
+	cleaned := strings.TrimSpace(strings.Join(kept, "\n\n"))
+	if cleaned == "" {
+		return text
+	}
+	return cleaned
+}
+
 // sanitizeInjectedIdentityRe 上游服务端注入的身份指令（issue #187）。
 //
 // 形态（2.73MB 请求体 dump 里逐字取证）：
@@ -220,6 +298,9 @@ func sanitizeText(text string) string {
 	if !hasFingerprint(text) {
 		return text
 	}
+	// DSH 文件工具指导段先摘：整段是「指令文本指纹」，逐字改写救不回来，
+	// 只留 @ 路径那段（一词改写已验证能过审，见 sanitizeDshToolGuidance）。
+	text = sanitizeDshToolGuidance(text)
 	for _, rw := range sanitizeRewrites {
 		text = strings.ReplaceAll(text, rw[0], rw[1])
 	}

@@ -7,7 +7,11 @@
   · 个人 AK 管身份 / 积分，项目 AK 管 OpenAI 兼容网关，网页 Cookie 管签到；
   · 设备授权拿不到 Cookie：没有 Cookie 时签到明确不可用，绝不伪造成功；
   · 签到按 `dailyLoginGranted` / `dailyLoginSkipReason` 归类，其余按未发放处理；
-  · 网关有 1 MiB 请求体硬上限，`fit_body` 先裁剪再发。
+  · 网关有 1 MiB 请求体硬上限，`fit_body` 先裁剪再发；
+  · 开通云服务额度满时上游回 **HTTP 200** + `{success:false,errCode:"QUOTA_EXCEEDED"}`
+    （meoo 0.1.7）：业务失败要当失败；失败后同账号 10 分钟内不再新建项目；
+  · 冻结（免费体验到期）的项目不能复用、也不能靠新建绕过，报 403 让用户去解冻；
+  · 模型网关的 401/403 是「项目 AK 被拒」，重读一次 AK 后重试，不标登录失效。
 """
 from __future__ import annotations
 
@@ -50,6 +54,27 @@ class FakeResponse:
     @property
     def is_success(self) -> bool:
         return 200 <= self.status_code < 300
+
+
+class _FakeHttp:
+    """假 httpx 客户端：按 URL 分派响应（`async with` + `post`）。"""
+
+    def __init__(self, by_suffix: dict[str, FakeResponse]) -> None:
+        self.by_suffix = by_suffix
+        self.posts: list[str] = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc) -> bool:
+        return False
+
+    async def post(self, url: str, **kwargs):
+        self.posts.append(url)
+        for suffix, response in self.by_suffix.items():
+            if url.endswith(suffix):
+                return response
+        raise AssertionError(f'意料之外的 POST {url}')
 
 
 class MeooStoreTest(unittest.TestCase):
@@ -293,6 +318,122 @@ class MeooClientTest(unittest.TestCase):
         self.assertEqual(got['projectAk'], 'pk-half')
         self.assertTrue(got['reused'])
         self.assertEqual(calls, [('p-half', 'token-farm-meoo-1234')])
+
+    def test_cloud_enable_quota_in_200_body_is_a_failure(self) -> None:
+        """开通云服务额度满时上游回 200 + {success:false,errCode:QUOTA_EXCEEDED}。
+
+        只判 HTTP 状态会把它当成功，接着轮询凭证、下次刷新继续新建项目
+        （meoo 0.1.7）。这里必须当失败，且不再去读环境凭证。
+        """
+        fake = _FakeHttp({'/cloud': FakeResponse(
+            {'success': False, 'errCode': 'QUOTA_EXCEEDED',
+             'errMessage': 'quota exceeded'}, 200)})
+
+        async def no_cli(*args, **kwargs):
+            raise AssertionError('业务失败后不该继续轮询凭证')
+
+        with mock.patch.object(config, 'http_client', new=lambda *a, **k: fake), \
+                mock.patch.object(client, '_cli_call', new=no_cli):
+            with self.assertRaises(PlatformError) as ctx:
+                asyncio.run(client._cloud_project_ak(
+                    _API_KEY, 'p1', 'n', proxy=None, timeout=1,
+                    retry_delay=0, tries=2))
+        self.assertEqual(ctx.exception.status, 429)
+        self.assertEqual(ctx.exception.code, 'credits_exhausted')
+        self.assertIn('反复重试', ctx.exception.message)
+
+    def test_frozen_project_is_not_reused_and_reports_unfreeze(self) -> None:
+        rows = [dict(_row('p-frozen', 'AI 项目'), status='frozen')]
+        self.assertEqual(client.usable_projects(rows, 'u1'), [])
+        self.assertEqual(client.half_made_projects(rows, 'u1'), [])
+        self.assertEqual([p['urlId'] for p in client.frozen_projects(rows, 'u1')],
+                         ['p-frozen'])
+
+        async def fake_rows(api_key, **kwargs):
+            return rows
+
+        async def fake_reuse(api_key, user_id, **kwargs):
+            return None
+
+        async def no_create(*args, **kwargs):
+            raise AssertionError('只剩冻结项目时不该新建项目')
+
+        with mock.patch.dict(os.environ, {'MEOO_PROJECT_ID': ''}), \
+                mock.patch.object(client, '_project_rows_or_empty', new=fake_rows), \
+                mock.patch.object(client, '_reusable_project', new=fake_reuse), \
+                mock.patch.object(config, 'http_client', new=no_create):
+            with self.assertRaises(PlatformError) as ctx:
+                asyncio.run(client.ensure_project_ak(_API_KEY, 'u1'))
+        self.assertEqual(ctx.exception.status, 403)
+        self.assertEqual(ctx.exception.code, 'project_frozen')
+        self.assertIn('解冻', ctx.exception.message)
+
+    def test_failed_enable_cools_down_before_creating_again(self) -> None:
+        """开通失败后同账号 10 分钟内不再新建项目（否则每次刷新多一个）。"""
+        client._enable_failed.clear()
+        self.addCleanup(client._enable_failed.clear)
+        fake = _FakeHttp({
+            '/projects': FakeResponse({'data': {'url_id': 'p-new'}}, 201),
+            '/cloud': FakeResponse(
+                {'success': False, 'errCode': 'QUOTA_EXCEEDED'}, 200),
+        })
+
+        async def fake_rows(api_key, **kwargs):
+            return []
+
+        async def fake_reuse(api_key, user_id, **kwargs):
+            return None
+
+        with mock.patch.dict(os.environ, {'MEOO_PROJECT_ID': ''}), \
+                mock.patch.object(client, '_project_rows_or_empty', new=fake_rows), \
+                mock.patch.object(client, '_reusable_project', new=fake_reuse), \
+                mock.patch.object(config, 'http_client',
+                                  new=lambda *a, **k: fake):
+            with self.assertRaises(PlatformError) as first:
+                asyncio.run(client.ensure_project_ak(_API_KEY, 'u1'))
+            self.assertEqual(first.exception.status, 429)
+            created = len(fake.posts)
+            with self.assertRaises(PlatformError) as second:
+                asyncio.run(client.ensure_project_ak(_API_KEY, 'u1'))
+        self.assertEqual(second.exception.status, 429)
+        self.assertEqual(len(fake.posts), created,
+                         '冷却窗口内不该再建项目 / 重开云服务')
+
+    def test_models_401_means_rejected_project_ak_not_expired_signin(self) -> None:
+        """网关 401/403 = 项目 AK 不被接受；重读一次 AK 并保存后重试。"""
+        saved: dict = {}
+
+        async def fake_models(key, **kwargs):
+            if key == 'old':
+                raise PlatformError('unauthorized', status=401,
+                                    code='login_expired')
+            return {'data': [{'id': 'qwen3.8-flash'}]}
+
+        async def fake_cli(path, api_key, **kwargs):
+            return {'meooProjectApiKey': 'new'}
+
+        auth = {'apiKey': _API_KEY, 'userId': 'u1', 'projectAk': 'old',
+                'project': 'p1',
+                'onProjectAk': lambda key, project: saved.update(
+                    {'key': key, 'project': project})}
+        with mock.patch.object(client, '_models_payload', new=fake_models), \
+                mock.patch.object(client, '_cli_call', new=fake_cli):
+            rows = asyncio.run(client.fetch_models(auth))
+        self.assertEqual([m['id'] for m in rows], ['qwen3.8-flash'])
+        self.assertEqual(auth['projectAk'], 'new')
+        self.assertEqual(saved['key'], 'new')
+
+    def test_models_401_without_renewal_is_not_login_expired(self) -> None:
+        async def fake_models(key, **kwargs):
+            raise PlatformError('unauthorized', status=401, code='login_expired')
+
+        auth = {'projectAk': 'old'}          # 没有个人 AK 可重读
+        with mock.patch.object(client, '_models_payload', new=fake_models):
+            with self.assertRaises(PlatformError) as ctx:
+                asyncio.run(client.fetch_models(auth))
+        self.assertEqual(ctx.exception.status, 403)
+        self.assertEqual(ctx.exception.code, 'project_ak_rejected')
+        self.assertIn('不是登录失效', ctx.exception.message)
 
     def test_project_selection_order(self) -> None:
         rows = [_row('p1', '随手建的项目'), _row('p2', 'AI 助手'),

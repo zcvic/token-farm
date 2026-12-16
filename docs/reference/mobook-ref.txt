@@ -108,3 +108,23 @@
 #   · 其余本批 mobook 提交（含 `9cd8120e8d` 跨插件脱敏）：发版 / 注册表条目，
 #     或已由共用清洗器覆盖。
 
+# 2026-12-16 同步（magpie-community/plugins ee3aa8af..29812460）
+#   · 已取 `323dbbecaab`（mobook 0.9.3）上下文窗口校正：静态目录里的窗口从
+#     「一律 262144」按三路取证（静态目录 + 网关实测 + 官方文档）改正：
+#       - Kimi K3 / K3.1 / K3.1-HighSpeed / K2.8-Preview、GLM-5.2 / 5.3 /
+#         5.3-Flash / 5.4 → 1048576（1M 口径）；
+#       - hy4 / hy4-flash → 960000（网关报错的上限，直接采用）；
+#       - minimax-m3 → 1000000（官网 up to 1M）；minimax-m4 同样 1000000
+#         （网关实测 prompt_tokens=1004010 且针尖召回正确）。
+#     `catalog.curated` 里「快照没命中」分支也补 CONTEXT_OVERRIDES
+#     （minimax-m4 → 1000000、glm-5.4 → 1048576）：这两条从实时清单 show-all
+#     带进来时网关不给窗口数。落点 server/platforms/mobook/constants.py
+#     SEED_MODELS + catalog.py。
+#   · 同提交的余额回填（fetchLedgerTotals / fetchFlowPages pageSize 1000 ×
+#     maxPages 30 / 「先到期先扣」推演 / 充值礼包池拆分 / 归属不上批次的行
+#     单独计数）：参考仓的余额明细产品面——它把获得流水按批次回填，再拆出
+#     「加油站今日积分」不算进充值礼包池。本仓 mobook 只读余额接口的权威
+#     `amount`（adapter.credits，source='mobook/point'），不做批次级明细与
+#     到期推演，没有对应展示位，不移植。协议事实记档：**平台按「先到期先扣」
+#     扣减批次**，重度账号消耗流水可达数千行。
+

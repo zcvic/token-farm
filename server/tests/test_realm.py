@@ -107,34 +107,34 @@ class EndpointTest(unittest.TestCase):
         self.assertEqual(cn['Origin'], 'https://www.codebuddy.cn')
         self.assertEqual(gl['Origin'], 'https://www.workbuddy.ai')
         # 品牌段不同：国际版是 slug "workbuddy-ai"，国内版是驼峰 "WorkBuddy"
-        self.assertIn('WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0', cn['User-Agent'])
-        self.assertIn('WorkBuddy/5.12.4 workbuddy-ai/5.12.4 CLI/2.181.0', gl['User-Agent'])
+        self.assertIn('WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0', cn['User-Agent'])
+        self.assertIn('WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0', gl['User-Agent'])
         self.assertNotIn('workbuddy-ai', cn['User-Agent'])
 
     def test_client_and_cli_version_split_by_realm(self) -> None:
         """两侧分发包不同档，版本段必须各取各的。"""
-        self.assertEqual(realm.client_version('cn'), '5.12.3')
-        self.assertEqual(realm.client_version('global'), '5.12.4')
-        self.assertEqual(realm.cli_version('cn'), '2.181.0')
+        self.assertEqual(realm.client_version('cn'), '5.13.1')
+        self.assertEqual(realm.client_version('global'), '5.12.5')
+        self.assertEqual(realm.cli_version('cn'), '2.185.0')
         self.assertEqual(realm.cli_version('global'), '2.181.0')
 
     def test_client_identity_headers_per_realm(self) -> None:
-        """X-Client-* 两侧都发，只有产品段按 realm 分叉（2026-12-12 版本段重采）。"""
+        """X-Client-* 两侧都发，只有产品段按 realm 分叉（2026-12-16 版本段重采）。"""
         cn = realm.headers('cn')
-        self.assertEqual(cn.get('X-Client-Version'), '5.12.3')
+        self.assertEqual(cn.get('X-Client-Version'), '5.13.1')
         self.assertEqual(cn.get('X-Client-Platform'), 'windows')
         self.assertEqual(cn.get('X-Client-Product'), 'WorkBuddy')
         gl = realm.headers('global')
-        self.assertEqual(gl.get('X-Client-Version'), '5.12.4')
+        self.assertEqual(gl.get('X-Client-Version'), '5.12.5')
         self.assertEqual(gl.get('X-Client-Platform'), 'windows')
         self.assertEqual(gl.get('X-Client-Product'), 'workbuddy-ai')
 
     def test_billing_headers_carry_client_identity_per_realm(self) -> None:
         cn = realm.billing_headers('cn', {'access_token': 't'})
-        self.assertEqual(cn.get('X-Client-Version'), '5.12.3')
+        self.assertEqual(cn.get('X-Client-Version'), '5.13.1')
         self.assertEqual(cn.get('X-Client-Product'), 'WorkBuddy')
         gl = realm.billing_headers('global', {'access_token': 't'})
-        self.assertEqual(gl.get('X-Client-Version'), '5.12.4')
+        self.assertEqual(gl.get('X-Client-Version'), '5.12.5')
         self.assertEqual(gl.get('X-Client-Product'), 'workbuddy-ai')
 
     def test_drop_client_identity_headers_for_mp(self) -> None:
@@ -163,6 +163,16 @@ class EndpointTest(unittest.TestCase):
         """D5：按账号域切语言标识（官方客户端就是这么发的）。"""
         self.assertEqual(realm.headers('cn')['Accept-Language'], 'zh-CN')
         self.assertEqual(realm.headers('global')['Accept-Language'], 'en-US')
+
+    def test_billing_headers_omit_accept_language(self) -> None:
+        """billing 域**不发** Accept-Language。
+
+        2026-12-16 对 CN 5.13.1 / GL 5.12.5 动态抓包：只有三条资源包明细
+        （get-user-resource-summary / paid-packages / free-packages）带该头，
+        签到 / 积分 / trial 都不带。我们调的是后一批，多带就是多出来的形态。
+        """
+        for r in ('cn', 'global'):
+            self.assertNotIn('Accept-Language', realm.billing_headers(r, {'access_token': 't'}))
 
     def test_accept_tightened_for_non_stream(self) -> None:
         """D6：非流式收紧为 application/json，不再带宽松的 text/plain, */*。"""
@@ -634,14 +644,15 @@ class LoginAuthUrlTest(unittest.TestCase):
 
     两个要点：
       1. **两边都带 version**，取值与各自桌面端包版本同源（2026-12-12 起
-         CN 5.12.3 / GL 5.12.4，见参考仓 6986f7aaaa / 04a6f26729）；
+         CN 5.13.1 / GL 5.12.5，见参考仓 6986f7aaaa / 04a6f26729、4065421a1902 /
+         277745e32119）；
       2. `loginSessionId` **只有 CN 带** —— 官方 `appendHostLoginJourneyParams` 里
          `platform !== 'workbuddy'` 直接 return，硬塞给国际版等于发一个官方不认识的字段。
     """
 
     def test_version_is_per_realm(self) -> None:
-        self.assertEqual(realm.login_version('cn'), '5.12.3')
-        self.assertEqual(realm.login_version('global'), '5.12.4')
+        self.assertEqual(realm.login_version('cn'), '5.13.1')
+        self.assertEqual(realm.login_version('global'), '5.12.5')
 
     def test_platform_follows_real_client_not_cli(self) -> None:
         """`?platform=` 取 authentication.attributes.platform，**不是**顶层 platform（"CLI"）。"""
@@ -659,7 +670,7 @@ class LoginAuthUrlTest(unittest.TestCase):
         url = realm.decorate_auth_url(
             'https://www.workbuddy.cn/login?platform=workbuddy&state=abc', 'cn')
         q = self._query(url)
-        self.assertEqual(q['version'], '5.12.3')
+        self.assertEqual(q['version'], '5.13.1')
         self.assertEqual(len(q['loginSessionId']), 36)
         self.assertEqual(q['state'], 'abc', '原有参数不能被弄丢')
         self.assertEqual(q['platform'], 'workbuddy')
@@ -668,7 +679,7 @@ class LoginAuthUrlTest(unittest.TestCase):
         url = realm.decorate_auth_url(
             'https://www.workbuddy.ai/login/?platform=workbuddy-ai&state=abc', 'global')
         q = self._query(url)
-        self.assertEqual(q['version'], '5.12.4')
+        self.assertEqual(q['version'], '5.12.5')
         self.assertNotIn('loginSessionId', q)
         self.assertEqual(q['state'], 'abc')
 
@@ -747,7 +758,7 @@ class StartLoginRequestTest(unittest.TestCase):
         out, _ = self._run('cn')
         import urllib.parse
         q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(out['authUrl']).query))
-        self.assertEqual(q['version'], '5.12.3')
+        self.assertEqual(q['version'], '5.13.1')
         self.assertIn('loginSessionId', q)
         self.assertEqual(q['state'], 'st-1')
 

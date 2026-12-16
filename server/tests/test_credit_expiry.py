@@ -291,6 +291,48 @@ class FetchCreditsExpiriesTest(unittest.TestCase):
         self.assertEqual(credits, 0)
         self.assertEqual(expiries, [])
 
+    def test_point_resource_packages_are_ignored(self) -> None:
+        """资源点包（CapacityUnit=point）不是对话积分，不计余额/到期（issue #534）。"""
+        now = int(time.time())
+        ok, credits, _, expiries = self._fetch([
+            {'CycleCapacitySize': 500, 'CycleCapacityRemain': 500,
+             'CycleEndTime': _stamp(now + 86400),
+             'CapacityUnit': 'credits', 'OriginUnit': 'credits'},
+            {'CycleCapacitySize': 15000, 'CycleCapacityRemain': 15000,
+             'CycleEndTime': _stamp(now + 86400),
+             'CapacityUnit': 'point', 'OriginUnit': 'point',
+             'PackageName': 'Buddy AI体验版资源点包'},
+            {'CycleCapacitySize': 1500, 'CycleCapacityRemain': 1500,
+             'CycleEndTime': _stamp(now + 86400),
+             'CapacityUnit': 'credits', 'OriginUnit': 'credits'},
+        ])
+        self.assertTrue(ok)
+        self.assertEqual(credits, 2000)
+        self.assertEqual([e['amount'] for e in expiries], [500, 1500])
+
+    def test_singular_credit_unit_is_counted(self) -> None:
+        """国际版 Bonus Pack 的 CapacityUnit 为单数 credit，必须计入余额。"""
+        now = int(time.time())
+        ok, credits, _, expiries = self._fetch([
+            {'CycleCapacitySize': 100, 'CycleCapacityRemain': 100,
+             'CycleEndTime': _stamp(now + 86400), 'CapacityUnit': 'credits',
+             'OriginUnit': 'credits'},
+            {'CycleCapacitySize': 30, 'CycleCapacityRemain': 30,
+             'CycleEndTime': _stamp(now + 86400), 'CapacityUnit': 'credit',
+             'OriginUnit': 'credit', 'PackageName': 'Bonus Pack'},
+        ])
+        self.assertTrue(ok)
+        self.assertEqual(credits, 130)
+        self.assertEqual([e['amount'] for e in expiries], [100, 30])
+
+    def test_missing_capacity_unit_still_counts(self) -> None:
+        """旧响应/夹具没有 CapacityUnit 字段时按 credits 计入。"""
+        ok, credits, _, _ = self._fetch([
+            {'CycleCapacitySize': 42, 'CycleCapacityRemain': 42},
+        ])
+        self.assertTrue(ok)
+        self.assertEqual(credits, 42)
+
     def test_failure_returns_empty_list_not_none(self) -> None:
         """失败路径也要给列表（空），否则前端得处理两个「没有数据」的形态。"""
         import asyncio

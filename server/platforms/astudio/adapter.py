@@ -110,7 +110,10 @@ class AStudioAdapter(GatewayAdapter):
 
     # ── 凭据 ──────────────────────────────────────────────
     def _auth(self, account: dict) -> dict:
-        return {'key': self._credential(account)}
+        # uid 只作 `/responses` 体里 `user` 的**兜底**：凭据 JWT 里的 uid 优先
+        # （手填值可能是手机号），与迁移链同口径。
+        return {'key': self._credential(account),
+                'uid': str(account.get('uid') or '')}
 
     def _session(self, account: dict) -> dict:
         return {

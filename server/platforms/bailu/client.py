@@ -153,9 +153,43 @@ def _extract_var(html: str, name: str) -> object:
     return None
 
 
+_BOOT_RE = re.compile(r'<script\b[^>]*\bid=(["\'])wl-boot-data\1[^>]*>(.*?)</script>',
+                      re.I | re.S)
+# `_tokensPerCredit` 是**我们注入**的私有键（页面下发值），不是页面字段。
+_BOOT_RATE_KEY = '_tokensPerCredit'
+
+
+def _extract_boot(html: str) -> tuple[dict, float] | None:
+    """门户页 → (钱包状态, tokensPerCredit)；认不出返回 None。
+
+    2026-12-14（页面 v=202612140002）起 `/auth/` 把启动数据放进
+    `<script id="wl-boot-data" type="application/json">{version, tokensPerCredit,
+    state}</script>`：**每积分对应的 token 数随页面下发**（旧页面固定 1000）。
+    旧形态 `var S = {...}` 仍然认（参考仓 bailucode 0.6.8，MIT）。
+    """
+    match = _BOOT_RE.search(html or '')
+    if match:
+        try:
+            boot = json.loads(match.group(2).strip())
+        except ValueError:
+            boot = None
+        if isinstance(boot, dict) and isinstance(boot.get('state'), dict):
+            rate = _num(boot.get('tokensPerCredit'))
+            return boot['state'], (rate if rate and rate > 0
+                                   else C.ADDON_TOKENS_PER_CREDIT)
+    legacy = _extract_var(html, 'S')
+    if isinstance(legacy, dict):
+        return legacy, C.ADDON_TOKENS_PER_CREDIT
+    return None
+
+
 async def portal_state(cookie: str, *, proxy: str | None = None,
                        timeout: float = C.PORTAL_TIMEOUT) -> dict:
-    """读门户页面内嵌的 `var S = {...}`；302 = 会话过期、403 = Cloudflare。"""
+    """读门户页面内嵌 `wl-boot-data` / `var S`；302 = 会话过期、403 = Cloudflare。
+
+    返回值是钱包状态（`code` / `api` / `claims` / `packs` …），另带一个
+    私有键 `_tokensPerCredit`（页面下发的积分换算率，旧页面为 1000）。
+    """
     if not str(cookie or '').strip():
         raise PlatformError('该账号没有绑定门户 Cookie', status=400,
                             code='no_cookie')
@@ -180,11 +214,13 @@ async def portal_state(cookie: str, *, proxy: str | None = None,
             f'BAILU 门户返回 HTTP {response.status_code}'
             + (f'：{said}' if said else ''),
             status=502, code='upstream_error')
-    state = _extract_var(response.text, 'S')
-    if not isinstance(state, dict):
-        raise PlatformError('门户页面结构异常：未找到 var S 数据', status=502,
-                            code='bad_upstream')
-    return state
+    state = _extract_boot(response.text)
+    if not state:
+        raise PlatformError('门户页面结构异常：未找到 wl-boot-data / var S 数据',
+                            status=502, code='bad_upstream')
+    wallet, rate = state
+    wallet[_BOOT_RATE_KEY] = rate
+    return wallet
 
 
 async def claim(cookie: str, kind: str, *, captcha_ticket: str = '',
@@ -254,14 +290,33 @@ def _num(value: object) -> float | None:
 
 
 def credits_from_state(state: dict) -> dict:
-    """`var S` → 归一化积分：`planRemain` + `addonTokens ÷ 1000`。"""
+    """钱包状态 → 归一化积分：`planRemain` + `addonTokens ÷ tokensPerCredit`。
+
+    换算率自 2026-12-14 起由页面下发（`_tokensPerCredit`；见 `_extract_boot`），
+    旧页面 / 取不到时按固定 1000（`C.ADDON_TOKENS_PER_CREDIT`）。
+
+    `quota` 兜底口径同参考仓 bailucode 0.6.8：没有 `api.quotaEff` 时按
+    `max(api.quota, api.usedEff) + api.addonRem` 估算（页面只在部分账号下发
+    `quotaEff`）。
+    """
     code = state.get('code') if isinstance(state.get('code'), dict) else {}
     api = state.get('api') if isinstance(state.get('api'), dict) else {}
     plan_remain = _num(code.get('planRemain')) or 0.0
     plan_quota = _num(code.get('planQuota'))
     addon_tokens = _num(code.get('addonTokens')) or 0.0
-    addon_credits = addon_tokens / C.ADDON_TOKENS_PER_CREDIT
+    rate = _num(state.get(_BOOT_RATE_KEY))
+    if rate is None:
+        rate = _num(state.get('tokensPerCredit'))
+    if not rate or rate <= 0:
+        rate = C.ADDON_TOKENS_PER_CREDIT
+    addon_credits = addon_tokens / rate
     total = plan_remain + addon_credits
+    used = _num(api.get('usedEff'))
+    quota = _num(api.get('quotaEff'))
+    if quota is None and used is not None:
+        raw_quota = _num(api.get('quota'))
+        if raw_quota is not None:
+            quota = max(raw_quota, used) + (_num(api.get('addonRem')) or 0.0)
     packs = []
     raw_packs = state.get('packs')
     for pack in raw_packs if isinstance(raw_packs, list) else []:
@@ -277,8 +332,8 @@ def credits_from_state(state: dict) -> dict:
         'credits': int(round(total)),
         'remain': total,
         'limit': plan_quota,
-        'used': _num(api.get('usedEff')),
-        'quota': _num(api.get('quotaEff')),
+        'used': used,
+        'quota': quota,
         'addon_credits': addon_credits,
         'plan_remain': plan_remain,
         'packs': packs,

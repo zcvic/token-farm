@@ -128,18 +128,18 @@ def realm_of(auth: dict | None) -> Realm:
     return resolve_realm(auth.get('realm'), auth.get('domain'))
 
 
-# 出站客户端版本段按 realm 分档（2026-12-12 按当前分发包重采，参考仓 misakano
-# 6986f7aaaa / 04a6f26729）：
+# 出站客户端版本段按 realm 分档（2026-12-16 按当前分发包重采，参考仓 misakano
+# 4065421a1902 / 277745e32119：
 #
-#   国内版 WorkBuddy    5.12.3（内置 CLI 2.181.0）
-#   国际版 WorkBuddy AI 5.12.4（内置 CLI 2.181.0）
+#   国内版 WorkBuddy    5.13.1（内置 CLI 2.185.0）
+#   国际版 WorkBuddy AI 5.12.5（内置 CLI 2.181.0）
 #
 # **必须分档**：两侧分发包不同档，全局一个值会把国际号拼成
-# 「5.12.3 + CLI/2.181.0」这种官方不存在的组合。config upstream.client_version /
+# 「5.13.1 + CLI/2.185.0」这种官方不存在的组合。config upstream.client_version /
 # cli_version 可覆盖（空 = 按 realm 取内置默认）。
-CLIENT_VERSION_CN = '5.12.3'
-CLIENT_VERSION_GLOBAL = '5.12.4'
-CLI_VERSION_CN = '2.181.0'
+CLIENT_VERSION_CN = '5.13.1'
+CLIENT_VERSION_GLOBAL = '5.12.5'
+CLI_VERSION_CN = '2.185.0'
 CLI_VERSION_GLOBAL = '2.181.0'
 
 # 桌面端 X-Client-* 三头里的两段固定值：平台两侧恒为 windows；产品段按 realm
@@ -179,7 +179,7 @@ def cli_version(realm: Realm | None = None) -> str:
 # ── 登录（设备授权）链路的版本常量 ─────────────────────────────
 #
 # **独立于 `client_version()` / `cli_version()`**，这是刻意的：那两个是「业务链路
-# 出站 UA」的版本段，默认按 realm 取（CN 5.12.3 / GL 5.12.4），可被 config upstream
+# 出站 UA」的版本段，默认按 realm 取（CN 5.13.1 / GL 5.12.5），可被 config upstream
 # 覆盖；而登录链的 `version` 参数进的是**授权页自己的风控判定**
 # （`console/auth/risk-context`），真机实测的取值与业务 UA 不是同一个数字。
 #
@@ -198,20 +198,21 @@ def cli_version(realm: Realm | None = None) -> str:
 # GL 侧 5.11.7 的授权链接本身没有抓到（账号已登录），这是按「version 与包版本
 # 同源」的既有取证规则推的，不是独立抓包。
 #
-# 2026-12-12 两侧分发包再升：CN 5.12.3 / GL 5.12.4，内置 CLI 都是 2.181.0
-# （参考仓 misakano 6986f7aaaa / 04a6f26729，静态拆包三处交叉）。
+# 2026-12-16 国内分发包再升：CN 5.13.1 / CLI 2.185.0（参考仓 misakano
+# 4065421a1902，静态拆包 + 动态抓包双证）；GL 同日升 5.12.5 / CLI 仍 2.181.0
+# （参考仓 277745e32119，静态拆包 + 动态抓包双证）。
 #
 # 两个站点都带 version（与各自桌面端包版本同源），但 loginSessionId **只有 CN**
 # ——官方 `appendHostLoginJourneyParams` 里 `platform !== 'workbuddy'` 直接 return。
 #
 # 为什么不复用 config：这两个值属于「真机指纹」，跟着分发包版本走，不该让部署方
 # 随手改；改错会让授权页按旧客户端渲染并埋点（参考仓记录：落后两个小版本即触发）。
-LOGIN_VERSION_CN = '5.12.3'
-LOGIN_VERSION_GLOBAL = '5.12.4'
+LOGIN_VERSION_CN = '5.13.1'
+LOGIN_VERSION_GLOBAL = '5.12.5'
 
 
 def login_version(realm: Realm) -> str:
-    """登录授权链接里的 `version` 参数值（CN 5.12.3 / Global 5.12.4）。"""
+    """登录授权链接里的 `version` 参数值（CN 5.13.1 / Global 5.12.5）。"""
     return LOGIN_VERSION_GLOBAL if realm == GLOBAL else LOGIN_VERSION_CN
 
 
@@ -284,8 +285,8 @@ def ua_brand_for(realm: Realm) -> str:
 
 def _ua(realm: Realm) -> str:
     """chat 域出站 UA。镜像上游 defaultWorkBuddyUAFor：
-    `WorkBuddy/<ver> <brand>/<ver> CLI/<cli>`。版本段按 realm 取（CN 5.12.3 /
-    global 5.12.4），品牌段见 ua_brand_for。
+    `WorkBuddy/<ver> <brand>/<ver> CLI/<cli>`。版本段按 realm 取（CN 5.13.1 /
+    global 5.12.5），品牌段见 ua_brand_for。
     """
     ver = client_version(realm)
     return f'WorkBuddy/{ver} {ua_brand_for(realm)}/{ver} CLI/{cli_version(realm)}'
@@ -325,7 +326,7 @@ def attribution_headers(realm: Realm = CN) -> dict:
 
     默认（含未配置）伪造官方 WorkBuddy 桌面端头组，与官方 banner 白名单
     （application-manifest.js）同形；显式 client_name="SaaS" 还原旧行为。
-    X-IDE-Version 取该 realm 的客户端版本段（CN 5.12.3 / global 5.12.4）。
+    X-IDE-Version 取该 realm 的客户端版本段（CN 5.13.1 / global 5.12.5）。
     """
     name = attribution_client_name()
     if name == 'SaaS':
@@ -348,7 +349,8 @@ def client_identity_headers(realm: Realm) -> dict:
     抓包（339 条首方 flow）实测 280 条带三头，取值恒为
     `5.11.7 / windows / workbuddy-ai`，覆盖 chat、/v3/config、/v2/report、refresh、
     billing、portal 全部 origin——与国内版 5.11.3 的「按 origin 注入」一致。
-    2026-12-12 起两侧版本段跟到 CN 5.12.3 / GL 5.12.4（形态不变）。
+    2026-12-16 起两侧版本段跟到 CN 5.13.1 / GL 5.12.5（形态不变；GL 静态拆包 +
+    动态抓包双证）。
     """
     product = (CLIENT_IDENTITY_PRODUCT_GLOBAL if realm == GLOBAL
                else CLIENT_IDENTITY_PRODUCT)
@@ -364,8 +366,8 @@ def drop_client_identity_headers(headers: dict) -> dict:
 
     小程序路径先经 billing_headers（CN 号会打上三头）再覆写
     X-Client-Platform: miniprogram；不撤就会发出
-    `5.12.3 / miniprogram / WorkBuddy`——桌面端不会说 miniprogram，小程序也不会
-    自报 5.12.3 与 WorkBuddy（真机小程序是 2.4.0 / mp-weixin / workbuddy-mp）。
+    `5.13.1 / miniprogram / WorkBuddy`——桌面端不会说 miniprogram，小程序也不会
+    自报 5.13.1 与 WorkBuddy（真机小程序是 2.4.0 / mp-weixin / workbuddy-mp）。
     """
     for key in ('X-Client-Version', 'X-Client-Platform', 'X-Client-Product'):
         headers.pop(key, None)
@@ -596,10 +598,19 @@ def billing_headers(realm: Realm, auth: dict | None = None) -> dict:
 
     UA 用**单段** `WorkBuddy/<ver>`（billing_ua）：官方客户端在这类白名单接口
     显式覆写 UA，上游 2026-09-14 起已改为默认如此（此前默认是不设 UA）。
+
+    Accept-Language 与 chat 域**不同**：billing 只在三条资源包明细路径上带
+    （CN `zh` / GL `en`），签到 / 积分 / trial 都不发；见下方实现处的抓包记录。
     """
     auth = auth if isinstance(auth, dict) else {}
     token = str(auth.get('access_token') or '')
     h = headers(realm, token or None)
+    # Accept-Language **不发**：2026-12-16 对 CN 5.13.1 / GL 5.12.5 动态抓包确认，
+    # billing 域只有三条资源包明细（get-user-resource-summary / paid-packages /
+    # free-packages，CN `zh` / GL `en`）带这个头；签到族与我们实际调的积分路径
+    # （get-user-resource / daily-checkin / trial）都不带。`headers()` 是 chat 域的
+    # 通用头组（AL zh-CN/en-US），这里显式移除，免得把 chat 形态带进 billing。
+    h.pop('Accept-Language', None)
     # billing 域 UA：覆写为单段 WorkBuddy/<ver>；显式 client_name="SaaS" 时
     # **移除**该头（还原旧行为——上游此时不设 UA，交给 HTTP 客户端默认值）
     _bua = billing_ua(realm)

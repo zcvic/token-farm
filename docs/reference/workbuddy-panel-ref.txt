@@ -826,5 +826,60 @@
 #     本仓没有对应的调度器、状态表或面板页面；#355（cached_tokens=null 不再伪造
 #     0）本仓 `_usage_cache` 已区分「没给=None / 给了 0」。
 
+# ── 2026-12-16 同步（upstream 56aecba5..772ba1f04，misakano 6cc16168..6acb9fad7）──
+#   · 已取 `8e0f3f7b4e`（#538/#539）：SQLite WAL 失败降级 DELETE；systemd
+#     journal 文件名与主机名容错（_JOURNAL_LINE）；WB2API_CHAT_LOG_FILE 聊天
+#     日志文件。落点 server/db.py / services/accountlog.py / services/wb2api.py，
+#     回归 test_db_journal_fallback / test_wb2api_journal_namespace。
+#   · 已取 `bf3194a17f` + `a2a937ddc4`（#531 系）：积分过滤资源点包
+#     （_is_credit_package）、keysvc.get_key 单 key 用量接口
+#     GET /{key_id}/usage、logs from/to 别名改 Annotated Query。落点
+#     server/keysvc.py / routers/keys.py / routers/logs.py / services/tencent.py，
+#     回归 test_issue531_key_usage（+ 4 处既有用例修正）。
+#   · 已取 `7d321ebac9`（#534 后续）：国际版 Bonus Pack 用**单数**
+#     CapacityUnit=credit，_is_credit_package 两种都收。落点 tencent.py，
+#     回归 test_credit_expiry。
+#   · 已取 misakano `277745e32119`（GL 5.12.5 / CLI 2.181.0，releaseDate
+#     1797266420316）+ `4065421a1902`（CN 5.13.1 / CLI 2.185.0）：指纹跟到
+#     最新（UA / 版本段 / 签到 UA / /v3/config 头）。落点 Go
+#     upstream/internal/upstream/headers.go 默认版本段与 Python
+#     server/services/realm.py + server/config.py + cmd/server/config.go +
+#     client.go，两侧版本钉住用例同步更新。同批事实：/v3/config 的 3 段 RPC UA
+#     + XRW 与 Chromium 签到 UA 只在参考仓 desktop.go / loginsite，本仓没有
+#     checkinUA 落点，只记档；/v2/chat/busy 在 5.12.5 上 404 记档。
+#   · 已取 misakano `8724bc4b97c8`（国际版明细按 CapacityUnit 过滤）：本仓
+#     fetch_credits 两区统一走 _is_credit_package，已覆盖，回归 test_realm /
+#     test_outbound_alignment。
+#   · billing Accept-Language 细化：只有 3 个资源包路径带 zh(CN)/en(GL)，
+#     签到/积分/试用一律不带。Go BillingHeaders 改为后缀判定 + globalOn(a)
+#     （回归 TestBillingHeadersAcceptLanguageOnlyOnResourceDetail）；Python
+#     billing_headers 直接不带 Accept-Language（回归 test_realm 的
+#     test_billing_headers_omit_accept_language / test_outbound_alignment）。
+#   · 未取 `0644b9c294`（cross_realm merge/cn_first 负载均衡 + 上游设置 UI）：
+#     运行时池策略 + Web UI，本仓跨域绑定已有 realm 钉选语义，不移植。
+#   · 未取 misakano `3cd9f52a63`（媒体保留线选号 / 出站 chat 体剔除 store /
+#     prompt_cache_retention / 流式异常 finish 名单 / 裸 500 只换号 / doJSONRaw
+#     带 WWW-Authenticate / model_idle_timeout_seconds）：Go 网关运行时增强，
+#     记档备查（出站字段清理若上游开始拒 `store` 字段再取）。
+#   · 未取 misakano `a3123b8d7b`（出站 prompt 双向脱敏 #378）：隐私特性且默认
+#     关闭，本仓没有该特性，记档备查。
+#   · 未取 misakano `8bc18819bb`（终态 SSE abort 记为流失败）：日志分类修正，
+#     非协议事实，记档备查。
+#   · 未取 misakano `f9e1a25eeb`（目录/路由不同步的媒体模型不再露出，14401/
+#     11102 → 下线 TTL 30 分钟）：本仓已有 14401 处理（tencent.py / wb2api.py），
+#     媒体模型可见性由平台配置控制，记档备查。
+#   · 未取 misakano `a00743c465`（出图积分预估上界 6.0 → 7.3）：面板预估常量，
+#     本仓无该预估，记档备查。
+#   · 未取 misakano `a81092f3e5`（国际版签到启用）：面板签到调度，本仓签到按
+#     平台 supports_checkin 各自实现，不适用。
+#   · 未取 misakano `4eddf465b7`（余额聚合只统计积分包 #394）：与 upstream
+#     `bf3194a17f` 同源修复，本仓 _is_credit_package 已覆盖。
+#   · 其余本批 misakano 提交（autobot #357 / SSHMonitor、事件页、模型图片预置、
+#     账号表色条、主题三态、批量暂停、到期提醒三档、状态筛选、空池守卫、
+#     auth_state 分档 #384）与 upstream 发版（ff765e808f v2.12.6、
+#     772ba1f048 v2.12.7、8189ba5484 补丁重编号 + i18n）：面板 UI / 自动化 /
+#     发版，不适用。
+
+
 
 

@@ -140,3 +140,13 @@
 #     文档 / changeset，不在 watch 的 `packages/kilo-gateway/**` 内；不改变
 #     `api.kilo.ai` / `ai-gateway` 协议形状，本仓适配层不跟。
 
+# 未同步评估（kilo，2026-12-16，checked 21a1e76b90）
+#   · `21a1e76b90`（feat(cli): decode managed permission policy v2 #17109）：
+#     官方 CLI 解析受管权限策略 v2（保留中性 v1 兼容、丢弃过时受管条目与
+#     validators、对运行期无法强制的新段拒绝激活），并让本地会话准入不受账号
+#     状态影响。落在 `packages/kilo-gateway/src/permission-policy.ts` 与
+#     `packages/opencode/src/kilocode/**`——是官方 CLI 自己的策略解码与本地
+#     会话准入，本仓只用 device-auth 换来的 API key 直连 `api.kilo.ai` /
+#     `ai-gateway`，不实现受管权限策略，无落点。
+#   · `d472b22d96`（release v7.9.0）：发版提交，本仓版本线独立，不跟。
+

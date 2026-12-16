@@ -682,4 +682,72 @@
 #     纯十进制且 `0 < int <= 2^52-2`，否则稳定 4011。这是 Trae 协议事实，已记在
 #     trae-ref.txt 并落到 server/platforms/trae（不属于小浣熊运行时）。
 
+# 未同步评估（coding2api，2026-12-16，checked 5601666441）
+#   · 已取 `5601666441a0`：国内站 11128 新增第三类「agent 指令文本指纹」——DSH
+#     （DeepSeek Harness）系统提示里的**文件工具指导段**与身份声明会被整单拒绝
+#     （旧清单只覆盖 `@` 路径两处）。本仓落点在 Go 上游清洗器而非小浣熊适配层：
+#     upstream/internal/upstream/sanitize.go 新增 sanitizeDshToolGuidance ——
+#     按**空行分段**，先扫强标记（`dshToolStrongMarkers`：`use the read tool` +
+#     `not shell commands like cat`、`prefer apply_patch over separate edit
+#     calls`、`use the glob tool` + `not shell find`、`use the grep tool` +
+#     `not shell grep`、`non-zero exits are reported as` + `[exit code: n]`）
+#     决定这段是不是 DSH 指导文本；**命中强标记才动手**，然后摘掉所有命中
+#     强 / 弱标记（`dshToolWeakMarkers`：先读后覆盖 / 先读后编辑两句）的段落，
+#     保留 persona 与其余段落；摘完为空则**原样返回**（宁可让上游 11128 也不
+#     送空描述）。matchesDshMarker 逐段 ToLower 后做 anchor(+extra) 子串匹配，
+#     大小写不敏感。挂在 sanitizeText 的指纹预检之后、静态改写表之前；
+#     sanitizeFeatures 登记 5 条对应 feature 名（让 hasFingerprint 能识别这类
+#     文本进入清洗路径）。回归 upstream/internal/upstream/sanitize_test.go
+#     （含 TestSanitizeLiteralByteExact 快照：15 条 feature、强弱标记表）。
+#   · 协议事实（`8497202ae418` + `ca753dff6755`，COD-258）：设备号校验必须是
+#     **ASCII** 十进制——`str.isdigit()` 对全角 / 阿拉伯-印度数字（`١٢٣`）、
+#     上标 `²`、圈号 `①` 都返回 True，透传进 HTTP 头会抛 UnicodeEncodeError，
+#     超长数字串（≥4300 位）还会让 int() 抛 ValueError。已落到
+#     server/platforms/trae（`_is_legal_device_id`），细节见 trae-ref.txt。
+#   · 协议事实（`e76fb4d08d1b`，COD-244）：签到设备号与聊天设备号共用同一上限
+#     `2^52-2`，不再维护第二套「签到不校验」语义。已落到 server/platforms/trae，
+#     细节见 trae-ref.txt。
+#   · 已取 `e87b9894c54f`（Anthropic 出口）：`/v1/messages` 的 **thinking token**
+#     口径——入站读 `completion_tokens_details.reasoning_tokens`，出口在已知时
+#     输出 `output_tokens_details.thinking_tokens`，未上报不写 0 占位。落点
+#     server/routers/anthropic.py::_usage_fields（流式与非流式共用）。回归
+#     server/tests/test_anthropic_messages.py。
+#     同提交的「非流式错误改用 Anthropic 信封（`{"type":"error","error":{…}}`）」：
+#     本仓 anthropic.py 的 `_err()` 早已统一发 Anthropic 形状，无需改。
+#   · 已取 `c006bd1e5b9f`（内容拒答与图片护栏）：CodeArts 侧落地，完整事实与
+#     回归写在 codearts-ref.txt（`InferHub.ModelArts.81011.403` → 400
+#     `content_rejected`；图片 base64 总量 > 9.5 MiB 本地 400 `image_too_large`）。
+#     同提交的 CodeBuddy `11101 unsupported content type` fail-fast 本仓无该平台。
+#   · 协议事实（`fcaef25ce6de`，COD-262 CORS）：浏览器直连 Web 前端
+#     （LobeChat / NextChat）会因缺 `Access-Control-Allow-Origin` 被拦。本仓是
+#     反代网关 + 独立面板，前端与 API 同源、无浏览器直连第三方前端的需求，
+#     不引入可配置 CORS 白名单中间件；若将来要开，落点是 app 级中间件。
+#   · 未取 `d2bda2421699`（Anthropic 原生出站保留 `cache_control` / mid-session
+#     system / thinking 块）：本仓 /v1/messages 出口走 OpenAI 形状的 chat 管线，
+#     没有「按 Anthropic 原生重建消息块」这一层，`cache_control`（含 ttl）没有
+#     落点。同提交的「USAGE 必须先于 FINISH 产出」本仓流式收尾已按此顺序。
+#   · 未取 `8ef3a8c987c5`（CodeBuddy 适配 WorkBuddy Code 5.0 出站身份：CLI
+#     2.107.0 → 2.190.0 / 新增 CODEBUDDY_CLI_VERSION 覆盖 / conversation_seed
+#     派生 X-Conversation-ID）：本仓没有 CodeBuddy 平台适配层（WorkBuddy 走
+#     workbuddy-panel-ref.txt 那条线，身份版本已跟到 5.13.1）。
+#   · 未取 `99128cda3c78`（opencode_go `GET /v1/usage` 额度探测，rolling /
+#     weekly / monthly 三窗口取最紧）：本仓没有 opencode_go 平台适配层。
+#   · 未取 `42f30efbf712`（Responses `type:"custom"` 自由文本工具桥接）：
+#     本仓 server/routers/responses.py 已实现 custom 工具（`custom_tool_call` /
+#     `custom_tool_call_input.delta/.done`、`tool_choice {type:"custom"}`、
+#     连续 reasoning / assistant / tool_call 合并为同一 assistant 回合），
+#     回归见 server/tests/test_responses_api.py，无需改。
+#   · 未取 `7645750d7996`（首字前同号重开一次，保上游前缀缓存）：本仓轮转器没有
+#     `emitted` 语义与「同号重开」计数位；这是参考仓 Go 引擎的调度增强，记档备查。
+#   · 未取 `01dcaf6d63d5`（零输出重试路径补收尾帧 FINISH 改挂起）：同上，属
+#     参考仓 translate/finish 生命周期重构后的补丁，本仓流式收尾是另一套实现。
+#   · 协议事实（`d6cbd901fcfa`，改名 1214 → deepseek-v4.1-flash）：本仓
+#     raccoon / codearts / meoo 目录早已用 `deepseek-v4.1-flash-1017` 新名，
+#     raccoon 还保留旧 id 别名给过期缓存，无需改。
+#   · 其余本批提交（COD-260 `--state` 校验顺序、COD-261 backend timeout 参数、
+#     COD-254/253/245 文档与 README 口径、COD-248 样本目录、COD-247
+#     empty_dataset、COD-249 pytest-xdist CI、`6ceb0ec32e61` web 依赖组、
+#     `e2920898ebe0` python 依赖组）：参考仓自己的脚本 / 文档 / CI / 依赖，
+#     本仓没有对应脚本或测试基建，不适用。
+
 

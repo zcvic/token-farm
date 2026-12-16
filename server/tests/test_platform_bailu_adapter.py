@@ -5,7 +5,9 @@
 钉住的关键事实（协议来自 `magpie-community/plugins/packages/bailucode`，MIT）：
 
   · 对话 / 目录走 OpenAI 兼容网关（API Key）；积分 / 签到走门户 Cookie；
-  · 门户页面内嵌 `var S`，`credits = planRemain + addonTokens/1000`；
+  · 门户页面内嵌钱包数据（2026-12-14 起为 `<script id="wl-boot-data">` 的
+    `state` + `tokensPerCredit`；旧页面为 `var S`），
+    `credits = planRemain + addonTokens/tokensPerCredit`（旧页面固定 1000）；
   · 无 ticket 签到被拒时如实报「需人机验证」，绝不伪造成功；
   · 只有门户 Cookie、没有 API Key 的账号不参与推理选号，但仍可签到。
 """
@@ -107,6 +109,54 @@ class BailuClientTest(unittest.TestCase):
         self.assertEqual(data['credits'], 15)          # 10 + 5000/1000
         self.assertEqual(data['addon_credits'], 5.0)
         self.assertEqual(data['used'], 3.0)
+
+    def test_extract_boot_reads_wl_boot_data(self) -> None:
+        """2026-12-14 起页面用 <script id="wl-boot-data"> 下发钱包 + 换算率。"""
+        html = (
+            '<html><body>'
+            '<script id="wl-boot-data" type="application/json">'
+            '{"version":"202612140002","tokensPerCredit":500,'
+            '"state":{"code":{"planRemain":10,"addonTokens":5000}}}</script>'
+            '</body></html>')
+        state, rate = client._extract_boot(html)
+        self.assertEqual(rate, 500.0)
+        self.assertEqual(state['code']['planRemain'], 10)
+        # `_extract_boot` 只解析：换算率由 `portal_state` 注入 `_tokensPerCredit`
+        # 后才生效（注入前回落旧口径 1000）。
+        self.assertEqual(client.credits_from_state(state)['credits'], 15)
+        state[client._BOOT_RATE_KEY] = rate
+        data = client.credits_from_state(state)
+        self.assertEqual(data['credits'], 20)          # 10 + 5000/500
+        self.assertEqual(data['addon_credits'], 10.0)
+
+    def test_extract_boot_falls_back_to_legacy_var_s(self) -> None:
+        html = 'x var S = {"code":{"planRemain":1,"addonTokens":1000}}; y'
+        state, rate = client._extract_boot(html)
+        self.assertEqual(rate, C.ADDON_TOKENS_PER_CREDIT)
+        self.assertEqual(client.credits_from_state(state)['credits'], 2)
+
+    def test_extract_boot_rejects_garbage(self) -> None:
+        self.assertIsNone(client._extract_boot('<html>nothing</html>'))
+        bad = ('<script id="wl-boot-data" type="application/json">'
+               '{"tokensPerCredit":500}</script>')       # 缺 state
+        self.assertIsNone(client._extract_boot(bad))
+
+    def test_credits_state_rate_overrides_legacy_divisor(self) -> None:
+        """`_tokensPerCredit` 优先于固定 1000，且非法值回落。"""
+        state = _state(plan_remain=0, addon_tokens=3000)
+        state[client._BOOT_RATE_KEY] = 500
+        self.assertEqual(client.credits_from_state(state)['credits'], 6)
+        state[client._BOOT_RATE_KEY] = 0
+        state['tokensPerCredit'] = -1
+        self.assertEqual(client.credits_from_state(state)['credits'], 3)
+
+    def test_credits_quota_falls_back_to_max_plus_addon(self) -> None:
+        state = _state(plan_remain=5, addon_tokens=0)
+        state['api'] = {'usedEff': 30, 'quota': 25, 'addonRem': 4}
+        data = client.credits_from_state(state)
+        self.assertEqual(data['quota'], 34.0)          # max(25,30)+4
+        state['api']['quotaEff'] = 40
+        self.assertEqual(client.credits_from_state(state)['quota'], 40.0)
 
     def test_parse_models_handles_shapes(self) -> None:
         self.assertEqual(

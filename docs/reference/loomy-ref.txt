@@ -133,3 +133,32 @@
 #   · tests/test_httpc_pool.py / test_true_stream.py / support.py：参考仓连接池与
 #     server.py 的用例，本仓没有对应实现，不适用。
 
+# 未同步评估（loomy，2026-12-16，checked cee074d96f）
+#   · `cee074d96f`（等头预算按 prompt 缩放 / 大 prompt 先发头保活 / 链路异常
+#     免熔断）：2026-12-15 实锤——固定 20s 统管「上传请求体 + 等响应头」把大
+#     prompt 的流式全砍成 504（2 小时 44 次尝试 0 成功，非流式 600s 时限却能通）。
+#     上游回头慢是 **prefill，不是连接已死**。参考仓拆成三段时限：
+#       - 连接/握手 `min(open_budget, 30s)`，失败换新连接重试一次；
+#       - 上传请求体 `write_timeout = min(open_budget, 60s)`（per-send 停顿上限）；
+#       - 等响应头 `open_budget = min(180s, 20s + est_prompt_tokens/300)`，
+#         池化连接另封顶 45s（死连接要尽快发现并换新连接，不陪它等满长预算）。
+#     估算 prompt ≥ 12000 token 时**先发头保活**（200 + `: ping`，之后每 15s 一条，
+#     账号尝试在心跳后面继续；全失败发错误收尾帧），代价是这类请求 HTTP 状态码
+#     恒为 200、上游错误只在帧里；小 prompt 仍如实回 429/502。心跳回调返回
+#     False（下游已断）抛 `ClientGone`，放弃本次打开、不重试、不记账号失败。
+#     本仓不取：
+#       - 这套针对参考仓手写 httpc（池化连接 60s keepalive 会被中间设备静默丢弃）；
+#         本仓走 httpx 连接池，keepalive_expiry 默认 5s，窗口小得多，且 httpx 不能
+#         按 phase 改 socket 超时（只能拆 client / 用 asyncio.wait_for 包 send），
+#         属连接层重构——与「不引入 httpc.py」同一条既有偏离。
+#       - 「先发头保活」把状态码改成恒 200，本仓 loomy 适配层如实回 401/502/429，
+#         这个语义代价不想吃；本仓 SSE 侧（server/platforms/sse.py）已有
+#         `disconnected()` 与 `idle_timeout`（按「距上一个有内容的 chunk」计时，
+#         保活/空帧不续命）两条健康检查，足够覆盖「客户端走了 / 上游挂着不出字」。
+#       - 协议事实仍记档：**上游 prefill 慢不等于连接死**。本仓 loomy 的
+#         `idle_timeout` 是平台设置（面板可调，默认 60s），调大即覆盖同类病例；
+#         若将来实测 32K prompt 频繁 504，再考虑按 prompt 大小放大 idle 预算。
+#   · 同提交的面板「账号池单账号实测」按钮（panel.test_account，超时
+#     panel_test_timeout_seconds）：参考仓内嵌面板的运维入口，本仓面板已有
+#     账号探测（/accounts/probe-models 等），不移植。
+

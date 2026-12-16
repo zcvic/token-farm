@@ -14,20 +14,20 @@ const (
 	// defaultClientVersionCN / defaultClientVersionGlobal 出站 WorkBuddy 客户端版本段
 	// （UA 的 `WorkBuddy/<ver>` 与白名单头组的 X-IDE-Version）。
 	//
-	// 取值来自官方分发包（2026-12-12 复核：CN 5.12.3 真机探针，GL 5.12.4 静态拆包）：
+	// 取值来自官方分发包（2026-12-16 复核：CN 5.13.1 与 GL 5.12.5 均拆包 + 动态抓包双证）：
 	//
-	//	国内版 WorkBuddy    5.12.3（endpoint www.workbuddy.cn）
-	//	国际版 WorkBuddy AI 5.12.4（endpoint www.workbuddy.ai）
+	//	国内版 WorkBuddy    5.13.1（endpoint www.workbuddy.cn）
+	//	国际版 WorkBuddy AI 5.12.5（endpoint www.workbuddy.ai）
 	//
 	// **必须按 realm 分开**：两侧分发包不同档，全局一个值会把国际号的 UA 拼成
-	// 「5.12.3 + CLI/2.181.0」这种官方不存在的组合。config upstream.client_version
+	// 「5.13.1 + CLI/2.185.0」这种官方不存在的组合。config upstream.client_version
 	// 可覆盖（空 = 按 realm 取内置默认）。
-	defaultClientVersionCN     = "5.12.3"
-	defaultClientVersionGlobal = "5.12.4"
+	defaultClientVersionCN     = "5.13.1"
+	defaultClientVersionGlobal = "5.12.5"
 	// defaultCliVersion* 出站 UA 中 `CLI/<ver>` 段版本 = 各分发包内置的
-	// @genie/agent-cli，**随包走**：国内 5.12.3 与国际 5.12.4 当前都带 2.181.0。
+	// @genie/agent-cli，**随包走**：国内 5.13.1 带 2.185.0，国际 5.12.5 仍 2.181.0。
 	// config upstream.cli_version 可覆盖（空 = 按 realm 取默认）。
-	defaultCliVersionCN     = "2.181.0"
+	defaultCliVersionCN     = "2.185.0"
 	defaultCliVersionGlobal = "2.181.0"
 
 	// defaultClientIdentityPlatform / defaultClientIdentityProduct 桌面端
@@ -53,7 +53,7 @@ func originRefererFor(a *auth.Auth) string {
 }
 
 // clientVersion 生效的 WorkBuddy 客户端版本：Client.ClientVersion 非空则取之，
-// 否则按 realm 取内置默认（CN 5.12.3 / global 5.12.4）。
+// 否则按 realm 取内置默认（CN 5.13.1 / global 5.12.5）。
 func (c *Client) clientVersion(a *auth.Auth) string {
 	if c != nil && c.ClientVersion != "" {
 		return c.ClientVersion
@@ -125,8 +125,8 @@ func clientIdentityProductFor(a *auth.Auth) string {
 // dropClientIdentityHeaders 撤掉 injectClientIdentityHeaders 注入的三头，供
 // **小程序口径**的请求使用：这些路径先经 BillingHeaders（CN 号会把三头打上）
 // 再覆写 X-Client-Platform: miniprogram，不撤就会发出
-// `5.12.3 / miniprogram / WorkBuddy`——桌面端不会说 miniprogram，小程序也不会
-// 自报 5.12.3 与 WorkBuddy（真机小程序是 2.4.0 / mp-weixin / workbuddy-mp）。
+// `5.13.1 / miniprogram / WorkBuddy`——桌面端不会说 miniprogram，小程序也不会
+// 自报 5.13.1 与 WorkBuddy（真机小程序是 2.4.0 / mp-weixin / workbuddy-mp）。
 func (c *Client) dropClientIdentityHeaders(req *http.Request) {
 	req.Header.Del("X-Client-Version")
 	req.Header.Del("X-Client-Platform")
@@ -135,8 +135,8 @@ func (c *Client) dropClientIdentityHeaders(req *http.Request) {
 
 // uaBrandFor 出站 UA 的**品牌段**：按 realm 取，两版形态不同。
 //
-// CN 5.12.3 → `WorkBuddy`（驼峰 productName 原样）；
-// global 5.12.4 → `workbuddy-ai`（Electron userAgentFallback 的 asciiSlug：非字母
+// CN 5.13.1 → `WorkBuddy`（驼峰 productName 原样）；
+// global 5.12.5 → `workbuddy-ai`（Electron userAgentFallback 的 asciiSlug：非字母
 // 数字换成 `-` 并转小写）。此前 global 用 `WorkBuddy AI`（带空格）是旧证据，
 // 与真机不符，品牌段错曾触发上游 403 code 11140 "request illegal"。
 func uaBrandFor(a *auth.Auth) string {
@@ -152,8 +152,8 @@ func uaBrandFor(a *auth.Auth) string {
 // 首段**恒为驼峰 `WorkBuddy`**（SDK 把 productName 的驼峰形态写死），只有第二段
 // 按 realm 换品牌 slug：
 //
-//	CN 5.12.3    → WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0
-//	global 5.12.4 → WorkBuddy/5.12.4 workbuddy-ai/5.12.4 CLI/2.181.0
+//	CN 5.13.1    → WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0
+//	global 5.12.5 → WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0
 //
 // 官方无任何 UA 随机化，故默认确定性。realm 判定委托 auth.Realm()（含全局开关
 // 逃生门）。
@@ -188,8 +188,8 @@ func (c *Client) userAgent(a *auth.Auth) string {
 // RPC 族覆盖 /v2/report、/v2/chat/busy、/console/as/*、refresh、user-asset、
 // portal/*：
 //
-//	CN 5.12.3    → WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0
-//	global 5.12.4 → workbuddy-ai/5.12.4 workbuddy-ai/5.12.4 CLI/2.181.0
+//	CN 5.13.1    → WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0
+//	global 5.12.5 → workbuddy-ai/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0
 //
 // CN 下与 userAgent 同值（品牌段本来就是驼峰），只有 global 会分叉——旧实现让
 // global 的 RPC 请求也发 `WorkBuddy/…` 首段，与真机不符。
@@ -206,7 +206,7 @@ func (c *Client) rpcUAFor(a *auth.Auth) string {
 // 语义对齐官方 application-manifest.js:27590-27601（banner 白名单接口显式头组）：
 // 这类接口用单段 `WorkBuddy/<clientVersion>`（不带 CLI 段——官方 banner 显式覆写 UA
 // 为 `WorkBuddy/<pkgVer>`，RestOperations 层的 CLI 扩展段被业务层固化覆盖掉）。
-// 版本段同样按 realm 取（CN 5.12.3 / global 5.12.4）。
+// 版本段同样按 realm 取（CN 5.13.1 / global 5.12.5）。
 // 默认（client_name 空）即生效（伪造官方桌面端指纹）；
 // 显式 client_name="SaaS" 则不设 UA（还原旧行为，Go 默认 UA）。
 func (c *Client) billingUA(a *auth.Auth) string {
@@ -253,7 +253,7 @@ func (c *Client) CommonHeaders(req *http.Request, a *auth.Auth) {
 	req.Header.Set("Referer", origin+"/")
 	// User-Agent 按账号 realm 切换版本与品牌段（RPC 层形态，见 rpcUAFor）。
 	req.Header.Set("User-Agent", c.rpcUAFor(a))
-	// 5.12.3 的 X-Client-* 身份头：按 realm 隔离注入（国际版不发），见
+	// 5.13.1 的 X-Client-* 身份头：按 realm 隔离注入（国际版不发），见
 	// injectClientIdentityHeaders。放在这里是因为 chat / refresh / v3-config /
 	// console / report / busy 各族都从 CommonHeaders 起头，一处覆盖 RPC 层全部路径。
 	c.injectClientIdentityHeaders(req, a)
@@ -500,8 +500,18 @@ func (c *Client) BillingHeaders(req *http.Request, a *auth.Auth) {
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/json")
 	c.injectCodeBuddyRequest(req)
-	// Accept-Language 按 realm 切（D5）：billing 域未走 CommonHeaders，单独注入。
-	req.Header.Set("Accept-Language", acceptLanguageFor(a))
+	// Accept-Language 只在三条资源包明细上出现（2026-12-16 CN 5.13.1 / GL 5.12.5
+	// 动态抓包：CN `zh`、GL `en`）；签到族等其余 billing 路径**不发**，别学旧实现
+	// 的全路径注入（那是多出来的形态）。
+	if p := req.URL.Path; strings.HasSuffix(p, "/billing/meter/get-user-resource-summary") ||
+		strings.HasSuffix(p, "/billing/meter/get-user-resource-paid-packages") ||
+		strings.HasSuffix(p, "/billing/meter/get-user-resource-free-packages") {
+		lang := "zh"
+		if c != nil && c.globalOn(a) {
+			lang = "en"
+		}
+		req.Header.Set("Accept-Language", lang)
+	}
 	if c != nil && c.UserAgent != "" {
 		req.Header.Set("User-Agent", c.UserAgent)
 	} else if ua := c.billingUA(a); ua != "" {

@@ -378,6 +378,32 @@ class ResponseTranslationTest(unittest.TestCase):
         self.assertEqual(out['usage']['cache_read_input_tokens'], 60)
         self.assertEqual(out['usage']['input_tokens'], 40)
 
+    def test_reasoning_tokens_map_to_thinking_tokens(self) -> None:
+        """上游 `completion_tokens_details.reasoning_tokens` → Anthropic 明细位。
+
+        Claude Code 的用量展示按 `output_tokens_details.thinking_tokens` 认
+        思考部分（raccoon/coding2api `e87b9894c54f`）；`output_tokens` 已含
+        思考量，这里只补明细位。
+        """
+        out = to_anthropic_response({
+            'choices': [{'message': {'role': 'assistant', 'content': 'x'},
+                         'finish_reason': 'stop'}],
+            'usage': {'prompt_tokens': 10, 'completion_tokens': 50,
+                      'completion_tokens_details': {'reasoning_tokens': 40}},
+        }, 'm')
+        self.assertEqual(out['usage']['output_tokens_details'],
+                         {'thinking_tokens': 40})
+        self.assertEqual(out['usage']['output_tokens'], 50)
+
+    def test_no_reasoning_tokens_means_no_detail_field(self) -> None:
+        """未上报思考量时**不写** `output_tokens_details`（0 占位会误导展示）。"""
+        out = to_anthropic_response({
+            'choices': [{'message': {'role': 'assistant', 'content': 'x'},
+                         'finish_reason': 'stop'}],
+            'usage': {'prompt_tokens': 10, 'completion_tokens': 5},
+        }, 'm')
+        self.assertNotIn('output_tokens_details', out['usage'])
+
     def test_tool_call_becomes_tool_use(self) -> None:
         out = to_anthropic_response({
             'choices': [{

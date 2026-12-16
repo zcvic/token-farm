@@ -158,8 +158,11 @@ class SoloDeviceIdTest(unittest.TestCase):
         self.assertEqual(headers['X-Device-Id'], '1839902393428953')
 
     def test_invalid_raw_derives_legal_stable_id(self) -> None:
-        for raw in ('d' * 32, '0', str(self.MAX + 1), ''):
-            with self.subTest(raw=raw):
+        # 非 ASCII 数字（全角 / 阿拉伯-印度）与超长数字串都算非法：
+        # `isdigit()` 会放过前者（进头就 UnicodeEncodeError），int() 会拒绝后者。
+        for raw in ('d' * 32, '0', str(self.MAX + 1), '', '١٢٣', '１２３',
+                    '1' * 5000):
+            with self.subTest(raw=raw[:20]):
                 first = client.fingerprint.normalize_device_id(
                     raw, uid='u1', token='tok')
                 self.assertTrue(first.isdigit())
@@ -189,6 +192,54 @@ class SoloDeviceIdTest(unittest.TestCase):
                 self.assertTrue(0 < int(device) <= self.MAX)
                 again = client.solo_headers({'uid': uid, 'token': 't'})
                 self.assertEqual(again['X-Device-Id'], device)
+
+
+class CheckinDeviceIdTest(unittest.TestCase):
+    """签到端点设备号（COD-244）：每次新号、与数据面解耦、上限统一。"""
+
+    MIN = client.fingerprint.CHECKIN_DEVICE_ID_MIN
+    MAX = client.fingerprint.TRAE_DEVICE_ID_MAX
+
+    def test_generates_fresh_legal_decimal(self) -> None:
+        seen: set[str] = set()
+        for _ in range(20):
+            value = client.fingerprint.checkin_device_id()
+            self.assertTrue(value.isascii() and value.isdigit())
+            self.assertTrue(self.MIN <= int(value) <= self.MAX)
+            seen.add(value)
+        self.assertGreater(len(seen), 1)  # 每次调用都换新号，不是稳定派生
+
+    def test_status_and_claim_pass_fresh_device_id(self) -> None:
+        captured: list[dict] = []
+
+        async def fake_request_json(account, path, body, **kwargs):
+            captured.append({'path': path, 'headers': kwargs.get('headers') or {}})
+            return {'checked_in': False, 'credits': 100}
+
+        with mock.patch.object(client, 'request_json', new=fake_request_json):
+            _run(client.checkin_status({'realm': 'cn'}))
+        status_id = captured[0]['headers'].get('X-Device-Id', '')
+        self._assert_legal_fresh(status_id)
+
+        with mock.patch.object(client, 'request_json', new=fake_request_json), \
+                mock.patch.object(client, 'checkin_status',
+                                  new=mock.AsyncMock(side_effect=[
+                                      {'checked_in': False, 'credits': 100},
+                                      {'checked_in': True, 'credits': 100},
+                                  ])), \
+                mock.patch.object(client, 'checkin_credited',
+                                  new=mock.AsyncMock(return_value=None)):
+            out = _run(client.claim_checkin({'realm': 'cn'}, confirm_delay=0,
+                                            attempts=1))
+        self.assertTrue(out['ok'])
+        claim_id = captured[1]['headers'].get('X-Device-Id', '')
+        self._assert_legal_fresh(claim_id)
+        # 每个请求独立新号：不会落到数据面的稳定派生 / 登录 deviceId。
+        self.assertNotEqual(status_id, claim_id)
+
+    def _assert_legal_fresh(self, value: str) -> None:
+        self.assertTrue(value.isascii() and value.isdigit())
+        self.assertTrue(self.MIN <= int(value) <= self.MAX)
 
 
 class BodyTest(unittest.TestCase):

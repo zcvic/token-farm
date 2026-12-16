@@ -19,6 +19,12 @@ from . import constants as C
 DEFAULT_CONTEXT = 262144
 DEFAULT_MAX_TOKENS = 131072
 
+# 目录外 id 的窗口校正（参考仓 mobook 0.9.3 的 CONTEXT_OVERRIDES）：这两个
+# 从实时清单「show-all」带进来时网关不给数字 —— minimax-m4 实测
+# prompt_tokens=1004010 且针尖召回正确 → 1000000；glm-5.4 实测 1007824 →
+# 1048576（GLM 家族 1M 口径）。快照里也有同 id，这里覆盖的是「快照没命中」分支。
+CONTEXT_OVERRIDES = {'minimax-m4': 1000000, 'glm-5.4': 1048576}
+
 
 def _int(value: object, default: int = 0) -> int:
     try:
@@ -122,7 +128,7 @@ def curated(show: object) -> list[dict]:
         merged.append({
             'id': str(meta.get('id') or '').strip(),
             'name': str(meta.get('name') or meta.get('id') or ''),
-            'context_length': DEFAULT_CONTEXT,
+            'context_length': CONTEXT_OVERRIDES.get(model_id, DEFAULT_CONTEXT),
             'max_tokens': DEFAULT_MAX_TOKENS,
             'multiplier': meta.get('multiplier'),
         })

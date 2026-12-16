@@ -192,6 +192,117 @@ class AStudioClientTest(unittest.TestCase):
         self.assertTrue(body['stream'])
         self.assertEqual(body['input'][0]['role'], 'user')
 
+    def test_responses_body_carries_user_when_given(self) -> None:
+        """桌面端内置连接在体里放 `user: <uid>`（参考仓 astudio 0.2.11）。"""
+        body = client.responses_body({'model': 'spark-x2.6', 'messages': []},
+                                     'u-9')
+        self.assertEqual(body['user'], 'u-9')
+        self.assertNotIn('user', client.responses_body(
+            {'model': 'spark-x2.6', 'messages': []}))
+
+    def test_model_headers_carry_desktop_identity(self) -> None:
+        headers = client._model_headers('tok')
+        self.assertEqual(headers['clientType'], C.CLIENT_TYPE)
+        self.assertEqual(headers['studioVersion'], C.STUDIO_VERSION)
+        self.assertEqual(headers['Authorization'], 'Bearer tok')
+
+    def test_model_uid_prefers_jwt_uid(self) -> None:
+        """uid 以凭据 JWT 为准，手填 auth 的 uid 只是兜底。"""
+        import base64
+        payload = base64.urlsafe_b64encode(
+            json.dumps({'uid': 'jwt-u'}).encode()).decode().rstrip('=')
+        token = f'h.{payload}.s'
+        self.assertEqual(client._model_uid({'key': token, 'uid': 'typed'}),
+                         'jwt-u')
+        self.assertEqual(client._model_uid({'key': 'not-a-jwt', 'uid': 'typed'}),
+                         'typed')
+        self.assertEqual(client._model_uid({}), '')
+        self.assertEqual(client._model_uid({'key': 'x.', 'uid': ''}), '')
+
+    def test_peek_stream_maps_no_order_to_429(self) -> None:
+        """HTTP 200 流里正文之前的「no valid authorization」= 429 配额用尽。"""
+        response = FakeResponse([_sse(
+            {'type': 'response.created', 'response': {}},
+            {'type': 'error',
+             'error': {'message': 'no valid authorization: the account lacks '
+                                  'an active order'}},
+        )])
+
+        async def run():
+            return [e async for e in await client._peek_stream(response)]
+
+        with self.assertRaises(PlatformError) as ctx:
+            asyncio.run(run())
+        self.assertEqual(ctx.exception.status, 429)
+        self.assertEqual(ctx.exception.code, 'quota_exceeded')
+        self.assertIn('no valid authorization', ctx.exception.message)
+        self.assertIn('配额', ctx.exception.message)
+
+    def test_peek_stream_passes_through_to_first_answer(self) -> None:
+        """开头事件（created）不吞：peek 后接回，正文事件一个不少。"""
+        response = FakeResponse([_sse(
+            {'type': 'response.created', 'response': {}},
+            {'type': 'response.output_text.delta', 'delta': '答'},
+            {'type': 'response.completed', 'response': {'usage': {}}},
+        )])
+
+        async def run():
+            return [e async for e in await client._peek_stream(response)]
+
+        kinds = [e.get('type') for e in asyncio.run(run())]
+        self.assertEqual(kinds, ['response.created', 'response.output_text.delta',
+                                 'response.completed'])
+
+    def test_peek_stream_lets_late_error_through(self) -> None:
+        """正文事件之后的错误不归 429（与上游「其余原样透传」一致）。"""
+        response = FakeResponse([_sse(
+            {'type': 'response.output_text.delta', 'delta': '答'},
+            {'type': 'error', 'error': {'message': 'no valid authorization'}},
+        )])
+
+        async def run():
+            return [e async for e in await client._peek_stream(response)]
+
+        kinds = [e.get('type') for e in asyncio.run(run())]
+        self.assertEqual(kinds, ['response.output_text.delta', 'error'])
+
+    def test_chat_no_order_stream_raises_quota(self) -> None:
+        response = FakeResponse([_sse(
+            {'type': 'response.created', 'response': {}},
+            {'type': 'response.failed',
+             'response': {'error': {
+                 'message': 'no valid authorization: the account lacks an '
+                            'active order, has insufficient quota, or the '
+                            'order is invalid'}}},
+        )])
+
+        async def fake_open(auth, payload, **kwargs):
+            return response
+
+        with mock.patch.object(client, '_open_responses', new=fake_open):
+            with self.assertRaises(PlatformError) as ctx:
+                asyncio.run(client.chat({'key': 'k', 'uid': 'u'},
+                                        {'model': 'xdeepseek-v4-pro',
+                                         'messages': []}))
+        self.assertEqual(ctx.exception.status, 429)
+        self.assertEqual(ctx.exception.code, 'quota_exceeded')
+        self.assertTrue(response.closed)      # 判失败也要关上游连接
+
+    def test_open_chat_no_order_raises_quota(self) -> None:
+        response = FakeResponse([_sse(
+            {'type': 'error',
+             'error': {'message': 'no valid authorization'}})])
+
+        async def fake_open(auth, payload, **kwargs):
+            return response
+
+        with mock.patch.object(client, '_open_responses', new=fake_open):
+            with self.assertRaises(PlatformError) as ctx:
+                asyncio.run(client.open_chat({'key': 'k'},
+                                             {'model': 'xdeepseek-v4-pro'}))
+        self.assertEqual(ctx.exception.status, 429)
+        self.assertTrue(response.closed)
+
     def test_stream_translates_to_openai_chunks(self) -> None:
         response = FakeResponse([_sse(
             {'type': 'response.created', 'response': {}},

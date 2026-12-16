@@ -182,9 +182,15 @@ class BillingHeaderTest(_Base):
         for k in ('X-User-Id', 'X-Enterprise-Id', 'X-Tenant-Id', 'X-Domain'):
             self.assertNotIn(k, h, f'{k} 不该以空值发出')
 
-    def test_accept_language_follows_realm(self) -> None:
+    def test_billing_omits_accept_language(self) -> None:
+        """billing 域**不发** Accept-Language（2026-12-16 CN 5.13.1 / GL 5.12.5 抓包）。
+
+        只有三条资源包明细路径带该头（CN `zh` / GL `en`）；签到 / 积分 / trial
+        都不带，chat 域才是 zh-CN / en-US。
+        """
         _run(tencent.checkin(self.AUTH, 'cn'))
-        self.assertEqual(self._last()[2]['headers'].get('Accept-Language'), 'zh-CN')
+        self.assertNotIn('Accept-Language', self._last()[2]['headers'])
+        self.assertEqual(realm.headers('cn').get('Accept-Language'), 'zh-CN')
 
 
 class RegionSubmissionTest(_Base):

@@ -5,8 +5,9 @@ import csv
 import io
 import re
 import time
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
 from .. import db, keysvc, security
 from ..services import accountlog
@@ -266,6 +267,11 @@ def list_logs(
     ip: str | None = None,
     request_id: str | None = None,
     days: int | None = None,
+    # issue #531：显式时间窗的查询名是 `from` / `to`（`from` 是 Python 关键字）。
+    # 用 Annotated 形式而不是 `= Query(...)` 默认值：后者在测试直接调用本函数时
+    # 会把 Query 对象当参数值传进来（`int(Query)` 直接 500）。
+    from_ts: Annotated[int | None, Query(alias='from')] = None,
+    to_ts: Annotated[int | None, Query(alias='to')] = None,
     realm: str | None = None,
     platform: str | None = None,
     account: str | None = None,
@@ -303,6 +309,13 @@ def list_logs(
         d = min(3650, max(1, int(days)))
         where.append('l.ts >= ?')
         args.append(int(time.time()) - d * 86400)
+    # 显式时间窗（issue #531，epoch 秒，闭区间）：与 days 可叠加，最终取交集。
+    if from_ts is not None:
+        where.append('l.ts >= ?')
+        args.append(int(from_ts))
+    if to_ts is not None:
+        where.append('l.ts <= ?')
+        args.append(int(to_ts))
     if key_id and key_id not in ('all', ''):
         # 非数字会 int() 抛错 → 500。这里显式拦成 400，避免用非法输入探测
         try:

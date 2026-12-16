@@ -10,8 +10,8 @@ import (
 
 // globalUAString global realm 默认出站 UA：第二段品牌为官方国际版的 slug
 // `workbuddy-ai`（Electron userAgentFallback 的 asciiSlug 形态），版本段按 realm
-// 取内置默认（global 5.12.4 / CLI 2.181.0）。
-const globalUAString = "WorkBuddy/5.12.4 workbuddy-ai/5.12.4 CLI/2.181.0"
+// 取内置默认（global 5.12.5 / CLI 2.181.0）。
+const globalUAString = "WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0"
 
 // TestChatHeadersGlobalRealm global 账号的 chat 请求头对齐 intl 三件套：
 //  1. UA 第二段为 `workbuddy-ai/<v>`（非 CN 的 `WorkBuddy/<v>`）；
@@ -127,8 +127,8 @@ func TestChatHeadersCNNoEnterpriseZeroRegression(t *testing.T) {
 }
 
 // TestDefaultWorkBuddyUAForGlobal UA 品牌段与版本段按 realm 切换的单元级断言：
-// global → 第二段 `workbuddy-ai` 且 5.12.4/2.181.0；CN → 第二段 `WorkBuddy` 且
-// 5.12.3/2.181.0。
+// global → 第二段 `workbuddy-ai` 且 5.12.5/2.181.0；CN → 第二段 `WorkBuddy` 且
+// 5.13.1/2.185.0。
 func TestDefaultWorkBuddyUAForGlobal(t *testing.T) {
 	c := &Client{}
 	if got := c.defaultWorkBuddyUAFor(&auth.Auth{}); got != defaultUAString {
@@ -141,6 +141,51 @@ func TestDefaultWorkBuddyUAForGlobal(t *testing.T) {
 	c2 := &Client{ClientVersion: "6.0.0"}
 	if got := c2.defaultWorkBuddyUAFor(&auth.Auth{Domain: "www.workbuddy.ai"}); got != "WorkBuddy/6.0.0 workbuddy-ai/6.0.0 CLI/2.181.0" {
 		t.Errorf("defaultWorkBuddyUAFor(global, v6) = %q", got)
+	}
+}
+
+// TestBillingHeadersAcceptLanguageOnlyOnResourceDetail 2026-12-16 动态抓包
+// （CN 5.13.1 / GL 5.12.5）：billing 域只有三条资源包明细带 Accept-Language
+// （CN `zh` / GL `en`），签到族与其余路径都不发。
+func TestBillingHeadersAcceptLanguageOnlyOnResourceDetail(t *testing.T) {
+	const base = "https://www.workbuddy.ai/console/api/v2/billing/meter/"
+	detail := []string{
+		"get-user-resource-summary",
+		"get-user-resource-paid-packages",
+		"get-user-resource-free-packages",
+	}
+	others := []string{"get-user-resource", "daily-checkin", "trial"}
+	a := &auth.Auth{AccessToken: "at", UID: "g1", Domain: "www.workbuddy.ai"}
+	c := &Client{GlobalEnabled: true}
+	for _, p := range detail {
+		req := mustRequest(t)
+		u := *req.URL
+		u.Path = strings.TrimSuffix(base, "/") + "/" + p
+		req.URL = &u
+		c.BillingHeaders(req, a)
+		if got := req.Header.Get("Accept-Language"); got != "en" {
+			t.Errorf("%s global Accept-Language = %q want en", p, got)
+		}
+	}
+	for _, p := range detail {
+		req := mustRequest(t)
+		u := *req.URL
+		u.Path = strings.TrimSuffix(base, "/") + "/" + p
+		req.URL = &u
+		c.BillingHeaders(req, &auth.Auth{AccessToken: "at", UID: "u1"})
+		if got := req.Header.Get("Accept-Language"); got != "zh" {
+			t.Errorf("%s CN Accept-Language = %q want zh", p, got)
+		}
+	}
+	for _, p := range others {
+		req := mustRequest(t)
+		u := *req.URL
+		u.Path = strings.TrimSuffix(base, "/") + "/" + p
+		req.URL = &u
+		c.BillingHeaders(req, a)
+		if got := req.Header.Get("Accept-Language"); got != "" {
+			t.Errorf("%s Accept-Language = %q want none", p, got)
+		}
 	}
 }
 

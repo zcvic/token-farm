@@ -207,6 +207,35 @@ class MoBookCatalogTest(unittest.TestCase):
         books = next(m for m in models if m['id'] == 'booksgpt')
         self.assertEqual(books['multiplier'], 0.32)
 
+    def test_seed_context_windows_match_upstream(self) -> None:
+        """上下文窗口按参考仓 mobook 0.9.3 校正（静态 + 网关实测 + 官方文档）。"""
+        windows = {m['id']: m['context_length']
+                   for m in catalog.default_models()}
+        self.assertEqual(windows['kimi-k3.1-pro'], 1048576)
+        self.assertEqual(windows['kimi-k3'], 1048576)
+        self.assertEqual(windows['kimi-k2.8-preview'], 1048576)
+        self.assertEqual(windows['glm-5.3'], 1048576)
+        self.assertEqual(windows['glm-5.2'], 1048576)
+        self.assertEqual(windows['hy4'], 960000)
+        self.assertEqual(windows['hy4-flash'], 960000)
+        self.assertEqual(windows['minimax-m3'], 1000000)
+        self.assertEqual(windows['minimax-m4'], 1000000)
+        self.assertEqual(windows['glm-5.4'], 1048576)
+
+    def test_live_only_overrides_known_windows(self) -> None:
+        """目录外的两个 id 走实时清单时按实测覆盖窗口，不落 262144 默认。"""
+        seeds = [m for m in C.SEED_MODELS
+                 if m['id'] not in ('minimax-m4', 'glm-5.4')]
+        with mock.patch.object(C, 'SEED_MODELS', seeds):
+            rows = catalog.curated([{'id': 'minimax-m4', 'multiplier': 0.2},
+                                    {'id': 'glm-5.4', 'multiplier': 0.4},
+                                    {'id': 'brand-new', 'multiplier': 0.9}])
+        by_id = {m['id']: m for m in rows}
+        self.assertEqual(by_id['minimax-m4']['context_length'], 1000000)
+        self.assertEqual(by_id['glm-5.4']['context_length'], 1048576)
+        self.assertEqual(by_id['brand-new']['context_length'],
+                         catalog.DEFAULT_CONTEXT)
+
     def test_curated_overrides_name_and_rate(self) -> None:
         rows = catalog.curated([
             {'id': 'booksgpt', 'name': '均衡（新）', 'multiplier': 0.5},

@@ -104,6 +104,12 @@ DEFAULT_MODEL = 'booksgpt'
 # 用 `/modelgw/v1/model-show` 实时覆盖；这张表是未登录 / 接口失败时的启动值。
 # 上游随时会上新（2026-12 实测已多出 `minimax-m4` / `glm-5.4`），新模型由
 # `catalog.curated` 从实时清单收进来，不必改这里。
+#
+# 上下文窗口按参考仓 mobook 0.9.3（静态目录 + 网关实测 + 官方文档三路取证）校正：
+#   · Kimi K3 系列 / K2.8-Preview / GLM-5.2/5.3/5.3-Flash → 1048576（1M 口径）
+#   · hy4 / hy4-flash → 960000（网关报错的上限，直接采用）
+#   · minimax-m3 → 1000000（官网「up to 1M」）；minimax-m4 同样 1000000
+#     （网关实测 prompt_tokens=1004010 且针尖召回正确）
 SEED_MODELS: list[dict] = [
     {'id': 'eco', 'name': '快速', 'multiplier': 0.11,
      'context_length': 983616, 'max_tokens': 131072,
@@ -120,7 +126,7 @@ SEED_MODELS: list[dict] = [
     {'id': 'deepseek-v4-pro', 'name': 'DeepSeek-V4-Pro', 'multiplier': 0.42,
      'context_length': 1048576, 'max_tokens': 393216, 'reasoning': True},
     {'id': 'minimax-m4', 'name': 'MiniMax-M4', 'multiplier': 0.26,
-     'context_length': 262144, 'max_tokens': 131072,
+     'context_length': 1000000, 'max_tokens': 131072,
      'modalities': ['text', 'image']},
     {'id': 'doubao-seed-2-1-pro-260628', 'name': 'Doubao-Seed-2.1-Pro',
      'multiplier': 0.36, 'context_length': 262144, 'max_tokens': 131072,
@@ -144,36 +150,36 @@ SEED_MODELS: list[dict] = [
      'context_length': 983616, 'max_tokens': 131072,
      'modalities': ['text', 'image']},
     {'id': 'kimi-k3.1-pro-highspeed', 'name': 'Kimi-K3.1-Pro-HighSpeed',
-     'multiplier': 1.56, 'context_length': 262144, 'max_tokens': 131072,
+     'multiplier': 1.56, 'context_length': 1048576, 'max_tokens': 131072,
      'modalities': ['text', 'image']},
     {'id': 'kimi-k3.1-pro', 'name': 'Kimi-K3.1-Pro', 'multiplier': 0.78,
-     'context_length': 262144, 'max_tokens': 131072,
+     'context_length': 1048576, 'max_tokens': 131072,
      'modalities': ['text', 'image']},
     {'id': 'kimi-k3', 'name': 'Kimi-K3', 'multiplier': 1.18,
-     'context_length': 262144, 'max_tokens': 131072,
+     'context_length': 1048576, 'max_tokens': 131072,
      'modalities': ['text', 'image']},
     {'id': 'kimi-k2.8-preview', 'name': 'Kimi-K2.8-Preview', 'multiplier': 0.36,
-     'context_length': 262144, 'max_tokens': 131072,
+     'context_length': 1048576, 'max_tokens': 131072,
      'modalities': ['text', 'image']},
     {'id': 'kimi-k2.7-code', 'name': 'Kimi-K2.7-Code', 'multiplier': 0.36,
      'context_length': 262144, 'max_tokens': 131072,
      'modalities': ['text', 'image']},
     {'id': 'hy4', 'name': 'Tencent-Hy4', 'multiplier': 0.28,
-     'context_length': 262144, 'max_tokens': 65536,
+     'context_length': 960000, 'max_tokens': 65536,
      'modalities': ['text', 'image']},
     {'id': 'hy4-flash', 'name': 'Tencent-Hy4-Flash', 'multiplier': 0.03,
-     'context_length': 262144, 'max_tokens': 65536,
+     'context_length': 960000, 'max_tokens': 65536,
      'modalities': ['text', 'image']},
     {'id': 'glm-5.3', 'name': 'GLM-5.3', 'multiplier': 0.41,
-     'context_length': 262144, 'max_tokens': 131072},
+     'context_length': 1048576, 'max_tokens': 131072},
     {'id': 'glm-5.4', 'name': 'GLM-5.4', 'multiplier': 0.41,
-     'context_length': 262144, 'max_tokens': 131072},
+     'context_length': 1048576, 'max_tokens': 131072},
     {'id': 'glm-5.3-flash', 'name': 'GLM-5.3-Flash', 'multiplier': 0.04,
-     'context_length': 262144, 'max_tokens': 131072,
+     'context_length': 1048576, 'max_tokens': 131072,
      'modalities': ['text', 'image']},
     {'id': 'glm-5.2', 'name': 'GLM-5.2', 'multiplier': 0.41,
-     'context_length': 262144, 'max_tokens': 131072},
+     'context_length': 1048576, 'max_tokens': 131072},
     {'id': 'minimax-m3', 'name': 'MiniMax-M3', 'multiplier': 0.11,
-     'context_length': 262144, 'max_tokens': 131072,
+     'context_length': 1000000, 'max_tokens': 131072,
      'modalities': ['text', 'image']},
 ]

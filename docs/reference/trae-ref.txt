@@ -183,3 +183,25 @@
 #   · 未取同提交的 test_agent_opencode.py / test_issue_scheduling.py / CI：
 #     参考仓自带测试与工作流，本仓对应回归已写在 server/tests/ 下。
 
+# 已落地 / 未同步评估（trae，2026-12-16，coding2api cdd3543568..5601666441）
+#   · 已落地 `8497202ae418` + `ca753dff6755`（COD-258）：设备号校验必须是
+#     **ASCII 十进制**，不能接受 Unicode 数字。上游按字节解析，`١٢٣`（阿拉伯-
+#     印度数字）这类 `str.isdigit()` 为真但非 ASCII 的值会被判非法 → 4011。
+#     落点 server/platforms/trae/fingerprint.py 的 `_is_legal_device_id`
+#     （逐字符 `'0' <= ch <= '9'`，且 `0 < int <= 2^52-2`）；`normalize_device_id`
+#     用它决定保留还是派生。回归 test_platform_trae_client 的
+#     CheckinDeviceIdTest / SoloDeviceIdTest（全角 / 阿拉伯数字判非法并派生）。
+#   · 已落地 `e76fb4d08d1b`（COD-244）：签到设备号收敛到**同一上限**。
+#     聊天侧自 2026-12-10 起校验 `X-Device-Id` 必须 `<= 2^52-2`；签到端点
+#     （api.trae.cn）没有「不校验该上限」的反证，因此不再维护第二套 16 位
+#     全 10^15..10^16 区间语义，签到号同样落 `[10^15, 2^52-2]`（既满足 16 位
+#     十进制形态，也不会撞聊天侧位宽校验）。仍是**每次领取新随机号**、不持久化
+#     （复用号是 9074 的可疑诱因：派生「同 uid 恒同号」用久后连续失败，换新号
+#     当次即成功）。落点 fingerprint.checkin_device_id()（secrets.randbelow，
+#     区间 CHECKIN_DEVICE_ID_MIN=10^15 .. TRAE_DEVICE_ID_MAX），由
+#     client.checkin_status / claim_checkin 以 header override 方式带
+#     `X-Device-Id`（_send 在 auth_headers 之后合并 override，故生效）。回归
+#     CheckinDeviceIdTest（区间 / ASCII / 两次不同 / 不污染聊天号）。
+#   · 同批 `d6cbd901fcfa`（改名 1214 → deepseek-v4.1-flash）：本仓目录早已用
+#     `deepseek-v4.1-flash-1017` 新名并保留旧 id 别名，无需改。
+

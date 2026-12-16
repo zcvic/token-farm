@@ -436,8 +436,8 @@ func TestReasoningContentSanitized(t *testing.T) {
 	}
 }
 
-// TestSanitizeLiteralByteExact 逐字节快照护栏：把 sanitizeFeatures 10 项 +
-// sanitizeRewrites 8 对 + 6 个正则的当前字节值硬编码断言。
+// TestSanitizeLiteralByteExact 逐字节快照护栏：把 sanitizeFeatures 15 项 +
+// sanitizeRewrites 8 对 + 正则 / DSH 指导段标记表的当前字节值硬编码断言。
 // 这些字面量是实验逆向出的上游内容审核黑名单（无契约可引用），上游按逐字精确
 // 匹配拦截，一字之差即漏拦（400 code=11128）或误伤。任何未来改动（含看似无害的
 // 统一常量/抽配置）都会先红在本测试——必须走 analysis 报告 #6 的逐字节验证
@@ -455,6 +455,12 @@ func TestSanitizeLiteralByteExact(t *testing.T) {
 		"11128",                                           // 上游反探测：裸数字错误码
 		"workspace root",                                  // DSH file-reference 提示词（2026-10-27 新增词）
 		"Tokens prefixed with @",                          // DSH file-reference 提示词首句（issue #321）
+		// DSH 文件工具指导段的强特征门控词（2026-12-15/16 国内站新增，COD-260）
+		"non-zero exits are reported as",
+		"not shell commands like cat",
+		"prefer apply_patch over separate edit calls",
+		"not shell find",
+		"not shell grep",
 	}
 	if len(sanitizeFeatures) != len(features) {
 		t.Fatalf("sanitizeFeatures 项数=%d want %d（快照与实现不同步，见测试头注释的验证步骤）", len(sanitizeFeatures), len(features))
@@ -515,6 +521,35 @@ func TestSanitizeLiteralByteExact(t *testing.T) {
 		"sanitizeKvRe":               `(?i)\bcc_[a-z0-9_]+=[^;\n]*;?\s*`,
 		"sanitizeInjectedIdentityRe": `(?i)when asked about your[^.\n]{0,60}?identity[^.\n]{0,60}?,\s*identify yourself as\s+[^\n]{1,80}?\.(\W|$)`,
 		"sanitizeModelIdentityTagRe": `(?i)</?model_identity\s*/?>`,
+	}
+
+	// DSH 工具指导段的强弱特征表同样是逐字指纹，一并快照。
+	strong := [][2]string{
+		{"non-zero exits are reported as", "[exit code: n]"},
+		{"use the read tool", "not shell commands like cat"},
+		{"prefer apply_patch over separate edit calls", ""},
+		{"use the glob tool", "not shell find"},
+		{"use the grep tool", "not shell grep"},
+	}
+	if len(dshToolStrongMarkers) != len(strong) {
+		t.Fatalf("dshToolStrongMarkers 项数=%d want %d", len(dshToolStrongMarkers), len(strong))
+	}
+	for i, want := range strong {
+		if dshToolStrongMarkers[i] != want {
+			t.Errorf("dshToolStrongMarkers[%d]=%v want %v（逐字节不一致）", i, dshToolStrongMarkers[i], want)
+		}
+	}
+	weak := [][2]string{
+		{"read an existing file before overwriting it with write", ""},
+		{"read a file before editing it unless you just created", ""},
+	}
+	if len(dshToolWeakMarkers) != len(weak) {
+		t.Fatalf("dshToolWeakMarkers 项数=%d want %d", len(dshToolWeakMarkers), len(weak))
+	}
+	for i, want := range weak {
+		if dshToolWeakMarkers[i] != want {
+			t.Errorf("dshToolWeakMarkers[%d]=%v want %v（逐字节不一致）", i, dshToolWeakMarkers[i], want)
+		}
 	}
 	for name, want := range regexes {
 		var got string
@@ -593,6 +628,91 @@ func TestDshFollowingInstructionsPreserved(t *testing.T) {
 	// "assistant.Then answer briefly."
 	if out2 := sanitizeText("You are an AI agent powered by DeepSeek Harness. Then answer briefly."); !strings.Contains(out2, "assistant. Then answer briefly.") {
 		t.Errorf("句尾空白被吃掉: %q", out2)
+	}
+}
+
+// DSH 文件工具指导段：2026-12-15/16 国内站新增的「指令文本指纹」
+// （raccoon/coding2api `5601666441`）。整段命中即整单拒绝，逐字改写救不回来。
+const dshToolGuidanceBlock = `You are a coding agent.
+
+Use the read tool to inspect files. Use the glob tool to find files, not shell find.
+
+Read a file before editing it unless you just created it.
+
+When editing, prefer apply_patch over separate edit calls.`
+
+func TestDshToolGuidanceStripped(t *testing.T) {
+	if !hasFingerprint(dshToolGuidanceBlock) {
+		t.Fatal("hasFingerprint 应认得工具指导段")
+	}
+	out := sanitizeText(dshToolGuidanceBlock)
+	if !strings.Contains(out, "You are a coding agent.") {
+		t.Errorf("persona 段落被误删: %q", out)
+	}
+	for _, marker := range []string{
+		"Use the read tool", "Use the glob tool",
+		"Read a file before editing", "prefer apply_patch",
+	} {
+		if strings.Contains(out, marker) {
+			t.Errorf("指导段未摘干净（%s）: %q", marker, out)
+		}
+	}
+}
+
+// 幂等：网关对同一 body 会多次预处理（PrepareBody 与 ChatStream 各一次）。
+func TestDshToolGuidanceIdempotent(t *testing.T) {
+	once := sanitizeText(dshToolGuidanceBlock)
+	if twice := sanitizeText(once); twice != once {
+		t.Errorf("非幂等: %q -> %q", once, twice)
+	}
+}
+
+// 反例 1：只有弱特征（一句孤立的「先读再改」规约）不得摘段。
+func TestDshToolGuidanceNeedsStrongMarker(t *testing.T) {
+	in := "Read a file before editing it unless you just created it."
+	if out := sanitizeText(in); out != in {
+		t.Errorf("弱特征单句不该被删: %q -> %q", in, out)
+	}
+	// 强特征只有 anchor、没有配套短语（普通提示词也会这么写）同样不动。
+	anchor := "Use the read tool to inspect files."
+	if out := sanitizeText(anchor); out != anchor {
+		t.Errorf("只命中 anchor 不该动手: %q -> %q", anchor, out)
+	}
+}
+
+// 反例 2：整条正文全是指导段时保留原文，不能把 system prompt 清空。
+func TestDshToolGuidanceAllStrippedKeepsOriginal(t *testing.T) {
+	in := "Use the read tool to inspect files, not shell commands like cat."
+	if out := sanitizeText(in); out != in {
+		t.Errorf("摘空后应保留原文: %q -> %q", in, out)
+	}
+}
+
+// `@` 路径那段不算强特征：本仓靠一词改写（@ → the at-sign）过审，
+// 整段删掉会丢掉用户真实需要的 file-reference 语义（issue #321）。
+func TestDshToolGuidanceKeepsAtPathRewrite(t *testing.T) {
+	in := "You are a coding agent.\n\nTokens prefixed with @ are paths the user explicitly referenced."
+	out := sanitizeText(in)
+	if !strings.Contains(out, "Tokens prefixed with the at-sign are paths") {
+		t.Errorf("file-reference 首句应保留改写: %q", out)
+	}
+}
+
+// 出站边界：PrepareBody 之后 wire body 里不得残留指导段。
+func TestPrepareBodySanitizesDshToolGuidance(t *testing.T) {
+	payload, err := json.Marshal(map[string]any{
+		"model": "deepseek-v4.1-flash",
+		"messages": []any{
+			map[string]any{"role": "system", "content": dshToolGuidanceBlock},
+			map[string]any{"role": "user", "content": "hi"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	out := PrepareBodyOpt(payload, true)
+	if strings.Contains(string(out), "prefer apply_patch") {
+		t.Errorf("PrepareBody 未净化 DSH 指导段: %s", out)
 	}
 }
 

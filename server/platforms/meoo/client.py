@@ -20,6 +20,7 @@ import asyncio
 import json
 import os
 import re
+import time
 from typing import Any, AsyncIterator
 from urllib.parse import quote
 
@@ -33,7 +34,7 @@ from . import catalog, constants as C
 __all__ = ['chat', 'open_chat', 'fetch_models', 'fetch_identity', 'fetch_points',
            'ensure_project_ak', 'daily_login', 'point_grants', 'fit_body',
            'select_project_candidates', 'usable_projects',
-           'half_made_projects', 'default_project_of']
+           'half_made_projects', 'frozen_projects', 'default_project_of']
 
 
 # ── 通用请求 ────────────────────────────────────────────────
@@ -371,14 +372,90 @@ async def open_chat(auth: object, payload: dict, *, proxy: str | None = None,
             idle_timeout=idle_timeout, lane='meoo', label='Meoo')
 
 
-async def fetch_models(auth: object, *, proxy: str | None = None,
-                       timeout: float = C.MODELS_TIMEOUT) -> list[dict]:
-    key = await _resolve_gateway_key(auth, proxy=proxy)
-    payload = await gw.get_json(
+def _persist_project_ak(auth: object, key: str, project: str = '') -> None:
+    """把换到的项目 AK 写回账号（内存 + `onProjectAk` 回调）。"""
+    auth_dict = auth if isinstance(auth, dict) else {}
+    auth_dict['projectAk'] = key
+    if project:
+        auth_dict['project'] = project
+    callback = auth_dict.get('onProjectAk')
+    if callable(callback):
+        try:
+            callback(key, project or str(auth_dict.get('project') or ''))
+        except Exception:  # noqa: BLE001 —— 持久化失败不该让本次请求失败
+            pass
+
+
+async def _renew_project_ak(auth: object, *, proxy: str | None,
+                            timeout: float) -> str:
+    """模型网关回 401/403 时重读一次项目 AK（meoo 0.1.7）。
+
+    网关上的 401/403 只可能是「项目 AK 不被接受」（项目被删 / 冻结、AK 已轮换），
+    不是个人登录失效——重新读云环境凭证就能拿到轮换后的 AK。读不到就返回空串，
+    由调用方给出「项目 AK 被拒」的报错，而不是把账号标成需要重新登录。
+    """
+    auth_dict = auth if isinstance(auth, dict) else {}
+    api_key = str(auth_dict.get('apiKey') or '').strip()
+    if not api_key:
+        return ''
+    project = str(auth_dict.get('project') or '').strip()
+    if project:
+        try:
+            env = await _cli_call(
+                C.PROJECT_ENV_PATH.format(project=quote(project, safe='')),
+                api_key, proxy=proxy, timeout=timeout, what='重读项目凭证')
+        except PlatformError:
+            return ''
+        key = str((env or {}).get('meooProjectApiKey') or '').strip()
+        if key:
+            _persist_project_ak(auth, key, project)
+        return key
+    try:
+        got = await ensure_project_ak(
+            api_key, str(auth_dict.get('userId') or ''), proxy=proxy,
+            last_project='', default_project=str(auth_dict.get('defaultProject')
+                                                 or ''))
+    except PlatformError:
+        return ''
+    key = str(got.get('projectAk') or '').strip()
+    if key:
+        _persist_project_ak(auth, key, str(got.get('project') or ''))
+    return key
+
+
+async def _models_payload(key: str, *, proxy: str | None,
+                          timeout: float) -> object:
+    return await gw.get_json(
         C.GATEWAY + C.MODELS_PATH,
         headers={'Authorization': f'Bearer {key}', 'Accept': 'application/json',
                  'User-Agent': C.UA},
         proxy=proxy, timeout=timeout, lane='meoo', label='Meoo')
+
+
+async def fetch_models(auth: object, *, proxy: str | None = None,
+                       timeout: float = C.MODELS_TIMEOUT) -> list[dict]:
+    key = await _resolve_gateway_key(auth, proxy=proxy)
+    try:
+        payload = await _models_payload(key, proxy=proxy, timeout=timeout)
+    except PlatformError as exc:
+        if exc.code != 'login_expired':
+            raise
+        renewed = await _renew_project_ak(auth, proxy=proxy, timeout=timeout)
+        if not renewed or renewed == key:
+            raise PlatformError(
+                'Meoo 项目 AK 被拒：项目可能被删除 / 冻结，或 AK 已轮换。'
+                '这不是登录失效——先在 Meoo 控制台确认项目状态，再重新读取项目凭证',
+                status=403, code='project_ak_rejected') from exc
+        try:
+            payload = await _models_payload(renewed, proxy=proxy,
+                                            timeout=timeout)
+        except PlatformError as second:
+            if second.code != 'login_expired':
+                raise
+            raise PlatformError(
+                'Meoo 项目 AK 被拒：翻新后仍被网关拒绝，项目可能已被删除 / 冻结。'
+                '这不是登录失效——先在 Meoo 控制台确认项目状态',
+                status=403, code='project_ak_rejected') from second
     return catalog.from_gateway(payload)
 
 
@@ -472,6 +549,19 @@ async def fetch_points(auth: object, *, proxy: str | None = None,
 PREFERRED_PROJECT_NAME = re.compile(r'AI|模型|model|claude|会话', re.I)
 PROJECT_NAME_PREFIX = 'token-farm-meoo-'
 PROJECT_LIST_LIMIT = 10
+#: 项目列表每页条数。2026-12 实测（meoo 0.1.7）：CLI `/projects` **忽略 `page`**
+#: 参数（page=1/2/3 回同一页），只有 `page_size` 生效且上限 100。所以只取一页、
+#: 把每页拉满；超出一页的账号要靠网页列表按 cursor 翻页才能找回老项目。
+PROJECT_PAGE_SIZE = 100
+#: 不能复用的项目状态（meoo 0.1.7）：冻结（免费体验到期）/ 删除 / 移除 / 禁用 /
+#: 封禁。冻结项目仍占着云实例额度，调模型会被回 403「应用已被冻结」。
+UNUSABLE_PROJECT_STATUS = re.compile(
+    r'^(frozen|deleted|removed|disabled|banned)$', re.I)
+#: 开通云服务失败后的冷却窗口（秒）：失败一次后同账号 10 分钟内不再新建项目，
+#: 否则每次刷新都会再建一个（meoo 0.1.7）。
+ENABLE_FAILED_COOLDOWN = 600.0
+#: 进程内失败记录：`uid -> (失败时刻, 异常)`。重启后重新评估即可。
+_enable_failed: dict[str, tuple[float, PlatformError]] = {}
 
 
 def _project_rows(data: object) -> list[dict]:
@@ -482,7 +572,13 @@ def _project_rows(data: object) -> list[dict]:
 
 
 def usable_projects(rows: list[dict], user_id: str) -> list[dict]:
-    """本人创建、云服务已开通（`service_access.enabled`）、项目 AK 为 active。"""
+    """本人创建、云服务已开通（`service_access.enabled`）、项目 AK 为 active、
+    且项目状态没被冻结 / 删除 / 禁用。
+
+    2026-12 实测（meoo 0.1.7）：`custom_conf.service_access` 仍可能是
+    `enabled=true` / `ak_status=active`，但项目本身进了 `status=frozen`
+    （免费体验到期）——这种项目读环境凭证会回 403「应用已被冻结」，不能复用。
+    """
     owner = str(user_id or '')
     if not owner:
         return []
@@ -501,6 +597,8 @@ def usable_projects(rows: list[dict], user_id: str) -> list[dict]:
             continue
         if str(row.get('creator_user_id') or '') != owner:
             continue
+        if UNUSABLE_PROJECT_STATUS.match(str(row.get('status') or '').strip()):
+            continue
         if (access.get('enabled') is not True
                 or str(access.get('ak_status') or '') != 'active'):
             continue
@@ -508,6 +606,44 @@ def usable_projects(rows: list[dict], user_id: str) -> list[dict]:
         out.append({'urlId': url_id, 'id': str(row.get('id') or ''),
                     'name': str(row.get('name') or '')})
     return out
+
+
+def frozen_projects(rows: list[dict], user_id: str) -> list[dict]:
+    """本人名下云服务开通过、但项目已冻结的（免费体验到期留下的）。
+
+    这类项目不能复用，也不能靠「再建一个」绕过——冻结实例还占着额度。
+    单独拎出来只为给出可操作的报错（先去控制台解冻 / 升级套餐）。
+    """
+    owner = str(user_id or '')
+    if not owner:
+        return []
+    out: list[dict] = []
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        url_id = str(row.get('url_id') or '')
+        if not url_id or str(row.get('creator_user_id') or '') != owner:
+            continue
+        if str(row.get('status') or '').strip().lower() != 'frozen':
+            continue
+        conf = row.get('custom_conf')
+        access = (conf.get('service_access') if isinstance(conf, dict) else None)
+        access = access if isinstance(access, dict) else {}
+        if access.get('enabled') is True or access.get('ak_status'):
+            out.append({'urlId': url_id, 'id': str(row.get('id') or ''),
+                        'name': str(row.get('name') or '')})
+    return out
+
+
+def frozen_error(frozen: list[dict]) -> PlatformError:
+    """冻结项目的可操作报错：说清哪个项目、去哪解冻、别反复重试。"""
+    refs = '、'.join(f'{p["name"] or "项目"}（{p["urlId"]}）'
+                     for p in frozen[:3])
+    more = f' 等 {len(frozen)} 个' if len(frozen) > 3 else ''
+    return PlatformError(
+        f'Meoo 云服务已冻结：{refs}{more} 的免费体验已到期，冻结期间读不到项目 AK。'
+        '请先在 Meoo 控制台解冻（需要有效套餐）后重试；反复重试不会解冻',
+        status=403, code='project_frozen')
 
 
 def half_made_projects(rows: list[dict], user_id: str) -> list[dict]:
@@ -531,6 +667,8 @@ def half_made_projects(rows: list[dict], user_id: str) -> list[dict]:
         if not url_id or url_id in seen or url_id in usable:
             continue
         if str(row.get('creator_user_id') or '') != owner:
+            continue
+        if UNUSABLE_PROJECT_STATUS.match(str(row.get('status') or '').strip()):
             continue
         if not name.startswith(PROJECT_NAME_PREFIX):
             continue
@@ -601,11 +739,15 @@ def default_project_of(who: object) -> str:
 
 async def _project_rows_or_empty(api_key: str, *, proxy: str | None,
                                  timeout: float) -> list[dict]:
-    """项目列表读不出不算失败：交给正常开通流程（建项目时会再报错）。"""
+    """项目列表读不出不算失败：交给正常开通流程（建项目时会再报错）。
+
+    只取一页（`page_size=100`）：CLI `/projects` 的 `page` 参数被上游忽略
+    （page=1/2/3 回同一页，meoo 0.1.7 实测），翻页没有意义。
+    """
     try:
-        data = await _cli_call(f'{C.PROJECTS_PATH}?page=1&page_size=20', api_key,
-                               proxy=proxy, timeout=timeout,
-                               what='读取已有项目')
+        data = await _cli_call(
+            f'{C.PROJECTS_PATH}?page=1&page_size={PROJECT_PAGE_SIZE}', api_key,
+            proxy=proxy, timeout=timeout, what='读取已有项目')
     except PlatformError:
         return []
     return _project_rows(data)
@@ -655,6 +797,49 @@ def _explicit_project_id() -> str:
     return str(os.environ.get('MEOO_PROJECT_ID') or '').strip()
 
 
+def _biz_error(payload: object) -> dict:
+    """上游业务错误：既可能在 `errCode`，也可能在 `error.code` / `code`。
+
+    2026-12 实测（meoo 0.1.7）：开通云服务额度满时上游回 **HTTP 200 +
+    `{success:false, errCode:"QUOTA_EXCEEDED"}`**——只判 HTTP 状态会把失败当成功，
+    接着轮询凭证、再到下一次刷新继续新建项目。
+    """
+    body = payload if isinstance(payload, dict) else {}
+    error = body.get('error') if isinstance(body.get('error'), dict) else {}
+    code = str(body.get('errCode') or error.get('code') or body.get('code')
+               or '').strip()
+    message = str(body.get('errMessage') or body.get('message')
+                  or body.get('detail') or error.get('message')
+                  or body.get('title') or '').strip()
+    return {'code': code, 'message': message,
+            'failed': body.get('success') is False or bool(code)}
+
+
+def _cloud_error(project: str, biz: dict) -> PlatformError:
+    """开通云服务的业务失败 → 可操作报错（额度满 / 冻结 / 其它）。"""
+    text = f'{biz.get("code") or ""} {biz.get("message") or ""}'
+    said = biz.get('message') or biz.get('code') or '上游未说明原因'
+    if re.search(r'QUOTA_EXCEEDED|额度|上限|配额', text, re.I):
+        return PlatformError(
+            f'Meoo 云服务额度已满，无法为项目 {project} 开通云服务（{said}）。'
+            '免费套餐的云实例被冻结时会占住额度：请先在 Meoo 控制台解冻或'
+            '升级套餐；不要在额度满时反复重试（每次都会多建一个项目）',
+            status=429, code='credits_exhausted')
+    if re.search(r'frozen|冻结', text, re.I):
+        return PlatformError(
+            f'Meoo 项目 {project} 的云服务已冻结（{said}），冻结期间读不到项目 AK。'
+            '请先在 Meoo 控制台解冻或升级套餐后重试',
+            status=403, code='project_frozen')
+    return PlatformError(f'开通云服务失败（项目 {project}）：{said}', status=502,
+                         code='bad_upstream')
+
+
+def _quota_like(exc: PlatformError) -> bool:
+    return (exc.code == 'credits_exhausted'
+            or bool(re.search(r'额度|上限|配额|QUOTA|冻结|frozen',
+                              str(exc.message or ''), re.I)))
+
+
 async def _cloud_project_ak(api_key: str, project: str, name: str, *,
                             proxy: str | None, timeout: float,
                             retry_delay: float, tries: int) -> dict:
@@ -672,12 +857,26 @@ async def _cloud_project_ak(api_key: str, project: str, name: str, *,
                                    ensure_ascii=False).encode('utf-8'))
     except httpx.HTTPError as exc:
         raise gw.network_error('Meoo 开通云服务', exc) from exc
-    if cloud.status_code in (401, 403):
+    biz = _biz_error(gw.json_or_none(cloud))
+    if cloud.status_code == 401:
         raise _expired()
+    if cloud.status_code == 403:
+        # 403 是项目级权限（冻结 / 无权），不等于账号登录失效：不要把账号
+        # 标成需要重新登录（meoo 0.1.7）。冻结的报错要能指导用户去解冻。
+        if re.search(r'frozen|冻结', f'{biz.get("code")} {biz.get("message")}',
+                     re.I):
+            raise _cloud_error(project, biz)
+        raise PlatformError(
+            f'开通云服务被拒（项目 {project}）：'
+            f'{biz.get("message") or biz.get("code") or "HTTP 403"}',
+            status=403, code='cloud_forbidden')
     # 409 = 已开通，也算成功。
     if cloud.status_code not in (200, 201, 409):
-        raise PlatformError(f'Meoo 开通云服务失败：HTTP {cloud.status_code}',
-                            status=502, code='upstream_error')
+        raise _cloud_error(project, {
+            'code': f'HTTP {cloud.status_code}',
+            'message': biz.get('message') or ''})
+    if biz['failed']:
+        raise _cloud_error(project, biz)
 
     last_error: PlatformError | None = None
     for attempt in range(tries + 1):
@@ -710,7 +909,9 @@ async def ensure_project_ak(api_key: str, user_id: str = '', *,
 
     云额度满（`QUOTA_EXCEEDED`）时只读地复用本人已有项目，绝不删除或改动远端。
     建了一半的项目（云服务没开通 / AK 不是 active）会被**复用重试**，不再每次
-    都新建一个（magpie plugins#2480）。
+    都新建一个（magpie plugins#2480）。开通失败后在进程内冷却 10 分钟，期间
+    同账号不再新建；账号只剩**冻结**项目时直接报可操作的 403（去控制台解冻），
+    不靠新建绕过（meoo 0.1.7）。
     """
     api_key = str(api_key or '').strip()
     if not api_key:
@@ -723,13 +924,44 @@ async def ensure_project_ak(api_key: str, user_id: str = '', *,
     if reusable:
         return reusable
 
-    half_made = half_made_projects(rows, user_id)[:1]
-    if half_made:
-        got = await _cloud_project_ak(
-            api_key, half_made[0]['urlId'],
-            half_made[0]['name'] or PROJECT_NAME_PREFIX,
-            proxy=proxy, timeout=timeout, retry_delay=retry_delay, tries=tries)
+    frozen = frozen_projects(rows, user_id)
+    frozen_ids = {p['urlId'] for p in frozen}
+    explicit = _explicit_project_id()
+
+    # 建到一半的项目：在它上面重新开通云服务、读凭证。失败就报错并进冷却，
+    # 下次还用它，不再新建（magpie plugins#2480 / meoo 0.1.7）。冻结的项目
+    # 不能拿来重开——它的实例额度还占着，重试只会一直失败。
+    half_made = [p for p in half_made_projects(rows, user_id)
+                 if p['urlId'] not in frozen_ids]
+    if half_made and not explicit:
+        try:
+            got = await _cloud_project_ak(
+                api_key, half_made[0]['urlId'],
+                half_made[0]['name'] or PROJECT_NAME_PREFIX,
+                proxy=proxy, timeout=timeout, retry_delay=retry_delay,
+                tries=tries)
+        except PlatformError as exc:
+            if user_id:
+                _enable_failed[user_id] = (time.monotonic(), exc)
+            # 额度类失败 + 账号里有冻结项目：冻结实例就是占额度的那个。
+            if frozen and _quota_like(exc):
+                raise frozen_error(frozen) from exc
+            raise
+        if user_id:
+            _enable_failed.pop(user_id, None)
         return {**got, 'reused': True}
+
+    # 没有可补开通的项目，但账号里有冻结项目：实例额度多半被它占着，这时
+    # 新建只会多留一个孤儿项目，直接把原因报出来（显式指定项目时不挡）。
+    if frozen and not explicit:
+        raise frozen_error(frozen)
+
+    # 冷却闸放在新建之前而不是函数开头：用户刚解冻 / 升级套餐时仍能先走复用路径。
+    if user_id:
+        blocked = _enable_failed.get(user_id)
+        if (blocked and ENABLE_FAILED_COOLDOWN > 0
+                and time.monotonic() - blocked[0] < ENABLE_FAILED_COOLDOWN):
+            raise blocked[1]
 
     name = f'{PROJECT_NAME_PREFIX}{(user_id or "x")[-4:]}'
     url = C.ORIGIN + C.PROJECTS_PATH
@@ -762,6 +994,8 @@ async def ensure_project_ak(api_key: str, user_id: str = '', *,
                                            default_project=default_project)
         if fallback:
             return fallback
+        if frozen:
+            raise frozen_error(frozen)
         raise PlatformError('Meoo 云服务额度已满，且没有可复用的已开通项目',
                             status=402, code='credits_exhausted')
     if not response.is_success:
@@ -773,9 +1007,19 @@ async def ensure_project_ak(api_key: str, user_id: str = '', *,
         raise PlatformError('Meoo 建项目响应缺少 url_id', status=502,
                             code='bad_upstream')
 
-    got = await _cloud_project_ak(api_key, project, name, proxy=proxy,
-                                  timeout=timeout, retry_delay=retry_delay,
-                                  tries=tries)
+    try:
+        got = await _cloud_project_ak(api_key, project, name, proxy=proxy,
+                                      timeout=timeout, retry_delay=retry_delay,
+                                      tries=tries)
+    except PlatformError as exc:
+        # 开通失败必须记下来：否则下一次刷新（模型列表 / 对话）会再建一个项目。
+        if user_id:
+            _enable_failed[user_id] = (time.monotonic(), exc)
+        if frozen and _quota_like(exc):
+            raise frozen_error(frozen) from exc
+        raise
+    if user_id:
+        _enable_failed.pop(user_id, None)
     return {**got, 'reused': False}
 
 

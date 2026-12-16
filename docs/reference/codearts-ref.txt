@@ -344,3 +344,28 @@
 #     用自己的登录流程，不引入它的窗口行为。
 #   · 不自动领取福利（claimAuto）：写操作只在显式 checkin / 平台任务里做。
 #   · 不做浏览器自动化、不做 TLS 指纹伪造（项目红线）。
+
+# 2026-12-16 同步（raccoon/coding2api cdd3543568..5601666441）
+#   · 已取 `c006bd1e5b9f`：内容拒答与图片护栏，不再误罚账号。
+#     · `InferHub.ModelArts.81011.403`（HTTP 403 或流内 error）是**内容安全
+#       拒答**，与账号无关。此前会落 `OTHER` 累计冷却、或被 403 分支当 `DEAD`
+#       硬禁用——一条坏请求把整池账号打掉。现在 constants.is_content_rejection
+#       抢在 401/403 判定之前识别（同时看业务码与文案，用数字边界正则避免
+#       requestId / traceid 里的 `81011` 裸串误命中），client.classify 归成
+#       **400 `content_rejected`**：适配层对 400 直接 raise，不换号、不冷却、
+#       不写账号健康。
+#     · 图片 base64 总量 > 9.5 MiB 在出站前本地 400（`image_too_large`）：
+#       上游请求体上限约 10 MB，超了只回不可行动的 413。统计 data URL 的
+#       base64 载荷总量（远程 http(s) 图片不在请求体里，不计入；`input_image`
+#       与 `image_url` 两种形态都算），文案提示压缩或减少图片。落点
+#       client._image_body_bytes + IMAGE_BODY_LIMIT_BYTES + build_chat_body。
+#     → constants.is_content_rejection / CONTENT_REJECTION_CODE /
+#       CONTENT_REJECTION_MARKERS、client.classify / _image_body_bytes /
+#       build_chat_body。回归 test_platform_codearts_adapter 的
+#       test_content_rejection_is_terminal_client_error /
+#       test_content_rejection_marker_matching_is_not_bare_numeric /
+#       test_oversized_image_body_rejected_locally /
+#       test_image_body_counting_ignores_remote_urls_and_under_limit。
+#   · 同提交的 CodeBuddy `11101 unsupported content type` 首遇 fail-fast、
+#     executor 对出站 `InvalidRequest` 直接透传 400：本仓没有 CodeBuddy 平台
+#     适配层，executor 的「400 已是终态」语义已覆盖，不移植。

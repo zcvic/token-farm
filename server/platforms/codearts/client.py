@@ -36,6 +36,10 @@ from . import dpop, signer, store
 # 不会进文件）。
 DUMP_MAX_BYTES = 8 * 1024 * 1024
 
+#: CodeArts 上游请求体上限约 10 MB；图片 base64 总量超过该值只回不可行动的
+#: 413（raccoon/coding2api `c006bd1e5b9f`），本地在出站前按此上限 400。
+IMAGE_BODY_LIMIT_BYTES = int(9.5 * 1024 * 1024)
+
 
 def _dump_dir() -> str:
     root = str(os.environ.get('WB_CODEARTS_DUMP_DIR') or '').strip()
@@ -190,6 +194,14 @@ def classify(status: int, payload: object,
     if status == 401:
         return PlatformError(_message_of(payload, fallback), status=401,
                              code='auth_expired', payload=payload)
+    # 内容安全拒答（`InferHub.ModelArts.81011.403`，raccoon/coding2api
+    # `c006bd1e5b9f`）：请求内容触发、与账号无关。改判 400（客户端问题）——
+    # 轮转循环对 400 直接 raise，不会换号 / 冷却 / 禁用账号，也不会解绑亲和。
+    if status == 403 and C.is_content_rejection(
+            f'{_message_of(payload)} {_code_of(payload)}'):
+        return PlatformError(
+            _message_of(payload, '内容安全拒答'), status=400,
+            code='content_rejected', payload=payload)
     if status == 403:
         return PlatformError(_message_of(payload, fallback), status=403,
                              code='forbidden', payload=payload)
@@ -829,9 +841,47 @@ def session_id_for(chat_id: str) -> str:
         f'codearts-session:{chat_id}'.encode('utf-8')).hexdigest()[:32]
 
 
+def _image_body_bytes(messages: list[dict]) -> int:
+    """统计请求体里 data URL 图片的 **base64 字节总量**（不含前缀）。
+
+    CodeArts 上游请求体上限约 10 MB，图片 base64 超过 ~9.5 MiB 只回不可行动的
+    413（raccoon/coding2api `c006bd1e5b9f`），客户端看不出是图片的问题。
+    兼容 `image_url`（dict / 裸串）与 `input_image` 两种 part 形态，
+    非 data URL（远程 http(s)）不计入——它不在请求体里。
+    """
+    total = 0
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        content = message.get('content')
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            url = part.get('image_url')
+            if isinstance(url, dict):
+                url = url.get('url')
+            elif url is None and part.get('type') == 'input_image':
+                url = part.get('image_url') or part.get('url')
+            if not isinstance(url, str) or not url.startswith('data:image'):
+                continue
+            # base64 载荷在第一个逗号之后（可能带参数如 `;base64,`）。
+            payload = url.split(',', 1)[1] if ',' in url else ''
+            total += len(payload)
+    return total
+
+
 def build_chat_body(messages: list[dict], model: str, chat_id: str,
                     options: dict | None = None) -> dict:
     """原生 OpenAI 请求体 + CodeArts 需要的亲和字段。"""
+    # 图片 base64 总量超限时**出站前**本地 400：上游只回不可行动的 413，
+    # 且错误信息看不出是图片问题（见 _image_body_bytes）。
+    if _image_body_bytes(messages) > IMAGE_BODY_LIMIT_BYTES:
+        raise PlatformError(
+            '图片过大：单请求 base64 总量超过 '
+            f'{IMAGE_BODY_LIMIT_BYTES // (1024 * 1024)} MiB，'
+            '请压缩或减少图片后重试', status=400, code='image_too_large')
     opts = options if isinstance(options, dict) else {}
     body: dict[str, Any] = {
         'model': model,

@@ -5,8 +5,8 @@
       "ref": "docs/reference/workbuddy-panel-ref.txt",
       "repo": "https://github.com/ithtelab/workbuddy-manager",
       "branch": "main",
-      "anchor": "c4597b98f4214498f5e868ba1fef8a64a6941552",
-      "checked": "56aecba520237362dbcc7fc18dc5e26c19ac7312",
+      "anchor": "8e0f3f7b4ec7382c9d71087855e46c92fe0fef63",
+      "checked": "772ba1f048ececd95c7625dbc2800cdf4dff7328",
       "adapter": "upstream",
       "tests": [
         "server/tests/test_docs_packaging.py",
@@ -26,8 +26,8 @@
       "ref": "docs/reference/workbuddy-panel-ref.txt",
       "repo": "https://github.com/misakano7545/workbuddy2api-panel",
       "branch": "main",
-      "anchor": "04a6f2672960b470161a42fbcebefab99f966c2c",
-      "checked": "6cc16168de4afaaab86f192784c43e60a3dfe1ab",
+      "anchor": "4065421a1902bd3773bb0e2f370f5b100033e105",
+      "checked": "6acb9fad71880d388ed837c3ee1d1e05aa24b45f",
       "adapter": "upstream",
       "tests": [
         "server/tests/test_docs_packaging.py"
@@ -124,7 +124,7 @@
       "repo": "https://github.com/Kilo-Org/kilocode",
       "branch": "main",
       "anchor": "bfdec5496922452222223c01b4cc6c89305b0279",
-      "checked": "e967b0f46e394a3be2601e5396eb751927cdfc20",
+      "checked": "21a1e76b90458d8a14e02e778eb1ce51fedf09a6",
       "adapter": "server/platforms/kilo",
       "tests": [
         "server/tests/test_platform_kilo_adapter.py"
@@ -138,7 +138,7 @@
       "repo": "https://github.com/xingluoyuankong/loomy2api",
       "branch": "main",
       "anchor": "04ee2e20712c29d9e01da15fb43fe2e99b1a7277",
-      "checked": "82b07f107ddea62d6bbb72e9485c73f90513a047",
+      "checked": "cee074d96f5e96865b76543d96fddcc6c2b9259c",
       "adapter": "server/platforms/loomy",
       "tests": [
         "server/tests/test_platform_loomy_adapter.py"
@@ -243,8 +243,8 @@
       "ref": "docs/reference/raccoon-ref.txt",
       "repo": "https://github.com/RobbsLuo/Coding2API",
       "branch": "main",
-      "anchor": "cdd354356814b7bd18a586574790b57d75916e23",
-      "checked": "cdd354356814b7bd18a586574790b57d75916e23",
+      "anchor": "5601666441a0f7cbaada12c4644e58c3c1e8b3c5",
+      "checked": "5601666441a0f7cbaada12c4644e58c3c1e8b3c5",
       "adapter": "server/platforms/raccoon",
       "tests": [
         "server/tests/test_platform_raccoon_adapter.py"
@@ -385,7 +385,7 @@
       "repo": "https://github.com/magpie-community/plugins",
       "branch": "main",
       "anchor": "657539dbefded0495d5c5be87efc8e864994cd3d",
-      "checked": "ee3aa8af5ab3985cbca9ba20778ece2bc7fef269",
+      "checked": "29812460fe11b9988ee32d4d8d744907ab271f2d",
       "adapter": "server/platforms/discovery",
       "tests": [
         "server/tests/test_platform_discovery_adapter.py"
@@ -401,8 +401,8 @@
       "ref": "docs/reference/bailu-ref.txt",
       "repo": "https://github.com/magpie-community/plugins",
       "branch": "main",
-      "anchor": "7f3ef2227d2f37febb3a2aa51d178b833c942163",
-      "checked": "ee3aa8af5ab3985cbca9ba20778ece2bc7fef269",
+      "anchor": "9338e8c484d3e572718dc0b8755f2596a5947537",
+      "checked": "29812460fe11b9988ee32d4d8d744907ab271f2d",
       "adapter": "server/platforms/bailu",
       "tests": [
         "server/tests/test_platform_bailu_adapter.py"
@@ -415,8 +415,8 @@
       "ref": "docs/reference/mobook-ref.txt",
       "repo": "https://github.com/magpie-community/plugins",
       "branch": "main",
-      "anchor": "88fb5c943fe2735c74638dc97d36cf56495aec52",
-      "checked": "ee3aa8af5ab3985cbca9ba20778ece2bc7fef269",
+      "anchor": "323dbbecaab4423f8a6597571f26c5d7c1861aa0",
+      "checked": "29812460fe11b9988ee32d4d8d744907ab271f2d",
       "adapter": "server/platforms/mobook",
       "tests": [
         "server/tests/test_platform_mobook_adapter.py"
@@ -430,7 +430,7 @@
       "repo": "https://github.com/magpie-community/plugins",
       "branch": "main",
       "anchor": "9cd8120e8db1b77d874715b316819b59cf5948e3",
-      "checked": "ee3aa8af5ab3985cbca9ba20778ece2bc7fef269",
+      "checked": "29812460fe11b9988ee32d4d8d744907ab271f2d",
       "adapter": "server/platforms/tabbit",
       "tests": [
         "server/tests/test_platform_tabbit_adapter.py"
@@ -443,8 +443,8 @@
       "ref": "docs/reference/astudio-ref.txt",
       "repo": "https://github.com/magpie-community/plugins",
       "branch": "main",
-      "anchor": "f94ec26730819234bfe2542179f10254c257ad3c",
-      "checked": "ee3aa8af5ab3985cbca9ba20778ece2bc7fef269",
+      "anchor": "d2d161b2e85b081dce0f8401b0b4255bea6b20cd",
+      "checked": "29812460fe11b9988ee32d4d8d744907ab271f2d",
       "adapter": "server/platforms/astudio",
       "tests": [
         "server/tests/test_platform_astudio_adapter.py"
@@ -457,8 +457,8 @@
       "ref": "docs/reference/meoo-ref.txt",
       "repo": "https://github.com/magpie-community/plugins",
       "branch": "main",
-      "anchor": "be2f1e1d15ab633a78144cf2922a3e4ad58a30b0",
-      "checked": "ee3aa8af5ab3985cbca9ba20778ece2bc7fef269",
+      "anchor": "9d9f656952d780990eaa4248921d7983f18b4415",
+      "checked": "29812460fe11b9988ee32d4d8d744907ab271f2d",
       "adapter": "server/platforms/meoo",
       "tests": [
         "server/tests/test_platform_meoo_adapter.py"
