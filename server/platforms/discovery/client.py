@@ -38,7 +38,8 @@ from .. import openai_gateway as gw
 from ..base import PlatformError
 from . import constants as C
 
-__all__ = ['probe', 'fetch_models', 'chat', 'open_chat', 'parse_error',
+__all__ = ['probe', 'fetch_models', 'fetch_public_models', 'chat',
+           'open_chat', 'parse_error', 'parse_models', 'parse_public_models',
            'normalize_body', 'is_transient_rejection',
            'fetch_credits', 'claim_free_grant', 'validate_console_token',
            'list_keys', 'create_key', 'delete_key',
@@ -349,6 +350,115 @@ async def probe(api_key: str, *, proxy: str | None = None,
     return {'state': 'unknown', 'message': message, 'models': []}
 
 
+def parse_public_models(payload: object) -> list[dict]:
+    """解析免登录公开目录 `public/models` 的 `data`（或整个信封）。
+
+    与 `/v1/models` 不同，这里给的是**控制台在售模型**，带上下文长度、输入
+    类型与 `supported_protocols`。只要 `supported_protocols` 不含
+    `openai_chat` 就丢弃（例如只支持 `systemone` 的 `intern-decision-4b`），
+    否则模型页会推出一个对话接口根本调不了的名字。
+
+    `capabilities_en` 里的 `Reasoning` 才算思考模型；`Scientific reasoning`
+    是营销能力位，不是开关，不能当 `reasoning`。
+    """
+    if not isinstance(payload, dict):
+        return []
+    data = payload.get('data')
+    rows = data.get('models') if isinstance(data, dict) \
+        else payload.get('models')
+    if not isinstance(rows, list):
+        return []
+    out: list[dict] = []
+    seen: set[str] = set()
+    for raw in rows:
+        if not isinstance(raw, dict):
+            continue
+        model_id = str(raw.get('id') or raw.get('model') or '').strip()
+        if not model_id or model_id.lower() in seen:
+            continue
+        protocols = raw.get('supported_protocols')
+        if isinstance(protocols, list) and protocols:
+            names = {str(x).strip().lower() for x in protocols}
+            if 'openai_chat' not in names:
+                continue
+        seen.add(model_id.lower())
+        inputs = raw.get('input_types')
+        modalities = [str(x).strip().lower() for x in inputs] \
+            if isinstance(inputs, list) else []
+        modalities = [x for x in modalities if x] or ['text']
+        capabilities = raw.get('capabilities_en')
+        if not isinstance(capabilities, list):
+            capabilities = raw.get('capabilities')
+        capabilities = capabilities if isinstance(capabilities, list) else []
+        reasoning = any(str(x).strip().lower() == 'reasoning'
+                        for x in capabilities)
+        context = raw.get('context_length') or raw.get('context_window') or 0
+        try:
+            context = int(context or 0)
+        except (TypeError, ValueError):
+            context = 0
+        out.append({
+            'id': model_id,
+            'name': str(raw.get('display_name') or raw.get('display_name_en')
+                        or raw.get('name') or model_id),
+            'context_length': context,
+            'max_tokens': 0,
+            'modalities': modalities,
+            'reasoning': reasoning,
+            'type': 'chat',
+        })
+    return out
+
+
+async def fetch_public_models(*, proxy: str | None = None,
+                              timeout: float = C.MODELS_TIMEOUT) -> list[dict]:
+    """免登录的公开模型目录（控制台 `public/models`）。
+
+    不需要 API Key，也不需要控制台 Token；但请求头仍要浏览器形状
+    （`origin` / `referer` / `sec-fetch-*`），否则 WAF 会拒。拿不到时抛
+    `PlatformError`，由适配器决定降级：它只是目录的**补充来源**，不该让
+    一次失败打挂模型页。
+    """
+    out: list[dict] = []
+    seen: set[str] = set()
+    try:
+        async with config.http_client(
+                httpx.Timeout(timeout, connect=10),
+                proxy=_selected_proxy(proxy), lane='discovery') as client:
+            # 当前在售模型不到一页；仍按 `total` 翻页，免得以后上架多了被截断。
+            for page in range(1, 11):
+                response = await client.get(
+                    C.CONSOLE_URL + C.PUBLIC_MODELS_PATH,
+                    headers=_browser_headers(),
+                    params={'page': page,
+                            'page_size': C.PUBLIC_MODELS_PAGE_SIZE})
+                payload = _json(response)
+                if response.status_code >= 400:
+                    message = gw.body_said(_error_text(payload, '')) \
+                        or f'公开模型目录 HTTP {response.status_code}'
+                    raise PlatformError(message, status=502,
+                                        code='upstream_error', payload=payload)
+                data = _console_data(payload, '公开模型目录')
+                rows = data.get('models')
+                rows = rows if isinstance(rows, list) else []
+                for model in parse_public_models(data):
+                    key = str(model.get('id') or '').lower()
+                    if not key or key in seen:
+                        continue
+                    seen.add(key)
+                    out.append(model)
+                try:
+                    total = int(data.get('total') or 0)
+                except (TypeError, ValueError):
+                    total = 0
+                if len(rows) < C.PUBLIC_MODELS_PAGE_SIZE \
+                        or (total and page * C.PUBLIC_MODELS_PAGE_SIZE >= total):
+                    break
+    except httpx.HTTPError as exc:
+        raise _network_error(exc) from exc
+    return out
+
+
 async def fetch_models(api_key: str, *, proxy: str | None = None,
                        timeout: float = C.MODELS_TIMEOUT) -> list[dict]:
     """只取模型目录；拿不到时抛 `PlatformError`（`list_models` 需要知道失败）。"""
@@ -370,14 +480,9 @@ async def fetch_models(api_key: str, *, proxy: str | None = None,
 
 
 # ── 控制台（墨点 / 签到 / Key 管理）────────────────────────
-def _console_headers(token: str, *, auth: str = 'bearer') -> dict[str, str]:
-    """控制台请求头。
-
-    额度接口只认 `Authorization: Bearer <uaa-token>`，`/keys` 管理接口
-    2026-11 实测只认会话 Cookie（同一枚 token 作 Cookie 才 200），所以两种
-    认证方式分开构造，绝不把整串 Cookie 塞进 Bearer。
-    """
-    headers = {
+def _browser_headers() -> dict[str, str]:
+    """不带凭据的控制台浏览器形状请求头（WAF 只认这一套）。"""
+    return {
         'Accept': 'application/json',
         'Accept-Language': 'zh-CN',
         'Origin': C.CONSOLE_URL,
@@ -391,6 +496,16 @@ def _console_headers(token: str, *, auth: str = 'bearer') -> dict[str, str]:
         'Sec-CH-UA-Platform': '"Windows"',
         'User-Agent': C.CONSOLE_UA,
     }
+
+
+def _console_headers(token: str, *, auth: str = 'bearer') -> dict[str, str]:
+    """控制台请求头。
+
+    额度接口只认 `Authorization: Bearer <uaa-token>`，`/keys` 管理接口
+    2026-11 实测只认会话 Cookie（同一枚 token 作 Cookie 才 200），所以两种
+    认证方式分开构造，绝不把整串 Cookie 塞进 Bearer。
+    """
+    headers = _browser_headers()
     if auth == 'cookie':
         headers['Cookie'] = f'uaa-token={token}'
     else:

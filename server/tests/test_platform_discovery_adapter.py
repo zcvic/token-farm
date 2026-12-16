@@ -92,6 +92,38 @@ class DiscoveryCatalogTest(unittest.TestCase):
         self.assertIn('auto', ids)
         self.assertTrue(all(m['type'] == 'chat' for m in catalog.default_models()))
 
+    def test_default_catalog_matches_public_snapshot(self) -> None:
+        """2026-12-16 的公开目录快照：在售对话模型都应在兜底里。"""
+        models = {m['id']: m for m in catalog.default_models()}
+        deepseek = models['deepseek-v4.1-flash-1017']
+        self.assertEqual(deepseek['context_length'], 1_048_576)
+        self.assertEqual(deepseek['modalities'], ['text', 'image'])
+        self.assertTrue(deepseek['reasoning'])
+        for model_id in ('Atria-Dawn', 'Sage-A1.5', 'glm-5.3',
+                         'kimi-k3.1-pro', 'qwen3.8-27b'):
+            self.assertIn(model_id, models)
+        # 只支持 systemone 的决策模型不能混进对话目录。
+        self.assertNotIn('intern-decision-4b', models)
+
+    def test_merge_meta_enriches_without_changing_membership(self) -> None:
+        primary = [{'id': 'deepseek-v4.1-flash-1017',
+                    'name': 'deepseek-v4.1-flash-1017',
+                    'context_length': 0, 'modalities': ['text'],
+                    'reasoning': False, 'type': 'chat'}]
+        extra = [{'id': 'DEEPSEEK-V4.1-FLASH-1017',
+                  'name': 'DeepSeek-V4.1-Flash-1017',
+                  'context_length': 1048576,
+                  'modalities': ['text', 'image'], 'reasoning': True},
+                 {'id': 'only-in-public', 'name': 'Only', 'context_length': 1}]
+        merged = catalog.merge_meta(primary, extra)
+        self.assertEqual([m['id'] for m in merged],
+                         ['deepseek-v4.1-flash-1017'])
+        self.assertEqual(merged[0]['name'], 'DeepSeek-V4.1-Flash-1017')
+        self.assertEqual(merged[0]['context_length'], 1048576)
+        self.assertEqual(merged[0]['modalities'], ['text', 'image'])
+        self.assertTrue(merged[0]['reasoning'])
+        self.assertEqual(catalog.merge_meta([], extra), [])
+
 
 class DiscoveryClientErrorTest(unittest.TestCase):
     """错误映射：额度耗尽与限流不能混成同一个状态码。"""
@@ -143,6 +175,41 @@ class DiscoveryClientErrorTest(unittest.TestCase):
     def test_parse_models_rejects_wrong_shape(self) -> None:
         self.assertEqual(client.parse_models({}), [])
         self.assertEqual(client.parse_models({'data': 'x'}), [])
+
+    def test_parse_public_models_maps_meta_and_drops_non_chat(self) -> None:
+        payload = {'code': 0, 'data': {'page': 1, 'page_size': 30, 'total': 2,
+                   'models': [
+                       {'id': 'deepseek-v4.1-flash-1017',
+                        'display_name': 'DeepSeek-V4.1-Flash-1017',
+                        'input_types': ['text', 'image'],
+                        'context_length': 1048576,
+                        'capabilities_en': ['Tool calling', 'Reasoning'],
+                        'supported_protocols': ['openai_chat',
+                                                'anthropic_messages']},
+                       {'id': 'intern-decision-4b',
+                        'display_name': '决策-4B', 'input_types': ['text'],
+                        'context_length': 8192,
+                        'capabilities_en': ['结构化输出'],
+                        'supported_protocols': ['systemone']},
+                   ]}}
+        models = client.parse_public_models(payload)
+        self.assertEqual([m['id'] for m in models],
+                         ['deepseek-v4.1-flash-1017'])
+        self.assertEqual(models[0]['name'], 'DeepSeek-V4.1-Flash-1017')
+        self.assertEqual(models[0]['context_length'], 1048576)
+        self.assertEqual(models[0]['modalities'], ['text', 'image'])
+        self.assertTrue(models[0]['reasoning'])
+        # 直接传 `data`（适配器从信封里取出后）也应能解析。
+        self.assertEqual(len(client.parse_public_models(payload['data'])), 1)
+
+    def test_parse_public_models_scientific_reasoning_is_not_reasoning(self):
+        payload = {'models': [{'id': 'Atria-Dawn', 'input_types': ['text'],
+                               'context_length': 524288,
+                               'capabilities_en': ['Scientific reasoning'],
+                               'supported_protocols': ['openai_chat']}]}
+        model = client.parse_public_models(payload)[0]
+        self.assertFalse(model['reasoning'])
+        self.assertEqual(model['modalities'], ['text'])
 
     def test_error_body_html_is_stripped(self) -> None:
         """错误页 HTML 不再整段塞进错误消息（plugins#2342 / #2423）。"""
@@ -199,7 +266,16 @@ class DiscoveryAdapterTest(unittest.TestCase):
         patch = mock.patch.object(config, 'DATA_DIR', Path(self.tmp.name))
         patch.start()
         self.addCleanup(patch.stop)
+        # 目录测试绝不出网：公开目录默认返回空表，需要时逐条覆盖。
+        public = mock.patch.object(client, 'fetch_public_models',
+                                   new=self._no_public_models)
+        public.start()
+        self.addCleanup(public.stop)
         self.adapter = DiscoveryAdapter()
+
+    @staticmethod
+    async def _no_public_models(**kwargs):
+        return []
 
     def tearDown(self) -> None:
         if db._conn is not None:
@@ -266,6 +342,43 @@ class DiscoveryAdapterTest(unittest.TestCase):
         with mock.patch.object(client, 'fetch_models', new=fake_models):
             models = asyncio.run(self.adapter.list_models(refresh=True))
         self.assertEqual([m['model_name'] for m in models], ['glm-4'])
+
+    def test_live_catalog_enriches_with_public_meta(self) -> None:
+        self._seed()
+
+        async def fake_models(api_key, **kwargs):
+            return [{'id': 'deepseek-v4.1-flash-1017'}]
+
+        async def fake_public(**kwargs):
+            return [{'id': 'deepseek-v4.1-flash-1017',
+                     'name': 'DeepSeek-V4.1-Flash-1017',
+                     'context_length': 1048576,
+                     'modalities': ['text', 'image'],
+                     'reasoning': True, 'type': 'chat'}]
+
+        with mock.patch.object(client, 'fetch_models', new=fake_models), \
+                mock.patch.object(client, 'fetch_public_models',
+                                  new=fake_public):
+            models = asyncio.run(self.adapter.list_models(refresh=True))
+        self.assertEqual(len(models), 1)
+        model = models[0]
+        self.assertEqual(model['id'], 'discovery/deepseek-v4.1-flash-1017')
+        self.assertEqual(model['name'], 'DeepSeek-V4.1-Flash-1017')
+        self.assertEqual(model['context_window'], 1048576)
+        self.assertTrue(model['attachment'])
+        self.assertTrue(model['supports_reasoning'])
+
+    def test_public_catalog_is_used_without_any_key(self) -> None:
+        async def fake_public(**kwargs):
+            return [{'id': 'glm-5.3', 'name': 'GLM-5.3',
+                     'context_length': 1048576, 'modalities': ['text'],
+                     'reasoning': True, 'type': 'chat'}]
+
+        with mock.patch.object(client, 'fetch_public_models',
+                               new=fake_public):
+            models = asyncio.run(self.adapter.list_models(refresh=True))
+        self.assertEqual([m['id'] for m in models], ['discovery/glm-5.3'])
+        self.assertEqual(models[0]['context_window'], 1048576)
 
     # ── 选号 ──────────────────────────────────────────────
     def test_candidates_skip_disabled_and_cooling(self) -> None:

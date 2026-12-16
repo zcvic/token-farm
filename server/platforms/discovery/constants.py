@@ -42,6 +42,11 @@ CREDITS_BALANCE_PATH = f'{CONSOLE_API}/credits/balance'
 CREDITS_PACKAGES_PATH = f'{CONSOLE_API}/credits/packages'
 FREE_GRANT_PATH = f'{CONSOLE_API}/users/free-grant'
 USERS_VALIDATE_PATH = f'{CONSOLE_API}/users/validate'
+# 免登录的公开模型目录：给上下文长度、输入类型、能力与墨点单价，也列出
+# `supported_protocols`（`openai_chat` / `anthropic_messages` /
+# `openai_responses`）。控制台前端用的就是它，不需要任何 Cookie / Key。
+PUBLIC_MODELS_PATH = f'{CONSOLE_API}/public/models'
+PUBLIC_MODELS_PAGE_SIZE = 50
 # Key 管理只认会话 Cookie（`Cookie: uaa-token=…`），额度接口则只认
 # `Authorization: Bearer`——两套头不能混用。
 CONSOLE_KEYS_PATH = f'{CONSOLE_API}/keys'
@@ -86,24 +91,29 @@ CODE_QUOTA = 'quota_exceeded'
 CODE_RATE = 'rate_limit_exceeded'
 
 # ── 模型目录（离线兜底）────────────────────────────────────
-# 与 `server.go` 的 `knownDiscoveryModels` 同源（上游目录拉不到时用它）。
+# 2026-12-16 按免登录的 `GET /api/tokenplan/v1/public/models` 抄录（快照）。
+# 只收 `supported_protocols` 含 `openai_chat` 的条目；`intern-decision-4b`
+# 只支持 `systemone`，调不了对话，不写进来。`auto` 仍是空模型名的兜底值。
 # `max_tokens` 留 0：上游没给逐模型输出上限，填一个猜的值会让适配器把
 # 客户端合法的 `max_tokens` 误钳掉。
 DEFAULT_MODELS: list[dict] = [
     {'id': 'auto', 'name': 'Auto', 'context_length': 256000,
      'modalities': ['text'], 'reasoning': True},
-    {'id': 'deepseek-v3', 'name': 'DeepSeek V3', 'context_length': 64000,
+    {'id': 'Atria-Dawn', 'name': 'Atria-Dawn', 'context_length': 524288,
      'modalities': ['text']},
-    {'id': 'deepseek-r1', 'name': 'DeepSeek R1', 'context_length': 64000,
+    {'id': 'Sage-A1.5', 'name': 'Sage-A1.5', 'context_length': 524288,
+     'modalities': ['text', 'image']},
+    {'id': 'Sage-A1.5-Taiyi', 'name': 'Sage-A1.5-Taiyi',
+     'context_length': 524288, 'modalities': ['text']},
+    {'id': 'Sage-S2.1-Flash', 'name': 'Sage-S2.1-Flash',
+     'context_length': 524288, 'modalities': ['text', 'image']},
+    {'id': 'deepseek-v4.1-flash-1017', 'name': 'DeepSeek-V4.1-Flash-1017',
+     'context_length': 1048576, 'modalities': ['text', 'image'],
+     'reasoning': True},
+    {'id': 'glm-5.3', 'name': 'GLM-5.3', 'context_length': 1048576,
      'modalities': ['text'], 'reasoning': True},
-    {'id': 'glm-4', 'name': 'GLM-4', 'context_length': 128000,
-     'modalities': ['text']},
-    {'id': 'glm-4-flash', 'name': 'GLM-4-Flash', 'context_length': 128000,
-     'modalities': ['text']},
-    {'id': 'qwen-plus', 'name': 'Qwen Plus', 'context_length': 131072,
-     'modalities': ['text']},
-    {'id': 'qwen-turbo', 'name': 'Qwen Turbo', 'context_length': 8192,
-     'modalities': ['text']},
-    {'id': 'kimi-k1.5', 'name': 'Kimi K1.5', 'context_length': 128000,
-     'modalities': ['text']},
+    {'id': 'kimi-k3.1-pro', 'name': 'Kimi-K3.1-Pro', 'context_length': 1048576,
+     'modalities': ['text', 'image'], 'reasoning': True},
+    {'id': 'qwen3.8-27b', 'name': 'Qwen3.8-27B', 'context_length': 262144,
+     'modalities': ['text', 'image'], 'reasoning': True},
 ]

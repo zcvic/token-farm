@@ -15,9 +15,16 @@
 #     （OpenAI 兼容，流式 / 非流式都支持）。请求体原样透传，只在模型名为空时补
 #     `auto`。
 #     → client.chat / open_chat，adapter._chat_once
-#   · 模型目录：GET /v1/models，OpenAI schema；拿不到时退回内置的 8 条
-#     （与参考仓 `knownDiscoveryModels` 同源）。
-#     → client.parse_models + catalog
+#   · 模型目录（两级在线 + 内置快照）：
+#       - GET /v1/models（要任意一把可用 Key，OpenAI schema）是「Key 真能调
+#         什么」的权威名单；
+#       - GET https://discovery.intern-ai.org.cn/api/tokenplan/v1/public/models
+#         免登录（控制台 WAF 头即可），给上下文长度、输入类型、能力位、
+#         supported_protocols 与墨点单价。它补 /v1/models 缺的元信息，也在
+#         一把 Key 都没有 / 全部拉取失败时单独兜底。
+#       - 两者都拿不到才退回内置快照（2026-12-16 的公开目录：`auto` + 8 个在售
+#         对话模型；`intern-decision-4b` 只支持 `systemone`，不收录）。
+#     → client.parse_models / parse_public_models + catalog.merge_meta
 #   · 额度：**没有余额接口**。唯一可靠的探针是 `GET /v1/models`：
 #       200 = 还有额度；
 #       429 `quota_exceeded`      = 额度耗尽（映射成 402，冻 1 小时）；
@@ -80,7 +87,8 @@
 #   · 模型缓存落盘 / 15 分钟刷新 / 静态目录更新：本仓已有等价或更强实现——
 #     `list_models()` 把目录存进 DB（`platforms.discovery.models`），TTL 由
 #     `catalog_ttl` 控制（默认 6h，不是硬编码 60s），在线拉取失败时优先用上一份真实
-#     目录（`allow_stale`），完全没有历史目录才退内置快照。
+#     目录（`allow_stale`）；没有任何历史目录时先试免登录的 `public/models`，再退
+#     内置快照。
 #   · `rate-limit-retries` 独立预算不取：本仓用 `max_accounts_try` 作为总尝试预算，
 #     足够且有界。
 #   · `.gitignore` 补 `.env` / 配置备份 / `backups/`：本仓 `.gitignore` 已覆盖运行时

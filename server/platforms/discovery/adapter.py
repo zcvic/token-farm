@@ -752,22 +752,38 @@ class DiscoveryAdapter(PlatformAdapter):
     async def _live_models(self, *, refresh: bool = False) -> list[dict]:
         """用**任意一把可用 Key** 拉目录：目录是按账户给的，与具体 Key 无关。
 
-        全部账号都失败时返回空表（调用方降级到内置快照），不抛——一次目录
-        刷新失败不该让模型页整片空白。
+        `/v1/models` 拿到的名单是「这把 Key 真能调什么」的权威来源；再用免登录
+        的公开目录补上下文 / 输入类型 / 展示名。全部账号都失败（或一把 Key 都
+        没导入）时，退到公开目录——它只列控制台在售模型，不依赖账号，能让模型
+        页至少有一份真实名单。两者都拿不到才返回空表，由调用方退内置快照。
         """
         timeout = 45 if refresh else runtime_settings.catalog_timeout(self.name)
+        proxy: str | None = None
         for account in store.list_accounts():
             api_key = self._key_of(account)
             if not api_key or store.is_disabled(account):
                 continue
+            proxy = self._proxy_for(account)
             try:
                 models = await client.fetch_models(
-                    api_key, proxy=self._proxy_for(account), timeout=timeout)
+                    api_key, proxy=proxy, timeout=timeout)
             except PlatformError:
                 continue
             if models:
-                return catalog.normalize(models)
-        return []
+                live = catalog.normalize(models)
+                public = await self._public_models(proxy=proxy, timeout=timeout)
+                return catalog.merge_meta(live, public) if public else live
+        return await self._public_models(proxy=proxy, timeout=timeout)
+
+    async def _public_models(self, *, proxy: str | None,
+                             timeout: float) -> list[dict]:
+        """免登录公开目录；失败时返回空表（目录降级链的一环，不该抛）。"""
+        try:
+            return catalog.normalize(await client.fetch_public_models(
+                proxy=proxy, timeout=timeout))
+        except PlatformError as exc:
+            logger.debug('discovery 公开模型目录拉取失败：%s', exc.message)
+            return []
 
     def _public_model(self, raw: dict) -> dict:
         model_id = str(raw.get('id') or '')

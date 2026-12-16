@@ -235,8 +235,8 @@ server/platforms/
     __init__.py
     constants.py         # 网关地址、默认模型 `auto`、额度探针错误码
     store.py             # API Key 账号文件（原子写 + 文件锁 + 脱敏）
-    catalog.py           # 在线目录解析 + 内置 8 条兜底
-    client.py            # `/v1/models` 额度探针 / 对话（流式与非流式）
+    catalog.py           # 在线目录解析 / 公开目录补元信息 + 内置 9 条兜底
+    client.py            # `/v1/models` 额度探针 / 公开目录 / 对话
     adapter.py           # 实现 PlatformAdapter：选号 / 冷却 / 探活 / 对话
   kilo/
     __init__.py
@@ -929,7 +929,7 @@ DuMate 的每日签到奖励由服务端 00:00 自动发放，手动签到时 `h
 
 | 平台 | 在线来源 | 离线兜底 |
 | --- | --- | --- |
-| Discovery | `GET /v1/models`（要任意一把可用 Key） | 内置 8 条（含 `auto`） |
+| Discovery | `GET /v1/models`（要任意一把可用 Key）+ 免登录 `public/models` | 内置 9 条（含 `auto`） |
 | Kilo | `GET ai-gateway.kilo.ai/api/v1/models`（免鉴权） | `kilo-auto/free` / `balanced` / `efficient` |
 | Cline | `/models` + `/ai/cline/recommended-models` 的 `free` 分组 | 4 条 `cline-free/*` |
 
@@ -943,9 +943,13 @@ Cline 的合并规则是「免费档优先」：`recommended` 的 `free` 分组�
 没余额时用户最该先看到能用的那几条）。Kilo 的目录是 OpenRouter schema，
 `pricing` 是按 token 的字符串价，只用来判断「是不是免费」，不做金额换算。
 Discovery 的目录是 OpenAI schema，`/v1/models` 同时承担**额度探针**的角色
-（见 §6.3），所以拉目录本身就要用一把真 Key。另有免登录的
-`/api/tokenplan/v1/public/models` 提供上下文、输入类型与墨点单价，但本仓库
-目前的聊天目录仍以 `/v1/models` 为准（Key 能调用的才是可用的）。
+（见 §6.3），所以拉目录本身要用一把真 Key；它是「Key 真能调用什么」的权威
+名单。另有免登录的 `/api/tokenplan/v1/public/models`，提供上下文长度、输入
+类型、能力位与墨点单价：同一个 id 用它的元信息补展示名 / 上下文 / 图片输入 /
+思考位，但**不增加条目**（在售不等于这把 Key 能调）；一把 Key 都没导入或
+全部拉取失败时，才单独用它兜底。两路都失败才退内置快照。公开目录里只收
+`supported_protocols` 含 `openai_chat` 的模型，只支持 `systemone` 的
+`intern-decision-4b` 不会出现在聊天目录里。
 
 #### 豆包的目录
 
@@ -1667,9 +1671,10 @@ Trae 事件 → OpenAI chunk：
   `force=False` 一律跳过）、force 全刷、缺 refreshToken 记失败、仅签到号照常
   续期、没进窗口的号不计「跳过」、适配器缺失时返回空统计。
 - `server/tests/test_platform_discovery_adapter.py`：Discovery 的 Key 脱敏与
-  `dc_` uid 派生、目录归一与 8 条兜底、`quota_exceeded` → 402 冻 1 小时 /
-  `rate_limit_exceeded` → 429 的区分、空模型名补 `auto`、`max_tokens` 原样透传、
-  流式透传与 `usage` / 首字统计、`credits` / `checkin` 不支持。
+  `dc_` uid 派生、目录归一与 9 条兜底、公开目录的协议过滤与元信息合并、
+  `quota_exceeded` → 402 冻 1 小时 / `rate_limit_exceeded` → 429 的区分、
+  空模型名补 `auto`、`max_tokens` 原样透传、流式透传与 `usage` / 首字统计、
+  `credits` / `checkin`。
 - `server/tests/test_platform_kilo_adapter.py`：Kilo 的 token 脱敏与 `kl_` uid
   派生、资料两种形状、余额坏值返回 None、OpenRouter schema 目录（`isFree` /
   `pricing=0` / `supported_parameters`）、选号跳过 disabled / checkinOnly /
