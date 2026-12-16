@@ -53,7 +53,11 @@ if (-not (Test-Path $csc)) {
     throw '未找到 csc.exe：需要 .NET Framework 4.x（Windows 自带）'
 }
 
-$frameworkDir = [System.Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()
+# 不要用 RuntimeEnvironment.GetRuntimeDirectory()：在 PowerShell 7（pwsh）下它返回
+# .NET Core 运行时目录，里面没有 System.Web.Extensions.dll。GitHub Actions 的
+# windows-latest 用 pwsh 执行本脚本，v1.1.41 发布时因此直接报错。csc.exe 已经
+# 定位到 .NET Framework 4.x 目录，JSON 程序集就从同一目录取。
+$frameworkDir = Split-Path -Parent $csc
 $webExtensions = Join-Path $frameworkDir 'System.Web.Extensions.dll'
 if (-not (Test-Path $webExtensions)) {
     throw ('未找到 System.Web.Extensions.dll（用于 JSON）：' + $webExtensions)
