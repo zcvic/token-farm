@@ -27,7 +27,7 @@ from unittest import mock
 from server import config, db
 from server.platforms.base import PlatformError
 from server.platforms.autoclaw import (
-    catalog, client, constants as C, protocol as P, store)
+    catalog, client, constants as C, login, protocol as P, store)
 from server.platforms.autoclaw.adapter import AutoclawAdapter, _stable_uuid
 from server.platforms import settings as runtime_settings
 
@@ -1488,6 +1488,45 @@ class AutoclawClientConfigTest(unittest.TestCase):
         # 头里的 X-Request-ID 同样是标准 UUID。
         header = seen[0]['extra']['X-Request-ID']
         self.assertEqual(str(uuid.UUID(header)), header)
+
+
+class AutoclawOauthStartTest(unittest.TestCase):
+    """国际版申请授权页失败时，消息必须告诉用户「还能怎么用」。
+
+    2026-12 实测：上游对**所有**桌面端版本（1.18.x / 1.19 / 2.5 / 2.6）的
+    `{vendor}-oauth-url` 都回 631002「当前版本已停止服务」。把这句话原样丢给
+    用户，他只会反复点「开始登录」；所以要补上替代路径（国内短信 / 手工导入）。
+    """
+
+    def test_stopped_service_error_carries_fallback_hint(self) -> None:
+        async def fail(*args, **kwargs):
+            raise PlatformError(
+                '申请 OAuth 授权页失败：当前版本已停止服务，请前往官网下载最新版',
+                status=400, code='biz_error')
+
+        with mock.patch.object(login.client, 'oauth_url', new=fail):
+            view = login.start('global')
+        try:
+            self.assertEqual(view['status'], 'error')
+            self.assertIn('停止服务', view['message'])
+            self.assertIn('国内短信登录', view['message'])
+            self.assertIn('手工导入', view['message'])
+        finally:
+            login.cancel(view['login_id'])
+
+    def test_unknown_failure_keeps_upstream_wording(self) -> None:
+        async def fail(*args, **kwargs):
+            raise PlatformError('申请 OAuth 授权页失败：上游返回 HTTP 502',
+                                status=502, code='upstream_error')
+
+        with mock.patch.object(login.client, 'oauth_url', new=fail):
+            view = login.start('global')
+        try:
+            self.assertEqual(view['status'], 'error')
+            self.assertIn('HTTP 502', view['message'])
+            self.assertNotIn('国内短信登录', view['message'])
+        finally:
+            login.cancel(view['login_id'])
 
 
 if __name__ == '__main__':

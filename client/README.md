@@ -38,7 +38,7 @@ powershell -ExecutionPolicy Bypass -File client\build.ps1
    | 浏览器授权（服务端中继） | 没装登录器、或本机端口占不到时 | 什么都不用做，登录器轮询结果 |
    | 设备码 | Qoder / Kilo / Cline / MiniMax | 登录器弹出设备码（已复制到剪贴板） |
    | 扫码 | Loomy / DuMate | 登录器弹出二维码；微信若要绑手机号会接着收验证码 |
-   | 网页登录 + 粘贴 Cookie | Tabbit / Discovery | 登录后点「粘贴 Cookie」贴整段 Cookie |
+   | 网页登录 + 浏览器 Cookie | Tabbit / Discovery / 豆包 / 灵犀 / Coze 等 | 自动打开独立浏览器窗口，登录完成自动读 Cookie；也可点「从浏览器登录」 |
    | 网页 Cookie / 凭据 | 豆包、灵犀、ModelScope 等 | 点「导入凭据」粘贴整段 Cookie 或账号 JSON |
    | 分项导入 | 白鹿、墨宝、AStudio、Meoo、DevEco | 每个字段一个框（DevEco 是 accessToken / jwtToken） |
    | 从本机导入 | DevEco | 直接读本机官方 CLI 的加密登录态，不用手抄 token |
@@ -50,5 +50,8 @@ powershell -ExecutionPolicy Bypass -File client\build.ps1
 
 - 只做「占回调端口 + 提交凭据」，不实现任何平台协议；
 - 设备令牌只能发起登录、提交回调、导入账号，读不到日志 / 密钥 / 设置；
+- 浏览器 Cookie 抓取：调起**独立临时配置**的浏览器窗口，读明文 Cookie 只按
+  manifest 下发的域名筛选，不读本机 Cookie 库、不解密任何东西；要重新登录一次；
 - 不自动点选页面、不碰人机验证；
-- 目前只有 Windows 版（跨平台的关键成本在 Cookie 读取，不在回调）。
+- 目前只有 Windows 版（Cookie 读取走「调起浏览器 + CDP」，跨平台只是进程路径
+  与 WebSocket 客户端的事，不依赖内嵌 WebView2）。

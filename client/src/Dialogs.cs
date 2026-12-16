@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
@@ -194,12 +195,18 @@ namespace TokenFarmLogin
     }
 
     /// <summary>
-    /// 二维码窗口。扫码类平台（Loomy / DuMate）的 `qr` 是一个图片地址；拿不到
-    /// 图片时退化成可复制 / 可打开的链接，而不是让用户对着空白框猜。
+    /// 二维码窗口。扫码类平台（Loomy / DuMate）的 `qr` 可能是**图片地址**，
+    /// 也可能是 `data:image/png;base64,…`（DuMate 的二维码由服务端内联下发，
+    /// 因为百度图片带同源 CSP，前端直接引会被拦）。两种都要能显示：只认
+    /// `http(s)` 的话，data URI 会掉进「可复制文本」分支，用户看到的是几十 KB
+    /// 的 base64 字符串，等于没有二维码。
     /// </summary>
     internal sealed class QrForm : Form
     {
         private static QrForm _current;
+
+        /// <summary>data URI 解出来的位图：由本窗口负责释放。</summary>
+        private Image _ownedImage;
 
         private QrForm(string qr, string fallbackUrl)
         {
@@ -211,38 +218,40 @@ namespace TokenFarmLogin
             ShowInTaskbar = false;
             Font = new Font("Microsoft YaHei UI", 9F);
 
-            bool isUrl = qr.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
-                || qr.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
-
-            if (isUrl)
+            string image = qr ?? "";
+            if (image.StartsWith("//", StringComparison.Ordinal))
             {
-                PictureBox picture = new PictureBox();
-                picture.SetBounds(30, 20, 360, 360);
-                picture.SizeMode = PictureBoxSizeMode.Zoom;
-                picture.BorderStyle = BorderStyle.FixedSingle;
-                picture.WaitOnLoad = false;
-                picture.LoadCompleted += delegate(object sender, System.ComponentModel.AsyncCompletedEventArgs e)
+                // 协议相对地址：服务端个别平台会下发 `//host/path`。
+                image = "https:" + image;
+            }
+            bool isData = image.StartsWith("data:", StringComparison.OrdinalIgnoreCase);
+            bool isUrl = image.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+                || image.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+
+            if (isData)
+            {
+                Image decoded = DecodeDataUri(image);
+                if (decoded != null)
                 {
-                    if (e.Error != null)
-                    {
-                        picture.Visible = false;
-                    }
-                };
-                picture.LoadAsync(qr);
-                Controls.Add(picture);
+                    _ownedImage = decoded;
+                    AddPicture(null);
+                }
+                else
+                {
+                    AddText("这张二维码解不出来。请重新点「开始登录」，"
+                        + "或改用「从浏览器登录」/「导入凭据」。");
+                }
+            }
+            else if (isUrl)
+            {
+                AddPicture(image);
             }
             else
             {
-                TextBox text = new TextBox();
-                text.Multiline = true;
-                text.ReadOnly = true;
-                text.ScrollBars = ScrollBars.Vertical;
-                text.SetBounds(20, 20, 380, 360);
-                text.Text = qr;
-                Controls.Add(text);
+                AddText(image);
             }
 
-            string target = fallbackUrl.Length > 0 ? fallbackUrl : qr;
+            string target = fallbackUrl.Length > 0 ? fallbackUrl : image;
             if (target.Length > 0 && target.StartsWith("http", StringComparison.OrdinalIgnoreCase))
             {
                 Button open = new Button();
@@ -263,6 +272,91 @@ namespace TokenFarmLogin
             close.DialogResult = DialogResult.OK;
             close.SetBounds(300, 400, 80, 28);
             Controls.Add(close);
+        }
+
+        /// <summary>二维码位置：`url` 为空时画内存里的图，否则异步下载。</summary>
+        private void AddPicture(string url)
+        {
+            PictureBox picture = new PictureBox();
+            picture.SetBounds(30, 20, 360, 360);
+            picture.SizeMode = PictureBoxSizeMode.Zoom;
+            picture.BorderStyle = BorderStyle.FixedSingle;
+            if (url == null)
+            {
+                picture.Image = _ownedImage;
+            }
+            else
+            {
+                picture.WaitOnLoad = false;
+                picture.LoadCompleted += delegate(object sender, System.ComponentModel.AsyncCompletedEventArgs e)
+                {
+                    if (e.Error != null)
+                    {
+                        picture.Visible = false;
+                    }
+                };
+                picture.LoadAsync(url);
+            }
+            Controls.Add(picture);
+        }
+
+        private void AddText(string text)
+        {
+            TextBox box = new TextBox();
+            box.Multiline = true;
+            box.ReadOnly = true;
+            box.ScrollBars = ScrollBars.Vertical;
+            box.SetBounds(20, 20, 380, 360);
+            box.Text = text;
+            Controls.Add(box);
+        }
+
+        /// <summary>解 `data:image/…;base64,…`。失败返回 null（由调用方降级）。</summary>
+        private static Image DecodeDataUri(string uri)
+        {
+            int comma = uri.IndexOf(',');
+            if (comma < 0)
+            {
+                return null;
+            }
+            string meta = uri.Substring(5, comma - 5);
+            if (!meta.EndsWith(";base64", StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+            byte[] raw;
+            try
+            {
+                raw = Convert.FromBase64String(uri.Substring(comma + 1).Trim());
+            }
+            catch (FormatException)
+            {
+                return null;
+            }
+            try
+            {
+                using (System.IO.MemoryStream stream = new System.IO.MemoryStream(raw))
+                using (Image loaded = Image.FromStream(stream))
+                {
+                    // 必须复制一份：`Image.FromStream` 的图会一直引用那个流，
+                    // 流一释放，后面重绘就抛「参数无效」。
+                    return new Bitmap(loaded);
+                }
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _ownedImage != null)
+            {
+                _ownedImage.Dispose();
+                _ownedImage = null;
+            }
+            base.Dispose(disposing);
         }
 
         public static void Show(IWin32Window owner, string qr, string fallbackUrl)
@@ -294,6 +388,258 @@ namespace TokenFarmLogin
             {
                 MessageBox.Show("没能打开浏览器：" + ex.Message, "扫码登录");
             }
+        }
+    }
+
+    /// <summary>
+    /// 「从浏览器登录」：开一个**独立临时配置**的浏览器窗口，用户在里面登录，
+    /// 登录器读到登录态 Cookie 就自动收尾。
+    ///
+    /// 为什么不能像面板那样直接读浏览器的 Cookie 库：那是 `v10` + DPAPI +
+    /// AES-256-GCM（新版还有 app-bound `v20`），客户端要自带加解密与 Windows
+    /// 凭据调用——正好违背「客户端不进平台协议 / 不碰加密」这条边界。走 CDP
+    /// 时浏览器自己把明文交出来，客户端只做「按域名筛、拼成 Cookie 头」。
+    ///
+    /// 窗口里是干净的临时配置：不共享用户的书签、扩展，也不会顶掉他自己已经
+    /// 登录的会话。代价是**要重新登录一次**——所以「粘贴 Cookie」始终保留。
+    /// </summary>
+    internal sealed class BrowserCookieForm : Form
+    {
+        // 服务端对整段 Cookie 有 16KB 上限（见 discovery / tabbit 的
+        // `_MAX_PASTE_LEN`）；留一点余量，先带登录态那些。
+        private const int MaxHeaderChars = 15 * 1024;
+
+        private readonly string _url;
+        private readonly IList<string> _domains;
+        private readonly IList<string> _names;
+        private readonly Label _hint;
+        private readonly Label _status;
+        private readonly Button _readButton;
+        private readonly System.Windows.Forms.Timer _timer;
+        private BrowserSession _session;
+        private string _cookie;
+        private bool _busy;
+        private bool _launched;
+        private bool _closed;
+
+        private BrowserCookieForm(string title, string url, IList<string> domains,
+                                  IList<string> names)
+        {
+            Text = title;
+            StartPosition = FormStartPosition.CenterParent;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            Font = new Font("Microsoft YaHei UI", 9F);
+            // 用 ClientSize：下面所有坐标都落在客户区里，`Height` 含标题栏会让
+            // 底部按钮被切掉。
+            ClientSize = new Size(544, 196);
+            const int width = 544;
+            const int height = 196;
+
+            _url = url ?? "";
+            _domains = domains ?? new string[0];
+            _names = names ?? new string[0];
+
+            _hint = new Label();
+            _hint.SetBounds(16, 14, width - 32, 56);
+            _hint.Text = "正在启动浏览器…" + Environment.NewLine
+                + "登录完成后会自动读取 Cookie，不需要手动复制。";
+            Controls.Add(_hint);
+
+            _status = new Label();
+            _status.SetBounds(16, 76, width - 32, 44);
+            _status.ForeColor = Color.DimGray;
+            Controls.Add(_status);
+
+            _readButton = new Button();
+            _readButton.Text = "立即读取";
+            _readButton.SetBounds(width - 300, height - 48, 100, 28);
+            _readButton.Enabled = false;
+            _readButton.Click += delegate { Check(true); };
+            Controls.Add(_readButton);
+
+            Button cancel = new Button();
+            cancel.Text = "取消";
+            cancel.SetBounds(width - 190, height - 48, 80, 28);
+            cancel.DialogResult = DialogResult.Cancel;
+            Controls.Add(cancel);
+            CancelButton = cancel;
+
+            _timer = new System.Windows.Forms.Timer();
+            _timer.Interval = 1500;
+            _timer.Tick += delegate { Check(false); };
+        }
+
+        /// <summary>返回 Cookie 头；用户取消 / 读不到返回 null。</summary>
+        public static string Ask(IWin32Window owner, string title, string url,
+                                 IList<string> domains, IList<string> names)
+        {
+            using (BrowserCookieForm form = new BrowserCookieForm(title, url, domains, names))
+            {
+                return form.ShowDialog(owner) == DialogResult.OK ? form._cookie : null;
+            }
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            // 启动浏览器最长要等 40 秒：放到后台线程，别把窗口冻住。
+            ThreadPool.QueueUserWorkItem(delegate { Launch(); });
+        }
+
+        private void Launch()
+        {
+            BrowserSession session;
+            try
+            {
+                session = BrowserSession.Launch(_url);
+            }
+            catch (Exception ex)
+            {
+                Ui(delegate
+                {
+                    _launched = true;
+                    _hint.Text = "没能打开浏览器。";
+                    _status.Text = ex.Message + "。可以改用「粘贴 Cookie」。";
+                    _readButton.Enabled = false;
+                });
+                return;
+            }
+            Ui(delegate
+            {
+                if (_closed)
+                {
+                    session.Dispose();
+                    return;
+                }
+                _launched = true;
+                _session = session;
+                _hint.Text = "已打开 " + session.BrowserName + " 的独立窗口。"
+                    + Environment.NewLine
+                    + "请在那个窗口里完成登录（别关掉它），登录器会自动读取 Cookie。";
+                _status.Text = "等待登录…";
+                _readButton.Enabled = true;
+                _timer.Start();
+            });
+        }
+
+        /// <summary>读一次 Cookie。`manual` = 用户点了「立即读取」。</summary>
+        private void Check(bool manual)
+        {
+            if (_closed || _busy)
+            {
+                return;
+            }
+            if (_session == null)
+            {
+                if (manual)
+                {
+                    _status.Text = _launched
+                        ? "浏览器窗口已经关了。重新点「从浏览器登录」即可。"
+                        : "浏览器还在启动，请稍等。";
+                }
+                return;
+            }
+            if (!manual && _session.Exited)
+            {
+                // 用户自己把窗口关了：停表，别每 1.5 秒报一次「连接断开」。
+                _timer.Stop();
+                _status.Text = "浏览器窗口已关闭。可以重新点「从浏览器登录」，"
+                    + "或改用「粘贴 Cookie」。";
+                return;
+            }
+            _busy = true;
+            BrowserSession session = _session;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                List<BrowserCookie> found = null;
+                string error = "";
+                try
+                {
+                    found = session.Cookies(_domains);
+                }
+                catch (Exception ex)
+                {
+                    error = ex.Message;
+                }
+                Ui(delegate
+                {
+                    _busy = false;
+                    if (_closed)
+                    {
+                        return;
+                    }
+                    if (error.Length > 0)
+                    {
+                        _timer.Stop();
+                        _status.Text = "读 Cookie 失败：" + error
+                            + "。可以重新点「从浏览器登录」，或改用「粘贴 Cookie」。";
+                        return;
+                    }
+                    // 自动模式只在**登录态 Cookie 出现**时收尾：这些站点还有
+                    // 埋点 / csrf Cookie，随便读到一个就当完成会把半截登录态
+                    // 送上去。
+                    if (!manual && !BrowserSession.HasRequired(found, _names))
+                    {
+                        _status.Text = "等待登录…（已读到 " + found.Count + " 个相关 Cookie）";
+                        return;
+                    }
+                    string header = BrowserSession.Header(found, _names, MaxHeaderChars);
+                    if (header.Length == 0)
+                    {
+                        _status.Text = "还没读到有效 Cookie：请确认已经在该窗口里登录完成。";
+                        return;
+                    }
+                    _cookie = header;
+                    DialogResult = DialogResult.OK;
+                    Close();
+                });
+            });
+        }
+
+        private void Ui(Action action)
+        {
+            if (_closed || IsDisposed)
+            {
+                return;
+            }
+            if (InvokeRequired)
+            {
+                try
+                {
+                    BeginInvoke(action);
+                }
+                catch (InvalidOperationException)
+                {
+                    // 窗口正在关闭。
+                }
+                return;
+            }
+            action();
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            _closed = true;
+            _timer.Stop();
+            base.OnFormClosing(e);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _timer.Dispose();
+                if (_session != null)
+                {
+                    // 关浏览器可能要几秒：临时配置里还开着登录页。
+                    _session.Dispose();
+                    _session = null;
+                }
+            }
+            base.Dispose(disposing);
         }
     }
 }

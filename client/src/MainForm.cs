@@ -40,6 +40,18 @@ namespace TokenFarmLogin
         // 负责按路径把文件读成 base64，怎么解由服务端决定。
         public readonly List<LocalFile> LocalImportFiles = new List<LocalFile>();
 
+        // 「打开登录页 → 由登录器读浏览器 Cookie」的清单（manifest 的 `browser`）。
+        // 客户端据此调起本机浏览器、按域名筛 Cookie；Cookie 名只用来判断
+        // 「登录完成没有」，怎么解析由服务端决定。
+        public string BrowserUrl = "";
+        public readonly List<string> BrowserDomains = new List<string>();
+        public readonly List<string> BrowserNames = new List<string>();
+
+        public bool HasBrowser
+        {
+            get { return BrowserDomains.Count > 0; }
+        }
+
         public string FlowFor(string realm)
         {
             string flow;
@@ -88,6 +100,7 @@ namespace TokenFarmLogin
         private Button _pasteButton;
         private Button _importButton;
         private Button _localButton;
+        private Button _browserButton;
         private Label _statusLabel;
         private TextBox _logBox;
         private Label _modeLabel;
@@ -103,6 +116,13 @@ namespace TokenFarmLogin
         private readonly List<CallbackServer> _listeners = new List<CallbackServer>();
         private System.Windows.Forms.Timer _pollTimer;
         private int _pollTicks;
+        // 会话剩余时间：`expires_in` 来自 `login/start`（各平台不同：Cline 5 分钟、
+        // Kilo 10 分钟、AutoClaw 15 分钟）。用它倒计时比数「轮询了几次」准，也
+        // 不会在服务端已经过期后还让用户白等。
+        private int _sessionSeconds;
+        private DateTime _sessionStarted;
+        // 形态提示的「底稿」：倒计时追加在它后面，结束时能原样还原。
+        private string _modeBase = "";
         private bool _polling;
         private bool _updatingRealm;
         private bool _bindPrompted;
@@ -211,6 +231,12 @@ namespace TokenFarmLogin
             _localButton = AddButton(platform, "从本机导入", 228, 232, 110,
                                      ImportFromLocal);
             _localButton.Visible = false;
+            // 网页登录类的平台：调起**用户本机浏览器**（独立临时配置）登录，
+            // 登录器用 CDP 读 Cookie。服务端在远端时也能用——Cookie 从不离开
+            // 用户这台机器，只是按 manifest 的域名列表筛过一遍。
+            _browserButton = AddButton(platform, "从浏览器登录", 556, 232, 100,
+                                       BrowserLogin);
+            _browserButton.Visible = false;
             AddButton(platform, "刷新", 346, 232, 56, RefreshManifest);
             _startButton = AddButton(platform, "开始登录", 410, 232, 140, StartLogin);
             _startButton.Enabled = false;
@@ -706,6 +732,24 @@ namespace TokenFarmLogin
                         info.LocalImportFiles.Add(entry);
                     }
                 }
+                Dictionary<string, object> browser = ApiClient.Dict(item, "browser");
+                info.BrowserUrl = ApiClient.Str(browser, "url");
+                foreach (object domainRaw in ApiClient.Arr(browser, "domains"))
+                {
+                    string domain = Convert.ToString(domainRaw).Trim();
+                    if (domain.Length > 0)
+                    {
+                        info.BrowserDomains.Add(domain);
+                    }
+                }
+                foreach (object nameRaw in ApiClient.Arr(browser, "names"))
+                {
+                    string cookieName = Convert.ToString(nameRaw).Trim();
+                    if (cookieName.Length > 0)
+                    {
+                        info.BrowserNames.Add(cookieName);
+                    }
+                }
                 parsed.Add(info);
             }
             Ui(delegate
@@ -828,15 +872,18 @@ namespace TokenFarmLogin
             if (info == null)
             {
                 _startButton.Enabled = false;
+                _modeBase = "";
                 _modeLabel.Text = "";
                 _pasteButton.Visible = false;
                 _importButton.Visible = false;
                 _localButton.Visible = false;
+                _browserButton.Visible = false;
                 return;
             }
             string realmValue = SelectedRealm(info);
             string flow = info.FlowFor(realmValue);
-            _modeLabel.Text = FlowLabel(flow);
+            _modeBase = FlowLabel(flow);
+            _modeLabel.Text = _modeBase;
             _startButton.Enabled = flow != "unsupported";
             // 形态本身就是「导入」时（`cookie` / `key`），开始按钮直接改名，
             // 不必再点一次那个独立的导入按钮。
@@ -850,6 +897,9 @@ namespace TokenFarmLogin
             // **用户这台电脑**上的文件（DevEco 官方 CLI 的 token.enc），比让
             // 用户手抄 token 靠谱得多。
             _localButton.Visible = info.LocalImportFiles.Count > 0;
+            // 「从浏览器登录」只在 manifest 给了 `browser` 时出现（域名 / 登录页
+            // / 登录态 Cookie 名都由服务端下发）。
+            _browserButton.Visible = info.HasBrowser;
             // 换平台时把上一次登录留下的「粘贴回调」收起来：它是按
             // `client_loopback` / `web_paste` 才需要的按钮，留着会让用户以为
             // 当前这次登录也能粘（粘进去只会得到「会话不存在」）。
@@ -894,6 +944,8 @@ namespace TokenFarmLogin
             _shownQr = "";
             _shownUserCode = "";
             _bindPrompted = false;
+            _sessionSeconds = 0;
+            _modeLabel.Text = _modeBase;
             _pasteButton.Visible = false;
             if (previousLoginId.Length > 0)
             {
@@ -994,6 +1046,15 @@ namespace TokenFarmLogin
             _bindPrompted = false;
             _shownQr = "";
             _shownUserCode = "";
+            // 服务端给的 `expires_in` 才是这次会话的真实寿命：扫码 5 分钟、
+            // 设备码 10 分钟、OAuth 15 分钟各不相同。拿不到就按 15 分钟保底。
+            _sessionSeconds = ApiClient.Int(started, "expires_in", 900);
+            if (_sessionSeconds <= 0)
+            {
+                _sessionSeconds = 900;
+            }
+            _sessionStarted = DateTime.UtcNow;
+            _modeBase = FlowLabel(flow);
             // 服务端认了 `callback_port` 才会回 `client_hosted`。老服务端不认识
             // 这个字段时会照旧给中继入口——那刚才占的端口就没人会用，收掉它，
             // 状态提示也按中继那条路走（轮询照样能拿到结果）。
@@ -1046,8 +1107,12 @@ namespace TokenFarmLogin
                 {
                     QrForm.Show(this, qr, url);
                 }
-                else if (url.Length > 0)
+                else if (url.Length > 0 && !(flow == "web_paste" && info.HasBrowser))
                 {
+                    // 网页登录类平台（manifest 给了 `browser`）不打开用户的默认
+                    // 浏览器：要打开的是**独立临时配置**的窗口，登录器才读得到
+                    // Cookie（下面的 `CaptureBrowserCookie`）。默认浏览器里的
+                    // 登录态读不到——那正是「粘贴 Cookie」存在的原因。
                     OpenUrl(url);
                 }
                 if (userCode.Length > 0)
@@ -1083,13 +1148,20 @@ namespace TokenFarmLogin
                     // 按钮上写「粘贴回调」而状态栏让用户贴 Cookie，两处说法不一致
                     // 会让人以为贴错了。
                     _pasteButton.Text = "粘贴 Cookie";
-                    SetStatus("登录后把网页 Cookie 粘回来（点「粘贴 Cookie」）");
+                    SetStatus(info.HasBrowser
+                        ? "正在打开独立浏览器窗口：登录完成后会自动读取 Cookie"
+                        : "登录后把网页 Cookie 粘回来（点「粘贴 Cookie」）");
                 }
                 else
                 {
                     SetStatus("按页面提示完成登录，登录器会自动轮询结果");
                 }
                 _pollTimer.Start();
+                UpdateCountdown();
+                if (flow == "web_paste" && info.HasBrowser)
+                {
+                    CaptureBrowserCookie(info, url);
+                }
             });
             Log("登录已发起（" + info.Label + "），会话 " + _loginId);
         }
@@ -1167,6 +1239,8 @@ namespace TokenFarmLogin
             {
                 _pollTimer.Stop();
                 _pasteButton.Visible = false;
+                _sessionSeconds = 0;
+                _modeLabel.Text = _modeBase;
             });
             _loginId = "";
             SetStatus(message);
@@ -1302,6 +1376,86 @@ namespace TokenFarmLogin
             });
         }
 
+        /// <summary>「从浏览器登录」按钮：调起本机浏览器，读到 Cookie 后提交。</summary>
+        private void BrowserLogin(object sender, EventArgs e)
+        {
+            PlatformInfo info = SelectedPlatform();
+            if (info == null || !info.HasBrowser)
+            {
+                return;
+            }
+            CaptureBrowserCookie(info, "");
+        }
+
+        /// <summary>
+        /// 调起**独立临时配置**的浏览器窗口登录，读 Cookie 后提交。
+        ///
+        /// `startUrl` 优先：`login/start` 给的页面带会话参数（tabbit 的
+        /// `oauth/login` 就是这种）；为空时用 manifest 里的登录页。
+        ///
+        /// 提交方式按当前形态决定：
+        ///   · 正在 `web_paste` 会话里 → `SubmitCallback`（服务端把整段 Cookie
+        ///     当成「回调」校验并入库，错误文案更具体）；
+        ///   · 其它（`cookie` 形态 / 扫码平台另走一路）→ `Import`，与手工粘贴
+        ///     同一条路。
+        /// </summary>
+        private void CaptureBrowserCookie(PlatformInfo info, string startUrl)
+        {
+            if (_token.Length == 0)
+            {
+                MessageBox.Show(this, "先配对再登录", AppTitle);
+                return;
+            }
+            string url = startUrl.Length > 0 ? startUrl : info.BrowserUrl;
+            bool bySession = _loginPlatform == info.Name && _loginFlow == "web_paste"
+                && _loginId.Length > 0;
+            if (!bySession && !CanImport(info))
+            {
+                SetStatus("先点「开始登录」，再在这个窗口里完成登录");
+                return;
+            }
+            string cookie;
+            try
+            {
+                cookie = BrowserCookieForm.Ask(this, info.Label + " · 浏览器登录",
+                                               url, info.BrowserDomains,
+                                               info.BrowserNames);
+            }
+            catch (Exception ex)
+            {
+                SetStatus("打开浏览器失败：" + ex.Message);
+                Log("打开浏览器失败：" + ex.Message);
+                return;
+            }
+            if (string.IsNullOrEmpty(cookie))
+            {
+                SetStatus("没有读取浏览器 Cookie，可以改用「粘贴 Cookie」");
+                return;
+            }
+            SetStatus("已读取浏览器 Cookie，正在提交…");
+            Log("已从浏览器读取 Cookie（" + info.Label + "）");
+            string platform = info.Name;
+            if (bySession)
+            {
+                string loginId = _loginId;
+                Run("提交 Cookie", delegate
+                {
+                    HandleLoginPayload(_api.SubmitCallback(platform, loginId, cookie, ""));
+                });
+                return;
+            }
+            Dictionary<string, object> account = new Dictionary<string, object>();
+            account["cookie"] = cookie;
+            Run("导入账号", delegate
+            {
+                Dictionary<string, object> outObj = _api.Import(platform, account);
+                Dictionary<string, object> imported = ApiClient.Dict(outObj, "imported");
+                string uid = ApiClient.Str(imported, "uid");
+                SetStatus("已导入" + (uid.Length > 0 ? "：" + Mask(uid) : ""));
+                Log("导入成功（" + info.Label + "，浏览器 Cookie）");
+            });
+        }
+
         private void Poll()
         {
             if (_loginId.Length == 0 || _polling)
@@ -1309,12 +1463,25 @@ namespace TokenFarmLogin
                 return;
             }
             _pollTicks += 1;
-            if (_pollTicks > 450)
+            // 会话寿命由 `expires_in` 决定（Cline 5 分钟 / Kilo 10 分钟 /
+            // OAuth 15 分钟）。只数 tick 的话，界面会一直说「等待中」而服务端
+            // 其实早就过期了；这里到点就停，并告诉用户具体等了多久。
+            if (_sessionSeconds > 0 && RemainingSeconds() <= 0)
             {
                 _pollTimer.Stop();
+                _modeLabel.Text = _modeBase;
+                SetStatus("登录会话已超时（约 " + (_sessionSeconds / 60) + " 分钟），请重新开始");
+                return;
+            }
+            // 老服务端 / 平台没给 `expires_in` 时的保底：15 分钟。
+            if (_sessionSeconds <= 0 && _pollTicks > 450)
+            {
+                _pollTimer.Stop();
+                _modeLabel.Text = _modeBase;
                 SetStatus("登录会话超时，请重新开始");
                 return;
             }
+            UpdateCountdown();
             string platform = _loginPlatform;
             string loginId = _loginId;
             _polling = true;
@@ -1330,6 +1497,37 @@ namespace TokenFarmLogin
                     _polling = false;
                 }
             });
+        }
+
+        /// <summary>这次登录会话还剩几秒（0 = 已经到点）。</summary>
+        private int RemainingSeconds()
+        {
+            if (_sessionSeconds <= 0)
+            {
+                return 0;
+            }
+            double elapsed = (DateTime.UtcNow - _sessionStarted).TotalSeconds;
+            int left = (int)Math.Ceiling(_sessionSeconds - elapsed);
+            return left > 0 ? left : 0;
+        }
+
+        /// <summary>
+        /// 把剩余时间写在形态提示后面（「扫码 · 剩余 04:12」）。
+        ///
+        /// 为什么不写状态栏：状态栏是服务端消息的地盘（「请填写手机号」之类），
+        /// 倒计时每 2 秒盖一次，用户就永远看不到提示了。形态提示平时是静态的，
+        /// 追加一段不会打架，登录结束时再还原成底稿。
+        /// </summary>
+        private void UpdateCountdown()
+        {
+            if (_sessionSeconds <= 0)
+            {
+                _modeLabel.Text = _modeBase;
+                return;
+            }
+            int left = RemainingSeconds();
+            _modeLabel.Text = _modeBase + " · 剩余 "
+                + (left / 60).ToString("00") + ":" + (left % 60).ToString("00");
         }
 
         /// <summary>把 start / poll / callback 三种响应统一按「会话视图」处理。</summary>
@@ -1352,6 +1550,8 @@ namespace TokenFarmLogin
                     _pollTimer.Stop();
                     _pasteButton.Visible = false;
                     _startButton.Enabled = true;
+                    _sessionSeconds = 0;
+                    _modeLabel.Text = _modeBase;
                 });
                 _loginId = "";
                 return;
@@ -1366,6 +1566,8 @@ namespace TokenFarmLogin
                 {
                     _pollTimer.Stop();
                     _pasteButton.Visible = false;
+                    _sessionSeconds = 0;
+                    _modeLabel.Text = _modeBase;
                 });
                 _loginId = "";
                 return;

@@ -4,7 +4,8 @@
 > 配对、设备令牌、登录转发与账号导入都在 `server/loginclient.py` 与
 > `server/routers/login_client.py`；客户端源码在 `client/`；面板入口在
 > 「设置 → 访问令牌」页的下半部分（生成配对码 + 设备列表）。
-> Cookie 自动提取（WebView2）是下一批。
+> 网页登录的 Cookie 自动抓取（调起本机浏览器 + CDP 读明文）已落地；WebView2
+> 仍只作为后续可选项。
 
 ## 为什么需要它
 
@@ -218,6 +219,52 @@ POST /api/login-client/accounts/import-local
 浏览器 Cookie 里；后者是浏览器会跳到 `127.0.0.1` 的某个端口。两者都要求
 **登录发生在用户自己的电脑上**——这也正是登录器存在的理由。
 
+### `browser`：调起浏览器读 Cookie
+
+`local_import` 管「文件在用户电脑上」，还有一类凭据在**用户浏览器的 Cookie 里**：
+Tabbit / Discovery / 豆包 / 灵犀 / Coze 等网页登录平台。让用户手工复制整段
+Cookie 又长又容易漏，所以 manifest 的 `browser` 声明「可以从浏览器自动读」：
+
+```jsonc
+"browser": {
+  "url":     "https://web.tabbit.com/login",
+  "domains": ["tabbit.com", "tabbit.ai"],
+  "names":   ["token", "_token", "next-auth.session-token"]
+}
+```
+
+字段含义与客户端行为：
+
+1. **`url`** —— 登录页。`login/start` 返回的 `url`（带会话参数）优先，为空时
+   用这里的值。
+2. **`domains`** —— 只读这些域（含子域）的 Cookie，其它一律丢弃。域名与登录页
+   属于**登录器契约**，集中在 `server/loginclient.py` 的 `_BROWSER` 表，值对应
+   各平台 `constants.py`。
+3. **`names`** —— 登录态 Cookie 名。客户端只拿它判断「登录完成没有」，不解析
+   内容——怎么把 Cookie 换成账号是服务端的事。
+
+客户端做法是**调起用户本机浏览器**（Chrome / Edge / Brave，独立临时配置 +
+`--remote-debugging-port`），用 CDP 的 `Storage.getCookies` 拿明文 Cookie：
+浏览器自己解密，客户端不碰 DPAPI / AES-GCM / app-bound（`v20`），也就没有
+「客户端解密」这条协议知识。取到后拼成 `Cookie:` 头（同名留更具体的、登录态
+优先、按服务端 16KB 粘贴上限截断）提交：
+
+- 正在 `web_paste` 会话里 → `SubmitCallback`（服务端按回调校验入库，报错更具体）；
+- 其它形态 → `Import`，与手工粘贴同一条路。
+
+设计约束：
+
+- **`browser` 只在能收整段 Cookie 的平台登记**（`cookie_import` 或
+  `import_fields` 含 `cookie`），否则客户端读到了也提交不上去；未登记的字段是
+  `null`，客户端据此不显示「从浏览器登录」按钮。
+- 客户端**不读浏览器 Cookie 库**（那条路要自带加密知识），也不理解域名列表之外
+  的任何东西——清单只筛、不解释。
+- Cookie 从头到尾不离开用户这台机器：调起的是本机浏览器，读的是本机 Cookie，
+  提交是走 HTTPS 的账号导入接口。
+
+「从浏览器登录」按钮在任何形态下都可用（不要求先点「开始登录」）：扫码 / 设备码
+平台的用户也可以选这条路。`web_paste` 平台点「开始登录」后自动弹这个窗口。
+
 设备码平台的 `user_code` **通常不在 `login/start` 的返回里**：Kilo / Cline / MiniMax
 要等服务端后台线程拿到上游的设备信息才填得出真正的码（`start` 返回的是空串），
 Qoder 甚至没有这个字段（它的授权页就是设备页本身）。客户端因此从**轮询结果**里
@@ -262,7 +309,9 @@ client\dist\TokenFarmLogin.exe.sha256
      自动接住，不需要用户做任何事；DevEco 由登录器自己选端口，浏览器登录完成
      后直接 POST 到本机；
    - 设备码平台（Qoder / Kilo / Cline / MiniMax）会弹出设备码并复制到剪贴板；
-   - Tabbit / Discovery 登录后点「粘贴 Cookie」，把整段 Cookie 贴进来；
+   - **网页登录平台（Tabbit / Discovery / 豆包 / 灵犀 / Coze 等）会自动弹一个
+     独立浏览器窗口**：在窗口里完成登录即可，登录器读到登录态 Cookie 自动收尾
+     （也可以直接点「从浏览器登录」按钮走这条路，不点「开始登录」也行）；
    - 微信扫码转「绑手机号」（Loomy）时，登录器会接着收短信验证码；
 5. Cookie / Key 类平台（豆包、灵犀、ModelScope 等）点「导入凭据」，粘贴整段
    Cookie 或账号 JSON；同时认两种凭据的（白鹿、墨宝、AStudio、Meoo、DevEco）会
@@ -280,9 +329,10 @@ client\dist\TokenFarmLogin.exe.sha256
 - **回调端口被占用**：随机端口由服务端分配，重开一次登录会换端口；固定端口
   （AutoClaw）如果被本机其它程序占着，登录器会提示，可改用「粘贴回调」。
   DevEco 的端口由登录器自己选（内核分配），占不到时自动退回面板中继。
-- **Cookie 自动提取**：当前是手工粘贴。下一步用 WebView2 打开平台网页、用户
-  登录完成后由 `CookieManager.GetCookiesAsync` 读取（含 HttpOnly），仍不自动
-  点选、不碰人机验证。
+- **浏览器 Cookie 抓取要重新登录一次**：登录器打开的是**独立临时配置**的窗口，
+  不共享你已登录的会话，所以要在窗口里再登录一遍；窗口顶部会有 Chrome 的
+  「正在使用不受支持的调试端口」提示条，这是 CDP 的正常现象，不影响使用。
+  嫌麻烦就一直用「粘贴 Cookie」，两条路并存。
 - **短信类平台**：客户端只做「发码 / 输码」，风控（滑块）仍由用户在浏览器完成。
 - **设备码平台的 `user_code` 只弹一次**：关闭弹窗后要重开一次登录才会重新显示
   （服务端会在下一次 `poll` 里带上同一个码，但客户端刻意不反复弹窗打扰用户）。
@@ -290,8 +340,10 @@ client\dist\TokenFarmLogin.exe.sha256
 - **`local_import` 依赖官方客户端已登录**：本机没登录过就没有凭据文件，登录器
   会列出它找过的路径，并提示改用「导入凭据」手贴。
 - **macOS / Linux**：客户端目前只做 Windows。跨平台的关键成本不在回调（任何
-  语言都能占端口），而在 Cookie：WebView2 / WKWebView / WebKitGTK 是三套 API。
-  真要跨平台时优先考虑 Electron 或 MV3 扩展，本文件仍是同一套契约。
+  语言都能占端口），而在 Cookie：Windows 现在靠「调起浏览器 + CDP」，跨到
+  macOS / Linux 时同样的套路改改进程路径与 WS 客户端即可，不依赖 WebView2 /
+  WKWebView / WebKitGTK 三套内嵌 API。真要内嵌时优先考虑 WebView2 / Electron
+  或 MV3 扩展，本文件仍是同一套契约。
 
 ## 排障
 
@@ -307,4 +359,7 @@ client\dist\TokenFarmLogin.exe.sha256
 | 设备码平台一直「等待授权」 | 设备码没在页面上输入；重开一次登录，码会自动复制到剪贴板 |
 | 「从本机导入」说没找到文件 | 本机没登录过官方客户端 / CLI；先 `devecocli auth login`，或改用「导入凭据」手贴 token |
 | 「从本机导入」说解不开 | 凭据文件被换过（换机 / 重装 CLI）；重新在本机登录一次 |
+| 「从浏览器登录」说没找到 Chrome / Edge / Brave | 本机没有这三者之一；安装其一，或改用「粘贴 Cookie」 |
+| 「从浏览器登录」打开了窗口但一直「等待登录」 | 确认是在**那个独立窗口**里登录，不是自己常用的浏览器；临时配置里没有已登录的会话 |
+| 「从浏览器登录」报「调试端口没有就绪」 | 端口被瞬时占用或安全软件拦截；重新点一次「从浏览器登录」 |
 | 提示「面板要求登录器版本不低于 …」 | 服务端已经用上新字段了，旧客户端按旧理解解析只会「点了没反应」；到发布页下载最新的 `TokenFarmLogin.exe` |

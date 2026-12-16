@@ -254,12 +254,19 @@ def _start_oauth(session: dict) -> None:
             realm, vendor, device_id=device, navigate_uri=navigate,
             timeout=C.ACCOUNT_TIMEOUT))
     except PlatformError as exc:
+        said = str(exc.message or '')
         hint = ''
-        if 'captcha' in str(exc.code or '').lower() \
-                or '验证' in str(exc.message or ''):
+        if 'captcha' in str(exc.code or '').lower() or '验证' in said:
             hint = '（上游要求人机校验；第一版不支持内嵌滑块，请稍后重试）'
-        _set_status(login_id, 'error',
-                    f'申请授权页失败：{exc.message}{hint}')
+        elif '停止服务' in said or '631002' in said:
+            # 2026-12 实测：国际站对所有桌面端版本（1.18.x / 1.19 / 2.5 / 2.6）
+            # 的 `{vendor}-oauth-url` 一律回 631002 —— 授权页申请通道被整体
+            # 封停，不是「版本号没填对」。用户点十次「开始登录」也是同一句
+            # 话，所以直接把还能怎么用写进消息里。
+            hint = ('（国际版 OAuth 申请通道已被上游封停：桌面端 / 网页端都拿不到'
+                    '授权页。可以改用国内短信登录，或在面板手工导入已有的国际版'
+                    '凭据）')
+        _set_status(login_id, 'error', f'申请授权页失败：{said}{hint}')
         return
     except Exception as exc:  # noqa: BLE001 —— 会话不能挂在 pending
         _set_status(login_id, 'error', f'申请授权页失败：{exc}')

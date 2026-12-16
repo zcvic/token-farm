@@ -149,6 +149,65 @@ _CALLBACKS: dict[str, dict[str, Any]] = {
     },
 }
 
+# 「打开登录页 → 由登录器读浏览器 Cookie」的清单。
+#
+# 为什么要客户端来读：这些平台的登录态只存在**用户那台电脑**的浏览器里。
+# 服务端在远端时读不到；让用户自己开 DevTools 复制 Cookie 又太难（HttpOnly
+# 的那些在 document.cookie 里根本看不到）。客户端因此调起本机 Chrome / Edge
+# 的**独立临时配置**，用 CDP 的 `Storage.getCookies` 把明文 Cookie 读出来。
+#
+# 客户端**不做加解密**：浏览器自己把明文交出来，临时配置用完即删。这比读
+# 浏览器 Cookie 库（`v10` + DPAPI + AES-GCM，新版还有 app-bound `v20`）稳，
+# 也不必让登录器理解任何平台的 Cookie 语义。
+#
+#   · `url`     —— 要打开的登录页（平台自己的入口，不是伪造一个）；
+#   · `domains` —— Cookie 域后缀（含子域）。客户端只回传这些域下的 Cookie，
+#                  其它站点的 Cookie 一个都不外发；
+#   · `names`   —— 真正的登录态 Cookie。出现任意一个就自动收尾；其余同名
+#                  Cookie（csrf / 埋点 / 设备指纹）照常一并发回，服务端自己挑。
+#
+# 值与各平台的 `constants.py` 一致（那里是唯一事实源，这里只是登录器契约）。
+_BROWSER: dict[str, dict[str, Any]] = {
+    'discovery': {
+        'url': 'https://discovery.intern-ai.org.cn/token-plan/home',
+        'domains': ['intern-ai.org.cn'],
+        'names': ['uaa-token'],
+    },
+    'tabbit': {
+        'url': 'https://web.tabbit.com/login',
+        'domains': ['tabbit.com', 'tabbit.ai'],
+        'names': ['token', '_token', 'next-auth.session-token'],
+    },
+    # DuMate 是百度 Passport 扫码：浏览器里登录一次，BDUSS 落在 baidu.com，
+    # 控制台会话（`bce-long-term-sessionid`）落在 console.bce.baidu.com 域下。
+    # 两者都要，所以这里按域抓整段。
+    'dumate': {
+        'url': 'https://dumate.baidu.com/app',
+        'domains': ['baidu.com', 'dumate.cn'],
+        'names': ['BDUSS'],
+    },
+    'mobook': {
+        'url': 'https://mobook.me/login',
+        'domains': ['mobook.me'],
+        'names': ['_tk'],
+    },
+    'lingxi': {
+        'url': 'https://lingxi.wps.cn/',
+        'domains': ['wps.cn'],
+        'names': ['wps_sid'],
+    },
+    'coze': {
+        'url': 'https://www.coze.cn/',
+        'domains': ['coze.cn'],
+        'names': ['sessionid', 'sessionid_ss', 'sid_tt'],
+    },
+    'doubao': {
+        'url': 'https://www.doubao.com/chat/',
+        'domains': ['doubao.com'],
+        'names': ['sessionid', 'sid_tt'],
+    },
+}
+
 _lock = threading.Lock()
 _codes: dict[str, dict[str, Any]] = {}
 _fails: dict[str, list[float]] = {}
@@ -431,6 +490,23 @@ def _local_import(adapter: Any) -> dict[str, Any] | None:
             'endpoint': '/api/login-client/accounts/import-local'}
 
 
+def _browser(adapter: Any) -> dict[str, Any] | None:
+    """「打开登录页 → 由登录器读浏览器 Cookie」的清单（见 `_BROWSER`）。
+
+    只在**已经核对过**登录页与登录态 Cookie 名的平台上出现；没登记的平台
+    字段是 `null`，客户端据此不显示「从浏览器登录」按钮。客户端拿到的只有
+    域名与 Cookie 名——为什么读、怎么读（CDP）、读到的算不算成功，都不需要
+    平台协议知识。
+    """
+    name = str(getattr(adapter, 'name', '') or '')
+    spec = _BROWSER.get(name)
+    if spec is None:
+        return None
+    return {'url': spec['url'],
+            'domains': list(spec['domains']),
+            'names': list(spec['names'])}
+
+
 def manifest() -> dict[str, Any]:
     platforms: list[dict[str, Any]] = []
     for adapter in registry.all_adapters():
@@ -452,6 +528,7 @@ def manifest() -> dict[str, Any]:
             'key_import': bool(getattr(adapter, 'supports_key_import', False)),
             'import_fields': list(getattr(adapter, 'import_fields', ()) or ()),
             'local_import': _local_import(adapter),
+            'browser': _browser(adapter),
         })
     return {
         'manifest_version': MANIFEST_VERSION,

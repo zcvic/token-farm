@@ -432,6 +432,29 @@ class ClientApiRouteTest(_RouteTest):
         trae = next(p for p in r.json()['platforms'] if p['name'] == 'trae')
         self.assertIsNone(trae['local_import'])
 
+    def test_manifest_declares_browser_cookie_capture(self) -> None:
+        """`browser` 是客户端「调起浏览器读 Cookie」的唯一依据。"""
+        token = self._pair_device()
+        r = self.c.get('/api/login-client/manifest', headers=self._bearer(token))
+        self.assertEqual(r.status_code, 200, r.text)
+        items = {p['name']: p for p in r.json()['platforms']}
+        discovery = items['discovery']['browser']
+        self.assertIsNotNone(discovery)
+        self.assertTrue(discovery['url'].startswith('https://'))
+        self.assertIn('intern-ai.org.cn', discovery['domains'])
+        self.assertIn('uaa-token', discovery['names'])
+        # 没登记的平台字段是 null：客户端据此不显示「从浏览器登录」按钮。
+        self.assertIsNone(items['trae']['browser'])
+        # 清单只给「能收整段 Cookie」的平台：否则客户端读到了也提交不上去。
+        for name, item in items.items():
+            spec = item['browser']
+            if spec is None:
+                continue
+            self.assertTrue(spec['domains'], name)
+            self.assertTrue(spec['names'], name)
+            self.assertTrue(
+                item['cookie_import'] or 'cookie' in item['import_fields'], name)
+
     def test_import_local_rejects_garbage(self) -> None:
         token = self._pair_device()
         r = self.c.post('/api/login-client/accounts/import-local',
