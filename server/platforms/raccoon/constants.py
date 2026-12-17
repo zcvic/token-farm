@@ -57,7 +57,7 @@ DAILY_CLAIM_PATH = '/daily-claim'
 DAILY_CLAIM_CAPTCHA_SCENE = '1pkmy0x3'
 DAILY_CLAIM_CAPTCHA_PREFIX = 'hk1r5l'
 #: `daily-claim` 的业务错误码（客户端 `account.dailyClaim.errors` 同一套）。
-#: 1.3.2 的 asar 只有 1000201~1000207 七个码，其中 `1000206 claim_failed` 是
+#: 1.3.2 / 1.3.3 的 asar 只有 1000201~1000207 七个码，其中 `1000206 claim_failed` 是
 #: 「验证码过了、但业务侧领取失败」，**不是**验证码问题，不能提示用户重试
 #: 验证码。1000208 不在客户端错误表里，但历史上见过并发领取回 busy；保留映射
 #: 成 503，最坏情况也只是被当成可重试，不会误判成参数错误。
@@ -80,11 +80,15 @@ USER_AGENT = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
               'Chrome/131.0.0.0 Safari/537.36')
 
 # 桌面端「渲染器」接口（每日积分触发 / 显式领取等）会校验客户端头。安装版
-# 1.3.2 的领取接口按 UA 归一出 `desktop-windows`，版本号直接透传 `v1.3.2`；
+# 1.3.3 的领取接口按 UA 归一出 `desktop-windows`，版本号声明 `v1.3.3`；
 # `X-Client-Device-ID` 优先用客户端自己的 `clientDeviceId`
 # （见 desktop.read_device_id）。版本号只是声明，上游不按它做严格校验。
+# 1.3.3 另外在主进程 `clientRequestHeaders` 里给 API 请求附诊断头
+# X-Client-Name=package.json clientName（`raccoon-work`）/ X-Client-Platform /
+# X-Client-Version / X-Client-Page，但渲染器 fetchWithAuth 的领取头没有这些
+# （见 docs/reference/raccoon-ref.txt）。
 CLIENT_PLATFORM = 'desktop-windows'
-CLIENT_VERSION = 'v1.3.2'
+CLIENT_VERSION = 'v1.3.3'
 # 日志 / host_client_info 里的完整平台标识，仅作记录。
 CLIENT_HOST_PLATFORM = 'desktop-windows-x64'
 RACCOON_LANGUAGE = 'zh'
@@ -132,7 +136,10 @@ TOKEN_SKEW_SECONDS = 5 * 60
 REFRESH_FAIL_COOLDOWN = 60
 
 # ── 超时（秒）──────────────────────────────────────────────
-CATALOG_TIMEOUT = 20.0
+# 官方 1.3.3 的 `hostedModels.js` 模型目录请求超时 10 秒（客户端常量 10_000ms），
+# 且**仅目录读取**在超时后等 `TIMEOUT_RETRY_DELAY_MS=500` 重试一次。
+CATALOG_TIMEOUT = 10.0
+CATALOG_RETRY_DELAY = 0.5
 REFRESH_TIMEOUT = 20.0
 CHAT_TIMEOUT = 600.0
 CHAT_IDLE_TIMEOUT = 120.0
@@ -148,7 +155,7 @@ DAILY_CLAIM_TIMEOUT = 15.0
 DEFAULT_MAX_TOKENS = 16_384
 DEFAULT_CONTEXT_WINDOW = 128_000
 # 上游没有目录时（新部署、目录接口失败）的兜底模型。
-# 安装版 1.3.2 的 `config.yaml` 现在写 `sn-deepseek-v4-1-flash-1017`，但兜底仍
+# 安装版 1.3.2 / 1.3.3 的 `config.yaml` 写 `sn-deepseek-v4-1-flash-1017`，但兜底仍
 # 用限免的 flash-lite：改默认模型会改变「请求不带模型名」的计费与效果，属
 # 运行策略，未拍板前不跟客户端配置。
 DEFAULT_MODEL = 'sn-sensenova-6-8-flash-lite'
@@ -185,8 +192,10 @@ AUTH_CODES = {200003}
 LOGIN_EXPIRED_CODES = {200035, 200822}
 
 # ── 模型目录（离线兜底）────────────────────────────────────
-# 逐条抄自 **2026-12-14 安装版 1.3.2 的真机目录**（11 条，`GET /llm/v2/model_catalog`
-# 平铺 `categories[].models[]`）；新部署在第一次成功拉目录后会被线上目录覆盖。
+# 逐条抄自 **2026-12-14 安装版 1.3.2 的真机目录**（11 条，全部位于
+# `categories[].type=='chat'` 的那一条；客户端 1.3.3 的权威解析只取这一条）；
+# 新部署在第一次成功拉目录后会被线上目录覆盖。1.3.3 未重新抓真机目录，兜底
+# 维持这份快照。
 #
 # 字段口径与上游一致：`id` = 上游 `model_name`，`context_window` / `max_tokens`、
 # `tags`、`visible`、`billing_*`、`params.raccoon_thinking` 全部照抄。唯一的

@@ -1059,17 +1059,30 @@ class RaccoonAdapter(PlatformAdapter):
         return catalog.default_models()
 
     async def _live_models(self, *, timeout: float) -> list[dict]:
-        """用一个可用账号拉一次上游目录；失败就换下一个。"""
+        """用一个可用账号拉一次上游目录；失败就换下一个。
+
+        对齐 1.3.3 `hostedModels.js`：目录请求 401 时用同一账号强制刷新
+        一次 access token 再试一次（只重试一次，且仅当账号有 refresh
+        token——仅有 access 的安装版账号刷新不了，直接换下一个）。
+        """
         for account in store.list_accounts():
             if not (self._access_of(account) or self._refresh_of(account)):
                 continue
             if store.is_disabled(account):
                 continue
             try:
-                access = await self._token_for(
-                    account, proxy=self._proxy_for(account))
-                models = await client.fetch_catalog(
-                    access, proxy=self._proxy_for(account), timeout=timeout)
+                proxy = self._proxy_for(account)
+                access = await self._token_for(account, proxy=proxy)
+                try:
+                    models = await client.fetch_catalog(
+                        access, proxy=proxy, timeout=timeout)
+                except PlatformError as exc:
+                    if exc.status != 401 or not self._refresh_of(account):
+                        raise
+                    access = await self._token_for(
+                        account, proxy=proxy, force=True)
+                    models = await client.fetch_catalog(
+                        access, proxy=proxy, timeout=timeout)
             except PlatformError:
                 continue
             if models:

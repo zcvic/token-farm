@@ -39,7 +39,7 @@ def normalize(models: object) -> list[dict]:
             continue
         seen.add(model_id)
         tags = raw.get('tags')
-        tags = [str(tag) for tag in tags if str(tag or '').strip()] \
+        tags = client._tags_of({'tags': tags}) \
             if isinstance(tags, list) else []
         modalities = raw.get('modalities')
         if not isinstance(modalities, list) or not modalities:
@@ -50,6 +50,13 @@ def normalize(models: object) -> list[dict]:
             # 兜底目录与上游结构一样把档位放在 `params.raccoon_thinking`；
             # 缓存里的内部结构则直接带 `thinking`。
             thinking = client._thinking_of(raw)
+        status_raw = raw.get('billing_status')
+        billing_status = status_raw if status_raw in (
+            'normal', 'discount', 'limited_free') else ''
+        ability = client._positive_int(raw.get('ability_level'))
+        if ability is None:
+            ability = 1
+        effective = client._nonneg_num(raw.get('billing_effective_multiplier'))
         out.append({
             'id': model_id,
             'name': str(raw.get('name') or model_id),
@@ -57,16 +64,24 @@ def normalize(models: object) -> list[dict]:
             'context_length': _int(raw.get('context_length')
                                    or raw.get('context_window')),
             'max_tokens': _int(raw.get('max_tokens')),
+            'ability_level': ability,
             'tags': tags,
             'visible': True if visible is None else bool(visible),
             'reasoning': bool(raw.get('reasoning')),
             'modalities': [str(item) for item in modalities],
             'tool_call': bool(raw.get('tool_call', True)),
-            'billing_multiplier': _num(raw.get('billing_multiplier')),
-            'billing_effective_multiplier': _num(
+            'billing_multiplier': client._nonneg_num(
+                raw.get('billing_multiplier')),
+            'billing_effective_multiplier': client._nonneg_num(
                 raw.get('billing_effective_multiplier')),
-            'billing_status': str(raw.get('billing_status') or ''),
-            'free': bool(raw.get('free')),
+            'billing_status': billing_status,
+            'billing_status_note': client._text(
+                raw.get('billing_status_note')),
+            'billing_discounts': client._discounts_of(raw),
+            'points_multiplier': client._nonneg_num(
+                raw.get('points_multiplier')),
+            'free': (effective == 0) if effective is not None
+            else bool(raw.get('free')),
             'thinking': thinking,
         })
     return out

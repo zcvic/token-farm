@@ -114,37 +114,125 @@ class RaccoonStoreTest(unittest.TestCase):
 
 
 class RaccoonCatalogTest(unittest.TestCase):
-    def test_parse_catalog_flattens_all_categories(self) -> None:
+    def test_parse_catalog_reads_first_chat_category_with_official_fields(self) -> None:
         payload = {'code': 0, 'data': {'categories': [
             {'type': 'agent', 'models': [
-                {'name': 'sn-glm-5-3', 'description': 'GLM-5.3',
-                 'display_description': '适合复杂办公任务、代码开发和调试等任务',
-                 'context_window': '200000', 'max_tokens': '8000',
-                 'tags': ['reasoning'], 'billing_effective_multiplier': 0,
-                 'params': {'raccoon_thinking': {
-                     'supported': True, 'can_disable': False,
-                     'display_levels': [{'value': 'level_1'}],
-                     'default_level': 'level_1'}}},
-                {'name': 'raccoon-work'},
-                {'name': 'sn-glm-5-3', 'description': 'duplicate'},
+                {'name': 'sn-glm-5-3', 'description': 'GLM-5.3'},
             ]},
+            {'type': 'chat', 'models': [
+                {'model_name': 'sn-glm-5-3', 'description': ' GLM-5.3 ',
+                 'display_description': ' 适合复杂办公任务、代码开发和调试等任务 ',
+                 'context_window': 999999, 'max_tokens': 99999,
+                 'ability_level': 3,
+                 'tags': ['Reasoning', 'image-understanding', 'vision',
+                          'VISION', 'bad\u0000tag', ''],
+                 'billing_multiplier': 0.5, 'billing_effective_multiplier': 0,
+                 'billing_status': 'limited_free',
+                 'billing_status_note': ' 限免中 ',
+                 'points_multiplier': 1.5,
+                 'billing_discounts': [
+                     {'name': ' 活动 ', 'multiplier': 2, 'active': True,
+                      'daily_start': '09:00', 'daily_end': '18:00',
+                      'start_at': '2026-12-01', 'end_at': '2026-12-31'},
+                     {'name': '', 'multiplier': 1},
+                     {'name': 'bad', 'multiplier': -1},
+                 ],
+                 'visible': False,
+                 'params': {
+                     'context_window': 200000, 'max_tokens': 8000,
+                     'raccoon_thinking': {
+                         'supported': True, 'can_disable': False,
+                         'display_levels': [{'value': 'level_1'}],
+                         'default_level': 'level_1'}}},
+                {'name': 'raccoon-work'},
+                {'model_name': 'sn-glm-5-3', 'description': 'duplicate'},
+                {'name': ' sn-kimi-k3-1-pro ',
+                 'context_window': 1234, 'max_tokens': 5678},
+            ]},
+            {'type': 'chat', 'models': [{'name': 'second-chat-ignored'}]},
             {'type': 'not-chat', 'models': [
                 {'name': 'sn-kimi-k3', 'params': {'context_window': 1000}},
             ]},
         ]}}
         models = client.parse_catalog(payload)
         self.assertEqual([m['id'] for m in models],
-                         ['sn-glm-5-3', 'sn-kimi-k3'])
+                         ['sn-glm-5-3', 'sn-kimi-k3-1-pro'])
         first = models[0]
         self.assertEqual(first['name'], 'GLM-5.3', '展示名取短名 description')
         self.assertEqual(first['description'],
                          '适合复杂办公任务、代码开发和调试等任务')
-        self.assertEqual(first['context_length'], 200000)
-        self.assertEqual(first['max_tokens'], 8000)
+        self.assertEqual(first['context_length'], 200000, 'params 优先于顶层')
+        self.assertEqual(first['max_tokens'], 8000, 'max_tokens 只取 params 一层')
+        self.assertEqual(first['ability_level'], 3)
+        self.assertEqual(first['tags'], ['reasoning', 'vision'],
+                         '标签 trim+小写、image-* 归一成 vision、去重/去控制符')
         self.assertTrue(first['reasoning'])
         self.assertTrue(first['free'], 'effective multiplier 0 = 限免')
+        self.assertEqual(first['billing_status'], 'limited_free')
+        self.assertEqual(first['billing_status_note'], '限免中')
+        self.assertEqual(first['points_multiplier'], 1.5)
+        self.assertEqual(first['billing_discounts'], [{
+            'name': '活动', 'multiplier': 2.0, 'active': True,
+            'daily_start': '09:00', 'daily_end': '18:00',
+            'start_at': '2026-12-01', 'end_at': '2026-12-31'}])
+        self.assertFalse(first['visible'], 'visible=false 保留可用，只隐藏展示')
         self.assertEqual(first['thinking']['levels'], ['level_1'])
-        self.assertEqual(models[1]['context_length'], 1000)
+        second = models[1]
+        self.assertEqual(second['context_length'], 1234)
+        self.assertEqual(second['max_tokens'], 0, '顶层 max_tokens 不再读取')
+        self.assertEqual(second['ability_level'], 1)
+        self.assertTrue(second['visible'])
+
+    def test_parse_catalog_requires_code_zero_and_chat_category(self) -> None:
+        hidden = {'name': 'raccoon-090dd3', 'visible': False}
+        self.assertEqual(client.parse_catalog({'code': 1, 'data': {
+            'categories': [{'type': 'chat', 'models': [hidden]}]}}), [])
+        self.assertEqual(client.parse_catalog({'data': {
+            'categories': [{'type': 'chat', 'models': [hidden]}]}}), [])
+        self.assertEqual(client.parse_catalog({'code': 0, 'data': {
+            'categories': [{'type': 'agent', 'models': [hidden]}]}}), [])
+        self.assertEqual(client.parse_catalog({'code': 0, 'data': {
+            'categories': [{'type': 'chat', 'models': []}]}}), [])
+        # 1.3.2 快照里 3 条 visible=false 的 raccoon-* 就在 chat 分类内：
+        # chat-only 解析不能丢掉它们（仍可直接调用）。
+        models = client.parse_catalog({'code': 0, 'data': {
+            'categories': [{'type': 'chat', 'models': [hidden]}]}})
+        self.assertEqual([m['id'] for m in models], ['raccoon-090dd3'])
+        self.assertFalse(models[0]['visible'])
+
+    def test_parse_catalog_accepts_only_positive_safe_integers(self) -> None:
+        models = client.parse_catalog({'code': 0, 'data': {
+            'categories': [{'type': 'chat', 'models': [
+                {'name': 'a', 'ability_level': 2.0, 'context_window': 100,
+                 'params': {'context_window': 0, 'max_tokens': '8000'}},
+                {'name': 'b', 'ability_level': 0, 'context_window': '200000',
+                 'max_tokens': 100},
+            ]}]}})
+        by_id = {m['id']: m for m in models}
+        self.assertEqual(by_id['a']['context_length'], 0,
+                         'params.context_window=0 不回落到顶层')
+        self.assertEqual(by_id['a']['max_tokens'], 0, '字符串 max_tokens 不认')
+        self.assertEqual(by_id['a']['ability_level'], 2)
+        self.assertEqual(by_id['b']['context_length'], 0,
+                         '字符串 context_window 不认')
+        self.assertEqual(by_id['b']['max_tokens'], 0)
+        self.assertEqual(by_id['b']['ability_level'], 1)
+
+    def test_catalog_normalize_preserves_presentation_fields(self) -> None:
+        rows = catalog.normalize([{
+            'id': 'sn-x', 'name': 'X', 'ability_level': 4,
+            'billing_multiplier': 1, 'billing_effective_multiplier': 0.8,
+            'billing_status': 'discount', 'billing_status_note': '八折',
+            'billing_discounts': [{'name': '活动', 'multiplier': 0.8,
+                                   'active': True}],
+            'points_multiplier': 2,
+        }])
+        row = rows[0]
+        self.assertEqual(row['ability_level'], 4)
+        self.assertEqual(row['billing_status'], 'discount')
+        self.assertEqual(row['billing_status_note'], '八折')
+        self.assertEqual(row['billing_discounts'][0]['name'], '活动')
+        self.assertEqual(row['points_multiplier'], 2)
 
     def test_default_models_are_usable(self) -> None:
         models = catalog.default_models()
@@ -195,10 +283,11 @@ class RaccoonCatalogTest(unittest.TestCase):
                          'off')
 
     def test_measured_vision_overrides_unreliable_tag(self) -> None:
-        models = client.parse_catalog({'categories': [{'models': [
-            {'name': 'sn-glm-5-3', 'tags': ['vision']},
-            {'name': 'sn-glm-5-3-flash'},
-        ]}]})
+        models = client.parse_catalog({'code': 0, 'data': {'categories': [
+            {'type': 'chat', 'models': [
+                {'name': 'sn-glm-5-3', 'tags': ['vision']},
+                {'name': 'sn-glm-5-3-flash'},
+            ]}]}})
         by_id = {m['id']: m for m in models}
         self.assertNotIn('image', by_id['sn-glm-5-3']['modalities'])
         self.assertIn('image', by_id['sn-glm-5-3-flash']['modalities'])
@@ -209,12 +298,47 @@ class RaccoonCatalogTest(unittest.TestCase):
         旧 id 的实测结论不能随改名丢掉：新 id 若不在表里，就会回退到目录标签，
         而这张表存在的理由正是标签不可靠。
         """
-        models = client.parse_catalog({'categories': [{'models': [
-            {'name': 'sn-kimi-k3-1-pro'},
-            {'name': 'sn-deepseek-v4-1-flash-1017'},
-        ]}]})
+        models = client.parse_catalog({'code': 0, 'data': {'categories': [
+            {'type': 'chat', 'models': [
+                {'name': 'sn-kimi-k3-1-pro'},
+                {'name': 'sn-deepseek-v4-1-flash-1017'},
+            ]}]}})
         for model in models:
             self.assertIn('image', model['modalities'], model['id'])
+
+    def test_fetch_catalog_retries_once_after_timeout(self) -> None:
+        calls: list[str] = []
+
+        async def fake_request(method, url, **kwargs):
+            calls.append(url)
+            if len(calls) == 1:
+                raise httpx.ReadTimeout('slow')
+            return httpx.Response(200, json={'code': 0, 'data': {'categories': [
+                {'type': 'chat', 'models': [{'name': 'sn-x'}]}]}})
+
+        with mock.patch.object(client, '_request', new=fake_request), \
+                mock.patch.object(client.asyncio, 'sleep',
+                                  new=mock.AsyncMock()) as sleep:
+            models = asyncio.run(client.fetch_catalog('tok'))
+        self.assertEqual([m['id'] for m in models], ['sn-x'])
+        self.assertEqual(len(calls), 2)
+        sleep.assert_awaited_once_with(C.CATALOG_RETRY_DELAY)
+
+    def test_fetch_catalog_does_not_retry_other_network_errors(self) -> None:
+        calls: list[str] = []
+
+        async def fake_request(method, url, **kwargs):
+            calls.append(url)
+            raise httpx.ConnectError('down')
+
+        with mock.patch.object(client, '_request', new=fake_request), \
+                mock.patch.object(client.asyncio, 'sleep',
+                                  new=mock.AsyncMock()) as sleep:
+            with self.assertRaises(PlatformError) as ctx:
+                asyncio.run(client.fetch_catalog('tok'))
+        self.assertEqual(ctx.exception.code, 'network_error')
+        self.assertEqual(len(calls), 1)
+        sleep.assert_not_awaited()
 
 
 class RaccoonProtocolTest(unittest.TestCase):
@@ -566,6 +690,52 @@ class RaccoonProtocolTest(unittest.TestCase):
         self.assertEqual(out['granted_points'], 300)
         self.assertEqual(out['available_points'], 1500)
 
+    def test_daily_claim_prepare_requires_claim_token_and_finite_points(self) -> None:
+        async def ok(method, url, **kwargs):
+            return httpx.Response(200, json={'code': 0, 'data': {
+                'claim_token': 'claim-1', 'points': 300,
+                'business_date': '2026-12-17',
+                'registered_at': '2026-12-17T09:00:00+08:00'}})
+
+        with mock.patch.object(client, '_request', new=ok):
+            out = asyncio.run(client.daily_claim_prepare(
+                {'uid': 'rc_1', 'deviceId': 'dev-1'}, 'tok'))
+        self.assertEqual(out['claim_token'], 'claim-1')
+        self.assertEqual(out['points'], 300)
+
+        for bad in ({'claim_token': 'c'}, {'points': 300},
+                    {'claim_token': 'c', 'points': '300'},
+                    {'claim_token': 'c', 'points': True}):
+            async def fake(method, url, _bad=bad, **kwargs):
+                return httpx.Response(200, json={'code': 0, 'data': _bad})
+
+            with mock.patch.object(client, '_request', new=fake):
+                with self.assertRaises(PlatformError) as ctx:
+                    asyncio.run(client.daily_claim_prepare({}, 'tok'))
+            self.assertEqual(ctx.exception.status, 502)
+            self.assertEqual(ctx.exception.code, 'bad_upstream')
+
+    def test_daily_claim_requires_finite_granted_and_available_points(self) -> None:
+        cases = [
+            {'status': 'claimed', 'granted_points': 300},
+            {'status': 'claimed', 'available_points': 1500},
+            {'status': 'claimed', 'granted_points': '300',
+             'available_points': 1500},
+            {'status': 'claimed', 'granted_points': 300,
+             'available_points': None},
+            {'status': 'processing', 'granted_points': 300,
+             'available_points': 1500},
+        ]
+        for data in cases:
+            async def fake(method, url, _data=data, **kwargs):
+                return httpx.Response(200, json={'code': 0, 'data': _data})
+
+            with mock.patch.object(client, '_request', new=fake):
+                with self.assertRaises(PlatformError) as ctx:
+                    asyncio.run(client.daily_claim({}, 'tok', 'c1', 'cap1'))
+            self.assertEqual(ctx.exception.status, 502)
+            self.assertEqual(ctx.exception.code, 'bad_upstream')
+
     def test_daily_claim_maps_business_codes(self) -> None:
         """验证码错 / 今天已领 / 系统繁忙必须分开，不能都当 400。"""
         cases = {
@@ -709,6 +879,46 @@ class RaccoonProtocolTest(unittest.TestCase):
             items = asyncio.run(client.bills('tok', limit=50, kind='income'))
         self.assertEqual(items, [{'points': 300}])
         self.assertIn('/points/v1/bills', urls[-1])
+
+    def test_bills_page_exposes_official_cursor_and_has_more(self) -> None:
+        async def fake_request(method, url, **kwargs):
+            return httpx.Response(200, json={'code': 0, 'data': {
+                'items': [{'points': 300}],
+                'paging': {'next_cursor': 'n2', 'has_more': True}}})
+
+        with mock.patch.object(client, '_request', new=fake_request):
+            page = asyncio.run(client.bills_page('tok', limit=50,
+                                                 kind='income'))
+        self.assertEqual(page['items'], [{'points': 300}])
+        self.assertEqual(page['cursor'], 'n2')
+        self.assertTrue(page['has_more'])
+
+    def test_parse_bills_matches_1_3_3_cursor_and_has_more_rules(self) -> None:
+        page = client.parse_bills({'code': 0, 'data': {
+            'items': [{'points': 300}, 'bad'],
+            'paging': {'next_cursor': 'p2', 'has_more': True}}})
+        self.assertEqual(page['items'], [{'points': 300}])
+        self.assertEqual(page['cursor'], 'p2')
+        self.assertTrue(page['has_more'])
+        # data.cursor 回落，且优先于 paging.next_cursor。
+        self.assertEqual(client.parse_bills({'data': {
+            'items': [], 'cursor': 'c2', 'has_more': True}})['cursor'], 'c2')
+        self.assertEqual(client.parse_bills({'data': {
+            'cursor': 'c3', 'paging': {'next_cursor': 'p3'}}})['cursor'], 'c3')
+        self.assertTrue(client.parse_bills({'data': {
+            'items': [], 'cursor': 'c2'}})['has_more'])
+        # `??` 只在字段缺失时回落：空串 next_cursor 不会去取 cursor。
+        page = client.parse_bills({'data': {
+            'next_cursor': '', 'cursor': 'c4'}})
+        self.assertEqual(page['cursor'], '')
+        self.assertFalse(page['has_more'])
+        # 没游标时 has_more=true 也不能翻页。
+        page = client.parse_bills({'data': {'items': [], 'has_more': True}})
+        self.assertEqual(page['cursor'], '')
+        self.assertFalse(page['has_more'])
+        page = client.parse_bills({'data': {
+            'paging': {'cursor': 'p5', 'has_more': True}}})
+        self.assertEqual((page['cursor'], page['has_more']), ('p5', True))
 
     def test_bills_does_not_fall_back_when_auth_failed(self) -> None:
         """鉴权失败必须如实上报，退回 v1 只会拿空账单把签到判成「今天没发」。"""
@@ -1110,6 +1320,45 @@ class RaccoonAdapterTest(unittest.TestCase):
         self.assertEqual(models[0]['id'], 'raccoon/sn-x')
         self.assertTrue(models[0]['attachment'])
         self.assertTrue(self.adapter._cached_models())
+
+    def test_live_models_refreshes_once_on_401(self) -> None:
+        self._seed()
+        calls: list[str] = []
+        forced: list[bool] = []
+
+        async def fake_fetch(token, **kwargs):
+            calls.append(token)
+            if len(calls) == 1:
+                raise PlatformError('expired', status=401, code='auth_expired')
+            return [{'id': 'sn-x', 'name': 'X'}]
+
+        async def fake_token_for(account, *, proxy, force=False):
+            forced.append(force)
+            return 'new-token' if force else 'old-token'
+
+        with mock.patch.object(self.adapter, '_token_for', new=fake_token_for), \
+                mock.patch.object(client, 'fetch_catalog', new=fake_fetch):
+            models = asyncio.run(self.adapter._live_models(timeout=5))
+        self.assertEqual([m['id'] for m in models], ['sn-x'])
+        self.assertEqual(calls, ['old-token', 'new-token'])
+        self.assertEqual(forced, [False, True])
+
+    def test_live_models_skips_401_retry_without_refresh_token(self) -> None:
+        self._seed(refreshToken='')
+        calls: list[str] = []
+
+        async def fake_fetch(token, **kwargs):
+            calls.append(token)
+            raise PlatformError('expired', status=401, code='auth_expired')
+
+        async def fake_token_for(account, *, proxy, force=False):
+            return 'access-only'
+
+        with mock.patch.object(self.adapter, '_token_for', new=fake_token_for), \
+                mock.patch.object(client, 'fetch_catalog', new=fake_fetch):
+            models = asyncio.run(self.adapter._live_models(timeout=5))
+        self.assertEqual(models, [])
+        self.assertEqual(calls, ['access-only'])
 
     def test_cold_catalog_refreshes_before_rejecting(self) -> None:
         """冷启动缓存为空时，真实模型不能被内置兜底判死。"""

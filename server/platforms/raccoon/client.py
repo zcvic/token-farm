@@ -17,6 +17,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import platform
@@ -37,7 +38,8 @@ from . import constants as C
 __all__ = [
     'refresh', 'probe', 'parse_catalog', 'fetch_catalog',
     'chat_body', 'chat', 'open_chat', 'iter_chunks', 'synthesize_stream',
-    'sse_to_completion', 'balance', 'entitlement', 'bills',
+    'sse_to_completion', 'balance', 'entitlement', 'parse_bills',
+    'bills_page', 'bills',
     'claim_daily_grant', 'setting_info', 'daily_claim_state',
     'daily_claim_prepare', 'daily_claim',
     'daily_reward', 'daily_grants', 'daily_grant_on',
@@ -140,7 +142,8 @@ def _headers(account: dict, token: str, *, desktop: bool = False,
     一套。这里给的是渲染器（Electron 主进程 / 网页）调后端接口的形状：
     `Authorization`、浏览器 UA、`X-Org-Code`（个人版空串）与
     `X-Raccoon-Language`；`desktop=True` 再补 `X-Client-*`：桌面端接口
-    （每日积分领取）要带，设备号优先用客户端自己的 `clientDeviceId`。
+    （模型目录 / 每日积分领取）要带，设备号优先用客户端自己的
+    `clientDeviceId`。
 
     设备号必须与绑定 / 心跳一致，否则上游当「另一台设备」，绑定失效即风控。
     """
@@ -499,6 +502,38 @@ def _num(value: object) -> float | None:
     return number if number == number else None
 
 
+def _finite(value: object) -> float | None:
+    """上游 `Number.isFinite`：只认有限数字（不认字符串 / 布尔 / NaN / Inf）。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if number != number or number in (float('inf'), float('-inf')):
+        return None
+    return number
+
+
+def _nonneg_num(value: object) -> float | None:
+    """上游目录展示字段的 `number()`：有限数字且 >= 0。"""
+    number = _finite(value)
+    if number is None or number < 0:
+        return None
+    return number
+
+
+def _positive_int(value: object) -> int | None:
+    """上游 `asPositiveInteger`：正整数（安全整数范围）才认，字符串不算。"""
+    number = _finite(value)
+    if number is None or number <= 0 or number > 9007199254740991:
+        return None
+    if int(number) != number:
+        return None
+    return int(number)
+
+
+def _text(value: object) -> str:
+    return value.strip() if isinstance(value, str) else ''
+
+
 def _int(value: object) -> int:
     number = _num(value)
     return int(number) if number is not None else 0
@@ -508,11 +543,62 @@ def _truncate(value: str, limit: int) -> str:
     return value if len(value) <= limit else value[:limit]
 
 
+_TAGS_CONTROL = re.compile('[\u0000-\u001f\u007f]')
+
+
 def _tags_of(raw: dict) -> list[str]:
+    """对齐 1.3.3 `normalizeModelTags`：只收字符串、trim + 小写、去重、
+    `image` / `image-understanding` 归一成 `vision`，丢弃空 / 超 64 / 控制符，
+    上限 32 个。"""
     tags = raw.get('tags')
     if not isinstance(tags, list):
         return []
-    return [str(tag).strip() for tag in tags if str(tag or '').strip()]
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in tags:
+        if not isinstance(item, str):
+            continue
+        tag = item.strip().lower()
+        if not tag or len(tag) > 64 or _TAGS_CONTROL.search(tag):
+            continue
+        if tag in ('image', 'image-understanding'):
+            tag = 'vision'
+        if tag in seen:
+            continue
+        seen.add(tag)
+        out.append(tag)
+        if len(out) >= 32:
+            break
+    return out
+
+
+def _discounts_of(raw: dict) -> list[dict]:
+    """`billing_discounts[]`（1.3.3 `hostedModelPresentation` 同口径）。
+
+    每项要有非空 `name` 与非负有限数字 `multiplier`，否则丢弃；
+    `active` 只认严格 `true`，时间字段只认字符串并 trim。
+    """
+    discounts = raw.get('billing_discounts')
+    if not isinstance(discounts, list):
+        return []
+    out: list[dict] = []
+    for item in discounts:
+        if not isinstance(item, dict):
+            continue
+        name = _text(item.get('name'))
+        multiplier = _nonneg_num(item.get('multiplier'))
+        if not name or multiplier is None:
+            continue
+        out.append({
+            'name': name,
+            'multiplier': multiplier,
+            'active': item.get('active') is True,
+            'daily_start': _text(item.get('daily_start')),
+            'daily_end': _text(item.get('daily_end')),
+            'start_at': _text(item.get('start_at')),
+            'end_at': _text(item.get('end_at')),
+        })
+    return out
 
 
 def _thinking_of(raw: dict) -> dict:
@@ -556,91 +642,140 @@ def _modalities_of(model_id: str, tags: list[str]) -> list[str]:
 def parse_catalog(payload: object) -> list[dict]:
     """把上游目录归一成内部模型列表（坏条目丢弃）。
 
-    解析口径：根上有 `data` 就用 `data`，否则把根当 data；**平铺所有
-    `categories[].models[]`**，不按 `category.type` 过滤；模型 id 取
-    `model_name` / `name` / `id`，同名首次出现者胜；`context_window` /
-    `max_tokens` 先看顶层再看 `params`；展示名取短名 `description`，
-    `display_description`（整句卖点）存进 `description`；`visible` 缺省 true。
+    权威口径是安装版 1.3.3 `normalizeLocalAgentRoutingCatalog`：
+      · 必须是 `code == 0` 的业务信封，`data.categories[]` 里取**第一条**
+        `type == 'chat'` 的分类；没有 chat 分类 / 该分类没有模型时返回空表
+        （`fetch_catalog` 会按 502 空目录报错）。其它分类的模型不解析。
+      · 模型 id：`model_name` 是字符串则原样用，否则用 `name.trim()`；
+        同名首次出现者胜；`raccoon-work` 是应用内建 agent 路由位，跳过。
+        `visible=false` 只是客户端列表不展示，**不丢**（`raccoon-*` 仍可调用）。
+      · `context_window` 取 `params.context_window ?? context_window`（前者非
+        null 就用它），`max_tokens` **只取 `params.max_tokens`**；两者都只认
+        正整数。`ability_level` 正整数，缺省 1。
+      · 标签按 `normalizeModelTags` 归一；展示名取短名 `description`（截 64），
+        `display_description`（整句卖点）存进 `description`；`visible` 缺省
+        true（只有严格 false 才隐藏）。
+      · `billing_multiplier` / `billing_effective_multiplier` 只认非负有限数字，
+        `billing_status` 只认 normal / discount / limited_free；另保留
+        `billing_status_note`、`billing_discounts[]`、`points_multiplier`。
     """
     if not isinstance(payload, dict):
         return []
-    root: object = payload
-    if isinstance(payload.get('data'), dict):
-        root = payload['data']
-    if not isinstance(root, dict):
+    code = payload.get('code')
+    if isinstance(code, bool) or code != 0:
         return []
-    categories = root.get('categories')
+    data = payload.get('data') if isinstance(payload.get('data'), dict) else {}
+    categories = data.get('categories')
     if not isinstance(categories, list):
+        return []
+    chat: dict | None = None
+    for category in categories:
+        if isinstance(category, dict) and category.get('type') == 'chat':
+            chat = category
+            break
+    if chat is None:
+        return []
+    models_raw = chat.get('models')
+    if not isinstance(models_raw, list):
         return []
     out: list[dict] = []
     seen: set[str] = set()
-    for category in categories:
-        if not isinstance(category, dict):
+    for raw in models_raw:
+        if not isinstance(raw, dict):
             continue
-        models = category.get('models')
-        if not isinstance(models, list):
+        if isinstance(raw.get('model_name'), str):
+            model_id = raw.get('model_name')
+        elif isinstance(raw.get('name'), str):
+            model_id = raw.get('name').strip()
+        else:
+            model_id = ''
+        if not model_id or model_id in seen:
             continue
-        for raw in models:
-            if not isinstance(raw, dict):
-                continue
-            model_id = str(raw.get('model_name') or raw.get('name')
-                           or raw.get('id') or '').strip()
-            if not model_id or model_id in seen:
-                continue
-            # `raccoon-work` 是应用内建 agent 的路由位，不是可调用模型。
-            if model_id == 'raccoon-work':
-                continue
-            seen.add(model_id)
-            params = raw.get('params') if isinstance(raw.get('params'), dict) else {}
-            description = str(raw.get('description') or '').strip()
-            display_description = str(raw.get('display_description') or '').strip()
-            # 真机目录里 `description` 是短名（`Raccoon-Work` / `GLM-5.3`），
-            # `display_description` 是整句中文卖点；客户端 UI 前者作标题、
-            # 后者作副标题，本仓按同一口径取展示名（旧的「优先长句」会把
-            # 表格里的名字挤成一句话）。
-            display = _truncate(description or display_description or model_id, 64)
-            context = raw.get('context_window')
-            if context in (None, '', 0):
-                context = params.get('context_window')
-            max_tokens = raw.get('max_tokens')
-            if max_tokens in (None, '', 0):
-                max_tokens = params.get('max_tokens')
-            tags = _tags_of(raw)
-            lowered = {tag.lower() for tag in tags}
-            effective = _num(raw.get('billing_effective_multiplier'))
-            billing = _num(raw.get('billing_multiplier'))
-            visible = raw.get('visible')
-            thinking = _thinking_of(raw)
-            out.append({
-                'id': model_id,
-                'name': display,
-                'description': display_description,
-                'context_length': _int(context),
-                'max_tokens': _int(max_tokens),
-                'tags': tags,
-                'visible': True if visible is None else bool(visible),
-                'reasoning': ('reasoning' in lowered) or bool(thinking.get('supported')),
-                'modalities': _modalities_of(model_id, tags),
-                'tool_call': True,
-                'billing_multiplier': billing,
-                'billing_effective_multiplier': effective,
-                'billing_status': str(raw.get('billing_status') or ''),
-                'free': (effective == 0) if effective is not None
-                else bool(raw.get('free')),
-                'thinking': thinking,
-            })
+        # `raccoon-work` 是应用内建 agent 的路由位，不是可调用模型。
+        if model_id == 'raccoon-work':
+            continue
+        seen.add(model_id)
+        params = raw.get('params') \
+            if isinstance(raw.get('params'), dict) else {}
+        description = _text(raw.get('description'))
+        display_description = _text(raw.get('display_description'))
+        # 真机目录里 `description` 是短名（`Raccoon-Work` / `GLM-5.3`），
+        # `display_description` 是整句中文卖点；客户端 UI 前者作标题、
+        # 后者作副标题，本仓按同一口径取展示名（旧的「优先长句」会把
+        # 表格里的名字挤成一句话）。
+        display = _truncate(description or display_description or model_id, 64)
+        context = params.get('context_window') \
+            if params.get('context_window') is not None \
+            else raw.get('context_window')
+        context_window = _positive_int(context) or 0
+        max_tokens = _positive_int(params.get('max_tokens')) or 0
+        tag_list = _tags_of(raw)
+        lowered = {tag.lower() for tag in tag_list}
+        effective = _nonneg_num(raw.get('billing_effective_multiplier'))
+        billing = _nonneg_num(raw.get('billing_multiplier'))
+        status_raw = raw.get('billing_status')
+        billing_status = status_raw \
+            if status_raw in ('normal', 'discount', 'limited_free') else ''
+        ability = _positive_int(raw.get('ability_level'))
+        if ability is None:
+            ability = 1
+        thinking = _thinking_of(raw)
+        out.append({
+            'id': model_id,
+            'name': display,
+            'description': display_description,
+            'context_length': context_window,
+            'max_tokens': max_tokens,
+            'ability_level': ability,
+            'tags': tag_list,
+            'visible': raw.get('visible') is not False,
+            'reasoning': ('reasoning' in lowered)
+            or bool(thinking.get('supported')),
+            'modalities': _modalities_of(model_id, tag_list),
+            'tool_call': True,
+            'billing_multiplier': billing,
+            'billing_effective_multiplier': effective,
+            'billing_status': billing_status,
+            'billing_status_note': _text(raw.get('billing_status_note')),
+            'billing_discounts': _discounts_of(raw),
+            'points_multiplier': _nonneg_num(raw.get('points_multiplier')),
+            'free': (effective == 0) if effective is not None
+            else bool(raw.get('free')),
+            'thinking': thinking,
+        })
     return out
 
 
-async def fetch_catalog(token: str, *, proxy: str | None = None,
-                        timeout: float = C.CATALOG_TIMEOUT) -> list[dict]:
+async def _request_catalog(token: str, *, proxy: str | None,
+                           timeout: float) -> httpx.Response:
+    """目录拉取：超时重试一次（等 500ms）；其它网络错误直接报。
+
+    对齐 1.3.3 `hostedModels.js`：只有模型目录请求在超时后重试一次（整次
+    请求共享一次超时重试），其它接口不重试。
+    """
     try:
-        response = await _request(
+        return await _request(
+            'GET', C.LLM_V2 + C.CATALOG_PATH,
+            token=token, headers=_headers({}, token),
+            proxy=proxy, timeout=timeout)
+    except httpx.TimeoutException:
+        pass
+    except httpx.HTTPError as exc:
+        raise _network_error(exc) from exc
+    await asyncio.sleep(C.CATALOG_RETRY_DELAY)
+    try:
+        return await _request(
             'GET', C.LLM_V2 + C.CATALOG_PATH,
             token=token, headers=_headers({}, token),
             proxy=proxy, timeout=timeout)
     except httpx.HTTPError as exc:
         raise _network_error(exc) from exc
+
+
+async def fetch_catalog(token: str, *, proxy: str | None = None,
+                        timeout: float = C.CATALOG_TIMEOUT) -> list[dict]:
+    response = await _request_catalog(
+        token, proxy=proxy, timeout=timeout)
     payload = _json(response)
     error = classify(response.status_code, payload, '拉取小浣熊模型目录失败')
     if error is not None:
@@ -761,7 +896,7 @@ def _chat_headers(account: dict, token: str, stream: bool) -> dict[str, str]:
         `User-Agent: AsyncOpenAI/Python 2.8.0`、`X-Stainless-*`、`Authorization`；
       · `ClientInfo.headers_for_url(api_base)`（仅在 xiaohuanxiong.com 上附加）：
         `x-client-name=@raccoon/office-desktop`、`x-client-platform=desktop-windows-x64`、
-        `x-client-version=v1.3.2`、`x-client-os-version=10.0.19045`、
+        `x-client-version={C.CLIENT_VERSION}`、`x-client-os-version=10.0.19045`、
         `x-client-channel=official`。
 
     **不要**把渲染器签到接口的 `X-Client-Device-ID` / `Accept-Language` /
@@ -1332,12 +1467,15 @@ async def daily_claim_prepare(account: dict, token: str, *,
     body = payload if isinstance(payload, dict) else {}
     data = body.get('data') if isinstance(body.get('data'), dict) else {}
     claim_token = str(data.get('claim_token') or '').strip()
-    if not claim_token:
-        raise PlatformError('小浣熊每日领取未返回 claim_token', status=502,
-                            code='bad_upstream', payload=payload)
+    # 官方 1.3.3 `prepareDailyClaim` 同口径：`claim_token` 必须为真且
+    # `points` 必须是有限数字（Number.isFinite），否则按「准备结果无效」失败。
+    points = _finite(data.get('points'))
+    if not claim_token or points is None:
+        raise PlatformError('小浣熊每日领取准备结果无效（缺少 claim_token 或 points）',
+                            status=502, code='bad_upstream', payload=payload)
     return {
         'claim_token': claim_token,
-        'points': _point(data.get('points')),
+        'points': _point(points),
         'business_date': str(data.get('business_date') or ''),
         'registered_at': str(data.get('registered_at') or ''),
         'raw': data,
@@ -1379,16 +1517,20 @@ async def daily_claim(account: dict, token: str, claim_token: str,
     body = payload if isinstance(payload, dict) else {}
     data = body.get('data') if isinstance(body.get('data'), dict) else {}
     status = str(data.get('status') or '').strip()
-    if status != 'claimed':
-        # 客户端同样把「不是 claimed」当成未确认结果，宁可报错也不要记账。
+    # 官方 1.3.3 `claimDailyPoints` 只在 status==='claimed' 且
+    # granted_points / available_points 都是有限数字时认账（Number.isFinite，
+    # 字符串不算）；否则按「结果未确认」失败，宁可报错也不要记账。
+    granted = _finite(data.get('granted_points'))
+    available = _finite(data.get('available_points'))
+    if status != 'claimed' or granted is None or available is None:
         raise PlatformError(
             f'小浣熊每日领取结果未确认（status={status or "empty"}）',
             status=502, code='bad_upstream', payload=payload)
     return {
         'ok': True,
         'status': status,
-        'granted_points': _point(data.get('granted_points')),
-        'available_points': _point(data.get('available_points')),
+        'granted_points': _point(granted),
+        'available_points': _point(available),
         'expire_at': str(data.get('expire_at') or ''),
         'raw': data,
     }
@@ -1414,16 +1556,57 @@ def _daily_claim_error(payload: object, fallback: str) -> PlatformError | None:
                          code=f'daily_claim_{name}', payload=payload)
 
 
-async def bills(token: str, *, limit: int = 20, kind: str = 'all',
-                cursor: str = '', proxy: str | None = None,
-                timeout: float = C.BILLS_TIMEOUT) -> list[dict]:
-    """积分账单列表（`data.items[]`）。
+def parse_bills(payload: object) -> dict:
+    """解析 `points/v2/bills`（及字段相同的 v1）响应。
 
-    官方客户端（1.3.2 asar `getBills`）走的是 **v2 + cursor**：
+    对齐安装版 1.3.3 的 `getBills`：返回 `{items, cursor, has_more}`。
+      · `items` 取 `data.items[]`（兼容根上的 `items`），只保留对象条目；
+      · `cursor` 依次取 `data.next_cursor ?? data.cursor ??
+        data.paging.next_cursor ?? data.paging.cursor`（`??` 只看缺失，空串
+        不会继续回落）；
+      · `has_more` 取 `data.has_more ?? data.paging.has_more ?? !!cursor`，
+        最终再与 `!!cursor` 取与——没有游标就不能翻页。
+    """
+    body = payload if isinstance(payload, dict) else {}
+    data = body.get('data') if isinstance(body.get('data'), dict) else {}
+    paging = data.get('paging') if isinstance(data.get('paging'), dict) else {}
+    items = data.get('items')
+    if not isinstance(items, list):
+        items = body.get('items')
+    rows = [item for item in items if isinstance(item, dict)] \
+        if isinstance(items, list) else []
+    raw_cursor = data.get('next_cursor')
+    if raw_cursor is None:
+        raw_cursor = data.get('cursor')
+    if raw_cursor is None:
+        raw_cursor = paging.get('next_cursor')
+    if raw_cursor is None:
+        raw_cursor = paging.get('cursor')
+    cursor = '' if raw_cursor is None else str(raw_cursor)
+    has_cursor = bool(raw_cursor)
+    raw_more = data.get('has_more')
+    if raw_more is None:
+        raw_more = paging.get('has_more')
+    if raw_more is None:
+        raw_more = has_cursor
+    return {
+        'items': rows,
+        'cursor': cursor,
+        'has_more': bool(raw_more) and has_cursor,
+    }
+
+
+async def bills_page(token: str, *, limit: int = 20, kind: str = 'all',
+                     cursor: str = '', proxy: str | None = None,
+                     timeout: float = C.BILLS_TIMEOUT) -> dict:
+    """积分账单分页（`{items, cursor, has_more}`）。
+
+    官方客户端（1.3.2 起，1.3.3 同）走的是 **v2 + cursor**：
 
         GET /api/web/points/v2/bills?paging.limit=<n>&type=<t>[&cursor=<c>]
 
-    响应用 `data.next_cursor` / `data.has_more` 翻页。旧实现用
+    响应里的游标与是否还有下一页按 1.3.3 `getBills` 的口径解析
+    （`data.next_cursor` / `data.cursor` / `data.paging.*`）。旧实现用
     `points/v1/bills?paging.offset=0`——v1 仍然可用且字段相同，但 offset
     分页在发放条目变多后会漏页（签到只看第一页的 `daily_grant`）。这里改走
     v2：拉不到（老账号 / 灰度）时再退回 v1，保证签到核对不因接口版本差异中断。
@@ -1454,17 +1637,20 @@ async def bills(token: str, *, limit: int = 20, kind: str = 'all',
             return await _bills_v1(
                 token, limit=limit, kind=kind, proxy=proxy, timeout=timeout)
         raise error
-    body = payload if isinstance(payload, dict) else {}
-    data = body.get('data') if isinstance(body.get('data'), dict) else {}
-    items = data.get('items')
-    if not isinstance(items, list):
-        items = body.get('items')
-    return [item for item in items if isinstance(item, dict)] \
-        if isinstance(items, list) else []
+    return parse_bills(payload)
+
+
+async def bills(token: str, *, limit: int = 20, kind: str = 'all',
+                cursor: str = '', proxy: str | None = None,
+                timeout: float = C.BILLS_TIMEOUT) -> list[dict]:
+    """积分账单列表（`data.items[]`）；需要游标 / has_more 时用 `bills_page`。"""
+    page = await bills_page(token, limit=limit, kind=kind, cursor=cursor,
+                            proxy=proxy, timeout=timeout)
+    return page['items']
 
 
 async def _bills_v1(token: str, *, limit: int, kind: str,
-                    proxy: str | None, timeout: float) -> list[dict]:
+                    proxy: str | None, timeout: float) -> dict:
     """老接口兜底：`points/v1/bills?paging.offset=0`（字段与 v2 相同）。"""
     url = (f'{C.POINTS_BASE}{C.BILLS_PATH}'
            f'?paging.limit={limit}&paging.offset=0&type={kind}')
@@ -1478,13 +1664,7 @@ async def _bills_v1(token: str, *, limit: int, kind: str,
     error = classify(response.status_code, payload, '查询小浣熊积分账单失败')
     if error is not None:
         raise error
-    body = payload if isinstance(payload, dict) else {}
-    data = body.get('data') if isinstance(body.get('data'), dict) else {}
-    items = data.get('items')
-    if not isinstance(items, list):
-        items = body.get('items')
-    return [item for item in items if isinstance(item, dict)] \
-        if isinstance(items, list) else []
+    return parse_bills(payload)
 
 
 # ── 时间 / 签到判定 ─────────────────────────────────────────

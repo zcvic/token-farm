@@ -2317,7 +2317,9 @@ API，协议事实来自其网页 / 桌面客户端共用的私有后端，核�
 `haoxinyu1/xiaohuanxiong2api`（协议主体，Go）、
 `flying-dragon-ai/pi-provider-xhx`（v1 / v2 差异、OAuth、思考档位）、
 `zhlcba/dsh-raccoon-connect`（实测头、目录、对话、刷新、识图、风控）与
-`RobbsLuo/Coding2API`（网页 JWT 交叉核对）。取用范围与「有意不跟」见
+`RobbsLuo/Coding2API`（网页 JWT 交叉核对）。2026-12-17 又按本机安装版
+**1.3.3**（asar 解包 + 真机日志）复核了目录解析、展示 / 计费字段、领取校验与
+请求头族，客户端版本头随之更新为 `v1.3.3`。取用范围与「有意不跟」见
 `docs/reference/raccoon-ref.txt`。
 
 ### 16.1 凭据与导入
@@ -2346,8 +2348,13 @@ API，协议事实来自其网页 / 桌面客户端共用的私有后端，核�
   原子替换 + 0600），接口只回摘要与 `has_token` / `has_refresh_token`。
 - 请求头默认只带 `Content-Type` / `Accept` / `User-Agent`（Chrome 131
   Windows）/ `X-Org-Code`（个人版空）/ `X-Raccoon-Language: zh`，少带指纹；
-  桌面端专用接口（每日积分触发）另补 `X-Client-Platform` /
-  `X-Client-Version` / `X-Client-Device-ID`。
+  桌面端专用接口（每日积分触发、显式领取）另补 `X-Client-Platform` /
+  `X-Client-Version`（`v1.3.3`，与安装版 1.3.3 对齐）/ `X-Client-Device-ID`。
+  模型目录是主进程请求，1.3.3 只带 `Authorization` + `X-Org-Code`，本仓同样
+  不带 `X-Client-*`（多带浏览器 UA / `X-Raccoon-Language` 实测无害）。
+  **对话是另一套头**（由 box-agent-runtime 的 OpenAI SDK 拼），带
+  `x-client-name=@raccoon/office-desktop` / `x-client-platform=
+  desktop-windows-x64` / `x-client-channel=official`，见 §16.3。两套不合并。
 
 ### 16.2 令牌轮换
 
@@ -2400,42 +2407,62 @@ API，协议事实来自其网页 / 桌面客户端共用的私有后端，核�
 
 ### 16.4 模型目录
 
-在线目录是 `GET /api/web/llm/v2/model_catalog`：
+在线目录是 `GET /api/web/llm/v2/model_catalog`，口径对齐安装版 **1.3.3** 的
+`normalizeLocalAgentRoutingCatalog`（`localAgentModelRoutingCore.js`）与
+`hostedModelPresentation`：
 
-- 根上有 `data` 就用 `data`；**平铺所有 `categories[].models[]`**，不按
-  `category.type == "chat"` 过滤（参考实现口径；客户端自己的
-  `hostedModelPresentation` 只查 `type==="chat"` 那一条，本仓宽松解析，多出来
-  的条目照样能调用）；同名模型首次出现者胜；`raccoon-work` 是应用内建 agent
-  路由位，跳过。
-- 模型 id 在 `model_name`（也兼容 `name`）；展示名优先 `description`（短名，
-  截 64）> `display_description` > `name`，`description` 字段存
-  `display_description` 那句长卖点。真机里 `name` 就是 id、`description` 是
-  短名（`Raccoon-Work` / `GLM-5.3`）、`display_description` 是整句中文卖点；
-  客户端 UI 也是短名作标题、长句作副标题。
-- `context_window` / `max_tokens` 先看顶层再看 `params`；倍率字段
-  `billing_multiplier` / `billing_effective_multiplier` / `billing_status`，
-  `billing_effective_multiplier=0` 为限免。
+- 要求 `code === 0`；取 `data.categories` 里**第一条** `type === "chat"` 的
+  分类，只解析它的 `models[]`。**没有 chat 分类就没有目录**（返回空表）。早先
+  「平铺所有 `categories[].models[]`」的宽松口径已废弃：非 chat 分类里的条目
+  不是可对话模型，混进来会让未知模型校验放行不该放行的名字。同名模型首次
+  出现者胜；`raccoon-work` 是应用内建 agent 路由位，跳过。
+- `visible === false` 的条目**仍在目录里、仍可调用**，只影响客户端 UI 是否
+  展示。1.3.2 快照里 3 条 `raccoon-*` 就属于这种，且都在 chat 分类内，所以
+  改成 chat-only 不会丢掉任何可调用模型。
+- 字段：id 取 `model_name`（字符串原样用）否则 `name`；`name` / `description`
+  （短名）/ `display_description`（长卖点）都做 trim，界面用短名作标题、长句
+  作副标题；`ability_level` 正整数、缺省 1；`context_window` **先看
+  `params.context_window`，缺失才看顶层**；`max_tokens` **只认
+  `params.max_tokens`**；`tags` 按 `normalizeModelTags` 归一（trim + 小写 +
+  去重，`image` / `image-understanding` → `vision`，丢空 / 超 64 字符 / 含
+  控制字符的项，上限 32 条）。
+- 计费展示字段：`billing_multiplier` / `billing_effective_multiplier` /
+  `points_multiplier` 只认有限非负数字；`billing_status` 只认 `normal` /
+  `discount` / `limited_free`，另有 `billing_status_note` 与
+  `billing_discounts[]`（`name` 为空或 `multiplier` 非正数的项丢弃）。
+  `billing_effective_multiplier=0` 为限免（`free` 优先看它，其次看 `raw.free`）。
 - 思考：`params.raccoon_thinking`（`supported` / `can_disable` /
   `display_levels[].value` / `default_level`），上游思考字段同名。档位不是
   统一五档：`raccoon-*` / `sn-minimax-m4` 是 1~5 五档且不可关
   （`can_disable=false`）；`sn-glm-5-3` / `sn-glm-5-3-flash` /
   `sn-kimi-k3-1-pro` 只有 1/3/5 三档；`sn-sensenova-6-9-flash` /
   `sn-qwen4-max` / `sn-deepseek-v4-1-flash-1017` 默认 `off`（可关）；
-  `sn-sensenova-6-8-flash-lite` 是 1/2/4/5 四档。
+  `sn-sensenova-6-8-flash-lite` 是 1/2/4/5 四档。1.3.3 对 `display_levels`
+  的 `label` 有严格校验，本仓**有意不跟**（内置快照没有 label，照抄会丢掉
+  全部档位），仍输出内部形状 `{supported, can_disable, levels,
+  default_level}`。
 - **识图标签不可靠**：`sn-glm-5-3` 标 vision 实际丢图；`sn-glm-5-3-flash` /
   `sn-deepseek-v4-1-flash` 无标签却能识图。已实测模型以
   `constants.MEASURED_VISION` 为准，未测过才回退标签；只作展示参考，不用它
-  决定是否接受图片。模型改名后结论跟着新 id 走
+  决定是否接受图片（1.3.3 的 `hostedModelImageInput` 直接看标签，本仓有意不跟）。
+  模型改名后结论跟着新 id 走
   （`sn-kimi-k3` → `sn-kimi-k3-1-pro`、`sn-deepseek-v4-1-flash` →
   `sn-deepseek-v4-1-flash-1017`），旧 id 留在表里给过期缓存用。1.3.2 的目录
   标签已经和实测对齐（`sn-glm-5-3` 不再标 vision，其他视觉模型都带 vision），
   表仍保留：旧缓存 / 上游回滚可能重新给出错标签。
 
+目录请求本身（1.3.3 `hostedModels.js`）：超时 10s，**只有超时**重试一次
+（间隔 500ms），其它网络错误直接失败；HTTP 401 时用同一账号强制刷新一次
+access token 再试（`_live_models` 只在账号有 refresh token 时才重试），
+401/403 清掉该 key 的目录缓存。`!response.ok` 直接抛错，解析返回 null 时按
+「内置模型目录暂不可用」处理。
+
 读不到目录时回退 `constants.DEFAULT_MODELS`：**2026-12-14 安装版 1.3.2 的 11
-条真机快照**，含三条 `visible=false` 的内建 agent 路由位（`raccoon-090dd3` /
-`raccoon-19b265` / `raccoon-405a1c`，仍可调用）与客户端 `config.yaml` 当前的
-默认模型 `sn-deepseek-v4-1-flash-1017`。已下线 / 已改名的
-`sn-deepseek-v4-pro`、`sn-kimi-k3`、`sn-deepseek-v4-1-flash` 不再写进兜底。
+条真机快照**（1.3.3 复核时未重新抓真机目录，兜底仍是这份），含三条
+`visible=false` 的内建 agent 路由位（`raccoon-090dd3` / `raccoon-19b265` /
+`raccoon-405a1c`，仍可调用）与客户端 `config.yaml` 当前的默认模型
+`sn-deepseek-v4-1-flash-1017`。已下线 / 已改名的 `sn-deepseek-v4-pro`、
+`sn-kimi-k3`、`sn-deepseek-v4-1-flash` 不再写进兜底。
 `sn-sensenova-6-8-flash-lite` 的上下文 / 输出上限按真机是 262144 / 65536，
 `sn-minimax-m4` 输出 262144。目录缓存与刷退避走 `catalog_ttl` /
 `catalog_retry_ttl` / `catalog_timeout`。
@@ -2456,10 +2483,15 @@ API，协议事实来自其网页 / 桌面客户端共用的私有后端，核�
   （数字或字符串，统一转数值）。`credits()` 返回 `credits` / `remain` /
   `daily_points` / `monthly_points` 等，默认 60 秒缓存。
 - 明细 = `GET /api/web/points/v2/bills?paging.limit=&type=income[&cursor=]`
-  （官方客户端 1.3.2 走 v2 + cursor；v1 `.../points/v1/bills` 仍可用、字段相同，
-  本仓 v2 优先、404/405 才退回 v1），列表在 `data.items[]`，字段
-  `bill_id/client_type/event_name/biz_type/points/created_at`，发放条目另有
+  （官方客户端 1.3.2 起走 v2 + cursor，1.3.3 不变；v1 `.../points/v1/bills`
+  仍可用、字段相同，本仓 v2 优先、404/405 才退回 v1），列表在 `data.items[]`，
+  字段 `bill_id/client_type/event_name/biz_type/points/created_at`，发放条目另有
   `grant_at` / `expire_at`；`type=income` 只看发放。签到与到期明细都用它。
+  游标与翻页按 1.3.3 `getBills` 兜底：`cursor` 依次取
+  `data.next_cursor` / `data.cursor` / `data.paging.next_cursor` /
+  `data.paging.cursor`，`has_more = (data.has_more ?? data.paging.has_more ??
+  !!cursor) && !!cursor`（没有游标就不能翻页）；`client.bills_page` 返回
+  `{items, cursor, has_more}`，`client.bills` 仍只回 `items` 列表兼容旧调用方。
 - **到期明细**：每日 `daily_grant` 300 分带 `expire_at`（`grant_at` + 168h
   - 1s，即北京时间第 7 天 23:59:59）；登录奖励 / 新人礼包等 `reward_grant`
   没有 `expire_at`，不过期。`daily_points` 是会过期那一池的剩余数，与发放总额的差值就是已消耗
@@ -2482,8 +2514,13 @@ API，协议事实来自其网页 / 桌面客户端共用的私有后端，核�
     真要领取需先 `POST /api/web/points/v2/daily-claim/prepare`
     拿 `claim_token`，再带阿里云滑块产出的 `captcha_param` 调
     `POST /api/web/points/v2/daily-claim`（成功回
-    `{status:"claimed",granted_points,available_points,expire_at}`）。滑块无头
-    环境拿不到，所以只在拿到验证码时才尝试——来源是签到接口的
+    `{status:"claimed",granted_points,available_points,expire_at}`）。1.3.3
+    的客户端对两次调用都做严格校验：prepare 要求 `claim_token` 非空且 `points`
+    是有限数字；claim 要求 `status==="claimed"` 且 `granted_points` /
+    `available_points` **都是有限数字**（字符串 / null / NaN 不算），否则按
+    「结果未确认」重试。本仓同口径——任一条件不满足就 502 `bad_upstream`，
+    宁可报错也不记账。滑块在无头环境拿不到，所以只在拿到验证码时才尝试——
+    来源是签到接口的
     `body.captcha_param`，或账号上预存的 `captchaParam`（人工逃生口）。预存的
     验证码是一次性的，领取成功 / 1000201 / 1000206 后立刻清空。没有验证码就
     如实提示「需要客户端人工领取」，**不空打**上游（空值会回 `1000208`
@@ -2494,8 +2531,8 @@ API，协议事实来自其网页 / 桌面客户端共用的私有后端，核�
     显式带 `captcha_param` 的调用会跳过「今日已签」缓存，保证用户过完滑块后真的
     打一次领取。
   - **账单核对**：`checkin` 先打 grant、没发分再读 setting_info，然后查
-    `bills(type=income)`（官方客户端 1.3.2 走 `points/v2/bills` + cursor；
-    本仓 v2 优先、404/405 才退回 v1），
+    `bills(type=income)`（官方客户端 1.3.2 起走 `points/v2/bills` + cursor，
+    1.3.3 不变；本仓 v2 优先、404/405 才退回 v1），
     **只认 `biz_type=daily_grant`** 且
     `points > 0` 的条目：`reward_grant`（登录奖励 / 新人礼包）与
     `daily_makeup:*`（补签）都不是当天签到，不能算。归属日优先 `grant_at`
@@ -2555,6 +2592,13 @@ v1 命中同一窗口，补打只会让请求翻倍、窗口更深。
 - **参考仓的 Go 运行时 / 账号池 / 面板**：选号 / 冷却 / 亲和全部按 token-farm
   口径。
 - **按目录 vision 标签决定接受图片**：标签实测两个方向都错过。
+- **1.3.3 思考档位的 label 严格校验**：`normalizeRaccoonThinking` 要求
+  `display_levels` 每项带非空 `label`、索引严格递增且首项 `level_1`、末项
+  `level_5`；本仓内置快照只有 `value`，照抄会让所有模型丢掉思考档位。本仓继续
+  输出内部形状 `{supported, can_disable, levels, default_level}`，不引入 label。
+- **目录的 `default_model` 字段**：1.3.3 会在 chat 分类上解析 `default_model`
+  并归一成模型名，本仓只回模型列表，不暴露默认模型（默认模型由平台设置
+  `DEFAULT_MODEL` 决定，属运行策略）。
 
 ---
 
