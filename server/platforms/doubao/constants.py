@@ -33,15 +33,15 @@ QUOTA_PATH = '/alice/commerce/sale/subscription/quota/summary/'
 # 这个（参考实现的 `default_model`）。
 DEFAULT_MODEL = 'deepseek-v4-flash'
 
-# 客户端版本：活动 / 模型按版本放行。2026-12-14 按本机 DoubaoWork 2.40.11
-# 的真实出网请求对齐（`pc_version=2.40.11` / `runtime_version=3.49.5`，UA 带
-# `SamanthaDoubao/2.40.11`）。参考仓 README 记的 2.32.6 / 3.42.0 与
+# 客户端版本：活动 / 模型按版本放行。2026-12-17 按本机 DoubaoWork 2.41.9
+# 的真实出网请求对齐（`pc_version=2.41.9` / `runtime_version=3.50.1`，UA 带
+# `SamanthaDoubao/2.41.9`）。参考仓 README 记的 2.32.6 / 3.42.0 与
 # config.example.json 里的 2.30.1 / 3.37.4 都是旧值。
-PC_VERSION = '2.40.11'
-RUNTIME_VERSION = '3.49.5'
+PC_VERSION = '2.41.9'
+RUNTIME_VERSION = '3.50.1'
 
 UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-      '(KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36 SamanthaDoubao/2.40.11')
+      '(KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36 SamanthaDoubao/2.41.9')
 
 # `/chat/completion` 与两个 alice 接口共用的查询参数。参考实现从
 # `upstream.query` 原样带过来；缺少这些参数时上游会按「网页匿名会话」处理。
@@ -120,8 +120,8 @@ QUOTA_TIMEOUT = 20.0
 # `item_id`（auto=9 / doubao-2.1-pro=5 / 其余 10001）参考仓只用于面板展示，
 # 不参与 `/chat/completion` 请求体，因此不落目录。
 #
-# 这张表对齐的是**桌面客户端 DoubaoWork 2.40.11 的模型菜单**（2026-12-14 从
-# 客户端本地配置 `support_models` + `item_list` 抄下来的 18 条），而不是参考仓
+# 这张表对齐的是**桌面客户端 DoubaoWork 2.41.9 的模型菜单**（2026-12-17 从
+# 客户端本地配置 `support_models` + `item_list` 抄下来的 20 条），而不是参考仓
 # 的旧快照。`model_item_key` 写错时上游**不会报错**，而是静默用默认模型回答
 # （实测：随便编一个 key 也能返回正文），所以没列进目录的模型只能靠猜 key，
 # 表现为「选了 GLM / Qwen 却回豆包」。新增模型时按客户端里的
@@ -131,6 +131,10 @@ DEFAULT_MODELS: list[dict] = [
      'model_item_key': '9',
      'memory_profile': '256k', 'total_window_size': '256000',
      'context_length': 256000, 'reasoning': True, 'ratio': 0.0},
+    {'id': 'doubao-2.2-turbo', 'name': '豆包 2.2 Turbo',
+     'model_item_key': 'seed-2-2-preview',
+     'memory_profile': '256k', 'total_window_size': '256000',
+     'context_length': 256000, 'reasoning': True, 'ratio': 0.05},
     {'id': 'doubao-2.1-lite', 'name': '豆包 2.1 Lite',
      'model_item_key': 'seed-lite-7b',
      'memory_profile': '256k', 'total_window_size': '256000',
@@ -175,6 +179,10 @@ DEFAULT_MODELS: list[dict] = [
      'model_item_key': 'person-minimax-m4',
      'memory_profile': '300k_230', 'total_window_size': '300000',
      'context_length': 300000, 'reasoning': True, 'ratio': 0.38},
+    {'id': 'minimax-m4-fast', 'name': 'MiniMax M4 高速',
+     'model_item_key': 'person-minimax-m4-highspeed',
+     'memory_profile': '300k_230', 'total_window_size': '300000',
+     'context_length': 300000, 'reasoning': True, 'ratio': 0.76},
     {'id': 'mimo-v2.6-pro', 'name': 'MiMo V2.6 Pro',
      'model_item_key': 'person-mimo-v2-6-pro',
      'memory_profile': '300k_230', 'total_window_size': '300000',
@@ -201,13 +209,14 @@ DEFAULT_MODELS: list[dict] = [
      'context_length': 300000, 'reasoning': True, 'ratio': 0.38},
 ]
 
-# 每个模型支持的**思考档位**与默认档（2026-12-14 从 DoubaoWork 2.40.11 的
+# 每个模型支持的**思考档位**与默认档（2026-12-17 从 DoubaoWork 2.41.9 的
 # `reasoning_effort_config` 抄下）。档位不是全局统一的：GLM 只有 3/5/7，
 # Qwen 4 是 3/5/6，豆包 2.1 Lite / 自动多一个 8。传了模型不支持的档位时
 # 上游**不会**报参数错误，而是回正文「出了点问题，请稍后重试。」，看起来
 # 像模型答错。`chat.normalize_effort` 依据这张表校验 / 回落。
 MODEL_REASONING: dict[str, tuple[str, tuple[int, ...]]] = {
     'auto': ('8', (8, 3, 4, 5)),
+    'doubao-2.2-turbo': ('5', (3, 4, 5)),
     'doubao-2.1-lite': ('8', (8, 3, 4, 5)),
     'doubao-2.1-pro': ('5', (3, 4, 5)),
     'deepseek-v4-flash': ('5', (3, 4, 5, 6, 7)),
@@ -219,6 +228,7 @@ MODEL_REASONING: dict[str, tuple[str, tuple[int, ...]]] = {
     'kimi-k3.1-pro': ('5', (3, 4, 5, 6, 7)),
     'kimi-k3.1-pro-fast': ('5', (3, 4, 5, 6, 7)),
     'minimax-m4': ('5', (3, 4, 5, 6, 7)),
+    'minimax-m4-fast': ('5', (3, 4, 5, 6, 7)),
     'mimo-v2.6-pro': ('5', (3, 4, 5)),
     'mimo-v2.6-flash': ('5', (3, 4, 5)),
     'qwen4-max': ('5', (3, 5, 6)),
