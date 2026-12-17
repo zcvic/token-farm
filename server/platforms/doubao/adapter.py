@@ -13,15 +13,21 @@
 ## 与参考实现的取舍
 
 参考实现（`yyydsz/doubao2api`）维护「会话 id 复用」：`SSE_ACK` 里的
-`conversation_id` 会被记下来，下一轮带回去让上游接着同一段对话。这里**不做**：
+`conversation_id` 会被记下来，下一轮带回去让上游接着同一段对话。这里同样
+复用（`conversations.ConversationCache`），但比参考实现多了两道保护：
 
-  · 会话粘性是「同一段对话钉到同一个账号」（prompt cache 亲和），不是复用
-    上游会话对象；复用上游会话会让「客户端重发全文」与「上游已有历史」叠在
-    一起，上下文翻倍；
-  · 上游会话一旦被外部删除 / 过期，带旧 id 的请求会静默失败，排查成本很高。
+  · 会话按「账号 + 会话键」绑定：换号时绝不带旧 id，改为新建会话并重发
+    压平后的历史（上游会话属于创建它的账号）；
+  · 续写前校验历史指纹：只有客户端重发的「最后一条 user 之前」与上一轮结束
+    时记录的一致才复用。客户端编辑 / 删除历史、或碰巧同首条 user 的另一段
+    对话会指纹对不上，此时丢弃旧会话、按新会话重发完整历史，避免串上下文。
 
-所以每轮都发「压平后的历史 + 最后一条 user」（见 `chat.flatten_messages`），
-由客户端自己掌握上下文，行为与 OpenAI 兼容接口一致。
+复用时会话里只发**最后一条 user 的文本**（不再压平历史），所以不会出现
+「客户端重发全文 + 上游已有历史」的上下文翻倍。上游会话过期 / 被删后带旧 id
+可能失败：502 时自动去掉旧 id、用压平历史 + 紧凑预算重试一次；任何流内错误
+也不会把半截会话留给下一轮（`take()` 取出即删除，成功后才回写）。
+
+可通过平台设置 `conversation_reuse` 关闭（关闭即回到每轮新建会话的旧行为）。
 
 ## 上游不返回 usage
 
@@ -42,6 +48,7 @@ from .. import settings as runtime_settings
 from ..base import ChatContext, PlatformAdapter, PlatformChat, PlatformError
 from ..limiter import AccountLimiter
 from . import catalog, chat as chatproto, client, constants as C, store
+from .conversations import ConversationCache
 
 logger = logging.getLogger('workbuddy.platforms.doubao')
 
@@ -128,6 +135,7 @@ class DoubaoAdapter(PlatformAdapter):
         self._limiter = AccountLimiter(self.name)
         self._swrr: dict[str, float] = {}
         self._affinity = SessionAffinity()
+        self._conversations = ConversationCache()
         self._model_meta: dict[str, dict] = {}
 
     # ── 内部工具 ──────────────────────────────────────────
@@ -613,6 +621,12 @@ class DoubaoAdapter(PlatformAdapter):
         affinity = affinity_key(body) if runtime['session_affinity'] else ''
         if affinity:
             self._affinity.set_ttl(runtime['session_affinity_ttl'])
+        # 复用上游会话必须有稳定的会话键：关掉会话亲和时没有稳定的账号维度，
+        # 不去猜账号，按旧行为每轮新建。
+        reuse_key = affinity if runtime['conversation_reuse'] else ''
+        digests = chatproto.history_digest(
+            body.get('messages') if isinstance(body, dict) else None) \
+            if reuse_key else ''
 
         entry = C.model_entry(model)
         effort = body.get('reasoning_effort') if isinstance(body, dict) else None
@@ -638,9 +652,15 @@ class DoubaoAdapter(PlatformAdapter):
                         code='account_busy')
                     continue
                 release = _lease_releaser(self._limiter, lease)
+                conversation = ''
+                if reuse_key:
+                    state = self._conversations.take(reuse_key, uid)
+                    if state is not None and state.fingerprint == digests:
+                        conversation = state.conversation_id
                 result = await self._chat_once(
                     account, model, body, wrapper_model, entry,
-                    proxy=proxy, runtime=runtime, effort=effort)
+                    proxy=proxy, runtime=runtime, effort=effort,
+                    conversation=conversation, reuse_key=reuse_key)
             except PlatformError as exc:
                 release()
                 last_error = exc
@@ -682,7 +702,9 @@ class DoubaoAdapter(PlatformAdapter):
 
     async def _chat_once(self, account: dict, model: str, body: dict,
                          wrapper_model: str, entry: dict, *, proxy: str | None,
-                         runtime: dict, effort: object) -> PlatformChat:
+                         runtime: dict, effort: object,
+                         conversation: str = '',
+                         reuse_key: str = '') -> PlatformChat:
         uid = str(account.get('uid') or '')
         if not self._cookie_of(account):
             raise PlatformError('豆包账号缺少 Cookie', status=401,
@@ -690,34 +712,46 @@ class DoubaoAdapter(PlatformAdapter):
 
         messages = body.get('messages') if isinstance(body, dict) else None
         model_key = self.upstream_model(model)
-        try:
-            payload = chatproto.build_body(
-                messages, model_key, entry,
-                account=account, effort=effort)
-        except PlatformError:
-            raise
-        except ValueError as exc:
-            raise PlatformError(str(exc), status=400,
-                                code='bad_request') from exc
 
+        def build(conv_id: str, max_history: int | None = None) -> dict:
+            try:
+                return chatproto.build_body(
+                    messages, model_key, entry, account=account,
+                    effort=effort, conversation_id=conv_id,
+                    max_history_chars=max_history)
+            except ValueError as exc:
+                raise PlatformError(str(exc), status=400,
+                                    code='bad_request') from exc
+
+        payload = build(conversation)
         try:
             response = await client.open_chat(
                 account, payload, proxy=proxy,
                 idle_timeout=runtime['idle_timeout'])
         except PlatformError as exc:
-            # 首轮历史过长会被上游 OpenResty 直接 502。参考实现在 502/504 时
-            # 用更紧的预算（10K 字符）重试一次；这里同样只重试一次。
-            if (exc.status == 502
-                    and _prompt_chars(payload) > C.COMPACT_RETRY_HISTORY_CHARS):
-                payload = chatproto.build_body(
-                    messages, model_key, entry, account=account,
-                    effort=effort,
-                    max_history_chars=C.COMPACT_RETRY_HISTORY_CHARS)
+            # 502 有两种常见原因：首轮历史过长（OpenResty 直接拒），或旧会话
+            # id 已过期 / 被删。前者用更紧的预算重试；后者必须去掉会话 id、
+            # 按新会话重发压平历史。两种都只重试一次。
+            if exc.status == 502 and (conversation or _prompt_chars(payload)
+                                      > C.COMPACT_RETRY_HISTORY_CHARS):
+                payload = build('', C.COMPACT_RETRY_HISTORY_CHARS)
+                conversation = ''
                 response = await client.open_chat(
                     account, payload, proxy=proxy,
                     idle_timeout=runtime['idle_timeout'])
             else:
                 raise
+
+        def remember(translator: chatproto.StreamTranslator) -> None:
+            """成功产出一段非空正文后，把上游会话记进缓存供下一轮复用。"""
+            if not reuse_key or not translator.conversation_id:
+                return
+            if not translator.text.strip():
+                return
+            self._conversations.bind(
+                reuse_key, translator.conversation_id, uid,
+                chatproto.next_history_digest(messages, translator.text))
+
         translator = chatproto.StreamTranslator(
             wrapper_model, {}, prompt_chars=_prompt_chars(payload))
 
@@ -747,6 +781,7 @@ class DoubaoAdapter(PlatformAdapter):
             if not translator.text.strip():
                 raise PlatformError('豆包没有返回内容', status=502,
                                     code='empty_response')
+            remember(translator)
             completion = translator.completion()
             usage = completion.get('usage') if isinstance(
                 completion.get('usage'), dict) else {}
@@ -786,6 +821,7 @@ class DoubaoAdapter(PlatformAdapter):
                 raise failure
             if not finished:
                 return
+            remember(translator)
             # 空产出也要让客户端看到「没有内容」，而不是一个只有
             # finish_reason 的流（与参考实现同一兜底）。
             if not translator.text.strip() and not translator.reasoning:

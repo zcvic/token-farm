@@ -67,7 +67,8 @@
 #                                     （限流 / 风控），无正文时按错误抛出而不是
 #                                     伪装成空回复。`msg_finish_attr.brief` 只是
 #                                     **截断的预览**，仅在没有正文时兜底。
-#       - `SSE_ACK.ack_client_meta`   会话 id（本轮只解析不保存）
+#       - `SSE_ACK.ack_client_meta`   会话 id（`conversation_id` / `section_id`）；
+#                                     保存下来供下一轮续写同一段上游会话
 #       - `STREAM_ERROR`              `{error_code, error_msg}`；`710022004` =
 #                                     `rate limited`，映射成 429 让适配器冷却 / 换号。
 #                                     `extra.decision` 里 `type=verify` 是风控人机
@@ -83,6 +84,7 @@
 #     对超长首轮直接 502），单条按角色做头尾摘要（tool 2000 / assistant 3000 /
 #     user 4000，预算 ≤12000 时收紧到 1000/1500/2000），预算不足时优先保留最近
 #     轮次；首轮 502/504 时用 `COMPACT_RETRY_HISTORY_CHARS=10000` 再重试一次。
+#     **复用上游会话时不再压平**：只发最后一条 user（见「上游会话复用」）。
 #     → chat.flatten_messages、adapter._chat_once
 #   · 首轮请求体：工作模式仍带 `agent_mode=1` / `conversation_mode=2` / `mode_id="3"`，
 #     以及两处 `ext`（`option.ext` 与顶层 `body.ext`，值一律字符串，bool/int 会被
@@ -156,11 +158,14 @@
 #   · 其中「上游提前 EOF / 空流算失败」的语义本仓按平台级 `empty_output_error` 与
 #     流式终止帧处理，见各平台适配层；不把这段 Go 侧判定照搬成平台协议。
 
-# 有意偏离
-#   · **上游会话复用**：参考实现保存 `SSE_ACK` 的 `conversation_id` 并在下一轮带
-#     回去。本仓每轮都重发「压平后的历史 + 最后一条 user」：客户端重发的全文与上游
-#     已有历史叠在一起会让上下文翻倍，而上游会话被外部删除 / 过期时带旧 id 会静默
-#     失败，排查成本很高。
+# 与参考实现对齐并增强
+#   · **上游会话复用**：保存 `SSE_ACK.ack_client_meta.conversation_id`，下一轮
+#     带回去继续同一段对话（与参考实现同口径；续写时只发最后一条 user，不重发
+#     压平历史）。本仓额外做了三件事：会话按账号绑定（换号不带旧 id，改为新建
+#     会话并重发完整历史）、续写前校验历史指纹（客户端编辑 / 删除过消息则不续
+#     写）、遇到 502 自动去掉旧 id 用压平历史重试一次。复用可用平台设置
+#     `conversation_reuse` 关闭。
+#     → server/platforms/doubao/conversations.py、chat.history_digest、adapter
 #   · **扫码登录**：Passport `get_qrcode` 在客户端侧带 `sign` / `a_bogus` /
 #     `x-tt-passport-aid-sign` 三层签名；参考仓 README 明说内置参数能出码但 App
 #     确认环节仍可能失败，**推荐抓包导入 Cookie**。本仓因此

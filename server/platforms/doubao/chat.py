@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import random
 import socket
@@ -165,6 +166,32 @@ def _flatten_history(items: list[dict], last_index: int,
     return ''.join(parts)
 
 
+def _message_items(messages: object) -> list[dict]:
+    return [m for m in messages if isinstance(m, dict)] \
+        if isinstance(messages, list) else []
+
+
+def _last_user_index(items: list[dict]) -> int:
+    for index in range(len(items) - 1, -1, -1):
+        if str(items[index].get('role') or '').strip().lower() == 'user':
+            return index
+    return -1
+
+
+def _last_user_text(messages: object) -> tuple[list[dict], int, str]:
+    """取「最后一条 user」及其下标；缺失或为空都按 400 处理。"""
+    items = _message_items(messages)
+    last_index = _last_user_index(items)
+    if last_index < 0:
+        raise PlatformError('messages 缺少 user 消息', status=400,
+                            code='empty_messages')
+    last_text = _text_of(items[last_index].get('content')).strip()
+    if not last_text:
+        raise PlatformError('最后一条 user 消息为空', status=400,
+                            code='empty_messages')
+    return items, last_index, last_text
+
+
 def flatten_messages(messages: object, *,
                      max_chars: int | None = None) -> str:
     """把 OpenAI 消息数组压成一段文本，返回**最后一条 user 的内容**。
@@ -176,27 +203,59 @@ def flatten_messages(messages: object, *,
     首轮或换号时历史总长度会被 `MAX_HISTORY_CHARS` 截断（24K 字符），超长
     输入会触发上游 OpenResty 502；预算不足时优先丢更早的轮次。
     """
-    items = [m for m in messages if isinstance(m, dict)] \
-        if isinstance(messages, list) else []
-    last_index = -1
-    for index in range(len(items) - 1, -1, -1):
-        if str(items[index].get('role') or '').strip().lower() == 'user':
-            last_index = index
-            break
-    if last_index < 0:
-        raise PlatformError('messages 缺少 user 消息', status=400,
-                            code='empty_messages')
-    last_text = _text_of(items[last_index].get('content')).strip()
-    if not last_text:
-        raise PlatformError('最后一条 user 消息为空', status=400,
-                            code='empty_messages')
-
+    items, last_index, last_text = _last_user_text(messages)
     history = _flatten_history(
         items, last_index,
         C.MAX_HISTORY_CHARS if max_chars is None else max_chars)
     if not history:
         return last_text
     return history + '用户：' + last_text
+
+
+def _turn_parts(items: list[dict], *, reply: str | None = None) -> list[str]:
+    """历史指纹的素材：跳过 system / developer，只保留对话轮次。
+
+    system 提示在首轮就被压进上游会话了，后续轮次即使客户端改了它也无法
+    回溯修改上游历史；把它排除在指纹外，可以避免「系统提示里带时间戳」这类
+    客户端每轮换文本、导致永远无法复用会话。
+    """
+    parts: list[str] = []
+    for item in items:
+        role = str(item.get('role') or '').strip().lower()
+        if role in ('', 'system', 'developer'):
+            continue
+        text = _text_of(item.get('content')).strip()
+        if not text:
+            continue
+        parts.append(role + '\x1f' + text)
+    if reply is not None and str(reply).strip():
+        parts.append('assistant\x1f' + str(reply).strip())
+    return parts
+
+
+def _digest(parts: list[str]) -> str:
+    return hashlib.sha256('\x1e'.join(parts).encode('utf-8', 'ignore')).hexdigest()
+
+
+def history_digest(messages: object) -> str:
+    """请求里「最后一条 user 之前」那部分历史的指纹。
+
+    续写上游会话前用它校验：客户端编辑 / 删除了旧消息，或者这是一段碰巧
+    首条 user 相同的新对话时，指纹对不上，调用方应丢弃旧会话并重发完整历史。
+    """
+    items = _message_items(messages)
+    last_index = _last_user_index(items)
+    prefix = items[:last_index] if last_index >= 0 else items
+    return _digest(_turn_parts(prefix))
+
+
+def next_history_digest(messages: object, reply: str) -> str:
+    """本轮成功后，下一轮请求「最后一条 user 之前」应有的历史指纹。
+
+    即「本轮全部消息 + 本次助手回复」。下一轮客户端正常追加 user 时，历史
+    前缀正好是它，校验通过才复用上游会话。
+    """
+    return _digest(_turn_parts(_message_items(messages), reply=reply))
 
 
 # 纯文本 API 环境下必须显式禁止模型调用豆包内置沙箱 / 文件工具。上游工作模式
@@ -215,11 +274,17 @@ _NO_BUILTIN_TOOL_TAIL = (
 )
 
 
-def _apply_no_builtin_guard(text: str) -> str:
-    """工作模式 + 无本地 Agent 桥接时，给首轮文本加上「禁用内置工具」约束。"""
+def _apply_no_builtin_guard(text: str, *, first_turn: bool = True) -> str:
+    """工作模式 + 无本地 Agent 桥接时，给文本加上「禁用内置工具」约束。
+
+    首轮把约束放在正文前面（和客户端首条消息一起进上游历史）；续写已有会话
+    时只追加尾部约束——头部约束已经在首轮历史里，重复发送会让上下文无谓变长。
+    """
     if not C.WORK_MODE_ENABLED or C.AGENT_TOOLS_ENABLED:
         return text
-    return _NO_BUILTIN_TOOL_GUARD + text + _NO_BUILTIN_TOOL_TAIL
+    if first_turn:
+        return _NO_BUILTIN_TOOL_GUARD + text + _NO_BUILTIN_TOOL_TAIL
+    return text + _NO_BUILTIN_TOOL_TAIL
 
 
 def _option_defaults() -> dict:
@@ -284,16 +349,26 @@ def _agent_task_param(account: dict) -> dict:
 
 def build_body(messages: object, model_key: str, entry: dict, *,
                account: dict, effort: object = None,
-               max_history_chars: int | None = None) -> dict:
+               max_history_chars: int | None = None,
+               conversation_id: str = '') -> dict:
     """OpenAI 请求体 → 豆包 `/chat/completion` 请求体。
 
     与参考实现逐字段对齐（`internal/doubao/doubao.go:BuildBody`）。三个地方
     必须同时带同一个 `model_item_key`：`conversation_init_ext` /
     `model_config` / `aggregate_params`——只改其中一处，上游会按默认模型回答，
     或者直接报参数错误。
+
+    `conversation_id` 非空表示**续写已有上游会话**：此时不再压平历史，只发
+    最后一条 user 的文本（上游已有前几轮上下文），`need_create_conversation`
+    置 False。这是解决「客户端重发全文 + 上游已有历史导致上下文翻倍」的关键。
     """
-    text = _apply_no_builtin_guard(flatten_messages(
-        messages, max_chars=max_history_chars))
+    reuse = bool(str(conversation_id or '').strip())
+    if reuse:
+        _, _, last_text = _last_user_text(messages)
+        text = _apply_no_builtin_guard(last_text, first_turn=False)
+    else:
+        text = _apply_no_builtin_guard(flatten_messages(
+            messages, max_chars=max_history_chars), first_turn=True)
     message_id = str(uuid.uuid4())
     local_conversation = 'local_' + _random_digits(16)
     now_ms = int(time.time() * 1000)
@@ -317,7 +392,7 @@ def build_body(messages: object, model_key: str, entry: dict, *,
     body: dict[str, Any] = {
         'client_meta': {
             'local_conversation_id': local_conversation,
-            'conversation_id': '',
+            'conversation_id': str(conversation_id or '').strip() if reuse else '',
             'bot_id': C.BOT_ID,
             'last_section_id': '',
             'last_message_index': None,
@@ -351,7 +426,7 @@ def build_body(messages: object, model_key: str, entry: dict, *,
         'need_deep_think': 10001,
         'unique_key': _uuid(),
         'start_seq': 0,
-        'need_create_conversation': True,
+        'need_create_conversation': not reuse,
         'conversation_init_option': {'need_ack_conversation': True},
         'sse_recv_event_options': {'support_chunk_delta': True},
         'support_lazy_fetch_stream': True,
@@ -545,6 +620,9 @@ class StreamTranslator:
         self._last_snapshot = ''
         self._last_title = ''
         self.finish_reason: str | None = None
+        # 上游会话 id（`SSE_ACK.ack_client_meta.conversation_id`），供适配器缓存复用。
+        self.conversation_id = ''
+        self.section_id = ''
 
     # ── 状态 ────────────────────────────────────────────
     @property
@@ -738,7 +816,14 @@ class StreamTranslator:
             return []
 
         if event == 'SSE_ACK':
-            # 会话 id 在这里；本轮不做上游会话复用（见 adapter 模块注释）。
+            meta = payload.get('ack_client_meta')
+            if isinstance(meta, dict):
+                cid = str(meta.get('conversation_id') or '').strip()
+                if cid:
+                    self.conversation_id = cid
+                sid = str(meta.get('section_id') or '').strip()
+                if sid:
+                    self.section_id = sid
             return []
 
         return []

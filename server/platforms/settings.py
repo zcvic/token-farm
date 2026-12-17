@@ -57,6 +57,9 @@ DEFAULT_IDLE_TIMEOUT = 60
 DEFAULT_MAX_ACCOUNTS_TRY = 3
 DEFAULT_SESSION_AFFINITY = True
 DEFAULT_SESSION_AFFINITY_TTL = 30 * 60
+# 豆包：把同一段对话续写到同一个上游会话（SSE_ACK 的 conversation_id）。
+# 默认开启；关闭 = 每轮新建上游会话并压平完整历史重发。
+DEFAULT_CONVERSATION_REUSE = True
 DEFAULT_DESKTOP_SYNC = True
 # Loomy 保底积分：低于该值的账号只作最后候选。默认 5000，0 = 关闭。
 DEFAULT_MIN_CREDITS = 5000
@@ -158,6 +161,9 @@ _FLOAT_FIELDS: dict[str, tuple[float, float, float, str]] = {
 # name -> (默认值, 中文名)
 _BOOL_FIELDS: dict[str, tuple[bool, str]] = {
     'session_affinity': (DEFAULT_SESSION_AFFINITY, '会话亲和'),
+    # 豆包专属：复用上游会话（见 `doubao/adapter.py` 模块注释）。关掉后每轮
+    # 重新创建上游会话，行为回到改动前。
+    'conversation_reuse': (DEFAULT_CONVERSATION_REUSE, '复用上游会话'),
     'desktop_sync': (DEFAULT_DESKTOP_SYNC, '回写桌面端'),
     'web_tools': (False, '本地 Web 工具'),
     # DuMate 的对话扣费只在上游会话记录里，网关的 usage 没有积分字段。打开后
@@ -274,8 +280,10 @@ _MINIMAX = _LOOMY - {'min_credits'}
 _NATIVE_POOL = _LOOMY - {'min_credits'}
 # 豆包也是原生选号 / 冷却，但**没有在线模型目录**（模型表是内置快照），所以
 # 不能给 `catalog_*`：那会是「保存成功但行为不变」的假开关。它有签到与额度
-# 查询，`credits_ttl` / `credits_timeout` 照常保留。
-_DOUBAO = _NATIVE_POOL - {'catalog_ttl', 'catalog_retry_ttl', 'catalog_timeout'}
+# 查询，`credits_ttl` / `credits_timeout` 照常保留。额外有「复用上游会话」开关
+# （`conversation_reuse`，见 `doubao/conversations.py`）。
+_DOUBAO = (_NATIVE_POOL - {'catalog_ttl', 'catalog_retry_ttl', 'catalog_timeout'}) \
+    | {'conversation_reuse'}
 # WPS 灵犀是原生选号 / 在线目录（`/sessions/plans`）/ 签到 / 余额，与 Loomy
 # 同一组策略；但没有「保底积分」的选号实现，也没有桌面端回写。
 # `credit_meter` 是每请求实扣积分口径（见 config.LINGXI_CREDIT_METER）：灵犀
@@ -658,6 +666,11 @@ def session_affinity(platform: str) -> bool:
 
 def session_affinity_ttl(platform: str) -> int:
     return _read_int(platform, 'session_affinity_ttl')
+
+
+def conversation_reuse(platform: str) -> bool:
+    """是否复用上游会话（仅豆包有该设置）。"""
+    return _read_bool(platform, 'conversation_reuse')
 
 
 def desktop_sync(platform: str) -> bool:

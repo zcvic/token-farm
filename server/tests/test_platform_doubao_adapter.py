@@ -29,6 +29,7 @@ from server.platforms import settings as runtime_settings
 from server.platforms.base import PlatformError
 from server.platforms.doubao import catalog, chat, client, constants as C, store
 from server.platforms.doubao.adapter import DoubaoAdapter
+from server.platforms.doubao.conversations import ConversationCache
 from server.platforms.sse import DONE, openai_sse
 
 _COOKIE = ('sessionid=abc123def456; sid_tt=xyz789; ttwid=tt-001; '
@@ -171,6 +172,55 @@ class DoubaoBuildBodyTest(unittest.TestCase):
         self.assertIn('[API运行约束]', text)
         self.assertIn('严禁调用豆包内置沙箱', text)
 
+    def test_reused_conversation_sends_only_the_last_user_turn(self) -> None:
+        body = self._body(
+            messages=[
+                {'role': 'system', 'content': '你是助手'},
+                {'role': 'user', 'content': '第一问'},
+                {'role': 'assistant', 'content': '第一答'},
+                {'role': 'user', 'content': '第二问'},
+            ],
+            conversation_id='conv-123')
+        self.assertEqual(body['client_meta']['conversation_id'], 'conv-123')
+        self.assertIs(body['option']['need_create_conversation'], False)
+        text = body['messages'][0]['content_block'][0]['content']['text_block']['text']
+        # 续写会话时上游已有前几轮上下文，只发最后一条 user；历史不能再压一遍。
+        self.assertIn('第二问', text)
+        self.assertNotIn('第一问', text)
+        self.assertNotIn('第一答', text)
+        self.assertNotIn('系统指令', text)
+        # 头部约束只在首轮发送（已在上游历史里），尾部约束每轮都带。
+        self.assertNotIn('[API运行约束]', text)
+        self.assertIn('严禁调用豆包内置沙箱', text)
+
+    def test_first_round_still_creates_a_conversation(self) -> None:
+        body = self._body(conversation_id='')
+        self.assertEqual(body['client_meta']['conversation_id'], '')
+        self.assertIs(body['option']['need_create_conversation'], True)
+
+    def test_history_digest_matches_normal_next_turn(self) -> None:
+        messages = [
+            {'role': 'system', 'content': '系统'},
+            {'role': 'user', 'content': '第一问'},
+        ]
+        digest = chat.next_history_digest(messages, '第一答')
+        # 下一轮客户端重发「第一问 + 第一答 + 第二问」，最后一条 user 之前
+        # 的历史应与上一轮结束时的指纹一致。
+        self.assertEqual(
+            chat.history_digest([
+                {'role': 'system', 'content': '系统'},
+                {'role': 'user', 'content': '第一问'},
+                {'role': 'assistant', 'content': '第一答'},
+                {'role': 'user', 'content': '第二问'},
+            ]), digest)
+        # 客户端编辑了旧回复后指纹必须变化，调用方据此放弃复用。
+        self.assertNotEqual(
+            chat.history_digest([
+                {'role': 'user', 'content': '第一问'},
+                {'role': 'assistant', 'content': '被改过的答'},
+                {'role': 'user', 'content': '第二问'},
+            ]), digest)
+
     def test_missing_user_message_is_a_400(self) -> None:
         with self.assertRaises(PlatformError) as ctx:
             self._body(messages=[{'role': 'system', 'content': 'x'}])
@@ -237,6 +287,41 @@ class DoubaoBuildBodyTest(unittest.TestCase):
 
 
 # ── SSE 翻译 ────────────────────────────────────────────────
+class DoubaoConversationCacheTest(unittest.TestCase):
+    def test_take_is_exclusive_and_account_bound(self) -> None:
+        cache = ConversationCache()
+        cache.bind('k', 'conv-1', 'db_1', 'fp-1')
+        # 换号不能拿到别的账号的会话，但条目要保留。
+        self.assertIsNone(cache.take('k', 'db_2'))
+        self.assertEqual(cache.peek('k', 'db_1').conversation_id, 'conv-1')
+        state = cache.take('k', 'db_1')
+        self.assertEqual(state.conversation_id, 'conv-1')
+        self.assertEqual(state.fingerprint, 'fp-1')
+        # 取走之后同一时刻不能再被另一条请求续写。
+        self.assertIsNone(cache.take('k', 'db_1'))
+
+    def test_expired_entry_is_dropped(self) -> None:
+        cache = ConversationCache(ttl=0)
+        cache.bind('k', 'conv-1', 'db_1', 'fp-1')
+        self.assertIsNone(cache.take('k', 'db_1'))
+        self.assertEqual(len(cache), 0)
+
+    def test_overflow_keeps_table_bounded(self) -> None:
+        cache = ConversationCache(max_entries=2)
+        cache.bind('a', 'c-a', 'db_1', 'fp')
+        cache.bind('b', 'c-b', 'db_1', 'fp')
+        cache.bind('c', 'c-c', 'db_1', 'fp')
+        self.assertLess(len(cache), 3)
+
+    def test_unbind_only_drops_the_same_conversation(self) -> None:
+        cache = ConversationCache()
+        cache.bind('k', 'conv-1', 'db_1', 'fp')
+        cache.unbind('k', 'conv-2')
+        self.assertIsNotNone(cache.peek('k', 'db_1'))
+        cache.unbind('k', 'conv-1')
+        self.assertIsNone(cache.peek('k', 'db_1'))
+
+
 class DoubaoTranslatorTest(unittest.TestCase):
     def test_chunk_delta_streams_content(self) -> None:
         tr = chat.StreamTranslator('doubao/x')
@@ -247,6 +332,18 @@ class DoubaoTranslatorTest(unittest.TestCase):
                                  for c in chunks), '你好')
         tr.feed('SSE_REPLY_END', {'end_type': 1, 'msg_finish_attr': {'brief': '你好'}})
         self.assertEqual(tr.text, '你好', 'brief 不能与正文重复')
+
+    def test_sse_ack_captures_conversation_id(self) -> None:
+        tr = chat.StreamTranslator('doubao/x')
+        self.assertEqual(tr.feed('SSE_ACK', {'ack_client_meta': {}}), [])
+        self.assertEqual(tr.conversation_id, '')
+        self.assertEqual(tr.feed('SSE_ACK', {'ack_client_meta': {
+            'conversation_id': 'conv-1', 'section_id': 'sec-1'}}), [])
+        self.assertEqual(tr.conversation_id, 'conv-1')
+        self.assertEqual(tr.section_id, 'sec-1')
+        # 后续帧不覆盖已取到的会话 id。
+        tr.feed('SSE_ACK', {'ack_client_meta': {'conversation_id': ''}})
+        self.assertEqual(tr.conversation_id, 'conv-1')
 
     def test_stream_chunk_snapshot_only_yields_the_delta(self) -> None:
         tr = chat.StreamTranslator('doubao/x')
@@ -987,6 +1084,212 @@ class DoubaoAdapterTest(unittest.TestCase):
         self.assertIn('额度不足', error['message'])
         self.assertEqual(calls[0][0], 502, '出错必须记 502，不能记 200')
 
+    def test_reuses_upstream_conversation_across_turns(self) -> None:
+        self._seed()
+        bodies: list[dict] = []
+
+        async def fake_open(account, body, **kwargs):
+            bodies.append(body)
+            n = len(bodies)
+            return _FakeResponse(_sse(
+                ('SSE_ACK', {'ack_client_meta': {
+                    'conversation_id': f'conv-{n}'}}),
+                ('CHUNK_DELTA', {'text': f'answer{n}'}),
+                ('SSE_REPLY_END', {'end_type': 1})))
+
+        with mock.patch.object(client, 'open_chat', new=fake_open):
+            asyncio.run(self.adapter.chat('auto', {
+                'messages': [{'role': 'user', 'content': 'q1'}]}))
+            asyncio.run(self.adapter.chat('auto', {
+                'messages': [
+                    {'role': 'user', 'content': 'q1'},
+                    {'role': 'assistant', 'content': 'answer1'},
+                    {'role': 'user', 'content': 'q2'},
+                ]}))
+
+        self.assertEqual(len(bodies), 2)
+        # 首轮新建会话。
+        self.assertEqual(bodies[0]['client_meta']['conversation_id'], '')
+        self.assertIs(bodies[0]['option']['need_create_conversation'], True)
+        # 次轮带回首轮会话 id，且只发最后一条 user（不能把 q1/answer1 再压一遍）。
+        self.assertEqual(bodies[1]['client_meta']['conversation_id'], 'conv-1')
+        self.assertIs(bodies[1]['option']['need_create_conversation'], False)
+        text = bodies[1]['messages'][0]['content_block'][0]['content'][
+            'text_block']['text']
+        self.assertIn('q2', text)
+        self.assertNotIn('q1', text)
+        self.assertNotIn('answer1', text)
+
+    def test_edited_history_does_not_reuse_the_conversation(self) -> None:
+        self._seed()
+        bodies: list[dict] = []
+
+        async def fake_open(account, body, **kwargs):
+            bodies.append(body)
+            n = len(bodies)
+            return _FakeResponse(_sse(
+                ('SSE_ACK', {'ack_client_meta': {
+                    'conversation_id': f'conv-{n}'}}),
+                ('CHUNK_DELTA', {'text': f'answer{n}'}),
+                ('SSE_REPLY_END', {'end_type': 1})))
+
+        with mock.patch.object(client, 'open_chat', new=fake_open):
+            asyncio.run(self.adapter.chat('auto', {
+                'messages': [{'role': 'user', 'content': 'q1'}]}))
+            asyncio.run(self.adapter.chat('auto', {
+                'messages': [
+                    {'role': 'user', 'content': 'q1'},
+                    {'role': 'assistant', 'content': '被改过的回复'},
+                    {'role': 'user', 'content': 'q2'},
+                ]}))
+
+        # 客户端历史被改过：不能续写旧会话，改为新建会话并重发压平历史。
+        self.assertEqual(bodies[1]['client_meta']['conversation_id'], '')
+        self.assertIs(bodies[1]['option']['need_create_conversation'], True)
+        text = bodies[1]['messages'][0]['content_block'][0]['content'][
+            'text_block']['text']
+        self.assertIn('q1', text)
+        self.assertIn('被改过的回复', text)
+
+    def test_stale_conversation_502_retries_without_the_id(self) -> None:
+        self._seed()
+        bodies: list[dict] = []
+
+        async def fake_open(account, body, **kwargs):
+            bodies.append(body)
+            if len(bodies) == 1:
+                return _FakeResponse(_sse(
+                    ('SSE_ACK', {'ack_client_meta': {
+                        'conversation_id': 'conv-1'}}),
+                    ('CHUNK_DELTA', {'text': 'answer1'}),
+                    ('SSE_REPLY_END', {'end_type': 1})))
+            if len(bodies) == 2:
+                raise PlatformError('bad gateway', status=502,
+                                    code='upstream_error')
+            return _FakeResponse(_sse(
+                ('SSE_ACK', {'ack_client_meta': {
+                    'conversation_id': 'conv-2'}}),
+                ('CHUNK_DELTA', {'text': 'answer2'}),
+                ('SSE_REPLY_END', {'end_type': 1})))
+
+        with mock.patch.object(client, 'open_chat', new=fake_open):
+            asyncio.run(self.adapter.chat('auto', {
+                'messages': [{'role': 'user', 'content': 'q1'}]}))
+            result = asyncio.run(self.adapter.chat('auto', {
+                'messages': [
+                    {'role': 'user', 'content': 'q1'},
+                    {'role': 'assistant', 'content': 'answer1'},
+                    {'role': 'user', 'content': 'q2'},
+                ]}))
+
+        self.assertEqual(result.payload['choices'][0]['message']['content'],
+                         'answer2')
+        self.assertEqual(len(bodies), 3)
+        # 第一次续写带了旧 id，502 后重试必须去掉 id 并重发压平历史。
+        self.assertEqual(bodies[1]['client_meta']['conversation_id'], 'conv-1')
+        self.assertEqual(bodies[2]['client_meta']['conversation_id'], '')
+        self.assertIs(bodies[2]['option']['need_create_conversation'], True)
+        text = bodies[2]['messages'][0]['content_block'][0]['content'][
+            'text_block']['text']
+        self.assertIn('q1', text)
+        self.assertIn('answer1', text)
+
+    def test_empty_response_does_not_cache_the_conversation(self) -> None:
+        self._seed()
+        bodies: list[dict] = []
+
+        async def fake_open(account, body, **kwargs):
+            bodies.append(body)
+            if len(bodies) == 1:
+                return _FakeResponse(_sse(
+                    ('SSE_ACK', {'ack_client_meta': {
+                        'conversation_id': 'conv-1'}}),
+                    ('SSE_REPLY_END', {'end_type': 1})))
+            return _FakeResponse(_sse(
+                ('SSE_ACK', {'ack_client_meta': {
+                    'conversation_id': 'conv-2'}}),
+                ('CHUNK_DELTA', {'text': 'answer2'}),
+                ('SSE_REPLY_END', {'end_type': 1})))
+
+        with mock.patch.object(client, 'open_chat', new=fake_open):
+            with self.assertRaises(PlatformError):
+                asyncio.run(self.adapter.chat('auto', {
+                    'messages': [{'role': 'user', 'content': 'q1'}]}))
+            asyncio.run(self.adapter.chat('auto', {
+                'messages': [
+                    {'role': 'user', 'content': 'q1'},
+                    {'role': 'assistant', 'content': 'answer1'},
+                    {'role': 'user', 'content': 'q2'},
+                ]}))
+
+        # 首轮虽然拿到了会话 id 但没有正文：不能缓存给下一轮续写。
+        self.assertEqual(bodies[1]['client_meta']['conversation_id'], '')
+        self.assertIs(bodies[1]['option']['need_create_conversation'], True)
+
+    def test_account_switch_never_reuses_the_old_conversation(self) -> None:
+        self._seed(uid='db_1')
+        self._seed(uid='db_2')
+        bodies: list[tuple[str, dict]] = []
+
+        async def fake_open(account, body, **kwargs):
+            uid = str(account.get('uid'))
+            bodies.append((uid, body))
+            n = len(bodies)
+            if n == 2:
+                # 第二轮把首轮账号打成 401，逼适配器换号。
+                raise PlatformError('登录已失效', status=401,
+                                    code='login_expired')
+            return _FakeResponse(_sse(
+                ('SSE_ACK', {'ack_client_meta': {
+                    'conversation_id': f'conv-{n}'}}),
+                ('CHUNK_DELTA', {'text': f'answer{n}'}),
+                ('SSE_REPLY_END', {'end_type': 1})))
+
+        with mock.patch.object(client, 'open_chat', new=fake_open):
+            first = asyncio.run(self.adapter.chat('auto', {
+                'messages': [{'role': 'user', 'content': 'q1'}]}))
+            second = asyncio.run(self.adapter.chat('auto', {
+                'messages': [
+                    {'role': 'user', 'content': 'q1'},
+                    {'role': 'assistant', 'content': 'answer1'},
+                    {'role': 'user', 'content': 'q2'},
+                ]}))
+
+        self.assertNotEqual(first.account_hint, second.account_hint)
+        self.assertEqual(len(bodies), 3)
+        # 第二轮命中旧账号（带 conv-1），401 后换到另一个账号必须新建会话。
+        self.assertEqual(bodies[1][1]['client_meta']['conversation_id'], 'conv-1')
+        self.assertIs(bodies[1][1]['option']['need_create_conversation'], False)
+        self.assertEqual(bodies[2][1]['client_meta']['conversation_id'], '')
+        self.assertIs(bodies[2][1]['option']['need_create_conversation'], True)
+
+    def test_conversation_reuse_can_be_turned_off(self) -> None:
+        self._seed()
+        runtime_settings.save('doubao', {'conversation_reuse': False})
+        bodies: list[dict] = []
+
+        async def fake_open(account, body, **kwargs):
+            bodies.append(body)
+            n = len(bodies)
+            return _FakeResponse(_sse(
+                ('SSE_ACK', {'ack_client_meta': {
+                    'conversation_id': f'conv-{n}'}}),
+                ('CHUNK_DELTA', {'text': f'answer{n}'}),
+                ('SSE_REPLY_END', {'end_type': 1})))
+
+        with mock.patch.object(client, 'open_chat', new=fake_open):
+            asyncio.run(self.adapter.chat('auto', {
+                'messages': [{'role': 'user', 'content': 'q1'}]}))
+            asyncio.run(self.adapter.chat('auto', {
+                'messages': [
+                    {'role': 'user', 'content': 'q1'},
+                    {'role': 'assistant', 'content': 'answer1'},
+                    {'role': 'user', 'content': 'q2'},
+                ]}))
+
+        self.assertEqual(bodies[1]['client_meta']['conversation_id'], '')
+        self.assertIs(bodies[1]['option']['need_create_conversation'], True)
+
     def test_no_account_raises_503(self) -> None:
         with self.assertRaises(PlatformError) as ctx:
             asyncio.run(self.adapter.chat('auto', {
@@ -1117,6 +1420,7 @@ class DoubaoSettingsTest(unittest.TestCase):
         self.assertTrue(caps['session_affinity'])
         self.assertTrue(caps['credits_ttl'])
         self.assertTrue(caps['cooldown_429'])
+        self.assertTrue(caps['conversation_reuse'])
         # 豆包没有在线目录：露出来就是「保存成功但不生效」。
         self.assertFalse(caps['catalog_ttl'])
         self.assertFalse(caps['catalog_timeout'])

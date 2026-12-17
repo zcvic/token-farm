@@ -1982,12 +1982,15 @@ Qoder 的协议包含 COSY 签名、设备指纹、OAuth 设备授权、模型�
 
 请求体是豆包自己的「客户端消息 + option」结构，三条硬约束：
 
-1. `messages[]` 只有一条 `block_type=10000` 的文本块；历史由
+1. `messages[]` 只有一条 `block_type=10000` 的文本块；新建上游会话时，历史由
    `chat.flatten_messages` 压成「系统指令 / 用户 / 助手」的一段文本，最后一条
    user 放在末尾（豆包没有 OpenAI 那种多轮数组语义）。首轮历史有 24K 字符预算
    （`MAX_HISTORY_CHARS`）：单条按角色做头尾摘要、预算不足时优先丢更早轮次；
    上游 502/504 时用 10K 预算（`COMPACT_RETRY_HISTORY_CHARS`）重试一次——超长
-   首轮会被上游 OpenResty 直接 502。
+   首轮会被上游 OpenResty 直接 502。**复用上游会话**时（见下）不再压平历史：
+   `client_meta.conversation_id` 带上一轮的 id、`need_create_conversation=false`，
+   `messages[]` 只放最后一条 user 的文本（上游已有前几轮上下文，重发全文会让
+   上下文翻倍）。
 2. `option.model_config.model_item_key`、`option.conversation_init_ext.model_item_key`、
    `option.aggregate_params.model_item_key` **三处必须一致**；只改一处，上游会
    按默认模型回答且不报错。
@@ -2009,7 +2012,28 @@ Qoder 的协议包含 COSY 签名、设备指纹、OAuth 设备授权、模型�
 | `STREAM_CHUNK` + `block_type=10019` | `file_operation_block.header.summary` → `reasoning_content`（`[...]`），正文不混入工具痕迹 |
 | `SSE_REPLY_END` | `end_type=1` 正常结束；`end_type=3` 是上游异常结束（限流 / 风控），无正文时按错误抛出。`msg_finish_attr.brief` 只是截断预览，**没有正文时**才兜底 |
 | `STREAM_ERROR` | `{error_code, error_msg}`；`710022004`（`rate limited`）→ 429，适配器据此冷却 / 换号。`extra.decision.type=verify` 是风控人机验证，错误文案会提示先去豆包网页 / 客户端完成验证。它不属于 `SSE_ERROR` 家族，漏判会静默变空回复 |
-| `SSE_ACK` | 只解析不保存（本轮不做上游会话复用） |
+| `SSE_ACK` | `ack_client_meta.conversation_id` 存到 `StreamTranslator.conversation_id`，成功产出正文后由适配器写入 `doubao/conversations.ConversationCache`，供同一段对话的下一轮续写 |
+
+#### 上游会话复用
+
+`server/platforms/doubao/conversations.py` 保存「会话键 → 上游会话 id + 账号 +
+历史指纹」，TTL 24h、容量上限 4096。会话键沿用 `services/session_affinity.py`
+的 `affinity_key(body)`（与选号亲和同一个维度，关掉会话亲和时没有稳定的账号
+维度，也不复用）。复用有五道约束：
+
+1. **账号绑定**：条目记了创建它的账号 uid，只有同一账号能取回；换号时取不到
+   旧 id，按新会话 + 压平历史重发。
+2. **历史指纹**：`chat.history_digest` 计算「最后一条 user 之前」的历史哈希
+   （跳过 system / developer 提示）。适配器取会话时校验它与上一轮结束时
+   `chat.next_history_digest` 记录的值一致；客户端编辑 / 删除旧消息或碰巧同
+   首条的另段对话会校验失败，丢弃旧会话按新会话重发。`take()` 取走即删，失败
+   的请求不会把半截会话留给下一轮。
+3. **空响应 / 流出错**：不写缓存；带旧 id 的请求遇到 502 时自动去掉 id，用压平
+   历史 + 紧凑预算重试一次。
+4. **工作模式约束**：续写时只追加尾部 `[重要执行约束]`，头部
+   `[API运行约束]` 首轮已进上游历史，不再重复。
+5. **开关**：平台设置 `conversation_reuse`（默认开启）；关掉即回到每轮新建
+   上游会话的旧行为。
 
 流式出口是 `PlatformChat.stream`（OpenAI chunk dict），由 `platforms/sse.py` 拼帧；
 非流式则把整条 SSE 读完聚合成 `chat.completion`。上游错误帧（`error` /
