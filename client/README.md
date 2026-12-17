@@ -41,7 +41,7 @@ powershell -ExecutionPolicy Bypass -File client\build.ps1
    | 网页登录 + 浏览器 Cookie | Tabbit / Discovery / 豆包 / 灵犀 / Coze 等 | 自动打开独立浏览器窗口，登录完成自动读 Cookie；也可点「从浏览器登录」 |
    | 网页 Cookie / 凭据 | 豆包、灵犀、ModelScope 等 | 点「导入凭据」粘贴整段 Cookie 或账号 JSON |
    | 分项导入 | 白鹿、墨宝、AStudio、Meoo、DevEco | 每个字段一个框（DevEco 是 accessToken / jwtToken） |
-   | 从本机导入 | DevEco | 直接读本机官方 CLI 的加密登录态，不用手抄 token |
+   | 从本机导入 | DevEco / Trae / Raccoon / Loomy / DuMate / Qoder | 直接读本机官方客户端 / CLI 已保存的登录态，不用手抄 token（Qoder 仅 CLI；一次可导入多个账号） |
 
 设备令牌存在 `%APPDATA%\token-farm-login\device.json`，**不存密码**。面板里可以
 随时停用或删除这台设备。

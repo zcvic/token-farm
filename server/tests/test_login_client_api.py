@@ -27,6 +27,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from server import config, db, loginclient, security  # noqa: E402
 from server.platforms.discovery import login as discovery_login  # noqa: E402
+from server.routers import login_client as login_client_router  # noqa: E402
 
 
 class _RouteTest(unittest.TestCase):
@@ -421,16 +422,80 @@ class ClientApiRouteTest(_RouteTest):
         """`local_import` 是客户端读用户电脑文件的唯一依据。"""
         token = self._pair_device()
         r = self.c.get('/api/login-client/manifest', headers=self._bearer(token))
-        deveco = next(p for p in r.json()['platforms'] if p['name'] == 'deveco')
-        spec = deveco['local_import']
-        self.assertIsNotNone(spec)
-        self.assertEqual(spec['endpoint'],
+        items = {p['name']: p for p in r.json()['platforms']}
+        deveco = items['deveco']['local_import']
+        self.assertIsNotNone(deveco)
+        self.assertEqual(deveco['endpoint'],
                          '/api/login-client/accounts/import-local')
-        names = {item['name'] for item in spec['files']}
+        names = {item['name'] for item in deveco['files']}
         self.assertIn('token.enc', names)
-        # 其它平台没有这个能力：字段在但为 null，客户端据此不显示按钮。
-        trae = next(p for p in r.json()['platforms'] if p['name'] == 'trae')
-        self.assertIsNone(trae['local_import'])
+        # 装了桌面客户端 / CLI 的平台都应能「从本机导入」：凭据在用户电脑上，
+        # 远程服务端读不到，只能由登录器按清单读文件。
+        for name in ('trae', 'raccoon', 'loomy', 'dumate', 'qoder'):
+            spec = items[name]['local_import']
+            self.assertIsNotNone(spec, name)
+            self.assertTrue(spec['files'], name)
+            for item in spec['files']:
+                self.assertTrue(item['name'], name)
+                # 每个条目必须有路径模板或环境变量覆盖，否则客户端不知道读哪
+                self.assertTrue(item.get('path') or item.get('env'), item)
+        # 没实现这个钩子的平台字段为 null，客户端据此不显示按钮。
+        self.assertIsNone(items['autoclaw']['local_import'])
+
+    def test_import_local_reports_multiple_accounts(self) -> None:
+        """一次上传可能带出多个账号（双区 / 多用户）：客户端按计数提示。"""
+        token = self._pair_device()
+        uploaded: dict = {}
+
+        class _Fake:
+            name = 'trae'
+            label = 'Trae'
+            ui_visible = True
+
+            def import_local_bundle(self, files: object) -> dict:
+                uploaded['files'] = files
+                return {
+                    'imported': [{'uid': 'u-1', 'name': 'A'},
+                                 {'uid': 'u-2', 'name': 'B'}],
+                    'failed': [{'uid': 'u-3', 'error': '解不开'}],
+                }
+
+        with mock.patch.object(login_client_router, 'get_platform',
+                               return_value=_Fake()):
+            r = self.c.post('/api/login-client/accounts/import-local',
+                            json={'platform': 'trae', 'files': [
+                                {'name': 'storage.json', 'data': 'e30='}]},
+                            headers=self._bearer(token))
+        self.assertEqual(r.status_code, 200, r.text)
+        out = r.json()
+        # `imported` 仍是一个脱敏账号（客户端只拿它显示名字）
+        self.assertEqual(out['imported'], {'uid': 'u-1', 'name': 'A'})
+        self.assertEqual(out['imported_count'], 2)
+        self.assertEqual(out['failed_count'], 1)
+
+    def test_import_local_accepts_single_account_shape(self) -> None:
+        """DevEco 仍直接返回一个脱敏账号（不是 {imported: [...]}）。"""
+        token = self._pair_device()
+
+        class _Fake:
+            name = 'deveco'
+            label = 'DevEco'
+            ui_visible = True
+
+            def import_local_bundle(self, files: object) -> dict:
+                return {'uid': 'u-single', 'name': '单号'}
+
+        with mock.patch.object(login_client_router, 'get_platform',
+                               return_value=_Fake()):
+            r = self.c.post('/api/login-client/accounts/import-local',
+                            json={'platform': 'deveco', 'files': [
+                                {'name': 'token.enc', 'data': 'e30='}]},
+                            headers=self._bearer(token))
+        self.assertEqual(r.status_code, 200, r.text)
+        out = r.json()
+        self.assertEqual(out['imported'], {'uid': 'u-single', 'name': '单号'})
+        self.assertEqual(out['imported_count'], 1)
+        self.assertEqual(out['failed_count'], 0)
 
     def test_manifest_declares_browser_cookie_capture(self) -> None:
         """`browser` 是客户端「调起浏览器读 Cookie」的唯一依据。"""

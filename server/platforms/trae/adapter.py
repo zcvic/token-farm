@@ -523,6 +523,47 @@ class TraeAdapter(PlatformAdapter):
             'failed': failed,
         }
 
+    def import_local_bundle(self, files: object) -> dict:
+        """登录器「从本机导入」：解密客户端上传的 storage.json / 临时 token。
+
+        与 `import_from_desktop` 的区别只在**文件从哪来**：那条路径读的是
+        token-farm 所在机器，这里读的是用户电脑（经登录器上传）。解析与
+        解密都复用 `desktop`，客户端不理解 iCube 信封。
+        """
+        accounts = desktop.decode_bundle(files)
+        imported: list[dict] = []
+        failed: list[dict] = []
+        for account in accounts:
+            account['source'] = 'desktop'
+            # 用户电脑上的路径不回到服务端：回写不了，也不该拿服务端路径顶替。
+            account.pop('desktopPath', None)
+            try:
+                imported.append(self.import_account(account))
+            except (PlatformError, ValueError) as exc:
+                failed.append({'uid': str(account.get('uid') or ''),
+                               'error': getattr(exc, 'message', str(exc))})
+        return {'platform': self.name, 'imported': imported, 'failed': failed}
+
+    @staticmethod
+    def local_import_spec() -> list[dict]:
+        """manifest 里「从本机读哪些文件」的清单（客户端读、服务端解）。
+
+        Windows 上 Trae 与 Trae CN 的配置目录不同（`Trae` / `Trae CN`），
+        两处都列上；文件名相同（`storage.json`），区域由解密后的
+        `userRegion` / `host` 决定，客户端不需要知道。
+
+        CLI 只留 access token 的临时文件是兜底：清单用带区域的名字
+        （`trae-jwt-token-cn`）区分，服务端按名字取 token。
+        """
+        return [
+            {'name': 'storage.json',
+             'path': '~/AppData/Roaming/Trae CN/User/globalStorage/storage.json'},
+            {'name': 'storage.json',
+             'path': '~/AppData/Roaming/Trae/User/globalStorage/storage.json'},
+            {'name': 'trae-jwt-token-cn', 'path': '~/.trae-cn/trae-jwt-token'},
+            {'name': 'trae-jwt-token-intl', 'path': '~/.trae/trae-jwt-token'},
+        ]
+
     def delete_account(self, account_id: str) -> bool:
         self._credits.pop(str(account_id or ''), None)
         return store.delete_account(account_id)

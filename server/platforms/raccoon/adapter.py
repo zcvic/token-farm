@@ -393,6 +393,59 @@ class RaccoonAdapter(PlatformAdapter):
             'failed': failed,
         }
 
+    def import_local_bundle(self, files: object) -> dict:
+        """登录器「从本机导入」：解析客户端上传的明文 `auth.json`。
+
+        与 `import_from_desktop` 的区别只在**文件从哪来**：那条路径读的是
+        token-farm 所在机器，这里读的是用户电脑（经登录器上传）。格式是明文
+        JSON，客户端不需要理解任何字段。
+        """
+        from . import desktop  # noqa: PLC0415 —— desktop 只被这条路径使用
+
+        imported: list[dict] = []
+        failed: list[dict] = []
+        for account in desktop.read_bundle(files):
+            try:
+                imported.append(self.import_account(account))
+            except (PlatformError, ValueError) as exc:
+                failed.append({
+                    'uid': str(account.get('uid') or ''),
+                    'error': getattr(exc, 'message', str(exc)),
+                })
+        return {'platform': self.name, 'imported': imported, 'failed': failed}
+
+    @staticmethod
+    def local_import_spec() -> list[dict]:
+        """manifest 里「从本机读哪些文件」的清单（客户端读、服务端解）。
+
+        安装版与旧运行时（`.box-agent`）的配置目录不同，都列上；环境变量
+        `RACCOON_DESKTOP_CONFIG_DIR` / `BOX_AGENT_CONFIG_DIR` 是官方的目录
+        覆盖，设了它时归客户端读取时改用那个目录。设备身份文件随账号一起
+        上传，导入后请求头里的设备号才不会每次都像一台新设备。
+        """
+        from . import desktop  # noqa: PLC0415
+
+        auth = desktop.CONFIG_FILE
+        device = desktop.DEVICE_IDENTITY_FILE
+        return [
+            {'name': auth, 'path': '~/.office-raccoon/agent/config/auth.json'},
+            {'name': auth, 'path': '~/.office-raccoon/agent/auth.json'},
+            {'name': auth, 'path': '~/.office-raccoon/config/auth.json'},
+            {'name': auth, 'path': '~/.office-raccoon/auth.json'},
+            {'name': auth, 'path': '', 'env': 'RACCOON_DESKTOP_CONFIG_DIR'},
+            {'name': auth, 'path': '', 'env': 'BOX_AGENT_CONFIG_DIR'},
+            {'name': auth, 'path': '~/.box-agent/config/auth.json'},
+            {'name': auth, 'path': '~/.box-agent/auth.json'},
+            {'name': device,
+             'path': '~/AppData/Roaming/office-raccoon/desktop-device-identity.json'},
+            {'name': device,
+             'path': '~/AppData/Roaming/.office-raccoon/desktop-device-identity.json'},
+            {'name': device,
+             'path': '~/office-raccoon/desktop-device-identity.json'},
+            {'name': device,
+             'path': '~/.office-raccoon/desktop-device-identity.json'},
+        ]
+
     def delete_account(self, account_id: str) -> bool:
         uid = str(account_id or '')
         self._drop_token(uid)

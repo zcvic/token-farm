@@ -142,6 +142,23 @@ class WeightedSelectionTest(unittest.TestCase):
             source)
 
 
+class ImportSourceTest(unittest.TestCase):
+    """「从本机客户端导入」要如实标成 `desktop-app`（登录器上传依赖它）。"""
+
+    def test_import_row_keeps_desktop_source_and_rejects_forgery(self) -> None:
+        row = qoder_accounts.normalise_import_row({
+            'uid': 'u-src', 'accessToken': 'dt-x', 'realm': 'cn',
+            'source': 'desktop-app'})
+        self.assertEqual(row['source'], 'desktop-app')
+        forged = qoder_accounts.normalise_import_row({
+            'uid': 'u-src', 'accessToken': 'dt-x', 'realm': 'cn',
+            'source': 'oauth'})
+        self.assertEqual(forged['source'], 'import')
+        default = qoder_accounts.normalise_import_row({
+            'uid': 'u-src', 'accessToken': 'dt-x', 'realm': 'cn'})
+        self.assertEqual(default['source'], 'import')
+
+
 class WeightRouteTest(unittest.TestCase):
 
     def test_proxy_handler_keeps_the_weight_route(self) -> None:

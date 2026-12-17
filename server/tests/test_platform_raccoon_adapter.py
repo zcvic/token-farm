@@ -977,6 +977,47 @@ class RaccoonAdapterTest(unittest.TestCase):
         self.assertEqual(len(out['failed']), 1)
         self.assertIn('auth.json', out['sources'][0])
 
+    def test_import_local_bundle_reads_uploaded_auth_and_device(self) -> None:
+        """登录器只发文件名 + base64：解析与设备号合并都在服务端完成。"""
+        access = _jwt(user_id='u-upload')
+        files = [
+            {'name': 'auth.json', 'data': base64.b64encode(json.dumps({
+                # 上传的也是「凭据包在 auth 里」这种真实客户端形状
+                'auth': {'access_token': access,
+                         'refresh_token': _jwt(user_id='u-upload', jti='r'),
+                         'office_org_name': '上传组织'}}).encode()).decode()},
+            {'name': 'desktop-device-identity.json',
+             'data': base64.b64encode(json.dumps({
+                 'clientDeviceId': 'dev-upload'}).encode()).decode()},
+        ]
+        out = self.adapter.import_local_bundle(files)
+        self.assertEqual(out['platform'], 'raccoon')
+        self.assertEqual(len(out['imported']), 1)
+        raw = store.read_account(out['imported'][0]['uid'])
+        self.assertEqual(raw['token'], access)
+        self.assertEqual(raw['deviceId'], 'dev-upload')
+        self.assertEqual(raw['office_org_name'], '上传组织')
+        self.assertEqual(raw['source'], 'desktop')
+        # 用户电脑上的路径不回到服务端：这里的账号不该带 desktopPath
+        self.assertNotIn('desktopPath', raw)
+
+    def test_import_local_bundle_rejects_files_without_credentials(self) -> None:
+        files = [{'name': 'auth.json',
+                  'data': base64.b64encode(b'{"nickname": "x"}').decode()}]
+        with self.assertRaises(ValueError):
+            self.adapter.import_local_bundle(files)
+
+    def test_local_import_spec_covers_installed_and_legacy_dirs(self) -> None:
+        entries = RaccoonAdapter.local_import_spec()
+        paths = {item['path'] for item in entries if item['path']}
+        self.assertIn('~/.office-raccoon/agent/config/auth.json', paths)
+        self.assertIn('~/.box-agent/config/auth.json', paths)
+        envs = {item.get('env') for item in entries if item.get('env')}
+        self.assertIn('RACCOON_DESKTOP_CONFIG_DIR', envs)
+        self.assertIn('BOX_AGENT_CONFIG_DIR', envs)
+        names = {item['name'] for item in entries}
+        self.assertIn('desktop-device-identity.json', names)
+
     # ── token 轮换 ────────────────────────────────────────
     def test_refresh_rotates_and_persists_both_tokens(self) -> None:
         self._seed(token='', expiredAt='',

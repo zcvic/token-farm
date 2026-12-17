@@ -32,6 +32,8 @@ import logging
 import os
 from pathlib import Path
 
+from .. import bundle
+
 logger = logging.getLogger('workbuddy.platforms.raccoon.desktop')
 
 #: 客户端配置目录（相对用户主目录），按优先级排列。
@@ -154,9 +156,11 @@ def _read_json(path: Path) -> object:
 
 def _read_auth(path: Path) -> dict | None:
     data = _read_json(path)
-    if not isinstance(data, dict):
-        return None
-    # 有些版本把凭据包在 `auth` / `tokens` 里。
+    return _normalize_auth(data) if isinstance(data, dict) else None
+
+
+def _normalize_auth(data: dict) -> dict:
+    """有些版本把凭据包在 `auth` / `tokens` 里。"""
     for key in ('auth', 'tokens', 'credential', 'credentials'):
         nested = data.get(key)
         if isinstance(nested, dict):
@@ -172,6 +176,27 @@ def _pick(raw: dict, *keys: str) -> str:
     return ''
 
 
+def _account_from_auth(data: dict, device_id: str) -> dict | None:
+    """一份 `auth.json` → 导入用账号结构；没有凭据返回 None。"""
+    access = _pick(data, 'access_token', 'accessToken', 'token',
+                   'auth_token', 'authToken')
+    refresh = _pick(data, 'refresh_token', 'refreshToken', 'refresh')
+    if not access and not refresh:
+        return None
+    return {
+        'access_token': access,
+        'refresh_token': refresh,
+        'deviceId': device_id,
+        'orgCode': _pick(data, 'org_code', 'orgCode', 'X-Org-Code'),
+        'office_identity': _pick(data, 'office_identity', 'officeIdentity'),
+        'office_org_name': _pick(data, 'office_org_name', 'officeOrgName'),
+        'office_org_role': _pick(data, 'office_org_role', 'officeOrgRole'),
+        'nickname': _pick(data, 'nickname', 'name', 'display_name'),
+        'email': _pick(data, 'email'),
+        'source': 'desktop',
+    }
+
+
 def read_accounts() -> list[dict]:
     """读出本机已登录的小浣熊账号（含明文 token，仅供导入流程）。"""
     accounts: list[dict] = []
@@ -181,30 +206,70 @@ def read_accounts() -> list[dict]:
         data = _read_auth(entry['path'])
         if data is None:
             continue
-        access = _pick(data, 'access_token', 'accessToken', 'token',
-                       'auth_token', 'authToken')
-        refresh = _pick(data, 'refresh_token', 'refreshToken', 'refresh')
-        if not access and not refresh:
+        account = _account_from_auth(data, device_id)
+        if account is None:
             continue
-        stamp = access or refresh
+        stamp = account['access_token'] or account['refresh_token']
         if stamp in seen:
             continue
         seen.add(stamp)
-        accounts.append({
-            'access_token': access,
-            'refresh_token': refresh,
-            'deviceId': device_id,
-            'orgCode': _pick(data, 'org_code', 'orgCode', 'X-Org-Code'),
-            'office_identity': _pick(data, 'office_identity', 'officeIdentity'),
-            'office_org_name': _pick(data, 'office_org_name', 'officeOrgName'),
-            'office_org_role': _pick(data, 'office_org_role', 'officeOrgRole'),
-            'nickname': _pick(data, 'nickname', 'name', 'display_name'),
-            'email': _pick(data, 'email'),
-            'source': 'desktop',
-            'desktopPath': str(entry['path']),
-        })
+        account['desktopPath'] = str(entry['path'])
+        accounts.append(account)
+    return accounts
+
+
+def _device_id_from_blob(raw: bytes) -> str:
+    try:
+        data = json.loads(raw.decode('utf-8-sig'))
+    except (UnicodeDecodeError, ValueError):
+        return ''
+    if not isinstance(data, dict):
+        return ''
+    return str(data.get('clientDeviceId') or data.get('client_device_id')
+               or data.get('deviceId') or '').strip()[:64]
+
+
+def read_bundle(files: object) -> list[dict]:
+    """登录器上传的 `auth.json`（+ 设备身份）→ 导入用账号结构。
+
+    登录器装在**用户电脑**上，服务端读不到那些文件；它按 manifest 把
+    `~/.office-raccoon/.../auth.json` 与 `desktop-device-identity.json` 原样
+    读成 base64 发上来。格式是明文 JSON，这里只做字段提取。
+
+    不写 `desktopPath`：路径属于用户电脑，服务端不回写（小浣熊这边本来
+    也只读不写）。
+    """
+    blobs = bundle.read(files)
+    device_id = ''
+    for raw in blobs.get(DEVICE_IDENTITY_FILE, ()):
+        device_id = _device_id_from_blob(raw)
+        if device_id:
+            break
+
+    accounts: list[dict] = []
+    seen: set[str] = set()
+    for raw in blobs.get(CONFIG_FILE, ()):
+        try:
+            data = json.loads(raw.decode('utf-8-sig'))
+        except (UnicodeDecodeError, ValueError):
+            logger.warning('登录器上传的小浣熊 auth.json 不是合法 JSON')
+            continue
+        if not isinstance(data, dict):
+            continue
+        account = _account_from_auth(_normalize_auth(data), device_id)
+        if account is None:
+            continue
+        stamp = account['access_token'] or account['refresh_token']
+        if stamp in seen:
+            continue
+        seen.add(stamp)
+        accounts.append(account)
+
+    if not accounts:
+        raise ValueError('上传的本机凭据里没有可导入的小浣熊登录态')
     return accounts
 
 
 __all__ = ['client_root', 'client_roots', 'storage_paths',
-           'device_identity_paths', 'read_device_id', 'read_accounts']
+           'device_identity_paths', 'read_device_id', 'read_accounts',
+           'read_bundle']

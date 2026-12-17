@@ -5618,6 +5618,12 @@ def normalise_import_row(row, realm=None, group=None):
     exp = normalize_epoch(pick("expiresAt"))
     if not exp:
         exp = int(time.time()) + 3600
+    # 来源：导入文档默认是 `import`；「从本机客户端导入」由登录器上传，需要
+    # 如实标成 `desktop-app`（面板据此显示「桌面端」）。只放行这两个值，
+    # 防止第三方文档伪造 `oauth` 等其它来源。
+    source = str(pick("source") or "import").strip().lower()
+    if source not in ("import", "desktop-app"):
+        source = "import"
     return {
         "uid": uid,
         "nickname": str(pick("nickname") or ""),
@@ -5630,7 +5636,7 @@ def normalise_import_row(row, realm=None, group=None):
         "refreshToken": str(pick("refreshToken") or ""),
         "personalToken": str(pick("personalToken") or ""),
         "expiresAt": exp,
-        "source": "import",
+        "source": source,
         "enabled": True,
         "userType": str(pick("userType") or "") or DEFAULT_USER_TYPE,
         "organizationId": str(pick("organizationId") or ""),

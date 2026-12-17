@@ -30,6 +30,7 @@ import tempfile
 from pathlib import Path
 
 from ..base import PlatformError
+from .. import bundle
 from . import enterprise
 from . import icube
 
@@ -129,15 +130,19 @@ def _read_temp_token(path: Path) -> str:
 
 
 def _temp_token_account(entry: dict) -> dict | None:
-    """临时 token 文件 → 账号结构；没有 token 返回 None。
-
-    这种 token 没有 userId，用 token 摘要派生一个稳定的合成 uid，保证同一份
-    文件重复导入命中同一个账号文件（而不是每次新建）。
-    """
+    """临时 token 文件 → 账号结构；没有 token 返回 None。"""
     token = _read_temp_token(entry['path'])
     if not token:
         return None
-    realm = str(entry.get('realm') or 'cn')
+    return _temp_account_from_token(token, str(entry.get('realm') or 'cn'))
+
+
+def _temp_account_from_token(token: str, realm: str) -> dict:
+    """临时 token 文本 → 账号结构（登录器上传的那份也走这里）。
+
+    这种 token 没有 userId，用 token 摘要派生一个稳定的合成 uid，保证同一份
+    token 重复导入命中同一个账号文件（而不是每次新建）。
+    """
     return {
         'uid': 'tok-' + hashlib.sha256(token.encode('utf-8')).hexdigest()[:20],
         'realm': realm,
@@ -252,6 +257,161 @@ def read_accounts() -> list[dict]:
     return accounts
 
 
+def decode_bundle(files: object, *, realm: str | None = None) -> list[dict]:
+    """登录器上传的 storage.json / 临时 token → 账号结构（不写盘）。
+
+    登录器装在**用户电脑**上，服务端读不到那些文件；它按 manifest 把
+    `User/globalStorage/storage.json` 与 `~/.trae-cn|.trae/trae-jwt-token`
+    原样读成 base64 发上来。加密仍是 `icube`，解密只在这里做一次。
+
+    与 `read_accounts` 的差别：
+
+      · 不写 `desktopPath`——那是**用户电脑**上的路径，服务端回写不了，
+        刷新时也不该去动它；
+      · 文件里的设备私钥（`iCubeAuthInfo://icube-dc:*`）一并解出来挂到国际版
+        账号上，否则服务器部署没有本机客户端时，国际版刷新会因缺 DeviceProof
+        被上游判成设备不匹配（20405）。
+    """
+    blobs = bundle.read(files, limit=32)
+    wanted = str(realm or '').strip().lower() or None
+    accounts: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+
+    for raw in blobs.get('storage.json', ()):
+        try:
+            storage = json.loads(raw.decode('utf-8-sig'))
+        except (UnicodeDecodeError, ValueError):
+            logger.warning('登录器上传的 storage.json 不是合法 JSON')
+            continue
+        if not isinstance(storage, dict):
+            continue
+        ready: list[dict] = []
+        for key, value in storage.items():
+            if not isinstance(key, str) or not key.startswith('iCubeAuthInfo://') \
+                    or not key.endswith('icube.cloudide'):
+                continue
+            try:
+                body, _ = icube.decode(value)
+            except ValueError as exc:
+                logger.warning('解密登录器上传的 Trae 登录态失败：%s', exc)
+                continue
+            try:
+                account = _account_from_body(body, '')
+            except PlatformError:
+                continue
+            if not account['uid'] or not account['token']:
+                continue
+            if wanted and account['realm'] != wanted:
+                continue
+            dedupe = (account['realm'], account['uid'])
+            if dedupe in seen:
+                continue
+            seen.add(dedupe)
+            ready.append(account)
+        if not ready:
+            continue
+        devices = _devices_from_storage(storage, ready[0]['realm'])
+        for account in ready:
+            if account['realm'] == 'intl':
+                _attach_device(account, devices)
+            accounts.append(account)
+
+    # 兜底：桌面客户端没登录、但 CLI 留了 7 天临时 token。同一区域已经有
+    # 桌面登录态时跳过——临时 token 不能刷新，不能顶替可刷新账号。
+    realms = {account['realm'] for account in accounts}
+    for name, token_realm in (('trae-jwt-token-cn', 'cn'),
+                              ('trae-jwt-token-intl', 'intl')):
+        if wanted and token_realm != wanted:
+            continue
+        if token_realm in realms:
+            continue
+        for raw in blobs.get(name, ()):
+            token = _token_from_bytes(raw)
+            if not token:
+                continue
+            account = _temp_account_from_token(token, token_realm)
+            dedupe = (account['realm'], account['uid'])
+            if dedupe in seen:
+                continue
+            seen.add(dedupe)
+            realms.add(token_realm)
+            accounts.append(account)
+
+    if not accounts:
+        raise ValueError('上传的本机凭据里没有可导入的 Trae 登录态')
+    return accounts
+
+
+def _token_from_bytes(raw: bytes) -> str:
+    """临时 token 文件内容 → token 串（纯串或 JSON；与 `_read_temp_token` 同口径）。"""
+    text = raw.decode('utf-8-sig', errors='ignore').strip()
+    if not text:
+        return ''
+    if text.startswith('{'):
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            return ''
+        if isinstance(parsed, dict):
+            text = str(parsed.get('token') or parsed.get('accessToken')
+                       or parsed.get('Token') or '')
+    return str(text or '').strip()
+
+
+def _attach_device(account: dict, devices: list[dict]) -> bool:
+    """把设备私钥挂到国际版账号上；没有私钥返回 False（照常导入，仅不能续期）。"""
+    wanted = str(account.get('deviceId') or '')
+    chosen: dict | None = None
+    if wanted:
+        for device in devices:
+            if str(device.get('holderId') or '') == wanted:
+                chosen = device
+                break
+    if chosen is None and devices:
+        chosen = devices[0]
+    if chosen is None:
+        return False
+    account.update({
+        'deviceKeyPEM': chosen['privateKeyPEM'],
+        'devicePublicKeyPEM': chosen.get('publicKeyPEM', ''),
+        'deviceId': chosen.get('holderId', ''),
+        'machineId': chosen.get('machineId', ''),
+    })
+    return True
+
+
+def _devices_from_storage(storage: dict, realm_hint: str) -> list[dict]:
+    """从一个已解析的 `storage.json` 里取设备证明私钥（按 holder 去重）。"""
+    devices: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for key, value in storage.items():
+        if not isinstance(key, str) or not key.startswith(DEVICE_KEY_PREFIX):
+            continue
+        holder = key.split(':', 2)[-1].strip()
+        try:
+            body, _ = icube.decode(value)
+        except ValueError:
+            continue
+        pem = str((body or {}).get('privateKeyPEM') or '')
+        if not pem:
+            continue
+        dedupe = (realm_hint, holder)
+        if dedupe in seen:
+            continue
+        seen.add(dedupe)
+        devices.append({
+            'realm': realm_hint,
+            'holderId': holder,
+            # 客户端 DeviceInfo.MachineID 用的是 telemetry.machineId，
+            # 不是按 uid 派生的；与私钥放在一起返回，调用方不用再读盘。
+            'machineId': str(storage.get('telemetry.machineId') or ''),
+            'privateKeyPEM': pem,
+            'publicKeyPEM': str((body or {}).get('publicKeyPEM') or ''),
+            'source': '',
+        })
+    return devices
+
+
 def read_devices() -> list[dict]:
     """读出本机客户端的**设备证明私钥**（国际版刷新用）。
 
@@ -260,39 +420,15 @@ def read_devices() -> list[dict]:
     任何日志 / 接口响应都不得包含私钥（`public_account` 也不暴露该字段）。
     """
     devices: list[dict] = []
-    seen: set[tuple[str, str]] = set()
     for entry in storage_paths():
         path: Path = entry['path']
         try:
             storage = _read_storage(path)
         except (OSError, ValueError):
             continue
-        for key, value in storage.items():
-            if not isinstance(key, str) or not key.startswith(DEVICE_KEY_PREFIX):
-                continue
-            holder = key.split(':', 2)[-1].strip()
-            try:
-                body, _ = icube.decode(value)
-            except ValueError:
-                logger.warning('解密 Trae 设备私钥失败（%s）', path)
-                continue
-            pem = str((body or {}).get('privateKeyPEM') or '')
-            if not pem:
-                continue
-            dedupe = (entry['realm'], holder)
-            if dedupe in seen:
-                continue
-            seen.add(dedupe)
-            devices.append({
-                'realm': entry['realm'],
-                'holderId': holder,
-                # 客户端 DeviceInfo.MachineID 用的是 telemetry.machineId，
-                # 不是按 uid 派生的；与私钥放在一起返回，调用方不用再读盘。
-                'machineId': str(storage.get('telemetry.machineId') or ''),
-                'privateKeyPEM': pem,
-                'publicKeyPEM': str((body or {}).get('publicKeyPEM') or ''),
-                'source': str(path),
-            })
+        for device in _devices_from_storage(storage, entry['realm']):
+            device['source'] = str(path)
+            devices.append(device)
     return devices
 
 

@@ -29,6 +29,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+from .. import bundle
 from ..qoder._vendor.qoder_sign import aes_gcm_decrypt
 from . import constants as C
 
@@ -186,22 +187,7 @@ def decode_bundle(files: object) -> str:
     """
     if not isinstance(files, (list, tuple)) or not files:
         raise ValueError('缺少本机凭据文件')
-    if len(files) > 24:
-        raise ValueError('本机凭据文件过多')
-    blobs: dict[str, list[bytes]] = {}
-    total = 0
-    for item in files:
-        if not isinstance(item, dict):
-            continue
-        raw_name = str(item.get('name') or '').strip().replace('\\', '/')
-        name = raw_name.rsplit('/', 1)[-1]
-        if not name:
-            continue
-        data = _b64(item.get('data'), name)
-        total += len(data)
-        if total > 256 * 1024:
-            raise ValueError('本机凭据文件过大')
-        blobs.setdefault(name, []).append(data)
+    blobs = bundle.read(files, limit=24, max_total=256 * 1024)
 
     wrappers = [_json_blob(raw, C.CLI_KEY_FILE)
                 for raw in blobs.get(C.CLI_KEY_FILE, ())]

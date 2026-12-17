@@ -652,6 +652,48 @@ class LoomyAdapter(PlatformAdapter):
             'failed': failed,
         }
 
+    def import_local_bundle(self, files: object) -> dict:
+        """登录器「从本机导入」：解析客户端上传的 `auth-session.json`。
+
+        与 `import_from_desktop` 的区别只在**文件从哪来**：那条路径读的是
+        token-farm 所在机器，这里读的是用户电脑（经登录器上传）。会话是明文
+        JSON，客户端不需要理解字段。
+        """
+        from . import desktop  # noqa: PLC0415 —— desktop 只被这条路径使用
+
+        imported: list[dict] = []
+        failed: list[dict] = []
+        for account in desktop.read_bundle(files):
+            try:
+                imported.append(self.import_account(account))
+            except (PlatformError, ValueError) as exc:
+                failed.append({
+                    'uid': str(account.get('phone') or account.get('userid') or ''),
+                    'error': getattr(exc, 'message', str(exc)),
+                })
+        return {'platform': self.name, 'imported': imported, 'failed': failed}
+
+    @staticmethod
+    def local_import_spec() -> list[dict]:
+        """manifest 里「从本机读哪些文件」的清单（客户端读、服务端解）。
+
+        Loomy 把会话写在公共目录的 `<hash>` 子目录里，哈希随用户/安装而变，
+        所以路径带通配符：客户端展开 `*` 后把每一份都读上来。装了多个用户 /
+        多份客户端时会一次导入多个账号，这是有意的。
+
+        `LOOMY_CLIENT_ROOT` 是官方的目录覆盖（便携版 / 自定义数据目录），
+        同样用通配符取下一层。
+        """
+        from . import desktop  # noqa: PLC0415
+
+        name = desktop.SESSION_FILE
+        return [
+            {'name': name,
+             'path': 'C:/Users/Public/Loomy/*/userData/auth-session.json'},
+            {'name': name, 'path': '', 'env': 'LOOMY_CLIENT_ROOT',
+             'subdir': '*/userData'},
+        ]
+
     def delete_account(self, account_id: str) -> bool:
         self._credits.pop(str(account_id or ''), None)
         return store.delete_account(account_id)

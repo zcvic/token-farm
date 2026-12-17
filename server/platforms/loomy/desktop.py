@@ -27,6 +27,7 @@ import os
 import sys
 from pathlib import Path
 
+from .. import bundle
 from . import constants as C
 
 logger = logging.getLogger('workbuddy.platforms.loomy.desktop')
@@ -81,6 +82,37 @@ def _read_session(path: Path) -> dict | None:
     return data
 
 
+def _account_from_session(data: dict) -> dict | None:
+    """一份 `auth-session.json` → 导入用账号结构；没有 session 返回 None。"""
+    session = str(data.get('session') or '').strip()
+    if not session:
+        return None
+    phone = str(data.get('phone') or '').strip()
+    userid = str(data.get('userid') or '').strip()
+    # 客户端存的是毫秒；没有时间戳（0）时交给适配器按导入时刻算。
+    created_ms = 0
+    try:
+        created_ms = int(data.get('updatedAt') or 0)
+    except (TypeError, ValueError):
+        created_ms = 0
+    obtained_at = created_ms // 1000 if created_ms > 0 else 0
+    # 客户端文件里没有昵称；用手机号尾号占位，避免导入时再为每个账号打
+    # 一次 baseInfo（那样一个连不上的账号服务会让「一键导入」长时间转圈）。
+    nickname = str(data.get('nickname') or '').strip()
+    if not nickname:
+        nickname = f'Loomy {phone[-4:]}' if phone else 'Loomy 桌面端'
+    return {
+        'phone': phone,
+        'userid': userid,
+        'session': session,
+        'nickname': nickname,
+        'source': 'desktop',
+        'obtainedAt': obtained_at,
+        'expireAt': (obtained_at + C.SESSION_EXPIRE_SECONDS)
+        if obtained_at else 0,
+    }
+
+
 def read_accounts() -> list[dict]:
     """读出本机所有已登录的 Loomy 会话（含明文 session，仅供导入流程）。"""
     accounts: list[dict] = []
@@ -89,33 +121,38 @@ def read_accounts() -> list[dict]:
         data = _read_session(entry['path'])
         if data is None:
             continue
-        session = str(data.get('session') or '').strip()
-        if not session or session in seen:
+        account = _account_from_session(data)
+        if account is None or account['session'] in seen:
             continue
-        seen.add(session)
-        phone = str(data.get('phone') or '').strip()
-        userid = str(data.get('userid') or '').strip()
-        # 客户端存的是毫秒；没有时间戳（0）时交给适配器按导入时刻算。
-        created_ms = 0
+        seen.add(account['session'])
+        account['desktopPath'] = str(entry['path'])
+        accounts.append(account)
+    return accounts
+
+
+def read_bundle(files: object) -> list[dict]:
+    """登录器上传的 `auth-session.json` → 导入用账号结构。
+
+    登录器装在**用户电脑**上，服务端读不到公共目录；manifest 用通配符列出
+    `Loomy/*/userData/auth-session.json`，客户端把找到的每一份都发上来。
+    一台机器上可能有多份（多用户 / 多个安装），全部导入。
+    """
+    blobs = bundle.read(files)
+    accounts: list[dict] = []
+    seen: set[str] = set()
+    for raw in blobs.get(SESSION_FILE, ()):
         try:
-            created_ms = int(data.get('updatedAt') or 0)
-        except (TypeError, ValueError):
-            created_ms = 0
-        obtained_at = created_ms // 1000 if created_ms > 0 else 0
-        # 客户端文件里没有昵称；用手机号尾号占位，避免导入时再为每个账号打
-        # 一次 baseInfo（那样一个连不上的账号服务会让「一键导入」长时间转圈）。
-        nickname = str(data.get('nickname') or '').strip()
-        if not nickname:
-            nickname = f'Loomy {phone[-4:]}' if phone else 'Loomy 桌面端'
-        accounts.append({
-            'phone': phone,
-            'userid': userid,
-            'session': session,
-            'nickname': nickname,
-            'source': 'desktop',
-            'desktopPath': str(entry['path']),
-            'obtainedAt': obtained_at,
-            'expireAt': (obtained_at + C.SESSION_EXPIRE_SECONDS)
-            if obtained_at else 0,
-        })
+            data = json.loads(raw.decode('utf-8-sig'))
+        except (UnicodeDecodeError, ValueError):
+            logger.warning('登录器上传的 Loomy auth-session.json 不是合法 JSON')
+            continue
+        if not isinstance(data, dict):
+            continue
+        account = _account_from_session(data)
+        if account is None or account['session'] in seen:
+            continue
+        seen.add(account['session'])
+        accounts.append(account)
+    if not accounts:
+        raise ValueError('上传的本机凭据里没有可导入的 Loomy 会话')
     return accounts

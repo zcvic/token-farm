@@ -176,10 +176,12 @@ POST 到用户电脑上，不必经面板中继改写华为页面——这条链
 
 ### `local_import`：从用户电脑读文件
 
-有些凭据**只存在于用户电脑上**，而且不是可粘贴的明文：DevEco 官方 CLI
+有些凭据**只存在于用户电脑上**，而且不一定是可粘贴的明文：DevEco 官方 CLI
 （`devecocli auth login`）把 jwtToken 存成 AES-256-GCM 信封
-（`token.enc` + `token.dek` + `keys/kek-vN.bin`）。manifest 的
-`local_import` 给出清单，客户端只负责按路径读成 base64：
+（`token.enc` + `token.dek` + `keys/kek-vN.bin`）；Trae 的 `storage.json` 是
+iCube 信封；DuMate 的 Cookie 是 AES-256-GCM（配 `.cookie-key`）；Raccoon /
+Loomy 的 `auth.json` / `auth-session.json` 与 Qoder CLI 的账号文件各有自己的
+形状。manifest 的 `local_import` 给出清单，客户端只负责按路径读成 base64：
 
 ```jsonc
 "local_import": {
@@ -191,19 +193,32 @@ POST 到用户电脑上，不必经面板中继改写华为页面——这条链
      "env": "DEVECO_CLI_DATA_DIR"},
     {"name": "kek-v1.bin", "path": "~/.local/share/deveco-cli/keys/kek-v1.bin"},
     {"name": "kek-v1.bin", "path": "", "env": "DEVECO_CODE_AUTH_DIR",
-     "subdir": "keys"}
+     "subdir": "keys"},
+    {"name": "auth-session.json",
+     "path": "C:/Users/Public/Loomy/*/userData/auth-session.json"}
   ]
 }
 ```
 
-三条设计约束：
+契约与客户端行为：
 
 1. **客户端不理解加密。** 它只读文件、转 base64；解密、字段提取、换发
    accessToken 全在适配器里。信封换版本只发服务端，不必重发 exe。
 2. **同一个 `name` 可以有多份候选**（CLI 与 IDE 插件各存一份，`kek-v1..v3`
-   里只有一份是真的）。客户端把找到的都发上来，服务端按 `kekId` 挨个试。
+   里只有一份是真的；双区 / 多用户也可能各有一份）。客户端把找到的都发
+   上来，服务端按名字分组、挨个试。`name` 是**服务端约定的键**，不一定
+   等于磁盘上的文件名——区域可以编进名字（如 `trae-jwt-token-cn`、
+   `cn.user`），客户端只原样回传 `name`。
 3. **`env` 是路径覆盖**：用户机器上设了那个环境变量时改读
-   `<env 值>[/<subdir>]/<name>`。`~` 由客户端展开成用户主目录。
+   `<env 值>[/<subdir>]/<name>`。`~` 由客户端展开成用户主目录，`%VAR%` 按
+   本机环境变量展开。
+4. **路径可以带通配符 `*` / `?`**：Loomy 的公共目录里有一段随用户 / 安装
+   变化的 `<hash>`，Qoder 的 `user*` 要覆盖多个 profile 与 VPC 实例目录。
+   客户端逐段展开通配符，把匹配到的每一份都读上来；单次最多 48 个文件、
+   单文件 512 KB（超过上限的文件跳过，不让通配符误扫大文件拖垮上传）。
+5. **一次可能导入多个账号**（Trae 双区、Loomy 多用户、DuMate 历史 profile、
+   同一机器多处安装）。服务端把全部有效凭据入库，路由返回第一个脱敏账号
+   与计数字段。
 
 请求体只有文件名与内容，**不带路径**——路径是用户电脑上的私事，服务端既
 读不到也不该信：
@@ -212,8 +227,16 @@ POST 到用户电脑上，不必经面板中继改写华为页面——这条链
 POST /api/login-client/accounts/import-local
 {"platform": "deveco",
  "files": [{"name": "token.enc", "data": "<base64>"}, …]}
-→ {"platform": "deveco", "imported": {…脱敏后的账号…}}
+→ {"platform": "deveco",
+   "imported": {…第一个脱敏账号…},
+   "imported_count": 1,
+   "failed_count": 0}
 ```
+
+`imported` 永远是一个脱敏账号（客户端只拿它显示名字），`imported_count` /
+`failed_count` 告诉客户端这次一共导入了几个。单个候选解析失败只计入
+`failed_count`（例如同一机器上的企业版账号），不影响其它账号导入；一个
+都没导进来时回 400 与第一条失败原因。
 
 `web_paste` 与 `client_loopback` 的区别只在收尾：前者等不到回调，用户的凭据在
 浏览器 Cookie 里；后者是浏览器会跳到 `127.0.0.1` 的某个端口。两者都要求
@@ -317,9 +340,11 @@ client\dist\TokenFarmLogin.exe.sha256
    Cookie 或账号 JSON；同时认两种凭据的（白鹿、墨宝、AStudio、Meoo、DevEco）会
    分项填写——API Key 和网页 Cookie 各一个框，填错地方服务端只会回一句看不懂的
    提示。
-6. 装了官方 CLI 的平台（DevEco）还有第三条路：点「从本机导入」，登录器按
-   manifest 的 `local_import` 读本机加密登录态，服务端解密后直接入库——不用
-   手抄 token，也不用再登录一次网页。
+6. 装了官方客户端 / CLI 的平台（DevEco、Trae、Raccoon、Loomy、DuMate、Qoder）
+   还有第三条路：点「从本机导入」，登录器按 manifest 的 `local_import` 读本机
+   已保存的登录态，服务端解密后直接入库——不用手抄 token，也不用再登录一次
+   网页。Qoder 这里只取 CLI 的登录态；桌面 App 的凭据由系统密钥保护，换一台
+   机器解不开，仍请走设备码登录。
 
 设备令牌保存在 `%APPDATA%\token-farm-login\device.json`（**只存令牌，不存密码**）。
 换机器或吊销后重新配对即可。
@@ -357,8 +382,8 @@ client\dist\TokenFarmLogin.exe.sha256
 | 登录器提示端口占用 | 关掉占用该端口的程序，或重开登录换端口 |
 | `401 缺少登录器令牌` | 客户端没配对或 `device.json` 被删；重新配对 |
 | 设备码平台一直「等待授权」 | 设备码没在页面上输入；重开一次登录，码会自动复制到剪贴板 |
-| 「从本机导入」说没找到文件 | 本机没登录过官方客户端 / CLI；先 `devecocli auth login`，或改用「导入凭据」手贴 token |
-| 「从本机导入」说解不开 | 凭据文件被换过（换机 / 重装 CLI）；重新在本机登录一次 |
+| 「从本机导入」说没找到文件 | 本机没登录过对应平台的官方客户端 / CLI；先在本机登录一次，或改用「导入凭据」手贴 token |
+| 「从本机导入」说解不开 / 没有可导入的登录态 | 凭据文件被换过（换机 / 重装客户端）；重新在本机登录一次 |
 | 「从浏览器登录」说没找到 Chrome / Edge / Brave | 本机没有这三者之一；安装其一，或改用「粘贴 Cookie」 |
 | 「从浏览器登录」打开了窗口但一直「等待登录」 | 确认是在**那个独立窗口**里登录，不是自己常用的浏览器；临时配置里没有已登录的会话 |
 | 「从浏览器登录」报「调试端口没有就绪」 | 端口被瞬时占用或安全软件拦截；重新点一次「从浏览器登录」 |

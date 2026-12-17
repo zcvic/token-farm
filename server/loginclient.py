@@ -466,15 +466,16 @@ def _realms(adapter: Any) -> list[dict[str, str]]:
 
 
 def _local_import(adapter: Any) -> dict[str, Any] | None:
-    """「从用户本机读文件导入」的清单（当前只有 DevEco）。
+    """「从用户本机读文件导入」的清单（DevEco / Trae / Raccoon / Loomy / DuMate / Qoder）。
 
     客户端装在**用户自己的电脑**上，服务端读不到那些文件；manifest 把路径
-    写出来，客户端只负责把文件原样读成 base64 发上来。加密信封由服务端解
-    （`adapter.import_local_bundle`）——客户端不理解 AES-GCM，信封换版本时
-    只发服务端。
+    写出来，客户端只负责把文件原样读成 base64 发上来。加密信封与字段提取
+    全部由服务端解（`adapter.import_local_bundle`）——客户端不理解 AES-GCM /
+    iCube，信封换版本时只发服务端。
 
-    路径用 `~` 开头的模板：客户端展开成用户主目录即可，不需要知道
-    `%APPDATA%` / `$HOME` 之外的东西。平台没实现这个钩子就是 `null`。
+    路径用 `~` 开头的模板：客户端展开成用户主目录即可；`%VAR%` 与通配符
+    `*` / `?` 由客户端展开（只允许用户机器自己的目录）。平台没实现这个钩子
+    就是 `null`。
     """
     spec = getattr(adapter, 'local_import_spec', None)
     if not callable(spec):

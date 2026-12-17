@@ -328,6 +328,24 @@ async def import_account(body: dict = Body(...),
     return {'platform': name, 'imported': imported}
 
 
+def _local_accounts(result: object) -> tuple[list[dict], list[dict]]:
+    """`import_local_bundle` 的两种返回形状 → `(账号列表, 失败列表)`。
+
+    单账号（DevEco）直接返回脱敏账号；多账号（一台机器上可能同时登录了
+    双区 / 多个用户 / 多个 profile）返回 `{imported: [...], failed: [...]}`，
+    与 `import_from_desktop` 同形。列表形式也接受，省得每个适配器再包一层。
+    """
+    if isinstance(result, list):
+        return [item for item in result if isinstance(item, dict)], []
+    if not isinstance(result, dict):
+        return [], []
+    if isinstance(result.get('imported'), list):
+        return ([item for item in result['imported'] if isinstance(item, dict)],
+                [item for item in (result.get('failed') or ())
+                 if isinstance(item, dict)])
+    return [result], []
+
+
 @router.post('/accounts/import-local')
 async def import_local(body: dict = Body(...),
                        device: dict = Depends(require_client)) -> dict:
@@ -337,6 +355,10 @@ async def import_local(body: dict = Body(...),
     base64 内容」，解密与字段提取都在适配器里（`import_local_bundle`）。
     客户端因此不需要理解任何加密格式——manifest 的 `local_import` 只告诉它
     「读哪几个文件」。
+
+    响应里的 `imported` 永远是**一个**脱敏账号（客户端只显示它的名字），
+    `imported_count` / `failed_count` 给出这次一共导入了几个——Trae 双区、
+    Loomy 多个用户、DuMate 历史 profile 都可能在一次上传里带出多个账号。
     """
     payload = _body(body)
     name = str(payload.get('platform') or '').strip()
@@ -347,11 +369,19 @@ async def import_local(body: dict = Body(...),
                             detail=f'{adapter.label} 不支持从本机文件导入')
     files = payload.get('files')
     try:
-        imported = await asyncio.to_thread(importer, files)
+        result = await asyncio.to_thread(importer, files)
     except PlatformError as exc:
         raise _fail(exc) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    imported, failed = _local_accounts(result)
+    if not imported:
+        detail = '没有找到可导入的账号'
+        if failed:
+            detail = str(failed[0].get('error') or detail)
+        raise HTTPException(status_code=400, detail=detail)
     security.audit(device, 'login_client_import_local', name,
-                   str(imported.get('uid') or '') if isinstance(imported, dict) else '')
-    return {'platform': name, 'imported': imported}
+                   str(imported[0].get('uid') or ''))
+    return {'platform': name, 'imported': imported[0],
+            'imported_count': len(imported),
+            'failed_count': len(failed)}

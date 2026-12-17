@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import tempfile
@@ -16,7 +17,8 @@ from unittest import mock
 
 from server import config
 from server.platforms.base import ChatContext, PlatformAdapter, PlatformError
-from server.platforms.qoder import embedded, mapping
+from server.platforms.qoder import desktop_bundle, embedded, mapping
+from server.platforms.qoder._vendor.qoder_sign import aes_cbc_encrypt
 from server.platforms.qoder.adapter import QoderAdapter, _split_realm_hint
 from server.platforms.qoder.client import QoderClient
 from server.platforms.registry import get as get_platform
@@ -860,6 +862,70 @@ class EmbeddedGatewayTests(unittest.TestCase):
         fresh = client.refresh_credits('u-cred')
         self.assertEqual(fresh['uid'], 'u-cred')
         self.assertEqual(fresh['credits']['remain'], 222)
+
+
+class DesktopBundleTest(unittest.TestCase):
+    """登录器上传的 Qoder CLI 文件 → 网关导入行（闭环、纯离线）。"""
+
+    MACHINE = 'machine-id-0123456789'
+
+    @staticmethod
+    def _file(name: str, raw: bytes) -> dict:
+        return {'name': name, 'data': base64.b64encode(raw).decode('ascii')}
+
+    def _user_files(self, data: dict, machine: str = '') -> list[dict]:
+        key = (machine or self.MACHINE)[:16].encode('utf-8')
+        sealed = aes_cbc_encrypt(json.dumps(data).encode('utf-8'), key, key)
+        return [self._file('cn.user', base64.b64encode(sealed)),
+                self._file('cn.machine_id',
+                           (machine or self.MACHINE).encode('utf-8'))]
+
+    def test_rows_decrypt_cli_files_and_keep_realm(self) -> None:
+        files = self._user_files({
+            'uid': 'u-cli', 'name': 'CLI 用户',
+            'access_token': 'dt-a', 'refresh_token': 'drt-a',
+            'expire_time': 1900000000,
+        })
+        files.append(self._file('intl.user', json.dumps({
+            'uid': 'u-intl', 'access_token': 'dt-b'}).encode('utf-8')))
+        rows = desktop_bundle.rows(files)
+        by_realm = {row['realm']: row for row in rows}
+        self.assertEqual(by_realm['cn']['uid'], 'u-cli')
+        self.assertEqual(by_realm['cn']['accessToken'], 'dt-a')
+        self.assertEqual(by_realm['cn']['domain'], 'qoder.com.cn')
+        self.assertEqual(by_realm['intl']['domain'], 'qoder.com')
+        self.assertEqual(by_realm['intl']['source'], 'desktop-app')
+
+    def test_rows_try_every_uploaded_machine_id(self) -> None:
+        files = self._user_files({'uid': 'u-cli', 'access_token': 'dt-a'})
+        files.insert(1, self._file('cn.machine_id', b'x' * 16))
+        rows = desktop_bundle.rows(files)
+        self.assertEqual(rows[0]['uid'], 'u-cli')
+
+    def test_rows_reject_files_without_a_token(self) -> None:
+        files = self._user_files({'uid': 'u-empty'})
+        with self.assertRaises(ValueError):
+            desktop_bundle.rows(files)
+
+    def test_adapter_imports_uploaded_cli_files(self) -> None:
+        fake = _FakeClient()
+        adapter = QoderAdapter(client=fake)
+        out = adapter.import_local_bundle(
+            self._user_files({'uid': 'u-cli', 'access_token': 'dt-a'}))
+        self.assertEqual(len(out['imported']), 1)
+        call = next(c for c in fake.calls if c[0] == 'import_account')
+        self.assertEqual(call[1]['uid'], 'u-cli')
+        self.assertEqual(call[1]['source'], 'desktop-app')
+
+    def test_local_import_spec_names_the_realm_and_skips_app(self) -> None:
+        entries = QoderAdapter.local_import_spec()
+        names = {item['name'] for item in entries}
+        self.assertIn('cn.user', names)
+        self.assertIn('intl.user', names)
+        self.assertIn('cn.machine_id', names)
+        # 桌面 App 的 auth.v1.dat 由 DPAPI 保护，远程服务端解不开，不能列。
+        self.assertNotIn('auth.v1.dat', names)
+        self.assertTrue(any('user*' in item['path'] for item in entries), entries)
 
 
 if __name__ == '__main__':

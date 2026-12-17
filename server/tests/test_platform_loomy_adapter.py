@@ -220,6 +220,40 @@ class LoomyDesktopTest(unittest.TestCase):
         path.write_text('{oops', encoding='utf-8')
         self.assertEqual(desktop.read_accounts(), [])
 
+    def test_read_bundle_imports_every_uploaded_session(self) -> None:
+        """一台机器上可能有多份客户端：客户端把每一份都发上来，全部导入。"""
+        def file(payload: object) -> dict:
+            return {'name': desktop.SESSION_FILE,
+                    'data': base64.b64encode(
+                        json.dumps(payload).encode('utf-8')).decode('ascii')}
+
+        files = [
+            file({'session': 's1', 'userid': '11', 'phone': '13800000000',
+                  'updatedAt': 1763000000000}),
+            file({'session': 's2', 'userid': '22'}),
+            file({'session': 's1', 'userid': 'dup'}),
+            file({'session': '   '}),
+        ]
+        accounts = desktop.read_bundle(files)
+        self.assertEqual([a['session'] for a in accounts], ['s1', 's2'])
+        self.assertEqual(accounts[0]['nickname'], 'Loomy 0000')
+        self.assertEqual(accounts[0]['obtainedAt'], 1763000000)
+        # 路径属于用户电脑：不回到服务端
+        self.assertNotIn('desktopPath', accounts[0])
+
+    def test_read_bundle_rejects_files_without_a_session(self) -> None:
+        files = [{'name': desktop.SESSION_FILE,
+                  'data': base64.b64encode(b'{"userid": "11"}').decode()}]
+        with self.assertRaises(ValueError):
+            desktop.read_bundle(files)
+
+    def test_local_import_spec_uses_a_glob_for_the_hash_dir(self) -> None:
+        entries = LoomyAdapter.local_import_spec()
+        paths = [item['path'] for item in entries if item['path']]
+        self.assertTrue(any('*/userData' in path for path in paths), paths)
+        self.assertTrue(any(item.get('env') == 'LOOMY_CLIENT_ROOT'
+                            for item in entries), entries)
+
 
 class _FakeStreamResponse:
     def __init__(self, chunks: list[bytes]) -> None:

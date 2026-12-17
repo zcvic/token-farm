@@ -526,6 +526,54 @@ class DumateAdapter(PlatformAdapter):
             'failed': failed,
         }
 
+    def import_local_bundle(self, files: object) -> dict:
+        """登录器「从本机导入」：解密客户端上传的 DuMate Cookie。
+
+        与 `import_from_desktop` 的区别只在**文件从哪来**：那条路径读的是
+        token-farm 所在机器，这里读的是用户电脑（经登录器上传）。AES-256-GCM
+        信封与 `.cookie-key` 都在 `desktop` 里处理，客户端不理解加密。
+        """
+        from . import desktop  # noqa: PLC0415 —— desktop 只被这条路径使用
+
+        imported: list[dict] = []
+        failed: list[dict] = []
+        for account in desktop.read_bundle(files):
+            account['source'] = 'desktop'
+            try:
+                imported.append(self.import_account(account))
+            except (PlatformError, ValueError) as exc:
+                failed.append({
+                    'uid': str(account.get('uid') or ''),
+                    'error': getattr(exc, 'message', str(exc)),
+                })
+        return {'platform': self.name, 'imported': imported, 'failed': failed}
+
+    @staticmethod
+    def local_import_spec() -> list[dict]:
+        """manifest 里「从本机读哪些文件」的清单（客户端读、服务端解）。
+
+        凭据都在 `%APPDATA%\\qianfan-desktop-app`：`auth.json`（Cookie 信封）、
+        `.cookie-key`（32 字节对称密钥）与 `qianfan_desk_xdg/.../device_id.json`。
+        `DUMATE_USER_DATA_DIR` 是官方的用户目录覆盖，设了它时只读覆盖目录。
+        """
+        from . import desktop  # noqa: PLC0415
+
+        base = '~/AppData/Roaming/qianfan-desktop-app'
+        return [
+            {'name': desktop.AUTH_FILE, 'path': f'{base}/{desktop.AUTH_FILE}',
+             'env': 'DUMATE_USER_DATA_DIR'},
+            {'name': desktop.KEY_FILE, 'path': f'{base}/{desktop.KEY_FILE}',
+             'env': 'DUMATE_USER_DATA_DIR'},
+            {'name': desktop.DEVICE_FILE,
+             'path': f'{base}/qianfan_desk_xdg/data/sts/device_id.json',
+             'env': 'DUMATE_USER_DATA_DIR',
+             'subdir': 'qianfan_desk_xdg/data/sts'},
+            {'name': desktop.DEVICE_FILE,
+             'path': f'{base}/qianfan_desk_xdg/global/data/sts/device_id.json',
+             'env': 'DUMATE_USER_DATA_DIR',
+             'subdir': 'qianfan_desk_xdg/global/data/sts'},
+        ]
+
     def delete_account(self, account_id: str) -> bool:
         self._credits.pop(str(account_id or ''), None)
         self._drop_token(str(account_id or ''))

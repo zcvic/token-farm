@@ -551,6 +551,63 @@ class DumateDesktopTest(unittest.TestCase):
         self.assertEqual(saved['deviceId'], '1|windows.test')
         self.assertEqual(out['failed'], [])
 
+    def _file(self, name: str, raw: bytes) -> dict:
+        return {'name': name, 'data': base64.b64encode(raw).decode('ascii')}
+
+    def _upload_files(self, blob: str, keys: list[bytes]) -> list[dict]:
+        auth = json.dumps({
+            'activeProfileId': 'p1',
+            'cookies': blob,
+            'accountProfiles': [{
+                'profileId': 'p1', 'displayName': '上传号',
+                'bceAccountId': 'acct-up', 'encryptedCookies': blob,
+            }],
+        }, ensure_ascii=False).encode('utf-8')
+        files = [self._file('auth.json', auth)]
+        files.extend(self._file('.cookie-key', key) for key in keys)
+        files.append(self._file('device_id.json',
+                                json.dumps({'device_id': '1|upload'}).encode()))
+        return files
+
+    def test_read_bundle_decrypts_uploaded_files(self) -> None:
+        """客户端只发 auth.json / .cookie-key / device_id.json 的 base64。"""
+        blob = self._blob([
+            {'name': 'BDUSS', 'value': 'uploaded', 'domain': '.baidu.com'},
+        ])
+        accounts = desktop.read_bundle(self._upload_files(blob, [self.key]))
+        self.assertEqual(len(accounts), 1)
+        self.assertEqual(accounts[0]['cookie'], 'BDUSS=uploaded')
+        self.assertEqual(accounts[0]['nickname'], '上传号')
+        self.assertEqual(accounts[0]['deviceId'], '1|upload')
+        # 路径属于用户电脑：不回到服务端，也不参与回写
+        self.assertNotIn('desktopPath', accounts[0])
+
+    def test_read_bundle_tries_every_uploaded_key(self) -> None:
+        blob = self._blob([
+            {'name': 'BDUSS', 'value': 'second-key', 'domain': '.baidu.com'},
+        ])
+        wrong = bytes([9]) * 32
+        accounts = desktop.read_bundle(self._upload_files(blob, [wrong, self.key]))
+        self.assertEqual(len(accounts), 1)
+        self.assertEqual(accounts[0]['cookie'], 'BDUSS=second-key')
+
+    def test_read_bundle_requires_the_cookie_key(self) -> None:
+        blob = self._blob([
+            {'name': 'BDUSS', 'value': 'x', 'domain': '.baidu.com'}])
+        files = [item for item in self._upload_files(blob, [self.key])
+                 if item['name'] != '.cookie-key']
+        with self.assertRaises(ValueError):
+            desktop.read_bundle(files)
+
+    def test_local_import_spec_points_at_client_data_dir(self) -> None:
+        entries = DumateAdapter.local_import_spec()
+        names = {item['name'] for item in entries}
+        self.assertEqual(names, {'auth.json', '.cookie-key', 'device_id.json'})
+        for item in entries:
+            self.assertEqual(item.get('env'), 'DUMATE_USER_DATA_DIR', item)
+            self.assertTrue(item['path'].startswith('~/')
+                            or item.get('subdir'), item)
+
 
 class DumateAdapterTest(unittest.TestCase):
     def setUp(self) -> None:

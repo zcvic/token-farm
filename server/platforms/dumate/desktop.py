@@ -33,6 +33,7 @@ import os
 import re
 from pathlib import Path
 
+from .. import bundle
 from . import constants as C, store
 
 logger = logging.getLogger('workbuddy.platforms.dumate.desktop')
@@ -366,19 +367,10 @@ def _pick(raw: dict, *keys: str) -> str:
     return ''
 
 
-def read_accounts() -> list[dict]:
-    """读出本机已登录的 DuMate 账号（含明文 Cookie，仅供导入流程）。"""
-    base = user_data_dir()
-    auth = _read_json(base / AUTH_FILE)
-    if not isinstance(auth, dict):
-        return []
-    key = _read_key(base / KEY_FILE)
-    if key is None:
-        return []
-
+def _accounts_from_auth(auth: dict, key: bytes, device: str) -> list[dict]:
+    """一份 `auth.json` × 一份 Cookie 密钥 → 导入用账号结构（可多份历史账号）。"""
     profiles = _profiles(auth)
     active = _active_profile(auth)
-    device = read_device_id()
 
     # 顶层 `cookies` 是当前账号；历史 profile 各有一份 `encryptedCookies`。
     candidates: list[tuple[object, dict]] = []
@@ -412,11 +404,83 @@ def read_accounts() -> list[dict]:
                                   'accountId'),
             'deviceId': device,
             'source': 'desktop',
-            'desktopPath': str(base / AUTH_FILE),
         })
+    return out
+
+
+def read_accounts() -> list[dict]:
+    """读出本机已登录的 DuMate 账号（含明文 Cookie，仅供导入流程）。"""
+    base = user_data_dir()
+    auth = _read_json(base / AUTH_FILE)
+    if not isinstance(auth, dict):
+        return []
+    key = _read_key(base / KEY_FILE)
+    if key is None:
+        return []
+    accounts = _accounts_from_auth(auth, key, read_device_id())
+    for account in accounts:
+        account['desktopPath'] = str(base / AUTH_FILE)
+    return accounts
+
+
+def _device_id_from_blob(raw: bytes) -> str:
+    try:
+        data = json.loads(raw.decode('utf-8-sig'))
+    except (UnicodeDecodeError, ValueError):
+        return ''
+    if not isinstance(data, dict):
+        return ''
+    return str(data.get('device_id') or data.get('deviceId')
+               or data.get('deviceID') or '').strip()[:160]
+
+
+def read_bundle(files: object) -> list[dict]:
+    """登录器上传的 `auth.json` + `.cookie-key`（+ 设备号）→ 导入用账号结构。
+
+    登录器装在**用户电脑**上，服务端读不到那些文件；它按 manifest 把
+    `%APPDATA%/qianfan-desktop-app` 下的三份文件原样读成 base64 发上来。
+    Cookie 是 AES-256-GCM 信封，密钥是旁边 32 字节的 `.cookie-key`——解密
+    仍只在这里做一次，客户端不理解加密。
+
+    同名的 `auth.json` / `.cookie-key` 可能有多份（多个用户目录），按组合
+    逐个试；哪对解得开就收哪对。设备号不是必需，缺了也能导入，只是桌面端
+    请求会少一个稳定的设备标识。
+    """
+    blobs = bundle.read(files)
+    keys = [raw for raw in blobs.get(KEY_FILE, ()) if len(raw) == 32]
+    if not keys:
+        raise ValueError(f'缺少 DuMate 的 Cookie 密钥（{KEY_FILE}）')
+    if not blobs.get(AUTH_FILE):
+        raise ValueError(f'缺少 DuMate 的登录文件（{AUTH_FILE}）')
+
+    device = ''
+    for raw in blobs.get(DEVICE_FILE, ()):
+        device = _device_id_from_blob(raw)
+        if device:
+            break
+
+    out: list[dict] = []
+    seen: set[str] = set()
+    for raw in blobs.get(AUTH_FILE, ()):
+        try:
+            auth = json.loads(raw.decode('utf-8-sig'))
+        except (UnicodeDecodeError, ValueError):
+            logger.warning('登录器上传的 DuMate auth.json 不是合法 JSON')
+            continue
+        if not isinstance(auth, dict):
+            continue
+        for key in keys:
+            for account in _accounts_from_auth(auth, key, device):
+                if account['uid'] in seen:
+                    continue
+                seen.add(account['uid'])
+                out.append(account)
+
+    if not out:
+        raise ValueError('上传的本机凭据里没有可导入的 DuMate 登录态')
     return out
 
 
 __all__ = ['user_data_dir', 'auth_path', 'key_path', 'storage_paths',
            'device_id_paths', 'read_device_id', 'cookie_header',
-           'decrypt_gcm', 'encrypt_gcm', 'read_accounts']
+           'decrypt_gcm', 'encrypt_gcm', 'read_accounts', 'read_bundle']

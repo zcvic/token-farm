@@ -85,6 +85,11 @@ namespace TokenFarmLogin
     {
         private const string AppTitle = "token-farm 登录器";
         private const string StateDirName = "token-farm-login";
+        // 「从本机导入」一次最多读多少份文件：清单由服务端下发，正常情况下
+        // 十几个；这个上限（与服务端 bundle 的上限一致）是防止通配符写错时
+        // 把整个目录扫进上传请求。
+        private const int MaxLocalFiles = 48;
+        private const int MaxLocalFileBytes = 512 * 1024;
 
         private readonly JavaScriptSerializer _json = new JavaScriptSerializer();
 
@@ -1695,51 +1700,68 @@ namespace TokenFarmLogin
             HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             List<string> found = new List<string>();
             List<string> missing = new List<string>();
+            HashSet<string> missingSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (LocalFile entry in info.LocalImportFiles)
             {
-                string path = ResolveLocalPath(entry);
-                if (path.Length == 0)
+                List<string> paths = ResolveLocalPaths(entry);
+                if (paths.Count == 0)
                 {
-                    continue;
-                }
-                if (missing.Contains(path))
-                {
-                    continue;
-                }
-                byte[] data;
-                try
-                {
-                    if (!File.Exists(path))
+                    string label = LocalFileLabel(entry);
+                    if (label.Length > 0 && missingSeen.Add(label))
                     {
-                        missing.Add(path);
+                        missing.Add(label);
+                    }
+                    continue;
+                }
+                foreach (string path in paths)
+                {
+                    byte[] data;
+                    try
+                    {
+                        data = File.ReadAllBytes(path);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log("读取 " + path + " 失败：" + ex.Message);
+                        if (missingSeen.Add(path))
+                        {
+                            missing.Add(path);
+                        }
                         continue;
                     }
-                    data = File.ReadAllBytes(path);
+                    if (data.Length > MaxLocalFileBytes)
+                    {
+                        // 通配符可能扫到日志 / 数据库这类大文件；凭据文件都是小 JSON。
+                        Log("跳过过大的文件（" + data.Length + " 字节）：" + path);
+                        continue;
+                    }
+                    string key = entry.Name + "|" + Convert.ToBase64String(data);
+                    if (!seen.Add(key))
+                    {
+                        continue;
+                    }
+                    Dictionary<string, object> file = new Dictionary<string, object>();
+                    // 只发**文件名**：服务端按名字找 kek-vN.bin，路径是用户电脑上
+                    // 的私事，没必要（也不该）传到服务器。
+                    file["name"] = entry.Name;
+                    file["data"] = Convert.ToBase64String(data);
+                    files.Add(file);
+                    found.Add(path);
+                    if (files.Count >= MaxLocalFiles)
+                    {
+                        break;
+                    }
                 }
-                catch (Exception ex)
+                if (files.Count >= MaxLocalFiles)
                 {
-                    Log("读取 " + path + " 失败：" + ex.Message);
-                    missing.Add(path);
-                    continue;
+                    break;
                 }
-                string key = entry.Name + "|" + Convert.ToBase64String(data);
-                if (!seen.Add(key))
-                {
-                    continue;
-                }
-                Dictionary<string, object> file = new Dictionary<string, object>();
-                // 只发**文件名**：服务端按名字找 kek-vN.bin，路径是用户电脑上
-                // 的私事，没必要（也不该）传到服务器。
-                file["name"] = entry.Name;
-                file["data"] = Convert.ToBase64String(data);
-                files.Add(file);
-                found.Add(path);
             }
             if (files.Count == 0)
             {
                 MessageBox.Show(this,
-                    "没找到本机凭据文件。请先在本机登录一次官方客户端 / CLI"
-                    + "（DevEco：`devecocli auth login`），或改用「导入凭据」手贴 token。"
+                    "没找到本机凭据文件。请先在本机登录一次官方客户端 / CLI，"
+                    + "再回来点「从本机导入」；也可以改用「导入凭据」手工粘贴 token。"
                     + Environment.NewLine + Environment.NewLine
                     + "找过的位置：" + Environment.NewLine
                     + string.Join(Environment.NewLine, missing.ToArray()),
@@ -1754,20 +1776,42 @@ namespace TokenFarmLogin
                 string uid = ApiClient.Str(imported, "uid");
                 string name = ApiClient.Str(imported, "name");
                 string label = name.Length > 0 ? name : Mask(uid);
-                SetStatus("已从本机导入" + (label.Length > 0 ? "：" + label : ""));
-                Log("从本机导入成功（" + info.Label + "）");
+                int count = ApiClient.Int(outObj, "imported_count", 1);
+                int failed = ApiClient.Int(outObj, "failed_count", 0);
+                if (count > 1 || failed > 0)
+                {
+                    string text = "已从本机导入 " + count + " 个账号";
+                    if (failed > 0)
+                    {
+                        text += "（" + failed + " 个未能导入）";
+                    }
+                    SetStatus(text);
+                }
+                else
+                {
+                    SetStatus("已从本机导入" + (label.Length > 0 ? "：" + label : ""));
+                }
+                Log("从本机导入成功（" + info.Label + "）：" + count + " 个账号"
+                    + (failed > 0 ? "，" + failed + " 个未能导入" : ""));
             });
         }
 
         /// <summary>
-        /// 按 manifest 的一条记录算出要读的绝对路径。
+        /// 按 manifest 的一条记录算出要读的绝对路径（可能多条）。
         ///
         /// `env` 优先：用户机器上设了那个环境变量时，用它当目录（官方 CLI 的
-        /// `DEVECO_CLI_DATA_DIR` / `DEVECO_CODE_AUTH_DIR` 就靠这个）。没设时
-        /// 用 `path` 模板，`~` 展开成用户主目录。
+        /// `DEVECO_CLI_DATA_DIR` / `DUMATE_USER_DATA_DIR` 就靠这个）。没设时
+        /// 用 `path` 模板，`~` 展开成用户主目录，`%APPDATA%` 这类环境变量
+        /// 按本机环境展开。
+        ///
+        /// 路径里带 `*` / `?` 时按通配符展开：Loomy 的公共目录里有一段随
+        /// 用户/安装变化的 `<hash>`，Qoder 的 `user*` 还要覆盖多个 profile。
+        /// 客户端仍然只负责「找到文件、读成 base64」，不理解通配符背后是哪
+        /// 个账号。
         /// </summary>
-        private static string ResolveLocalPath(LocalFile entry)
+        private static List<string> ResolveLocalPaths(LocalFile entry)
         {
+            string pattern = "";
             if (entry.Env.Length > 0)
             {
                 string raw = Environment.GetEnvironmentVariable(entry.Env);
@@ -1778,14 +1822,34 @@ namespace TokenFarmLogin
                     {
                         dir = System.IO.Path.Combine(dir, entry.Subdir);
                     }
-                    return ExpandHome(System.IO.Path.Combine(dir, entry.Name));
+                    pattern = System.IO.Path.Combine(dir, entry.Name);
                 }
             }
-            if (entry.Path.Length == 0)
+            if (pattern.Length == 0 && entry.Path.Length > 0)
             {
-                return "";
+                pattern = entry.Path;
             }
-            return ExpandHome(entry.Path);
+            if (pattern.Length == 0)
+            {
+                return new List<string>();
+            }
+            pattern = ExpandHome(ExpandEnv(pattern));
+            return ExpandGlob(pattern);
+        }
+
+        /// <summary>manifest 记录对应的人类可读位置（没找到文件时列给用户看）。</summary>
+        private static string LocalFileLabel(LocalFile entry)
+        {
+            if (entry.Path.Length > 0)
+            {
+                return entry.Path;
+            }
+            if (entry.Env.Length > 0)
+            {
+                string sub = entry.Subdir.Length > 0 ? entry.Subdir + "/" : "";
+                return "%" + entry.Env + "%/" + sub + entry.Name;
+            }
+            return entry.Name;
         }
 
         /// <summary>把 manifest 里的 `~/…` 展开成当前用户的主目录。</summary>
@@ -1804,6 +1868,116 @@ namespace TokenFarmLogin
                 text = home + text.Substring(1);
             }
             return text.Replace('/', Path.DirectorySeparatorChar);
+        }
+
+        /// <summary>
+        /// 展开 `%APPDATA%` 这类环境变量（manifest 可以写 Windows 惯例路径）。
+        /// 变量不存在时原样保留，最终表现为「没找到文件」而不是误读别处。
+        /// </summary>
+        private static string ExpandEnv(string path)
+        {
+            string text = (path ?? "").Trim();
+            if (text.Length == 0 || text.IndexOf('%') < 0)
+            {
+                return text;
+            }
+            return Environment.ExpandEnvironmentVariables(text);
+        }
+
+        /// <summary>
+        /// 把带 `*` / `?` 的路径展开成实际文件列表（逐段展开，只允许文件名
+        /// 段是文件，中间段必须是目录）。最大 48 个匹配，避免清单写错时把
+        /// 整个磁盘扫一遍。
+        /// </summary>
+        private static List<string> ExpandGlob(string pattern)
+        {
+            List<string> outPaths = new List<string>();
+            if (pattern.Length == 0)
+            {
+                return outPaths;
+            }
+            bool wildcard = pattern.IndexOf('*') >= 0 || pattern.IndexOf('?') >= 0;
+            if (!wildcard)
+            {
+                if (File.Exists(pattern))
+                {
+                    outPaths.Add(pattern);
+                }
+                return outPaths;
+            }
+
+            string root = Path.GetPathRoot(pattern);
+            if (root.Length == 0)
+            {
+                root = Environment.CurrentDirectory;
+            }
+            string rest = pattern.Substring(root.Length);
+            string[] parts = rest.Split(
+                new char[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar },
+                StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length == 0)
+            {
+                return outPaths;
+            }
+
+            List<string> dirs = new List<string>();
+            dirs.Add(root);
+            for (int i = 0; i < parts.Length; i++)
+            {
+                bool last = i == parts.Length - 1;
+                List<string> next = new List<string>();
+                foreach (string dir in dirs)
+                {
+                    try
+                    {
+                        if (last)
+                        {
+                            foreach (string file in Directory.GetFiles(dir, parts[i]))
+                            {
+                                next.Add(file);
+                                if (next.Count >= MaxLocalFiles)
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        else if (parts[i].IndexOf('*') >= 0 || parts[i].IndexOf('?') >= 0)
+                        {
+                            foreach (string sub in Directory.GetDirectories(dir, parts[i]))
+                            {
+                                next.Add(sub);
+                                if (next.Count >= MaxLocalFiles)
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            string sub = Path.Combine(dir, parts[i]);
+                            if (Directory.Exists(sub))
+                            {
+                                next.Add(sub);
+                            }
+                        }
+                    }
+                    catch (Exception)
+                    {
+                        // 权限不足 / 目录消失：当作这一条没匹配，不阻断其它候选。
+                    }
+                    if (next.Count >= MaxLocalFiles)
+                    {
+                        break;
+                    }
+                }
+                dirs = next;
+                if (dirs.Count == 0)
+                {
+                    break;
+                }
+            }
+            outPaths.AddRange(dirs);
+            return outPaths;
         }
 
         /// <summary>分项导入：manifest 给了几个字段就画几个框。</summary>

@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import sqlite3
@@ -332,6 +333,84 @@ class AdapterDesktopImportTest(unittest.TestCase):
         self.assertFalse(account['has_refresh_token'])
         self.assertTrue(account['uid'].startswith('tok-'))
         self.assertEqual(account['source'], 'desktop')
+
+
+class BundleImportTest(unittest.TestCase):
+    """登录器上传的文件（base64）→ 账号：与读磁盘同源，但路径不能回落。"""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        patch = mock.patch.object(config, 'DATA_DIR', Path(self.tmp.name))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    @staticmethod
+    def _file(name: str, data: object) -> dict:
+        raw = data.encode('utf-8') if isinstance(data, str) \
+            else json.dumps(data).encode('utf-8')
+        return {'name': name,
+                'data': base64.b64encode(raw).decode('ascii')}
+
+    def test_decode_bundle_reads_both_realms(self) -> None:
+        files = [
+            self._file('storage.json', {
+                'iCubeAuthInfo://icube.cloudide': icube.encode(_body())}),
+            self._file('storage.json', {
+                'iCubeAuthInfo://icube.cloudide': icube.encode(_body(
+                    userId='u-intl', account={'username': 'i'},
+                    userRegion={'region': 'US'},
+                    host='https://api-us-east.trae.ai'))}),
+        ]
+        accounts = desktop.decode_bundle(files)
+        self.assertEqual({a['realm'] for a in accounts}, {'cn', 'intl'})
+        # 上传路径属于用户电脑：不能写进账号文件，否则刷新会去回写不存在的位置。
+        self.assertNotIn('desktopPath', accounts[0])
+
+    def test_decode_bundle_attaches_intl_device_key(self) -> None:
+        body = _body(userId='u-intl', account={'username': 'i'},
+                     userRegion={'region': 'US'},
+                     host='https://api-us-east.trae.ai')
+        files = [self._file('storage.json', {
+            'iCubeAuthInfo://icube.cloudide': icube.encode(body),
+            'iCubeAuthInfo://icube-dc:holder-9': icube.encode({
+                'privateKeyPEM': 'PEM-X', 'publicKeyPEM': 'PUB-X'}),
+            'telemetry.machineId': 'machine-9',
+        })]
+        account = desktop.decode_bundle(files)[0]
+        self.assertEqual(account['realm'], 'intl')
+        self.assertEqual(account['deviceKeyPEM'], 'PEM-X')
+        self.assertEqual(account['deviceId'], 'holder-9')
+        self.assertEqual(account['machineId'], 'machine-9')
+
+    def test_decode_bundle_reads_realm_named_temp_token(self) -> None:
+        accounts = desktop.decode_bundle([
+            self._file('trae-jwt-token-intl', 'cli-token')])
+        self.assertEqual(len(accounts), 1)
+        self.assertEqual(accounts[0]['realm'], 'intl')
+        self.assertTrue(accounts[0]['uid'].startswith('tok-'))
+        self.assertEqual(accounts[0]['token'], 'cli-token')
+
+    def test_adapter_imports_uploaded_bundle_without_desktop_path(self) -> None:
+        files = [self._file('storage.json', {
+            'iCubeAuthInfo://icube.cloudide': icube.encode(_body())})]
+        out = trae_adapter.import_local_bundle(files)
+        self.assertEqual(len(out['imported']), 1)
+        self.assertEqual(out['failed'], [])
+        raw = store.read_account('1839902393428953')
+        self.assertEqual(raw['token'], 'access-token-1')
+        self.assertEqual(raw['source'], 'desktop')
+        # 用户电脑上的路径不回落：存盘里保持空，刷新时才不会去回写服务端路径。
+        self.assertEqual(raw.get('desktopPath', ''), '')
+
+    def test_local_import_spec_uses_user_home_templates(self) -> None:
+        entries = trae_adapter.local_import_spec()
+        names = {item['name'] for item in entries}
+        self.assertIn('storage.json', names)
+        self.assertIn('trae-jwt-token-cn', names)
+        self.assertIn('trae-jwt-token-intl', names)
+        for item in entries:
+            self.assertTrue(item['path'].startswith('~/'), item)
 
 
 if __name__ == '__main__':

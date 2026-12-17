@@ -70,7 +70,13 @@ Trae / WorkBuddy 同一口径的按账号权重（`0` = 未设置，等效 `1.0`
 `secrets=1`；只拿 `X-Panel-Token` 的浏览器面板仍然只能读到元数据。落点在
 `qoder_proxy.py` 的 `/accounts/export` 分支（多一行 `import hmac`）。
 
-除这三类差异外，业务逻辑、常量、错误文案与上游逐字节一致，方便对上游的
+**导入来源白名单（本地补丁）**：`normalise_import_row` 上游把来源硬编码成
+`import`；token-farm 的「从本机客户端导入」由登录器上传，需要如实标成
+`desktop-app`（面板据此显示「桌面端」）。这里只放行 `import` / `desktop-app`
+两个值，其它来源（如第三方文档伪造的 `oauth`）仍回落成 `import`。落点在
+`qoder_accounts.py` 的 `normalise_import_row`，`test_qoder_vendor.py` 有离线断言。
+
+除这四类差异外，业务逻辑、常量、错误文案与上游逐字节一致，方便对上游的
 修复做 diff。
 
 > **部分升级（2026-12-08 起）**：`qoder_proxy.py` 用 `git merge-file` 三方合并

@@ -37,6 +37,7 @@ from .. import settings as runtime_settings
 from ..base import ChatContext, PlatformAdapter, PlatformChat, PlatformError
 from ..limiter import PoolLimiter
 from . import embedded, mapping
+from . import desktop_bundle
 from .client import QoderClient
 
 logger = logging.getLogger(__name__)
@@ -275,6 +276,48 @@ class QoderAdapter(PlatformAdapter):
             'imported': [mapping.public_account(a) for a in imported],
             'failed': [],
         }
+
+    def import_local_bundle(self, files: object) -> dict:
+        """登录器「从本机导入」：解密客户端上传的 Qoder CLI 账号文件。
+
+        只覆盖 CLI 形态（`~/.qoder*/.auth/user*` + `machine_id`）。桌面 App 的
+        `auth.v1.dat` 由 DPAPI 保护，换机器解不开，远程服务端收不了——那条路
+        仍走网页设备码登录，不做文件上传。
+
+        与 `import_from_desktop` 的区别只在**文件从哪来**：那条路径扫描的是
+        token-farm 所在机器，这里读的是用户电脑（经登录器上传）。
+        """
+        imported: list[dict] = []
+        failed: list[dict] = []
+        for row in desktop_bundle.rows(files):
+            try:
+                imported.append(self.import_account(row))
+            except PlatformError as exc:
+                failed.append({'uid': str(row.get('uid') or ''),
+                               'error': exc.message})
+        return {'platform': self.name, 'imported': imported, 'failed': failed}
+
+    @staticmethod
+    def local_import_spec() -> list[dict]:
+        """manifest 里「从本机读哪些文件」的清单（客户端读、服务端解）。
+
+        双区各一份；`user*` 覆盖 `user` 与 `user.<profile>`，`*` 也覆盖企业
+        VPC 实例目录（`~/.qoder-cn/.vpc/<instance>/.auth`）。区域放在**名字**
+        里：上传只带文件名，而双区的 `user` 同名。
+
+        桌面 App 的 `auth.v1.dat` 不列——DPAPI 保护的密钥换机器解不开。
+        """
+        entries: list[dict] = []
+        for realm, home in (('cn', '~/.qoder-cn'), ('intl', '~/.qoder')):
+            entries.append({'name': f'{realm}.user',
+                            'path': f'{home}/.auth/user*'})
+            entries.append({'name': f'{realm}.machine_id',
+                            'path': f'{home}/.auth/machine_id'})
+        entries.append({'name': 'cn.user',
+                        'path': '~/.qoder-cn/.vpc/*/.auth/user*'})
+        entries.append({'name': 'cn.machine_id',
+                        'path': '~/.qoder-cn/.vpc/*/.auth/machine_id'})
+        return entries
 
     def delete_account(self, account_id: str) -> bool:
         removed = self.client.delete_account(str(account_id or ''))
