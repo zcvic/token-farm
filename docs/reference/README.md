@@ -34,6 +34,7 @@
 | `tabbit-ref.txt` | `server/platforms/tabbit/` | Tabbit |
 | `astudio-ref.txt` | `server/platforms/astudio/` | 讯飞星辰 AStudio |
 | `meoo-ref.txt` | `server/platforms/meoo/` | 秒悟 Meoo |
+| `lobsterai-ref.txt` | `server/platforms/lobsterai/` | LobsterAI（网易有道龙虾） |
 | `workbuddy-panel-ref.txt` | 面板上游 `workbuddy-manager` | 协议事实与有意偏离 |
 
 ## 约定

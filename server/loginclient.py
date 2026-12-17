@@ -73,6 +73,7 @@ _FLOWS: dict[str, str] = {
     'trae': CLIENT_LOOPBACK,
     'accio': CLIENT_LOOPBACK,
     'codearts': CLIENT_LOOPBACK,
+    'lobsterai': CLIENT_LOOPBACK,
     # DevEco 的回调是**表单 POST**（地址栏里没有参数），「粘贴回调」走不通。
     # 它的 `callback.mode` 是 `client_chooses`：新客户端先在本机占端口、把端口
     # 交给服务端写进授权页，浏览器直接 POST 到用户电脑；占不到端口、或是旧
@@ -129,6 +130,10 @@ _CALLBACKS: dict[str, dict[str, Any]] = {
               'hosts': ['127.0.0.1'], 'path': '/auth/callback'},
     'codearts': {'mode': 'server_assigns', 'dynamic': True,
                  'hosts': ['127.0.0.1'], 'path': '/oauth/callback'},
+    # LobsterAI 的回调是普通 GET（query 带 code / state），与 Accio 同形：
+    # 客户端照服务端给的端口监听，把原始回调交回面板即可。
+    'lobsterai': {'mode': 'server_assigns', 'dynamic': True,
+                  'hosts': ['127.0.0.1'], 'path': '/auth/callback'},
     'autoclaw': {
         'mode': 'fixed_ports',
         'dynamic': False,

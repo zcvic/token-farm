@@ -195,6 +195,12 @@ class GatewayPassthroughTest(unittest.TestCase):
         #     丢最旧消息时，带 `tool_calls` 的 assistant 必须和它配对的 `tool`
         #     结果一起丢，否则上游会因「工具结果没有对应调用」整轮拒绝。它只
         #     决定丢哪几条历史，不改写任何工具帧，也不碰响应路径。
+        #   · platforms/lobsterai/client.py：LobsterAI 上游原生支持工具调用，
+        #     本文件与 deveco 同性质——请求侧按消息字段白名单原样携带
+        #     `tool_calls` / `tool_call_id`（不翻译、不重写工具帧）；非流式出口
+        #     本地聚合时把分片 `delta.tool_calls` 按 `index` 收进
+        #     `message.tool_calls`（与 raccoon / codearts 同一模式）。只作用于
+        #     `lobsterai/` 前缀，不碰网关转发热路径。
         allow = {'routers/anthropic.py', 'routers/responses.py', 'services/tencent.py',
                  'platforms/trae/chat.py', 'platforms/trae/client.py',
                  'tools/text_tools.py',
@@ -205,7 +211,7 @@ class GatewayPassthroughTest(unittest.TestCase):
                  'platforms/accio/chat.py', 'platforms/accio/protocol.py',
                  'platforms/runable/chat.py', 'platforms/astudio/client.py',
                  'platforms/coze/client.py', 'platforms/deveco/client.py',
-                 'platforms/meoo/client.py'}
+                 'platforms/meoo/client.py', 'platforms/lobsterai/client.py'}
         root = Path(__file__).resolve().parents[2] / 'server'
         # Qoder 的内置网关是**第三方源码副本**（vendor 自 qoder2api-hub），它的
         # `tool_calls` 处理属于 Qoder 私有协议 ↔ OpenAI 的翻译层，与 trae/chat.py

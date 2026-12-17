@@ -380,6 +380,18 @@
         "index.mjs"
       ]
     },
+    "lobsterai": {
+      "kind": "local",
+      "ref": "docs/reference/lobsterai-ref.txt",
+      "source": "community-protocol-notes",
+      "version": "2026-11-22",
+      "checked": "2026-12-17",
+      "adapter": "server/platforms/lobsterai",
+      "tests": [
+        "server/tests/test_platform_lobsterai_adapter.py"
+      ],
+      "note": "协议事实来自社区实现 zgumengyang/lobsterai2api（Go）、BowlongRise/magpie-lobsterai-auth（Magpie 插件，2026-11-22 基准）与 xinxinshuhao-create/lobsterai2api，并以官方 netease-youdao/LobsterAI 桌面端 docs/server-integration 校对。未 pin 远端提交号，故登记为 local；升级时按 docs/reference 约定重取核对。官方条款不允许第三方插件转接，接入账号可能受限。"
+    },
     "inkstone": {
       "ref": "docs/reference/inkstone-ref.txt",
       "repo": "https://github.com/magpie-community/plugins",

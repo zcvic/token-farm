@@ -123,6 +123,11 @@ _MINIMAX_RENEW_BEFORE_SECONDS = 3 * 86400
 # 之间过期，也不会把一个还很久的 token 反复轮换。
 _ACCIO_RENEW_BEFORE_SECONDS = 2 * 3600
 
+# LobsterAI 的 accessToken 是分钟级到小时级的 JWT，refreshToken 续期时可能轮换。
+# 同样只看 access 的到期时间，窗口取 2 小时（大于 1 小时的巡检间隔，保证一定能
+# 赶上）。没有 refreshToken 的账号（手工只贴了 access）跳过，到期后重新导入。
+_LOBSTERAI_RENEW_BEFORE_SECONDS = 2 * 3600
+
 # 连续写入失败（磁盘只读等）时不刷屏的间隔
 _LOG_THROTTLE_SECONDS = 6 * 3600
 
@@ -448,6 +453,10 @@ def _autoclaw_adapter():
 
 def _accio_adapter():
     return _platform_adapter('accio')
+
+
+def _lobsterai_adapter():
+    return _platform_adapter('lobsterai')
 
 
 def _trae_expires_at(account: dict) -> int | None:
@@ -937,6 +946,56 @@ async def refresh_accio_all(force: bool = False, now: int | None = None) -> dict
     return stats
 
 
+async def refresh_lobsterai_all(force: bool = False, now: int | None = None) -> dict:
+    """巡检一遍 LobsterAI 账号并按需续期 access token。
+
+    LobsterAI 的 accessToken 是分钟级到小时级的 JWT，由 `/api/auth/refresh`
+    续期（返回新的 access，refresh 可能轮换、缺省沿用旧值）。巡检只看 access
+    的到期时间：进入 2 小时窗口才刷，避免把还很久的令牌反复轮换。
+
+    没有 refreshToken 的账号（面板只贴了 access）跳过，不记失败：到期后重新
+    导入 / 走网页登录即可；与 Accio 同一口径。
+    """
+    stats = {'checked': 0, 'renewed': 0, 'failed': 0, 'skipped': 0}
+    adapter = _lobsterai_adapter()
+    if adapter is None:
+        return stats
+    now_ts = int(time.time()) if now is None else int(now)
+    for account in adapter.list_accounts():
+        uid = str(account.get('uid') or '').strip()
+        if not uid:
+            continue
+        if account.get('disabled'):
+            stats['skipped'] += 1
+            continue
+        if not account.get('has_refresh_token'):
+            stats['skipped'] += 1
+            continue
+        if not force:
+            expires = _parse_expiry(account.get('access_expires_at')
+                                    or account.get('expiredAt'))
+            if expires is None:
+                stats['skipped'] += 1
+                continue
+            if expires - now_ts > _LOBSTERAI_RENEW_BEFORE_SECONDS:
+                continue
+        stats['checked'] += 1
+        try:
+            await adapter.refresh_account(uid, force=True)
+        except Exception as exc:  # noqa: BLE001
+            _note_failure(f'lobsterai/{uid}', err_text(exc), account,
+                          platform='lobsterai')
+            stats['failed'] += 1
+            continue
+        stats['renewed'] += 1
+        _last_fail_log.pop(f'lobsterai/{uid}', None)
+        logger.info('LobsterAI token 已续期: %s', uid)
+        _record({'uid': uid, 'nickname': str(account.get('nickname') or ''),
+                 'file': uid, 'realm': account.get('realm')}, 1,
+                'token 自动续期成功（LobsterAI）', platform='lobsterai')
+    return stats
+
+
 #: 平台账号的续期入口：`(平台名, 日志标签, 巡检函数)`。新增平台只加一行——
 #: 巡检循环、计划任务与「立即执行一次」都从这里遍历，避免三处各写一份清单。
 _PLATFORM_RENEWERS = (
@@ -948,6 +1007,7 @@ _PLATFORM_RENEWERS = (
     ('codearts', '华为云 CodeArts 码道', refresh_codearts_all),
     ('autoclaw', 'AutoClaw', refresh_autoclaw_all),
     ('accio', 'Accio', refresh_accio_all),
+    ('lobsterai', 'LobsterAI', refresh_lobsterai_all),
 )
 
 _PLATFORM_RENEWER_MAP = {name: runner for name, _label, runner in _PLATFORM_RENEWERS}

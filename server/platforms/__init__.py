@@ -106,6 +106,13 @@
     存储。
     按次扣魔粒（`/v1/models` 不带单价，快照里没有的模型不猜）；签到以账单
     `EARN` 流水核对实际到账，不把「登录接口 200」当成成功。
+  · LobsterAI（lobsterai）—— 原生实现（网易有道龙虾），单区域平台，模型名以
+    `lobsterai/` 为前缀。凭证是 accessToken（JWT）+ refreshToken（一次性
+    轮换）；对话是 OpenAI Chat Completions 形状但**只接受流式**，思考档位
+    包进 `lobsterai_options` 并走 default → high → none 阶梯，流首 / 流中的
+    额度与权限错误由客户端判错换号。登录是 OAuth 授权码 + 本机回环回调，
+    签到走活动三步（slot → context → check_in），积分读 `profile-summary`。
+    **官方条款不允许第三方转接，账号可能因此受限**（见参考文档）。
   · 组合（combo）—— **虚拟平台**：没有账号，只把 `combo/<name>` 按权重
     分发给上面这些真实平台。因此不在界面里露出（`ui_visible=False`）。
 """
@@ -140,6 +147,7 @@ from .meoo import adapter as meoo_adapter
 from .coze import adapter as coze_adapter
 from .deveco import adapter as deveco_adapter
 from .modelscope import adapter as modelscope_adapter
+from .lobsterai import adapter as lobsterai_adapter
 from .combo import adapter as combo_adapter
 
 # 注册内置平台。放在 import 之后而不是模块顶层逐个 register，是为了让
@@ -168,6 +176,7 @@ register(meoo_adapter)
 register(coze_adapter)
 register(deveco_adapter)
 register(modelscope_adapter)
+register(lobsterai_adapter)
 register(combo_adapter)
 
 __all__ = [

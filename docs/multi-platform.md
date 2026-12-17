@@ -91,6 +91,12 @@ runable.com 的**网页会话 token**（手工粘贴，没有 refresh、没有�
   是 `ms-…` 访问令牌或网页 Cookie（Cookie 自动换出 / 新建令牌），两站不通用；
   对话 / 目录走 OpenAI 兼容推理网关，网页 Cookie 查魔粒余额与账单；按次注入
   `usage.credit`，签到以账单流水核对到账。
+- **LobsterAI（网易有道龙虾）**（`lobsterai/` 前缀，§29）：单区域平台，凭据
+  是 `accessToken`（JWT）+ `refreshToken`（一次性轮换）；对话是 OpenAI Chat
+  Completions 形状但**只接受流式**，思考档位包进 `lobsterai_options` 并走
+  default → high → none 阶梯，流首 / 流中额度与权限错误由客户端判错换号；
+  OAuth 授权码 + 本机回环回调登录；签到走活动三步，积分读 `profile-summary`。
+  **官方条款不允许第三方插件转接，账号可能受限**（见参考文档）。
 
 ---
 
@@ -1103,6 +1109,7 @@ data/platforms/trae/accounts/<uid>.json
 | 华为云 CodeArts 码道 | `platforms/codearts/` | `ca_` | `accessKeyId` / `secretAccessKey` / `securityToken`（STS）+ `refreshToken` + `dpopJwk` |
 | AutoClaw | `platforms/autoclaw/` | `ac_` | `accessToken` / `refreshToken`（两个 JWT）+ `deviceId` |
 | 魔搭 ModelScope | `platforms/modelscope/` | `ms_` | `apiKey`（`ms-…` 访问令牌）+ 可选 `cookie`（网页会话，自动换出 / 新建令牌），按 `realm` 分池 |
+| LobsterAI | `platforms/lobsterai/` | `lb_` | `accessToken`（JWT）+ `refreshToken` |
 
 三个新平台（Discovery / Kilo / Cline）与豆包都**没有** `desktopPath`：它们不读也
 不回写本机客户端，`import_from_desktop` 不存在，管理端的「从本机导入」入口不会
@@ -1186,6 +1193,7 @@ access token、不能刷新，也没有 userId，导入时按 token 摘要生成
 | 华为云 CodeArts 码道 | **STS 凭据** `expiredAt` | 10 分钟（`TOKEN_SKEW_SECONDS`） | STS 临时凭据只有约 1 小时，且刷新本身就要做一次 DPoP 签名请求；按 10 分钟余量提前换新，与 `_token_for` 的判据一致，避免巡检与第一次请求各刷一遍 |
 | AutoClaw | **refreshToken** `refreshExpiredAt` | 3 天 | access token 约 5 小时且由 `_token_for` 按需轮换；refresh token 一次性，按 access 判会每小时轮换一遍 |
 | Accio | accessToken `expiredAt` | 2 小时 | upstream 只下发 access 的寿命（refresh token 没有单独的 `refreshExpiredAt`）；2 小时窗口配 1 小时巡检，足够在过期前换新 |
+| LobsterAI | accessToken（JWT `exp`） | 2 小时 | accessToken 是分钟级到小时级的 JWT，refresh 可能轮换；没有 refreshToken 的账号跳过。2 小时窗口配 1 小时巡检，足够在过期前换新 |
 
 三条共同口径：
 
@@ -3960,3 +3968,78 @@ DevEco Code **没有签到、没有积分 / 余额接口**：`checkin` 明确返
   `modelscopeai/` 只选国际站账号；旧 `modelscope/` 两区都在池里并优先认识该
   模型的区域。流式经 `client.iter_chunks` 解析成 chunk dict 后由
   `openai_sse` 组帧输出。
+
+## 29. LobsterAI（网易有道龙虾）
+
+原生实现，包 `server/platforms/lobsterai/`（`constants.py` / `store.py` /
+`catalog.py` / `client.py` / `login.py` / `adapter.py`）。协议事实来自社区
+实现与官方桌面端文档，详见 `docs/reference/lobsterai-ref.txt`。
+
+> **官方条款提示**：LobsterAI 官方的使用条款不允许第三方插件转接上游，接入
+> 本适配器的账号可能因此受限或封禁。本仓库只做协议实现，不绕过任何限制。
+
+### 29.1 单区域与凭证
+
+- 单区域平台（`realm_aware=False`），模型名前缀 `lobsterai/`；接口在
+  `https://lobsterai-server.youdao.com`。
+- 凭据是 `accessToken`（JWT）与 `refreshToken`；续期走
+  `POST /api/auth/refresh`，响应可能轮换 refresh，缺省沿用旧值；401 或业务码
+  `40100` / `40101` 视为登录失效。access 过期前 2 分钟先续期再发。
+- 导入接受裸 accessToken、`Bearer …`、`Authorization: Bearer …`，或登录回调
+  的授权码（同步调 `POST /api/auth/exchange`）。账号 uid 以 `lb_` 开头，同一
+  userId / access / refresh 重复导入会覆盖同一条记录。
+- 企业账号（`accountMode=enterprise`）的对话头带
+  `X-LobsterAI-Account-Mode: enterprise` 与 `X-LobsterAI-Enterprise-Id`。
+
+### 29.2 对话与思考档位
+
+- 对话 `POST /api/proxy/v1/chat/completions` 是 OpenAI Chat Completions 形状，
+  但上游**只接受流式**（`stream:false` 返回 500）：请求体强制 `stream:true`，
+  非流式请求由客户端聚合整条流回单个响应。
+- 模型目录 `GET /api/models/available` 归一后过滤虚拟模型（`yd-fast` /
+  `yd-ultra`）与 `accessible === false` 的条目；上下文取
+  `contextWindowOptions` 最大值。Kimi K3 固定 1,048,576 上下文 / 输出，按
+  Magpie 契约剥离思考 / 采样字段并设 `reasoning_effort=max`。
+- 思考档位：顶层 `thinking` / `reasoningEffort` 剥掉，包进
+  `lobsterai_options: {version:1, thinking:{level}}`；重试阶梯
+  default → `high` → 完全不带 `lobsterai_options`（按模型进程内记忆形态）。
+- 流首错误预读：HTTP 200 流首的 `event:error` / `proxy_error` /
+  `upstream_error` 按 `classify` 映射，40301 换号、401 登录失效、封禁词表
+  为 403。
+- 流中额度 / 推广文案整行替换成中立 error 事件（`upstream_quota`），并给账号
+  硬冷却 12 小时（`QUOTA_COOLDOWN_SECONDS`）。
+
+### 29.3 签到、积分与用量
+
+| 用途 | 接口 | 口径 |
+| --- | --- | --- |
+| 签到活动位 | `GET /api/client-activities/slot` | `slotState=available` + `activityType=daily_check_in` |
+| 签到上下文 | `GET /api/client-activities/{code}/context` | `claimedToday` / `claimedCredits`；`until` = 北京时间次日 0 点 |
+| 领取 | `POST /api/client-activities/{code}/actions/check_in` | 幂等 `idempotencyKey`；51104 视为已领，51106 重读 context 重试，51102 登录失效 |
+| 余额（权威） | `GET /api/user/profile-summary` | `totalCreditsRemaining` 与 `creditItems[]` |
+| 套餐额度 | `GET /api/user/quota` | `limit/used`、免费 / 月度 / 日度字段、套餐与周期结束时间 |
+| 邀请进度 | `GET /api/invitation/progress` | 面板展示用 |
+
+`usage` 的 `entitlement.quota_known` 在快照可读时为 `true`；余额接口与额度
+接口都失败时如实报错，不把「查不到」写成 0。签到 401 会把账号标为
+`登录已失效`。
+
+### 29.4 网页登录与回调
+
+- OAuth 授权码 + 本机回环：登录页地址从 Overmind 查询（失败回落
+  `https://lobsterai.youdao.com/portal#/login`），`state` 为 24 字节 urlsafe
+  随机串，回环地址 `http://127.0.0.1:<port>/auth/callback` 只认 GET。
+- 回调缺 code → 400；state 不等 → 400；其它路径 404；非 GET 405。
+- 远程部署兜底：`login_submit_callback` 接收粘贴的回调地址 / 查询串 / 裸授权
+  码，经 `parse_callback_input`（state 校验）后走同一单飞兑换路径。调用方可
+  传 `callback_port` 让客户端托管端口，服务端不再绑端口。
+
+### 29.5 错误与调度
+
+- 402 或命中额度词表 → 硬冷却 12 小时；429 → 短冷却；5xx → 换号；
+  401 → 标失效并换号；其它 4xx → 原状态上抛不换号；`_chat_once` 遇到 401
+  且账号有 refreshToken 时会先续期一次再重试同一账号。
+- 续期巡检 `refresh_lobsterai_all`：按 JWT `exp` 进入 2 小时窗口才调
+  `/api/auth/refresh`；没有 refreshToken 的账号跳过，到期后重新导入 / 网页
+  登录。
+- 注册为 `lobsterai` 原生平台，配置组沿用 `_NATIVE_POOL`。

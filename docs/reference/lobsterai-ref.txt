@@ -1,0 +1,181 @@
+LobsterAI（网易有道龙虾）参考源
+================================
+
+来源：社区实现交叉核对（只作协议事实来源，原生重写，不 vendor 源码、不引入
+      新运行时）：
+
+  · `zgumengyang/lobsterai2api`（Go，功能最全：对话 / 目录 / 签到 / 积分 /
+    登录 / 错误分级 / 思考档位阶梯）；
+  · `BowlongRise/magpie-lobsterai-auth`（Magpie 插件，2026-11-22 基准：客户端
+    版本头、目录归一、OAuth 登录页与回环回调、活动签到三步、积分文案替换）；
+  · `xinxinshuhao-create/lobsterai2api`（交叉验证）；
+  · 官方 `netease-youdao/LobsterAI` 桌面端 `docs/server-integration/`（客户端头、
+    能力声明与接口形状校对）。
+
+当前状态 / 测试由 `docs/reference/refs.json` 的 `sources.lobsterai` 维护。
+
+**官方条款提示**：LobsterAI 官方的使用条款**不允许第三方插件转接上游**，用本
+适配器接入的账号可能因此被限制或封禁。这是参考实现与官方文档里明确写到的
+限制；本仓库只做协议实现，不绕过任何限制，也不把它包装成「官方支持」。
+
+端点与身份
+----------
+
+- 上游：`https://lobsterai-server.youdao.com`，单区域（`realm_aware=False`）。
+- 客户端版本号 `2026.11.16`，`keyfrom=tokenfarm`。
+- 对话头：`Authorization: Bearer`、`User-Agent`、`X-LobsterAI-Client-Version`、
+  `X-LobsterAI-Client-Capabilities`（`virtual-models-v1,kimi-k3-agentic-v1,
+  thinking-level-control-v1,upstream-error-details-v1,
+  context-window-selection-v1`）。
+- 企业账号（`accountMode=enterprise` 且有 `enterpriseId`）额外带
+  `X-LobsterAI-Account-Mode: enterprise` 与 `X-LobsterAI-Enterprise-Id`。
+- 会话 / 追踪头：`x-lobster-session-id`（非法字符替 `_`，最长 128）、
+  `traceparent: 00-<32hex>-<16hex>-01`、`x-lobster-turn-id`、
+  `x-lobster-user-message`（最后一条 user 文本前 200 字 URL 编码）、
+  `accept-language: zh-CN`、`sec-fetch-site/mode/dest`、`priority: u=4, i`。
+
+凭据
+----
+
+- `accessToken`：JWT（`exp` 为秒），对话 / 目录 / 签到 / 积分查询的 Bearer。
+- `refreshToken`：`/api/auth/refresh` 续期；续期响应返回新的 access，refresh
+  可能轮换（缺省沿用旧值）。401 或业务码 `40100` / `40101` 视为登录失效。
+- access 过期前 2 分钟（`ACCESS_LEAD`）先续期再发；轮换后的旧 token 在
+  `ROTATED_TTL=60s` 窗口内仍算有效，供并发请求共用。
+- 导入接受裸 accessToken、`Bearer …`、`Authorization: Bearer …`，或登录回调
+  的授权码（同步调 `/api/auth/exchange` 换 token）。
+
+对话
+----
+
+- 端点 `POST /api/proxy/v1/chat/completions`，请求体是 OpenAI Chat Completions
+  形状；上游**只接受流式**（`stream:false` 返回 500）。本适配器强制
+  `stream:true`，非流式请求由客户端把整条流聚合回单个响应。
+- 模型名对外前缀 `lobsterai/`；目录站 `GET /api/models/available?keyfrom=…`
+  返回 `{code:0, data:[...]}`，`data[]` 字段：`modelId/modelName/provider/
+  apiFormat/accessible/contextWindow/contextWindowOptions/maxTokens/
+  costMultiplier/supportsImage/supportsVideo/supportsThinking/
+  suppportsToolCalling/requestCapabilities/thinkingConfig{options:[{level,
+  openclawLevel}],defaultLevel}/limitedFreeActive/description`。
+- 虚拟模型 `yd-fast` / `yd-ultra` 与 `accessible === false` 的条目过滤掉，
+  不进对话目录。上下文取 `contextWindowOptions` 最大值，否则
+  `contextWindow`，否则快照。
+- Kimi K3（id 归一 `kimik3` / `kimik3youdaoinner`）固定契约：上下文 / 输出
+  1,048,576；剥掉 `thinking` / `reasoningEffort` / `lobsterai_options` /
+  `temperature` / `top_p` / `n` / `presence_penalty` / `frequency_penalty` /
+  `stream_options`；`max_completion_tokens` → `max_tokens`；
+  `reasoning_effort='max'`；带 `tool_calls` 且无 `reasoning_content` 的
+  assistant 消息补空串。
+- 思考档位：顶层 `thinking` / `reasoningEffort` 一律剥掉，包进
+  `lobsterai_options: {version:1, thinking:{level:'off'|'high'|'max'}}`；
+  `none/off` → `off`，其余按 `level` 或 `openclawLevel` 匹配，缺省取
+  `defaultLevel` 或首个非 off 档。
+- 思考档位重试阶梯（Go 参考）：default（按模型默认档）→ `high` → 完全不带
+  `lobsterai_options`。命中以下信号则升档：HTTP 4xx 正文或 200 流首含
+  `不支持关闭思考` / `始终思考` / `does not have a valid thinkingConfig` /
+  `thinkingConfig` / `thinking-level-control` / `not support thinking off` /
+  `unsupported thinking level` / `模型不可见或无访问权限`。成功形态按模型在
+  进程内记忆。
+- 流首错误：上游会把错误塞进 **HTTP 200 流首**（`event:error` /
+  `proxy_error` / `upstream_error`）。必须预读流头判错，例如 40301
+  「模型不可见或无访问权限」→ 403 换号；40100/40101 → 401 登录失效；
+  40302 → 封禁。
+- 流中额度 / 推广文案：`免费额度` / `额度已用完` / `额度用完` / `额度用尽` /
+  `额度不足` / `余额不足` / `积分不足` / `积分用完` / `请升级套餐` /
+  `升级套餐` / `quota exceeded` / `insufficient balance` / `insufficient
+  credit` / `insufficient quota` / `out of credit` / `payment required` /
+  `free quota`。所在 data 行整行替换为中立 error 事件，并给账号**硬冷却
+  12 小时**（`QUOTA_COOLDOWN_SECONDS = 12 * 3600`）。
+- 错误分级：402 或命中额度文案 → 402 硬冷却；429 → 短冷却（按
+  `Retry-After` 或平台默认）；40100 / 40101 / `token rejected` /
+  `refresh token was rejected` → 401 会话失效；40302 等 → 封禁；5xx →
+  换号；其它 4xx → 客户端错误，原状态上抛不换号。
+
+登录（OAuth 授权码 + 本机回环）
+-------------------------------
+
+- 登录页地址查询：
+  `GET https://api-overmind.youdao.com/openapi/get/luna/hardware/lobsterai/prod/login-url`
+  （`data.value` 以 `https://` 开头且 `code == 0`，缓存 600 秒，3 秒超时，
+  失败回落 `https://lobsterai.youdao.com/portal#/login`）。
+- `appendLoginParams`：URL 有 hash 时拆 `hashPath?hashQuery`，同名参数覆盖
+  合并后写回 hash；无 hash 写普通 query。
+  `buildLoginUrl`：`returnTo = appendLoginParams(loginBase,
+  {source:'electron', electronLogin:'success'})`；
+  `redirectWithReturn = appendCallbackReturnTo(redirectUri, returnTo)`；
+  最终 `appendLoginParams(loginBase, {source:'electron',
+  redirect_uri:redirectWithReturn, state})`。
+- `state` 为 24 字节 urlsafe 随机串；本机回环 `http://127.0.0.1:<port>/auth/callback`
+  只认 GET，端口可由内核分配（0）或由调用方传 `callback_port` 让客户端托管。
+- 回调响应：缺 code → 400「登录回调缺少授权码，请重新登录。」；state 不等 →
+  400「登录状态校验失败，请重新登录。」；成功 200「登录已完成，可以关闭此页面
+  并返回面板。」；非本机 Host → 403；其它路径 → 404 `text/plain` “Not found”；
+  非 GET → 405。
+- `POST /api/auth/exchange`，body `{authCode, keyfrom, firstKeyfrom,
+  latestKeyfrom, version}`；成功 `code == 0`，`data.accessToken` /
+  `data.refreshToken` / `data.user{email, yid, userId, nickname, name, id}` /
+  `data.quota`。企业上下文从
+  `enterpriseContext/accountContext/organizationContext/context/user/data`
+  递归找（深度 ≤ 4）`enterpriseId` / `accountMode` / `enterpriseName`。
+- `parseCallbackInput`（粘贴兜底）：strip 引号；空 →「请粘贴登录跳转后的回调
+  地址或授权码」；`^[a-z][a-z0-9+.-]*://` 视作 URL；无 code 且有
+  `redirect_uri` →「你粘贴的是登录页链接…」；无 code → 两套文案；state 不
+  匹配 →「LobsterAI 登录回调 state 不匹配，请重新登录」；含空白 →「无法识别
+  输入内容…」；否则当裸授权码，交给上游兑换判真伪。
+
+签到（活动三步）
+----------------
+
+- ① `GET /api/client-activities/slot?placement=desktop_sidebar&
+  clientVersion=2026.11.16&containerApiVersion=2&platform=win32&keyfrom=…`
+  → `slotState == "available"` + `activity{activityCode,
+  activityType == "daily_check_in", configRevision}`。
+- ② `GET /api/client-activities/{code}/context?configRevision=N&keyfrom=…`
+  → `state{claimedToday/completed/claimedCredits/rewardCredits/claimedDays/
+  timezone}`、`lifecycleState`、`loginRequired/authenticated`；`until` 为
+  Asia/Shanghai 次日 0 点。
+- ③ `POST /api/client-activities/{code}/actions/check_in`，body
+  `{configRevision:N, idempotencyKey:<uuid>, payload:{}}` →
+  `result.creditsGranted / claimedDays`；幂等。
+- 业务码：`51101` 活动不可用；`51102` 需要登录（401）；`51104` 今日已领取
+  （成功）；`51106` 配置版本过期（重读 context 再提交一次）。所有 activity
+  请求都带 `keyfrom`；响应头 `X-Magpie-Sign-In: kept` 时即使是 401/403 也不
+  按登录失效处理。
+
+积分与用量
+----------
+
+- `GET /api/user/profile-summary` 的 `totalCreditsRemaining` 是**权威**余额判据
+  （包含活动积分，≤0 即无积分）；`creditItems[]{label,labelEn,type,
+  creditsRemaining,expiresAt}` 给明细分与到期时间。
+- `GET /api/user/quota` 补套餐字段：`limit/used`、`freeCreditsTotal/Used`、
+  `monthlyCreditsLimit/Used`、`dailyCreditsLimit/Used`、`creditsLimit/Used`、
+  `creditsRemaining`、`planName/subscriptionStatus`、
+  `periodEndExclusive/periodEnd/nextResetAt/resetAt/expireAt`、
+  `subscriptionEndAt/subscriptionExpireAt`、`userName`。
+- `GET /api/invitation/progress` 给邀请进度（面板展示用）。
+- 对话模型目录条目里 `costMultiplier` 是积分倍率（`limitedFreeActive` 模型
+  视为免费、不显示倍率）。
+
+本仓库的落点
+------------
+
+- `server/platforms/lobsterai/constants.py`：端点、版本 / 能力头、默认值、
+  超时、Kimi K3 常量、思考档位阶梯、兜底模型快照。
+- `server/platforms/lobsterai/store.py`：账号存储（`lb_` 前缀、
+  `accessToken` / `refreshToken` 两字段、uid 派生、access JWT 剩余寿命）。
+- `server/platforms/lobsterai/catalog.py`：目录归一（过滤虚拟模型与不可见条目、
+  上下文 / 输出、Kimi K3 固定值、`thinkingConfig` 归一、档位解析）。
+- `server/platforms/lobsterai/client.py`：`build_body`（含 Kimi K3 契约与
+  `lobsterai_options`）、思考档位重试阶梯、流首预读判错、`_LobsterStream`
+  （额度文案整行替换 + 硬冷却 + `[DONE]` 收尾 + 非流式聚合）、目录 /
+  兑换 / 续期（异步与同步）/ 额度 / 积分 / 邀请 / 活动签到三步。
+- `server/platforms/lobsterai/login.py`：OAuth 授权码登录（查询登录页、
+  `appendLoginParams` / `buildLoginUrl`、本机回环 HTTP、state 校验、
+  `parseCallbackInput`、单飞兑换落盘、客户端托管回调端口）。
+- `server/platforms/lobsterai/adapter.py`：`LobsteraiAdapter`（导入、续期、
+  401 刷新重试、签到、积分快照、用量、登录转发）。
+- `server/services/renew.py`：`refresh_lobsterai_all`（按 accessToken 的 JWT
+  到期进入 2 小时窗口时续期；没有 refreshToken 的账号跳过）。
+- `server/tests/test_platform_lobsterai_adapter.py`：全部离线桩测试，禁真实
+  网络。
