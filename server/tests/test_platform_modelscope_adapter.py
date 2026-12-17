@@ -91,6 +91,33 @@ class ModelscopeStoreTest(unittest.TestCase):
             with self.subTest(raw=raw):
                 self.assertEqual(store.normalize_token(raw), _TOKEN)
 
+    def test_split_key_and_web_cookie(self) -> None:
+        session = 'eyJhbGciOiJIUzI1NiJ9.eyJ1aWQiOjF9.sig'
+        # 网页登录态不是访问令牌：当 Cookie 存，不能拿去当 Bearer。
+        self.assertEqual(store.normalize_key(f'm_session_id={session}; xsrf=x'),
+                         '')
+        self.assertEqual(store.normalize_cookie(f'm_session_id={session}; xsrf=x'),
+                         f'm_session_id={session}; xsrf=x')
+        self.assertEqual(store.normalize_cookie(session),
+                         f'm_session_id={session}')
+        # 裸会话值尾部带 base64url 填充 `=` 仍要补回 Cookie 名。
+        padded = 'eyJhbGciOiJIUzI1NiJ9.eyJ1aWQiOjF9.sig='
+        self.assertEqual(store.normalize_cookie(padded),
+                         f'm_session_id={padded}')
+        # 不带 m_session_id 的整段 Cookie 原样保留。
+        self.assertEqual(store.normalize_cookie('session=abc; other=1'),
+                         'session=abc; other=1')
+        # `m_session_id` 里本来就是 `ms-...` 令牌：归访问令牌。
+        self.assertEqual(store.normalize_key(f'Cookie: m_session_id={_TOKEN}; q=1'),
+                         _TOKEN)
+        self.assertEqual(store.normalize_cookie(f'm_session_id={_TOKEN}; q=1'),
+                         '')
+        self.assertEqual(store.split_credential(f'm_session_id={_TOKEN}; q=1'),
+                         (_TOKEN, ''))
+        # 同值在不同区域必须派生不同 uid。
+        self.assertNotEqual(store.derive_uid('cn', f'm_session_id={session}'),
+                            store.derive_uid('global', f'm_session_id={session}'))
+
     def test_normalize_realm_aliases(self) -> None:
         for value in ('cn', 'china', 'modelscope.cn', '国内版', ''):
             self.assertEqual(store.normalize_realm(value), 'cn')
@@ -306,6 +333,63 @@ class ModelscopeClientTest(unittest.TestCase):
                 asyncio.run(client.login_info('cn', _TOKEN))
         self.assertEqual(caught.exception.code, 'bad_upstream')
 
+    def test_cookie_headers_forwards_whole_cookie_and_xsrf(self) -> None:
+        full = 'm_session_id=session-value; xsrf=shake-value; other=1'
+        headers = client._cookie_headers(full)
+        self.assertEqual(headers['Cookie'], full)
+        self.assertEqual(headers['X-XSRF-TOKEN'], 'shake-value')
+        # `ms-...` 令牌仍按 `m_session_id` 发送，不凭空多出 XSRF 头。
+        headers = client._cookie_headers(_TOKEN)
+        self.assertEqual(headers['Cookie'], f'm_session_id={_TOKEN}')
+        self.assertNotIn('X-XSRF-TOKEN', headers)
+
+    def test_discover_key_sync_prefers_api_inference_and_skips_expired(self) \
+            -> None:
+        rows = [
+            {'SdkTokenName': 'write', 'SdkToken': _TOKEN, 'Scope': 'write'},
+            {'SdkTokenName': 'infer', 'SdkToken': _TOKEN_B,
+             'Scope': 'api-inference'},
+            {'SdkTokenName': 'dead', 'SdkToken': 'ms-deadbeef00',
+             'Scope': 'api-inference',
+             'ExpiresAt': '2001-01-01T00:00:00Z'},
+        ]
+        calls: list[tuple[str, str]] = []
+
+        def fake_tokens(realm, credential, *, proxy, timeout):
+            calls.append((realm, credential))
+            return rows
+
+        def fake_create(*args, **kwargs):
+            raise AssertionError('已有可用令牌，不应再新建')
+
+        with mock.patch.object(client, '_sync_tokens', new=fake_tokens), \
+                mock.patch.object(client, '_sync_create_token',
+                                  new=fake_create):
+            key = client.discover_key_sync('cn', 'm_session_id=sess; xsrf=x')
+        self.assertEqual(key, _TOKEN_B)
+        self.assertEqual(calls, [('cn', 'm_session_id=sess; xsrf=x')])
+
+    def test_discover_key_sync_creates_token_when_none_exists(self) -> None:
+        seen = {'created': False, 'name': '', 'scope': ''}
+
+        def fake_tokens(realm, credential, *, proxy, timeout):
+            if not seen['created']:
+                return []
+            return [{'SdkTokenName': seen['name'], 'SdkToken': _TOKEN,
+                     'Scope': seen['scope']}]
+
+        def fake_create(realm, credential, *, name, scope, proxy, timeout):
+            seen.update({'created': True, 'name': name, 'scope': scope})
+            return ''
+
+        with mock.patch.object(client, '_sync_tokens', new=fake_tokens), \
+                mock.patch.object(client, '_sync_create_token',
+                                  new=fake_create):
+            key = client.discover_key_sync('global', 'm_session_id=sess')
+        self.assertEqual(key, _TOKEN)
+        self.assertEqual(seen['scope'], C.AUTO_TOKEN_SCOPES[0])
+        self.assertTrue(seen['name'].startswith(C.AUTO_TOKEN_NAME))
+
 
 class ModelscopeAdapterTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -371,6 +455,49 @@ class ModelscopeAdapterTest(unittest.TestCase):
                 {'key': _TOKEN_B, 'uid': uid, 'realm': 'global'})
         self.assertEqual(caught.exception.code, 'realm_mismatch')
 
+    def test_import_web_cookie_discovers_key_and_keeps_cookie(self) -> None:
+        session = 'eyJhbGciOiJIUzI1NiJ9.eyJ1aWQiOjF9.sig'
+        full = f'm_session_id={session}; xsrf=xsrfvalue'
+        seen: dict = {}
+
+        def fake_discover(realm, credential, **kwargs):
+            seen['realm'] = realm
+            seen['cookie'] = credential
+            return _TOKEN
+
+        with mock.patch.object(client, 'discover_key_sync',
+                               new=fake_discover):
+            public = self.adapter.import_account(
+                {'cookie': full, 'realm': 'cn'})
+        self.assertEqual(seen['realm'], 'cn')
+        self.assertEqual(seen['cookie'], full)
+        self.assertTrue(public['has_api_key'])
+        self.assertTrue(public['has_cookie'])
+        self.assertFalse(public['key_auto'])
+        raw = store.read_account(public['uid'])
+        self.assertEqual(raw['apiKey'], _TOKEN)
+        self.assertEqual(raw['cookie'], full)
+
+        # 同一段 Cookie 再次导入（这次换号失败）仍是同一条记录，旧令牌不丢。
+        with mock.patch.object(client, 'discover_key_sync',
+                               new=lambda *a, **k: ''):
+            again = self.adapter.import_account({'cookie': full})
+        self.assertEqual(again['uid'], public['uid'])
+        self.assertEqual(store.read_account(public['uid'])['apiKey'], _TOKEN)
+
+    def test_import_web_cookie_keeps_account_when_discovery_fails(self) -> None:
+        session = 'eyJhbGciOiJIUzI1NiJ9.eyJ1aWQiOjF9.sig'
+        cookie = f'm_session_id={session}'
+        with mock.patch.object(client, 'discover_key_sync',
+                               new=lambda *a, **k: ''):
+            public = self.adapter.import_account({'cookie': cookie})
+        self.assertFalse(public['has_api_key'])
+        self.assertTrue(public['has_cookie'])
+        self.assertTrue(public['key_auto'])
+        raw = store.read_account(public['uid'])
+        self.assertEqual(raw['apiKey'], '')
+        self.assertEqual(raw['cookie'], cookie)
+
     # ── 前缀 / 注册 ───────────────────────────────────────
     def test_prefix_and_legacy_routes(self) -> None:
         self.assertEqual(self.adapter.model_prefix_for('cn'), 'modelscopecn/')
@@ -397,9 +524,9 @@ class ModelscopeAdapterTest(unittest.TestCase):
         self.assertTrue(self.adapter.supports_checkin)
         self.assertTrue(self.adapter.realm_aware)
         self.assertTrue(self.adapter.supports_key_import)
-        self.assertFalse(self.adapter.supports_cookie_import)
+        self.assertTrue(self.adapter.supports_cookie_import)
         self.assertFalse(self.adapter.supports_web_login)
-        self.assertEqual(self.adapter.import_fields, ())
+        self.assertEqual(self.adapter.import_fields, ('key', 'cookie'))
         self.assertEqual(self.adapter.homepage, 'https://modelscope.cn')
         self.assertEqual(self.adapter.homepage_intl,
                          'https://www.modelscope.ai')
@@ -846,6 +973,86 @@ class ModelscopeAdapterTest(unittest.TestCase):
         raw = store.read_account(uid)
         self.assertEqual(raw['loginState'], '正常')
         self.assertIn('bind aliyun', raw['lastRefreshError'])
+
+    def test_chat_web_cookie_discovers_key_lazily_and_persists(self) -> None:
+        session = 'eyJhbGciOiJIUzI1NiJ9.eyJ1aWQiOjF9.sig'
+        cookie = f'm_session_id={session}'
+        uid = _seed(self.adapter, '', realm='cn', uid='ms_cookie',
+                    cookie=cookie)
+        seen: dict = {}
+
+        async def fake_discover(realm, credential, **kwargs):
+            self.assertEqual(realm, 'cn')
+            self.assertEqual(credential, cookie)
+            return _TOKEN
+
+        async def fake_chat(auth, payload, **kwargs):
+            seen['auth'] = auth
+            return {'choices': [{'message': {'content': 'ok'}}],
+                    'usage': {'total_tokens': 1}}
+
+        with mock.patch.object(client, 'discover_key', new=fake_discover), \
+                mock.patch.object(client, 'chat', new=fake_chat):
+            asyncio.run(self.adapter.chat(
+                'Qwen/Qwen3.5-27B',
+                {'messages': [{'role': 'user', 'content': 'hello'}]},
+                ChatContext(realm='cn')))
+        self.assertEqual(seen['auth'], {'key': _TOKEN, 'realm': 'cn'})
+        raw = store.read_account(uid)
+        self.assertEqual(raw['apiKey'], _TOKEN)
+        self.assertEqual(raw['cookie'], cookie)
+
+    def test_chat_web_cookie_discovery_failure_does_not_expire(self) -> None:
+        cookie = 'm_session_id=eyJhbGciOiJ.eyJ1aWQiOjF9.sig'
+        uid = _seed(self.adapter, '', realm='cn', uid='ms_cookie',
+                    cookie=cookie)
+
+        async def fake_discover(*args, **kwargs):
+            return ''
+
+        with mock.patch.object(client, 'discover_key', new=fake_discover):
+            with self.assertRaises(PlatformError) as caught:
+                asyncio.run(self.adapter.chat(
+                    'Qwen/Qwen3.5-27B',
+                    {'messages': [{'role': 'user', 'content': 'hello'}]}))
+        self.assertEqual(caught.exception.code, 'no_api_key')
+        raw = store.read_account(uid)
+        self.assertEqual(raw['loginState'], '正常')
+        self.assertFalse(store.is_disabled(raw))
+
+    def test_refresh_web_cookie_discovers_key_and_validates(self) -> None:
+        session = 'eyJhbGciOiJIUzI1NiJ9.eyJ1aWQiOjF9.sig'
+        cookie = f'm_session_id={session}; xsrf=x'
+        uid = _seed(self.adapter, '', realm='cn', uid='ms_cookie',
+                    cookie=cookie)
+
+        async def fake_discover(realm, credential, **kwargs):
+            self.assertEqual(credential, cookie)
+            return _TOKEN
+
+        async def fake_fetch(auth, **kwargs):
+            self.assertEqual(auth, {'key': _TOKEN, 'realm': 'cn'})
+            return [{'id': 'Qwen/Qwen3.5-27B'}]
+
+        async def fake_session(realm, credential, **kwargs):
+            self.assertEqual(credential, cookie)
+            return {'NickName': '网页用户'}
+
+        async def fake_user_info(realm, token, **kwargs):
+            return {'Email': 'web@example.com'}
+
+        with mock.patch.object(client, 'discover_key', new=fake_discover), \
+                mock.patch.object(client, 'fetch_models', new=fake_fetch), \
+                mock.patch.object(client, 'session_info',
+                                  new=fake_session), \
+                mock.patch.object(client, 'user_info', new=fake_user_info):
+            public = asyncio.run(self.adapter.refresh_account(uid))
+        self.assertTrue(public['has_api_key'])
+        self.assertTrue(public['has_cookie'])
+        self.assertEqual(public['nickname'], '网页用户')
+        self.assertEqual(public['email'], 'web@example.com')
+        self.assertEqual(public['login_state'], '正常')
+        self.assertEqual(store.read_account(uid)['apiKey'], _TOKEN)
 
 
 if __name__ == '__main__':

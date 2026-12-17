@@ -88,8 +88,9 @@ runable.com 的**网页会话 token**（手工粘贴，没有 refresh、没有�
   没有签到、没有积分 / 余额接口。
 - **魔搭 ModelScope（魔搭社区）**（`modelscopecn/` / `modelscopeai/` 前缀，
   旧 `modelscope/` 与 `modelscopecom/` 兼容，§28）：国内站与国际站双区，凭据
-  是 `ms-…` 访问令牌，两站不通用；对话 / 目录走 OpenAI 兼容推理网关，网页
-  Cookie 查魔粒余额与账单；按次注入 `usage.credit`，签到以账单流水核对到账。
+  是 `ms-…` 访问令牌或网页 Cookie（Cookie 自动换出 / 新建令牌），两站不通用；
+  对话 / 目录走 OpenAI 兼容推理网关，网页 Cookie 查魔粒余额与账单；按次注入
+  `usage.credit`，签到以账单流水核对到账。
 
 ---
 
@@ -1101,7 +1102,7 @@ data/platforms/trae/accounts/<uid>.json
 | 商汤小浣熊 | `platforms/raccoon/` | `rc_` | `token` / `refreshToken`（两个 JWT） |
 | 华为云 CodeArts 码道 | `platforms/codearts/` | `ca_` | `accessKeyId` / `secretAccessKey` / `securityToken`（STS）+ `refreshToken` + `dpopJwk` |
 | AutoClaw | `platforms/autoclaw/` | `ac_` | `accessToken` / `refreshToken`（两个 JWT）+ `deviceId` |
-| 魔搭 ModelScope | `platforms/modelscope/` | `ms_` | `apiKey`（`ms-…` 访问令牌，按 `realm` 分池） |
+| 魔搭 ModelScope | `platforms/modelscope/` | `ms_` | `apiKey`（`ms-…` 访问令牌）+ 可选 `cookie`（网页会话，自动换出 / 新建令牌），按 `realm` 分池 |
 
 三个新平台（Discovery / Kilo / Cline）与豆包都**没有** `desktopPath`：它们不读也
 不回写本机客户端，`import_from_desktop` 不存在，管理端的「从本机导入」入口不会
@@ -3899,6 +3900,24 @@ DevEco Code **没有签到、没有积分 / 余额接口**：`checkin` 明确返
 `Authorization: Bearer`；网页链路（签到 / 余额 / 账单 / 今日用量）用
 `Cookie: m_session_id=<token>`；`/openapi/v1/users/me` 用 Bearer。导入接受裸
 令牌、`Bearer …` 或整段 Cookie 并清洗；不做网页登录 / 扫码 / 自动注册。
+
+导入能力位：`supports_key_import=True`、`supports_cookie_import=True`、
+`import_fields=('key', 'cookie')`。`import_account` 按输入形状分流：`ms-…`
+令牌（含 `m_session_id=ms-…`）存进 `apiKey`；其余整段网页 Cookie（含
+`m_session_id=…; xsrf=…` 或裸会话 JWT）存进 `cookie`，两种凭据分开落盘。
+只贴网页 Cookie 时，导入阶段同步调用网页令牌接口：
+
+| 用途 | 接口 | 口径 |
+| --- | --- | --- |
+| 列出访问令牌 | `GET /api/v1/users/tokens/list`（Cookie） | `Data.SdkTokens[*]` 含 `SdkTokenName` / `SdkToken`（完整 `ms-…`）/ `ExpiresAt` / `Scope` |
+| 新建访问令牌 | `POST /api/v1/users/tokens`（Cookie） | `{TokenName, ExpireMonths: 1200, Scope: 'api-inference'}`；清单为空时才建 |
+| 验证网页会话 | `GET /api/v1/users/info`（Cookie） | 只读用户信息，**不触发签到**（区别于 `login/info`） |
+
+自动获取规则：清单里已有未过期令牌时优先选 `api-inference`，其次 `write` /
+`admin`，`read` 最后；没有可用令牌就新建一把（必要时回读清单）。换不到不
+阻断导入（账号仍可用 Cookie 签到 / 查余额）；「刷新」与对话前会重试，拿到后
+回写 `apiKey`。发网页请求时整段 Cookie 原样回放，Cookie 里带 `xsrf` /
+`csrf_token` 时自动补 `X-XSRF-TOKEN` 头。
 
 ### 28.2 模型目录与计费
 

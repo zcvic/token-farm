@@ -99,8 +99,11 @@
     GLM-5.3 把思维链混在 `content` 里，适配器拆到 `reasoning_content`。
   · 魔搭 ModelScope（modelscope）—— 原生实现（魔搭社区），分国内 / 国际两站，
     模型名以 `modelscopecn/` / `modelscopeai/` 为前缀（旧式 `modelscope/` 与
-    `modelscopecom/` 兼容）。凭证是一段 `ms-...` 访问令牌：对话 / 模型目录走
-    `Authorization: Bearer`，签到 / 余额 / 账单走 `m_session_id` Cookie。
+    `modelscopecom/` 兼容）。凭证可以是 `ms-...` 访问令牌，或网页 Cookie：令牌
+    用于对话 / 模型目录走 `Authorization: Bearer`，也当 `m_session_id` Cookie
+    用于签到 / 余额 / 账单；只有网页 Cookie 时导入 / 刷新 / 对话前会自动列出
+    网页令牌清单并换出（没有就新建）`ms-...` 令牌，`apiKey` 与 `cookie` 分开
+    存储。
     按次扣魔粒（`/v1/models` 不带单价，快照里没有的模型不猜）；签到以账单
     `EARN` 流水核对实际到账，不把「登录接口 200」当成成功。
   · 组合（combo）—— **虚拟平台**：没有账号，只把 `combo/<name>` 按权重

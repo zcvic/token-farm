@@ -62,6 +62,17 @@ BALANCE_PATH = '/openapi/v1/magicubes/balance'
 TRANSACTIONS_PATH = '/openapi/v1/magicubes/transactions'
 RATE_LIMIT_PATH = '/api/v1/inference/rate-limit'
 ME_PATH = '/openapi/v1/users/me'
+# 网页登录态只读用户信息：不触发签到，用来验证整段 Cookie 是否仍然有效。
+INFO_PATH = '/api/v1/users/info'
+# 访问令牌管理（网页 Cookie 鉴权）：列表返回完整 `ms-...`（页面自己要展示
+# / 复制它），创建用于「只贴了网页 Cookie」的账号自动补一把对话令牌。
+TOKENS_PATH = '/api/v1/users/tokens'
+TOKENS_LIST_PATH = '/api/v1/users/tokens/list'
+
+# 自动创建访问令牌的默认值（与网页「新建令牌 → 长期使用」同口径）。
+AUTO_TOKEN_NAME = 'workbuddy'
+AUTO_TOKEN_MONTHS = 1200
+AUTO_TOKEN_SCOPES = ('api-inference', 'write')
 
 # 签到 / 每日发放的账单规则键（`transactions` 里的 `rule_key`）。
 DAILY_RULES = ('daily_active', 'aliyun_bindlogin')

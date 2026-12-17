@@ -48,15 +48,17 @@ class CookieImportCapabilityTest(unittest.TestCase):
 
     def test_other_platforms_do_not_advertise_cookie_import(self) -> None:
         for name in ('trae', 'qoder', 'loomy', 'minimax', 'discovery',
-                     'kilo', 'cline', 'modelscope'):
+                     'kilo', 'cline'):
             with self.subTest(platform=name):
                 self.assertFalse(self.items[name].get('supports_cookie_import'),
                                  name)
 
     def test_dual_credential_platforms_advertise_cookie_import(self) -> None:
         # 白鹿 / 墨宝 / Tabbit / AStudio / Meoo 的网页 Cookie 是可选第二凭据，
-        # 面板要能把整段 Cookie 直接粘进来。
-        for name in ('bailu', 'mobook', 'tabbit', 'astudio', 'meoo'):
+        # 面板要能把整段 Cookie 直接粘进来；魔搭的网页 Cookie 可自动换出 / 新建
+        # `ms-` 访问令牌，也允许只贴 Cookie。
+        for name in ('bailu', 'mobook', 'tabbit', 'astudio', 'meoo',
+                     'modelscope'):
             with self.subTest(platform=name):
                 self.assertTrue(self.items[name].get('supports_cookie_import'),
                                 name)
@@ -64,14 +66,13 @@ class CookieImportCapabilityTest(unittest.TestCase):
     def test_dual_credential_platforms_advertise_import_fields(self) -> None:
         # 面板据此把「一段凭据一个输入框」。值都是 import_account 认的别名；
         # Tabbit 的 token 与 Cookie 是同一个值，不能拆成两个框。
-        for name in ('bailu', 'mobook', 'astudio', 'discovery'):
+        for name in ('bailu', 'mobook', 'astudio', 'discovery', 'modelscope'):
             with self.subTest(platform=name):
                 self.assertEqual(self.items[name].get('import_fields'),
                                  ['key', 'cookie'], name)
         self.assertEqual(self.items['meoo'].get('import_fields'),
                          ['key', 'project_ak', 'cookie'])
         self.assertEqual(self.items['tabbit'].get('import_fields'), [])
-        self.assertEqual(self.items['modelscope'].get('import_fields'), [])
         self.assertEqual(PlatformAdapter.import_fields, ())
 
     def test_platforms_advertise_homepage(self) -> None:

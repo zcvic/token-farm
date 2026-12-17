@@ -25,6 +25,8 @@
 from __future__ import annotations
 
 import json
+import re
+import time
 from typing import AsyncIterator
 
 import httpx
@@ -33,11 +35,13 @@ from ... import config
 from .. import openai_gateway as gw
 from ..base import PlatformError
 from . import constants as C
-from .store import normalize_realm, normalize_token
+from .store import (epoch_from_time, is_access_token, normalize_cookie,
+                    normalize_key, normalize_realm, normalize_token)
 
 __all__ = ['chat', 'open_chat', 'iter_chunks', 'fetch_models', 'login_info',
-           'user_info', 'balance', 'transactions', 'daily_earnings',
-           'rate_limit', 'realm_of']
+           'user_info', 'session_info', 'balance', 'transactions',
+           'daily_earnings', 'rate_limit', 'tokens', 'create_token',
+           'discover_key', 'discover_key_sync', 'realm_of']
 
 _LANE = 'modelscope'
 
@@ -68,12 +72,30 @@ def _bearer_headers(token: str, *, accept: str = 'application/json') -> dict:
     }
 
 
-def _cookie_headers(token: str) -> dict:
-    return {
-        'Cookie': f'm_session_id={token}',
+# 网页 Cookie 里的 CSRF 值（页面请求头会回填 `X-XSRF-TOKEN`）。整段 Cookie
+# 里通常带 `xsrf=` / `csrf_token=`；只有 `m_session_id` 时不带这个头。
+_XSRF = re.compile(r'(?:xsrf|csrf_token)\s*=\s*([^;,\s]+)', re.I)
+
+
+def _cookie_headers(credential: str) -> dict:
+    """网页接口请求头。
+
+    `credential` 可能是整段 Cookie（导入时粘贴的网页登录态），也可能是一段
+    `ms-...` 访问令牌（它同样能当 `m_session_id` 用）。整段 Cookie 原样回放，
+    其余值补上 `m_session_id=`。
+    """
+    text = str(credential or '').strip()
+    cookie = text if ('=' in text or ';' in text) else f'm_session_id={text}'
+    headers = {
+        'Cookie': cookie,
         'Accept': 'application/json',
+        'Content-Type': 'application/json',
         'User-Agent': C.WEB_UA,
     }
+    match = _XSRF.search(cookie)
+    if match:
+        headers['X-XSRF-TOKEN'] = match.group(1)
+    return headers
 
 
 # ── 信封 ────────────────────────────────────────────────────
@@ -229,23 +251,31 @@ async def _request(method: str, url: str, *, headers: dict[str, str],
     return payload
 
 
-async def _web_get(realm: str, path: str, token: str, what: str, *,
-                   auth: str = 'cookie', proxy: str | None = None,
-                   timeout: float = C.WEB_TIMEOUT, query: str = '') -> dict:
-    headers = (_cookie_headers(token) if auth == 'cookie'
-               else _bearer_headers(token))
-    payload = await _request('GET', _site(realm) + path + query,
-                             headers=headers, body=None, proxy=proxy,
-                             timeout=timeout, what=what, secret=token,
+async def _web_call(method: str, realm: str, path: str, credential: str,
+                    what: str, *, auth: str = 'cookie',
+                    proxy: str | None = None, timeout: float = C.WEB_TIMEOUT,
+                    query: str = '', body: dict | None = None) -> dict:
+    headers = (_cookie_headers(credential) if auth == 'cookie'
+               else _bearer_headers(credential))
+    payload = await _request(method, _site(realm) + path + query,
+                             headers=headers, body=body, proxy=proxy,
+                             timeout=timeout, what=what, secret=credential,
                              realm=realm)
     if not isinstance(payload, dict):
         raise PlatformError(f'{what}响应形状异常', status=502,
                             code='bad_upstream', payload=payload)
     if not _envelope_ok(payload):
         said = _envelope_message(payload) or '上游返回失败'
-        raise PlatformError(f'{what}失败：{gw.body_said(said, secrets=(token,))}',
+        raise PlatformError(f'{what}失败：{gw.body_said(said, secrets=(credential,))}',
                             status=502, code='bad_upstream', payload=payload)
     return payload
+
+
+async def _web_get(realm: str, path: str, token: str, what: str, *,
+                   auth: str = 'cookie', proxy: str | None = None,
+                   timeout: float = C.WEB_TIMEOUT, query: str = '') -> dict:
+    return await _web_call('GET', realm, path, token, what, auth=auth,
+                           proxy=proxy, timeout=timeout, query=query)
 
 
 # ── 推理链路 ────────────────────────────────────────────────
@@ -393,21 +423,285 @@ async def user_info(realm: str, token: str, *, proxy: str | None = None,
     return _envelope_data(payload)
 
 
+async def session_info(realm: str, token: str, *, proxy: str | None = None,
+                       timeout: float = C.WEB_TIMEOUT) -> dict:
+    """`GET /api/v1/users/info`（Cookie）：只读账号信息，**不触发签到**。
+
+    导入 / 刷新只拿到网页 Cookie 的账号时用它验证会话是否还有效——不能用
+    `login/info`，那个接口会顺带签一次到。
+    """
+    payload = await _web_get(realm, C.INFO_PATH, token, '魔搭网页会话',
+                             auth='cookie', proxy=proxy, timeout=timeout)
+    return _envelope_data(payload)
+
+
+def _token_rows(payload: object) -> list[dict]:
+    data = _envelope_data(payload)
+    rows = data.get('SdkTokens')
+    if rows is None:
+        rows = data.get('sdk_tokens')
+    if rows is None:
+        rows = data.get('tokens')
+    if not isinstance(rows, list):
+        return []
+    return [row for row in rows if isinstance(row, dict)]
+
+
+def _token_value(row: dict) -> str:
+    for key in ('SdkToken', 'sdk_token', 'Token', 'token', 'AccessToken',
+                'access_token'):
+        value = str(row.get(key) or '').strip()
+        if is_access_token(value):
+            return value
+    return ''
+
+
+def _token_expired(row: dict) -> bool:
+    """令牌是否已过期；读不出到期时间时不猜（当作仍可用）。"""
+    raw = (row.get('ExpiresAt') or row.get('expires_at')
+           or row.get('ExpireAt') or row.get('expire_at'))
+    seconds = epoch_from_time(raw)
+    return bool(seconds) and seconds < time.time()
+
+
+def _pick_token(rows: list[dict], prefer_name: str = '') -> str:
+    """从网页令牌清单里挑一把能对话的 `ms-...`。
+
+    优先 `api-inference`（细粒度、正对推理），其次 `write` / `admin`，
+    未知范围次之，`read` 最后；已过期的跳过。同名（刚创建的）优先。
+    """
+    best = ''
+    best_rank = 99
+    for row in rows:
+        token = _token_value(row)
+        if not token or _token_expired(row):
+            continue
+        scope = str(row.get('Scope') or row.get('scope') or '').strip().lower()
+        if 'api-inference' in scope:
+            rank = 0
+        elif scope in ('write', 'admin') or 'write' in scope or 'admin' in scope:
+            rank = 1
+        elif not scope:
+            rank = 2
+        else:
+            rank = 3
+        name = str(row.get('SdkTokenName') or row.get('sdk_token_name')
+                   or row.get('TokenName') or row.get('name') or '').strip()
+        if prefer_name and name == prefer_name:
+            rank -= 0.5
+        if rank < best_rank:
+            best = token
+            best_rank = rank
+    return best
+
+
+def _token_from_create(payload: object) -> str:
+    """创建接口可能在 `Data.SdkToken` / `Data.Token` 里直接回新令牌。"""
+    data = _envelope_data(payload)
+    for key in ('SdkToken', 'sdk_token', 'Token', 'token', 'AccessToken',
+                'access_token'):
+        value = str(data.get(key) or '').strip()
+        if is_access_token(value):
+            return value
+    return ''
+
+
+async def tokens(realm: str, credential: str, *, proxy: str | None = None,
+                 timeout: float = C.WEB_TIMEOUT) -> list[dict]:
+    """网页访问令牌清单（Cookie）：`Data.SdkTokens`，含完整 `ms-...`。"""
+    payload = await _web_get(realm, C.TOKENS_LIST_PATH, credential,
+                             '魔搭访问令牌查询', auth='cookie', proxy=proxy,
+                             timeout=timeout)
+    return _token_rows(payload)
+
+
+async def create_token(realm: str, credential: str, *, name: str,
+                       scope: str = 'api-inference', months: int | None = None,
+                       proxy: str | None = None,
+                       timeout: float = C.WEB_TIMEOUT) -> str:
+    """用网页 Cookie 新建一把访问令牌（网页「新建令牌」同款接口）。
+
+    返回新令牌；接口不直接回明文时退回空串，由调用方再查一次清单。
+    """
+    body = {
+        'TokenName': str(name or C.AUTO_TOKEN_NAME),
+        'ExpireMonths': int(months if months is not None
+                            else C.AUTO_TOKEN_MONTHS),
+        'Scope': str(scope or 'api-inference'),
+    }
+    payload = await _web_call('POST', realm, C.TOKENS_PATH, credential,
+                              '魔搭访问令牌创建', auth='cookie', proxy=proxy,
+                              timeout=timeout, body=body)
+    return _token_from_create(payload)
+
+
+async def discover_key(realm: str, credential: str, *, proxy: str | None = None,
+                       timeout: float = C.WEB_TIMEOUT) -> str:
+    """网页 Cookie → `ms-...`：先找已有令牌，没有就新建一把。
+
+    已经是访问令牌就直接返回（幂等）。任何一步失败都返回空串，由调用方
+    决定「保留 Cookie、稍后刷新再试」还是当作登录失效。
+    """
+    key = normalize_key(credential)
+    if key:
+        return key
+    cookie = normalize_cookie(credential)
+    if not cookie:
+        return ''
+    try:
+        picked = _pick_token(await tokens(realm, cookie, proxy=proxy,
+                                          timeout=timeout))
+    except PlatformError as exc:
+        if exc.code == 'proxy_invalid':
+            raise
+        return ''
+    if picked:
+        return picked
+    name = f'{C.AUTO_TOKEN_NAME}-{int(time.time())}'
+    for scope in C.AUTO_TOKEN_SCOPES:
+        try:
+            created = await create_token(realm, cookie, name=name, scope=scope,
+                                         proxy=proxy, timeout=timeout)
+        except PlatformError as exc:
+            if exc.code == 'proxy_invalid':
+                raise
+            continue
+        if created:
+            return created
+        try:
+            picked = _pick_token(await tokens(realm, cookie, proxy=proxy,
+                                              timeout=timeout),
+                                 prefer_name=name)
+        except PlatformError as exc:
+            if exc.code == 'proxy_invalid':
+                raise
+            picked = ''
+        if picked:
+            return picked
+    return ''
+
+
+def _sync_call(method: str, realm: str, path: str, credential: str, what: str,
+               *, proxy: str | None = None, timeout: float = C.WEB_TIMEOUT,
+               body: dict | None = None) -> dict:
+    """`_web_call` 的同步版：导入流程在**线程**里跑（`to_thread`），而共享的
+    `config.http_client` 连接池绑在事件循环上，不能跨线程用。
+    """
+    headers = _cookie_headers(credential)
+    selected = gw.selected_proxy(proxy)
+    kwargs: dict = {'timeout': timeout, 'trust_env': False}
+    if selected:
+        kwargs['proxy'] = selected
+    url = _site(realm) + path
+    try:
+        with httpx.Client(**kwargs) as client:
+            response = client.request(
+                method, url, headers=headers,
+                content=(json.dumps(body, ensure_ascii=False).encode('utf-8')
+                         if body is not None else None))
+    except httpx.HTTPError as exc:
+        raise gw.network_error(f'魔搭 {what}', exc) from exc
+    text = response.text
+    payload = _json_text(text)
+    if response.status_code >= 400:
+        raise _error(response.status_code, text, payload, what=what,
+                     secret=credential, realm=realm,
+                     retry_after=_retry_header(response))
+    if not isinstance(payload, dict):
+        raise PlatformError(f'{what}响应形状异常', status=502,
+                            code='bad_upstream', payload=payload)
+    if not _envelope_ok(payload):
+        said = _envelope_message(payload) or '上游返回失败'
+        raise PlatformError(
+            f'{what}失败：{gw.body_said(said, secrets=(credential,))}',
+            status=502, code='bad_upstream', payload=payload)
+    return payload
+
+
+def _sync_tokens(realm: str, credential: str, *, proxy: str | None,
+                 timeout: float) -> list[dict]:
+    return _token_rows(_sync_call('GET', realm, C.TOKENS_LIST_PATH, credential,
+                                  '魔搭访问令牌查询', proxy=proxy,
+                                  timeout=timeout))
+
+
+def _sync_create_token(realm: str, credential: str, *, name: str, scope: str,
+                       proxy: str | None, timeout: float) -> str:
+    payload = _sync_call(
+        'POST', realm, C.TOKENS_PATH, credential, '魔搭访问令牌创建',
+        proxy=proxy, timeout=timeout,
+        body={'TokenName': str(name or C.AUTO_TOKEN_NAME),
+              'ExpireMonths': int(C.AUTO_TOKEN_MONTHS),
+              'Scope': str(scope or 'api-inference')})
+    return _token_from_create(payload)
+
+
+def discover_key_sync(realm: str, credential: str, *,
+                      proxy: str | None = None,
+                      timeout: float = C.WEB_TIMEOUT) -> str:
+    """`discover_key` 的同步版（导入线程用）。"""
+    key = normalize_key(credential)
+    if key:
+        return key
+    cookie = normalize_cookie(credential)
+    if not cookie:
+        return ''
+    try:
+        picked = _pick_token(_sync_tokens(realm, cookie, proxy=proxy,
+                                          timeout=timeout))
+    except PlatformError as exc:
+        if exc.code == 'proxy_invalid':
+            raise
+        return ''
+    if picked:
+        return picked
+    name = f'{C.AUTO_TOKEN_NAME}-{int(time.time())}'
+    for scope in C.AUTO_TOKEN_SCOPES:
+        try:
+            created = _sync_create_token(realm, cookie, name=name, scope=scope,
+                                         proxy=proxy, timeout=timeout)
+        except PlatformError as exc:
+            if exc.code == 'proxy_invalid':
+                raise
+            continue
+        if created:
+            return created
+        try:
+            picked = _pick_token(_sync_tokens(realm, cookie, proxy=proxy,
+                                             timeout=timeout),
+                                 prefer_name=name)
+        except PlatformError as exc:
+            if exc.code == 'proxy_invalid':
+                raise
+            picked = ''
+        if picked:
+            return picked
+    return ''
+
+
 async def balance(realm: str, token: str, *, proxy: str | None = None,
                   timeout: float = C.WEB_TIMEOUT) -> dict:
     """魔粒余额：`available_balance` / `total_balance` / `frozen_amount`。
 
     官方 Bearer 与网页 Cookie 同一套路径都认；Bearer 被拒时退回 Cookie，
-    两者都被拒才是真的令牌失效。
+    两者都被拒才是真的令牌失效。整段网页 Cookie **不能**当 Bearer（会得到
+    假的 401），这时直接走 Cookie。
     """
-    try:
-        payload = await _web_get(realm, C.BALANCE_PATH, token, '魔粒余额查询',
-                                 auth='bearer', proxy=proxy, timeout=timeout)
-    except PlatformError as exc:
-        if exc.status not in (401, 403):
-            raise
-        payload = await _web_get(realm, C.BALANCE_PATH, token, '魔粒余额查询',
-                                 auth='cookie', proxy=proxy, timeout=timeout)
+    if is_access_token(normalize_key(token)):
+        try:
+            payload = await _web_get(realm, C.BALANCE_PATH, token,
+                                     '魔粒余额查询', auth='bearer',
+                                     proxy=proxy, timeout=timeout)
+        except PlatformError as exc:
+            if exc.status not in (401, 403):
+                raise
+            payload = await _web_get(realm, C.BALANCE_PATH, token,
+                                     '魔粒余额查询', auth='cookie',
+                                     proxy=proxy, timeout=timeout)
+    else:
+        payload = await _web_get(realm, C.BALANCE_PATH, token,
+                                 '魔粒余额查询', auth='cookie',
+                                 proxy=proxy, timeout=timeout)
     data = _envelope_data(payload)
     available = _num(data.get('available_balance'))
     if available is None:

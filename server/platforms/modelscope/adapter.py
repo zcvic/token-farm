@@ -119,9 +119,10 @@ class ModelscopeAdapter(GatewayAdapter):
     supports_checkin = True
     # 没有可自动化的网页登录；令牌要用户从 modelscope 网页自己复制。
     supports_web_login = False
-    # 凭据是一段 `ms-...` 令牌（不是整段 Cookie），但整段 Cookie 也能清洗出来。
-    supports_cookie_import = False
+    # 两种凭据二选一：`ms-...` 访问令牌，或网页 Cookie（自动换出 / 新建令牌）。
+    supports_cookie_import = True
     supports_key_import = True
+    import_fields = ('key', 'cookie')
     # 国内 / 国际两套账号体系。
     realm_aware = True
     homepage = C.SITES['cn']['homepage']
@@ -160,17 +161,42 @@ class ModelscopeAdapter(GatewayAdapter):
         return None
 
     # ── 凭据 ──────────────────────────────────────────────
+    @staticmethod
+    def _key_of(account: dict) -> str:
+        """账号里的 `ms-...` 访问令牌（对话 / 模型目录用）。"""
+        return store.normalize_key(account.get('apiKey'))
+
+    @staticmethod
+    def _cookie_of(account: dict) -> str:
+        """账号里的网页 Cookie；历史脏数据（Cookie 存进 apiKey）也认。"""
+        cookie = store.normalize_cookie(account.get('cookie'))
+        if not cookie:
+            cookie = store.normalize_cookie(account.get('apiKey'))
+        return cookie
+
+    def _web_credential(self, account: dict) -> str:
+        """网页接口（签到 / 余额 / 账单）的凭据：令牌优先，其次网页 Cookie。"""
+        return self._key_of(account) or self._cookie_of(account)
+
     def _auth(self, account: dict) -> dict:
         return {
-            'key': str(account.get('apiKey') or '').strip(),
+            'key': self._key_of(account),
             'realm': self._realm_of(account),
         }
 
     def _credential(self, account: dict) -> str:
-        return str(account.get('apiKey') or '').strip()
+        """能不能参与调度：有令牌或有网页 Cookie（对话前会自动补令牌）。"""
+        return self._web_credential(account)
 
     # ── 导入 ──────────────────────────────────────────────
     def import_account(self, payload: dict) -> dict:
+        """导入一段 `ms-...` 访问令牌，或一整段网页 Cookie。
+
+        Cookie 只给了网页登录态（没有 `ms-`）时，导入阶段就顺手换一把访问
+        令牌（网页「访问令牌」清单里已有的优先，没有才新建）：对话要用 Bearer，
+        Cookie 本身不能当 Bearer。换不到也不阻断导入——签到 / 余额仍可用，
+        对话前与「刷新」时会再试。
+        """
         if not isinstance(payload, dict):
             raise PlatformError('账号必须是 JSON 对象', status=400,
                                 code='invalid_account')
@@ -180,27 +206,66 @@ class ModelscopeAdapter(GatewayAdapter):
         realm = store.normalize_realm(
             _pick(raw, 'realm', 'site', 'region')
             or _pick(payload, 'realm', 'site', 'region'))
-        token = store.normalize_token(_pick(
+        # 同一个框里可能贴的是令牌，也可能是整段 Cookie（老前端只有一个文本域）；
+        # 先按字段分别清洗，再对主凭据做一次分类兜底。
+        key = store.normalize_key(_pick(
             raw, 'apiKey', 'api_key', 'key', 'token', 'access_token',
-            'accessToken', 'cookie', 'cookies', 'session', 'm_session_id'))
-        if not token:
+            'accessToken'))
+        cookie = store.normalize_cookie(_pick(
+            raw, 'cookie', 'cookies', 'session', 'm_session_id', 'session_id'))
+        if not key:
+            key, fallback_cookie = store.split_credential(_pick(
+                raw, 'apiKey', 'api_key', 'key', 'token', 'access_token',
+                'accessToken', 'cookie', 'cookies', 'session',
+                'm_session_id', 'session_id'))
+            cookie = cookie or fallback_cookie
+        if not key and not cookie:
             raise PlatformError(
-                '需要提供魔搭（ModelScope）的 ms- 令牌：'
-                '可在网页「访问令牌」里创建，也可以粘贴整段 Cookie',
+                '需要提供魔搭（ModelScope）的 ms- 访问令牌，或网页 Cookie：'
+                '令牌可在网页「访问令牌」里创建；Cookie 会自动换出 / 新建令牌',
                 status=400, code='invalid_account')
         explicit_uid = _pick(raw, 'uid')
         try:
-            uid = store.safe_id(explicit_uid) if explicit_uid \
-                else store.derive_uid(realm, token)
+            prov = store.safe_id(explicit_uid) if explicit_uid \
+                else self._resolve_uid(key, cookie, realm)
         except ValueError as exc:
             raise PlatformError(str(exc), status=400,
                                 code='invalid_account') from exc
-
-        old = store.read_account(uid) or {}
+        old = store.read_account(prov) or {}
         if old and store.normalize_realm(old.get('realm')) != realm:
             raise PlatformError('该账号已属于另一个站点，请按对应区域导入',
                                 status=409, code='realm_mismatch')
 
+        proxy = _pick(raw, 'proxy', 'egress') or str(old.get('proxy') or '')
+        if not key and cookie:
+            try:
+                key = client.discover_key_sync(
+                    realm, cookie,
+                    proxy=self._proxy_for({'proxy': proxy}),
+                    timeout=runtime_settings.credits_timeout(self.name))
+            except PlatformError as exc:
+                # 线路配置错误要如实报出来；其它失败（网络 / 上游拒绝）先按
+                # 「只有网页 Cookie」落地，别让一次换号失败挡住导入。
+                if exc.code == 'proxy_invalid':
+                    raise
+                key = ''
+        try:
+            uid = store.safe_id(explicit_uid) if explicit_uid \
+                else self._resolve_uid(key, cookie, realm,
+                                       preferred=prov)
+        except ValueError as exc:
+            raise PlatformError(str(exc), status=400,
+                                code='invalid_account') from exc
+        if uid != prov:
+            old = store.read_account(uid) or old
+            if old and store.normalize_realm(old.get('realm')) != realm:
+                raise PlatformError('该账号已属于另一个站点，请按对应区域导入',
+                                    status=409, code='realm_mismatch')
+
+        # 历史脏数据：网页 Cookie / 登录态被存进 `apiKey`。按清洗后的口径
+        # 迁移，避免把它当 Bearer 再发出去换来一个假的 401。
+        old_key = self._key_of(old)
+        old_cookie = self._cookie_of(old)
         source = _pick(raw, 'source')
         if source not in ('manual', 'desktop', 'web'):
             source = str(old.get('source') or 'manual')
@@ -208,18 +273,42 @@ class ModelscopeAdapter(GatewayAdapter):
             **old,
             'uid': uid,
             'realm': realm,
-            'apiKey': token,
+            'apiKey': key or old_key,
+            'cookie': cookie or old_cookie,
             'name': _pick(raw, 'name') or str(old.get('name') or ''),
             'nickname': _pick(raw, 'nickname', 'displayName')
             or str(old.get('nickname') or ''),
             'email': _pick(raw, 'email') or str(old.get('email') or ''),
-            'proxy': _pick(raw, 'proxy', 'egress') or str(old.get('proxy') or ''),
+            'proxy': proxy,
             'source': source,
             'lastRefreshError': '',
             'loginState': '正常',
         }
         self._credits.pop(uid, None)
         return store.public_account(store.save_account(account))
+
+    @staticmethod
+    def _resolve_uid(key: str, cookie: str, realm: str, *,
+                     preferred: str = '') -> str:
+        """同一凭据再次导入 → 同一条记录。
+
+        先按访问令牌、再按网页 Cookie 匹配**本区**已有账号；都没匹配上时用
+        区域 + 凭据派生，Cookie 导入的账号在换出令牌后仍保留原 uid。
+        """
+        region = store.normalize_realm(realm)
+        for account in store.list_accounts():
+            existing = str(account.get('uid') or '')
+            if not existing:
+                continue
+            if store.normalize_realm(account.get('realm')) != region:
+                continue
+            if key and store.normalize_key(account.get('apiKey')) == key:
+                return existing
+            cookie_of = store.normalize_cookie(account.get('cookie')) \
+                or store.normalize_cookie(account.get('apiKey'))
+            if cookie and cookie_of == cookie:
+                return existing
+        return preferred or store.derive_uid(region, key or cookie)
 
     def delete_account(self, account_id: str) -> bool:
         self._credits.pop(str(account_id or ''), None)
@@ -228,16 +317,19 @@ class ModelscopeAdapter(GatewayAdapter):
     # ── 刷新 / 探活 ───────────────────────────────────────
     async def refresh_account(self, account_id: str, *,
                               force: bool = False) -> dict:
-        """探活一次（目录接口），再顺手补昵称 / 邮箱。
+        """探活一次（目录接口），顺手从网页 Cookie 补出 / 修复访问令牌。
 
-        令牌是静态的，没有轮换，所以「刷新」= 验证它还能用；成功不改变凭据。
+        令牌是静态的，没有轮换，所以「刷新」= 验证它还能用。只有网页 Cookie
+        的账号会用 Cookie 列出网页令牌清单（已有的优先，没有就新建一把）——
+        这正是导入后「自动获取 key」的重试入口。
         """
         account = self._require(account_id)
         uid = str(account.get('uid') or '')
         realm = self._realm_of(account)
-        key = self._credential(account)
-        if not key:
-            raise PlatformError('魔搭账号缺少 ms- 令牌', status=401,
+        key = self._key_of(account)
+        cookie = self._cookie_of(account)
+        if not key and not cookie:
+            raise PlatformError('魔搭账号缺少 ms- 令牌或网页 Cookie', status=401,
                                 code='login_expired')
         proxy = self._proxy_for(account)
         timeout = runtime_settings.credits_timeout(self.name)
@@ -245,49 +337,116 @@ class ModelscopeAdapter(GatewayAdapter):
             'refreshedAt': store.iso_from_epoch(time.time()),
             'realm': realm,
         }
-        try:
-            await client.fetch_models(self._auth(account), proxy=proxy,
-                                      timeout=timeout)
-        except PlatformError as exc:
-            if exc.code == 'aliyun_unbound':
-                # 令牌本身有效，只是没绑阿里云；别把账号标成失效。
-                patch.update({'loginState': '正常',
-                              'lastRefreshError': exc.message[:200]})
-                store.patch_account(uid, patch)
-                raise
-            if exc.status == 401:
-                self._mark_expired(uid, exc.message)
-                raise
-            store.patch_account(uid, {
-                'lastRefreshError': exc.message[:200]})
-            raise
-        patch.update({'loginState': '正常', 'lastRefreshError': ''})
+        # 只有网页 Cookie（或旧令牌已失效）时，先换一把能用的令牌。
+        if not key and cookie:
+            discovered = await client.discover_key(realm, cookie, proxy=proxy,
+                                                   timeout=timeout)
+            if discovered:
+                key = discovered
+                patch['apiKey'] = discovered
 
-        try:
-            info = await client.user_info(realm, key, proxy=proxy,
-                                          timeout=timeout)
-        except PlatformError:
-            info = {}
-        if info:
-            nickname = _first_text(info, ('NickName', 'nickname', 'Name',
-                                          'name', 'username', 'Username'))
-            if nickname:
-                patch['nickname'] = nickname
-            email = _first_text(info, ('Email', 'email'))
-            if email:
-                patch['email'] = email
+        key_invalid = False
+        if key:
+            try:
+                await client.fetch_models(
+                    {'key': key, 'realm': realm}, proxy=proxy, timeout=timeout)
+            except PlatformError as exc:
+                if exc.code == 'aliyun_unbound':
+                    # 令牌本身有效，只是没绑阿里云；别把账号标成失效。
+                    patch.update({'loginState': '正常',
+                                  'lastRefreshError': exc.message[:200]})
+                    store.patch_account(uid, patch)
+                    raise
+                if exc.status != 401:
+                    store.patch_account(uid, {
+                        'lastRefreshError': exc.message[:200]})
+                    raise
+                key_invalid = True
+                if cookie:
+                    # 旧令牌失效，但网页会话还在：现场再换一把。换到了就继续
+                    # 用新令牌验证；换不到就把失效的旧值清掉，让对话前自动补。
+                    rediscovered = await client.discover_key(
+                        realm, cookie, proxy=proxy, timeout=timeout)
+                    if rediscovered and rediscovered != key:
+                        key = rediscovered
+                        patch['apiKey'] = rediscovered
+                        key_invalid = False
+                        try:
+                            await client.fetch_models(
+                                {'key': rediscovered, 'realm': realm},
+                                proxy=proxy, timeout=timeout)
+                        except PlatformError as exc2:
+                            if exc2.status == 401 \
+                                    and exc2.code != 'aliyun_unbound':
+                                key_invalid = True
+                                patch['apiKey'] = ''
+                    else:
+                        patch['apiKey'] = ''
+                else:
+                    self._mark_expired(uid, exc.message)
+                    raise
+            else:
+                patch.update({'loginState': '正常', 'lastRefreshError': ''})
+
+        cookie_invalid = False
+        expired_message = ''
+        if cookie:
+            try:
+                info = await client.session_info(realm, cookie, proxy=proxy,
+                                                 timeout=timeout)
+            except PlatformError as exc:
+                cookie_invalid = exc.status == 401
+                if cookie_invalid:
+                    expired_message = exc.message
+                    # 会话已失效：清掉，别让每次刷新都拿它再试；有令牌就继续用。
+                    patch['cookie'] = ''
+            else:
+                nickname = _first_text(info, ('NickName', 'nickname', 'Name',
+                                              'name', 'username', 'Username'))
+                if nickname:
+                    patch['nickname'] = nickname
+                email = _first_text(info, ('Email', 'email'))
+                if email:
+                    patch['email'] = email
+
+        key_ok = bool(key) and not key_invalid
+        if key_ok:
+            try:
+                info = await client.user_info(realm, key, proxy=proxy,
+                                              timeout=timeout)
+            except PlatformError:
+                info = {}
+            if info:
+                nickname = _first_text(info, ('NickName', 'nickname', 'Name',
+                                              'name', 'username', 'Username'))
+                if nickname:
+                    patch['nickname'] = nickname
+                email = _first_text(info, ('Email', 'email'))
+                if email:
+                    patch['email'] = email
+
+        cookie_ok = bool(cookie) and not cookie_invalid
         self._credits.pop(uid, None)
-        return store.public_account(store.patch_account(uid, patch))
+        if not key_ok and not cookie_ok:
+            reason = expired_message or '魔搭凭据已失效'
+            patch.update({'loginState': '登录已失效',
+                          'lastRefreshError': reason[:200]})
+            store.patch_account(uid, patch)
+            raise PlatformError(reason, status=401, code='login_expired')
+        patch.setdefault('loginState', '正常')
+        patch.setdefault('lastRefreshError', '')
+        saved = store.patch_account(uid, patch)
+        return store.public_account(saved)
 
     # ── 签到 ──────────────────────────────────────────────
     async def checkin(self, account_id: str) -> dict:
         account = self._require(account_id)
         uid = str(account.get('uid') or '')
         realm = self._realm_of(account)
-        token = self._credential(account)
+        token = self._web_credential(account)
         if not token:
-            raise PlatformError('该账号缺少 ms- 令牌，无法签到', status=400,
-                                code='invalid_account')
+            raise PlatformError('该账号缺少 ms- 令牌或网页 Cookie，无法签到',
+                                status=400, code='invalid_account')
         proxy = self._proxy_for(account)
         timeout = runtime_settings.credits_timeout(self.name)
         day = store.today()
@@ -419,10 +578,10 @@ class ModelscopeAdapter(GatewayAdapter):
         if cached and cached[0] > time.time():
             return cached[1]
         realm = self._realm_of(account)
-        token = self._credential(account)
+        token = self._web_credential(account)
         if not token:
-            raise PlatformError('该账号缺少 ms- 令牌，无法查询积分', status=400,
-                                code='invalid_account')
+            raise PlatformError('该账号缺少 ms- 令牌或网页 Cookie，无法查询积分',
+                                status=400, code='invalid_account')
         proxy = self._proxy_for(account)
         timeout = runtime_settings.credits_timeout(self.name)
         data = await client.balance(realm, token, proxy=proxy, timeout=timeout)
@@ -566,7 +725,7 @@ class ModelscopeAdapter(GatewayAdapter):
                 continue
             if store.is_disabled(account):
                 continue
-            if not self._credential(account):
+            if not self._key_of(account):
                 continue
             try:
                 models = await client.fetch_models(
@@ -765,7 +924,7 @@ class ModelscopeAdapter(GatewayAdapter):
                       if realm_hint else '')
             raise PlatformError(
                 f'没有可用的 {self.label} 账号{detail}'
-                '（请在面板导入 ms- 令牌）',
+                '（请在面板导入 ms- 令牌或网页 Cookie）',
                 status=503, code='no_account')
 
         last_error: PlatformError | None = None
@@ -797,6 +956,9 @@ class ModelscopeAdapter(GatewayAdapter):
                     self._affinity.unbind(affinity)
                 if exc.code == 'aliyun_unbound':
                     # 账号没死，只是没绑阿里云：换号，但**不标过期**。
+                    continue
+                if exc.code == 'no_api_key':
+                    # 只有网页 Cookie、这次没换出令牌：换下一个号，别标失效。
                     continue
                 if exc.status == 401:
                     self._mark_expired(uid, exc.message)
@@ -833,6 +995,32 @@ class ModelscopeAdapter(GatewayAdapter):
         raise last_error or PlatformError(f'{self.label} 账号均不可用',
                                           status=503, code='no_account')
 
+    async def _ensure_key(self, account: dict, *, proxy: str | None,
+                          timeout: float) -> str:
+        """对话前确保有 `ms-...`：只有网页 Cookie 时现场换一把并落盘。
+
+        导入与「刷新」已经会补；这里是兜底（导入时上游抖动 / 旧令牌被删）。
+        """
+        key = self._key_of(account)
+        if key:
+            return key
+        cookie = self._cookie_of(account)
+        if not cookie:
+            return ''
+        uid = str(account.get('uid') or '')
+        discovered = await client.discover_key(
+            self._realm_of(account), cookie, proxy=proxy, timeout=timeout)
+        if discovered:
+            try:
+                store.patch_account(uid, {
+                    'apiKey': discovered,
+                    'loginState': '正常',
+                    'lastRefreshError': '',
+                })
+            except (FileNotFoundError, ValueError, OSError):
+                pass
+        return discovered
+
     async def _chat_once(self, account: dict, model: str, body: dict,
                          wrapper_model: str, *, proxy: str | None,
                          runtime: dict) -> PlatformChat:
@@ -841,10 +1029,19 @@ class ModelscopeAdapter(GatewayAdapter):
         upstream = self.upstream_model(model)
         rate = catalog.rate_of(upstream, realm)
         payload = self.chat_body(model, body)
+        key = await self._ensure_key(
+            account, proxy=proxy,
+            timeout=runtime_settings.credits_timeout(self.name))
+        if not key:
+            raise PlatformError(
+                '该账号只有网页 Cookie，本次没能换出 ms- 访问令牌；'
+                '请在面板点「刷新」重试，或重新导入一段 ms- 令牌',
+                status=400, code='no_api_key')
+        auth = {'key': key, 'realm': realm}
 
         if not payload.get('stream'):
             data = await client.chat(
-                self._auth(account), payload, proxy=proxy,
+                auth, payload, proxy=proxy,
                 timeout=runtime['request_timeout'])
             usage = data.get('usage') if isinstance(data.get('usage'), dict) else {}
             if rate is not None:
@@ -854,7 +1051,7 @@ class ModelscopeAdapter(GatewayAdapter):
                                 account_hint=uid, realm=realm)
 
         response = await client.open_chat(
-            self._auth(account), payload, proxy=proxy,
+            auth, payload, proxy=proxy,
             idle_timeout=runtime['idle_timeout'])
         usage: dict = {}
         chat = PlatformChat(usage=usage, model=wrapper_model,

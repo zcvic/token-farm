@@ -2408,6 +2408,8 @@ export interface PlatformAccount {
   console_token_preview?: string;
   /** 是否有网页 Cookie（签到 / 每日登录积分）。白鹿 / 墨宝 / Tabbit / Meoo 等。 */
   has_cookie?: boolean;
+  /** 只有网页 Cookie、访问令牌待自动换出（ModelScope / AStudio）。 */
+  key_auto?: boolean;
   /** 是否有项目 AK（Meoo 调模型网关的凭证）。 */
   has_project_ak?: boolean;
   /** 项目 AK 的脱敏预览（与 `token_preview` 同一口径） */
