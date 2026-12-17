@@ -2774,7 +2774,7 @@
     "overviewNoCredits": "暂无登记",
     "overviewCreditsKnown": "{count} 个账号",
     "overviewNextExpire": "最近到期",
-    "creditsHintCoze": "余额来自 Coze Claw 的剩余次数（`/agent/quota`，只读）；Coze 没有签到端点。",
+    "creditsHintCoze": "余额来自 Coze 积分余额接口（`/api/marketplace/trade/credit/balance`，只读）；每个账号每天可点一次「签到」领取每日登录积分。",
     "noAccountsDescCoze": "点「从本机导入」一键读取本机 Coze 桌面客户端的登录 Cookie；也可以点「手工导入」粘贴 `.coze.cn` 整段 Cookie（含 sessionid）。加入后任何 OpenAI 兼容客户端都能用 coze/<模型名> 调用。",
     "importDescCoze": "粘贴 Coze 桌面端登录后的 `.coze.cn` 整段 Cookie（至少含 sessionid）；也接受 {\"cookie\": \"...\", \"claw_id\": \"...\"}。",
     "importPlaceholderCoze": "sessionid=...; sessionid_ss=...; sid_tt=..."

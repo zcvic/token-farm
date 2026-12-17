@@ -3028,7 +3028,7 @@
     "overviewNoCredits": "尚無登記",
     "overviewCreditsKnown": "{count} 個帳號",
     "overviewNextExpire": "最近到期",
-    "creditsHintCoze": "餘額來自 Coze Claw 的剩餘次數（`/agent/quota`，唯讀）；Coze 沒有簽到端點。",
+    "creditsHintCoze": "餘額來自 Coze 積分餘額端點（`/api/marketplace/trade/credit/balance`，唯讀）；每個帳號每天可按一次「簽到」領取每日登入積分。",
     "noAccountsDescCoze": "點「從本機匯入」一鍵讀取本機 Coze 桌面客戶端的登入 Cookie；也可以點「手工匯入」貼上 `.coze.cn` 整段 Cookie（含 sessionid）。加入後任何 OpenAI 相容用戶端都能用 coze/<模型名> 呼叫。",
     "importDescCoze": "貼上 Coze 桌面端登入後的 `.coze.cn` 整段 Cookie（至少含 sessionid）；也接受 {\"cookie\": \"...\", \"claw_id\": \"...\"}。",
     "importPlaceholderCoze": "sessionid=...; sessionid_ss=...; sid_tt=..."

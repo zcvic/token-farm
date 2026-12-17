@@ -1,6 +1,7 @@
 """Coze（火山方舟 coze.cn 桌面端 Coze Claw）协议常量。
 
-协议事实来自本机 Coze 桌面客户端 1.1.53（Electron）：
+协议事实来自本机 Coze 桌面客户端 1.1.53 / 1.1.54（Electron；1.1.54 起界面
+品牌显示为「TRAE轻量版」）：
   · `main/main.js` 的 `AUTH_COOKIE_NAMES` / Cookie 加密与回放；
   · `renderer/static/js/index.*.js` 里 `clawService` 的全部端点定义。
 
@@ -16,7 +17,11 @@
   · 额度和积分是两个概念：`GET /api/coze_claw/agent/quota` 只是「Agent 额度」
     （能跑几个 Agent）；桌面端卡片上的「剩余积分」来自
     `GET /api/marketplace/trade/credit/balance`（`total_remain*` / `items[]`），
-    两者不能混用。无签到端点，token/beat 只是保活不是签到。
+    两者不能混用；
+  · 每日登录积分走 marketplace incentive 的
+    `POST /api/marketplace/incentive/activity/reward`（桌面端「查询 / 领取」
+    是同一个端点）；响应里 `activity_grant_infos[].granted_today` /
+    `granted_this_time` 才是到账判据。`/passport/token/beat/v2/` 只是保活。
 """
 from __future__ import annotations
 
@@ -40,6 +45,13 @@ DEVICE_QUOTA_PATH = '/api/coze_claw/device/agent_computer/quota'
 CREDIT_BALANCE_PATH = '/api/marketplace/trade/credit/balance'
 ACCOUNT_INFO_PATH = '/passport/account/info/v2/'
 TOKEN_BEAT_PATH = '/passport/token/beat/v2/'
+# 每日登录积分：桌面端 `PublicActivityReward` 的唯一端点，查询与领取共用
+# （点击「立即领取」时前端也只调它）。请求体固定带活动类型与来源。
+ACTIVITY_REWARD_PATH = '/api/marketplace/incentive/activity/reward'
+ACTIVITY_SOURCE = 'web_new'
+# `activity_type` 枚举（桌面端按它区分两类奖励）。
+ACTIVITY_NEW_USER = 1          # 新用户首次登录奖励
+ACTIVITY_DAILY_LOGIN = 2       # 每日登录积分
 
 # ── 积分账号类型 ────────────────────────────────────────────
 # 桌面端 `AccountType` 枚举：Unknown=0 / Organization=1 / Personal=2。

@@ -3717,9 +3717,10 @@ AStudio 的 Responses 通道只翻文本、不转发 `tools`，DeepSeek 系模�
 
 ## 26. Coze（火山引擎 coze.cn / 桌面端 Coze Claw）
 
-原生实现，包 `server/platforms/coze/`。协议事实来自本机 Coze 桌面客户端 1.1.53
-（`app.asar` 主进程 `main.js` 的 `AUTH_COOKIE_NAMES` 与 Cookie 解密逻辑 +
-renderer `clawService` 的全部端点定义），并用真实 Cookie 验证过完整链路。
+原生实现，包 `server/platforms/coze/`。协议事实来自本机 Coze 桌面客户端 1.1.53 /
+1.1.54（1.1.54 起界面品牌显示为「TRAE轻量版」；`app.asar` 主进程 `main.js` 的
+`AUTH_COOKIE_NAMES` 与 Cookie 解密逻辑 + renderer `clawService` 的全部端点定义），
+并用真实 Cookie 验证过完整链路。
 
 ### 26.1 单区域与凭证
 
@@ -3753,12 +3754,28 @@ renderer `clawService` 的全部端点定义），并用真实 Cookie 验证过�
 `tools` 以提示词形式附在压平文本末尾，模型按约定输出工具 JSON（无原生
 function calling）。
 
-### 26.3 额度与签到
+### 26.3 积分余额与每日登录积分（签到）
 
-`GET /api/coze_claw/agent/quota` 返回 `{total, used, remaining, status}`
-（剩余对话次数，POST 会 404）；`/device/agent_computer/quota` 是云端电脑容量，
-不用于余额。Coze **没有签到端点**：`/passport/token/beat/v2/` 只是保活，
-不能算签到。模型目录 `POST /api/coze_claw/resource/get_model_list` `{claw_id}`
+「剩余积分」是 `GET /api/marketplace/trade/credit/balance`（参数
+`account_type=2` + `coze_account_id` 取 `/passport/account/info/v2/` 的
+`user_id_str`），顶层用 `total_remain_normalized` / `total_balance_normalized`
+（旧积分 ÷ 25），到期批次来自 `items[]`。`GET /api/coze_claw/agent/quota`
+返回 `{total, used, remaining, status}` 只是 Agent 额度（剩余对话次数，POST
+会 404），不能当积分；`/device/agent_computer/quota` 是云端电脑容量，也不用于
+余额。
+
+每日登录积分（签到）走 marketplace incentive：
+`POST /api/marketplace/incentive/activity/reward`，请求体
+`{"activity_types":[1,2],"source":"web_new"}`（1 = 新用户首登奖励，
+2 = 每日登录积分）。桌面端的「查询」与「立即领取」是**同一个端点**：
+`data.activity_points[]` 给奖励面额（`point_num_normalized` / `point_num` /
+`point_num_origin`），`data.activity_grant_infos[]` 里 `activity_type=2` 的条目
+给出 `granted_today`（今天是否已领，前端的已领判据）与 `granted_this_time`
+（本次调用是否真的发放）。适配器只有 `granted_today` 为真才报成功，只有
+`granted_this_time` 为真才计 `earned_credit`；HTTP 200 或 `code=0` 本身不算
+到账。`/passport/token/beat/v2/` 只是保活，不是签到。
+
+模型目录 `POST /api/coze_claw/resource/get_model_list` `{claw_id}`
 给 `data.models[]`，`name` 就是线上模型名；拉不到时用内置 10 个模型兜底。
 
 ## 27. DevEco Code（华为 DevEco Studio 内置 AI 编码）

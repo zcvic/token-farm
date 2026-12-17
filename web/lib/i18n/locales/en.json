@@ -3055,7 +3055,7 @@
     "overviewNoCredits": "None yet",
     "overviewCreditsKnown": "{count} accounts",
     "overviewNextExpire": "Next expiry",
-    "creditsHintCoze": "Balance is the remaining runs from Coze Claw (`/agent/quota`, read-only); Coze has no check-in endpoint.",
+    "creditsHintCoze": "Balance comes from Coze's credit balance endpoint (`/api/marketplace/trade/credit/balance`, read-only); each account can click Check in once per day to claim daily-login credits.",
     "noAccountsDescCoze": "Click “Import from desktop” to read the signed-in Coze desktop app cookies automatically, or “Manual import” and paste the whole `.coze.cn` cookie (with sessionid). Once added, any OpenAI-compatible client can call coze/<model>.",
     "importDescCoze": "Paste the whole `.coze.cn` cookie from a signed-in Coze desktop app (must include sessionid). `{\"cookie\": \"...\", \"claw_id\": \"...\"}` is also accepted.",
     "importPlaceholderCoze": "sessionid=...; sessionid_ss=...; sid_tt=..."

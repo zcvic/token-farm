@@ -84,11 +84,14 @@
     个人 AK 管身份 / 积分，项目 AK 管 OpenAI 兼容网关（缺则用个人 AK 现场开通），
     网页 Cookie（可选）管每日登录积分；设备授权拿不到 Cookie，没有就明确说
     签到不可用。
-  · Coze（coze）—— 原生实现（火山引擎 coze.cn 桌面客户端 Coze Claw），单区域
-    平台，模型名以 `coze/` 为前缀。凭证是整段 `.coze.cn` 网页 Cookie（可手工
-    粘贴，也可从本机客户端一键导入）；对话是 select_model → message/chat →
-    轮询 message/list 的三步链路；积分读 `/api/marketplace/trade/credit/balance`
-    （`/agent/quota` 只是 Agent 额度，不是积分），无签到。
+  · Coze（coze）—— 原生实现（火山引擎 coze.cn 桌面客户端 Coze Claw，1.1.54
+    起界面品牌显示为「TRAE轻量版」），单区域平台，模型名以 `coze/` 为前缀。
+    凭证是整段 `.coze.cn` 网页 Cookie（可手工粘贴，也可从本机客户端一键导入）；
+    对话是 select_model → message/chat → 轮询 message/list 的三步链路；积分读
+    `/api/marketplace/trade/credit/balance`（`/agent/quota` 只是 Agent 额度，
+    不是积分）；签到走每日登录积分 `/api/marketplace/incentive/activity/reward`
+    （查询与领取是同一个端点），以响应里的 `granted_today` / `granted_this_time`
+    判到账，不把接口 200 当成已领。
   · DevEco Code（deveco）—— 原生实现（华为 DevEco Studio 内置 AI 编码后端），
     单区域平台，模型名以 `deveco/` 为前缀。凭证是华为账号的 `accessToken`
     （Bearer），由约 30 天有效的 `jwtToken` 换发；登录走华为账号 OAuth 回环

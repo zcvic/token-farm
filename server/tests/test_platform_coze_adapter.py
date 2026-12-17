@@ -2,14 +2,19 @@
 
 全部离线：上游请求都替换成假实现，**不发出任何真实网络请求**。
 
-钉住的关键事实（来自本机 Coze 桌面端 1.1.53 逆向 + 真机验证）：
+钉住的关键事实（来自本机 Coze 桌面端 1.1.53 / 1.1.54（TRAE轻量版）
+逆向 + 真机验证）：
 
   · 凭证是整段 `.coze.cn` 网页 Cookie，必须含 sessionid 类会话 Cookie；
   · 对话是 select_model → message/chat → 轮询 message/list 三步；
   · `message/chat` 不带 `device_info`（否则 1007005 / 1000001）；
   · reply 的 `content` 是 JSON 字符串，正文在 `message_data.reply.content`，
     用 `reply_to_message_id` 匹配本次 message_id；
-  · 额度是 `GET /agent/quota`；没有签到端点。
+  · 积分余额是 `GET /api/marketplace/trade/credit/balance`（`/agent/quota`
+    只是 Agent 额度）；
+  · 每日登录积分是 `POST /api/marketplace/incentive/activity/reward`
+    （查询 / 领取同一个端点），以 `activity_grant_infos[]` 的
+    `granted_today` / `granted_this_time` 判到账。
 """
 from __future__ import annotations
 
@@ -17,6 +22,7 @@ import asyncio
 import hashlib
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -241,6 +247,56 @@ class CozeCreditBalanceTest(unittest.TestCase):
         self.assertEqual(out['status'], 'exhausted')
 
 
+class CozeDailyRewardTest(unittest.TestCase):
+    """每日登录积分的发放状态解析（纯函数，离线）。"""
+
+    def test_parse_already_granted_today(self) -> None:
+        out = client.parse_activity_reward({
+            'activity_grant_infos': [
+                {'activity_type': 1},
+                {'activity_type': 2, 'granted_today': True,
+                 'granted_this_time': False},
+            ],
+            'activity_points': [
+                {'activity_type': 2, 'point_num': '60',
+                 'point_num_normalized': '60', 'point_num_origin': '1500'},
+            ],
+        })
+        self.assertEqual(out['daily_reward'], 60)
+        self.assertTrue(out['granted_today'])
+        self.assertFalse(out['granted_this_time'])
+        self.assertEqual(out['earned_credit'], 0)
+
+    def test_parse_fresh_grant_sums_this_call(self) -> None:
+        out = client.parse_activity_reward({
+            'activity_grant_infos': [
+                {'activity_type': 1, 'granted_today': True,
+                 'granted_this_time': True},
+                {'activity_type': 2, 'granted_today': True,
+                 'granted_this_time': True},
+            ],
+            'activity_points': [
+                {'activity_type': 1, 'point_num_normalized': '30'},
+                {'activity_type': 2, 'point_num_normalized': '60'},
+            ],
+        })
+        self.assertTrue(out['granted_this_time'])
+        self.assertEqual(out['daily_reward'], 60)
+        self.assertEqual(out['earned_credit'], 90)
+
+    def test_parse_not_granted(self) -> None:
+        out = client.parse_activity_reward({
+            'activity_grant_infos': [
+                {'activity_type': 2, 'granted_today': False,
+                 'granted_this_time': False},
+            ],
+            'activity_points': [],
+        })
+        self.assertFalse(out['granted_today'])
+        self.assertFalse(out['granted_this_time'])
+        self.assertEqual(out['earned_credit'], 0)
+
+
 class _FakeResponse:
     def __init__(self, payload: dict, status: int = 200) -> None:
         self._payload = payload
@@ -345,7 +401,80 @@ class CozeClientAsyncTest(unittest.IsolatedAsyncioTestCase):
                 await client._post(C.CHAT_PATH, {}, _COOKIE, proxy='', timeout=5)
         self.assertEqual(cm.exception.status, 401)
 
-    async def test_checkin_unsupported(self) -> None:
+    async def test_claim_daily_reward_success(self) -> None:
+        calls: list[tuple[str, dict]] = []
+
+        async def fake_post(path, body, cookie, *, proxy, timeout, what='Coze'):
+            calls.append((path, body or {}))
+            return {'code': 0, 'data': {
+                'activity_grant_infos': [
+                    {'activity_type': 1},
+                    {'activity_type': 2, 'granted_today': True,
+                     'granted_this_time': True},
+                ],
+                'activity_points': [
+                    {'activity_type': 2, 'point_num_normalized': '60'},
+                ],
+            }}
+
+        with mock.patch.object(client, '_post', side_effect=fake_post):
+            out = await client.claim_daily_reward(
+                {'cookie': _COOKIE}, proxy='', timeout=10)
+        self.assertEqual(calls[0][0], C.ACTIVITY_REWARD_PATH)
+        self.assertEqual(calls[0][1], {
+            'activity_types': [C.ACTIVITY_NEW_USER, C.ACTIVITY_DAILY_LOGIN],
+            'source': C.ACTIVITY_SOURCE,
+        })
+        self.assertTrue(out['ok'])
+        self.assertFalse(out['already'])
+        self.assertTrue(out['checked_in'])
+        self.assertEqual(out['reward'], 60)
+        self.assertEqual(out['earned_credit'], 60)
+
+    async def test_claim_daily_reward_already_today(self) -> None:
+        async def fake_post(path, body, cookie, *, proxy, timeout, what='Coze'):
+            return {'code': 0, 'data': {
+                'activity_grant_infos': [
+                    {'activity_type': 1},
+                    {'activity_type': 2, 'granted_today': True,
+                     'granted_this_time': False},
+                ],
+                'activity_points': [
+                    {'activity_type': 2, 'point_num_normalized': '60'},
+                ],
+            }}
+
+        with mock.patch.object(client, '_post', side_effect=fake_post):
+            out = await client.claim_daily_reward(
+                {'cookie': _COOKIE}, proxy='', timeout=10)
+        self.assertTrue(out['ok'])
+        self.assertTrue(out['already'])
+        self.assertEqual(out['earned_credit'], 0)
+        self.assertIn('今日已领取', out['message'])
+
+    async def test_claim_daily_reward_not_granted_is_failure(self) -> None:
+        # 接口 200 但 granted_today 为假：没有到账，必须如实报失败。
+        async def fake_post(path, body, cookie, *, proxy, timeout, what='Coze'):
+            return {'code': 0, 'data': {
+                'activity_grant_infos': [
+                    {'activity_type': 2, 'granted_today': False,
+                     'granted_this_time': False},
+                ],
+                'activity_points': [
+                    {'activity_type': 2, 'point_num_normalized': '60'},
+                ],
+            }}
+
+        with mock.patch.object(client, '_post', side_effect=fake_post):
+            out = await client.claim_daily_reward(
+                {'cookie': _COOKIE}, proxy='', timeout=10)
+        self.assertFalse(out['ok'])
+        self.assertFalse(out['already'])
+        self.assertFalse(out['checked_in'])
+        self.assertEqual(out['earned_credit'], 0)
+        self.assertIn('未发放', out['message'])
+
+    async def test_checkin_unknown_account(self) -> None:
         with self.assertRaises(PlatformError):
             await coze_singleton.checkin('nonexistent')
 
@@ -376,7 +505,7 @@ class CozeAdapterTest(unittest.TestCase):
                          ('coze', 'glm-5.1', None))
 
     def test_capabilities(self) -> None:
-        self.assertFalse(coze_singleton.supports_checkin)
+        self.assertTrue(coze_singleton.supports_checkin)
         self.assertTrue(coze_singleton.supports_cookie_import)
         self.assertFalse(coze_singleton.supports_key_import)
         self.assertEqual(coze_singleton.model_prefix, 'coze/')
@@ -419,6 +548,7 @@ class CozeAdapterTest(unittest.TestCase):
         self.assertEqual(out['used'], 2.0)
         self.assertEqual(out['source'], 'coze/credit_balance')
         self.assertEqual(out['next_expire_at'], 4102444800)
+        self.assertFalse(out['checked_in'])
         self.assertEqual(calls[0]['account_type'], C.ACCOUNT_TYPE_PERSONAL)
         # 查到的真实 user_id 会登记到账号上，供后续请求复用。
         self.assertEqual(store.read_account(uid)['userId'], 'real-user-1')
@@ -428,6 +558,61 @@ class CozeAdapterTest(unittest.TestCase):
             again = asyncio.run(adapter.credits(uid))
         self.assertEqual(again['credits'], 18)
         self.assertEqual(len(calls), 1)
+
+    def test_checkin_claims_daily_reward_and_drops_cache(self) -> None:
+        adapter = CozeAdapter()
+        uid = adapter.import_account({'cookie': _COOKIE})['uid']
+        adapter._quota[uid] = (time.time() + 1000, {'credits': 999})
+        seen: dict = {}
+
+        async def fake_claim(auth, **kwargs):
+            seen.update({'auth': auth, **kwargs})
+            return {'ok': True, 'checked_in': True, 'already': False,
+                    'earned_credit': 60, 'reward': 60,
+                    'message': '每日登录积分到账 60 积分'}
+
+        with mock.patch.object(client, 'claim_daily_reward',
+                               side_effect=fake_claim):
+            out = asyncio.run(adapter.checkin(uid))
+        self.assertIn('sessionid=abc1234567890', seen['auth']['cookie'])
+        self.assertTrue(out['ok'])
+        self.assertTrue(out['checked_in'])
+        self.assertFalse(out['already'])
+        self.assertEqual(out['earned_credit'], 60)
+        self.assertEqual(out['reward'], 60)
+        self.assertEqual(out['uid'], uid)
+        self.assertNotIn(uid, adapter._quota)
+        stored = store.read_account(uid)['checkin']
+        self.assertEqual(stored['last_result'], 'ok')
+        self.assertEqual(stored['checked_day'], time.strftime('%Y-%m-%d'))
+
+        async def fake_balance(auth, **kwargs):
+            return {'account_id': 'real-user-1', 'total': 20.0,
+                    'remaining': 18.0, 'used': 2.0, 'status': 'normal',
+                    'expires': []}
+
+        with mock.patch.object(client, 'fetch_credit_balance',
+                               side_effect=fake_balance):
+            snap = asyncio.run(adapter.credits(uid))
+        self.assertTrue(snap['checked_in'])
+
+    def test_checkin_already_today_earns_nothing(self) -> None:
+        adapter = CozeAdapter()
+        uid = adapter.import_account({'cookie': _COOKIE})['uid']
+
+        async def fake_claim(auth, **kwargs):
+            return {'ok': True, 'checked_in': True, 'already': True,
+                    'earned_credit': 60, 'reward': 60,
+                    'message': '今日已领取每日登录积分（60 积分）'}
+
+        with mock.patch.object(client, 'claim_daily_reward',
+                               side_effect=fake_claim):
+            out = asyncio.run(adapter.checkin(uid))
+        self.assertTrue(out['ok'])
+        self.assertTrue(out['already'])
+        self.assertEqual(out['earned_credit'], 0)
+        self.assertEqual(store.read_account(uid)['checkin']['last_result'],
+                         'already')
 
 
 if __name__ == '__main__':

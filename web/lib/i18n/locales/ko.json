@@ -3028,7 +3028,7 @@
     "overviewNoCredits": "기록 없음",
     "overviewCreditsKnown": "{count}개 계정",
     "overviewNextExpire": "가장 가까운 만료",
-    "creditsHintCoze": "잔액은 Coze Claw의 남은 횟수입니다(`/agent/quota`, 읽기 전용). Coze에는 체크인 기능이 없습니다.",
+    "creditsHintCoze": "잔액은 Coze 포인트 잔액 API(`/api/marketplace/trade/credit/balance`, 읽기 전용)에서 가져옵니다. 계정마다 하루에 한 번 `출석`을 눌러 매일 로그인 포인트를 받을 수 있습니다.",
     "noAccountsDescCoze": "\"데스크톱에서 가져오기\"로 로그인된 Coze 데스크톱 앱의 Cookie를 자동으로 읽거나, \"수동 가져오기\"로 `.coze.cn` Cookie 전체(sessionid 포함)를 붙여넣으세요. 추가 후 모든 OpenAI 호환 클라이언트에서 coze/<모델명>으로 호출할 수 있습니다.",
     "importDescCoze": "로그인된 Coze 데스크톱 앱의 `.coze.cn` Cookie 전체(sessionid 포함)를 붙여넣으세요. `{\"cookie\": \"...\", \"claw_id\": \"...\"}` 형식도 지원합니다.",
     "importPlaceholderCoze": "sessionid=...; sessionid_ss=...; sid_tt=..."

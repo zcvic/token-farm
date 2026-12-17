@@ -1,6 +1,7 @@
 """Coze 平台适配器（火山引擎 coze.cn 桌面客户端 Coze Claw）。
 
 与 Runable / Tabbit 同构：本文件只负责**策略**，协议在 `client.py` / `chat.py`。
+1.1.54 起客户端界面品牌显示为「TRAE轻量版」，协议端点不变。
 
   · 选号（权重 SWRR + LRU + 会话粘性）与单账号并发闸门由 `GatewayAdapter` 提供；
   · 唯一凭据是整段 `.coze.cn` 网页 Cookie，手工粘贴 / 本机桌面端一键导入都支持；
@@ -8,7 +9,11 @@
     OpenAI Chat Completion；流式由 `to_chunks` 做伪流式（上游没有 SSE 端点）；
   · 积分是 `GET /api/marketplace/trade/credit/balance`（桌面端卡片上的
     「剩余积分」）；`GET /api/coze_claw/agent/quota` 只是 Agent 额度，不能用
-    来表示积分。无签到端点——`/passport/token/beat/v2/` 只是保活。
+    来表示积分；
+  · 每日登录积分走 `POST /api/marketplace/incentive/activity/reward`（查询与
+    领取同一个端点），以响应 `activity_grant_infos[]` 的 `granted_today` /
+    `granted_this_time` 判到账，不把 HTTP 200 当成已到账；
+    `/passport/token/beat/v2/` 只是保活。
 
 Coze 是单区域平台（`realm_aware=False`），模型名前缀 `coze/`。
 """
@@ -29,6 +34,10 @@ def _noop() -> None:
     pass
 
 
+def _today() -> str:
+    return time.strftime('%Y-%m-%d')
+
+
 def _pick(raw: dict, *keys: str) -> str:
     for key in keys:
         value = raw.get(key)
@@ -45,7 +54,7 @@ class CozeAdapter(GatewayAdapter):
     catalog = catalog
     C = C
 
-    supports_checkin = False
+    supports_checkin = True
     supports_cookie_import = True
     supports_key_import = False
     supports_web_login = False
@@ -191,8 +200,53 @@ class CozeAdapter(GatewayAdapter):
 
     # ── 任务 ──────────────────────────────────────────────
     async def checkin(self, account_id: str) -> dict:
-        raise PlatformError('Coze 没有签到端点（/passport/token/beat 只是保活）',
-                            status=400, code='checkin_unsupported')
+        """每日登录积分（签到）。
+
+        上游把查询与领取合成一个端点（桌面端「立即领取」也只调它），
+        到账判据是响应里 `activity_grant_infos[]` 的 `granted_today` /
+        `granted_this_time`；领取后让积分缓存失效，下一次查询重新打上游。
+        """
+        account = self._require(account_id)
+        uid = str(account.get('uid') or '')
+        auth = self._auth(account)
+        if not auth['cookie']:
+            raise PlatformError('Coze 账号缺少 Cookie', status=401,
+                                code='login_expired')
+        out = await client.claim_daily_reward(
+            auth, proxy=self._proxy_for(account),
+            timeout=runtime_settings.credits_timeout(self.name))
+        ok = bool(out.get('ok'))
+        already = bool(out.get('already'))
+        earned = max(0, int(out.get('earned_credit') or 0)) if ok else 0
+        reward = int(out.get('reward') or 0)
+        message = str(out.get('message') or '')
+        # 签到会改变积分：让下一次查询重新去上游取，而不是用缓存里的旧值。
+        self._quota.pop(uid, None)
+        try:
+            store.patch_account(uid, {
+                'checkin': {
+                    'last_at': int(time.time()),
+                    'last_result': ('already' if already else
+                                    ('ok' if ok else 'error')),
+                    'reward': reward,
+                    'checked_day': _today() if ok else '',
+                    'message': message[:200],
+                },
+            })
+        except (FileNotFoundError, ValueError, OSError):
+            pass
+        return {
+            'ok': ok,
+            'checked_in': bool(out.get('checked_in')),
+            'already': already,
+            'credits': 0,
+            'earned_credit': 0 if already else earned,
+            'reward': reward,
+            'message': message or ('今日已领取每日登录积分' if already else
+                                   ('每日登录积分领取成功' if ok else '领取失败')),
+            'uid': uid,
+            'realm': store.STORE.realm,
+        }
 
     # ── 额度 / 用量 ───────────────────────────────────────
     async def credits(self, account_id: str) -> dict:
@@ -223,6 +277,9 @@ class CozeAdapter(GatewayAdapter):
         remain = float(usage.get('remaining') or 0)
         used = float(usage.get('used') or 0)
         expiries = usage.get('expires') or []
+        cstate = account.get('checkin')
+        checked_in = (isinstance(cstate, dict)
+                      and str(cstate.get('checked_day') or '') == _today())
         out = {
             'uid': uid,
             'realm': store.STORE.realm,
@@ -233,6 +290,9 @@ class CozeAdapter(GatewayAdapter):
             'unit': 'credits',
             'expires': expiries,
             'next_expire_at': expiries[0]['expire_at'] if expiries else None,
+            'checkin_credits': None,
+            'checked_in': checked_in,
+            'checkin_included': True,
             'source': 'coze/credit_balance',
         }
         self._quota[uid] = (time.time() + runtime_settings.credits_ttl(self.name), out)

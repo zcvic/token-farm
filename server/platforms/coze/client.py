@@ -38,7 +38,8 @@ from ..base import PlatformError
 from . import catalog, constants as C
 
 __all__ = ['chat', 'fetch_models', 'fetch_usage', 'fetch_credit_balance',
-           'parse_credit_balance', 'fetch_identity', 'fetch_agents',
+           'parse_credit_balance', 'parse_activity_reward',
+           'claim_daily_reward', 'fetch_identity', 'fetch_agents',
            'probe_login', 'flatten', 'to_completion', 'to_chunks']
 
 
@@ -309,6 +310,125 @@ async def fetch_usage(auth: object, *, proxy: str | None = None,
                       timeout: float = C.CREDITS_TIMEOUT) -> dict:
     """真实积分余额（保留旧函数名兼容适配器调用）。"""
     return await fetch_credit_balance(auth, proxy=proxy, timeout=timeout)
+
+
+# ── 每日登录积分 ────────────────────────────────────────────
+# 桌面端 1.1.54（TRAE 轻量版）里「每日登录积分」走 marketplace incentive：
+#   POST /api/marketplace/incentive/activity/reward
+#        {"activity_types":[1,2],"source":"web_new"}
+# 查询与领取是**同一个端点**——打开奖励弹窗 / 点「立即领取」时前端只调它。
+# `data.activity_points[]` 给奖励面额（point_num_normalized / point_num /
+# point_num_origin），`data.activity_grant_infos[]` 给发放状态：
+#   activity_type=2 的 `granted_today` 是「今天是否已领」（前端的已领判据），
+#   `granted_this_time` 是「**本次调用**是否真的发放」。
+# 所以 HTTP 200 / code=0 不等于已到账：只有 granted_today 为真才叫成功，
+# 只有 granted_this_time 为真才算本次到账（earned_credit）。
+
+
+def _flag(value: object) -> bool:
+    return isinstance(value, bool) and value
+
+
+def _activity_type(value: object) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_activity_reward(data: object) -> dict:
+    """把 `activity/reward` 的 `data` 归一成每日登录积分发放状态。"""
+    raw = data if isinstance(data, dict) else {}
+    points: dict[int, float] = {}
+    chunks = raw.get('activity_points')
+    chunks = chunks if isinstance(chunks, list) else []
+    for item in chunks:
+        if not isinstance(item, dict):
+            continue
+        kind = _activity_type(item.get('activity_type'))
+        if kind is None:
+            continue
+        amount = _number(item.get('point_num_normalized'))
+        if amount is None:
+            amount = _number(item.get('point_num'))
+        if amount is None:
+            amount = _number(item.get('point_num_origin'))
+        points[kind] = points.get(kind, 0.0) + max(0.0, amount or 0.0)
+
+    grants: dict[int, dict] = {}
+    infos = raw.get('activity_grant_infos')
+    infos = infos if isinstance(infos, list) else []
+    for item in infos:
+        if not isinstance(item, dict):
+            continue
+        kind = _activity_type(item.get('activity_type'))
+        if kind is not None:
+            grants[kind] = item
+
+    fresh = [kind for kind, info in grants.items()
+             if _flag(info.get('granted_this_time'))]
+    daily = grants.get(C.ACTIVITY_DAILY_LOGIN) or {}
+    granted_today = _flag(daily.get('granted_today'))
+    granted_this_time = _flag(daily.get('granted_this_time'))
+    earned = 0
+    for kind in fresh:
+        earned += int(round(points.get(kind) or 0.0))
+    return {
+        'daily_reward': int(round(points.get(C.ACTIVITY_DAILY_LOGIN) or 0.0)),
+        'granted_today': granted_today,
+        'granted_this_time': granted_this_time,
+        'fresh_types': fresh,
+        'earned_credit': earned if (granted_this_time or fresh) else 0,
+    }
+
+
+async def claim_daily_reward(auth: object, *, proxy: str | None = None,
+                            timeout: float = C.CREDITS_TIMEOUT) -> dict:
+    """查询并领取每日登录积分（上游按自然日幂等）。
+
+    返回 `ok` / `checked_in` / `already` / `earned_credit` / `reward` /
+    `message` / `raw`。今天已领（`granted_today`）但本次没发
+    （`granted_this_time` 假）按「今日已领取」记 0 收入；两者都为假说明
+    这次并没有到账，如实报失败。
+    """
+    cookie = _cookie(auth)
+    if not cookie:
+        raise PlatformError('Coze 账号缺少 Cookie', status=401,
+                            code='login_expired')
+    payload = await _post(
+        C.ACTIVITY_REWARD_PATH,
+        {'activity_types': [C.ACTIVITY_NEW_USER, C.ACTIVITY_DAILY_LOGIN],
+         'source': C.ACTIVITY_SOURCE},
+        cookie, proxy=proxy, timeout=timeout, what='Coze 每日登录积分')
+    data = payload.get('data') if isinstance(payload.get('data'), dict) else {}
+    out = parse_activity_reward(data)
+    reward = int(out.get('daily_reward') or 0)
+    daily_granted = bool(out.get('granted_today'))
+    daily_fresh = bool(out.get('granted_this_time'))
+    earned = int(out.get('earned_credit') or 0)
+    if daily_fresh:
+        ok, already = True, False
+        message = (f'每日登录积分到账 {reward} 积分'
+                   if earned in (0, reward)
+                   else f'每日登录积分到账 {reward} 积分（含其他活动共 {earned}）')
+    elif daily_granted:
+        ok, already = True, True
+        earned = 0
+        message = ('今日已领取每日登录积分'
+                   + (f'（{reward} 积分）' if reward else ''))
+    else:
+        ok, already = False, False
+        earned = 0
+        message = '上游未发放今日登录积分（granted_today 为假）'
+    return {
+        'ok': ok,
+        'checked_in': daily_granted or daily_fresh,
+        'already': already,
+        'earned_credit': earned,
+        'reward': reward,
+        'message': message,
+        'raw': payload,
+    }
 
 
 async def fetch_models(auth: object, *, proxy: str | None = None,
