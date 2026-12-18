@@ -358,10 +358,10 @@ data: [DONE]
 	}
 }
 
-// TestStripToolCallNames 直测跨帧 name 收敛：首片保留 name、同 index 后续分片删除
-// name 键（空串或重复非空串都删），不同 index 互不串扰，非 tool_calls 帧零影响。
-func TestStripToolCallNames(t *testing.T) {
-	mkFrame := func(idx float64, name, args string) map[string]any {
+// TestNormalizeStreamToolCalls 直测跨帧身份字段收敛（issue #547）：首片补齐非空
+// id/type、后续分片删除 id 键，name 只出现一次；首片没 name 时后续可补上。
+func TestNormalizeStreamToolCalls(t *testing.T) {
+	mkFrame := func(idx float64, id, name, args string) map[string]any {
 		fn := map[string]any{}
 		if name != "" {
 			fn["name"] = name
@@ -369,30 +369,42 @@ func TestStripToolCallNames(t *testing.T) {
 		if args != "" {
 			fn["arguments"] = args
 		}
+		tc := map[string]any{"index": idx, "function": fn}
+		if id != "" {
+			tc["id"] = id
+		}
 		return map[string]any{"choices": []any{
-			map[string]any{"delta": map[string]any{"tool_calls": []any{
-				map[string]any{"index": idx, "function": fn},
-			}}},
+			map[string]any{"index": 0, "delta": map[string]any{"tool_calls": []any{tc}}},
 		}}
 	}
-	getFn := func(f map[string]any) map[string]any {
-		return f["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any)["tool_calls"].([]any)[0].(map[string]any)["function"].(map[string]any)
+	getTC := func(f map[string]any) map[string]any {
+		return f["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any)["tool_calls"].([]any)[0].(map[string]any)
 	}
-	seen := map[int]bool{}
+	getFn := func(f map[string]any) map[string]any {
+		return getTC(f)["function"].(map[string]any)
+	}
+	state := map[streamToolKey]*streamToolState{}
 
-	// 首片带 name：保留，seen 建立
-	f0 := mkFrame(0, "lookup", "")
-	stripToolCallNames(f0, seen)
-	if !seen[0] {
-		t.Fatal("index 0 should be marked seen after first chunk")
+	// 首片带真实 id：保留，并补 type
+	f0 := mkFrame(0, "call_real", "lookup", "")
+	normalizeStreamToolCalls(f0, state)
+	if id, _ := getTC(f0)["id"].(string); id != "call_real" {
+		t.Errorf("首片 id=%v want call_real", getTC(f0)["id"])
+	}
+	if getTC(f0)["type"] != "function" {
+		t.Errorf("首片 type=%v want function", getTC(f0)["type"])
 	}
 	if getFn(f0)["name"] != "lookup" {
 		t.Errorf("first chunk name=%v want lookup", getFn(f0)["name"])
 	}
 
-	// 后续 chunk name 为空串：删除 name 键
-	f1 := mkFrame(0, "", `{"term":"x"}`)
-	stripToolCallNames(f1, seen)
+	// 后续分片带空 id：删除 id 键（不能覆盖已发出的 call_id），name 也删
+	f1 := mkFrame(0, "", "", `{"term":"x"}`)
+	getTC(f1)["id"] = ""
+	normalizeStreamToolCalls(f1, state)
+	if _, ok := getTC(f1)["id"]; ok {
+		t.Errorf("后续分片不应再带 id: %#v", getTC(f1))
+	}
 	if _, ok := getFn(f1)["name"]; ok {
 		t.Errorf("subsequent empty name should be stripped: %#v", getFn(f1))
 	}
@@ -400,33 +412,90 @@ func TestStripToolCallNames(t *testing.T) {
 		t.Errorf("arguments altered: %#v", getFn(f1)["arguments"])
 	}
 
-	// 后续 chunk 重复非空 name（上游噪声）：同样删除，arguments 原样
-	f2 := mkFrame(0, "lookup", "y")
-	stripToolCallNames(f2, seen)
+	// 后续分片重复非空 name（上游噪声）：同样删除，arguments 原样
+	f2 := mkFrame(0, "", "lookup", "y")
+	normalizeStreamToolCalls(f2, state)
 	if _, ok := getFn(f2)["name"]; ok {
 		t.Errorf("subsequent duplicate non-empty name should be stripped: %#v", getFn(f2))
 	}
 	if getFn(f2)["arguments"] != "y" {
-		t.Errorf("arguments altered: %#v", getFn(f2)["arguments"])
+		t.Errorf("arguments altered: %#v", getFn(f2))
 	}
 
 	// 不同 index 互不串扰：index 1 首片保留 name
-	f3 := mkFrame(1, "other", "")
-	stripToolCallNames(f3, seen)
+	f3 := mkFrame(1, "call_other", "other", "")
+	normalizeStreamToolCalls(f3, state)
 	if getFn(f3)["name"] != "other" {
 		t.Errorf("index 1 first name=%v want other", getFn(f3)["name"])
 	}
-	if !seen[1] {
-		t.Error("index 1 should be marked seen")
+	if id, _ := getTC(f3)["id"].(string); id != "call_other" {
+		t.Errorf("index 1 id=%v want call_other", getTC(f3)["id"])
 	}
 
 	// 非 tool_calls 帧（content only）零影响
 	f4 := map[string]any{"choices": []any{
 		map[string]any{"delta": map[string]any{"content": "hi"}},
 	}}
-	stripToolCallNames(f4, seen)
+	normalizeStreamToolCalls(f4, state)
 	if got := f4["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any); len(got) != 1 || got["content"] != "hi" {
 		t.Errorf("content-only frame altered: %#v", got)
+	}
+}
+
+// TestNormalizeStreamToolCallsFillsBlankIDAndLateName 首片 id 是纯空白、且没有
+// name：id 现造一个非空值，name 允许后续分片补上（不能被「首片即 seen」吃掉）。
+func TestNormalizeStreamToolCallsFillsBlankIDAndLateName(t *testing.T) {
+	raw := "data: {\"id\":\"x1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"   \",\"function\":{\"arguments\":\"{\"}}]}}]}\n\n" +
+		"data: {\"id\":\"x1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"\",\"function\":{\"name\":\"lookup\",\"arguments\":\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n" +
+		"data: [DONE]\n\n"
+
+	frames, done := streamFrames(t, raw)
+	if done != 1 {
+		t.Fatalf("done=%d want 1", done)
+	}
+	first := frames[0]["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any)["tool_calls"].([]any)[0].(map[string]any)
+	id, _ := first["id"].(string)
+	if !strings.HasPrefix(id, "call_wb_") || len(id) <= len("call_wb_") {
+		t.Fatalf("空白首片 id 应补成 call_wb_xxx，got %q", id)
+	}
+	if first["type"] != "function" {
+		t.Fatalf("type=%v want function", first["type"])
+	}
+	second := frames[1]["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any)["tool_calls"].([]any)[0].(map[string]any)
+	if _, ok := second["id"]; ok {
+		t.Fatalf("后续分片不应再带 id: %#v", second)
+	}
+	if fn, _ := second["function"].(map[string]any); fn["name"] != "lookup" {
+		t.Fatalf("首片无 name 时后续补上的 name 不应被删: %#v", second)
+	}
+}
+
+// TestAggregateFillsMissingToolCallID 整条流都没给 id 时，聚合结果也要补非空 id。
+func TestAggregateFillsMissingToolCallID(t *testing.T) {
+	raw := "data: {\"id\":\"x1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\"}}]}}]}\n\n" +
+		"data: {\"id\":\"x1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"\",\"function\":{\"arguments\":\"}\"}}]}}]}\n\n" +
+		"data: {\"id\":\"x1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" +
+		"data: [DONE]\n\n"
+	resp, err := Aggregate(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("Aggregate: %v", err)
+	}
+	chs, _ := resp["choices"].([]any)
+	c, _ := chs[0].(map[string]any)
+	msg, _ := c["message"].(map[string]any)
+	calls, _ := msg["tool_calls"].([]map[string]any)
+	if len(calls) != 1 {
+		t.Fatalf("calls=%d want 1", len(calls))
+	}
+	id, _ := calls[0]["id"].(string)
+	if !strings.HasPrefix(id, "call_wb_") {
+		t.Fatalf("Aggregate 应收尾补齐空 id，got %q", id)
+	}
+	if calls[0]["type"] != "function" {
+		t.Fatalf("type=%v want function", calls[0]["type"])
+	}
+	if fn, _ := calls[0]["function"].(map[string]any); fn["arguments"] != "{}" {
+		t.Fatalf("arguments=%v want {}", fn["arguments"])
 	}
 }
 

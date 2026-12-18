@@ -90,6 +90,11 @@ QUOTA_QUERY = '?clientType=desktop&timezone=Asia%2FShanghai'
 # ── 模型网关（Bearer token 鉴权）────────────────────────────
 GATEWAY_BASE = 'https://dumate-svc.baidu.com/gateway/apis/v1'
 CHAT_PATH = '/chat/completions'
+# 云端模型目录：同一个网关、同一份 Bearer token，`GET` 一次就拿到线上真实清单。
+# 2026-12-13 实测 200，形状 `{object:"list", data:[{id, limit:{input,output},
+# modalities:{input}, thinking:{mode}, tool_call}]}`。它比桌面端 `opencode.json`
+# 更新（新模型先上线到这里），也不依赖本机装没装客户端。
+MODELS_PATH = '/models'
 
 # 与桌面 / 网页客户端一致的来源标记。缺 `X-Dumate-Client-Type` 会被当成
 # 非浏览器来源，部分账号直接被拒。

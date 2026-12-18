@@ -271,6 +271,19 @@ def _as_int(value: object) -> int:
         return 0
 
 
+def _tool_call_id(call: dict) -> str:
+    """取工具调用的 call_id；空白 / 非字符串一律现造一个。
+
+    上游的首片工具分片**可能不带 id**（issue #547 的现场），后续分片则常带
+    空串。`str(call.get('id') or ...)` 会把 `'   '` 这类纯空白串当成有效值，
+    于是发出去的 call_id 变成空白、客户端按 id 配对工具结果时全对不上；
+    这里先 strip 再判空。
+    """
+    raw = call.get('id')
+    text = raw.strip() if isinstance(raw, str) else ''
+    return text or f'call_{uuid.uuid4().hex[:12]}'
+
+
 def _event(name: str, payload: dict) -> bytes:
     """Responses 的 SSE 帧：`event:` 行 + 单行 data + 空行结尾。
 
@@ -1474,18 +1487,18 @@ def to_responses_object(
         fn = call.get('function') or {}
         raw_name = str(fn.get('name') or '')
         if raw_name in bridge.search_names:
-            output.append(_search_call_item(str(call.get('id') or f'call_{uuid.uuid4().hex[:12]}'),
+            output.append(_search_call_item(_tool_call_id(call),
                                             'fc_' + uuid.uuid4().hex[:20], fn.get('arguments')))
             continue
         name, restored_kind, namespace = bridge.restore(raw_name)
         is_custom = restored_kind == 'custom' or raw_name in custom_tool_names
         output.append(_custom_call_item(
-            str(call.get('id') or f'call_{uuid.uuid4().hex[:12]}'),
+            _tool_call_id(call),
             'ctc_' + uuid.uuid4().hex[:20],
             name,
             _custom_input(fn.get('arguments')),
         ) if is_custom else _function_call_item(
-            str(call.get('id') or f'call_{uuid.uuid4().hex[:12]}'),
+            _tool_call_id(call),
             'fc_' + uuid.uuid4().hex[:20],
             name,
             _normalize_tool_arguments(fn.get('arguments')),
@@ -1870,7 +1883,7 @@ class _StreamTranslator:
                     out += self._close_reason()
                 out += self._open_tool(
                     seq,
-                    str(call.get('id') or f'call_{uuid.uuid4().hex[:12]}'),
+                    _tool_call_id(call),
                     str(name or ''),
                 )
             state = self.tools[seq]
@@ -1878,11 +1891,11 @@ class _StreamTranslator:
                 # The first fragment is already stored by _open_tool. Later
                 # fragments may continue a split name; repeated full names
                 # are ignored so they do not become "BashBash".
+                # call_id 只在首片固定：后续分片常带空 id（issue #547），
+                # 覆盖会把已发出的有效 call_id 抹成空串，严格的客户端会中断。
                 if state.get('seen_fragment'):
                     if isinstance(name, str) and name != state['name']:
                         state['name'] += name
-                    if isinstance(call.get('id'), str):
-                        state['call_id'] = call['id']
                 state['seen_fragment'] = True
             # 分片参数原样透传，拼接交给客户端
             args = fn.get('arguments')

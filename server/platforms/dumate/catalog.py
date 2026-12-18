@@ -1,11 +1,14 @@
-"""DuMate 模型目录：桌面客户端真相源 → 内置快照的降级链。
+"""DuMate 模型目录：云端目录 → 桌面客户端真相源 → 内置快照的降级链。
 
 与 `dumate2api` 的 `src/dumate-catalog.js` 同一套纪律：
 
   · 只导入**模型元数据**——桌面端 `opencode.json` 里的 endpoint / apiKey /
     headers / plugins 一律不跨这条边界，那些是客户端自己的运行时配置；
-  · 三级降级：桌面端配置 → 进程缓存（`platforms.dumate.models`）→ 包内
-    `catalog.json`。任何一级失败都不抛，只降级；
+  · 四级降级：云端 `GET /gateway/apis/v1/models` → 桌面端配置 → 进程缓存
+    （`platforms.dumate.models`）→ 包内 `catalog.json`。任何一级失败都不抛，
+    只降级；
+  · 云端目录是**最新**的一级：新模型先上线到网关，桌面端 `opencode.json` 要等
+    客户端更新才跟上；它也不依赖本机装没装客户端；
   · 清单存在 ≠ 有调用权限：这里给的是候选集，能不能用只能靠实测。
 
 路径（社区三仓一致）：
@@ -127,6 +130,46 @@ def import_models(config: object) -> list[dict]:
     return models
 
 
+def import_cloud_models(items: object) -> list[dict]:
+    """云端 `/gateway/apis/v1/models` 的 `data[]` → 同一套内部条目。
+
+    云端条目形状与桌面端 `opencode.json` 的模型项几乎一致
+    （`{id, limit:{input,output}, modalities:{input}, thinking:{mode}, tool_call}`），
+    所以这里只做一层**形状适配**再交给 `import_models`：过滤规则、reasoning
+    判定、上下文 / 输出上限口径全部共用一份，不另写一套（两套必然漂移）。
+
+    参考仓 `dumate2api` 的 `src/dumate-models.js::toProviderConfig` 是同一个做法。
+    """
+    if not isinstance(items, list):
+        return []
+    models: dict[str, dict] = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        model_id = str(item.get('id') or '').strip()
+        if not model_id:
+            continue
+        limit = item.get('limit') if isinstance(item.get('limit'), dict) else {}
+        modalities = item.get('modalities')
+        models[model_id] = {
+            'id': model_id,
+            'limit': {
+                # 云端把上下文写成 `limit.input`，桌面端写 `limit.context`；
+                # `import_models` 两个都认，这里按云端字段原样搬。
+                'input': limit.get('input'),
+                'output': limit.get('output'),
+            },
+            'modalities': {
+                'input': (modalities.get('input')
+                          if isinstance(modalities, dict) else None),
+            },
+            'tool_call': item.get('tool_call'),
+            'thinking': item.get('thinking'),
+            'reasoning': item.get('reasoning'),
+        }
+    return import_models({'provider': {'QianfanPersonalQuota': {'models': models}}})
+
+
 def source_path() -> Path | None:
     """桌面端 `opencode.json` 的绝对路径；找不到返回 None。"""
     override = str(os.environ.get('DUMATE_OPENCODE_CONFIG') or '').strip()
@@ -237,5 +280,5 @@ def normalize(items: object) -> list[dict]:
     return out
 
 
-__all__ = ['import_models', 'source_path', 'read_desktop_models',
-           'default_models', 'normalize']
+__all__ = ['import_models', 'import_cloud_models', 'source_path',
+           'read_desktop_models', 'default_models', 'normalize']

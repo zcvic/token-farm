@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import time
 import uuid
 from datetime import datetime
@@ -34,6 +35,8 @@ from ..base import ChatContext, PlatformAdapter, PlatformChat, PlatformError
 from ..limiter import AccountLimiter
 from ..pacing import RequestPacer
 from . import catalog, client, constants as C, reasoning, store
+
+logger = logging.getLogger('workbuddy.platforms.dumate')
 
 # 模型目录缓存：与 Trae / Loomy 同构，存 `{fetched_at, models}`。
 SETTING_MODELS = 'platforms.dumate.models'
@@ -1628,8 +1631,67 @@ class DumateAdapter(PlatformAdapter):
         except Exception:  # noqa: BLE001
             pass
 
+    async def _cloud_models(self, *, timeout: float | None = None,
+                            budget: float = 20.0) -> list[dict]:
+        """云端目录（`GET /gateway/apis/v1/models`）：池内账号挨个试，返回过滤后的条目。
+
+        只在**显式刷新**（`list_models(refresh=True)`）时调用：普通页面加载 /
+        `/v1/models` 走进程缓存或桌面端文件，不能因为某天云端抖动就把每次列模型
+        都拖上一个网络往返（参考仓也是「刷新时同步，普通加载读缓存」）。
+
+        失败一律返回空表让调用方降级，**不抛**：目录拿不到不该让整个模型页报错。
+        单个账号 401 说明 token 过期，强刷一次再试（与对话同口径）。
+        """
+        accounts = [a for a in store.list_accounts()
+                    if str(a.get('uid') or '').strip()
+                    and str(a.get('cookie') or '').strip()
+                    and not store.is_disabled(a)]
+        if not accounts:
+            return []
+        deadline = time.monotonic() + max(1.0, budget)
+        wait = timeout or self._session_timeout()
+        for account in accounts:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            uid = str(account.get('uid') or '')
+            try:
+                proxy = self._proxy_for(account)
+                token = await self._token_for(account, proxy=proxy)
+                try:
+                    items = await client.list_models(
+                        token, proxy=proxy, timeout=min(wait, left),
+                        account_id=str(account.get('bceAccountId') or ''))
+                except PlatformError as exc:
+                    if exc.status != 401:
+                        raise
+                    token = await self._token_for(account, proxy=proxy,
+                                                  force=True)
+                    items = await client.list_models(
+                        token, proxy=proxy, timeout=min(wait, left),
+                        account_id=str(account.get('bceAccountId') or ''))
+            except PlatformError as exc:
+                logger.debug('DuMate 云端目录失败（%s）：%s', uid, exc.message)
+                continue
+            except Exception as exc:  # noqa: BLE001 —— 目录拉取失败只降级
+                logger.debug('DuMate 云端目录异常（%s）：%s', uid, exc)
+                continue
+            models = catalog.normalize(catalog.import_cloud_models(items))
+            if models:
+                logger.info('DuMate 云端目录：%s 条原始 → %s 条对话模型（账号 %s）',
+                            len(items), len(models), uid)
+                return models
+        return []
+
     async def list_models(self, *, refresh: bool = False) -> list[dict]:
         models = None if refresh else self._cached_models()
+        if models is None and refresh:
+            # 云端目录优先：新模型先上线到网关，桌面端 opencode.json 要等客户端
+            # 更新才跟上。失败不写缓存，继续走桌面端。
+            cloud = await self._cloud_models()
+            if cloud:
+                models = cloud
+                self._save_models(models)
         if models is None and (refresh or self._implicit_live_allowed()):
             live = catalog.read_desktop_models()
             self._note_implicit_attempt()

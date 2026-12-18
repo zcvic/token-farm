@@ -1074,6 +1074,29 @@ async def test_qq(cfg: dict) -> dict:
     return {**result, 'stage': 'send', 'bots': bots.get('bots') or []}
 
 
+def _is_feishu_webhook(url: str) -> bool:
+    """URL 是否指向飞书 / Lark 群机器人（含子域）。
+
+    这两个域的自定义机器人**只认** `{"msg_type":"text","content":{"text":…}}`，
+    发自定义 JSON 会被直接拒绝（HTTP 200 + `code≠0` 或 400）。其余 webhook
+    保持本模块既有的稳定 JSON 契约不变。
+    """
+    try:
+        host = (urlparse(url).hostname or '').lower()
+    except ValueError:
+        return False
+    if host in ('feishu.cn', 'larksuite.com'):
+        return True
+    return host.endswith('.feishu.cn') or host.endswith('.larksuite.com')
+
+
+def _feishu_text(subject: str, body: str, event: str) -> str:
+    """飞书 text 消息的正文：标题行 + 原正文（换行分隔，空正文只发标题）。"""
+    head = f'[{event}] {subject}' if event else subject
+    text = str(body or '').strip()
+    return f'{head}\n{text}' if text else head
+
+
 async def send_webhook(subject: str, body: str, *, cfg: dict | None = None,
                        event: str = 'watchdog.change',
                        extra: dict | None = None) -> dict:
@@ -1083,6 +1106,10 @@ async def send_webhook(subject: str, body: str, *, cfg: dict | None = None,
 
         {"source":"token-farm","event":"watchdog.change","subject":"…",
          "text":"…","ts":1712345678, ...extra}
+
+    **例外**：目标是飞书 / Lark 群机器人时改发它们的 text 消息格式
+    `{"msg_type":"text","content":{"text":"…"}}`（见 `_is_feishu_webhook`），
+    否则那条通道永远收不到东西。
 
     `secret` 非空时附带 `X-WorkBuddy-Signature: sha256=<hex>`，对**原始
     请求体字节**做 HMAC-SHA256；接收方按同样字节计算即可验签，防止伪造告警。
@@ -1097,15 +1124,21 @@ async def send_webhook(subject: str, body: str, *, cfg: dict | None = None,
     url = str(wh.get('url') or '').strip()
     if not url:
         return {'ok': False, 'skipped': 'Webhook 地址为空'}
-    payload: dict = {
-        'source': 'token-farm',
-        'event': event,
-        'subject': subject,
-        'text': body,
-        'ts': int(time.time()),
-    }
-    if extra:
-        payload.update(extra)
+    if _is_feishu_webhook(url):
+        payload: dict = {
+            'msg_type': 'text',
+            'content': {'text': _feishu_text(subject, body, event)},
+        }
+    else:
+        payload = {
+            'source': 'token-farm',
+            'event': event,
+            'subject': subject,
+            'text': body,
+            'ts': int(time.time()),
+        }
+        if extra:
+            payload.update(extra)
     raw = json.dumps(payload, ensure_ascii=False).encode('utf-8')
     headers = {'Content-Type': 'application/json; charset=utf-8',
                'User-Agent': 'token-farm-watchdog/1'}

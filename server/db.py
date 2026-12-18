@@ -18,6 +18,19 @@ logger = logging.getLogger('workbuddy.db')
 _lock = threading.RLock()
 _conn: sqlite3.Connection | None = None
 
+#: 等锁上限（毫秒）。sqlite3 的连接默认 5 秒，本模块此前也没显式设置。
+#:
+#: 为什么要放宽到 30 秒：高并发收尾（`save_success` / 用量统计 / 日志裁剪 /
+#: 后台任务）会同时抢同一把 SQLite 写锁，只要有一个写者持锁稍久，其余写者就
+#: 会撞 `database is locked` —— 表现为「用量悄悄丢了一行」「日志少了一段」。
+#: WAL 下写者不会互相阻塞读者，但**写者之间**仍然串行，5 秒在高负载下不够。
+#: 放宽只是降低撞车概率，不根治；全进程单写者队列是后续方案。
+#:
+#: `VACUUM INTO` 快照也走这个连接（`pgsync` 用它导出一致性快照），同样受益：
+#: `VACUUM` 需要读锁，等一会儿比立刻失败划算。事实来源：raccoon/coding2api
+#: `f36c033ae3`（issue #305）。
+BUSY_TIMEOUT_MS = 30000
+
 
 def day_of(ts: int | float | None = None) -> str:
     """把时间戳换算成「哪一天」，全库统一用本地时区。
@@ -646,6 +659,7 @@ def connect() -> sqlite3.Connection:
         try:
             _conn = sqlite3.connect(str(config.DB_PATH), check_same_thread=False)
             _conn.row_factory = sqlite3.Row
+            _conn.execute(f'PRAGMA busy_timeout={BUSY_TIMEOUT_MS}')
             _set_journal_mode(_conn)
             _conn.execute('PRAGMA synchronous=NORMAL')
             _conn.executescript(SCHEMA)
@@ -2222,6 +2236,20 @@ def _lagging_row(conn: sqlite3.Connection, ts: int, names: list[str], tok: int,
     return rows[0] if len(rows) == 1 else None
 
 
+def _account_event_id(entry: dict, ts: int, model: str, account: str,
+                      fallback_source: str = '') -> str:
+    """同一条上游日志行只能消费一次的事件标识；兼容旧调用方的三字段条目。
+
+    `fallback_source` 给没写 `source` 的采集器（Qoder 的用量账本）用：同一行
+    在不同平台的账本里出现时不该被当成同一个事件。
+    """
+    event = entry.get('event_id') or json.dumps([ts, model, account], ensure_ascii=False)
+    source = entry.get('source') or fallback_source
+    return hashlib.sha256(
+        json.dumps([source, event], ensure_ascii=False).encode('utf-8'),
+    ).hexdigest()
+
+
 def attach_request_accounts(entries: Iterable[dict], *, platform: str | None = None,
                             model_prefix: str = '') -> int:
     """把从上游日志采集到的账号回填到对应的请求日志行（issue #69）。返回回填条数。
@@ -2264,11 +2292,7 @@ def attach_request_accounts(entries: Iterable[dict], *, platform: str | None = N
         if not model:
             continue
         # 解析器提供包含原始时间戳和序号的事件标识；兼容旧调用方的三字段条目。
-        event = e.get('event_id') or json.dumps([ts, model, acct], ensure_ascii=False)
-        event_id = hashlib.sha256(
-            json.dumps([e.get('source', '') or platform_name, event],
-                       ensure_ascii=False).encode('utf-8'),
-        ).hexdigest()
+        event_id = _account_event_id(e, ts, model, acct, platform_name)
         # 候选模型名：裸名（WorkBuddy 口径）+ 带前缀的记账名（平台口径）。
         candidates = [model]
         if prefix and not model.lower().startswith(prefix.lower()):
@@ -2333,8 +2357,10 @@ def mark_no_account_requests(entries: Iterable[dict], *, platform: str | None = 
     请求一定经过了账号，上游不会把它记成 `-`，200 行却还没回填只说明它的事件
     还没处理到。
 
-    不写 `request_account_matches`：标记本身就让这一行退出候选（`account_expected`
-    不再是 1），事件不需要消费记录来防重放。
+    标记与事件消费在同一事务里提交（与回填同口径）。只标不记事件会有个后患：
+    标记本身让这一行退出候选（`account_expected` 不再是 1），下一轮重复采集同一条
+    `-` 行时，它会继续去找相邻的行，把邻行真正要回填的那条标成「本来就没有账号」，
+    那条就永远拿不到账号了。
     """
     platform_name = str(platform or '').strip().lower()
     prefix = str(model_prefix or '')
@@ -2352,13 +2378,20 @@ def mark_no_account_requests(entries: Iterable[dict], *, platform: str | None = 
         if prefix and not model.lower().startswith(prefix.lower()):
             candidates.append(f'{prefix}{model}')
         try:
+            event_id = _account_event_id(e, ts, model, '-', platform_name)
             with _lock:
                 conn = connect()
                 try:
+                    conn.execute('BEGIN IMMEDIATE')
+                    if conn.execute('SELECT 1 FROM request_account_matches WHERE event_id = ?',
+                                    (event_id,)).fetchone():
+                        conn.rollback()
+                        continue
                     rows = _account_candidates(conn, ts, candidates,
                                                platform=platform_name, no_account=True)
                     row = _pick_account_row(rows, e.get('total_ms'))
                     if row is None:
+                        conn.rollback()
                         continue
                     # WHERE 重复候选条件：只落在「仍未回填且本该有账号」的行上。
                     marked += max(conn.execute(
@@ -2366,6 +2399,8 @@ def mark_no_account_requests(entries: Iterable[dict], *, platform: str | None = 
                         'WHERE id = ? AND account IS NULL '
                         'AND COALESCE(account_expected, 1) = 1',
                         (row['id'],)).rowcount, 0)
+                    conn.execute('INSERT INTO request_account_matches(event_id, request_log_id, ts) '
+                                 'VALUES(?, ?, ?)', (event_id, row['id'], ts))
                     conn.commit()
                 except Exception:
                     # 同 execute()：抛错时 sqlite3 不会自动结束隐式事务，连接上

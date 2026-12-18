@@ -351,14 +351,16 @@ def _collect_once() -> int:
     )
     # 同一批日志行分成两种事件：没选出账号的（账号列 `-`）与其余带账号的。
     parsed = _entries(lines, mtime) if lines else []
-    no_account = [e for e in parsed if not _has_account(e)]
-    entries = [e for e in parsed if _has_account(e)]
     mode = config.WB2API_MODE
     source = (str(config.WB2API_CHAT_LOG_FILE) if mode == 'native'
               else config.WB2API_SERVICE if mode == 'systemd'
               else config.WB2API_CONTAINER)
-    for entry in entries:
+    # 来源要打在**全部**行上，不只是带账号的那批：事件标识按来源 + 原始行派生，
+    # 无账号事件同样需要它，否则换个日志来源就会重放同一行。
+    for entry in parsed:
         entry['source'] = f'{mode}:{source}'
+    no_account = [e for e in parsed if not _has_account(e)]
+    entries = [e for e in parsed if _has_account(e)]
     # 无账号事件必须排在账号事件前面。池子拒绝的请求（503、耗时零点几秒）常与
     # 成功请求在同一秒结束；它若还挂着「未回填」，就近匹配会因为它早一秒而把邻行
     # 真正的账号填给它，真正用了账号的那一行反而留空（2026-12-05 实测三例）。

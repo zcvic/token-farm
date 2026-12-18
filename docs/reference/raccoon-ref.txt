@@ -113,7 +113,12 @@
 #         daily_end, start_at, end_at}`，name 为空或 multiplier 非正数的项丢弃）；
 #       - `free`：优先 `billing_effective_multiplier === 0`，否则看 `raw.free`。
 #   · params.raccoon_thinking = {supported, can_disable, display_levels[].value,
-#     default_level}；上游思考字段同名。档位不是统一五档：
+#     default_level}。**这是目录里的能力描述键，不是请求字段**：请求字段是顶层的
+#     `raccoon_thinking_level`，发 `raccoon_thinking` 上游回 200 但一帧思考都不给
+#     （pi-provider `53088f61c2` 实测：同一 prompt 下 `raccoon_thinking: "level_5"`
+#     0 帧、`raccoon_thinking_level: "level_5"` 12 帧；本机 1.3.3 asar 的
+#     `box_agent.llm.reasoning.unified_thinking_params` 也只产出
+#     `{'raccoon_thinking_level': level}`）。档位不是统一五档：
 #     raccoon-* / sn-minimax-m4 是 1~5 五档且不可关（can_disable=false），
 #     sn-glm-5-3 / sn-glm-5-3-flash / sn-kimi-k3-1-pro 只有 1/3/5 三档，
 #     sn-sensenova-6-9-flash / sn-qwen4-max / sn-deepseek-v4-1-flash-1017 默认
@@ -187,8 +192,13 @@
 #     客户端可能被风控 429 code 200108。策略：流式先走 v2；非鉴权类失败退回 v1
 #     非流式，再由 synthesize_stream 合成 OpenAI chunk。非流式先 v2、失败再 v1。
 #     → client.chat / open_chat / synthesize_stream、adapter._complete
-#   · `reasoning_effort` 只做半套校验（垃圾值也可能 200），默认剥离；控制思考请用
-#     raccoon_thinking。
+#   · `reasoning_effort` 只做半套校验（垃圾值也可能 200），默认剥离。控制思考的
+#     **请求字段是顶层 `raccoon_thinking_level`**（取值 `off` / `level_1`…`level_5`，
+#     合法集合按模型的 `params.raccoon_thinking.display_levels` 走，`can_disable=false`
+#     时 `off` 要落到最低档）；`raccoon_thinking` 只是目录键，当请求字段发会被静默
+#     忽略。本仓目前**不发任何思考字段**（`chat_body` 只剥 `reasoning_effort`），
+#     模型按自己的 `default_level` 跑；要接档位选择得先按上面的字段名补，不要沿用
+#     目录键名。
 #   · `verbose: true` 是官方客户端会带的字段；max_tokens 缺省补 16384（留太小会得到
 #     「只有思考没有正文」）。客户端只发 OpenAI 新字段 max_completion_tokens 时沿用
 #     它的值。
@@ -546,6 +556,28 @@
 #         desktop-windows-x64`、`x-client-version=v1.3.3`、`x-client-channel=
 #         official`（见「上游与鉴权」）。
 #         → client._chat_headers
+#       - 1.3.3 的 `box_agent.client_info.headers_for_url` 里**确实有**
+#         `x-client-device-id` 一项，但取值是 `self.device_id`，经
+#         `_clean_header_value` 过滤——空串不落头。而 `device_id` 只从 ACP meta 的
+#         `host_client_info` 读（`ClientInfo.from_meta` 的 `device_id`/`deviceId`
+#         别名），主进程的 `buildBoxAgentClientInfo` 只产
+#         name/platform/version/os_version/channel，**从不填 device_id**，所以线上
+#         这条头永远是空的、不会发出。本仓 `_chat_headers` 不带它是对的，理由从
+#         「官方没有这个字段」精确成「官方有这个字段但取值为空」。
+#       - 官方对话还带第三组 **agent 关联头**：`X-RACCOON-Session-ID`（每个会话
+#         稳定）、`X-RACCOON-Turn-ID`（每次 HTTP 尝试新 UUID）、`X-RACCOON-Title`、
+#         `X-RACCOON-Call-Kind`（`box_agent.llm.base._agent_headers`，空值不落头）。
+#         本仓**不发**这一组：`X-RACCOON-Title` 会被网关写进计费账本（pi-provider
+#         `bd5c74fe70` 实测，写死 `codex` 后每轮账单变成「任务消耗 · codex」），
+#         而会话/轮次 id 需要一个本仓目前没有的「网关侧会话」概念。差异已记录，
+#         未实测证明它是风控判据（200109 的判据是 UA + x-client-* + Stainless 三组
+#         同现）；若后续 200109 频发，再评估补这一组并想清楚 Title 该写什么。
+#   · **不要拿 1.3.3 的 `startHostedModelRelay` 当对话头依据**：它只发
+#     `content-type` + `authorization` 两个头，但那是
+#     `src/main/preview/hostedModelRelay.ts`——预览沙箱给 ACP agent 用的**本机回环
+#     代理**（`127.0.0.1:0`、随机 32 hex 令牌、最多 2 并发、`tools` 必须为空、
+#     65s 超时），不是渲染器/agent 真正打上游的那条路。pi-provider `2a4a97fdb9`
+#     据此把对话头砍到两个头，看错了路径；本仓不改 `_chat_headers`。
 #       - 主进程 API 请求另有 `buildClientHeaders`（`X-Client-Name` 取
 #         package.json 的 `clientName='raccoon-work'`，加
 #         `X-Client-Platform/Version/Page`），**只用于主进程自己的接口**，
@@ -854,5 +886,66 @@
 #     empty_dataset、COD-249 pytest-xdist CI、`6ceb0ec32e61` web 依赖组、
 #     `e2920898ebe0` python 依赖组）：参考仓自己的脚本 / 文档 / CI / 依赖，
 #     本仓没有对应脚本或测试基建，不适用。
+
+# 未同步评估（coding2api，2026-12-18，checked 440791d5ed）
+#   · 已取 `f36c033ae3`（#305）：SQLite 主连接 `busy_timeout` 5s → 30s。参考仓
+#     现场是「批量签到 + 面板写账本并发」时 5s 不够，`database is locked` 直接
+#     判失败；30s 只是**等待上限**，不改变锁语义，也不掩盖死锁（真死锁照样超时）。
+#     落点 server/db.py 的 BUSY_TIMEOUT_MS + connect() 的 `PRAGMA busy_timeout`。
+#     同提交的日志补充（用量累加写库失败要带 account / platform / 异常类型）落到
+#     server/routers/gateway.py 的 `_record` 异常分支。回归
+#     server/tests/test_db_journal_fallback.py::BusyTimeoutTest。
+#   · 已取 `37cd516491`（COD-259）：TRAE 设备号随机数生成改用 `_random_device_id()`
+#     + 显式 `RuntimeError` 守卫。原来的 `assert` 在 `python -O` 下会被剥掉，越界
+#     值会直接进请求头；换成显式抛错后两种运行模式行为一致。落点
+#     server/platforms/trae/fingerprint.py，回归
+#     server/tests/test_platform_trae_client.py::test_out_of_range_guard_raises。
+#   · 未取 `440791d5ed`（COD-282 API Key 渠道绑定改多选白名单）：本仓 keysvc 是
+#     单值 `realm` + `models` 白名单，改成多选是数据模型变更 + 面板改造，属新功能
+#     而非协议修正。
+#   · 未取 `185a332ddc`（COD-292 失败明细清理复核记录）、`7b7d1e5a21`（COD-299
+#     签到失败分支也回 scope 并提示「仅本进程生效」）：前者是参考仓的复核文档与
+#     测试，后者修的是参考仓「批量签到计数器在进程内存里」这个具体实现——本仓
+#     签到没有进程内计数器，也没有 `scope` 字段。
+#   · 未取 `3299070f01`（COD-304 指纹清洗开关下沉到凭证级）：本仓没有指纹清洗
+#     功能，没有可下沉的开关。
+#   · 未取 `14c4684745`（COD-300 远程部署强制 OAUTH_CALLBACK_BASE）：本仓没有
+#     远程部署形态与 TRAE OAuth 回调基址配置。
+#   · 未取 `aace3d6dea` / `10ff265826` / `1716c8dbd4` / `afe18a2896`（COD-287 /
+#     286 / 289 / 276 流式空闲超时的按模型 / 按档位覆盖）：本仓空闲超时是
+#     `platforms.settings` 的**平台级单值** `idle_timeout`，没有「按 model|effort
+#     查覆盖表」这一层；参考仓那套是它自己的 runtime_settings 覆盖链。要加得先
+#     定义配置来源与面板入口，属新功能。
+#   · 未取 `04d1894718`（COD-275 出站脱敏占位符往返还原）：参考仓有自己的出站
+#     隐私脱敏层（privacy.py 占位符替换 + 回包还原），本仓没有这一层，也不做
+#     脱敏改写。
+#   · 未取 `eddfc15c3f`（COD-270 新增 credit_expiring 到期额度告警规则）：本仓
+#     的告警只有 watchdog 的网页变更监测，没有「额度到期」这类业务告警规则表。
+#   · 未取 `6e61291f08`（COD-274 CodeBuddy 14401 并入模型负缓存与探活剔除）：
+#     本仓没有 CodeBuddy 平台适配层。
+#   · 未取 `651370c753`（COD-269 恢复国际版 CodeBuddy 签到）：同上，无该平台。
+
+# 未同步评估（pi-provider，2026-12-18，checked 28a80799c8）
+#   · `53088f61c2` 的**协议事实已取**（落进本文件「模型目录」与「对话」两节）：
+#     思考请求字段是顶层 `raccoon_thinking_level`，`raccoon_thinking` 只是目录里
+#     描述能力的键，当请求字段发会被静默忽略（同一 prompt：0 帧 vs 12 帧）。本机
+#     1.3.3 asar 的 `box_agent.llm.reasoning.unified_thinking_params` 也只产出
+#     `{'raccoon_thinking_level': level}`，与实测一致。**代码不跟**：本仓
+#     `chat_body` 目前根本不发思考字段，没有可改名的字段。
+#   · `2a4a97fdb9` / `bd5c74fe70` / `e179f4a649`（对话头指纹三轮churn：1.1.9 Python
+#     agent → 1.3.2 桌面身份 → 1.3.3「只发 content-type + authorization」）：
+#     **都不取，并已把依据记进本文件「客户端指纹」**。`2a4a97fdb9` 的结论来自
+#     `startHostedModelRelay`，那是预览沙箱给 ACP agent 用的本机回环代理
+#     （127.0.0.1 随机端口 + 随机 32 hex 令牌 + 最多 2 并发 + `tools` 必须为空 +
+#     65s 超时），不是产品对话那条路；按它把对话头砍成两个头，等于把真机指纹
+#     换成沙箱指纹。本机 asar 复核：`x-raccoon-session-id` 在 app.asar 里 0 命中
+#     （它由 box-agent-runtime 的 `box_agent.llm.base._agent_headers` 在 Python 侧
+#     拼），`raccoon_thinking_level` 只出现在 boxAgentManager.js 的 ACP meta 里。
+#   · `674a571851`（保留 pi 的 content block 索引）：pi-ai SDK 的
+#     `src/stream.ts` 事件索引簿记，本仓没有 pi 的 block 索引概念。
+#   · 其余 `ed53d41dbf` / `f5ddbd2dfb` / `8c63f917d9` / `57f4c5e81b` / `abaf85f5e1` /
+#     `ec31ed387d` / `7bf9637997` / `dc67794f5b` / `f7c8de037c` / `56e59b5374` /
+#     `28a80799c8` / `2f89818d4e` / `1fc7f4ca5c`：`src/stream.ts` 的 generator /
+#     microbench 优化、发版 chore、文档、pi 侧账号 hold 管线，本仓没有对应实现。
 
 

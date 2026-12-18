@@ -751,7 +751,13 @@ def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt:
                               platform=platform_name,
                               cache_hit=cache_hit, cache_miss=cache_miss, ts=log_ts)
         except Exception as exc:  # noqa: BLE001
-            logger.warning('累计用量失败（不影响请求）: %s', exc)
+            # 高并发写锁竞争下用量会静默丢失：告警带上账号 / 平台与异常类型，
+            # 排障时才能从日志区里认出 `database is locked` 之类的具体原因。
+            # 事实来源：raccoon/coding2api `f36c033ae3`（issue #305）。
+            logger.warning('累计用量失败（不影响请求，account=%s, platform=%s, '
+                           'error=%s）: %s',
+                           account or '-', platform_name or '-',
+                           type(exc).__name__, exc)
 
 
 def _global_ip_blocked(ip: str) -> bool:

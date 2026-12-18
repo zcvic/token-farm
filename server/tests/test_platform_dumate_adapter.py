@@ -756,6 +756,93 @@ class DumateAdapterTest(unittest.TestCase):
             models = asyncio.run(self.adapter.list_models(refresh=True))
         self.assertEqual([m['model_name'] for m in models], ['only-desktop'])
 
+    def test_refresh_prefers_cloud_catalog(self) -> None:
+        """刷新时云端目录优先于桌面端（新模型先上线到网关）。"""
+        self._seed(uid='dm_1')
+        cloud = [{'id': 'cloud-only', 'limit': {'input': 1000, 'output': 500},
+                  'modalities': {'input': ['text']}}]
+        desktop = [{'id': 'only-desktop', 'name': 'only', 'context_length': 10,
+                    'max_tokens': 10, 'modalities': ['text']}]
+
+        async def fake_list_models(*_args, **_kwargs):
+            return cloud
+
+        async def fake_token(*_args, **_kwargs):
+            return 'tok'
+
+        with mock.patch.object(client, 'list_models', new=fake_list_models), \
+                mock.patch.object(self.adapter, '_token_for', new=fake_token), \
+                mock.patch.object(catalog, 'read_desktop_models',
+                                  return_value=desktop):
+            models = asyncio.run(self.adapter.list_models(refresh=True))
+
+        self.assertEqual([m['model_name'] for m in models], ['cloud-only'])
+        self.assertEqual(models[0]['context_window'], 1000)
+        self.assertEqual(models[0]['max_tokens'], 500)
+        # 写进缓存：下一次普通加载不必再打上游
+        cached = self.adapter._cached_models()
+        self.assertEqual([m['id'] for m in cached or []], ['cloud-only'])
+
+    def test_cloud_failure_falls_back_to_desktop(self) -> None:
+        """云端 5xx 不能让模型页报错，要安静降级到桌面端目录。"""
+        self._seed(uid='dm_1')
+        desktop = [{'id': 'only-desktop', 'name': 'only', 'context_length': 10,
+                    'max_tokens': 10, 'modalities': ['text']}]
+
+        async def boom(*_args, **_kwargs):
+            raise PlatformError('HTTP 500', status=502, code='upstream_error')
+
+        with mock.patch.object(client, 'list_models', new=boom), \
+                mock.patch.object(catalog, 'read_desktop_models',
+                                  return_value=desktop):
+            models = asyncio.run(self.adapter.list_models(refresh=True))
+
+        self.assertEqual([m['model_name'] for m in models], ['only-desktop'])
+
+    def test_cloud_401_refreshes_token_once(self) -> None:
+        """云端 401 = token 过期：强刷一次再拉，与对话同口径。"""
+        self._seed(uid='dm_1')
+        calls: list[str] = []
+
+        async def fake_list_models(token, **_kwargs):
+            calls.append(token)
+            if token == 'old':
+                raise PlatformError('expired', status=401, code='token_expired')
+            return [{'id': 'cloud-only',
+                     'limit': {'input': 1000, 'output': 500}}]
+
+        async def fake_token(_account, **_kwargs):
+            return 'old' if len(calls) == 0 else 'new'
+
+        with mock.patch.object(client, 'list_models', new=fake_list_models), \
+                mock.patch.object(self.adapter, '_token_for', new=fake_token):
+            models = asyncio.run(self.adapter.list_models(refresh=True))
+
+        self.assertEqual(calls, ['old', 'new'])
+        self.assertEqual([m['model_name'] for m in models], ['cloud-only'])
+
+    def test_cloud_import_shares_desktop_filter_rules(self) -> None:
+        """云端条目走同一套过滤：非对话入口、缺上限、别名重复都要丢。"""
+        items = [
+            {'id': 'model-text', 'limit': {'input': 1000000, 'output': 384000},
+             'modalities': {'input': ['text', 'image']},
+             'thinking': {'mode': 'never'}},
+            {'id': 'some-embedding', 'limit': {'input': 10, 'output': 10}},
+            {'id': 'no-limit'},
+            {'id': 'reasoner', 'limit': {'input': 128000, 'output': 64000},
+             'thinking': {'mode': 'always'}},
+        ]
+        models = catalog.import_cloud_models(items)
+        self.assertEqual([m['id'] for m in models], ['model-text', 'reasoner'])
+        self.assertEqual(models[0]['context_length'], 1000000)
+        self.assertEqual(models[0]['max_tokens'], 384000)
+        self.assertTrue(models[0]['attachment'])
+        self.assertFalse(models[0]['reasoning'])
+        self.assertTrue(models[1]['reasoning'])
+        # 形状不对不能炸：空表 / 非 list 一律空表
+        self.assertEqual(catalog.import_cloud_models(None), [])
+        self.assertEqual(catalog.import_cloud_models([{}, 'x']), [])
+
     def test_list_models_exposes_efforts_for_known_backend(self) -> None:
         models = {m['model_name']: m for m in asyncio.run(self.adapter.list_models())}
         self.assertEqual(models['deepseek-v41-flash']['efforts'],

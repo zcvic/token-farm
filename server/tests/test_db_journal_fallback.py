@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import sqlite3
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from server import db  # noqa: E402
+from server import config, db  # noqa: E402
 
 
 class _FakeConn:
@@ -42,6 +43,28 @@ class JournalFallbackTest(unittest.TestCase):
         with self.assertRaises(sqlite3.OperationalError) as cm:
             db._set_journal_mode(c)
         self.assertIn('disk I/O error', str(cm.exception))
+
+
+class BusyTimeoutTest(unittest.TestCase):
+    """等锁上限 30s（issue #305）：主连接要显式设置，不能用 sqlite3 默认的 5s。
+
+    5s 在高并发收尾（用量 / 日志 / 后台任务同抢一把写锁）时不够，撞上就丢一行；
+    放宽到 30s 只是降低概率，但代价几乎为零。
+    """
+
+    def test_main_connection_sets_busy_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            original = config.DB_PATH
+            config.DB_PATH = Path(tmp) / 'busy.db'
+            try:
+                conn = db.connect()
+                self.assertEqual(
+                    conn.execute('PRAGMA busy_timeout').fetchone()[0],
+                    db.BUSY_TIMEOUT_MS)
+                self.assertEqual(db.BUSY_TIMEOUT_MS, 30000)
+            finally:
+                db._close_connection_locked()
+                config.DB_PATH = original
 
 
 if __name__ == '__main__':

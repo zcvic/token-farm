@@ -85,6 +85,21 @@ def normalize_device_id(raw: str, *, uid: str = '', token: str = '') -> str:
     return str(int(digest[:13], 16) % TRAE_DEVICE_ID_MAX + 1)
 
 
+def _random_device_id() -> str:
+    """在 `[CHECKIN_DEVICE_ID_MIN, TRAE_DEVICE_ID_MAX]` 内生成十进制设备号。
+
+    越界按构造不可达（`randbelow` 的上界正是区间长度），但保留显式兜底而不是
+    `assert`：`python -O` / `PYTHONOPTIMIZE` 会把断言剥掉，生成逻辑真的出错时
+    就会把越界号发给上游（`4011` / `9004` 且难归因）。
+    """
+    value = (secrets.randbelow(TRAE_DEVICE_ID_MAX - CHECKIN_DEVICE_ID_MIN + 1)
+             + CHECKIN_DEVICE_ID_MIN)
+    if not 0 < value <= TRAE_DEVICE_ID_MAX:
+        raise RuntimeError(
+            f'设备号生成越界（按构造不可达，生成逻辑出错）：{value}')
+    return str(value)
+
+
 def checkin_device_id() -> str:
     """签到端点（api.trae.cn /ug/checkin_credits/*）的 X-Device-Id。
 
@@ -97,8 +112,7 @@ def checkin_device_id() -> str:
     宁可也让签到号落在安全区间。事实来源：raccoon/coding2api `e76fb4d08d1b`
     （COD-244）。
     """
-    return str(secrets.randbelow(TRAE_DEVICE_ID_MAX - CHECKIN_DEVICE_ID_MIN + 1)
-               + CHECKIN_DEVICE_ID_MIN)
+    return _random_device_id()
 
 
 @functools.lru_cache(maxsize=1)

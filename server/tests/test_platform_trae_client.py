@@ -209,6 +209,14 @@ class CheckinDeviceIdTest(unittest.TestCase):
             seen.add(value)
         self.assertGreater(len(seen), 1)  # 每次调用都换新号，不是稳定派生
 
+    def test_out_of_range_guard_raises(self) -> None:
+        """越界按构造不可达，但兜底必须是 `RuntimeError`（`-O` 下 `assert` 会被剥掉）。"""
+        with mock.patch.object(client.fingerprint.secrets, 'randbelow',
+                               new=lambda n: n):
+            with self.assertRaises(RuntimeError) as cm:
+                client.fingerprint.checkin_device_id()
+        self.assertIn('按构造不可达', str(cm.exception))
+
     def test_status_and_claim_pass_fresh_device_id(self) -> None:
         captured: list[dict] = []
 

@@ -187,6 +187,38 @@ class MarkNoAccountTest(_TempRequestLogs):
         self.assertEqual(db.mark_no_account_requests([{'ts': TS, 'model': MODEL}]), 0)
         self.assertEqual(self._row(rejected)['account_expected'], 0)
 
+    def test_replayed_event_does_not_mark_the_neighbour(self) -> None:
+        """同一条 `-` 行被重复采集时，第二轮不能去标相邻的那条真请求行。
+
+        采集每 15 秒读一次日志尾部，同一条无账号行会被反复解析到。第一轮把对应的
+        503 行标成「本来就没有账号」之后，那一行已退出候选；若事件不记账，第二轮
+        就会继续往后找，把隔壁同秒结束、真的用过账号的请求标成无账号——那条行从此
+        永远等不到账号（issue #542 的 hotfix 补的就是这个后患）。
+        """
+        rejected = self._log(TS, 503, 76)
+        neighbour = self._log(TS + 1, 200, 1205, tokens=144)
+        event = {'ts': TS, 'model': MODEL, 'total_ms': 100, 'event_id': 'line-690'}
+        self.assertEqual(db.mark_no_account_requests([event]), 1)
+        # 第二轮：同一条日志行（同一个 event_id）再采一次
+        self.assertEqual(db.mark_no_account_requests([event]), 0)
+        self.assertEqual(self._row(rejected)['account_expected'], 0)
+        self.assertEqual(self._row(neighbour)['account_expected'], 1,
+                         '邻行不该被重放的无账号事件标成无账号')
+        self.assertEqual(db.query_one(
+            'SELECT COUNT(*) AS n FROM request_account_matches')['n'], 1)
+
+    def test_same_line_from_different_sources_is_not_the_same_event(self) -> None:
+        """没有 event_id 的旧调用方：来源进标识，换来源不会当成同一条已消费事件。"""
+        rejected = self._log(TS, 503, 76)
+        entry = {'ts': TS, 'model': MODEL, 'total_ms': 100}
+        self.assertEqual(db.mark_no_account_requests(
+            [{**entry, 'source': 'native:a.log'}]), 1)
+        other = self._log(TS, 503, 76)
+        self.assertEqual(db.mark_no_account_requests(
+            [{**entry, 'source': 'docker:b'}]), 1)
+        self.assertEqual(self._row(rejected)['account_expected'], 0)
+        self.assertEqual(self._row(other)['account_expected'], 0)
+
 
 class TokenMatchTest(_TempRequestLogs):
     """并发请求前后脚结束时，按上游行的 token 数认请求，而不是只看结束秒的远近。

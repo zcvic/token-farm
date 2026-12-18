@@ -880,6 +880,69 @@
 #     772ba1f048 v2.12.7、8189ba5484 补丁重编号 + i18n）：面板 UI / 自动化 /
 #     发版，不适用。
 
+# ── 2026-12-18 同步（misakano 6acb9fad7..8b4682eda1）──
+#   · 已取 `8b4682eda1` 的**协议事实**部分（issue #400）：飞书 / Lark 自定义
+#     机器人不吃 `{"text": ...}` 也不吃 markdown，只认
+#     `{"msg_type":"text","content":{"text":...}}`；webhook URL 的 host 是
+#     `open.feishu.cn` / `open.larksuite.com`（含子域）时按飞书形状发，其它
+#     webhook 保持原来的 JSON 契约不变。落点 server/services/watchdog.py 的
+#     `_is_feishu_webhook` / `_feishu_text` / `send_webhook`，回归
+#     server/tests/test_sync_panel_features.py。
+#     同提交的 `pool_pct_high`（额度池使用率告警规则）**不取**：本仓没有额度池
+#     （pool）这个概念，告警规则挂在参考仓自己的池化记账上。
+#   · 未取 `f234340320`（issue #399 面板「清空更新代理 / 资产下载镜像前缀保存即
+#     生效」）：Go 内嵌面板的 UI 行为，本仓没有这组配置项。
+#   · 未取 `13f2f63d00`（issue #396 托管 web_search 加开关
+#     hosted_web_search_enabled）：本仓的搜索是**直通**上游 `/v1/tools/search`，
+#     没有「托管 web_search」这层由网关自己执行并计费的实现，开关无落点。
+
+# ── 2026-12-18 同步（upstream 772ba1f04..12e2eac14）──
+#   · 已取 `89e7d92e72`（#547）：工具调用后续分片的空 id 不再覆盖已发出的
+#     call_id。两半都取：
+#     · 面板 Responses 转换层 `server/routers/responses.py`：新增 `_tool_call_id()`
+#       （strip 后为空则现造 `call_<12hex>`），流式与非流式的 4 个落点统一走它，
+#       并删掉缓冲路径里 `if isinstance(call.get('id'), str): state['call_id'] =
+#       call['id']` 那行覆盖——后续空 id 分片此前会把已记下的 call_id 抹成空串。
+#       回归 server/tests/test_responses_api.py 的
+#       test_later_empty_tool_id_does_not_overwrite_call_id /
+#       test_blank_first_fragment_generated_call_id。
+#     · Go 网关 `upstream/internal/upstream/sse.go`（参考仓以
+#       `dev/upstream-patches/0081` 形式携带，本仓 Go 源码在树内，直接改）：
+#       `mergeToolCallDelta` 的 id/type/function.name 改「首个非空胜出」；
+#       `Aggregate` 里 id 归位前先 TrimSpace，收尾再给仍空的 tool_call 补
+#       `call_wb_<16hex>` + `type=function`；流式路径把 `stripToolCallNames`
+#       扩成 `normalizeStreamToolCalls`（按 choice+tool index 记账：首片补非空
+#       id/type、后续分片删 id 键、name 只发一次且允许晚到）。回归
+#       upstream/internal/upstream/sse_test.go 的 TestNormalizeStreamToolCalls /
+#       ...FillsBlankIDAndLateName / TestAggregateFillsMissingToolCallID。
+#       与参考仓的一处差异：本仓 `newToolCallID()` 复用 `session.NewMessageID()`
+#       而不是新建熵源，长度口径与消息级 ID 一致（32 hex 取前 16）。
+#   · 已取 `988845b418` 的**无账号事件消费记录**部分（#542 hotfix 的后患）：
+#     `server/db.py` 抽出 `_account_event_id()`（回填与无账号标记共用；来源缺失时
+#     接受 `fallback_source`，Qoder 的用量账本靠它区分平台），
+#     `mark_no_account_requests` 改为 BEGIN IMMEDIATE 内「查 event_id → 标行 →
+#     写 request_account_matches」同一事务提交。原实现只标不记账，标记本身让该行
+#     退出候选，下一轮重复采集同一条 `-` 行时会继续往后找，把邻行真正要回填的
+#     那条标成「本来就没有账号」，那条永远拿不到账号。
+#     `server/services/accountlog.py` 的 source 盖章从 `entries` 改成 `parsed`：
+#     事件标识按「来源 + 原始行」派生，无账号事件同样需要来源，否则换个日志来源
+#     就会重放同一行。回归 test_account_backfill_no_account 的
+#     test_replayed_event_does_not_mark_the_neighbour /
+#     test_same_line_from_different_sources_is_not_the_same_event。
+#     同提交的另外两块**不取**：`_explain_db_open_failure` 的
+#     docker-compose.full.yml 分支（本仓没有 full 版双容器 compose，只有单容器
+#     docker-compose.yml）；`server/main.py` 的版本号提升（发版由本仓自己定）。
+#   · 未取 `476fb610d6` / `98faa7f049`（accountlog 候选匹配对齐 `cn:` / `global:`
+#     前缀，以及 exact-first 优先级）：参考仓的 `cn:` 来自
+#     `gateway.pin_key_realm_model()` 给限定国内版密钥的出站改名，而 Go 日志是在
+#     `rewriteModel` **之前** `parseModelFromBody(body)` 记下的，两侧本就同名；
+#     本仓网关没有这层出站改名（`_map_model` 之后直接发），
+#     `_account_candidates` / `_lagging_row` 也没有参考仓那种「裸名回退」，所以
+#     「裸名行抢精确前缀行」这个隐患在本仓不存在。若将来加了出站 realm 改名，
+#     要连这两条一起取。
+#   · `12e2eac149`（CHANGELOG 版本号）与 `985e2a7e9a`（merge commit）：发版记录，
+#     不适用。
+
 
 
 

@@ -216,6 +216,39 @@ class WebhookTest(unittest.TestCase):
         self.assertFalse(result['ok'])
         self.assertIn('boom', result['error'])
 
+    def test_feishu_host_uses_text_message_shape(self) -> None:
+        """飞书 / Lark 群机器人只认 text 消息格式（issue #400 的同批事实）。"""
+        for url in ('https://open.feishu.cn/open-apis/bot/v2/hook/abc',
+                    'https://open.larksuite.com/open-apis/bot/v2/hook/abc',
+                    'https://feishu.cn/x', 'https://larksuite.com/x'):
+            with self.subTest(url=url):
+                client = _FakeClient()
+                cfg = {'webhook': {'enabled': True, 'url': url,
+                                   'secret': '', 'timeout_seconds': 5}}
+                with mock.patch.object(watchdog.config, 'http_client',
+                                       lambda *a, **k: client):
+                    result = asyncio.run(watchdog.send_webhook(
+                        'subj', 'body', cfg=cfg, extra={'target': 'x'}))
+                self.assertTrue(result['ok'])
+                payload = json.loads(client.calls[0]['content'])
+                self.assertEqual(payload['msg_type'], 'text')
+                self.assertIn('subj', payload['content']['text'])
+                self.assertIn('body', payload['content']['text'])
+                # 自定义契约字段不能混进飞书消息体（否则机器人拒收）
+                self.assertNotIn('source', payload)
+
+    def test_other_host_keeps_json_contract(self) -> None:
+        """非飞书地址不受影响：仍然是带签名的稳定 JSON。"""
+        client = _FakeClient()
+        cfg = {'webhook': {'enabled': True, 'url': 'https://open.feishu.cn.evil/x',
+                           'secret': '', 'timeout_seconds': 5}}
+        with mock.patch.object(watchdog.config, 'http_client',
+                               lambda *a, **k: client):
+            asyncio.run(watchdog.send_webhook('s', 'b', cfg=cfg))
+        payload = json.loads(client.calls[0]['content'])
+        self.assertEqual(payload['source'], 'token-farm')
+        self.assertNotIn('msg_type', payload)
+
 
 if __name__ == '__main__':
     unittest.main()

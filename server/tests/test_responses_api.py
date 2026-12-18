@@ -910,6 +910,36 @@ class StreamContractTest(unittest.TestCase):
         self.assertEqual(tools[0]['name'], 'get')
         self.assertEqual(tools[0]['arguments'], '{"a":1}', '参数分片没被拼回')
 
+    def test_later_empty_tool_id_does_not_overwrite_call_id(self) -> None:
+        """后续分片带空 id 不能把首片有效的 call_id 覆盖成空串（issue #547）。"""
+        t = R._StreamTranslator('m', 'resp_test', custom_tool_names={'dummy'})
+        chunks: list[bytes] = []
+        chunks += t.feed(delta(tool={'index': 0, 'id': 'call_real',
+                                     'function': {'name': 'lookup', 'arguments': '{'}}))
+        chunks += t.feed(delta(tool={'index': 0, 'id': '',
+                                     'function': {'arguments': '}'}}))
+        chunks += t.feed(delta(finish='tool_calls'))
+        _text, tools, _terminal = parse_events(chunks)
+        self.assertEqual(tools[0]['call_id'], 'call_real')
+        self.assertEqual(tools[0]['arguments'], '{}')
+
+    def test_blank_first_fragment_id_gets_a_generated_call_id(self) -> None:
+        """首片 id 是纯空白 / 缺失时要现造一个，不能把空白当 call_id 发出去。"""
+        for bad in (None, '', '   '):
+            with self.subTest(bad=bad):
+                t = R._StreamTranslator('m', 'resp_blank')
+                tool = {'index': 0, 'function': {'name': 'lookup', 'arguments': '{}'}}
+                if bad is not None:
+                    tool['id'] = bad
+                chunks: list[bytes] = []
+                chunks += t.feed(delta(tool=tool))
+                chunks += t.feed(delta(finish='tool_calls'))
+                _text, tools, _terminal = parse_events(chunks)
+                cid = tools[0]['call_id']
+                self.assertTrue(cid.startswith('call_'), cid)
+                self.assertEqual(cid.strip(), cid)
+                self.assertNotEqual(cid, '')
+
     def test_namespaced_tool_call_restores_namespace_in_stream_output(self) -> None:
         bridge = R._ToolBridge([{
             'type': 'namespace',

@@ -1020,6 +1020,45 @@ def _chat_error(response: httpx.Response, text: str) -> PlatformError:
                          payload=payload)
 
 
+async def list_models(token: str, *, proxy: str | None = None,
+                      timeout: float = C.API_TIMEOUT,
+                      account_id: str = '') -> list[dict]:
+    """`GET /gateway/apis/v1/models`：线上模型目录（Bearer token 鉴权）。
+
+    这条链路**不依赖桌面客户端**：网页账号换来的 app token 就能拉，所以管理端
+    刷新模型时可以先问云端，再退回桌面端 `opencode.json`。
+
+    返回上游 `data[]` 原样条目（未过滤）；形状不对时抛 `bad_upstream`。
+    401 表示 token 失效，调用方强刷一次即可。
+    """
+    headers = {
+        'Authorization': f'Bearer {token}',
+        'Accept': 'application/json',
+        'X-Dumate-Client-Type': C.CLIENT_TYPE,
+    }
+    if account_id:
+        headers['X-Dumate-Account-Id'] = account_id
+        headers['X-Appbuilder-Dumate-Account-Id'] = account_id
+    url = C.GATEWAY_BASE + C.MODELS_PATH
+    async with config.http_client(
+            httpx.Timeout(timeout, connect=10),
+            proxy=_selected_proxy(proxy), lane='dumate') as client:
+        response = await client.get(url, headers=headers)
+    text = response.text
+    if response.status_code >= 400:
+        raise _chat_error(response, text)
+    try:
+        payload = json.loads(text) if text else {}
+    except ValueError as exc:
+        raise PlatformError(f'{C.MODELS_PATH} 返回非 JSON', status=502,
+                            code='bad_upstream', payload=text[:300]) from exc
+    items = payload.get('data') if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        raise PlatformError(f'{C.MODELS_PATH} 响应缺少 data 数组', status=502,
+                            code='bad_upstream', payload=text[:300])
+    return [item for item in items if isinstance(item, dict)]
+
+
 async def chat(token: str, body: dict, *, proxy: str | None = None,
                timeout: float = C.CHAT_TIMEOUT, account_id: str = '',
                device_id: str = '', request_id: str = '',

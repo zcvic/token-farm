@@ -39,7 +39,12 @@
 #     prompt/completion tokens，**不含积分**；参考仓用余额游标差估算每次扣费
 #     （points-cursor.js，60s 节流，并发标 inexact）。本仓不写 usage_daily.credit，
 #     只在用量弹窗按窗口汇总展示（精确到会话记录）。
-#   · 模型目录三级降级：桌面端 opencode.json → 进程缓存 → 包内 catalog.json 快照。
+#   · 模型目录四级降级：云端 `GET /gateway/apis/v1/models` → 桌面端 opencode.json
+#     → 进程缓存 → 包内 catalog.json 快照。云端只占**最新**那一级：新模型先上线
+#     到网关，桌面端 opencode.json 要等客户端更新才跟上；它也不依赖本机装没装
+#     客户端。云端目录**只在显式刷新时拉**（`list_models(refresh=True)`），普通
+#     页面加载 / `/v1/models` 仍走缓存 → 桌面文件 → 快照，云端抖动不会给每次
+#     列模型都加一个网络往返。
 #     对外模型名加 `dumate/` 前缀（参考仓是裸名）。
 #   · 业务码：HTTP 200 仍要读 `code`（code=0 且 success!=false 才成功）；
 #     登录失效码 10001 / 10006 → 强刷一次 token 再重试。
@@ -294,8 +299,10 @@
 #     （服务端取二维码，手机确认），不新增依赖。
 #   · 不做批量注册、验证码绕过、风控规避；仅限本人及亲属授权账号。
 #   · 不引入参考仓的 HTTP 服务与面板，也不把它的账号目录格式搬过来。
-#   · 桌面端模型清单三级降级：本仓 catalog.py 已有等价链路（桌面 opencode.json →
-#     进程缓存 → 包内 catalog.json），快照已跟到 2026-12-14 的 34 条；不重复造一层。
+#   · 模型目录：本仓 catalog.py 与参考仓同一条四级降级（云端 `/gateway/apis/v1/models`
+#     → 桌面 opencode.json → 进程缓存 → 包内 catalog.json），快照已跟到 2026-12-14
+#     的 34 条；云端那级只在显式刷新时拉，失败一律降级不抛。参考仓的
+#     `src/dumate-catalog.js` 只作对照，不重复造一层。
 #   · 积分钱包分池与实测倍率探针：前者是参考仓面板的数据面（本仓积分口径已
 #     独立）；后者要真机打两次付费请求解斜率，不适合随包跑。
 #   · 参考仓的 qoder / workbuddy 四通道运行时增强（缓存作用域 / 路由组 / 风控页 /
@@ -333,4 +340,28 @@
 #     POST 不换域）。
 #   · 未取 `f447cb0ffda` / `01f4e78d69f`：千问模型倍率列与目录失败横幅是参考仓
 #     qwenwork 面板 UI；本仓没有 qwenwork 页面，模型目录失败已有自己的错误提示。
+
+# 2026-12-18 同步（dumate2api 17d8e36c05..74e803c5f3）
+#   · 已取 `02bf1360aa`（模型目录接入云端 `GET /gateway/apis/v1/models`，
+#     source=server）：目录从三级降级变四级，云端是最新一级。本仓实现刻意收窄成
+#     **只在显式刷新时**拉云端（`list_models(refresh=True)`）：普通页面加载 /
+#     `/v1/models` 仍走缓存 → 桌面端文件 → 快照，云端抖动不会给每次列模型都加
+#     一个网络往返。落点：
+#       - server/platforms/dumate/constants.py 新增 `MODELS_PATH = '/models'`；
+#       - server/platforms/dumate/client.py 新增 `list_models(token, ...)`：
+#         `GET GATEWAY_BASE + MODELS_PATH`，带 Bearer + `X-Dumate-Client-Type`，
+#         有 bceAccountId 时补 `X-Dumate-Account-Id` / `X-Appbuilder-Dumate-Account-Id`，
+#         错误复用 `_chat_error` 归一；
+#       - server/platforms/dumate/catalog.py 新增 `import_cloud_models(items)`：
+#         把云端 `{id, limit:{input,output}, modalities:{input}, thinking, tool_call}`
+#         适配进既有的 `import_models` 管线，**共用同一套过滤规则**（不另起一份
+#         排除表）；
+#       - server/platforms/dumate/adapter.py 新增 `_cloud_models()`：池内账号挨个
+#         试，单账号 401 强刷一次 token 再试，任何失败返回空表（不抛），总预算
+#         20s。
+#     回归 server/tests/test_platform_dumate_adapter.py 的
+#     test_refresh_prefers_cloud_catalog / test_cloud_failure_falls_back_to_desktop /
+#     test_cloud_401_refreshes_token_once / test_cloud_import_shares_desktop_filter_rules。
+#   · 未取同提交的其余部分：`src/admin/routes/models.js` 与面板的 source 徽标、
+#     `docs/ENV-VARS.md`、`CLAUDE.md` 都是参考仓自己的面板与文档。
 
