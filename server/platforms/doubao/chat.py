@@ -1,10 +1,12 @@
 """豆包 `/chat/completion` 的请求体构造与 SSE → OpenAI 翻译。
 
-两个方向都只覆盖**文本对话**：
+两个方向都以**文本对话**为主，并兼容客户端 tools 的提示词模拟：
 
   · 请求：OpenAI `messages` → 豆包 `content_block[block_type=10000]`。豆包没有
     「多轮消息数组」这个概念，历史只能压成一段文本（参考实现的
-    `flatten_history`）。工具 / 图片本轮不支持，`tools` 等字段不会下发。
+    `flatten_history`）。图片本轮不支持；`tools` 不下发（豆包没有原生
+    function calling），带 `tools` 时把工具清单写进提示词、约定模型输出 JSON，
+    收尾解析成 OpenAI `tool_calls`，由客户端执行。
   · 响应：豆包 SSE 事件 → OpenAI chunk / Chat Completion。正文同时取
     `CHUNK_DELTA.text` 与 `STREAM_CHUNK` 里 `block_type=10000` 的
     `text_block.text`（两种事件会在同一条流里交替出现，谁都不是完整的）；
@@ -19,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import json
 import random
+import re
 import socket
 import time
 import uuid
@@ -98,43 +101,119 @@ def _clip_head_tail(text: str, max_chars: int) -> str:
             + text[-tail:])
 
 
+def _tool_calls_of(item: dict) -> list[dict]:
+    """取出 OpenAI assistant 消息里的工具调用（兼容旧式 function_call）。"""
+    calls: list[dict] = []
+    raw_calls = item.get('tool_calls')
+    for raw in raw_calls if isinstance(raw_calls, list) else []:
+        if not isinstance(raw, dict):
+            continue
+        fn = raw.get('function') if isinstance(raw.get('function'), dict) else {}
+        name = str(fn.get('name') or raw.get('name') or '').strip()
+        if not name:
+            continue
+        arguments = fn.get('arguments', raw.get('arguments'))
+        if not isinstance(arguments, str):
+            try:
+                arguments = json.dumps(
+                    arguments if arguments is not None else {},
+                    ensure_ascii=False)
+            except (TypeError, ValueError):
+                arguments = '{}'
+        calls.append({
+            'id': str(raw.get('id') or '').strip(),
+            'type': 'function',
+            'function': {'name': name, 'arguments': arguments},
+        })
+    legacy = item.get('function_call')
+    if isinstance(legacy, dict) and not calls:
+        name = str(legacy.get('name') or '').strip()
+        if name:
+            arguments = legacy.get('arguments')
+            if not isinstance(arguments, str):
+                try:
+                    arguments = json.dumps(
+                        arguments if arguments is not None else {},
+                        ensure_ascii=False)
+                except (TypeError, ValueError):
+                    arguments = '{}'
+            calls.append({
+                'id': '',
+                'type': 'function',
+                'function': {'name': name, 'arguments': arguments},
+            })
+    return calls
+
+
+def _format_tool_calls(calls: list[dict], max_chars: int) -> str:
+    try:
+        text = json.dumps({'tool_calls': calls}, ensure_ascii=False,
+                          separators=(',', ':'))
+    except (TypeError, ValueError):
+        text = str(calls)
+    return _clip_head_tail(text, max_chars)
+
+
+def _history_line(item: dict, *, tool_cap: int, asst_cap: int,
+                  user_cap: int) -> tuple[str, str]:
+    """单条 OpenAI 消息 → (类型, 压平文本行)；类型为 system / turn / ''。"""
+    role = str(item.get('role') or '').strip().lower()
+    text = _text_of(item.get('content')).strip()
+    calls = _tool_calls_of(item) if role == 'assistant' else []
+    if role in ('tool', 'function'):
+        name = str(item.get('name') or '').strip()
+        call_id = str(item.get('tool_call_id') or '').strip()
+        suffix = (f'({name})' if name else '') \
+            + (f'[call_id={call_id}]' if call_id else '')
+        prefix = '工具返回' + suffix + '：'
+        return 'turn', prefix + _clip_head_tail(text, tool_cap) + '\n'
+    if not text and not calls:
+        return '', ''
+    if role in ('system', 'developer'):
+        return 'system', '系统指令：' + text + '\n'
+    if role == 'assistant':
+        parts: list[str] = []
+        if text:
+            parts.append(_clip_head_tail(text, asst_cap))
+        if calls:
+            parts.append('工具调用：'
+                         + _format_tool_calls(calls, asst_cap))
+        return 'turn', '助手：' + '\n'.join(parts) + '\n'
+    label = '用户' if role in ('', 'user') else role
+    return 'turn', label + '：' + _clip_head_tail(text, user_cap) + '\n'
+
+
+def _history_caps(max_chars: int) -> tuple[int, int, int]:
+    if max_chars <= 12000:
+        return 1000, 1500, 2000
+    return 2000, 3000, 4000
+
+
 def _flatten_history(items: list[dict], last_index: int,
                      max_chars: int) -> str:
     """把最后一轮之前的历史压成一段文本，并按总预算折叠更早轮次。
 
     与参考实现 `flattenHistory` 同口径：system / developer 完整保留；单条
     user / assistant / tool 按角色做头尾摘要；总预算不足时优先保留最近轮次。
+    assistant 的 `tool_calls` 也会压成协议 JSON，避免工具轮次在历史里丢上下文。
     """
     if last_index <= 0:
         return ''
     if max_chars <= 0:
         max_chars = C.MAX_HISTORY_CHARS
-    tool_cap, asst_cap, user_cap = 2000, 3000, 4000
-    if max_chars <= 12000:
-        tool_cap, asst_cap, user_cap = 1000, 1500, 2000
+    tool_cap, asst_cap, user_cap = _history_caps(max_chars)
 
     sys_lines: list[str] = []
     turn_lines: list[str] = []
     sys_chars = 0
     for item in items[:last_index]:
-        text = _text_of(item.get('content')).strip()
-        if not text:
-            continue
-        role = str(item.get('role') or '').strip().lower()
-        if role in ('system', 'developer'):
-            line = '系统指令：' + text + '\n'
+        kind, line = _history_line(item, tool_cap=tool_cap,
+                                   asst_cap=asst_cap, user_cap=user_cap)
+        if kind == 'system':
             sys_lines.append(line)
             sys_chars += len(line)
-        elif role == 'assistant':
-            turn_lines.append('助手：' + _clip_head_tail(text, asst_cap) + '\n')
-        elif role in ('tool', 'function'):
-            name = str(item.get('name') or '').strip()
-            prefix = '工具返回' + (f'({name})' if name else '') + '：'
-            turn_lines.append(prefix + _clip_head_tail(text, tool_cap) + '\n')
-        else:
-            label = '用户' if role in ('', 'user') else role
-            turn_lines.append(label + '：'
-                              + _clip_head_tail(text, user_cap) + '\n')
+        elif kind == 'turn':
+            turn_lines.append(line)
 
     if not sys_lines and not turn_lines:
         return ''
@@ -225,9 +304,25 @@ def _turn_parts(items: list[dict], *, reply: str | None = None) -> list[str]:
         if role in ('', 'system', 'developer'):
             continue
         text = _text_of(item.get('content')).strip()
-        if not text:
+        calls = _tool_calls_of(item) if role == 'assistant' else []
+        is_tool = role in ('tool', 'function')
+        if not text and not calls and not is_tool:
             continue
-        parts.append(role + '\x1f' + text)
+        part = role + '\x1f' + text
+        if calls:
+            try:
+                part += '\x1f' + json.dumps(calls, ensure_ascii=False,
+                                            separators=(',', ':'))
+            except (TypeError, ValueError):
+                part += '\x1f' + str(calls)
+        if role in ('tool', 'function'):
+            call_id = str(item.get('tool_call_id') or '').strip()
+            name = str(item.get('name') or '').strip()
+            if call_id:
+                part += '\x1f' + call_id
+            if name:
+                part += '\x1f' + name
+        parts.append(part)
     if reply is not None and str(reply).strip():
         parts.append('assistant\x1f' + str(reply).strip())
     return parts
@@ -273,15 +368,185 @@ _NO_BUILTIN_TOOL_TAIL = (
     '回复正文中。'
 )
 
+# 客户端声明了 tools 时：仍然禁止豆包内置沙箱 / 文件 / 技能工具，但允许按约定的
+# JSON 发起客户端工具调用（由客户端执行，网关不代执行）。
+_NO_BUILTIN_TOOL_GUARD_TOOLS = (
+    '[API运行约束] 当前处于纯文本 API 对话环境，严禁调用豆包内置的本地/云端工具、'
+    '技能文档（skill）、文件读写、终端命令或沙箱环境；请勿读取任何技能说明或创建'
+    '外部文件。客户端声明的工具只能通过下方约定的 tool_calls JSON 发起，由客户端'
+    '执行；不需要工具时直接把完整回答与代码输出在当前回复正文中。\n\n'
+)
+_NO_BUILTIN_TOOL_TAIL_TOOLS = (
+    '\n\n[重要执行约束] 严禁调用豆包内置沙箱、本地设备连接、技能文档或文件读写/'
+    '交付工具，不要创建外部文件或后台等待。需要客户端工具时只输出约定的 tool_calls '
+    'JSON；否则直接把完整回答与代码输出在当前回复正文中。'
+)
 
-def _apply_no_builtin_guard(text: str, *, first_turn: bool = True) -> str:
+# 豆包没有原生 function calling：带 tools 时把工具清单写进提示词，约定模型只输出
+# 一段 JSON；收尾解析成 OpenAI tool_calls 返回客户端（与 Runable / Coze 同一思路）。
+TOOL_INSTRUCTION = """[工具调用协议]
+你可以使用客户端声明的以下工具（由客户端执行，不是豆包内置工具）：
+{tools}
+
+调用规则：
+1. 需要调用工具时，只输出一个 JSON 对象，不要输出 markdown 代码围栏或其它正文：
+   {"tool_calls":[{"id":"call_<随机>","type":"function","function":{"name":"<工具名>","arguments":"<JSON 字符串形式的参数>"}}]}
+2. arguments 必须是 JSON 编码后的字符串；一次可以调用多个工具，放进 tool_calls 数组。
+3. 历史里的「工具调用：…」与「工具返回…」是之前轮次的调用和结果，可据此继续推理。
+4. 不需要工具时直接正常回答纯文本，不要输出 tool_calls JSON。
+"""
+
+TOOL_BRIEF_MAX_CHARS = 6000
+_CODE_FENCE = re.compile(r'```(?:json)?\s*([\s\S]*?)```', re.I)
+
+
+def tool_names(tools: object) -> list[str]:
+    """从 OpenAI `tools` / 旧式 `functions` 取出声明的工具名（去重、保序）。"""
+    names: list[str] = []
+    for tool in tools if isinstance(tools, (list, tuple)) else []:
+        if not isinstance(tool, dict):
+            continue
+        fn = tool.get('function') if isinstance(tool.get('function'), dict) else tool
+        name = str(fn.get('name') or '').strip()
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def tool_brief(tools: object) -> str:
+    """把 OpenAI `tools` 清单压成一段紧凑文本（喂给提示词）。"""
+    rows: list[str] = []
+    for tool in tools if isinstance(tools, (list, tuple)) else []:
+        if not isinstance(tool, dict):
+            continue
+        fn = tool.get('function') if isinstance(tool.get('function'), dict) else tool
+        name = str(fn.get('name') or '').strip()
+        if not name:
+            continue
+        desc = str(fn.get('description') or '').strip().replace('\n', ' ')
+        params = fn.get('parameters')
+        if params is None:
+            params = fn.get('input_schema')
+        try:
+            params_text = json.dumps(params or {}, ensure_ascii=False,
+                                     separators=(',', ':'))
+        except (TypeError, ValueError):
+            params_text = '{}'
+        row = f'- {name}'
+        if desc:
+            row += f': {desc}'
+        row += f'  params: {params_text}'
+        rows.append(row)
+    text = '\n'.join(rows) if rows else '(none)'
+    if len(text) > TOOL_BRIEF_MAX_CHARS:
+        text = text[:TOOL_BRIEF_MAX_CHARS] + '\n…（工具清单已截断）'
+    return text
+
+
+def _normalize_call(raw: object) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    fn = raw.get('function') if isinstance(raw.get('function'), dict) else raw
+    name = str(fn.get('name') or raw.get('name') or '').strip()
+    if not name:
+        return None
+    arguments = fn.get('arguments', fn.get('parameters', raw.get('arguments')))
+    if arguments is None:
+        arguments = fn.get('input', {})
+    if not isinstance(arguments, str):
+        try:
+            arguments = json.dumps(arguments, ensure_ascii=False)
+        except (TypeError, ValueError):
+            arguments = '{}'
+    call_id = str(raw.get('id') or '').strip()
+    if not call_id:
+        call_id = 'call_' + uuid.uuid4().hex[:12]
+    return {'id': call_id, 'type': 'function',
+            'function': {'name': name, 'arguments': arguments}}
+
+
+def _calls_from_json(obj: object, allowed: set[str] | None = None) -> list[dict]:
+    raw_list: list = []
+    if isinstance(obj, list):
+        raw_list = obj
+    elif isinstance(obj, dict):
+        if isinstance(obj.get('tool_calls'), list):
+            raw_list = obj['tool_calls']
+        elif isinstance(obj.get('tool_call'), dict):
+            raw_list = [obj['tool_call']]
+        elif ('name' in obj and any(k in obj for k in (
+                'arguments', 'parameters', 'input'))):
+            raw_list = [obj]
+    calls = [call for call in (_normalize_call(item) for item in raw_list)
+             if call is not None]
+    if allowed:
+        calls = [call for call in calls
+                 if call['function']['name'] in allowed]
+    return calls
+
+
+def parse_tool_calls(text: str, tool_names_declared: object = ()) -> list[dict]:
+    """把模型正文解析成 OpenAI `tool_calls`；不是调用时返回空列表。
+
+    优先认约定的 `{"tool_calls":[...]}` JSON（兼容 ```json 围栏与前后说明文字）；
+    模型不按约定、改写成 `[tool_call] name(args)` / DSML 等文本形态时，兜底交给
+    `server.tools.text_tools.parse_calls`（与 Trae / AStudio 共用同一还原层）。
+    """
+    raw = str(text or '').strip()
+    if not raw:
+        return []
+    allowed = {str(name).strip() for name in tool_names_declared
+               if str(name).strip()} \
+        if isinstance(tool_names_declared, (list, tuple, set)) else set()
+    candidates: list[str] = []
+    for match in _CODE_FENCE.finditer(raw):
+        candidates.append(match.group(1).strip())
+    candidates.append(raw)
+    for candidate in list(candidates):
+        for opener, closer in (('{', '}'), ('[', ']')):
+            start, end = candidate.find(opener), candidate.rfind(closer)
+            if 0 <= start < end:
+                candidates.append(candidate[start:end + 1])
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            obj = json.loads(candidate)
+        except (TypeError, ValueError):
+            continue
+        calls = _calls_from_json(obj, allowed)
+        if calls:
+            return calls
+    try:
+        from ...tools import text_tools
+        calls, _rest = text_tools.parse_calls(raw, tool_names_declared)
+    except Exception:  # noqa: BLE001 —— 兜底解析失败就当纯文本
+        calls = []
+    return [call for call in (
+        _normalize_call({'name': item.get('name'),
+                         'arguments': item.get('arguments')})
+        for item in calls if isinstance(item, dict)) if call is not None]
+
+
+def _apply_no_builtin_guard(text: str, *, first_turn: bool = True,
+                            tool_instruction: str = '') -> str:
     """工作模式 + 无本地 Agent 桥接时，给文本加上「禁用内置工具」约束。
 
     首轮把约束放在正文前面（和客户端首条消息一起进上游历史）；续写已有会话
     时只追加尾部约束——头部约束已经在首轮历史里，重复发送会让上下文无谓变长。
+    带客户端 tools 时改用放行客户端工具的约束版本，并把工具协议插在正文前。
     """
+    has_tools = bool(tool_instruction)
     if not C.WORK_MODE_ENABLED or C.AGENT_TOOLS_ENABLED:
+        if has_tools:
+            return (tool_instruction + '\n\n' + text) if text else tool_instruction
         return text
+    if has_tools:
+        prefix = ''
+        if first_turn:
+            prefix = _NO_BUILTIN_TOOL_GUARD_TOOLS
+        prefix += tool_instruction + '\n\n'
+        return prefix + text + _NO_BUILTIN_TOOL_TAIL_TOOLS
     if first_turn:
         return _NO_BUILTIN_TOOL_GUARD + text + _NO_BUILTIN_TOOL_TAIL
     return text + _NO_BUILTIN_TOOL_TAIL
@@ -350,7 +615,8 @@ def _agent_task_param(account: dict) -> dict:
 def build_body(messages: object, model_key: str, entry: dict, *,
                account: dict, effort: object = None,
                max_history_chars: int | None = None,
-               conversation_id: str = '') -> dict:
+               conversation_id: str = '',
+               tools: object = None) -> dict:
     """OpenAI 请求体 → 豆包 `/chat/completion` 请求体。
 
     与参考实现逐字段对齐（`internal/doubao/doubao.go:BuildBody`）。三个地方
@@ -361,14 +627,29 @@ def build_body(messages: object, model_key: str, entry: dict, *,
     `conversation_id` 非空表示**续写已有上游会话**：此时不再压平历史，只发
     最后一条 user 的文本（上游已有前几轮上下文），`need_create_conversation`
     置 False。这是解决「客户端重发全文 + 上游已有历史导致上下文翻倍」的关键。
+
+    `tools` 非空时豆包没有原生 function calling，把工具清单压成提示词协议写进
+    正文，收尾由 `StreamTranslator` 解析成 OpenAI `tool_calls`。
     """
+    tool_list = [tool for tool in tools if isinstance(tool, dict)] \
+        if isinstance(tools, (list, tuple)) else []
+    instruction = ''
+    if tool_list and tool_names(tool_list):
+        instruction = TOOL_INSTRUCTION.replace('{tools}',
+                                               tool_brief(tool_list))
     reuse = bool(str(conversation_id or '').strip())
     if reuse:
         _, _, last_text = _last_user_text(messages)
-        text = _apply_no_builtin_guard(last_text, first_turn=False)
+        text = _apply_no_builtin_guard(
+            last_text, first_turn=False, tool_instruction=instruction)
     else:
-        text = _apply_no_builtin_guard(flatten_messages(
-            messages, max_chars=max_history_chars), first_turn=True)
+        budget = (C.MAX_HISTORY_CHARS if max_history_chars is None
+                  else max_history_chars)
+        if instruction:
+            budget = max(2000, budget - len(instruction))
+        text = _apply_no_builtin_guard(
+            flatten_messages(messages, max_chars=budget), first_turn=True,
+            tool_instruction=instruction)
     message_id = str(uuid.uuid4())
     local_conversation = 'local_' + _random_digits(16)
     now_ms = int(time.time() * 1000)
@@ -607,7 +888,9 @@ class StreamTranslator:
     """
 
     def __init__(self, model: str, usage: dict | None = None,
-                 prompt_chars: int = 0) -> None:
+                 prompt_chars: int = 0, *,
+                 tool_names: object = (),
+                 buffer_tools: bool = False) -> None:
         self.model = model
         self.usage = usage if isinstance(usage, dict) else {}
         self.prompt_chars = max(0, int(prompt_chars or 0))
@@ -623,6 +906,13 @@ class StreamTranslator:
         # 上游会话 id（`SSE_ACK.ack_client_meta.conversation_id`），供适配器缓存复用。
         self.conversation_id = ''
         self.section_id = ''
+        # 客户端声明了 tools：正文先缓冲，收尾再判定是不是约定的工具 JSON。
+        self.tool_names = [str(name).strip() for name in (tool_names or ())
+                           if str(name).strip()]
+        self.buffer_tools = bool(buffer_tools)
+        self._tool_calls: list[dict] = []
+        self._finalized = False
+        self._buffered_emitted = False
 
     # ── 状态 ────────────────────────────────────────────
     @property
@@ -632,6 +922,29 @@ class StreamTranslator:
     @property
     def reasoning(self) -> str:
         return ''.join(self._reasoning)
+
+    @property
+    def tool_calls(self) -> list[dict]:
+        return self._tool_calls
+
+    @property
+    def has_content(self) -> bool:
+        return bool(self.text.strip() or self.reasoning or self._tool_calls)
+
+    def finalize(self) -> None:
+        """收尾解析工具调用；可重复调用（流式与聚合路径共用）。"""
+        if self._finalized:
+            return
+        self._finalized = True
+        if self.buffer_tools:
+            calls = parse_tool_calls(self.text, self.tool_names)
+            if calls:
+                self._tool_calls = calls
+                self.finish_reason = 'tool_calls'
+            elif not self.finish_reason:
+                self.finish_reason = 'stop'
+        elif not self.finish_reason:
+            self.finish_reason = 'stop'
 
     def _append_snapshot(self, value: str) -> str:
         """`STREAM_CHUNK` 的正文去重：同一段文本的增量与累计快照都要兼容。
@@ -744,6 +1057,8 @@ class StreamTranslator:
             text = payload.get('text')
             if isinstance(text, str) and text:
                 self._text.append(text)
+                if self.buffer_tools:
+                    return []
                 return [self._chunk({'content': text})]
             return []
 
@@ -766,7 +1081,7 @@ class StreamTranslator:
                         if isinstance(text_block, dict):
                             delta = self._append_snapshot(
                                 str(text_block.get('text') or ''))
-                            if delta:
+                            if delta and not self.buffer_tools:
                                 chunks.append(self._chunk({'content': delta}))
                     elif kind == _BLOCK_THINKING:
                         thinking = content.get('thinking_block')
@@ -807,6 +1122,8 @@ class StreamTranslator:
             # 会重复。因此有正文时绝不把它拼进来。
             if not self._text and self._brief:
                 self._text.append(self._brief)
+                if self.buffer_tools:
+                    return []
                 return [self._chunk({'content': self._brief})]
             # end_type=3 = 上游异常结束（限流 / 风控最常见）。此时既没有正文
             # 也没有 brief，继续当正常流结束会让客户端拿到一条空回复。
@@ -832,18 +1149,30 @@ class StreamTranslator:
         out: list[dict] = []
         if not self._role_sent:
             out.extend(self.start())
+        self.finalize()
+        if self.buffer_tools and not self._buffered_emitted:
+            self._buffered_emitted = True
+            if self._tool_calls:
+                out.append(self._chunk({'tool_calls': [
+                    {'index': index, **call}
+                    for index, call in enumerate(self._tool_calls)]}))
+            elif self.text:
+                out.append(self._chunk({'content': self.text}))
         out.append(self._chunk({}, self.finish_reason or 'stop'))
         out.append(self._chunk({}, usage=self.usage_dict()))
         return out
 
     def completion(self) -> dict:
         """非流式聚合结果（OpenAI Chat Completion）。"""
+        self.finalize()
         message: dict[str, Any] = {
             'role': 'assistant',
-            'content': self.text,
+            'content': '' if self._tool_calls else self.text,
         }
         if self.reasoning:
             message['reasoning_content'] = self.reasoning
+        if self._tool_calls:
+            message['tool_calls'] = self._tool_calls
         return {
             'id': self.id,
             'object': 'chat.completion',

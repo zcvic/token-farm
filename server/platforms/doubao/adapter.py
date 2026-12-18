@@ -111,6 +111,17 @@ def _prompt_chars(body: dict) -> int:
     return len(text) if isinstance(text, str) else 0
 
 
+def _request_tools(body: dict) -> list[dict]:
+    """客户端声明的 tools（兼容旧式 functions）。"""
+    if not isinstance(body, dict):
+        return []
+    raw = body.get('tools')
+    if not isinstance(raw, list) or not raw:
+        raw = body.get('functions')
+    return [item for item in raw if isinstance(item, dict)] \
+        if isinstance(raw, list) else []
+
+
 class DoubaoAdapter(PlatformAdapter):
     name = 'doubao'
     label = '豆包（Doubao）'
@@ -463,7 +474,8 @@ class DoubaoAdapter(PlatformAdapter):
             'modalities': {'input': ['text']},
             'model_name': model_id,
             # 豆包只吃文本：附件 / 图片本轮不支持，界面据此隐藏上传入口。
-            'tool_call': False,
+            # 工具调用走提示词模拟（客户端 tools → JSON → OpenAI tool_calls）。
+            'tool_call': True,
             'attachment': False,
             # 积分消耗倍率：0 = 明确免费，None = 未知（界面显示 `—`）。
             'credit_ratio': ratio,
@@ -622,8 +634,11 @@ class DoubaoAdapter(PlatformAdapter):
         if affinity:
             self._affinity.set_ttl(runtime['session_affinity_ttl'])
         # 复用上游会话必须有稳定的会话键：关掉会话亲和时没有稳定的账号维度，
-        # 不去猜账号，按旧行为每轮新建。
-        reuse_key = affinity if runtime['conversation_reuse'] else ''
+        # 不去猜账号，按旧行为每轮新建。带 tools 的请求不复用：复用只发最后一条
+        # user，会丢掉工具调用与工具结果的历史；每轮按新会话重发压平历史。
+        has_tools = bool(chatproto.tool_names(_request_tools(body)))
+        reuse_key = (affinity if runtime['conversation_reuse'] and not has_tools
+                     else '')
         digests = chatproto.history_digest(
             body.get('messages') if isinstance(body, dict) else None) \
             if reuse_key else ''
@@ -712,13 +727,16 @@ class DoubaoAdapter(PlatformAdapter):
 
         messages = body.get('messages') if isinstance(body, dict) else None
         model_key = self.upstream_model(model)
+        tools = _request_tools(body)
+        names = chatproto.tool_names(tools)
+        has_tools = bool(names)
 
         def build(conv_id: str, max_history: int | None = None) -> dict:
             try:
                 return chatproto.build_body(
                     messages, model_key, entry, account=account,
                     effort=effort, conversation_id=conv_id,
-                    max_history_chars=max_history)
+                    max_history_chars=max_history, tools=tools)
             except ValueError as exc:
                 raise PlatformError(str(exc), status=400,
                                     code='bad_request') from exc
@@ -746,14 +764,15 @@ class DoubaoAdapter(PlatformAdapter):
             """成功产出一段非空正文后，把上游会话记进缓存供下一轮复用。"""
             if not reuse_key or not translator.conversation_id:
                 return
-            if not translator.text.strip():
+            if translator.tool_calls or not translator.text.strip():
                 return
             self._conversations.bind(
                 reuse_key, translator.conversation_id, uid,
                 chatproto.next_history_digest(messages, translator.text))
 
         translator = chatproto.StreamTranslator(
-            wrapper_model, {}, prompt_chars=_prompt_chars(payload))
+            wrapper_model, {}, prompt_chars=_prompt_chars(payload),
+            tool_names=names, buffer_tools=has_tools)
 
         closed = False
 
@@ -778,11 +797,13 @@ class DoubaoAdapter(PlatformAdapter):
                                     code=exc.code) from exc
             finally:
                 await _close()
-            if not translator.text.strip():
+            completion = translator.completion()
+            message = completion['choices'][0]['message']
+            if (not str(message.get('content') or '').strip()
+                    and not message.get('tool_calls')):
                 raise PlatformError('豆包没有返回内容', status=502,
                                     code='empty_response')
             remember(translator)
-            completion = translator.completion()
             usage = completion.get('usage') if isinstance(
                 completion.get('usage'), dict) else {}
             return PlatformChat(payload=completion, usage=usage,
@@ -821,10 +842,11 @@ class DoubaoAdapter(PlatformAdapter):
                 raise failure
             if not finished:
                 return
+            translator.finalize()
             remember(translator)
             # 空产出也要让客户端看到「没有内容」，而不是一个只有
-            # finish_reason 的流（与参考实现同一兜底）。
-            if not translator.text.strip() and not translator.reasoning:
+            # finish_reason 的流（与参考实现同一兜底）。工具调用轮不算空。
+            if not translator.has_content:
                 yield translator.text_chunk('(空响应)')
             for chunk in translator.finish():
                 yield chunk

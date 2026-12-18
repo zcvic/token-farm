@@ -2009,7 +2009,9 @@ Qoder 的协议包含 COSY 签名、设备指纹、OAuth 设备授权、模型�
    执行豆包下发的 cmd_call）才需要的字段。本仓只做纯文本转发，带上它们会让上游
    尝试连接不存在的本地设备（`block_type=10019` 文件操作块反复重试），表现为
    一直转圈或空响应。工作模式且无工具时，正文会前置 `[API运行约束]`、末尾追加
-   `[重要执行约束]`，显式禁止模型调用豆包内置沙箱 / 技能文档 / 文件工具。
+   `[重要执行约束]`，显式禁止模型调用豆包内置沙箱 / 技能文档 / 文件工具；带客户端
+   `tools` 时改用放行客户端工具的约束版本（仍禁内置沙箱 / 文件 / 技能工具），
+   详见下方「工具调用模拟」。
 
 响应**固定是 SSE**（没有 `stream` 开关），翻译在 `chat.StreamTranslator`：
 
@@ -2022,6 +2024,27 @@ Qoder 的协议包含 COSY 签名、设备指纹、OAuth 设备授权、模型�
 | `SSE_REPLY_END` | `end_type=1` 正常结束；`end_type=3` 是上游异常结束（限流 / 风控），无正文时按错误抛出。`msg_finish_attr.brief` 只是截断预览，**没有正文时**才兜底 |
 | `STREAM_ERROR` | `{error_code, error_msg}`；`710022004`（`rate limited`）→ 429，适配器据此冷却 / 换号。`extra.decision.type=verify` 是风控人机验证，错误文案会提示先去豆包网页 / 客户端完成验证。它不属于 `SSE_ERROR` 家族，漏判会静默变空回复 |
 | `SSE_ACK` | `ack_client_meta.conversation_id` 存到 `StreamTranslator.conversation_id`，成功产出正文后由适配器写入 `doubao/conversations.ConversationCache`，供同一段对话的下一轮续写 |
+
+#### 工具调用模拟
+
+豆包没有原生 function calling，带 `tools` / 旧式 `functions` 的请求走提示词模拟
+（与 Runable / Coze 同一思路，网关**不代执行**任何工具）：
+
+- 请求侧：`chat.tool_brief` 把工具清单压成紧凑文本（上限 6000 字符），以
+  `[工具调用协议]` 插在正文前，约定模型需要工具时只输出
+  `{"tool_calls":[{"id":"call_…","type":"function","function":{"name":"…","arguments":"<JSON 字符串>"}}]}`；
+  历史预算同步扣掉协议长度，避免首轮超长 502。历史压平时 `assistant.tool_calls`
+  写成 `助手：…工具调用：<JSON>`，`role=tool` 写成
+  `工具返回(name)[call_id=…]：…`，工具轮次不会丢上下文。
+- 响应侧：带 tools 时正文先**缓冲**，收尾用 `chat.parse_tool_calls` 解析——优先认
+  约定的 JSON（兼容 ```json 围栏与前后说明文字），普通 JSON 不误判；模型改写成
+  `[tool_call] name(args)` / DSML 等文本形态时兜底交给 `tools/text_tools.parse_calls`。
+  命中就只发 `delta.tool_calls` / `message.tool_calls`（`finish_reason: "tool_calls"`，
+  非流式 `content` 为空），没命中才一次性发正文（`stop`）；工具调用轮不算空响应。
+- 会话复用：带 tools 的请求**不复用**上游会话（复用只发最后一条 user 会丢掉工具
+  调用与结果的历史），每轮按新会话重发压平历史，也不把工具轮写进缓存。
+- 模型目录的 `tool_call` 由 `false` 改为 `true`；`AGENT_TOOLS_ENABLED` 仍为
+  `False`，本地 Agent 桥接 / 沙箱字段依旧不下发。
 
 #### 上游会话复用
 
@@ -2114,7 +2137,8 @@ Qwen 4 / 3.8 只认 3 / 5 / 6，Auto / 豆包 2.1 Lite 多一个 8。传了不�
 - **本地 Agent 桥接 / 沙箱**：参考实现可以在网关里执行豆包下发的 cmd_call，需要
   下发 `agent_task_param` / `general_task_param` / sandbox `client_option`。本仓是
   纯文本转发（`AGENT_TOOLS_ENABLED=False`），这些字段一律不下发；否则 headless
-  环境会尝试连接不存在的本地设备，表现为一直转圈或空响应。
+  环境会尝试连接不存在的本地设备，表现为一直转圈或空响应。客户端声明的 `tools`
+  只走提示词模拟并把 `tool_calls` 返回给客户端执行，不在网关侧执行。
 
 ### 14.7 模型目录与积分倍率
 

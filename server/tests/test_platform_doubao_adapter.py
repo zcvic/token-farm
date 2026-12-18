@@ -172,6 +172,50 @@ class DoubaoBuildBodyTest(unittest.TestCase):
         self.assertIn('[API运行约束]', text)
         self.assertIn('严禁调用豆包内置沙箱', text)
 
+    def test_tools_are_written_into_prompt_without_agent_bridge(self) -> None:
+        tools = [{
+            'type': 'function',
+            'function': {
+                'name': 'bash',
+                'description': 'run shell',
+                'parameters': {
+                    'type': 'object',
+                    'properties': {'command': {'type': 'string'}},
+                },
+            },
+        }]
+        body = self._body(tools=tools)
+        text = body['messages'][0]['content_block'][0]['content'][
+            'text_block']['text']
+        self.assertIn('[工具调用协议]', text)
+        self.assertIn('bash', text)
+        self.assertIn('run shell', text)
+        self.assertIn('tool_calls', text)
+        self.assertIn('客户端声明的工具', text)
+        self.assertIn('严禁调用豆包内置沙箱', text)
+        option = body['option']
+        self.assertNotIn('general_task_param', option)
+        self.assertNotIn('agent_task_param', option['conversation_init_ext'])
+
+    def test_tool_round_history_is_flattened(self) -> None:
+        body = self._body(messages=[
+            {'role': 'user', 'content': '看看状态'},
+            {'role': 'assistant', 'content': '', 'tool_calls': [{
+                'id': 'call_1', 'type': 'function',
+                'function': {'name': 'bash',
+                             'arguments': '{"command":"git status"}'}}]},
+            {'role': 'tool', 'tool_call_id': 'call_1', 'name': 'bash',
+             'content': 'On branch main'},
+            {'role': 'user', 'content': '提交'},
+        ])
+        text = body['messages'][0]['content_block'][0]['content'][
+            'text_block']['text']
+        self.assertIn('工具调用', text)
+        self.assertIn('bash', text)
+        self.assertIn('call_id=call_1', text)
+        self.assertIn('On branch main', text)
+        self.assertIn('提交', text)
+
     def test_reused_conversation_sends_only_the_last_user_turn(self) -> None:
         body = self._body(
             messages=[
@@ -445,6 +489,76 @@ class DoubaoTranslatorTest(unittest.TestCase):
         self.assertEqual(usage['prompt_tokens'], int(17 / C.CHARS_PER_TOKEN))
         self.assertEqual(usage['total_tokens'],
                          usage['prompt_tokens'] + usage['completion_tokens'])
+
+    def test_parse_tool_calls_json_fence_and_plain_text(self) -> None:
+        payload = ('{"tool_calls":[{"id":"call_1","type":"function",'
+                   '"function":{"name":"bash","arguments":'
+                   '"{\\"command\\":\\"ls\\"}"}}]}')
+        calls = chat.parse_tool_calls(payload, ['bash'])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]['id'], 'call_1')
+        self.assertEqual(calls[0]['function']['name'], 'bash')
+        self.assertEqual(json.loads(calls[0]['function']['arguments']),
+                         {'command': 'ls'})
+        fenced = '好的：\n```json\n' + payload + '\n```'
+        self.assertEqual(chat.parse_tool_calls(fenced, ['bash'])[0]['id'],
+                         'call_1')
+        tagged = '[tool_call] bash({"command": "ls"})'
+        self.assertEqual(
+            chat.parse_tool_calls(tagged, ['bash'])[0]['function']['name'],
+            'bash')
+        self.assertEqual(chat.parse_tool_calls('{"answer": 42}', ['bash']), [])
+        self.assertEqual(chat.parse_tool_calls('普通回答，不用工具。', ['bash']),
+                         [])
+        # 正文里普通的 JSON（name/arguments 不是声明的工具）不能被误判成调用。
+        self.assertEqual(
+            chat.parse_tool_calls('{"name": "x", "arguments": "y"}', ['bash']),
+            [])
+
+    def test_tools_buffer_text_and_emit_tool_calls_on_finish(self) -> None:
+        tr = chat.StreamTranslator('doubao/x', tool_names=['bash'],
+                                   buffer_tools=True)
+        payload = ('{"tool_calls":[{"id":"call_1","type":"function",'
+                   '"function":{"name":"bash","arguments":'
+                   '"{\\"command\\":\\"ls\\"}"}}]}')
+        self.assertEqual(tr.feed('CHUNK_DELTA', {'text': payload[:15]}), [])
+        self.assertEqual(tr.feed('CHUNK_DELTA', {'text': payload[15:]}), [])
+        chunks = tr.finish()
+        deltas = [c['choices'][0]['delta'] for c in chunks if c['choices']]
+        self.assertFalse(any(d.get('content') for d in deltas))
+        calls = [tc for d in deltas for tc in (d.get('tool_calls') or [])]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]['index'], 0)
+        self.assertEqual(calls[0]['function']['name'], 'bash')
+        self.assertEqual(json.loads(calls[0]['function']['arguments']),
+                         {'command': 'ls'})
+        finishes = [c['choices'][0]['finish_reason'] for c in chunks
+                    if c['choices'] and c['choices'][0].get('finish_reason')]
+        self.assertEqual(finishes, ['tool_calls'])
+
+    def test_tools_plain_reply_is_buffered_then_emitted(self) -> None:
+        tr = chat.StreamTranslator('doubao/x', tool_names=['bash'],
+                                   buffer_tools=True)
+        self.assertEqual(tr.feed('CHUNK_DELTA', {'text': '直接回答。'}), [])
+        chunks = tr.finish()
+        contents = ''.join(
+            c['choices'][0]['delta'].get('content') or ''
+            for c in chunks if c['choices'])
+        self.assertEqual(contents, '直接回答。')
+        self.assertEqual(tr.finish_reason, 'stop')
+        self.assertEqual(tr.tool_calls, [])
+
+    def test_tools_nonstream_completion_returns_tool_calls(self) -> None:
+        tr = chat.StreamTranslator('doubao/x', tool_names=['bash'],
+                                   buffer_tools=True)
+        tr.feed('CHUNK_DELTA', {'text': (
+            '{"tool_calls":[{"id":"call_1","type":"function",'
+            '"function":{"name":"bash","arguments":"{}"}}]}')})
+        payload = tr.completion()
+        message = payload['choices'][0]['message']
+        self.assertEqual(message['content'], '')
+        self.assertEqual(message['tool_calls'][0]['function']['name'], 'bash')
+        self.assertEqual(payload['choices'][0]['finish_reason'], 'tool_calls')
 
     def test_inline_error_raises(self) -> None:
         tr = chat.StreamTranslator('doubao/x')
@@ -810,6 +924,7 @@ class DoubaoAdapterTest(unittest.TestCase):
         self.assertIn('doubao/glm-5.3', ids, '补齐思考档位后 GLM 可以正常调用')
         self.assertTrue(all(m['realm'] == 'cn' for m in models))
         self.assertTrue(all(m['attachment'] is False for m in models))
+        self.assertTrue(all(m['tool_call'] is True for m in models))
         self.assertIn('doubao/auto', self.adapter.cached_model_ids())
         self.assertEqual(catalog.default_models()[0]['id'], 'auto')
 
@@ -1083,6 +1198,122 @@ class DoubaoAdapterTest(unittest.TestCase):
         error = json.loads(frames[-1][6:].decode('utf-8'))['error']
         self.assertIn('额度不足', error['message'])
         self.assertEqual(calls[0][0], 502, '出错必须记 502，不能记 200')
+
+    def test_chat_streams_tool_calls_when_tools_declared(self) -> None:
+        self._seed()
+        bodies: list[dict] = []
+        reply = ('{"tool_calls":[{"id":"call_1","type":"function",'
+                 '"function":{"name":"bash","arguments":'
+                 '"{\\"command\\":\\"git status\\"}"}}]}')
+        tools = [{'type': 'function', 'function': {
+            'name': 'bash', 'description': 'run shell',
+            'parameters': {'type': 'object',
+                           'properties': {'command': {'type': 'string'}}}}}]
+
+        async def fake_open(account, body, **kwargs):
+            bodies.append(body)
+            return _FakeResponse(_sse(
+                ('SSE_ACK', {'ack_client_meta': {
+                    'conversation_id': 'conv-tool'}}),
+                ('CHUNK_DELTA', {'text': reply[:20]}),
+                ('CHUNK_DELTA', {'text': reply[20:]}),
+                ('SSE_REPLY_END', {'end_type': 1})))
+
+        async def collect():
+            result = await self.adapter.chat('auto', {
+                'stream': True,
+                'messages': [{'role': 'user', 'content': 'run git status'}],
+                'tools': tools})
+            return result, [chunk async for chunk in result.stream]
+
+        with mock.patch.object(client, 'open_chat', new=fake_open):
+            result, chunks = asyncio.run(collect())
+        prompt = bodies[0]['messages'][0]['content_block'][0]['content'][
+            'text_block']['text']
+        self.assertIn('[工具调用协议]', prompt)
+        self.assertIn('bash', prompt)
+        contents = ''.join(
+            chunk['choices'][0]['delta'].get('content') or ''
+            for chunk in chunks if chunk['choices'])
+        self.assertEqual(contents, '')
+        calls = [call for chunk in chunks if chunk['choices']
+                 for call in (chunk['choices'][0]['delta'].get('tool_calls')
+                              or [])]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]['index'], 0)
+        self.assertEqual(calls[0]['function']['name'], 'bash')
+        self.assertEqual(json.loads(calls[0]['function']['arguments']),
+                         {'command': 'git status'})
+        finishes = [chunk['choices'][0]['finish_reason'] for chunk in chunks
+                    if chunk['choices']
+                    and chunk['choices'][0].get('finish_reason')]
+        self.assertEqual(finishes, ['tool_calls'])
+        self.assertGreater(result.usage['completion_tokens'], 0)
+
+    def test_chat_nonstream_returns_tool_calls(self) -> None:
+        self._seed()
+        reply = ('{"tool_calls":[{"id":"call_1","type":"function",'
+                 '"function":{"name":"bash","arguments":"{}"}}]}')
+        tools = [{'type': 'function',
+                  'function': {'name': 'bash',
+                               'parameters': {'type': 'object'}}}]
+
+        async def fake_open(account, body, **kwargs):
+            return _FakeResponse(_sse(
+                ('CHUNK_DELTA', {'text': reply}),
+                ('SSE_REPLY_END', {'end_type': 1})))
+
+        with mock.patch.object(client, 'open_chat', new=fake_open):
+            result = asyncio.run(self.adapter.chat('auto', {
+                'messages': [{'role': 'user', 'content': 'run it'}],
+                'tools': tools}))
+        message = result.payload['choices'][0]['message']
+        self.assertEqual(message['content'], '')
+        self.assertEqual(message['tool_calls'][0]['function']['name'], 'bash')
+        self.assertEqual(result.payload['choices'][0]['finish_reason'],
+                         'tool_calls')
+
+    def test_tools_disable_conversation_reuse(self) -> None:
+        self._seed()
+        bodies: list[dict] = []
+        reply = ('{"tool_calls":[{"id":"call_1","type":"function",'
+                 '"function":{"name":"bash","arguments":"{}"}}]}')
+        tools = [{'type': 'function',
+                  'function': {'name': 'bash',
+                               'parameters': {'type': 'object'}}}]
+
+        async def fake_open(account, body, **kwargs):
+            bodies.append(body)
+            n = len(bodies)
+            return _FakeResponse(_sse(
+                ('SSE_ACK', {'ack_client_meta': {
+                    'conversation_id': f'conv-{n}'}}),
+                ('CHUNK_DELTA', {'text': reply}),
+                ('SSE_REPLY_END', {'end_type': 1})))
+
+        with mock.patch.object(client, 'open_chat', new=fake_open):
+            asyncio.run(self.adapter.chat('auto', {
+                'messages': [{'role': 'user', 'content': 'q1'}],
+                'tools': tools}))
+            asyncio.run(self.adapter.chat('auto', {
+                'messages': [
+                    {'role': 'user', 'content': 'q1'},
+                    {'role': 'assistant', 'content': '', 'tool_calls': [{
+                        'id': 'call_1', 'type': 'function',
+                        'function': {'name': 'bash', 'arguments': '{}'}}]},
+                    {'role': 'tool', 'tool_call_id': 'call_1', 'name': 'bash',
+                     'content': 'ok'},
+                    {'role': 'user', 'content': 'continue'},
+                ],
+                'tools': tools}))
+
+        self.assertEqual(bodies[0]['client_meta']['conversation_id'], '')
+        self.assertEqual(bodies[1]['client_meta']['conversation_id'], '')
+        self.assertIs(bodies[1]['option']['need_create_conversation'], True)
+        text = bodies[1]['messages'][0]['content_block'][0]['content'][
+            'text_block']['text']
+        self.assertIn('工具调用', text)
+        self.assertIn('工具返回', text)
 
     def test_reuses_upstream_conversation_across_turns(self) -> None:
         self._seed()
