@@ -392,6 +392,18 @@
       ],
       "note": "协议事实来自社区实现 zgumengyang/lobsterai2api（Go）、BowlongRise/magpie-lobsterai-auth（Magpie 插件，2026-11-22 基准）与 xinxinshuhao-create/lobsterai2api，并以官方 netease-youdao/LobsterAI 桌面端 docs/server-integration 校对。未 pin 远端提交号，故登记为 local；升级时按 docs/reference 约定重取核对。官方条款不允许第三方插件转接，接入账号可能受限。"
     },
+    "quwork": {
+      "kind": "local",
+      "ref": "docs/reference/quwork-ref.txt",
+      "source": "community-protocol-notes",
+      "version": "2026-12-18",
+      "checked": "2026-12-18",
+      "adapter": "server/platforms/quwork",
+      "tests": [
+        "server/tests/test_platform_quwork_adapter.py"
+      ],
+      "note": "协议事实来自两个 MIT 社区实现：Practice019/magpie-quwork（登录 / 续期 / 签到 / 积分三桶 / 模型目录最全）与 Haruka06317/dsh-connect-quwork（本机 sqlite / DSH 凭据读取与自动签到实测）。两者都是 OpenCode / DSH 插件形态，本仓只取协议事实并原生重写，不 vendor 源码。未 pin 远端提交号，故登记为 local；升级时按 docs/reference 约定重取核对。"
+    },
     "inkstone": {
       "ref": "docs/reference/inkstone-ref.txt",
       "repo": "https://github.com/magpie-community/plugins",

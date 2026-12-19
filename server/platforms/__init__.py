@@ -113,6 +113,13 @@
     额度与权限错误由客户端判错换号。登录是 OAuth 授权码 + 本机回环回调，
     签到走活动三步（slot → context → check_in），积分读 `profile-summary`。
     **官方条款不允许第三方转接，账号可能因此受限**（见参考文档）。
+  · QuWork（quwork）—— 原生实现（qurvis），单区域平台，模型名以 `quwork/`
+    为前缀。两段凭据**用途分离**：`llmToken`（模型凭据）走
+    `https://llm.quwork.cn/v1` 的 OpenAI 兼容网关；平台 `token` 走
+    `https://llm.rrzu.com` 查积分 / 签到 / 续期（约 2 小时过期，按剩余 ≤ 总
+    有效期 50% 自动续，绝不覆盖 `llmToken`）。上游对话只支持流式，非流式请求
+    由适配器现场聚合；签到以「回读 status 的 `claimed`」为唯一判据。登录是手机号
+    + 短信验证码（登录即注册）；也能从本机桌面端 / DSH 凭据只读导入。
   · 组合（combo）—— **虚拟平台**：没有账号，只把 `combo/<name>` 按权重
     分发给上面这些真实平台。因此不在界面里露出（`ui_visible=False`）。
 """
@@ -148,6 +155,7 @@ from .coze import adapter as coze_adapter
 from .deveco import adapter as deveco_adapter
 from .modelscope import adapter as modelscope_adapter
 from .lobsterai import adapter as lobsterai_adapter
+from .quwork import adapter as quwork_adapter
 from .combo import adapter as combo_adapter
 
 # 注册内置平台。放在 import 之后而不是模块顶层逐个 register，是为了让
@@ -177,6 +185,7 @@ register(coze_adapter)
 register(deveco_adapter)
 register(modelscope_adapter)
 register(lobsterai_adapter)
+register(quwork_adapter)
 register(combo_adapter)
 
 __all__ = [

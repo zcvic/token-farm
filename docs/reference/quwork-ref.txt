@@ -1,0 +1,104 @@
+# QuWork（qurvis）协议事实 —— 本仓库 QuWork 适配层的参考
+#
+# 参考范围：两个社区实现（均 MIT，2026-12 核对）：
+#   · Practice019/magpie-quwork —— 协议最全（登录 / 续期 / 签到 / 积分三桶 /
+#     模型目录 / 邀请），其 docs/quwork/README.md 是自带的真源笔记；
+#   · Haruka06317/dsh-connect-quwork —— 本机凭据读取与**自动签到实测**
+#     （API_BASES、QURIVS_LLM_API_KEY、accept 用例）。
+# 两者都是 OpenCode / DSH 插件形态。本项目只取协议事实，在
+# server/platforms/quwork/ 里用 httpx + 标准库原生重写，不引入插件运行时、
+# 不复制源码。来源 / 核对时间 / 测试见 docs/reference/refs.json 的
+# `sources.quwork`（kind=local：没有 pin 远端提交号，升级时重取核对）。
+
+# 协议事实（已落地）
+#   · **两个 base 必须分开**（社区踩过的坑：混用会把 chat 打到平台 API 上）：
+#       - 模型面 https://llm.quwork.cn/v1
+#           OpenAI 兼容 chat / models，Bearer `llmToken`；
+#       - 平台面 https://llm.rrzu.com
+#           登录 / 积分 / 签到 / 续期，Bearer 平台 `token`；
+#       - 备用 https://qurwork-llm.rrzu.com
+#           只在平台面 5xx / 网络失败时按顺序重试，4xx / 业务失败不换 host。
+#     → constants.MODEL_BASE / PLATFORM_BASE / PLATFORM_BASES
+#   · **两套 token，用途分离**：
+#       - `llmToken`（`sk-…`）调模型与模型目录，**读不到积分**，也是派生 uid
+#         的主凭据；
+#       - `token`（平台 token，通常是 JWT）查积分 / 签到 / 续期，**不能调模型**，
+#         约 2 小时过期。
+#     没有独立 refresh token：`GET /api/user/refresh` 用旧 token 换新 token，
+#     响应只覆盖 `token` + `expire`，**绝不动 `llmToken`**。
+#     → store.py（key_fields = llmToken / token）+ adapter._platform_auth
+#   · 模型面请求头：`Authorization` / `Accept: application/json` /
+#     `Content-Type: application/json` / UA
+#     `pi/1.5.0 (win32; node/v22.19.0; x64)` + `X-QurWork-Env: prod` +
+#     `X-QurWork-Version: 1.7.5`。平台面与登录**不带** `X-QurWork-*`：带上会走
+#     另一条风控路径（要求阿里云滑块），不带就是正常回执。
+#   · **上游对话只实现了流式**（客户端写死 `stream: true`）：流式直接透传上游
+#     字节；非流式由 `client.chat` 读完 SSE 后在本地聚合成 `chat.completion`。
+#     工具调用按 `index` 累积 `arguments`（分片是逐段字符串）。
+#     → client.open_chat / chat / aggregate
+#   · 请求体 `shape_body` 只补三样：`stream` / `stream_options.include_usage` /
+#     思考字段。
+#       - deepseek 系默认 `thinking:{type:"enabled"}` + `reasoning_effort:"high"`；
+#       - 显式关思考（`thinking:false` / `enable_thinking:false` /
+#         `reasoning_effort:"off"`）统一成 `thinking:{type:"disabled"}`；
+#         `reasoning_effort:"off"` 会被上游 **HTTP 400** 拒掉，绝不外发；
+#       - glm / qwen 只在显式关时发 `thinking:disabled`，不补 deepseek 的
+#         `reasoning_effort`；
+#       - kimi / MiniMax / Doubao 剥离所有思考字段（后端不认，原样带可能被拒）。
+#   · 模型目录 `GET /v1/models` 是标准 OpenAI 形状（`{data:[{id,…}]}`），但字段
+#     很少（通常只有 `id` / `owned_by`）。上下文 / 输出上限 / 图像能力由内置
+#     快照（客户端 `qurwork-model-config-cache.json`）按 id 合并补齐；快照里有、
+#     上游没给的模型追加在尾部；整表拉不到时回落 12 条内置表。
+#     默认模型 `deepseek-flash`。
+#     → catalog.from_gateway / normalize / default_models + constants.SEED_MODELS
+#   · 登录（同平台面，只带 `Accept` + `Content-Type` + UA）：
+#       POST /api/sendVerifyCode     form-urlencoded `phone=<11位>&type=login`
+#       POST /api/user/client/login  JSON
+#         {phone, verification_code, platform:"qurvis",
+#          device_identifier, device_uuid:""}
+#       → `data.{token, llm_token, expire, user}`；`success === true` 才算成功
+#         （HTTP 200 也可能是业务失败）。
+#     登录即注册；服务端不强校验 `aliyun_captcha`（客户端滑块是前端 UX），
+#     但带 `X-QurWork-*` 会要求滑块；发码端点只认 form，JSON 会被拒。
+#     `device_identifier = sha256("quwork-sha256-v1:" + 机器标识)`；服务端跑在
+#     服务器上，只能对齐服务器设备，不假装是用户本机。
+#     → login.py（60 秒冷却 / 最多 5 次 / 连错 5 次作废）+ client.send_verify_code
+#       / login_with_code
+#   · 平台接口（Bearer 平台 token）：
+#       GET  /api/user/self
+#            `data.points_entitlement.{total_points,permanent_points,
+#            limited_points,active_subscription}`（字符串数值）；
+#            `amount` / `quota` 在这套接口里恒 0，直接读会永远显示 0 积分。
+#       GET  /api/user/refresh              → `{token, expire}`
+#       GET  /api/user/daily-reward/status  → `claimed` / `can_claim` / `points` /
+#            `consecutive_days` / `next_refresh_at`
+#       POST /api/user/daily-reward/claim   → 只回 `granted` / `points` /
+#            `consecutive_days`，**不回** `next_refresh_at`
+#     签到成功必须回读 status：claim 返回成功但没到账，只能靠再查一次发现。
+#     → client.entitlement_of / fetch_self / refresh_token / daily_status /
+#       daily_claim + adapter.checkin
+#   · 续期口径：`expire` 缺失按 2h；有 `iat` 时剩余 ≤ 总有效期 50% 才续，否则
+#     剩余 ≤ 1h；60 秒节流；续期失败只记 `tokenRefreshAt`，继续用旧 token
+#     （社区口径：续期失败不代表凭据坏了）。平台 token 401 只影响积分 / 签到，
+#     不冻结账号；`llmToken` 401 才标「登录已失效」并由网关换号。
+#   · 本机导入（Windows 桌面端，两处都**只读**）：
+#       %APPDATA%\qurwork-desktop\qurwork-desktop.sqlite
+#         `auth_session.session_json` → `llmToken` + `accessToken` +
+#         `expiresAt`（毫秒）；以 `mode=ro` 打开；
+#       ~/.qurwork-desktop-dsh/.dsh/.credentials.yaml
+#         `QURIVS_LLM_API_KEY: sk-…`（QuWork 的 DSH 运行时写的）。
+#     两处合并：`llmToken` 优先 sqlite（客户端当前在用的），yaml 只补模型密钥；
+#     两处 `llmToken` 不同则视为两个账号（`import_account` 按 llmToken 去重）。
+#     → desktop.read_accounts
+
+# 有意不跟
+#   · 不引入参考包的插件运行时、不 vendor 源码：账号池、选号、冷却、会话亲和
+#     都在本仓共享骨架（keystore / gateway / openai_gateway）里。
+#   · 不做邀请 / 兑换 / 微信绑定：本平台只覆盖对话、模型目录、积分、签到、
+#     手工 / 本机导入与短信登录。
+#   · 不伪造签到成功：claim 只回 granted/points/consecutive_days，必须回读
+#     status.claimed；被拒（风控 / 未绑微信）如实报错，不吞成「已签到」。
+#   · 不在平台 token 失效时冻结账号：它只挡住积分 / 签到，对话还能用。
+#   · 不把 `reasoning_effort:"off"` 发给上游（HTTP 400）；统一改写 thinking。
+#   · 不猜 `amount` / `quota`：这套接口里它们恒 0，拿不到 points_entitlement
+#     时宁可报「未知」，也不写成 0。

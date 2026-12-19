@@ -208,6 +208,10 @@ class GatewayPassthroughTest(unittest.TestCase):
         #     本地聚合时把分片 `delta.tool_calls` 按 `index` 收进
         #     `message.tool_calls`（与 raccoon / codearts 同一模式）。只作用于
         #     `lobsterai/` 前缀，不碰网关转发热路径。
+        #   · platforms/quwork/client.py：QuWork 上游**只实现流式**，非流式请求
+        #     由客户端读完 SSE 后在本地聚合成 `chat.completion`，必须把按
+        #     `index` 分片的 `delta.tool_calls` 拼接成 `message.tool_calls`，否则
+        #     工具调用会静默丢失。流式路径仍逐字节透传上游。只作用于 `quwork/`。
         allow = {'routers/anthropic.py', 'routers/responses.py', 'services/tencent.py',
                  'platforms/trae/chat.py', 'platforms/trae/client.py',
                  'tools/text_tools.py',
@@ -219,6 +223,7 @@ class GatewayPassthroughTest(unittest.TestCase):
                  'platforms/runable/chat.py', 'platforms/astudio/client.py',
                  'platforms/coze/client.py', 'platforms/deveco/client.py',
                  'platforms/meoo/client.py', 'platforms/lobsterai/client.py',
+                 'platforms/quwork/client.py',
                  'platforms/doubao/chat.py', 'platforms/doubao/adapter.py'}
         root = Path(__file__).resolve().parents[2] / 'server'
         # Qoder 的内置网关是**第三方源码副本**（vendor 自 qoder2api-hub），它的

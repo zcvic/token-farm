@@ -181,6 +181,7 @@ const IMPORT_DESC_SUFFIX: Record<string, string> = {
   cline: 'Cline',
   minimax: 'Minimax',
   modelscope: 'Modelscope',
+  quwork: 'Quwork',
 };
 
 const IMPORT_PLACEHOLDER_SUFFIX = IMPORT_DESC_SUFFIX;
@@ -204,6 +205,10 @@ const IMPORT_FIELD_I18N: Record<string, {label: string; placeholder: string}> = 
   cookie: {
     label: 'platforms.importFieldCookie',
     placeholder: 'platforms.importFieldCookiePlaceholder',
+  },
+  token: {
+    label: 'platforms.importFieldPlatformToken',
+    placeholder: 'platforms.importFieldPlatformTokenPlaceholder',
   },
 };
 
@@ -240,6 +245,16 @@ const IMPORT_FIELD_OVERRIDE: Record<
       placeholder: 'platforms.importFieldDevecoJwtPlaceholder',
     },
   },
+  quwork: {
+    key: {
+      label: 'platforms.importFieldQuworkKey',
+      placeholder: 'platforms.importFieldQuworkKeyPlaceholder',
+    },
+    token: {
+      label: 'platforms.importFieldQuworkToken',
+      placeholder: 'platforms.importFieldQuworkTokenPlaceholder',
+    },
+  },
 };
 
 /**
@@ -266,6 +281,7 @@ const IMPORT_NEEDS_SUFFIX: Record<string, string> = {
   astudio: 'AStudio',
   meoo: 'Meoo',
   modelscope: 'Modelscope',
+  quwork: 'Quwork',
 };
 
 /** 空账号态说明的平台 → i18n 键后缀（`platforms.noAccountsDesc<suffix>`）。 */
@@ -286,6 +302,7 @@ const NO_ACCOUNTS_SUFFIX: Record<string, string> = {
   coze: 'Coze',
   runable: 'Runable',
   modelscope: 'Modelscope',
+  quwork: 'Quwork',
 };
 
 /** 积分来源说明的平台 → i18n 键后缀（`platforms.creditsHint<suffix>`）。 */
@@ -304,6 +321,7 @@ const CREDITS_HINT_SUFFIX: Record<string, string> = {
   meoo: 'Meoo',
   coze: 'Coze',
   modelscope: 'Modelscope',
+  quwork: 'Quwork',
 };
 
 /**
@@ -422,8 +440,15 @@ export function PlatformAccountsPanel({
    * 所以这里既决定默认落在哪个方式，也决定要不要显示方式切换。
    */
   const autoclawLogin = platform === 'autoclaw';
+  /**
+   * QuWork 只有手机号 + 短信验证码一种登录方式（没有二维码 / 授权页）。
+   * 与 AutoClaw 国内版同样处理：默认落在 sms，且不显示方式切换——否则
+   * 用户会切到一个上游根本没有的 「扫码」入口。
+   */
+  const quworkLogin = platform === 'quwork';
+  const smsOnlyLogin = autoclawLogin || quworkLogin;
   const defaultLoginMode: 'qr' | 'sms' =
-    autoclawLogin && realmScope === 'cn' ? 'sms' : 'qr';
+    (autoclawLogin && realmScope === 'cn') || quworkLogin ? 'sms' : 'qr';
 
   // ── 平台调度：单账号并发上限 ──────────────────────────
   //
@@ -1193,7 +1218,7 @@ export function PlatformAccountsPanel({
    * AutoClaw 按区域固定一种（国内短信、国际 OAuth），给了切换反而会点出
    * 一个上游不存在的入口。
    */
-  const loginModeSwitchable = supportsLoginCode && !autoclawLogin;
+  const loginModeSwitchable = supportsLoginCode && !smsOnlyLogin;
   const busyAny = busy !== '';
   // 积分来源按平台区分：Trae 走权益接口，Qoder 走内置网关的余额快照。
   // 以前这里只有一句写死「Trae 权益接口」的文案，Qoder 页会显示错误的说明。
@@ -1449,9 +1474,11 @@ export function PlatformAccountsPanel({
                       ? (realmScope === 'cn'
                         ? t('platforms.loginHintAutoclawSms')
                         : t('platforms.loginHintAutoclaw'))
-                      : supportsLoginCallback
-                        ? t('platforms.loginHint')
-                        : t('platforms.loginHintDevice')}
+                      : quworkLogin
+                        ? t('platforms.loginHintQuwork')
+                        : supportsLoginCallback
+                          ? t('platforms.loginHint')
+                          : t('platforms.loginHintDevice')}
             >
               {loginStarting ? <Loader2 className="animate-spin" /> : <LogIn />}
               {t('platforms.login')}
@@ -2466,7 +2493,9 @@ export function PlatformAccountsPanel({
               {loginMode === 'sms' && supportsLoginCode
                 ? (autoclawLogin
                   ? t('platforms.loginDescAutoclawSms')
-                  : t('platforms.loginDescSms'))
+                  : quworkLogin
+                    ? t('platforms.loginDescQuwork')
+                    : t('platforms.loginDescSms'))
                 : login?.status === 'needs_bind'
                   ? t('platforms.loginBindDesc')
                   : loginQrVisible
@@ -2608,7 +2637,9 @@ export function PlatformAccountsPanel({
                       ? t('platforms.loginBindHint')
                       : autoclawLogin
                         ? t('platforms.loginCodeHintAutoclaw')
-                        : t('platforms.loginCodeHint')}
+                        : quworkLogin
+                          ? t('platforms.loginCodeHintQuwork')
+                          : t('platforms.loginCodeHint')}
                   </p>
                 </div>
               )}

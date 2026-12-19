@@ -346,6 +346,11 @@ _MODELSCOPE = _NATIVE_POOL
 # 还会按 `QUOTA_COOLDOWN_SECONDS`（12 小时）硬冷却——那是适配器的固定口径，
 # 与可配置的 `cooldown_429` / `cooldown_5xx` 各管一类错误，互不覆盖。
 _LOBSTERAI = _NATIVE_POOL
+# QuWork 是原生选号 / 在线模型目录（`/v1/models`）/ 签到 / 积分余额，与 Loomy
+# 同一组策略；没有「保底积分」选号实现，也没有桌面端回写。平台 token 的续期
+# 在适配器内部按「剩余 ≤ 总有效期 50%」自动做，走 `credits_timeout`，不需要
+# 额外的开关（续期只换平台 token，不影响对话）。
+_QUWORK = _NATIVE_POOL
 # 组合是虚拟平台，没有自己的账号 / 目录，但**会话粘性**直接决定它会不会把
 # 同一段对话拆到多个成员平台（缓存作废，上下文被反复重读）。它与 Trae /
 # Loomy 用同一组开关，运维可以关掉或调整时长，而不必改代码 / 重启。
@@ -375,6 +380,7 @@ _BY_PLATFORM: dict[str, frozenset[str]] = {
     'deveco': _DEVECO,
     'modelscope': _MODELSCOPE,
     'lobsterai': _LOBSTERAI,
+    'quwork': _QUWORK,
     'combo': _COMBO,
 }
 
