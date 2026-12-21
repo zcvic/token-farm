@@ -1367,7 +1367,7 @@ class LoomyAdapter(PlatformAdapter):
         return [self._public_model(m) for m in models if m.get('id')]
 
     def upstream_model(self, model: str) -> str:
-        """Loomy 的对外名与上游名不完全一样（见 `constants.MODEL_ALIASES`）。"""
+        """模型 id 原样透传（不再做别名翻译，见 `constants.DEFAULT_MODEL` 注释）。"""
         return C.wire_model(model)
 
     def _public_model(self, raw: dict) -> dict:

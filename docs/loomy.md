@@ -162,21 +162,17 @@ Loomy 没有 refresh token，所以「刷新」的语义是**用保存的手机�
 
 ## 3. 模型与网关前缀
 
-- 对外模型 id 一律带 `loomy/` 前缀，例如 `loomy/deepseek-v4.1-flash-1017`；
+- 对外模型 id 一律带 `loomy/` 前缀，例如 `loomy/deepseek-v4.1-flash-1214`；
 - 不写平台前缀仍走 WorkBuddy（与 Trae / Qoder 同一规则）；
 - 目录来自上游 `/models`，失败时退回内置兜底（`constants.FALLBACK_MODELS`）；
 - 非 `chat` 模型（文生图等）不出现在模型清单里——本仓库只有
   `/v1/chat/completions` 一条上游通路。
 
-上游有两处模型名与官方 id 对不上，请求时必须翻回上游名，否则上游会**静默
-回落到默认模型**（实测是 `spark-x2.6`）：
-
-| 对外 id | 上游线 id |
-| --- | --- |
-| `deepseek-v4.1-flash` | `DeepSeek-V4.1-Flash` |
-| `deepseek-v4.1-flash-1017` | `deepseek-v4-flash-1017` |
-
-翻名表在 `constants.MODEL_ALIASES`。
+模型 id **原样透传、不做别名翻译**：2026-12-19 上游下线了
+`DeepSeek-V4.1-Flash` 与 `deepseek-v4.1-flash-1017`（调它们会静默回落
+`spark-x2.6`），继任快照是 `deepseek-v4.1-flash-1214`（上下文 1000000、输出
+上限 393216）。下游配置直接写 1214；旧 id 原样发往上游，响应如实回报实际
+服务的模型 id，不再悄悄改写成继任者。
 
 ### 输出上限
 

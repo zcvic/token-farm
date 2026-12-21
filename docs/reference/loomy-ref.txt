@@ -162,3 +162,17 @@
 #     panel_test_timeout_seconds）：参考仓内嵌面板的运维入口，本仓面板已有
 #     账号探测（/accounts/probe-models 等），不移植。
 
+# 2026-12-21 同步（loomy cee074d96f..b534067ab9）
+#   · 已取 `cb061c983c` + `b534067ab9` 的净状态（后者撤掉前者引入的旧 id 别名
+#     翻译，模型名原样透传）：
+#     · 2026-12-19 上游下线 DeepSeek-V4.1-Flash 与 `deepseek-v4.1-flash-1017`
+#       （调旧 id 实测静默回落 `spark-x2.6`）；`FALLBACK_MODELS` 移除这两项，
+#       新增 `deepseek-v4.1-flash-1214`（name = DeepSeek V4.1 Flash 1214，
+#       multiplier = None，context_length = 1000000，max_tokens = 393216，
+#       modalities = text/image，type = chat），兜底目录 13 → 12 个。
+#     · `DEFAULT_MODEL` 改为 `deepseek-v4.1-flash-1214`；不再维护
+#       MODEL_ALIASES / OUTWARD_MODEL_ALIASES，`wire_model` / `outward_model`
+#       原样返回模型名；旧 id 原样发往上游、响应如实回报实际服务的模型 id，
+#       不再悄悄改写成继任者。文档 docs/loomy.md 同步更新。
+#     · 回归 server/tests/test_platform_loomy_adapter.py。
+

@@ -45,27 +45,11 @@ CLIENT_UA = 'Loomy|Desktop|Electron|macOS'
 CAMPUS_DEVICE_ID_PREFIX = 'loomy-campus-'
 
 # ── 模型 ────────────────────────────────────────────────────
-#: 对外模型 id → 上游线 id。上游有两处「名字对不上」：
-#:
-#:   · `DeepSeek-V4.1-Flash` 对外展示成官方小写 id `deepseek-v4.1-flash`；
-#:   · 1017 快照 2026-12-03 起上游 API 直接用官方 id
-#:     `deepseek-v4.1-flash-1017`；旧简写 `deepseek-v4-flash-1017` 已死
-#:     （调它静默回落 spark-x2.6），仍把老客户端发来的简写翻回官方 id。
-#:
-#: 请求时必须翻回上游 id，否则上游会静默回落到默认模型（实测 spark-x2.6）。
-MODEL_ALIASES = {
-    'deepseek-v4.1-flash': 'DeepSeek-V4.1-Flash',
-    'deepseek-v4-flash-1017': 'deepseek-v4.1-flash-1017',
-}
-
-#: 上游线 id → 对外模型 id。**不能由 MODEL_ALIASES 反推**：1017 的映射方向
-#: 与上面相反（官方 id 直通，简写才需要翻译），自动反推会把上游的官方 id
-#: 错翻成已死的简写。
-OUTWARD_MODEL_ALIASES = {
-    'DeepSeek-V4.1-Flash': 'deepseek-v4.1-flash',
-}
-
-DEFAULT_MODEL = 'deepseek-v4.1-flash-1017'
+#: 模型 id 一律原样透传，不做任何别名翻译（2026-12-19 上游下线
+#: `DeepSeek-V4.1-Flash` 与 `deepseek-v4.1-flash-1017`，二者实测静默回落
+#: `spark-x2.6`；继任快照是 `deepseek-v4.1-flash-1214`）。旧 id 发往上游也
+#: 原样透传并如实回报实际服务的模型，不再悄悄改写成别的模型。
+DEFAULT_MODEL = 'deepseek-v4.1-flash-1214'
 
 #: 上游目录拉取失败时的兜底。`multiplier` 是客户端展示的积分倍率
 #: （`None` = 未知，不要当成 0）；`type` 不是 `chat` 的模型不会出现在
@@ -74,12 +58,9 @@ FALLBACK_MODELS = (
     {'id': 'spark-x2.6', 'name': 'Spark X2.6',
      'type': 'chat', 'multiplier': 0.0, 'context_length': 1048576,
      'max_tokens': 131072, 'modalities': ['text']},
-    {'id': 'deepseek-v4.1-flash', 'name': 'DeepSeek V4.1 Flash',
-     'type': 'chat', 'multiplier': 2.0, 'context_length': 1048576,
-     'max_tokens': 384000, 'modalities': ['text', 'image']},
-    {'id': 'deepseek-v4.1-flash-1017', 'name': 'DeepSeek V4.1 Flash 1017',
-     'type': 'chat', 'multiplier': 2.0, 'context_length': 1048576,
-     'max_tokens': 384000, 'modalities': ['text', 'image']},
+    {'id': 'deepseek-v4.1-flash-1214', 'name': 'DeepSeek V4.1 Flash 1214',
+     'type': 'chat', 'multiplier': None, 'context_length': 1000000,
+     'max_tokens': 393216, 'modalities': ['text', 'image']},
     {'id': 'Hy4-Flash', 'name': 'Hy4 Flash',
      'type': 'chat', 'multiplier': None, 'context_length': 1000000,
      'max_tokens': 64000, 'modalities': ['text', 'image']},
@@ -122,12 +103,10 @@ MODEL_FIELD_OVERRIDES = {
 
 
 def wire_model(model: object) -> str:
-    """对外模型名 → 上游实际认的模型名。"""
-    name = str(model or '').strip() or DEFAULT_MODEL
-    return MODEL_ALIASES.get(name, name)
+    """对外模型名 → 上游线 id（原样透传，不做别名翻译）。"""
+    return str(model or '').strip() or DEFAULT_MODEL
 
 
 def outward_model(model: object) -> str:
-    """上游模型名 → 对外模型名。"""
-    name = str(model or '').strip()
-    return OUTWARD_MODEL_ALIASES.get(name, name)
+    """上游模型名 → 对外模型 id（原样透传，不做别名翻译）。"""
+    return str(model or '').strip()

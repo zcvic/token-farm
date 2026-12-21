@@ -314,16 +314,16 @@ class LoomyAdapterTest(unittest.TestCase):
             0.0)
         self.assertIsNone(_multiplier_of({'multiplier': None, 'name': 'auto'}))
 
-    def test_from_live_pins_spark_multiplier_and_keeps_official_1017(self) -> None:
+    def test_from_live_pins_spark_multiplier_and_keeps_1214(self) -> None:
         spark = LoomyAdapter._from_live(
             {'id': 'spark-x2.6', 'name': 'Spark X2.6', 'type': 'chat',
              'context_length': 1048576})
         self.assertEqual(spark['multiplier'], 0.0)
         snapshot = LoomyAdapter._from_live(
-            {'id': 'deepseek-v4.1-flash-1017', 'name': 'DeepSeek V4.1 Flash 1017',
-             'type': 'chat', 'context_length': 1048576})
-        self.assertEqual(snapshot['id'], 'deepseek-v4.1-flash-1017')
-        self.assertEqual(snapshot['wire_id'], 'deepseek-v4.1-flash-1017')
+            {'id': 'deepseek-v4.1-flash-1214', 'name': 'DeepSeek V4.1 Flash 1214',
+             'type': 'chat', 'context_length': 1000000})
+        self.assertEqual(snapshot['id'], 'deepseek-v4.1-flash-1214')
+        self.assertEqual(snapshot['wire_id'], 'deepseek-v4.1-flash-1214')
 
     def test_scan_sse_extracts_usage_and_first_content(self) -> None:
         usage: dict = {}
@@ -558,7 +558,7 @@ class LoomyAdapterTest(unittest.TestCase):
         self.assertEqual(self.adapter._candidates('k')[0]['uid'], 'u-2')
 
     # ── 对话 ──────────────────────────────────────────────
-    def test_chat_nonstream_translates_model_and_credit(self) -> None:
+    def test_chat_nonstream_passthrough_model_and_credit(self) -> None:
         self._seed()
         captured: dict = {}
 
@@ -570,12 +570,26 @@ class LoomyAdapterTest(unittest.TestCase):
 
         with mock.patch.object(client, 'chat', new=fake_chat):
             chat = asyncio.run(self.adapter.chat(
+                'deepseek-v4.1-flash-1214',
+                {'messages': [{'role': 'user', 'content': 'hi'}]}))
+        self.assertEqual(captured['model'], 'deepseek-v4.1-flash-1214')
+        self.assertEqual(chat.payload['choices'][0]['message']['content'], 'ok')
+        self.assertEqual(chat.usage['credit'], 3.0)
+        self.assertEqual(chat.model, 'loomy/deepseek-v4.1-flash-1214')
+
+    def test_chat_old_model_id_passes_through_verbatim(self) -> None:
+        self._seed()
+        captured: dict = {}
+
+        async def fake_chat(session, body, **kwargs):
+            captured.update(body)
+            return {'choices': [], 'usage': {}}
+
+        with mock.patch.object(client, 'chat', new=fake_chat):
+            asyncio.run(self.adapter.chat(
                 'deepseek-v4.1-flash-1017',
                 {'messages': [{'role': 'user', 'content': 'hi'}]}))
         self.assertEqual(captured['model'], 'deepseek-v4.1-flash-1017')
-        self.assertEqual(chat.payload['choices'][0]['message']['content'], 'ok')
-        self.assertEqual(chat.usage['credit'], 3.0)
-        self.assertEqual(chat.model, 'loomy/deepseek-v4.1-flash-1017')
 
     def test_chat_sends_no_think_prefix(self) -> None:
         self._seed()
@@ -849,7 +863,9 @@ class LoomyAdapterTest(unittest.TestCase):
     def test_list_models_exposes_prefix_and_filters_images(self) -> None:
         models = asyncio.run(self.adapter.list_models())
         ids = {m['id'] for m in models}
-        self.assertIn('loomy/deepseek-v4.1-flash-1017', ids)
+        self.assertIn('loomy/deepseek-v4.1-flash-1214', ids)
+        self.assertNotIn('loomy/deepseek-v4.1-flash-1017', ids)
+        self.assertNotIn('loomy/deepseek-v4.1-flash', ids)
         self.assertNotIn('loomy/Hy-Image-3.5-preview', ids)
         for item in models:
             self.assertEqual(item['realm'], 'cn')
@@ -1294,31 +1310,45 @@ class LoomyTaskTest(unittest.TestCase):
 
 
 class LoomyConstantsTest(unittest.TestCase):
-    def test_wire_and_outward_aliases(self) -> None:
+    def test_model_ids_pass_through_without_aliases(self) -> None:
+        # 2026-12-19：旧 id 不再翻译（上游已下线 1017 / DeepSeek-V4.1-Flash），
+        # 全部 id 原样透传，配置直接写 1214。
         self.assertEqual(C.wire_model('deepseek-v4.1-flash'),
-                         'DeepSeek-V4.1-Flash')
-        # 2026-12-03：官方 1017 id 直通，旧简写翻回官方 id
+                         'deepseek-v4.1-flash')
         self.assertEqual(C.wire_model('deepseek-v4.1-flash-1017'),
                          'deepseek-v4.1-flash-1017')
         self.assertEqual(C.wire_model('deepseek-v4-flash-1017'),
-                         'deepseek-v4.1-flash-1017')
+                         'deepseek-v4-flash-1017')
+        self.assertEqual(C.wire_model('deepseek-v4.1-flash-1214'),
+                         'deepseek-v4.1-flash-1214')
         self.assertEqual(C.outward_model('DeepSeek-V4.1-Flash'),
-                         'deepseek-v4.1-flash')
+                         'DeepSeek-V4.1-Flash')
         self.assertEqual(C.outward_model('deepseek-v4.1-flash-1017'),
                          'deepseek-v4.1-flash-1017')
-        # 官方 id 不能被反向别名翻成已死的简写
-        self.assertEqual(C.outward_model('deepseek-v4-flash-1017'),
-                         'deepseek-v4-flash-1017')
+        self.assertEqual(C.outward_model('deepseek-v4.1-flash-1214'),
+                         'deepseek-v4.1-flash-1214')
         self.assertEqual(C.wire_model('GLM-5.3-Flash'), 'GLM-5.3-Flash')
+        self.assertEqual(C.DEFAULT_MODEL, 'deepseek-v4.1-flash-1214')
+        self.assertFalse(hasattr(C, 'MODEL_ALIASES'))
+        self.assertFalse(hasattr(C, 'OUTWARD_MODEL_ALIASES'))
 
-    def test_fallback_catalogue_matches_20261203(self) -> None:
+    def test_fallback_catalogue_matches_20261219(self) -> None:
         ids = [m['id'] for m in C.FALLBACK_MODELS]
-        self.assertEqual(len(ids), 13)
-        for gone in ('qwen-image-3.0-pro', 'mimo-v2.5'):
+        self.assertEqual(len(ids), 12)
+        for gone in ('qwen-image-3.0-pro', 'mimo-v2.5',
+                     'DeepSeek-V4.1-Flash', 'deepseek-v4.1-flash-1017'):
             self.assertNotIn(gone, ids)
         for added in ('Hy4-Flash', 'doubao-seedream-5.5',
-                      'seedance-2-0-fast', 'seedance-2-0', 'seedance-2-5'):
+                      'seedance-2-0-fast', 'seedance-2-0', 'seedance-2-5',
+                      'deepseek-v4.1-flash-1214'):
             self.assertIn(added, ids)
+        deepseek = next(m for m in C.FALLBACK_MODELS
+                        if m['id'] == 'deepseek-v4.1-flash-1214')
+        self.assertEqual(deepseek['name'], 'DeepSeek V4.1 Flash 1214')
+        self.assertIsNone(deepseek['multiplier'])
+        self.assertEqual(deepseek['context_length'], 1000000)
+        self.assertEqual(deepseek['max_tokens'], 393216)
+        self.assertEqual(deepseek['modalities'], ['text', 'image'])
         auto = next(m for m in C.FALLBACK_MODELS if m['id'] == 'auto')
         self.assertEqual(auto['context_length'], 1048576)
         self.assertEqual(auto['max_tokens'], 384000)
