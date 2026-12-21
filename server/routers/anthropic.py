@@ -686,11 +686,28 @@ def _response_format(body: dict) -> dict | None:
     }
 
 
+def _top_level_effort(value: object) -> str | None:
+    """请求体顶层 `effort` → `reasoning_effort`；`None` = 不映射。
+
+    与 `output_config.effort` 同一归一化（去空白 + 小写）：缺省 / None / 空串
+    （含纯空白）忽略；非字符串属于畸形输入，显式报错（由路由层转 400），
+    而不是静默丢弃——顶层是新客户端直接携带的字段，非法类型值得让调用方看见。
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError('effort must be a string')
+    normalized = value.strip().lower()
+    if not normalized:
+        return None
+    return _EFFORT_MAP.get(normalized)
+
+
 def _reasoning_effort(body: dict) -> str | None:
     """把 Anthropic 侧的推理档位映射成上游的 `reasoning_effort`（无则 None）。
 
-    两个来源，**优先级**：`output_config.effort`（显式档位）> `thinking.budget_tokens`
-    （按预算分档）。
+    三个来源，**优先级**：`output_config.effort`（显式档位）> 顶层 `effort`
+    （新版 Claude Code 直接携带）> `thinking.budget_tokens`（按预算分档）。
 
     为什么必须读它们（issue #39）：客户端（如 Claude Code）用它来控制思考深度，
     而此前 `to_openai_request` 把 `thinking` 整个吃掉、只用于「要不要回 thinking
@@ -701,12 +718,16 @@ def _reasoning_effort(body: dict) -> str | None:
     4k 以下算 low、16k 以下算 medium、64k 以下算 high，再往上 max。
     精度不重要——它是「用户愿意花多少」的粗略表达，而上游还会按模型能力降级。
     """
+    top_effort = _top_level_effort(body.get('effort'))
     effort = None
     cfg = body.get('output_config')
     if isinstance(cfg, dict):
         raw = cfg.get('effort')
         if isinstance(raw, str) and raw.strip():
             effort = _EFFORT_MAP.get(raw.strip().lower())
+
+    if effort is None:
+        effort = top_effort
 
     if effort is None:
         think = body.get('thinking')

@@ -120,6 +120,35 @@ class ReasoningEffortTest(unittest.TestCase):
         })
         self.assertEqual(got, 'low')
 
+    def test_top_level_effort_mapped_and_below_output_config(self) -> None:
+        # 新版 Claude Code 请求体直接带顶层 effort；去空白 + 小写归一化。
+        self.assertEqual(
+            anthropic._reasoning_effort({'effort': '  HIGH '}), 'high')
+        self.assertEqual(anthropic._reasoning_effort({'effort': 'max'}), 'max')
+        # 优先级：output_config.effort > 顶层 effort > thinking.budget_tokens。
+        self.assertEqual(anthropic._reasoning_effort({
+            'output_config': {'effort': 'low'}, 'effort': 'high',
+            'thinking': {'type': 'enabled', 'budget_tokens': 128000},
+        }), 'low')
+        self.assertEqual(anthropic._reasoning_effort({
+            'effort': 'high',
+            'thinking': {'type': 'enabled', 'budget_tokens': 1024},
+        }), 'high')
+        # None / 空串 / 纯空白忽略，回落到 budget。
+        for value in (None, '', '   '):
+            self.assertEqual(anthropic._reasoning_effort({
+                'effort': value,
+                'thinking': {'type': 'enabled', 'budget_tokens': 8000},
+            }), 'medium')
+        # 不认识的档位不转发。
+        self.assertIsNone(anthropic._reasoning_effort({'effort': 'turbo'}))
+
+    def test_top_level_effort_must_be_string(self) -> None:
+        """顶层 effort 非字符串是畸形输入：显式报错（路由层转 400），不静默丢弃。"""
+        for value in (3, True, [], {'effort': 'high'}):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                anthropic._reasoning_effort({'effort': value})
+
     def test_unknown_effort_is_ignored_not_forwarded(self) -> None:
         """不认识的档位**不要**透传——上游对它没定义，透传可能被拒。
 

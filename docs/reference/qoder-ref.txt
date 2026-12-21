@@ -286,3 +286,9 @@
 #   · 未取同批 `56a0104798` chore(release)：只有 CHANGELOG 与 VERSION 常量，
 #     本仓不跟版本线（VERSION 只用于 UA 与自更新检查，embedded.py 不跑自更新）。
 
+# 附录（2026-12-21）：coding2api #326（ba0451d5d5）的 Qoder provider 改动不在
+#   本来源（qoder2api-hub）里；其「目录禁用模型 + 积分耗尽」`insufficient_quota`
+#   429 补 30 分钟冷却 / 流内信封 retry_after_seconds 属于 coding2api 自己的
+#   Qoder 实现，本仓 Qoder 走 _vendor/qoder_proxy.py，不因此改 vendor；协议事实
+#   记在 raccoon-ref.txt 的 2026-12-21 段。
+

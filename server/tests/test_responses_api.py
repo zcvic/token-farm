@@ -731,6 +731,49 @@ class NonStreamingResponseTest(unittest.TestCase):
         self.assertEqual(obj['usage']['input_tokens'], 100)
         self.assertEqual(obj['usage']['input_tokens_details']['cached_tokens'], 60)
 
+    def test_unreported_usage_details_are_omitted_not_zero(self) -> None:
+        """未上报的可选明细不拿 0 占位（0 是「观测到未命中」，不是「未知」）。"""
+        obj = R.to_responses_object({
+            'choices': [{'message': {'content': 'x'}, 'finish_reason': 'stop'}],
+            'usage': {'prompt_tokens': 10, 'completion_tokens': 3},
+        }, 'm', 'resp_1')
+        self.assertEqual(obj['usage']['input_tokens_details'], {})
+        self.assertEqual(obj['usage']['output_tokens_details'], {})
+        # 明确上报 0 时保留 0。
+        reported = R._usage_object({
+            'prompt_tokens': 10, 'completion_tokens': 3,
+            'prompt_tokens_details': {'cached_tokens': 0},
+            'completion_tokens_details': {'reasoning_tokens': 0},
+        })
+        self.assertEqual(reported['input_tokens_details'], {'cached_tokens': 0})
+        self.assertEqual(reported['output_tokens_details'], {'reasoning_tokens': 0})
+        # bool 不算数值。
+        bogus = R._usage_object({
+            'prompt_tokens': 1, 'completion_tokens': 1,
+            'prompt_tokens_details': {'cached_tokens': True},
+            'completion_tokens_details': {'reasoning_tokens': False},
+        })
+        self.assertEqual(bogus['input_tokens_details'], {})
+        self.assertEqual(bogus['output_tokens_details'], {})
+
+    def test_cache_creation_tokens_alias_included_when_present(self) -> None:
+        cases = (
+            {'prompt_tokens_details': {'cache_creation_tokens': 12}},
+            {'cache_creation_input_tokens': 12},
+            {'cache_creation_tokens': 12},
+            {'prompt_cache_write_tokens': 12},
+        )
+        for extra in cases:
+            with self.subTest(extra=extra):
+                usage = R._usage_object({
+                    'prompt_tokens': 100, 'completion_tokens': 1, **extra})
+                self.assertEqual(
+                    usage['input_tokens_details'].get('cache_creation_tokens'), 12)
+        zero = R._usage_object({
+            'prompt_tokens': 100, 'completion_tokens': 1,
+            'cache_creation_input_tokens': 0})
+        self.assertNotIn('cache_creation_tokens', zero['input_tokens_details'])
+
     def test_length_finish_becomes_incomplete(self) -> None:
         obj = R.to_responses_object({
             'choices': [{'message': {'content': 'x'}, 'finish_reason': 'length'}],

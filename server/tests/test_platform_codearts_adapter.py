@@ -802,6 +802,8 @@ class ChatProtocolTest(unittest.TestCase):
              'error_msg': 'top_p cannot be zero'},
             {'error_code': 'InferHub.001001005.400',
              'error_msg': 'The request param is invalid'},
+            {'error_code': 'InferHub.001001017.400',
+             'error_msg': 'length over limit'},
         ):
             with self.subTest(code=payload['error_code']):
                 err = client.classify(200, payload)
@@ -1089,13 +1091,15 @@ class CodeArtsAdapterTest(_DbCase):
                                             {'max_tokens': 100000})
         catalog.cache_put('ca_1', [{'id': 'GLM-5.2'}])
         self.adapter._assert_request_params('GLM-5.2', {'max_tokens': 100000})
-        # top_p 必须大于 0 且不超过 1。
-        for value in (0, -0.1, 1.1):
+        # top_p 必须是 (0, 1] 数值；bool 在 Python 里是 int 子类，必须显式排除。
+        for value in (0, -0.1, 1.1, True, False, '0.5'):
             with self.subTest(top_p=value), self.assertRaises(PlatformError) as ctx:
                 self.adapter._assert_request_params('GLM-5.2', {'top_p': value})
             self.assertEqual(ctx.exception.status, 400)
+            self.assertEqual(ctx.exception.code, 'invalid_request')
         self.adapter._assert_request_params('GLM-5.2', {'top_p': 1})
         self.adapter._assert_request_params('GLM-5.2', {'top_p': 0.5})
+        self.adapter._assert_request_params('GLM-5.2', {'top_p': None})
 
     def test_upstream_model_normalizes_case_and_alias(self) -> None:
         self.assertEqual(self.adapter.upstream_model('default'), C.DEFAULT_MODEL)

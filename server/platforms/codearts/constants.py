@@ -153,6 +153,7 @@ BAD_REQUEST_MARKERS = (
     'inferhub.001001005', 'request param is invalid',
     'inferhub.001001014', 'tool type is invalid',
     'inferhub.001001028', 'top_p cannot be zero',
+    'inferhub.001001017', 'length over limit',
 )
 # 上游该账号排队已满（TPM / 并发会话 / 429）：换一个号即可，不冷却账号。
 QUEUE_LIMIT_MARKERS = (

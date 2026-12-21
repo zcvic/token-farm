@@ -224,9 +224,9 @@ def main() -> int:
         assert obj['output_text'] == '你好，世界', obj
         assert obj['usage'] == {
             'input_tokens': 7,
-            'input_tokens_details': {'cached_tokens': 0},
+            'input_tokens_details': {},
             'output_tokens': 5,
-            'output_tokens_details': {'reasoning_tokens': 0},
+            'output_tokens_details': {},
             'total_tokens': 12,
         }, obj
         print('[非流式] ✓ object/status/文本/用量 全部正确')

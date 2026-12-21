@@ -281,6 +281,13 @@ def classify(status: int, payload: object,
     """
     code = _code_of(payload)
     message = _message_of(payload) or fallback
+    try:
+        text = json.dumps(payload, ensure_ascii=False).lower()
+    except (TypeError, ValueError):
+        text = str(payload).lower()
+    if code in C.SESSION_DEAD_CODES:
+        return PlatformError(message, status=401, code='login_expired',
+                             payload=payload)
     if code in C.AUTH_CODES or status == 401:
         return PlatformError(message, status=401, code='auth_expired',
                              payload=payload)
@@ -292,6 +299,15 @@ def classify(status: int, payload: object,
                    if code == 200109 else C.RISK_CONTROL_COOLDOWN)
         return PlatformError(message, status=429, code='rate_limited',
                              retry_after=seconds, payload=payload)
+    error_envelope = status < 400 and _choices_of(payload) is None
+    if (status in (401, 403) or error_envelope) and any(
+            marker.lower() in text for marker in C.IDENTITY_MARKERS):
+        return PlatformError(message, status=401, code='login_expired',
+                             payload=payload)
+    # 额度/积分耗尽的业务码：与 402 同归积分不足（等次日恢复，不硬禁用）。
+    if status == 402 or code in C.CREDIT_CODES:
+        return PlatformError(message, status=402, code='insufficient_credits',
+                             payload=payload)
     # 模型级限流：必须在「普通 429」之前判定，否则只会拿到几十秒冷却。
     # `is_risk_control` 不认它（风控是账号封禁语义），两条分支互不影响。
     if status == 429 and _rate_limit_kind(payload):
@@ -300,9 +316,6 @@ def classify(status: int, payload: object,
                              payload=payload)
     if status == 429:
         return PlatformError(message, status=429, code='rate_limited',
-                             payload=payload)
-    if status == 402:
-        return PlatformError(message, status=402, code='insufficient_credits',
                              payload=payload)
     if status == 403:
         return PlatformError(message, status=403, code='forbidden',
@@ -842,6 +855,25 @@ def _payload_snippet(payload: object, limit: int = 200) -> str:
     return ' '.join(text.split())[:limit]
 
 
+def _apply_sampling_constraints(payload: dict, model: str) -> None:
+    """按模型名改写已知采样参数约束（Kimi-K3 只认 `top_p=0.95`、惩罚项 0）。
+
+    仅当请求体**显式包含**该键且数值不等于期望值时才改写；未提供不新增，
+    bool / 非数值不处理，其他模型不动。
+    """
+    lowered = str(model or '').strip().lower()
+    if not any(token in lowered for token in C.KIMI_K3_MODEL_MARKERS):
+        return
+    for key, want in C.KIMI_K3_SAMPLING_CONSTRAINTS.items():
+        if key not in payload:
+            continue
+        value = payload[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        if float(value) != float(want):
+            payload[key] = want
+
+
 def chat_body(body: dict) -> dict:
     """整理发往上游的请求体。
 
@@ -849,6 +881,7 @@ def chat_body(body: dict) -> dict:
       可预期语义；要控制思考请用 `raccoon_thinking`；
     · `max_tokens` 缺省时补 16k：留太小会得到「只有思考没有正文」；
       客户端只发 OpenAI 新字段 `max_completion_tokens` 时沿用它的预算；
+    · Kimi-K3 采样参数约束：显式给出时改写 `top_p=0.95` / 惩罚项 0；
     · `verbose: true` 是官方客户端会带的字段，上游用它回 usage；
     · `tools` / `functions` 的 pattern 先过共用出站清洗：上游会因一条 NUL /
       RE2 编不过的 pattern 把整个 tools 数组拒掉（见 platforms/toolschema.py）。
@@ -857,6 +890,7 @@ def chat_body(body: dict) -> dict:
     payload.pop('reasoning_effort', None)
     if not str(payload.get('model') or '').strip():
         payload['model'] = C.DEFAULT_MODEL
+    _apply_sampling_constraints(payload, str(payload.get('model') or ''))
     if not payload.get('max_tokens'):
         payload['max_tokens'] = payload.get('max_completion_tokens') \
             or C.DEFAULT_MAX_TOKENS

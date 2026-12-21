@@ -369,3 +369,17 @@
 #   · 同提交的 CodeBuddy `11101 unsupported content type` 首遇 fail-fast、
 #     executor 对出站 `InvalidRequest` 直接透传 400：本仓没有 CodeBuddy 平台
 #     适配层，executor 的「400 已是终态」语义已覆盖，不移植。
+
+# 2026-12-21 同步（raccoon/coding2api ba0451d5d5 #326）
+#   · 已取 `top_p` 本地校验补严：非 None 时必须是 (0,1] 数值，bool（Python 里
+#     是 int 子类）与字符串等非数值也在本地 400 `invalid_request` 拦下；上游对
+#     top_p=0 回 `InferHub.001001028 top_p cannot be zero`，非法类型回
+#     001001005。落点 adapter.py 的请求体校验分支，回归
+#     test_platform_codearts_adapter.py。
+#   · 已取 `BAD_REQUEST_MARKERS` 扩展：补 `inferhub.001001017` / `length over
+#     limit`，与已有 001001005 / 001001014 / 001001028 同归请求级 400，不冷却
+#     账号。落点 constants.py / client.classify。
+#   · 参考实现同提交的 CloudWAF 拦截（`InferHub.MaaS.003002002.502
+#     请求被 CloudWAF 访问被拦截`，HTTP 403/502 或流内信封 → 上游瞬时类、不罚号
+#     只换号）本仓 constants 的 WAF_BLOCK_CODE / WAF_BLOCK_MARKERS /
+#     is_waf_block 与 adapter 分支早已覆盖，无需改。

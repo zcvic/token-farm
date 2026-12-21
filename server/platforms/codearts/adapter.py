@@ -1024,11 +1024,21 @@ class CodeArtsAdapter(PlatformAdapter):
                     raise PlatformError(
                         f'max_tokens {int(value)} 超过模型 {model} 的输出上限 '
                         f'{limit}', status=400, code='invalid_request')
-        top_p = _num(body.get('top_p'))
-        if top_p is not None and not (0 < top_p <= 1):
-            raise PlatformError(
-                f'top_p 必须大于 0 且不超过 1（当前 {top_p}）', status=400,
-                code='invalid_request')
+        top_p = body.get('top_p')
+        if top_p is not None:
+            # bool 是 int 子类，必须显式排除；字符串等非数值也不透传给上游
+            # （上游对 top_p=0 / 非法类型回 001001028 / 001001005）。
+            if (isinstance(top_p, bool)
+                    or not isinstance(top_p, (int, float))
+                    or not (0 < top_p <= 1)):
+                if isinstance(top_p, bool) or not isinstance(
+                        top_p, (int, float)):
+                    raise PlatformError(
+                        'top_p 必须是 0 到 1 之间的数值', status=400,
+                        code='invalid_request')
+                raise PlatformError(
+                    f'top_p 必须大于 0 且不超过 1（当前 {top_p}）', status=400,
+                    code='invalid_request')
 
     async def _chat_accounts(self, model: str, body: dict) -> PlatformChat:
         wrapper_model = f'{self.model_prefix}{model}'

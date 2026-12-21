@@ -356,6 +356,66 @@ class RaccoonProtocolTest(unittest.TestCase):
                                   'messages': []})
         self.assertEqual(newer['max_tokens'], 1024)
 
+    def test_kimi_k3_sampling_constraints_rewrite_explicit_values(self) -> None:
+        for model in ('sn-kimi-k3-1-pro', 'Kimi_K3', 'kimi-K3-preview'):
+            body = client.chat_body({
+                'model': model, 'messages': [],
+                'top_p': 0.7, 'presence_penalty': 0.5,
+                'frequency_penalty': -1, 'temperature': 0.2,
+            })
+            self.assertEqual(body['top_p'], 0.95)
+            self.assertEqual(body['presence_penalty'], 0)
+            self.assertEqual(body['frequency_penalty'], 0)
+            self.assertEqual(body['temperature'], 0.2)
+
+    def test_kimi_k3_sampling_constraints_only_touch_explicit_numeric(self) -> None:
+        untouched = client.chat_body({'model': 'sn-kimi-k3-1-pro',
+                                      'messages': []})
+        for key in ('top_p', 'presence_penalty', 'frequency_penalty'):
+            self.assertNotIn(key, untouched)
+        # 已是目标值 / bool / 非数值：原样保留。
+        body = client.chat_body({
+            'model': 'sn-kimi-k3-1-pro', 'messages': [],
+            'top_p': 0.95, 'presence_penalty': True,
+            'frequency_penalty': '0.3',
+        })
+        self.assertEqual(body['top_p'], 0.95)
+        self.assertIs(body['presence_penalty'], True)
+        self.assertEqual(body['frequency_penalty'], '0.3')
+        # 其他模型不动。
+        other = client.chat_body({'model': 'sn-glm-5-3', 'messages': [],
+                                  'top_p': 0.7})
+        self.assertEqual(other['top_p'], 0.7)
+
+    def test_classify_session_dead_code_and_markers_are_login_expired(self) -> None:
+        for payload in (
+                {'code': 200009, 'message': 'session invalid'},
+                {'error': {'code': 200009, 'message': '请重新登录'}},
+                {'code': 'soft_rate', 'message': '登录态已失效，请重新登录'},
+                {'error': {'code': 'invalid_token',
+                           'message': '凭证已失效'}}):
+            with self.subTest(payload=payload):
+                error = client.classify(200, payload)
+                assert error is not None
+                self.assertEqual(error.status, 401)
+                self.assertEqual(error.code, 'login_expired')
+        # 只在 401/403 才据身份文案判失效；429 带同样文案仍走限流。
+        rate = client.classify(429, {'message': 'unauthorized too many'})
+        assert rate is not None
+        self.assertEqual(rate.status, 429)
+        self.assertNotEqual(rate.code, 'login_expired')
+
+    def test_classify_credit_code_1000007_is_insufficient_credits(self) -> None:
+        error = client.classify(
+            200, {'error': {'code': 1000007, 'message': '积分不足'}})
+        assert error is not None
+        self.assertEqual(error.status, 402)
+        self.assertEqual(error.code, 'insufficient_credits')
+        # 只在 JSON 业务码里认 1000007，不搜正文裸数字。
+        self.assertIsNone(client.classify(200, {
+            'choices': [{'message': {'content': '余额 1000007'}}],
+        }))
+
     def test_classify_risk_control_is_429_with_long_cooldown(self) -> None:
         error = client.classify(200, {'code': 200108,
                                       'message': 'abnormal traffic'})

@@ -190,6 +190,25 @@ MODEL_RATE_LIMIT_HINTS = ('user_model_rate_limited',)
 
 AUTH_CODES = {200003}
 LOGIN_EXPIRED_CODES = {200035, 200822}
+# 登录态/凭证失效的业务码：`200009` 需重新登录（只认 JSON 业务码，不搜裸数字，
+# 避免用户回显里出现这六个数字就把普通限流判成凭证失效）。
+SESSION_DEAD_CODES = {200009}
+# 身份校验失败文案（仅在 401/403 时与状态码共同判定；2026-12 补充中文登录态文案）。
+IDENTITY_MARKERS = (
+    'identity could not be verified', 'invalid token',
+    'unauthorized', 'token authentication failed',
+    '登录态已失效', '凭证已失效', '请重新登录',
+)
+# 额度/积分耗尽的业务码：`1000007` 归 402 积分不足（等次日积分恢复，不硬禁用）。
+CREDIT_CODES = {1000007}
+# Kimi-K3 采样约束：仅当请求体显式带该键且数值不等于期望值时才改写；
+# 未提供不新增，bool / 非数值不处理。
+KIMI_K3_MODEL_MARKERS = ('kimi-k3', 'kimi_k3')
+KIMI_K3_SAMPLING_CONSTRAINTS = {
+    'top_p': 0.95,
+    'presence_penalty': 0,
+    'frequency_penalty': 0,
+}
 
 # ── 模型目录（离线兜底）────────────────────────────────────
 # 逐条抄自 **2026-12-14 安装版 1.3.2 的真机目录**（11 条，全部位于

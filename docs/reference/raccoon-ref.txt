@@ -948,4 +948,85 @@
 #     `28a80799c8` / `2f89818d4e` / `1fc7f4ca5c`：`src/stream.ts` 的 generator /
 #     microbench 优化、发版 chore、文档、pi 侧账号 hold 管线，本仓没有对应实现。
 
+# 2026-12-21 同步（raccoon/coding2api 440791d5ed..ba0451d5d5）
+#   · 已取 `ba0451d5d5`（#326）的协议事实：
+#     · CodeArts：`top_p` 本地校验补严（非 None 时必须是 (0,1] 数值，bool /
+#       字符串等非数值也本地 400 `invalid_request`）；`BAD_REQUEST_MARKERS` 补
+#       `inferhub.001001017` / `length over limit`。CloudWAF 拦截本仓已有
+#       `is_waf_block` / `WAF_BLOCK_CODE`，无需改。完整事实与回归见
+#       codearts-ref.txt。
+#     · Anthropic 兼容：请求体顶层 `effort` 兜底——优先级
+#       `output_config.effort` > 顶层 `effort` > `thinking.budget_tokens`；顶层
+#       `effort` 空串 / 纯空白忽略，非字符串显式 400（`effort must be a string`），
+#       去空白 + 小写后仍按既有 `_EFFORT_MAP` 映射。落点
+#       server/routers/anthropic.py 的 `_top_level_effort` / `_reasoning_effort`，
+#       回归 server/tests/test_issue39_estimate_effort.py。
+#       同提交的 `tool_result.is_error` 回灌标记（`[tool error] ` / 空结果
+#       `[tool error] (empty)`，图片开头补独立 text 块）与 `content_filter` /
+#       `refusal` finish_reason → stop_reason `refusal`：本仓 anthropic.py 早已
+#       有等价实现，无需改。
+#     · Responses 兼容：usage 可选明细未上报时省略对应 key（不拿 0 伪装
+#       「未命中 / 没思考」）：`cached_tokens` 只在 `prompt_tokens_details.
+#       cached_tokens` 或 `prompt_cache_hit_tokens` 上报时写；`cache_creation_tokens`
+#       取 `prompt_tokens_details.cache_creation_tokens` /
+#       `cache_creation_input_tokens` / `cache_creation_tokens` /
+#       `prompt_cache_write_tokens`，只有真值（>0）才写；`reasoning_tokens` 只在
+#       `completion_tokens_details.reasoning_tokens` 上报时写；显式上报 0 仍保留；
+#       bool / 非数值按缺失处理（`_detail_int`）。流式与非流式共用口径，落点
+#       server/routers/responses.py::_usage_object，回归 test_responses_api.py，
+#       dev/verify_responses_e2e.py 预期同步改为 `{}` 明细。
+#       同提交的 `response.in_progress`、message item `phase`（有工具调用时
+#       `commentary`，否则 `final_answer`）、输出项 ID 唯一化：本仓 Responses
+#       层已有（89e7d92e72 等已覆盖），无需改。
+#     · Codex 原生模型目录 `GET /codex/models`（同提交 `src/api/codex_models.py` +
+#       main.py 路由）：Codex 桌面端 `model_catalog_url` 期望 Codex 自己的
+#       ModelsResponse `{"models":[ModelInfo...]}`，不是 `/v1/models` 的
+#       `{"object":"list","data":[...]}`。字段按 codex-rs protocol/src/
+#       openai_models.rs（rust-v0.140.0~v0.162.1 + main）：各版必填字段全写，旧版
+#       (<0.150) 必填的 base_instructions / supports_reasoning_summaries /
+#       supports_parallel_tool_calls 一并带上；0.138.0 起未知 effort 可作自定义
+#       档位，更早客户端整份目录会被拒，故按 `client_version` 过滤到通用集合
+#       {none,minimal,low,medium,high,xhigh}；不编造——context_window 只在条目有
+#       context_length 时写、图片输入只看 supports_images、不声明服务端工具；
+#       复用同一份 /v1/models 裁剪链路（隐藏 / 白名单 / 平台合并）。
+#       本仓 Go 侧由 misakano `ef88b1c9e7` 落地，Python 侧落点
+#       server/routers/codex_models.py（codex_catalog）+ gateway.py
+#       `GET /codex/models?client_version=…`（与 `/v1/models` 共用 `_models_payload`），
+#       回归 server/tests/test_codex_models.py / upstream/internal/server/
+#       codexmodels_test.go。
+#     · CodeBuddy 11153「must end with a user message」抢救与模型目录失败沿用
+#       上次成功快照、codebuddy events 的 cached_tokens 别名兜底：本仓 Go 侧已由
+#       misakano `963af342bb` 完整落地（见 workbuddy-panel-ref.txt）；本仓没有
+#       Python CodeBuddy provider，`src/provider/codebuddy/**` 不再单独移植。
+#     · 其余同提交改动（`src/compat/openai/errors.py` 的
+#       `UpstreamStreamError.retry_at`）无落点：本仓 /v1/messages 出口走 OpenAI
+#       chat 管线，没有该错误类（重试提示语义由平台适配层 / 网关各自处理）。
+#   · 已取 raccoon provider 变更：
+#     · 业务码 `200009` → `DEAD`（`SESSION_DEAD_CODES`，只认 `"code": N` 键值
+#       形态，不搜裸数字）；身份校验失败文案补中文 `登录态已失效` /
+#       `凭证已失效` / `请重新登录`（`IDENTITY_MARKERS`）。落点
+#       server/platforms/raccoon/{constants,client}.py 的 classify。
+#     · 业务码 `1000007` → `CREDIT`（`CREDIT_CODES`，同样只认键值形态），
+#       在风控 / 限流 / 文案型积分不足之前判定；HTTP 402 与流内信封同口径。
+#     · Kimi-K3 采样参数约束：模型名（小写）含 `kimi-k3` / `kimi_k3` 时，仅当
+#       请求体**显式包含** `top_p` / `presence_penalty` / `frequency_penalty`
+#       且是非 bool 数值、且不等于期望值（0.95 / 0 / 0）时改写为期望值；未提供
+#       不新增，bool / 非数值不处理。落点 constants 的 `KIMI_K3_MODEL_MARKERS` /
+#       `KIMI_K3_SAMPLING_CONSTRAINTS` 与 client.py 的 `_apply_sampling_constraints`
+#       （chat_body 出站前调用）。回归 test_platform_raccoon_adapter.py。
+#   · 已取 Qoder provider 协议事实记档（不移植）：HTTP 429 且 body 为「目录禁用
+#     模型 + 积分耗尽」——`error.code` / `error.type == "insufficient_quota"`，或
+#     文案同时含 `credits are used up` 与 `disabled`——参考实现补 30 分钟冷却
+#     （无 Retry-After 时 `retry_at = now + 1800` 并带 `retry_after_seconds`；
+#     流内 200 信封同判设 `retry_after_seconds=1800`），普通 429 仍模型级软冷却。
+#     本仓 Qoder 走 _vendor/qoder_proxy.py（上游 qoder2api-hub），不因此改 vendor
+#     （见 qoder-ref.txt 附录）；若将来给 Qoder 加独立冷却层再按此口径取。
+#   · 其余本批 9 条均 0 取（`85f0e311f5` 渠道作用域运行时配置 / `cfc0fcfaea` +
+#     `eaa66e669a` COD-297 TaskReport manual 计数与 web 文案 / `5bca38c6e7`
+#     COD-298 web 测试 / `2e4b9b0a61` COD-295 白名单文案 / `e9fa3613f7` COD-296
+#     有序多选绑定串与上限 / `4addd43ff4` 日志页 React 滚动 / `06937d025e`
+#     凭证昵称编辑对话框 / `47e2de12d7` 运维告警周期去重与失败账本）：都是参考仓
+#     的 web 前端 / 管理台 / 账号池调度特性，本仓没有对应的 React 前端、渠道级
+#     运行时配置页、TaskReport 结构或告警账本，不适用。
+
 

@@ -1265,29 +1265,58 @@ def _images_as_user_messages(images: list[dict]) -> list[dict]:
 
 # ── 响应：Chat Completions → Responses ───────────────────────
 
+def _detail_int(value: object) -> int | None:
+    """取可选 usage 明细计数；缺失 / null / 非数值 / bool 一律 None（不伪装成 0）。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return int(value)
+
+
 def _usage_object(usage: dict) -> dict:
     """usage 字段按 Responses 口径映射。
 
     `input_tokens` 在 OpenAI 语义里**已包含**命中缓存的 token，缓存数单独放在
     `input_tokens_details.cached_tokens`——客户端会把它从 input 里减掉再显示，
     所以不能在这里先减。
+
+    `cached_tokens` / `cache_creation_tokens` / `reasoning_tokens` 是可选明细：
+    上游没上报时**省略对应 key**，不拿 0 占位（0 会被客户端当成「未命中」或
+    「没思考」，而真实情况是未知）；上游明确报了 0 则保留 0。
     """
     prompt = _as_int(usage.get('prompt_tokens'))
     completion = _as_int(usage.get('completion_tokens'))
     details = usage.get('prompt_tokens_details')
+    details_dict = details if isinstance(details, dict) else {}
+    input_details: dict[str, int] = {}
     # Trae 等上游只给 `prompt_cache_hit_tokens`（组合成员也一样），标准位是空的；
-    # 不兜这一下，日志里记到了命中、Responses 客户端却恒看到 0。
+    # 不兜这一下，日志里记到了命中、Responses 客户端却看不到。
     cached: object = usage.get('prompt_cache_hit_tokens')
     if not isinstance(cached, (int, float)) or isinstance(cached, bool):
-        cached = details.get('cached_tokens') if isinstance(details, dict) else 0
-    cached = _as_int(cached)
+        cached = details_dict.get('cached_tokens')
+    cached_value = _detail_int(cached)
+    if cached_value is not None:
+        input_details['cached_tokens'] = cached_value
+    creation: object = details_dict.get('cache_creation_tokens')
+    if _detail_int(creation) is None:
+        creation = usage.get('cache_creation_input_tokens')
+    if _detail_int(creation) is None:
+        creation = usage.get('cache_creation_tokens')
+    if _detail_int(creation) is None:
+        creation = usage.get('prompt_cache_write_tokens')
+    creation_value = _detail_int(creation)
+    if creation_value:
+        input_details['cache_creation_tokens'] = creation_value
+    output_details: dict[str, int] = {}
     out_details = usage.get('completion_tokens_details')
-    reasoning = _as_int(out_details.get('reasoning_tokens')) if isinstance(out_details, dict) else 0
+    reasoning = (_detail_int(out_details.get('reasoning_tokens'))
+                 if isinstance(out_details, dict) else None)
+    if reasoning is not None:
+        output_details['reasoning_tokens'] = reasoning
     return {
         'input_tokens': prompt,
-        'input_tokens_details': {'cached_tokens': cached},
+        'input_tokens_details': input_details,
         'output_tokens': completion,
-        'output_tokens_details': {'reasoning_tokens': reasoning},
+        'output_tokens_details': output_details,
         'total_tokens': prompt + completion,
     }
 

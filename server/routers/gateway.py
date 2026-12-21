@@ -18,6 +18,7 @@ from ..platforms import settings as platform_settings
 from ..services import (metrics, modelcatalog, modelmap, modelpolicy, requestctx,
                         upstreamtimeout, wbforward)
 from ..config import _env_int
+from ..routers.codex_models import codex_catalog
 from ..routers.security import get_config as get_security_config
 
 logger = logging.getLogger('workbuddy.gateway')
@@ -1013,17 +1014,14 @@ def key_usage(request: Request):
 # 列表按密钥的版本归属过滤：国际版密钥只看到 `global:` 条目、国内版密钥只看到
 # 其余条目（限定了版本的密钥看不到另一版本，免得挑出一个注定 403 的模型）。
 # 未限定版本的密钥（存量）照旧看到全部——它们本来就两版都能调。
-@router.get('/v1/models')
-async def list_models(request: Request):
-    key, ip, err = _authorize(request, None, is_model_list=True)
-    if err:
-        return err
+async def _models_payload(request: Request, key: dict, ip: str):
+    """取并裁剪 `/v1/models` 载荷（供 `/v1/models` 与 `/codex/models` 共用）。"""
     # 模型列表也按密钥的上游取：不同上游的模型清单未必一致（版本 / 部署差异），
     # 拿默认上游的清单给一把绑定了别的上游的密钥，会给出它其实调不了的模型。
     upstream, upstream_err = _upstream_for(
         key, ip=ip, model='', mapped='', ua=request.headers.get('user-agent'))
     if upstream_err:
-        return upstream_err
+        return None, 0, upstream_err
     started = time.time()
     try:
         async with config.http_client(30, connect=3) as client:
@@ -1049,14 +1047,43 @@ async def list_models(request: Request):
         # 同名兄弟的优惠模型补标签（issue #286）：必须放在隐藏名单之后 —— 先补
         # 后裁会按「被隐藏的兄弟」给唯一剩下的那条也加上后缀。
         payload = _disambiguate_promo_names(payload)
-        # Anthropic 客户端（Claude Code 等）也会调这个路径，但期望的结构不同
-        if request.headers.get('anthropic-version'):
-            payload = _as_anthropic_models(payload)
-        return JSONResponse(payload, status_code=resp.status_code)
+        return payload, resp.status_code, None
     except Exception as exc:  # noqa: BLE001
         latency = int((time.time() - started) * 1000)
         _record(key, ip, '', '', 502, 0, 0, latency, request.headers.get('user-agent'), str(exc), False)
-        return _oai_error(f'上游不可用: {exc}' + _upstream_hint(upstream), 502, 'api_error', 'upstream_unavailable')
+        return None, 0, _oai_error(f'上游不可用: {exc}' + _upstream_hint(upstream), 502, 'api_error', 'upstream_unavailable')
+
+
+@router.get('/v1/models')
+async def list_models(request: Request):
+    key, ip, err = _authorize(request, None, is_model_list=True)
+    if err:
+        return err
+    payload, status, err = await _models_payload(request, key, ip)
+    if err:
+        return err
+    # Anthropic 客户端（Claude Code 等）也会调这个路径，但期望的结构不同
+    if request.headers.get('anthropic-version'):
+        payload = _as_anthropic_models(payload)
+    return JSONResponse(payload, status_code=status)
+
+
+# Codex 原生模型目录（issue #406 / coding2api `GET /codex/models`）：
+# 鉴权、白名单、隐藏名单、平台合并在 `/v1/models` 同一套链路做完，只把结果
+# 投影成 Codex 的 ModelsResponse（`{"models": [ModelInfo...]}`）。
+@router.get('/codex/models')
+async def list_codex_models(request: Request, client_version: str = ''):
+    key, ip, err = _authorize(request, None, is_model_list=True)
+    if err:
+        return err
+    payload, status, err = await _models_payload(request, key, ip)
+    if err:
+        return err
+    if status != 200:
+        return JSONResponse(payload, status_code=status)
+    entries = payload.get('data') if isinstance(payload, dict) else None
+    return {'models': codex_catalog(entries if isinstance(entries, list) else [],
+                                    client_version)}
 
 
 def _as_anthropic_models(payload: object) -> object:
