@@ -4,7 +4,9 @@
 
   · 网页 / 桌面客户端共用同一套后端：`https://xiaohuanxiong.com`；
   · 鉴权是 JWT：`access_token` 约 3 小时、`refresh_token` 约 30 天，
-    刷新接口**同时轮换**两者，且 refresh 是**单次使用**的；
+    刷新接口**同时轮换**两者，且 refresh 是**单次使用**的；1.3.6 起
+    `refresh` 请求带 `Authorization: Bearer <当前 access>`，且 IAM access
+    （JWT `iss` 以 `/iam` 结尾）**不可刷新**、只能到期后重新登录；
   · LLM 网关 `GET /api/web/llm/v2/model_catalog` 与
     `POST /api/web/llm/v2/chat/completions`，OpenAI Chat Completions 形状；
   · 积分接口 `GET /api/web/points/v1/balance`，账单 `GET .../bills`
@@ -32,6 +34,8 @@ ORIGIN = 'https://xiaohuanxiong.com'
 LLM_V2 = f'{ORIGIN}/api/web/llm/v2'
 LLM_V1 = f'{ORIGIN}/api/web/llm/v1'
 AUTH_BASE = f'{ORIGIN}/api/web/auth/v1'
+IAM_AUTH_BASE = f'{ORIGIN}/api/iam/v1/auth'
+IAM_ISSUER = f'{ORIGIN}/iam'
 POINTS_BASE = f'{ORIGIN}/api/web/points/v1'
 POINTS_V2_BASE = f'{ORIGIN}/api/web/points/v2'
 OFFICE_BASE = f'{ORIGIN}/api/web/office/v3'
@@ -46,6 +50,19 @@ BILLS_PATH = '/bills'
 SETTING_INFO_PATH = '/setting_info'
 #: 网页会话状态（只读）：会话是否还被上游信任，只有这里能读到。
 USER_INFO_PATH = '/user_info'
+#: IAM 会话确认（1.3.6）：`/api/web/auth/v1/iam/confirm`；渲染器在 200901 时
+#: 调它（body 为攻击归因 JSON），主进程账户请求发 `{}`。IAM access 不可刷新。
+IAM_CONFIRM_PATH = '/iam/confirm'
+#: IAM 登出 / 授权码不在 `/api/web/auth/v1` 下，而是 `/api/iam/v1/auth/*`。
+IAM_LOGOUT_PATH = '/logout'
+IAM_AUTHORIZATION_CODE_PATH = '/authorization_code'
+#: 会话已消耗积分（1.3.6 `hostedModels.sessionPoints`）：
+#: `GET /api/web/desktop/v1/sessions/{encodeURIComponent(id)}/points-consumed`
+#: （`runtime_environment=cloud` 时追加同名查询参数）。
+SESSION_POINTS_PATH = '/sessions'
+#: 运行时心跳（1.3.6 `runtimeHeartbeat.js`）：
+#: `GET /api/web/desktop/v1/runtime/hb`，期望 HTTP 204，best-effort。
+RUNTIME_HEARTBEAT_PATH = '/runtime/hb'
 #: 桌面端登录时领取每日积分（1.2.x 客户端的真实入口）。
 GRANT_PATH = '/login/points/grant'
 #: 1.3.0 的显式领取：先 prepare 拿 `claim_token`，再带验证码 claim。
@@ -57,11 +74,12 @@ DAILY_CLAIM_PATH = '/daily-claim'
 DAILY_CLAIM_CAPTCHA_SCENE = '1pkmy0x3'
 DAILY_CLAIM_CAPTCHA_PREFIX = 'hk1r5l'
 #: `daily-claim` 的业务错误码（客户端 `account.dailyClaim.errors` 同一套）。
-#: 1.3.2 / 1.3.3 的 asar 只有 1000201~1000207 七个码，其中 `1000206 claim_failed` 是
-#: 「验证码过了、但业务侧领取失败」，**不是**验证码问题，不能提示用户重试
-#: 验证码。1000208 不在客户端错误表里，但历史上见过并发领取回 busy；保留映射
-#: 成 503，最坏情况也只是被当成可重试，不会误判成参数错误。
-#: 值是我们内部用的稳定错误码，`already_claimed` 由适配器当成「今天已领」。
+#: 1.3.6 的 asar 仍然只有 1000201~1000207 七个码（无 1000208），其中
+#: `1000206 claim_failed` 是「验证码过了、但业务侧领取失败」，**不是**验证码
+#: 问题，不能提示用户重试验证码。1000208 不在客户端错误表里，但历史上见过
+#: 并发领取回 busy；保留映射成 503，最坏情况也只是被当成可重试，不会误判成
+#: 参数错误。值是我们内部用的稳定错误码，`already_claimed` 由适配器当成
+#: 「今天已领」。
 DAILY_CLAIM_CODES: dict[int, str] = {
     1000201: 'captcha_invalid',
     1000202: 'captcha_unavailable',
@@ -80,15 +98,19 @@ USER_AGENT = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
               'Chrome/131.0.0.0 Safari/537.36')
 
 # 桌面端「渲染器」接口（每日积分触发 / 显式领取等）会校验客户端头。安装版
-# 1.3.3 的领取接口按 UA 归一出 `desktop-windows`，版本号声明 `v1.3.3`；
-# `X-Client-Device-ID` 优先用客户端自己的 `clientDeviceId`
-# （见 desktop.read_device_id）。版本号只是声明，上游不按它做严格校验。
-# 1.3.3 另外在主进程 `clientRequestHeaders` 里给 API 请求附诊断头
-# X-Client-Name=package.json clientName（`raccoon-work`）/ X-Client-Platform /
-# X-Client-Version / X-Client-Page，但渲染器 fetchWithAuth 的领取头没有这些
+# 1.3.6（2026-12-18 构建）的 `runtimeAdapter.getClientInfo()` 按 UA 归一出
+# `desktop-windows`，版本号声明 `v1.3.6`；`X-Client-Device-ID` 优先用客户端
+# 自己的 `clientDeviceId`（见 desktop.read_device_id）。版本号只是声明，上游
+# 不按它做严格校验。1.3.6 另外在主进程 `clientRequestHeaders` / 诊断接口里
+# 给 API 请求附 `X-Client-Name=package.json clientName（raccoon-work）` /
+# `X-Client-Platform` / `X-Client-Version`（原始 `1.3.6`，无 `v`）/
+# `X-Client-Page`，但渲染器 `fetchWithAuth` 的 `createHeaders` 没有这一族
 # （见 docs/reference/raccoon-ref.txt）。
 CLIENT_PLATFORM = 'desktop-windows'
-CLIENT_VERSION = 'v1.3.3'
+CLIENT_VERSION = 'v1.3.6'
+# 主进程诊断头 / `runtime/hb` 用的原始版本串与产品名（不含 `v` 前缀）。
+CLIENT_VERSION_RAW = '1.3.6'
+CLIENT_DIAGNOSTIC_NAME = 'raccoon-work'
 # 日志 / host_client_info 里的完整平台标识，仅作记录。
 CLIENT_HOST_PLATFORM = 'desktop-windows-x64'
 RACCOON_LANGUAGE = 'zh'
@@ -102,8 +124,9 @@ RACCOON_LANGUAGE = 'zh'
 #   · x-client-version    = 归一化版本（`v` 前缀，正则校验 major.minor.patch）
 #   · x-client-os-version = os.release() / platform.version()
 #   · x-client-channel    = 固定 `official`
-# 关键差异：对话头**不带** x-client-device-id（host_client_info 里根本没有
-# device_id 字段），也不带 X-Raccoon-Language（那是网页/渲染器头）。把签到接口
+# 关键差异：对话头**不带** x-client-device-id（`x-client-device-id` 字段虽
+# 存在，但 `host_client_info` 的 device_id 取值为空、被过滤不落头），也不带
+# X-Raccoon-Language（那是网页/渲染器头）。把签到接口
 # 的 X-Client-* 连同 `rc-<hex>` 设备号套到对话上，正是 200109「非官方客户端」
 # 的指纹差。详见 docs/reference/raccoon-ref.txt。
 CLIENT_NAME = '@raccoon/office-desktop'
@@ -136,7 +159,7 @@ TOKEN_SKEW_SECONDS = 5 * 60
 REFRESH_FAIL_COOLDOWN = 60
 
 # ── 超时（秒）──────────────────────────────────────────────
-# 官方 1.3.3 的 `hostedModels.js` 模型目录请求超时 10 秒（客户端常量 10_000ms），
+# 官方 1.3.6 的 `hostedModels.js` 模型目录请求超时 10 秒（客户端常量 10_000ms），
 # 且**仅目录读取**在超时后等 `TIMEOUT_RETRY_DELAY_MS=500` 重试一次。
 CATALOG_TIMEOUT = 10.0
 CATALOG_RETRY_DELAY = 0.5
@@ -148,6 +171,11 @@ BILLS_TIMEOUT = 20.0
 # 显式领取的请求超时：客户端 `claimDailyPoints` 写死 `timeout:15e3`。领取
 # `claim_token` 寿命很短，等太久没有意义，也只会让签到串行锁多占一会儿。
 DAILY_CLAIM_TIMEOUT = 15.0
+# 1.3.6 IAM confirm 渲染器写死 10s；运行时心跳写死 5s（best-effort）。
+IAM_CONFIRM_TIMEOUT = 10.0
+RUNTIME_HEARTBEAT_TIMEOUT = 5.0
+# `runtime/heartbeat` 的 `X-Raccoon-Runtime-Id` 时间窗（毫秒）。
+RUNTIME_ID_WINDOW_MS = 300_000
 
 # ── 对话默认值 ─────────────────────────────────────────────
 # 参考实现实测：给上游预留过大的输出预算更容易触发风控，默认 16k 是折中；
@@ -155,9 +183,9 @@ DAILY_CLAIM_TIMEOUT = 15.0
 DEFAULT_MAX_TOKENS = 16_384
 DEFAULT_CONTEXT_WINDOW = 128_000
 # 上游没有目录时（新部署、目录接口失败）的兜底模型。
-# 安装版 1.3.2 / 1.3.3 的 `config.yaml` 写 `sn-deepseek-v4-1-flash-1017`，但兜底仍
-# 用限免的 flash-lite：改默认模型会改变「请求不带模型名」的计费与效果，属
-# 运行策略，未拍板前不跟客户端配置。
+# 安装版 1.3.2 / 1.3.3 / 1.3.6 的 `config.yaml` 写
+# `sn-deepseek-v4-1-flash-1017`，但兜底仍用限免的 flash-lite：改默认模型会改变
+# 「请求不带模型名」的计费与效果，属运行策略，未拍板前不跟客户端配置。
 DEFAULT_MODEL = 'sn-sensenova-6-8-flash-lite'
 
 # 账号级风控：HTTP 429 + `"type":"rate_limit_error"`，但**不是模型限流**。
@@ -191,8 +219,14 @@ MODEL_RATE_LIMIT_HINTS = ('user_model_rate_limited',)
 AUTH_CODES = {200003}
 LOGIN_EXPIRED_CODES = {200035, 200822}
 # 登录态/凭证失效的业务码：`200009` 需重新登录（只认 JSON 业务码，不搜裸数字，
-# 避免用户回显里出现这六个数字就把普通限流判成凭证失效）。
+# 避免用户回显里出现这六个数字就把普通限流判成凭证失效）。1.3.6 主进程
+# `accountRequests.js` 把 `200003` / `200009` 同归 unauthorized。
 SESSION_DEAD_CODES = {200009}
+# 1.3.6 IAM 业务码：`200901`（需要 IAM confirm，主进程 `user_info` 会自动
+# confirm 后重试一次；渲染器走 `fetchWithAuth` 的 200901 分支）~ `200905`
+# 都是 IAM 侧的业务/服务错误，**不是**登录失效，不能把账号标成 401。
+IAM_CONFIRM_REQUIRED_CODE = 200901
+IAM_BUSINESS_CODES = {200901, 200902, 200903, 200904, 200905}
 # 身份校验失败文案（仅在 401/403 时与状态码共同判定；2026-12 补充中文登录态文案）。
 IDENTITY_MARKERS = (
     'identity could not be verified', 'invalid token',
@@ -212,9 +246,10 @@ KIMI_K3_SAMPLING_CONSTRAINTS = {
 
 # ── 模型目录（离线兜底）────────────────────────────────────
 # 逐条抄自 **2026-12-14 安装版 1.3.2 的真机目录**（11 条，全部位于
-# `categories[].type=='chat'` 的那一条；客户端 1.3.3 的权威解析只取这一条）；
-# 新部署在第一次成功拉目录后会被线上目录覆盖。1.3.3 未重新抓真机目录，兜底
-# 维持这份快照。
+# `categories[].type=='chat'` 的那一条；客户端 1.3.6 的权威解析只取这一条）；
+# 新部署在第一次成功拉目录后会被线上目录覆盖。1.3.6 未重新抓真机目录，兜底
+# 维持这份快照。1.3.6 的 `normalizeRaccoonThinking` 要求每档带非空 `label`，
+# 但快照里的档位只有 `value`——内部结构继续输出 `levels`，不因缺 label 丢掉档位。
 #
 # 字段口径与上游一致：`id` = 上游 `model_name`，`context_window` / `max_tokens`、
 # `tags`、`visible`、`billing_*`、`params.raccoon_thinking` 全部照抄。唯一的

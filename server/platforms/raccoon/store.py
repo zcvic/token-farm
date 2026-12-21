@@ -19,6 +19,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import os
 import re
 import tempfile
@@ -30,6 +31,7 @@ from typing import Any
 
 from ... import config
 from ...services.filelock import file_lock
+from . import constants as C
 
 # uid 会成为文件名，必须限制成最小安全字符集。
 _SAFE_ID = re.compile(r'^[0-9A-Za-z_-]{1,128}$')
@@ -132,6 +134,48 @@ def jwt_name(token: object) -> str:
     return ''
 
 
+def jwt_iss(token: object) -> str:
+    """JWT `iss` 原值；不是字符串返回空串。"""
+    value = jwt_payload(token).get('iss')
+    return value if isinstance(value, str) else ''
+
+
+def is_iam_token(token: object) -> bool:
+    """是否 IAM 签发的 access token（1.3.6 `iamToken.js`：`iss` 以 `/iam` 结尾）。
+
+    只做协议识别，不验签；IAM token **不可 refresh**，到期只能重新登录。
+    """
+    try:
+        return jwt_iss(token).endswith('/iam')
+    except Exception:  # noqa: BLE001 —— 与前端 try/catch 同口径
+        return False
+
+
+def iam_token_is_valid(token: object, *, issuer: str = C.IAM_ISSUER,
+                       now: float | None = None) -> bool:
+    """对齐 1.3.6 `iamTokenIsValid`：issuer / 非空 sub / 未过期 / 日期有效。"""
+    try:
+        payload = jwt_payload(token)
+        if not payload or payload.get('iss') != issuer:
+            return False
+        subject = payload.get('sub')
+        if not isinstance(subject, str) or not subject.strip():
+            return False
+        exp = payload.get('exp')
+        if isinstance(exp, bool) or not isinstance(exp, (int, float)):
+            return False
+        exp = float(exp)
+        if not math.isfinite(exp):
+            return False
+        # JS `new Date(exp * 1000).getTime()` 超出 ±8.64e15ms 会是 Invalid Date。
+        if not math.isfinite(exp * 1000) or abs(exp * 1000) > 8.64e15:
+            return False
+        current = time.time() if now is None else now
+        return exp > current
+    except Exception:  # noqa: BLE001 —— 与前端 try/catch 同口径
+        return False
+
+
 def derive_uid(access: object = '', refresh: object = '',
                explicit: object = '') -> str:
     """派生稳定 uid：优先 JWT 里的用户 id，其次凭证哈希。
@@ -152,11 +196,15 @@ def derive_uid(access: object = '', refresh: object = '',
 def device_id_for(account: dict) -> str:
     """稳定派生客户端设备号（官方形状：UUID v4）。
 
-    上游部分桌面接口会校验 `X-Client-Device-ID`。同一账号必须稳定，否则每次
-    请求都像一台新设备，容易触发设备风控。从本机客户端导入时优先用客户端
-    自己的 `clientDeviceId`（`desktop-device-identity.json`，实测就是 UUID v4），
-    其它情况按账号稳定派生一个 **UUID v4 形状**的号：历史用 `rc-<hex>`，
-    既非 UUID 也不像官方客户端，是「非官方客户端」的强指纹差。
+    1.3.6 安装版把设备身份写在
+    `%APPDATA%\\office-raccoon\\desktop-device-identity.json`（企业版
+    `%APPDATA%\\raccoon-enterprise-<id>\\desktop-device-identity.json`），
+    内容 `{schemaVersion: 1, clientDeviceId: <uuid v4>, createdAt: ISO}`。
+    上游部分桌面接口会校验 `X-Client-Device-ID` / `X-Client-Device-Id`。同一
+    账号必须稳定，否则每次请求都像一台新设备，容易触发设备风控。从本机客户
+    端导入时优先用客户端自己的 `clientDeviceId`，其它情况按账号稳定派生一个
+    **UUID v4 形状**的号：历史用 `rc-<hex>`，既非 UUID 也不像官方客户端，
+    是「非官方客户端」的强指纹差。
     """
     stored = str(account.get('deviceId') or account.get('device_id')
                  or '').strip()
@@ -461,6 +509,10 @@ def public_account(account: dict) -> dict:
     cool_remaining = max(0, int(cool_until - now)) if cool_until else 0
     access = str(account.get('token') or account.get('accessToken') or '')
     refresh = str(account.get('refreshToken') or '')
+    iam = is_iam_token(access)
+    if iam:
+        # 1.3.6：IAM access 不可刷新，boxAgentAuthFile 也不落 refresh_token。
+        refresh = ''
     source = str(account.get('source') or '')
     if source not in ('manual', 'desktop', 'web'):
         source = 'manual'
@@ -489,8 +541,10 @@ def public_account(account: dict) -> dict:
         'has_token': bool(access or refresh),
         'has_refresh_token': bool(refresh),
         'token_preview': mask_token(access or refresh),
-        # access token 由适配器按需轮换，到期不代表账号不可用。
-        'token_auto_refresh': True,
+        'is_iam': iam,
+        # access token 由适配器按需轮换，到期不代表账号不可用；IAM token
+        # 不能 refresh，到期后只能重新登录或重新导入。
+        'token_auto_refresh': not iam,
         'source': source,
         'createdAt': int(account.get('createdAt') or 0),
         'updatedAt': int(account.get('updatedAt') or 0),

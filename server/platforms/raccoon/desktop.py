@@ -1,6 +1,6 @@
 """从本机小浣熊客户端导入已登录的会话（**只读**）。
 
-桌面客户端（v1.2.x / v1.3.x，`@raccoonoffice-desktop`）把登录态明文写在用户目录：
+桌面客户端（v1.2.x / 1.3.x，`@raccoon/office-desktop`）把登录态明文写在用户目录：
 
     %USERPROFILE%\\.office-raccoon\\agent\\config\\auth.json
 
@@ -8,19 +8,28 @@
 
     %USERPROFILE%\\.box-agent\\config\\auth.json
 
-`RACCOON_DESKTOP_CONFIG_DIR`（新）与 `BOX_AGENT_CONFIG_DIR`（旧）都可以覆盖
-配置目录（便携版安装、测试与自定义数据目录）。文件里的有用字段：
+1.3.6 企业版使用独立 profile / agent home（不迁移默认产品数据）：
+
+    %USERPROFILE%\\.box-agent-<enterpriseId>\\config\\auth.json
+
+`RACCOON_DESKTOP_CONFIG_DIR`（本仓兼容）与 `BOX_AGENT_CONFIG_DIR`（官方
+`getBoxAgentAuthPath` 优先）都可以覆盖配置目录；`BOX_AGENT_HOME` 是
+box-agent 专用目录（必须是绝对路径、不能是根目录 / home 或其祖先），对应
+`<BOX_AGENT_HOME>/config/auth.json`。文件里的有用字段：
 
     access_token / refresh_token / office_identity / office_org_name
     / office_org_role
 
 也兼容 `token` / `auth_token` 作为 access 别名——不同版本客户端的写法不完全
-一致。安装版 `auth.json` 只有 `access_token`（JWT 约 30 天），没有
-`refresh_token`，因此导入后按「仅 access」账号工作。
+一致。1.3.6 `boxAgentAuthFile` 只认这 5 个字段并统一 trim；IAM access
+（`iss` 以 `/iam` 结尾）不写 refresh_token，这里导入时也丢弃 refresh。
+安装版 `auth.json` 可能只有 `access_token`（JWT 约 30 天，或 IAM token），
+因此导入后按「仅 access」或 IAM 账号工作。
 
 设备号单独记在 `%APPDATA%\\office-raccoon\\desktop-device-identity.json`
-（字段 `clientDeviceId`）。桌面端接口会校验 `X-Client-Device-ID`，导入时一并
-带出来，避免每个请求都像一台新设备。
+（企业版 `%APPDATA%\\raccoon-enterprise-<id>\\desktop-device-identity.json`），
+内容 `{schemaVersion: 1, clientDeviceId, createdAt}`。桌面端接口会校验
+`X-Client-Device-ID`，导入时一并带出来，避免每个请求都像一台新设备。
 
 这里**只读不写**：客户端自己维护这些文件，我们借它的登录态用一次，再落到本
 平台的账号目录；写回反而可能把它正在用的 refresh token 顶掉。
@@ -33,6 +42,7 @@ import os
 from pathlib import Path
 
 from .. import bundle
+from . import store
 
 logger = logging.getLogger('workbuddy.platforms.raccoon.desktop')
 
@@ -54,6 +64,11 @@ DEVICE_IDENTITY_FILE = 'desktop-device-identity.json'
 
 #: 环境变量覆盖（新名优先）。
 CONFIG_DIR_ENV = ('RACCOON_DESKTOP_CONFIG_DIR', 'BOX_AGENT_CONFIG_DIR')
+#: box-agent 专用 home（含 `config/auth.json`）。
+AGENT_HOME_ENV = 'BOX_AGENT_HOME'
+#: 1.3.6 企业 profile / agent home 的标识。
+ENTERPRISE_ID_ENV = ('RACCOON_ENTERPRISE_ID', 'RACCOON_OFFICE_ENTERPRISE_ID')
+ENTERPRISE_PREFIX = 'raccoon-enterprise-'
 
 
 def _env_dir(name: str) -> Path | None:
@@ -63,21 +78,85 @@ def _env_dir(name: str) -> Path | None:
     return Path(value).expanduser()
 
 
+def _dedicated_agent_home(raw: object) -> Path | None:
+    """对齐 1.3.6 `resolveBoxAgentHome`：只接受绝对、非根、非 home 祖先目录。"""
+    text = str(raw or '').strip()
+    if not text or '\x00' in text:
+        return None
+    try:
+        path = Path(text).expanduser()
+        if not path.is_absolute():
+            return None
+        resolved = path.resolve()
+        home = Path.home().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if resolved.parent == resolved:
+        return None
+    if resolved == home or resolved in home.parents:
+        return None
+    return resolved
+
+
+def _safe_enterprise_id(raw: object) -> str:
+    text = str(raw or '').strip()
+    if not text or any(ch in text for ch in ('/', '\\', '\x00', '..')):
+        return ''
+    if not all(ch.isalnum() or ch in '-_.' for ch in text):
+        return ''
+    return text
+
+
+def _enterprise_ids() -> list[str]:
+    ids: list[str] = []
+    for name in ENTERPRISE_ID_ENV:
+        value = _safe_enterprise_id(os.environ.get(name))
+        if value and value not in ids:
+            ids.append(value)
+    return ids
+
+
+def _enterprise_dirs(base: Path, *, include_env: bool = True,
+                     prefix: str = ENTERPRISE_PREFIX) -> list[Path]:
+    ids = _enterprise_ids() if include_env else []
+    try:
+        for path in sorted(base.glob(f'{prefix}*')):
+            if not path.is_dir():
+                continue
+            suffix = path.name[len(prefix):]
+            if _safe_enterprise_id(suffix) and suffix not in ids:
+                ids.append(suffix)
+    except OSError:
+        pass
+    return [base / f'{prefix}{value}' for value in ids]
+
+
 def client_roots() -> list[Path]:
     """所有候选配置目录（去重，保持优先级）。
 
     环境变量一旦设置就只认覆盖目录，不再扫用户主目录——否则测试 / 便携版会
-    把本机真实登录态一起导入。
+    把本机真实登录态一起导入。`BOX_AGENT_HOME` 与官方一致只接受专用绝对目录。
     """
     roots: list[Path] = []
+    overridden = False
     for name in CONFIG_DIR_ENV:
         root = _env_dir(name)
         if root is not None:
             roots.append(root)
-    if not roots:
+            overridden = True
+    agent_home_raw = os.environ.get(AGENT_HOME_ENV)
+    if str(agent_home_raw or '').strip():
+        overridden = True
+        agent_home = _dedicated_agent_home(agent_home_raw)
+        if agent_home is not None:
+            roots.append(agent_home / 'config')
+    if not overridden:
         home = Path.home()
         for parts in CONFIG_DIRS:
             roots.append(home.joinpath(*parts))
+        # 1.3.6 企业版：`~/.box-agent-<id>/config`（含环境指定与目录扫描）。
+        for path in _enterprise_dirs(home, prefix='.box-agent-'):
+            roots.append(path / 'config')
     out: list[Path] = []
     seen: set[str] = set()
     for root in roots:
@@ -117,31 +196,50 @@ def storage_paths() -> list[dict]:
 
 
 def device_identity_paths() -> list[Path]:
-    """设备身份文件的候选路径（按优先级）。"""
+    """设备身份文件的候选路径（按优先级，含企业 profile 扫描）。"""
     roots: list[Path] = []
     roaming = str(os.environ.get('APPDATA') or '').strip()
     if roaming:
         roots.append(Path(roaming))
     roots.append(Path.home())
     out: list[Path] = []
+
+    def add(path: Path) -> None:
+        if path not in out:
+            out.append(path)
+
     for base in roots:
         for parts in DEVICE_IDENTITY_DIRS:
-            path = base.joinpath(*parts) / DEVICE_IDENTITY_FILE
-            if path not in out:
-                out.append(path)
+            add(base.joinpath(*parts) / DEVICE_IDENTITY_FILE)
+        for directory in _enterprise_dirs(base):
+            add(directory / DEVICE_IDENTITY_FILE)
     return out
+
+
+def _client_device_id(data: object) -> str:
+    """设备身份 JSON → clientDeviceId（校验 1.3.6 schemaVersion）。"""
+    if not isinstance(data, dict):
+        return ''
+    if 'schemaVersion' in data:
+        version = data.get('schemaVersion')
+        if isinstance(version, bool) or version != 1:
+            return ''
+    value = data.get('clientDeviceId')
+    if value in (None, ''):
+        value = data.get('client_device_id') or data.get('deviceId') or ''
+    if not isinstance(value, str):
+        return ''
+    text = value.strip()
+    return text[:64] if text else ''
 
 
 def read_device_id() -> str:
     """读出本机客户端的 `clientDeviceId`（没有则空串）。"""
     for path in device_identity_paths():
         data = _read_json(path)
-        if not isinstance(data, dict):
-            continue
-        value = str(data.get('clientDeviceId') or data.get('client_device_id')
-                    or data.get('deviceId') or '').strip()
+        value = _client_device_id(data)
         if value:
-            return value[:64]
+            return value
     return ''
 
 
@@ -171,8 +269,11 @@ def _normalize_auth(data: dict) -> dict:
 def _pick(raw: dict, *keys: str) -> str:
     for key in keys:
         value = raw.get(key)
-        if value not in (None, ''):
-            return str(value).strip()
+        if value is None:
+            continue
+        text = str(value).strip()
+        if text:
+            return text
     return ''
 
 
@@ -181,6 +282,9 @@ def _account_from_auth(data: dict, device_id: str) -> dict | None:
     access = _pick(data, 'access_token', 'accessToken', 'token',
                    'auth_token', 'authToken')
     refresh = _pick(data, 'refresh_token', 'refreshToken', 'refresh')
+    if store.is_iam_token(access):
+        # 1.3.6 boxAgentAuthFile：IAM access 不落 refresh_token。
+        refresh = ''
     if not access and not refresh:
         return None
     return {
@@ -223,10 +327,7 @@ def _device_id_from_blob(raw: bytes) -> str:
         data = json.loads(raw.decode('utf-8-sig'))
     except (UnicodeDecodeError, ValueError):
         return ''
-    if not isinstance(data, dict):
-        return ''
-    return str(data.get('clientDeviceId') or data.get('client_device_id')
-               or data.get('deviceId') or '').strip()[:64]
+    return _client_device_id(data)
 
 
 def read_bundle(files: object) -> list[dict]:

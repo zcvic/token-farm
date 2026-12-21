@@ -189,24 +189,40 @@ class RaccoonAdapter(PlatformAdapter):
         return value if value > 0 else fallback
 
     # ── token ─────────────────────────────────────────────
+    @staticmethod
+    def _is_iam_account(account: dict) -> bool:
+        return store.is_iam_token(RaccoonAdapter._access_of(account))
+
     async def _token_for(self, account: dict, *, proxy: str | None,
                          force: bool = False) -> str:
         """取（或轮换）access token。
 
         refresh token 是**一次性**的：上游换发后旧的立即作废。因此刷新成功
         必须先把新 token 落盘，再返回给调用方；并发刷新由账号级锁串行。
+
+        1.3.6：IAM access（`iss` 以 `/iam` 结尾）不可 refresh。普通账号沿用
+        提前 300s 换新的窗口；IAM 与 box-agent
+        `refresh_hosted_auth_token_if_needed` 同口径，只在 `exp <= now`
+        时判失效（过期后只能重新登录 / 重新导入）。
         """
         uid = str(account.get('uid') or '')
         now = time.time()
         cached = self._tokens.get(uid)
-        if cached and not force and cached[0] - C.TOKEN_SKEW_SECONDS > now:
-            return cached[1]
+        if cached and not force:
+            if store.is_iam_token(cached[1]):
+                if cached[0] > now:
+                    return cached[1]
+            elif cached[0] - C.TOKEN_SKEW_SECONDS > now:
+                return cached[1]
 
         async with self._lock(uid):
             cached = self._tokens.get(uid)
-            if cached and not force \
-                    and cached[0] - C.TOKEN_SKEW_SECONDS > time.time():
-                return cached[1]
+            if cached and not force:
+                if store.is_iam_token(cached[1]):
+                    if cached[0] > time.time():
+                        return cached[1]
+                elif cached[0] - C.TOKEN_SKEW_SECONDS > time.time():
+                    return cached[1]
 
             fresh = store.read_account(uid) or account
             access = self._access_of(fresh)
@@ -214,6 +230,18 @@ class RaccoonAdapter(PlatformAdapter):
             if not access_exp:
                 access_exp = store.jwt_exp(access)
             refresh = self._refresh_of(fresh)
+
+            if store.is_iam_token(access):
+                # IAM token 不能 refresh；有效性的权威口径是
+                # `iamTokenIsValid`（issuer / 非空 sub / exp > now）。
+                if not force and store.iam_token_is_valid(access):
+                    token_exp = store.jwt_exp(access) or access_exp
+                    self._tokens[uid] = (token_exp, access)
+                    return access
+                self._mark_expired(uid, 'IAM access token 已过期或无效，无法刷新')
+                raise PlatformError(
+                    '小浣熊 IAM 登录态已失效，请重新登录或重新导入客户端登录态',
+                    status=401, code='login_expired')
 
             if access and not force and access_exp \
                     and access_exp - C.TOKEN_SKEW_SECONDS > time.time():
@@ -232,7 +260,7 @@ class RaccoonAdapter(PlatformAdapter):
 
             try:
                 data = await client.refresh(
-                    refresh, proxy=proxy,
+                    refresh, access_token=access, proxy=proxy,
                     timeout=self._timeout('request_timeout',
                                           C.REFRESH_TIMEOUT))
             except PlatformError as exc:
@@ -309,6 +337,9 @@ class RaccoonAdapter(PlatformAdapter):
                   'authToken', 'cookie', 'cookies', 'key'))
         refresh = store.normalize_refresh(
             _pick(raw, 'refresh_token', 'refreshToken', 'refresh'))
+        if store.is_iam_token(access):
+            # 1.3.6：IAM access 不可刷新，boxAgentAuthFile 也不落 refresh；导入时丢弃。
+            refresh = ''
         if not access and not refresh:
             raise PlatformError(
                 '需要提供小浣熊的 access token 或 refresh token',
@@ -434,16 +465,25 @@ class RaccoonAdapter(PlatformAdapter):
             {'name': auth, 'path': '~/.office-raccoon/auth.json'},
             {'name': auth, 'path': '', 'env': 'RACCOON_DESKTOP_CONFIG_DIR'},
             {'name': auth, 'path': '', 'env': 'BOX_AGENT_CONFIG_DIR'},
+            {'name': auth, 'path': '', 'env': 'BOX_AGENT_HOME',
+             'subdir': 'config'},
             {'name': auth, 'path': '~/.box-agent/config/auth.json'},
             {'name': auth, 'path': '~/.box-agent/auth.json'},
+            # 1.3.6 企业版：独立 profile（`raccoon-enterprise-<id>`）与独立
+            # agent home（`~/.box-agent-<id>`），路径用通配符让登录器展开。
+            {'name': auth, 'path': '~/.box-agent-*/config/auth.json'},
             {'name': device,
              'path': '~/AppData/Roaming/office-raccoon/desktop-device-identity.json'},
             {'name': device,
              'path': '~/AppData/Roaming/.office-raccoon/desktop-device-identity.json'},
             {'name': device,
+             'path': '~/AppData/Roaming/raccoon-enterprise-*/desktop-device-identity.json'},
+            {'name': device,
              'path': '~/office-raccoon/desktop-device-identity.json'},
             {'name': device,
              'path': '~/.office-raccoon/desktop-device-identity.json'},
+            {'name': device,
+             'path': '~/raccoon-enterprise-*/desktop-device-identity.json'},
         ]
 
     def delete_account(self, account_id: str) -> bool:
@@ -459,7 +499,8 @@ class RaccoonAdapter(PlatformAdapter):
         account = self._require(account_id)
         uid = str(account.get('uid') or '')
         proxy = self._proxy_for(account)
-        if self._refresh_of(account):
+        access = self._access_of(account)
+        if self._refresh_of(account) and not store.is_iam_token(access):
             try:
                 await self._token_for(account, proxy=proxy, force=True)
             except PlatformError as exc:
@@ -471,9 +512,10 @@ class RaccoonAdapter(PlatformAdapter):
                         pass
                 raise
         else:
-            # 只有 access token：用目录接口探活，能读就说明还没过期。
+            # 只有 access token（或 1.3.6 IAM token 不可 refresh）：用目录接口
+            # 探活，能读就说明登录态还没过期。
             out = await client.probe(
-                self._access_of(account), proxy=proxy,
+                access, proxy=proxy,
                 timeout=self._timeout('credits_timeout',
                                       C.CATALOG_TIMEOUT))
             state = str(out.get('state') or 'unknown')
@@ -1077,7 +1119,8 @@ class RaccoonAdapter(PlatformAdapter):
                     models = await client.fetch_catalog(
                         access, proxy=proxy, timeout=timeout)
                 except PlatformError as exc:
-                    if exc.status != 401 or not self._refresh_of(account):
+                    if exc.status != 401 or not self._refresh_of(account) \
+                            or self._is_iam_account(account):
                         raise
                     access = await self._token_for(
                         account, proxy=proxy, force=True)
@@ -1114,6 +1157,17 @@ class RaccoonAdapter(PlatformAdapter):
                                                       dict) else {}
         levels = [str(item) for item in thinking.get('levels') or []
                   if str(item or '').strip()]
+        if not levels:
+            levels = [str(item.get('value'))
+                      for item in thinking.get('display_levels') or []
+                      if isinstance(item, dict) and item.get('value')]
+        thinking_out = dict(thinking)
+        if thinking_out and not isinstance(
+                thinking_out.get('display_levels'), list):
+            # 旧缓存 / 1.3.2 兜底只有 `levels`；补上 1.3.6 的
+            # `display_levels: [{value,label}]`，label 缺失回退 value。
+            thinking_out['display_levels'] = [
+                {'value': value, 'label': value} for value in levels]
         multiplier = _num(raw.get('billing_effective_multiplier'))
         if multiplier is None:
             multiplier = _num(raw.get('billing_multiplier'))
@@ -1139,7 +1193,7 @@ class RaccoonAdapter(PlatformAdapter):
             'visible': True if raw.get('visible') is None
             else bool(raw.get('visible')),
             'description': str(raw.get('description') or ''),
-            'thinking': thinking,
+            'thinking': thinking_out,
         }
 
     def cached_model_ids(self) -> set[str] | None:

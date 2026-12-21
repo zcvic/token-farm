@@ -22,19 +22,31 @@
 #   · 目标站点 https://xiaohuanxiong.com（网页 / 桌面客户端共用后端）。
 #   · 鉴权头 `Authorization: Bearer <access_token>`；网页 access 是 JWT，约 3 小时；
 #     refresh 也是 JWT，约 30 天。
-#   · 安装版桌面客户端（1.2.x / 1.3.x）`auth.json` 里的 access token 实测 **30 天** 且
-#     **没有 refresh token**：按「仅 access」账号使用，到期后重新导入。
-#   · 常用头：Content-Type、Accept、User-Agent（Chrome 131 Windows）、X-Org-Code
-#     （个人版空串）、X-Raccoon-Language: zh。**渲染器接口**（每日积分触发 /
-#     显式领取 / 目录 / 积分）另要 X-Client-Platform / X-Client-Version /
-#     X-Client-Device-ID。
-#     → constants、client._headers(desktop=True)
+#   · 安装版桌面客户端（1.2.x / 1.3.x）`auth.json` 里的普通 access token 实测
+#     **30 天** 且 **没有 refresh token**：按「仅 access」账号使用，到期后重新导入。
+#   · 1.3.6 起新增 **IAM 登录态**：IAM 签发的 access JWT `iss` 以 `/iam` 结尾
+#     （`IAM_ISSUER=https://xiaohuanxiong.com/iam`，`iamToken.js` 只按 `iss` 识别，
+#     不验签）。IAM access **不可 refresh**：到期/失效后只能重新登录或重新导入；
+#     `boxAgentAuthFile` 也不为 IAM access 写 `refresh_token`。有效性
+#     `iamTokenIsValid` 要求 `iss === issuer`、`sub` trim 非空、`exp` 有限数字且
+#     未过期、`new Date(exp*1000)` 有效。→ store.is_iam_token / iam_token_is_valid、
+#     client.refresh、adapter._token_for
+#   · 常用头：Content-Type、Accept、User-Agent（Chrome 131 Windows）、
+#     X-Raccoon-Language: zh；`X-Org-Code` 只在组织码**非空且非 `personal`** 时
+#     附带（1.3.6 渲染器 `createHeaders` / points / balance / bills / setting_info
+#     按 `runtimeAdapter.getOrgCode()`，空串/个人版省略；不能发空 `X-Org-Code`）。
+#     渲染器接口（每日积分触发 / 显式领取 / 目录 / 积分）另要 X-Client-Platform
+#     (desktop-windows) / X-Client-Version (v1.3.6) / X-Client-Device-ID。
+#     主进程诊断头 `clientRequestHeaders` / `getClientRequestInfo()` 是另一族
+#     （X-Client-Name=raccoon-work、X-Client-Version=1.3.6 原始无 v、X-Client-Page、
+#     X-Client-Channel），渲染器 `createHeaders` 没有 X-Client-Name / X-Client-Page。
+#     → constants、client._headers(desktop=True)、client._account_headers
 #   · **对话请求头族完全不同（200109 的真正根因）**：官方**对话不是渲染器直接
 #     发**，而是本地 Python 运行时 `box-agent-acp.exe` 走 OpenAI SDK 2.8.0 发出
-#     （反编译自安装版 `box-agent-runtime` PYZ：openai_client 用 AsyncOpenAI，
-#     api_base=`https://xiaohuanxiong.com/api/web/llm/v2`，api_key 来自
-#     `~/.office-raccoon/agent/config/auth.json` 的 access_token）。头由
-#     `ClientInfo.headers_for_url(api_base)` 生成（仅在 xiaohuanxiong.com 附加）：
+#     （1.3.6 内置 box-agent-runtime 1.0.9；反编译自安装版 `box-agent-runtime`
+#     PYZ：openai_client 用 AsyncOpenAI，api_base=`https://xiaohuanxiong.com/api/web/llm/v2`，
+#     api_key 来自 `~/.office-raccoon/agent/config/auth.json` 的 access_token）。
+#     头由 `ClientInfo.headers_for_url(api_base)` 生成（仅在 xiaohuanxiong.com 附加）：
 #       - x-client-name       = host_client_info.name = package.json `name`
 #                              = `@raccoon/office-desktop`（渲染器
 #                              buildBoxAgentClientInfo 实测；`raccoon-work` 是
@@ -42,40 +54,59 @@
 #       - x-client-platform   = normalizeDesktopPlatform(win32,x64)
 #                              = `desktop-windows-x64`（注意≠渲染器的
 #                              `desktop-windows`）；
-#       - x-client-version    = 归一化 `v1.3.3`（安装版 1.3.3 实测；1.3.2 时
-#                              为 `v1.3.2`。正则
+#       - x-client-version    = 归一化 `v1.3.6`（安装版 1.3.6 实测；1.3.3 时为
+#                              `v1.3.3`、1.3.2 时为 `v1.3.2`。正则
 #                              `v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)`，
 #                              不匹配则省略）；
 #       - x-client-os-version = os.release()/platform.version()，本机 `10.0.19045`；
 #       - x-client-channel    = 固定 `official`。
 #     外加 SDK 默认头 `User-Agent: AsyncOpenAI/Python 2.8.0`、`X-Stainless-*`
-#     与 `X-Org-Code`（box-agent `request_auth_headers` 在 hosted 模式补）。
-#     **官方对话头没有 x-client-device-id、没有 X-Raccoon-Language、没有
-#     Accept-Language**：`host_client_info` 里根本没有 device_id 字段。把签到
+#     与 `X-Org-Code`（box-agent `request_auth_headers` 在 hosted 模式补，仅 org
+#     非空且非 personal 时传；1.3.6 实测对话头族与 1.3.3 相同，只升级版本号）。
+#     **官方对话头没有 X-Client-Device-ID、没有 X-Raccoon-Language、没有
+#     Accept-Language**：`host_client_info` 里根本没有 device_id 字段（1.3.6
+#     `box_agent.client_info.headers_for_url` 里确实有 `x-client-device-id` 字段，
+#     但取值为空串、经 `_clean_header_value` 过滤不落头，同 1.3.3）。把签到
 #     接口的 X-Client-Device-ID（尤其历史非 UUID 的 `rc-<hex>` 派生值）套到
 #     对话上，正是 200109「非官方客户端」的强指纹差 → 见 client._chat_headers、
 #     store.device_id_for 的 UUID-v4 形状兜底。
-#     → constants.CLIENT_NAME/CLIENT_RUNTIME_PLATFORM/CLIENT_CHANNEL、
+#     → constants.CLIENT_NAME/CLIENT_RUNTIME_PLATFORM/CLIENT_CHANNEL/CLIENT_VERSION、
 #       client._chat_headers、dev/raccoon_capture.py
 #   · 鉴权失败：401 {"code":200003,"message":"authorization_verify_error"}；
 #     refresh 旧 token 重放：400 {"code":200822,"message":"refresh_conflict"}；
-#     授权码失效：业务码 200035。
-#     → client.classify、constants.AUTH_CODES / LOGIN_EXPIRED_CODES
+#     授权码失效：业务码 200035；会话失效业务码 200009（1.3.6 主进程
+#     `accountRequests` 把 200003 / 200009 同归 unauthorized）。
+#     → client.classify、constants.AUTH_CODES / SESSION_DEAD_CODES /
+#       LOGIN_EXPIRED_CODES
+#   · 1.3.6 IAM 业务码 200901~200905（`accountRequests` 归 service 业务错误，
+#     **不是**登录失效，不能把账号标 401）。200901 表示需要 IAM confirm：
+#     主进程 `user_info` 在 200901 且 IAM token 有效时调 `iam/confirm` 后重试
+#     一次；渲染器 `fetchWithAuth` 也有 200901 分支。→ client.classify、
+#     client.session_info、constants.IAM_CONFIRM_REQUIRED_CODE / IAM_BUSINESS_CODES
 
 # 刷新（一次性轮换）
 #   · POST /api/web/auth/v1/refresh
-#     body 只有 {"refresh_token":"<jwt>"}，不带 Authorization；参数名写错回
+#     body 只有 {"refresh_token":"<jwt>"}，参数名写错回
 #     100002 params_invalid_error。
+#     1.3.6：渲染器 `refreshTokenRequest` 与主进程 `accountRequests.refresh` 都
+#     在请求头带 `Authorization: Bearer <当前 access>`（`scheduleAuth` 不带）；
+#     本仓 `client.refresh(..., access_token='')` 有 access 才附带。
 #     → 200 {code:0,data:{access_token,refresh_token}}。
 #   · access 与 refresh **一起轮换**，旧 refresh 单次使用；上游也可能不回
 #     refresh_token（此时沿用旧值）。
+#   · **IAM access 不可刷新**：`iss` 以 `/iam` 结尾的 access 直接按登录失效
+#     处理（本仓不打上游，回 401 login_expired）；适配器 `_token_for` 对 IAM
+#     跳过 refresh，只在 `exp <= now` / `iamTokenIsValid` 失败时判失效，
+#     不用普通账号的 300s 提前刷新窗口；`public_account` 对 IAM 账号
+#     `has_refresh_token=False` / `token_auto_refresh=False`；导入与桌面读取
+#     时对 IAM access 丢弃 refresh。
 #   · 刷新成功必须**先原子落盘再使用**；同一账号的刷新用账号级锁串行。
-#     → adapter._token_for、store.patch_account
+#     → adapter._token_for、store.patch_account、store.public_account
 
-# 模型目录（口径对齐安装版 1.3.3，2026-12-17 复核 asar）
+# 模型目录（口径对齐安装版 1.3.6，2026-12-21 复核 asar；基线 1.3.3）
 #   · GET /api/web/llm/v2/model_catalog（`hostedModels.js`，
 #     `REQUEST_TIMEOUT_MS=10_000`）。
-#     1.3.3 的权威解析是 `normalizeLocalAgentRoutingCatalog`
+#     1.3.3 / 1.3.6 的权威解析是 `normalizeLocalAgentRoutingCatalog`
 #     （`localAgentModelRoutingCore.js`）+ `hostedModelPresentation`：
 #       - 要求 `payload.code === 0`（严格整数 0；字符串 / 缺失都不算）；
 #       - 取 `data.categories` 里**第一条** `type === 'chat'` 的分类；
@@ -112,17 +143,34 @@
 #         `billing_discounts[]`（`{name, multiplier, active, daily_start,
 #         daily_end, start_at, end_at}`，name 为空或 multiplier 非正数的项丢弃）；
 #       - `free`：优先 `billing_effective_multiplier === 0`，否则看 `raw.free`。
-#   · params.raccoon_thinking = {supported, can_disable, display_levels[].value,
-#     default_level}。**这是目录里的能力描述键，不是请求字段**：请求字段是顶层的
+#   · params.raccoon_thinking = {managed, supported, can_disable,
+#     display_levels[{value,label}], default_level}。**这是目录里的能力描述键，
+#     不是请求字段**：请求字段是顶层的
 #     `raccoon_thinking_level`，发 `raccoon_thinking` 上游回 200 但一帧思考都不给
 #     （pi-provider `53088f61c2` 实测：同一 prompt 下 `raccoon_thinking: "level_5"`
-#     0 帧、`raccoon_thinking_level: "level_5"` 12 帧；本机 1.3.3 asar 的
-#     `box_agent.llm.reasoning.unified_thinking_params` 也只产出
+#     0 帧、`raccoon_thinking_level: "level_5"` 12 帧；本机 1.3.6 asar 的
+#     `box_agent.llm.reasoning.unified_thinking_params` 仍只产出
 #     `{'raccoon_thinking_level': level}`）。档位不是统一五档：
 #     raccoon-* / sn-minimax-m4 是 1~5 五档且不可关（can_disable=false），
 #     sn-glm-5-3 / sn-glm-5-3-flash / sn-kimi-k3-1-pro 只有 1/3/5 三档，
 #     sn-sensenova-6-9-flash / sn-qwen4-max / sn-deepseek-v4-1-flash-1017 默认
 #     `off`（可关），sn-sensenova-6-8-flash-lite 是 1/2/4/5 四档。
+#     1.3.6 `shared/client/raccoon-thinking.js::normalizeRaccoonThinking` 校验：
+#       - `managed` 缺省 true，一旦存在必须是 bool；`supported` / `can_disable`
+#         必须是 bool；`display_levels` 必须是数组；
+#       - `managed=false` 时 `supported` / `can_disable` 必须 false、无档位、
+#         不得有 `default_level` 键；输出也不带 `default_level`；
+#       - `managed=true && !supported` 时必须 `can_disable=true`、无档位、
+#         `default_level === 'off'`；
+#       - `supported=true` 时每项必须有 `value` ∈ off/level_1..level_5 且非 off、
+#         非空 `label`（trim 后非空）；档位索引严格递增；非空、首档 level_1、
+#         多档末档 level_5；`default_level === (can_disable ? 'off' : 'level_1')`；
+#         任一条件不满足整段丢弃（不输出 thinking）。
+#     本仓 `client._thinking_of` 按上述校验，但为兼容 1.3.2 兜底快照/旧缓存：
+#     `label` **键缺失**时回退成 `value`（存在但为空/非字符串仍丢弃），数组项
+#     字符串形式也接受；输出含 1.3.6 的 `managed/supported/can_disable/
+#     display_levels[{value,label}]`（仅 managed 带 default_level），并保留
+#     内部老字段 `levels: [value]` 供 `reasoning_efforts` 等调用方使用。
 #   · **识图标签不可靠**：sn-glm-5-3 标 vision 实际丢图；sn-glm-5-3-flash /
 #     sn-deepseek-v4-1-flash 无标签却能识图。已实测模型以 constants.MEASURED_VISION
 #     为准，未测过才回退标签。模型改名后结论要跟着新 id 走
@@ -138,12 +186,15 @@
 #     调用（非流式/流式均 200）。校验前若本地目录为空或过期，先按 catalog_retry_ttl
 #     冷却地拉一次在线目录再判。
 #     → adapter._ensure_known_model、constants.DEFAULT_MODELS
-#   · 目录请求的重试与鉴权（1.3.3 `hostedModels.js`）：
+#   · 目录请求的重试与鉴权（1.3.3 / 1.3.6 `hostedModels.js`）：
 #       - 只有**超时**（10s）重试一次，间隔 500ms；其它网络错误直接失败；
 #       - HTTP 401 时用同一账号强制刷新 access token 再试一次（只一次）；
-#         401/403 同时清掉该 key 的目录缓存；
+#         IAM access 不可刷新，不走这条重试；401/403 同时清掉该 key 的目录
+#         缓存；
 #       - `!response.ok` 直接抛错；`normalizeLocalAgentRoutingCatalog` 返回
 #         null 时抛「内置模型目录暂不可用」（本仓落到兜底目录 + 冷却重试）。
+#       - 1.3.6 目录请求头仍只有 `Authorization` + 条件 `X-Org-Code`（无
+#         Content-Type；个人版 `resolveHostedOrgCode` 返回 null 不传）。
 #     → client._request_catalog / fetch_catalog、adapter._live_models
 #     → 回归：test_parse_catalog_reads_first_chat_category_with_official_fields、
 #       test_parse_catalog_requires_code_zero_and_chat_category、
@@ -155,7 +206,8 @@
 #       test_live_models_skips_401_retry_without_refresh_token、
 #       test_default_models_match_the_2026_12_14_client_catalog
 #   · 真机目录快照（2026-12-14，安装版 1.3.2，共 11 条，顺序即响应顺序；
-#     2026-12-17 复核 1.3.3 未重新抓真机目录，兜底仍是这份快照，11 条都在
+#     2026-12-17 复核 1.3.3、2026-12-21 复核 1.3.6 均未重新抓真机目录，
+#     兜底仍是这份快照，11 条都在
 #     chat 分类内，chat-only 解析不会丢可调用模型）：
 #       raccoon-090dd3           Raccoon-Work            visible=false 1.0×
 #       raccoon-19b265           Raccoon-Work-260817-A   visible=false 1.0×
@@ -262,9 +314,9 @@
 #     topup_points}（数字或字符串）。`daily_points` 是「会过期那一池」的剩余数。
 #     → client.balance、adapter.credits
 #   · 账单：GET /api/web/points/v2/bills?paging.limit=&type=income[&cursor=]
-#     官方客户端 1.3.2 起 `getBills` 走 **v2 + cursor**（1.3.3 不变）：
+#     官方客户端 1.3.2 起 `getBills` 走 **v2 + cursor**（1.3.3 / 1.3.6 不变）：
 #     默认 `type='all'`、`limit=20`，limit 在 `paging.limit`；有 cursor 才带
-#     `cursor`。响应解析（1.3.3 实证）：
+#     `cursor`。响应解析（1.3.3 / 1.3.6 实证）：
 #       items    = Array.isArray(data.items) ? data.items : []
 #       cursor   = data.next_cursor ?? data.cursor ?? data.paging?.next_cursor
 #                  ?? data.paging?.cursor
@@ -278,6 +330,18 @@
 #     `type=income` 只返回发放、`expense` 只返回消耗。
 #     → client.parse_bills / bills_page（v2 优先，_bills_v1 兜底）、client.bills
 #       （返回 items 列表，兼容旧调用方）
+#   · 会话已消耗积分（1.3.6 `hostedModels.sessionPoints`，仅 helper，离线测试）：
+#       GET /api/web/desktop/v1/sessions/{encodeURIComponent(sessionId)}/points-consumed
+#     · 企业本地版（`config.isEnterpriseLocal`）直接返回 null，不发请求；
+#     · 仅当 `runtime_environment === 'cloud'` 时追加查询参数
+#       `?runtime_environment=cloud`（其它值不带）；
+#     · 请求头只有 `Authorization: Bearer <token>` + 条件 `X-Org-Code`（个人版
+#       / 空串省略），**不带 Content-Type / UA**（`hostedModels.request()` 同口径）；
+#     · 非 2xx 或业务 `code !== 0`（有 code 时）都抛「会话积分暂不可用」；
+#     · `data.total_points_consumed` 必须是有限且 ≥0 的 number，否则返回 null
+#       （字符串 / NaN / null / 负数都不算）。
+#     → client.session_points（错误码 session_points_unavailable / network_error，
+#       HTTP 502）
 #   · 到期：`daily_grant`（每日 300 分）带 expire_at，为 grant_at + 168h - 1s
 #     （北京时间第 7 天 23:59:59，grant_at 为当天 00:00:00）；`reward_grant`
 #     （登录奖励 / 新人礼包）没有 expire_at，不过期。`daily_points` 与发放总额的差值
@@ -317,7 +381,13 @@
 #     都不会发每日积分，只能网页重登后重新导入；device_bind_state=unbound
 #     （needs_bind=true）只是差一次绑定，不该让用户重登。字段缺失时不猜。
 #     签到失败时用它把「上游还没发」与「会话已不可信」分开说清。
-#     → client.session_info / session_needs_relogin、adapter._relogin_hint
+#     1.3.6：主进程 `accountRequests` 发 user_info 用最小账户头（只有
+#     `Content-Type: application/json` + 可选 `Authorization: Bearer`，无 UA /
+#     X-Org-Code / X-Client-*）；若业务码 200901 且当前是有效 IAM token，
+#     自动 `iam/confirm`（body `{}`，带 X-Client-Platform/Version/Device-ID）
+#     后重试 user_info 一次；非 IAM 的 200901 归 service_error(502) 不标 401。
+#     → client.session_info / session_needs_relogin / iam_confirm、
+#       adapter._relogin_hint
 #   · 计费口径：每笔请求扣 1 积分（与 token 无关）；每日 00:00 发 300 分（7 天有效）。
 #   · 真机样本（2026-11-30）：balance: available_points=6900、daily_points=900、
 #     reward_points=6000、monthly/topup=0；bills: daily_grant +300
@@ -381,7 +451,7 @@
 #       POST /api/web/points/v2/daily-claim
 #         body {claim_token, captcha_param}
 #         → 成功 {status:"claimed", granted_points, available_points, expire_at}
-#       1.3.3 的客户端校验（`prepareDailyClaim` / `claimDailyPoints`）：
+#       1.3.3 / 1.3.6 的客户端校验（`prepareDailyClaim` / `claimDailyPoints`）：
 #         · prepare 要求 `code === 0`、`claim_token` 非空且 `points` 通过
 #           `Number.isFinite`，否则抛 `Invalid daily claim preparation`；
 #         · claim 要求 `code === 0`、`status === 'claimed'`，且
@@ -395,8 +465,8 @@
 #         captcha_param=""      → HTTP 400 code=100000 request_body_error
 #         captcha_param="x"*32  → HTTP 400 code=1000201 captcha_invalid
 #         缺 captcha_param 键    → HTTP 503 code=1000208 claim_busy
-#       业务错误码（客户端 account.dailyClaim.errors 同一套；1.3.2 / 1.3.3 asar
-#       里只有 1000201~1000207 七个，1000208 只出现在服务端响应）：
+#       业务错误码（客户端 account.dailyClaim.errors 同一套；1.3.2 / 1.3.3 / 1.3.6
+#       asar 里都只有 1000201~1000207 七个，1000208 只出现在服务端响应）：
 #         1000201 captcha_invalid      验证码错 → 重新验证（**优先于「已领」**：
 #                                      今天已领但验证码错，回的仍是 1000201）
 #         1000202 captcha_unavailable  验证码服务不可用
@@ -467,11 +537,12 @@
 #       统一注入（gateway.py / anthropic.py / responses.py），raccoon client 的
 #       `verbose: true` 是官方客户端另一条字段，两者都要保留。
 
-#   · 客户端 1.3.2 / 1.3.3 的领取调用（asar 实证；1.3.0 起就是这套）：
+#   · 客户端 1.3.2 / 1.3.3 / 1.3.6 的领取调用（asar 实证；1.3.0 起就是这套）：
 #       ① 登录发放：`fetchWithAuth` POST /api/web/desktop/v1/login/points/grant，
 #          头只带 X-Client-Platform（按 UA 归一 desktop-windows）、
-#          X-Client-Version=v<clientInfo.version>（1.3.3 即 v1.3.3）、有 orgCode
-#          才带 X-Org-Code；**不带请求体**。仅当 data.granted 为真才弹 popup。
+#          X-Client-Version=v<clientInfo.version>（1.3.6 即 v1.3.6）、有 orgCode
+#          且非 personal 才带 X-Org-Code；**不带请求体**。仅当 data.granted 为真
+#          才弹 popup。
 #       ② 显式领取：daily_point_claim 为 enabled && claimable 时用户点「领取」→
 #          初始化阿里云滑块 → 验证通过拿 captcha_param → prepare → claim；
 #          客户端只在 status==="claimed" 且 granted_points / available_points 都是
@@ -485,23 +556,40 @@
 # 账号导入
 #   · 桌面客户端登录态（安装版 1.2.x / 1.3.x）：
 #       %USERPROFILE%\.office-raccoon\agent\config\auth.json
+#     1.3.6 `clientProfileEnvironment` 以 `BOX_AGENT_CONFIG_DIR` 指向该目录交给
+#     box-agent；环境变量 `BOX_AGENT_CONFIG_DIR`（官方优先）与 `RACCOON_DESKTOP_CONFIG_DIR`
+#     （本仓兼容）可覆盖。`BOX_AGENT_HOME` 是 box-agent 专用 home，必须是绝对路径、
+#     不能是根目录 / 用户 home 或其祖先，对应 `<BOX_AGENT_HOME>/config/auth.json`。
 #     旧版 / 独立运行时：
 #       %USERPROFILE%\.box-agent\config\auth.json
-#     `RACCOON_DESKTOP_CONFIG_DIR`（新）/ `BOX_AGENT_CONFIG_DIR`（旧）可覆盖；字段
+#     1.3.6 企业版使用独立 profile / agent home（不迁移默认产品数据）：
+#       %USERPROFILE%\.box-agent-<enterpriseId>\config\auth.json
+#     (`RACCOON_ENTERPRISE_ID` / `RACCOON_OFFICE_ENTERPRISE_ID` 或扫描
+#     `~/.box-agent-*/config`)。
+#     字段：1.3.6 `boxAgentAuthFile` 只持久化 5 个字段并统一 trim 后非空才写：
 #     access_token / refresh_token / office_identity / office_org_name /
-#     office_org_role；也兼容 token / auth_token 作为 access 别名。安装版只有
-#     access_token，没有 refresh_token。
+#     office_org_role；也兼容 token / auth_token 作为 access 别名。写入是
+#     2 空格缩进 + 末尾换行、mode 0600、原子 rename；企业本地版读 `{}` 且写入
+#     不落盘。IAM access（`iss` 以 `/iam` 结尾）不写 refresh_token，导入时丢弃。
+#     安装版普通 auth.json 可能只有 access_token，没有 refresh_token。
 #   · 设备号：%APPDATA%\office-raccoon\desktop-device-identity.json 的
-#     `clientDeviceId`；导入时一并带出，桌面端接口的 `X-Client-Device-ID` 用它，
-#     而不是派生值。
-#     → desktop.read_accounts / read_device_id、store.device_id_for
+#     `clientDeviceId`（内容 `{schemaVersion:1, clientDeviceId:<uuid v4>,
+#     createdAt:<ISO>}`；1.3.6 校验 schemaVersion 必须为 1）；企业版
+#     `%APPDATA%\raccoon-enterprise-<id>\desktop-device-identity.json`。Windows
+#     旧 profile 会从旧 `%APPDATA%\office-raccoon` 迁移。导入时一并带出，桌面端
+#     接口的 `X-Client-Device-ID` 用它，而不是派生值。
+#     登录器本地导入 manifest 补了 `BOX_AGENT_HOME`（subdir=config）、
+#     `~/.box-agent-*/config/auth.json`、企业 `%APPDATA%` 与 home 下
+#     `raccoon-enterprise-*/desktop-device-identity.json`。
+#     → desktop.read_accounts / read_device_id / client_roots /
+#       device_identity_paths、store.device_id_for、adapter.local_import_spec
 #   · 手工导入支持裸 JWT、Bearer 前缀、整段 Cookie 里的 xhx_token / access_token。
 #     导入不联网，首次刷新 / 探活在 refresh_account 或第一次对话时发生。
 #   · uid 派生优先 JWT 里的 user_id / userId / uid / userID / sub；拿不到才退回凭证
 #     哈希。不能用 refresh token 哈希：它每次轮换都会变。
 #     → store.derive_uid
 
-# 设备绑定 / 心跳（记录，不实现）
+# 设备绑定 / 心跳（记录；1.3.6 runtime heartbeat 仅协议 helper）
 #   · 绑定端点 POST /api/web/auth/v1/devices_current_bind（**复数 + 下划线**；猜的
 #     /device*、/bind* 路径一律 404）。body：
 #       {client_device_id_source:"unknown", client_device_id:<uuid>,
@@ -514,56 +602,89 @@
 #     写操作：已绑会话重复 bind 回业务码 100002（「已有设备」= 成功态，不是失败），
 #     此时从 GET /api/web/auth/v1/user_info 的 data.trusted_device.device_id 取回
 #     服务端 id。
-#   · 心跳 POST /api/web/auth/v1/devices_current_heartbeat，body `{}`，头里的
+#   · 旧设备心跳 POST /api/web/auth/v1/devices_current_heartbeat，body `{}`，头里的
 #     X-Client-Device-ID 仍是 `client_device_id`，让设备保持 online；收到
 #     `device_bind_required`（绑定丢失）时用**同一个** id 重新 bind 即可恢复。
+#   · **1.3.6 运行时心跳（`runtimeHeartbeat.js`）**：
+#       GET /api/web/desktop/v1/runtime/hb
+#     期望 HTTP 204，best-effort：`AbortSignal.timeout(5000)`，不刷新凭证、
+#     不重试、不阻塞 agent。头来自主进程 `getClientRequestInfo()`：
+#       Authorization: Bearer <token>
+#       X-Client-Name: raccoon-work
+#       X-Client-Version: 1.3.6（原始，无 v）
+#       X-Client-Platform: desktop-windows
+#       X-Client-Channel: official
+#       X-Org-Code: <org>（仅 org 非空且非 personal；个人版/空省略）
+#       X-Client-Device-Id / X-Client-OS-Version（仅设备身份存在时带，
+#         OS 版本取 device.osVersion）
+#       X-Raccoon-Runtime-Id（仅 runtime uuid 存在时带）
+#     `runtimeId(uuid, nowMs=Date.now())`：key = `uuid.toLowerCase()`，
+#     message = `String(Math.floor(nowMs / 300000))`，HMAC-SHA256 取前 16 字节，
+#     bytes[6]=(b&0x0f)|0x80、bytes[8]=(b&0x3f)|0x80，输出小写 8-4-4-4-12。
+#     本仓只提供 `client.runtime_id` / `client.runtime_heartbeat` protocol helper
+#     与离线测试，**不在适配器注册周期性调度器**（与「不做设备心跳」口径一致）。
 #   · `client_device_id` **必须终身不变**：换一个 id 再绑，上游回
 #     `device_session_mismatch` 并把设备标 suspicious。早期记录的「重复 bind 会
 #     永久锁死」据此修正为「换 id 重绑才锁死」，不是端点本身不可重入。
 #     （pi-provider-xhx `d7070650b6` / `0c47fcc80d`，2026-12-02 真机验证：
 #     bind 后 user_info 里 trusted_device.bound=true。）
-#   · 仍不实现：绑定 / 心跳需要按账号持久化 `client_device_id` 并周期性发心跳，本仓
-#     账号存储目前只保留导入时带出的客户端 device id（供聊天头用），没有服务端 id
-#     字段也没有调度器。手工 token 账号若从未在真机绑定过，聊天仍可能撞 200109；
-#     需要时用真机客户端登录一次再导入（导入会带出 clientDeviceId）。
+#   · 仍不实现：绑定需要按账号持久化 `client_device_id` 并维护服务端 device id
+#     字段，本仓账号存储目前只保留导入时带出的客户端 device id（供桌面端 / 对话
+#     头用），没有服务端 id 字段也没有调度器。手工 token 账号若从未在真机绑定过，
+#     聊天仍可能撞 200109；需要时用真机客户端登录一次再导入（导入会带出
+#     clientDeviceId）。
 
-# OAuth（记录，不实现；账户页用「手工导入 / 本机导入」）
+# OAuth / IAM（记录，不实现登录；账户页用「手工导入 / 本机导入」）
 #   · GET /code/authorize?login_source=desktop&desktop_callback=loopback
 #     &appname=办公小浣熊客户端&state=<64 hex>&redirect=http://127.0.0.1:<port>/auth/callback
 #   · POST /api/web/auth/v1/login_with_authorization_code
 #     body {"authorization_code": code}
 #     → data.{access_token,refresh_token,office_identity,office_org_name,office_org_role}
 #   · 桌面回调 scheme：office-raccoon://auth/callback
+#   · 1.3.6 IAM 端点（`accountRequests.js`）：
+#       POST /api/web/auth/v1/iam/confirm
+#       POST /api/iam/v1/auth/logout          （注意前缀是 /api/iam/v1/auth）
+#       POST /api/iam/v1/auth/authorization_code
+#     `iam/logout` 要求 HTTP ok 且 `data.revoked === true`；`iam/confirm` 要求
+#     HTTP ok 且 `code === 0`。主进程 `confirmIam` 发 body `{}`，渲染器
+#     `confirmRequired` 发本地归因 JSON（并额外带 X-Client-Platform / Version /
+#     Device-ID）；confirm 超时 10s。错误码 200901~200905 归业务/服务错误，
+#     不是登录失效。本仓实现 `client.iam_confirm(token, body=None, *, account=None)`
+#     （默认 body `{}`；传 account 时补渲染器三头）与 `session_info` 的 200901
+#     自动 confirm 重试，**不提供 IAM 登录页面 / 登出流程**。
 
 # 客户端指纹
 #   · host_client_info: name=@raccoon/office-desktop、
-#     platform=desktop-windows-x64、version=v1.3.3、channel=official
-#     （1.3.3 的 `buildClientInfo`：`normalizeClientVersion(app.getVersion())`
+#     platform=desktop-windows-x64、version=v1.3.6、channel=official
+#     （1.3.6 的 `buildClientInfo`：`normalizeClientVersion(app.getVersion())`
 #     补 `v` 前缀，`normalizeDesktopPlatform(win32,x64)=desktop-windows-x64`）。
-#     clientInfo.version=1.3.3（2026-12-17 本机安装版实测：asar package.json
-#     1.3.3，内置 box-agent-runtime 1.0.8；旧记录 1.3.2 / 1.3.0，runtime
-#     1.0.7，再早是 1.2.7）。
-#   · **两套头，不要合并**：
-#       - 渲染器接口（目录 / 积分 / 签到 / setting_info / user_info）：UA 归一
-#         `X-Client-Platform=desktop-windows`，版本头 `X-Client-Version=v1.3.3`，
-#         桌面端接口再补 `X-Client-Device-ID`；**没有** x-client-name / channel。
-#         1.3.3 渲染器头模块（chunk 97965 的 29900 / headerAdapter）实测是
-#         `Authorization: Bearer` + 有值才带 `X-Org-Code` + `X-Raccoon-Language`，
-#         与上面一致。
+#     clientInfo.version=1.3.6（2026-12-21 复核本机安装版：asar package.json
+#     1.3.6，name=`@raccoon/office-desktop`，clientName=`raccoon-work`，内置
+#     box-agent-runtime 1.0.9；1.3.3 时为 runtime 1.0.8，更早 1.3.2 / 1.3.0
+#     runtime 1.0.7，再早是 1.2.7）。
+#   · **多套头，不要合并**：
+#       - 渲染器接口（目录 / 积分 / 签到 / setting_info / user_info）：
+#         1.3.6 `runtimeAdapter.getClientInfo()` 按 UA 归一
+#         `X-Client-Platform=desktop-windows`、`X-Client-Version=v1.3.6`，
+#         桌面端接口再补 `X-Client-Device-ID`；`X-Raccoon-Language: zh`；
+#         `X-Org-Code` 仅在 runtimeAdapter.getOrgCode() 为真值时附带（空串 /
+#         `personal` 省略）。`fetchWithAuth` 的 `createHeaders` **没有**
+#         `X-Client-Name` / `X-Client-Page` / channel（1.3.3 chunk 97965 模块
+#         29900 headerAdapter 同口径）。
 #         → constants.CLIENT_PLATFORM / CLIENT_VERSION、client._headers
 #       - 对话请求：由 box-agent-runtime 的 OpenAI SDK 拼头，带
 #         `x-client-name=@raccoon/office-desktop`、`x-client-platform=
-#         desktop-windows-x64`、`x-client-version=v1.3.3`、`x-client-channel=
+#         desktop-windows-x64`、`x-client-version=v1.3.6`、`x-client-channel=
 #         official`（见「上游与鉴权」）。
 #         → client._chat_headers
-#       - 1.3.3 的 `box_agent.client_info.headers_for_url` 里**确实有**
+#       - box-agent `client_info.headers_for_url` 里**确实有**
 #         `x-client-device-id` 一项，但取值是 `self.device_id`，经
 #         `_clean_header_value` 过滤——空串不落头。而 `device_id` 只从 ACP meta 的
 #         `host_client_info` 读（`ClientInfo.from_meta` 的 `device_id`/`deviceId`
 #         别名），主进程的 `buildBoxAgentClientInfo` 只产
 #         name/platform/version/os_version/channel，**从不填 device_id**，所以线上
-#         这条头永远是空的、不会发出。本仓 `_chat_headers` 不带它是对的，理由从
-#         「官方没有这个字段」精确成「官方有这个字段但取值为空」。
+#         这条头永远是空的、不会发出（1.3.6 复核相同）。本仓 `_chat_headers`
+#         不带它是对的，理由从「官方没有这个字段」精确成「官方有这个字段但取值为空」。
 #       - 官方对话还带第三组 **agent 关联头**：`X-RACCOON-Session-ID`（每个会话
 #         稳定）、`X-RACCOON-Turn-ID`（每次 HTTP 尝试新 UUID）、`X-RACCOON-Title`、
 #         `X-RACCOON-Call-Kind`（`box_agent.llm.base._agent_headers`，空值不落头）。
@@ -572,69 +693,127 @@
 #         而会话/轮次 id 需要一个本仓目前没有的「网关侧会话」概念。差异已记录，
 #         未实测证明它是风控判据（200109 的判据是 UA + x-client-* + Stainless 三组
 #         同现）；若后续 200109 频发，再评估补这一组并想清楚 Title 该写什么。
-#   · **不要拿 1.3.3 的 `startHostedModelRelay` 当对话头依据**：它只发
+#   · **不要拿 `startHostedModelRelay` 当对话头依据**：它只发
 #     `content-type` + `authorization` 两个头，但那是
 #     `src/main/preview/hostedModelRelay.ts`——预览沙箱给 ACP agent 用的**本机回环
 #     代理**（`127.0.0.1:0`、随机 32 hex 令牌、最多 2 并发、`tools` 必须为空、
 #     65s 超时），不是渲染器/agent 真正打上游的那条路。pi-provider `2a4a97fdb9`
 #     据此把对话头砍到两个头，看错了路径；本仓不改 `_chat_headers`。
-#       - 主进程 API 请求另有 `buildClientHeaders`（`X-Client-Name` 取
-#         package.json 的 `clientName='raccoon-work'`，加
-#         `X-Client-Platform/Version/Page`），**只用于主进程自己的接口**，
-#         渲染器 `fetchWithAuth` 领取头里没有这一族，本仓不混用。
-#     版本头只是声明，上游不按它做严格校验（1.2.7 / 1.3.0 / 1.3.2 / 1.3.3 都
-#     实测可通）；2026-12-14 对 grant 做过最小头 / 渲染器头 / 本仓现状头三组
-#     对照，全部 200，多带 `X-Client-Device-ID`、`Accept-Language`、空
-#     `X-Org-Code` 无害。
+#       - 主进程 API / 诊断头另有 `clientRequestHeaders`（1.3.6
+#         `build/electron/main/api/requestHeaders.js` + `shared/client/requestHeaders.js`
+#         `buildClientHeaders`）：`X-Client-Name` 取 package.json 的
+#         `clientName='raccoon-work'`，加 `X-Client-Platform='desktop-windows'`、
+#         `X-Client-Version=1.3.6`（原始 `app.getVersion()`，**无 v**）和
+#         `X-Client-Page`（默认 `background`）；`window.desktopClient.getRequestHeaders()`
+#         同族。**只用于主进程自己的接口 / 诊断 / runtime hb**，渲染器
+#         `fetchWithAuth` 领取头里没有这一族，本仓不混用。
+#       - 主进程 `accountRequests`（`user_info` / `refresh` / `iam/confirm` 等）只发
+#         `Content-Type: application/json` + 可选 `Authorization`；`refresh` 额外
+#         带当前 access 的 Authorization；`iam/confirm` 渲染器调用才带
+#         `X-Client-Platform/Version/Device-ID`。
+#     版本头只是声明，上游不按它做严格校验（1.2.7 / 1.3.0 / 1.3.2 / 1.3.3 / 1.3.6
+#     都实测可通；grant 的 `X-Client-Version` 渲染器侧强制 `v1.3.6`）；
+#     2026-12-14 对 grant 做过最小头 / 渲染器头 / 本仓现状头三组对照，全部 200，
+#     多带 `X-Client-Device-ID`、`Accept-Language` 无害；1.3.6 起按官方口径空 /
+#     personal 的 `X-Org-Code` 省略。
 #   · 第三方实现 pi-provider-xhx 的 `identityHeaders()` 在每个请求上都带
 #     x-client-name / x-client-channel，并把 x-client-platform 写成
-#     desktop-windows-x64；它抄的是 1.1.0 包的常量。本仓按上面的两套头分别对齐
+#     desktop-windows-x64；它抄的是 1.1.0 包的常量。本仓按上面的头族分别对齐
 #     真机，**不在渲染器接口上凭空补 name / channel**，也不把它的 Platform 改成
 #     x64 形态——头集混搭比少两个头更像伪造。
 
-# 安装版 1.3.3 复核（2026-12-17，本机 asar 解包 + 真机日志）
+# 安装版 1.3.6 复核（2026-12-21，本机 asar 解包 + 静态源码核对；构建 2026-12-18）
+#   · 安装路径 D:\Program Files\@raccoonoffice-desktop，asar package.json 1.3.6，
+#     name=`@raccoon/office-desktop`、clientName=`raccoon-work`；内置
+#     box-agent-runtime 1.0.9 / OpenAI SDK 2.8.0；config.yaml 的 api_base / model
+#     与 1.3.2 / 1.3.3 相同（`sn-deepseek-v4-1-flash-1017`）；每日领取接口路径、
+#     错误码 1000201~1000207（无 1000208）、balance/bills/setting_info 与
+#     boxAgentConfig 的 max_tokens 常量（80000 / 63999 / lightweight 名单）未变。
+#   · 权威源码落点（asar 解包目录）：
+#       - 目录解析  build/src/lib/agent/localAgentModelRoutingCore.js
+#                   （normalizeLocalAgentRoutingCatalog）
+#       - 展示/计费 build/electron/main/client/models/hostedModelPresentation.js
+#       - 目录拉取 / sessionPoints build/electron/main/client/models/hostedModels.js
+#       - 思考档位 build/shared/client/raccoon-thinking.js / reasoning.js
+#       - 请求头   build/electron/main/api/requestHeaders.js +
+#                  build/shared/client/requestHeaders.js +
+#                  out/_next/static/chunks/{97965,73119,64832,82852}（headerAdapter /
+#                  runtimeAdapter / fetchWithAuth）
+#       - IAM      build/electron/main/client/account/accountRequests.js +
+#                  build/shared/client/iamToken.js
+#       - 心跳     build/electron/main/client/runtimeHeartbeat.js
+#       - 账户文件 build/electron/main/agent/boxAgentAuthFile.js /
+#                  boxAgentProfilePath.js / desktopAuthState.js /
+#                  clientProfile.js
+#       - 设备身份 build/electron/main/remote/connectors/mobile/device/
+#                  desktopDeviceIdentity.js
+#       - 每日领取 out/_next/static/chunks/97965（模块 6176）
+#   · 本轮按 1.3.6 对齐的事实：
+#       - CLIENT_VERSION=v1.3.6（渲染器 / 对话 / points/grant）、
+#         CLIENT_VERSION_RAW=1.3.6（主进程诊断头 / runtime hb）、
+#         CLIENT_DIAGNOSTIC_NAME=raccoon-work、IAM_AUTH_BASE / IAM_ISSUER /
+#         IAM_CONFIRM_PATH / IAM_LOGOUT_PATH / IAM_AUTHORIZATION_CODE_PATH /
+#         SESSION_POINTS_PATH / RUNTIME_HEARTBEAT_PATH / IAM_CONFIRM_TIMEOUT /
+#         RUNTIME_HEARTBEAT_TIMEOUT / RUNTIME_ID_WINDOW_MS；
+#       - `X-Org-Code` 空串 / personal 省略（渲染器、主进程诊断 hb、对话头同口径）；
+#       - refresh 请求带当前 access 的 Authorization（renderer / 主进程；scheduleAuth
+#         不带）；IAM access 不可 refresh、`iam_token_is_valid` 校验规则；
+#       - IAM 200901~200905 归 502 service_error 不标 401；`user_info` 200901 自动
+#         `iam_confirm({})` 后重试一次；`client.iam_confirm` body / 头族 / 错误处理；
+#       - 1.3.6 `sessionPoints`（enterprise local 返回 None、仅 cloud 追加 query、
+#         最小 Authorization + 条件 X-Org-Code 头、非 2xx / code!==0 抛错、
+#         `total_points_consumed` 有限非负数字校验）；
+#       - 1.3.6 `runtimeHeartbeat`（GET runtime/hb、204、5s 超时、best-effort、
+#         头族与 runtimeId HMAC 算法），仅 helper + 离线测试，不注册调度器；
+#       - `normalizeRaccoonThinking` 校验（managed 缺省 true / 存在必须 bool，
+#         !managed、managed&&!supported 分支，display_levels[{value,label}] 非空
+#         label、严格递增、首末档、default_level 精确匹配）；本仓输出同时带
+#         `display_levels` 与兼容 `levels`，缺 label 的 1.3.2 快照项回退 value；
+#       - auth.json 5 字段 trim、IAM access 丢弃 refresh；BOX_AGENT_HOME 专用目录
+#         校验；企业 `~/.box-agent-<id>`、`%APPDATA%/raccoon-enterprise-<id>`、
+#         device identity schemaVersion=1；本地导入 manifest 新条目。
+#   · 1.3.6 `hostedModels.js` 的 `X-Raccoon-Client-Type: web` 云计费头：仅在
+#     `BOX_AGENT_RUNTIME_LOCATION=cloud` 且 POST `/api/web/llm/v2/images/gen` 或
+#     `/images/edits` 时由 `apply_cloud_billing_header` 附加；本仓 raccoon 适配层
+#     只转发纯文本对话，不走图片生成，未发送该头。
+#   · **有意不跟**：
+#       · `hostedModelImageInput = model.tags.includes('vision')`。标签实测两个方向
+#         都错，本仓继续以 constants.MEASURED_VISION 覆盖。
+#       · 目录 chat 分类上的 `default_model`（1.3.6 会 trim 后与 models[].name
+#         精确匹配、命中再换成 model_name，最终不在集合内就用 models[0].name）。
+#         本仓 `parse_catalog` 只回模型列表，默认模型由 constants.DEFAULT_MODEL /
+#         平台设置决定，属运行策略。
+#       · 1.3.6 真机目录未重新抓取，DEFAULT_MODELS 仍是 2026-12-14 1.3.2 的 11 条
+#         快照；为兼容快照缺 `label` 的档位，`_thinking_of` 保留 label 回退和
+#         `levels` 兼容字段。真机目录正常会带 `label`。
+
+# 安装版 1.3.3 复核（2026-12-17，本机 asar 解包 + 真机日志；历史记录）
 #   · 安装路径 D:\Program Files\@raccoonoffice-desktop，asar package.json 1.3.3，
 #     box-agent-runtime 1.0.8；config.yaml 的 api_base / model 与 1.3.2 相同
 #     （sn-deepseek-v4-1-flash-1017）；raccoon.log 里 ACP metaKeys 仍含
 #     `raccoon_thinking_level` / `host_client_info` / `llm_binding`。
-#   · 权威源码落点：
-#       - 目录解析  build/src/lib/agent/localAgentModelRoutingCore.js
-#                   （normalizeLocalAgentRoutingCatalog）
-#       - 展示/计费 build/electron/main/client/models/hostedModelPresentation.js
-#       - 目录拉取 build/electron/main/client/models/hostedModels.js
-#       - 思考档位 build/.../raccoon-thinking.js / reasoning.js
-#       - 请求头   build/electron/main/api/requestHeaders.js +
-#                  build/shared/client/requestHeaders.js +
-#                  out/_next/static/chunks/97965（模块 29900 headerAdapter）
-#       - 积分/账单/领取 out/_next/static/chunks/97965（模块 6176）
 #   · 本轮按它对齐的事实：CLIENT_VERSION=v1.3.3、目录 chat-only + code===0、
 #     params 优先 / max_tokens 只认 params、ability_level / billing_* /
 #     points_multiplier 展示字段、标签归一、目录超时重试 500ms、目录 401
 #     强制刷新一次、bills 的 cursor/has_more 兜底、领取的有限数字校验。
-#   · **有意不跟**：1.3.3 `normalizeRaccoonThinking` 对 `display_levels` 要求每项
-#     有非空 `label` 且索引严格递增（首项 level_1、末项 level_5）。本仓内置
-#     快照的 `display_levels` 只有 `value`，照抄会让所有模型丢掉思考档位；本仓
-#     继续输出内部形状 `{supported, can_disable, levels, default_level}`，不引入
-#     label 校验。
-#   · **有意不跟**：`hostedModelImageInput = model.tags.includes('vision')`。标签
-#     实测两个方向都错，本仓继续以 constants.MEASURED_VISION 覆盖。
-#   · **有意不跟**：目录 chat 分类上的 `default_model`（1.3.3 会 trim 后与
-#     models[].name 精确匹配、命中再换成 model_name，最终不在集合内就用
-#     models[0].name）。本仓 `parse_catalog` 只回模型列表，默认模型由
-#     constants.DEFAULT_MODEL / 平台设置决定，属运行策略。
+#   · 1.3.3 当时「有意不跟」thinking label 校验；**1.3.6 已改为跟随校验**，仅保留
+#     缺 label 回退与 `levels` 兼容字段（见上）。
 
 # 有意偏离
 #   · 不引入参考仓的 Go 运行时 / 账号池 / 面板；选号 / 冷却 / 亲和按 token-farm 口径。
 #   · 不实现网页扫码登录：OAuth 回环回调需要常驻回调端口，面板已有手工导入与本机
 #     客户端导入两条路径。
-#   · 不做设备绑定 / 心跳：端点本身幂等（重复 bind 回 100002），但需要按账号持久化
-#     `client_device_id` 并周期性发心跳；本仓账号存储没有服务端 device id 字段，也
-#     没有调度器。需要绑定态时由用户在真机客户端登录一次再导入（导入会带出
-#     clientDeviceId）。详见「设备绑定 / 心跳」。
+#   · 不做设备绑定 / 不发周期性心跳：端点本身幂等（重复 bind 回 100002），但需要
+#     按账号持久化 `client_device_id` 并维护服务端 device id / 调度器；本仓账号存储
+#     没有服务端 device id 字段，也没有调度器。1.3.6 的 `runtime/hb` 与 `runtimeId`
+#     只提供 protocol helper + 离线测试，不在适配器注册周期性任务。需要绑定态时由
+#     用户在真机客户端登录一次再导入（导入会带出 clientDeviceId）。详见「设备绑定 /
+#     心跳」。
 #   · 不按目录的 vision 标签决定是否接受图片（标签实测两个方向都错过）。
-#   · 不做 IAM 登录 + 页面启动补发积分：本仓本就只做「本机客户端导入 + 手工 token」，
-#     签到走「先领取再查 bills(type=income) 当天发放」，已覆盖「未过期旧积分不算今日
-#     已签」，没有可复用的 IAM 登录面。
+#   · 不做 IAM 登录面 / 页面启动补发积分：本仓只做「本机客户端导入 + 手工 token」，
+#     签到走「先领取再查 bills(type=income) 当天发放」，已覆盖「未过期旧积分不算今天
+#     已签」。1.3.6 已识别 IAM token、按 IAM 口径不 refresh、在 user_info 200901 时
+#     自动 confirm 重试，并提供 `iam_confirm` helper，但不提供 IAM 登录 / 登出页面。
 
 # 未同步评估（coding2api，2026-12-03，checked 163664b4..06ff8427）
 #   · `de712f4f8d` 模型级负缓存：本仓没有 `"1005"` 宽匹配，该码已按模型错误 400

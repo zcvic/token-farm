@@ -13,12 +13,18 @@
   · `reasoning_effort` 只做半套校验（垃圾值也可能 200），默认不往下传；
   · 积分是「每请求扣 1 分」而不是按 token 计费；
   · 每日积分：1.2.x 走登录发放 / setting_info 懒发放，1.3.0 另有
-    `points/v2/daily-claim` 显式领取（需要前端阿里云滑块验证码）。
+    `points/v2/daily-claim` 显式领取（需要前端阿里云滑块验证码）；
+  · 1.3.6 新增 IAM 登录态：`iam/confirm`（200901 自动确认后重试一次）、
+    IAM access 不可 refresh；桌面端另有 `sessions/{id}/points-consumed` 与
+    `runtime/hb` 心跳（均见 `docs/reference/raccoon-ref.txt`）。
 """
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
+import math
 import os
 import platform
 import re
@@ -26,7 +32,7 @@ import time
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, AsyncIterator
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import httpx
 
@@ -45,7 +51,8 @@ __all__ = [
     'daily_reward', 'daily_grants', 'daily_grant_on',
     'reward_day', 'streak_days', 'expire_packs', 'bill_is_today',
     'bill_grant_time', 'bill_biz_type', 'bill_created_at',
-    'session_info', 'session_needs_relogin',
+    'session_info', 'session_needs_relogin', 'session_points',
+    'iam_confirm', 'runtime_id', 'runtime_heartbeat', 'classify',
     'beijing_date', 'is_risk_control', 'is_stream_unavailable',
     'is_model_rate_limited',
 ]
@@ -134,15 +141,41 @@ def _selected_proxy(proxy: str | None) -> str:
     return str(proxy).strip()
 
 
+def _org_code(account: object) -> str:
+    """账号的企业组织码；个人版 / 空值统一成空串（不发送 X-Org-Code）。"""
+    if not isinstance(account, dict):
+        return ''
+    raw = str(account.get('orgCode') or account.get('org_code')
+              or account.get('X-Org-Code') or '').strip()
+    return '' if raw == 'personal' else raw
+
+
+def _account_headers(token: str = '') -> dict[str, str]:
+    """1.3.6 主进程 `accountRequests` 的最小账户请求头。
+
+    `user_info` / `refresh` / `iam/confirm` 等由 Electron 主进程发，只有
+    `Content-Type: application/json` 与可选的 `Authorization`，**没有** UA /
+    Accept / X-Org-Code / X-Raccoon-Language（那是渲染器 `fetchWithAuth` 头族）。
+    """
+    out = {'Content-Type': 'application/json'}
+    auth = str(token or '').strip()
+    if auth:
+        out['Authorization'] = f'Bearer {auth}'
+    return out
+
+
 def _headers(account: dict, token: str, *, desktop: bool = False,
              accept: str = 'application/json') -> dict[str, str]:
     """**渲染器接口**共用的头（目录 / 积分 / 签到 / user_info），不是对话头。
 
-    注意：官方**对话**走的是另一套头（见 `_chat_headers`），不要把两者混为
-    一套。这里给的是渲染器（Electron 主进程 / 网页）调后端接口的形状：
-    `Authorization`、浏览器 UA、`X-Org-Code`（个人版空串）与
-    `X-Raccoon-Language`；`desktop=True` 再补 `X-Client-*`：桌面端接口
-    （模型目录 / 每日积分领取）要带，设备号优先用客户端自己的
+    1.3.6 渲染器 `fetchWithAuth` 的 `createHeaders` 形状：`Content-Type`、
+    `Authorization`、浏览器 UA、`X-Client-Platform`、`X-Client-Version`、
+    `X-Client-Device-ID` 与 `X-Raccoon-Language`（`headerAdapter` 加的）；
+    `X-Org-Code` 只在组织码非空（非个人版）时附带。注意 `createHeaders`
+    **没有**主进程诊断头 `X-Client-Name` / `X-Client-Page`。
+
+    `desktop=True` 是渲染器桌面端头（多 `Accept-Language`），桌面端接口
+    （每日积分领取 / setting_info / 目录）走它，设备号优先用客户端自己的
     `clientDeviceId`。
 
     设备号必须与绑定 / 心跳一致，否则上游当「另一台设备」，绑定失效即风控。
@@ -152,9 +185,11 @@ def _headers(account: dict, token: str, *, desktop: bool = False,
         'Content-Type': 'application/json',
         'Accept': accept,
         'User-Agent': C.USER_AGENT,
-        'X-Org-Code': str(account.get('orgCode') or account.get('org_code') or ''),
         'X-Raccoon-Language': C.RACCOON_LANGUAGE,
     }
+    org = _org_code(account)
+    if org:
+        out['X-Org-Code'] = org
     if desktop:
         from . import store  # noqa: PLC0415 —— 只读设备号派生
         out.update({
@@ -294,6 +329,12 @@ def classify(status: int, payload: object,
     if code in C.LOGIN_EXPIRED_CODES:
         return PlatformError(message, status=401, code='login_expired',
                              payload=payload)
+    # 1.3.6 IAM 业务错误（200901~200905）：主进程 accountRequests 归为
+    # `service` 业务错误，渲染器 200901 会走 IAM confirm；**不是**登录失效，
+    # 不能标 401（否则账号会被误标失效摘出号池）。保留 payload 给调用方判断。
+    if code in C.IAM_BUSINESS_CODES:
+        return PlatformError(message, status=502, code='service_error',
+                             payload=payload)
     if code in C.RISK_CONTROL_CODES:
         seconds = (C.RISK_CONTROL_COOLDOWN_UNOFFICIAL
                    if code == 200109 else C.RISK_CONTROL_COOLDOWN)
@@ -389,25 +430,38 @@ async def _read_error(response: httpx.Response) -> tuple[str, object]:
 
 
 # ── 鉴权 ────────────────────────────────────────────────────
-async def refresh(refresh_token: str, *, proxy: str | None = None,
+async def refresh(refresh_token: str, *, access_token: str = '',
+                  proxy: str | None = None,
                   timeout: float = C.REFRESH_TIMEOUT) -> dict:
     """`POST /api/web/auth/v1/refresh` → 一对新 token。
 
-    请求体只有 `{"refresh_token": ...}`（参数名写错会回 100002），不带
-    `Authorization`。成功时上游可能不返回新的 refresh（此时沿用旧值）。
+    1.3.6 的渲染器 `refreshTokenRequest` 与主进程 `accountRequests.refresh`
+    都在请求头带 `Authorization: Bearer <当前 access>`（定时任务
+    `scheduleAuth` 不带）。请求体只有 `{"refresh_token": ...}`，参数名写错会
+    回 100002。IAM access（`iss` 以 `/iam` 结尾）**不可刷新**：直接按
+    登录失效返回，不打上游。成功时上游可能不返回新的 refresh（此时沿用旧值）。
     """
     key = str(refresh_token or '').strip()
     if not key:
         raise PlatformError('缺少 refresh token', status=401,
                             code='login_expired')
+    from . import store  # noqa: PLC0415 —— 复用 JWT 解析 / IAM 识别
+    access = str(access_token or '').strip()
+    if access and store.is_iam_token(access):
+        raise PlatformError('小浣熊 IAM 登录态不支持刷新，请重新登录',
+                            status=401, code='login_expired')
+    headers = {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        'User-Agent': C.USER_AGENT,
+    }
+    if access:
+        headers['Authorization'] = f'Bearer {access}'
     try:
         response = await _request(
             'POST', C.AUTH_BASE + C.REFRESH_PATH,
             body={'refresh_token': key},
-            headers={'Content-Type': 'application/json',
-                     'Accept': 'application/json',
-                     'User-Agent': C.USER_AGENT},
-            proxy=proxy, timeout=timeout)
+            headers=headers, proxy=proxy, timeout=timeout)
     except httpx.HTTPError as exc:
         raise _network_error(exc) from exc
     payload = _json(response)
@@ -416,18 +470,19 @@ async def refresh(refresh_token: str, *, proxy: str | None = None,
         raise error
     body = payload if isinstance(payload, dict) else {}
     data = body.get('data') if isinstance(body.get('data'), dict) else body
-    access = str(data.get('access_token') or data.get('accessToken') or '').strip()
+    access_new = str(data.get('access_token') or data.get('accessToken')
+                     or '').strip()
     new_refresh = str(data.get('refresh_token') or data.get('refreshToken')
                       or '').strip()
-    if not access:
+    if not access_new:
         raise PlatformError('小浣熊刷新响应里没有 access_token', status=502,
                             code='oauth_bad_response', payload=payload)
-    from . import store  # noqa: PLC0415 —— 复用 JWT 解析
-    access_exp = store.jwt_exp(access) or (time.time() + C.ACCESS_TTL_SECONDS)
+    access_exp = store.jwt_exp(access_new) or (
+        time.time() + C.ACCESS_TTL_SECONDS)
     refresh_exp = (store.jwt_exp(new_refresh) if new_refresh else 0) \
         or (time.time() + C.REFRESH_TTL_SECONDS)
     return {
-        'access_token': access,
+        'access_token': access_new,
         'refresh_token': new_refresh,
         'expires_at': access_exp,
         'refresh_expires_at': refresh_exp,
@@ -445,8 +500,54 @@ async def probe(token: str, *, proxy: str | None = None,
     return {'state': 'ok', 'models': len(models), 'message': ''}
 
 
+async def iam_confirm(token: str, body: dict | None = None, *,
+                      account: dict | None = None,
+                      proxy: str | None = None,
+                      timeout: float = C.IAM_CONFIRM_TIMEOUT) -> dict:
+    """`POST /api/web/auth/v1/iam/confirm`（1.3.6 IAM 会话确认）。
+
+    主进程 `accountRequests.confirmIam` 只在 IAM access 有效、且业务码为
+    200901 时调用，body 为 `{}`；渲染器 `confirmRequired` 传本地归因 JSON，
+    并额外带 `X-Client-Platform` / `X-Client-Version` / `X-Client-Device-ID`。
+    成功要求 HTTP ok 且 `code === 0`。
+    """
+    auth = str(token or '').strip()
+    if not auth:
+        raise PlatformError('缺少 access token', status=401,
+                            code='login_expired')
+    payload_body = dict(body) if isinstance(body, dict) else {}
+    headers = _account_headers(auth)
+    if account is not None:
+        from . import store  # noqa: PLC0415 —— 只读设备号派生
+        headers.update({
+            'X-Client-Platform': C.CLIENT_PLATFORM,
+            'X-Client-Version': C.CLIENT_VERSION,
+            'X-Client-Device-ID': store.device_id_for(account),
+        })
+    try:
+        response = await _request(
+            'POST', C.AUTH_BASE + C.IAM_CONFIRM_PATH,
+            token=auth, body=payload_body, headers=headers,
+            proxy=proxy, timeout=timeout)
+    except httpx.HTTPError as exc:
+        raise _network_error(exc) from exc
+    payload = _json(response)
+    error = classify(response.status_code, payload, '确认小浣熊 IAM 会话失败')
+    if error is not None:
+        raise error
+    code = payload.get('code') if isinstance(payload, dict) else None
+    if not (200 <= response.status_code < 300) \
+            or isinstance(code, bool) or code != 0:
+        raise PlatformError(
+            _message_of(payload) or '确认小浣熊 IAM 会话失败',
+            status=502, code='iam_confirm_failed', payload=payload)
+    data = payload.get('data') if isinstance(payload, dict) else None
+    return data if isinstance(data, dict) else {}
+
+
 async def session_info(token: str, *, proxy: str | None = None,
-                       timeout: float = C.BALANCE_TIMEOUT) -> dict:
+                       timeout: float = C.BALANCE_TIMEOUT,
+                       account: dict | None = None) -> dict:
     """`GET /api/web/auth/v1/user_info` → 会话状态（只读、幂等）。
 
     每日积分只在**当天第一次网页登录**时补发，所以「今天没到账」有两种截然
@@ -455,20 +556,164 @@ async def session_info(token: str, *, proxy: str | None = None,
 
     只有这个接口会说会话是否可信（`data.trusted_device`），别的接口都读不到。
     读不到就当「不知道」，不据此下结论。
+
+    1.3.6：主进程 `accountRequests` 用最小账户头发 `user_info`；若业务码
+    `200901` 且当前是有效 IAM token，自动 `iam/confirm`（body `{}`）后重试
+    一次（要求 token 未变化）。
     """
-    try:
-        response = await _request(
-            'GET', C.AUTH_BASE + C.USER_INFO_PATH, token=token,
-            headers=_headers({}, token), proxy=proxy, timeout=timeout)
-    except httpx.HTTPError as exc:
-        raise _network_error(exc) from exc
-    payload = _json(response)
+    auth = str(token or '').strip()
+
+    async def once() -> tuple[httpx.Response, object]:
+        try:
+            response = await _request(
+                'GET', C.AUTH_BASE + C.USER_INFO_PATH, token=auth,
+                headers=_account_headers(auth), proxy=proxy, timeout=timeout)
+        except httpx.HTTPError as exc:
+            raise _network_error(exc) from exc
+        return response, _json(response)
+
+    response, payload = await once()
+    if _code_of(payload) == C.IAM_CONFIRM_REQUIRED_CODE and auth:
+        from . import store  # noqa: PLC0415 —— 复用 IAM 识别
+        if store.is_iam_token(auth):
+            if not store.iam_token_is_valid(auth):
+                raise PlatformError('小浣熊 IAM 登录态无效，请重新登录',
+                                    status=401, code='login_expired',
+                                    payload=payload)
+            await iam_confirm(auth, {}, account=account, proxy=proxy,
+                              timeout=min(timeout, C.IAM_CONFIRM_TIMEOUT))
+            response, payload = await once()
     error = classify(response.status_code, payload, '查询小浣熊会话状态失败')
     if error is not None:
         raise error
     body = payload if isinstance(payload, dict) else {}
     data = body.get('data') if isinstance(body.get('data'), dict) else body
     return data if isinstance(data, dict) else {}
+
+
+async def session_points(session_id: object, token: str, *,
+                         runtime_environment: str = '',
+                         enterprise_local: bool = False,
+                         account: dict | None = None,
+                         org_code: str = '',
+                         proxy: str | None = None,
+                         timeout: float = C.BALANCE_TIMEOUT) -> int | float | None:
+    """`GET /api/web/desktop/v1/sessions/{id}/points-consumed`（1.3.6）。
+
+    对齐 `hostedModels.sessionPoints`：
+      · 企业本地版直接返回 `None`（不发请求）；
+      · 只有 `runtime_environment == 'cloud'` 时追加
+        `?runtime_environment=cloud`；
+      · 请求头只有 `Authorization` 与条件 `X-Org-Code`；
+      · 非 2xx 或业务 `code !== 0` 都按「会话积分暂不可用」抛错；
+      · `data.total_points_consumed` 必须是有限非负数字，否则返回 `None`。
+    """
+    if enterprise_local:
+        return None
+    sid = quote(str(session_id if session_id is not None else ''), safe='')
+    url = f'{C.DESKTOP_BASE}{C.SESSION_POINTS_PATH}/{sid}/points-consumed'
+    if runtime_environment == 'cloud':
+        url += '?runtime_environment=cloud'
+    headers = {'Authorization': f'Bearer {token}'}
+    org = _org_code(account) if account is not None else ''
+    if not org:
+        raw_org = str(org_code or '').strip()
+        org = '' if raw_org == 'personal' else raw_org
+    if org:
+        headers['X-Org-Code'] = org
+    try:
+        response = await _request(
+            'GET', url, token=token, headers=headers,
+            proxy=proxy, timeout=timeout)
+    except httpx.HTTPError as exc:
+        raise PlatformError('会话积分暂不可用', status=502,
+                            code='network_error') from exc
+    payload = _json(response)
+    code = payload.get('code') if isinstance(payload, dict) else None
+    if not (200 <= response.status_code < 300):
+        raise PlatformError('会话积分暂不可用', status=502,
+                            code='session_points_unavailable',
+                            payload=payload)
+    if isinstance(payload, dict) and 'code' in payload and not (
+            isinstance(code, (int, float)) and not isinstance(code, bool)
+            and code == 0):
+        raise PlatformError('会话积分暂不可用', status=502,
+                            code='session_points_unavailable',
+                            payload=payload)
+    data = payload.get('data') if isinstance(payload, dict) else None
+    total = data.get('total_points_consumed') \
+        if isinstance(data, dict) else None
+    number = _nonneg_num(total)
+    if number is None:
+        return None
+    return int(number) if float(number).is_integer() else number
+
+
+def runtime_id(value: object, now_ms: int | float | None = None) -> str:
+    """1.3.6 `runtimeHeartbeat.runtimeId(uuid, nowMs)`。
+
+    HMAC-SHA256(key = `uuid.toLowerCase()`, message = `floor(nowMs/300000)`),
+    取 digest 前 16 字节，按 v4 形状改写第 6 / 8 字节，输出小写 8-4-4-4-12。
+    """
+    ms = time.time() * 1000 if now_ms is None else now_ms
+    window = math.floor(float(ms) / C.RUNTIME_ID_WINDOW_MS)
+    key = str(value if value is not None else '').lower().encode('utf-8')
+    digest = hmac.new(key, str(window).encode('utf-8'),
+                      hashlib.sha256).digest()[:16]
+    raw = bytearray(digest)
+    raw[6] = (raw[6] & 0x0F) | 0x80
+    raw[8] = (raw[8] & 0x3F) | 0x80
+    text = bytes(raw).hex()
+    return (f'{text[0:8]}-{text[8:12]}-{text[12:16]}-'
+            f'{text[16:20]}-{text[20:32]}')
+
+
+async def runtime_heartbeat(account: dict, token: str, *,
+                            uuid_value: str = '',
+                            device_id: str = '',
+                            os_version: str = '',
+                            proxy: str | None = None,
+                            timeout: float = C.RUNTIME_HEARTBEAT_TIMEOUT) -> bool:
+    """1.3.6 `runtimeHeartbeat.js` 的 `GET /api/web/desktop/v1/runtime/hb`。
+
+    best-effort：不刷新凭证、不重试；期望 HTTP 204，其它响应仅算失败。
+    头族来自主进程 `getClientRequestInfo()`：`X-Client-Name=raccoon-work`、
+    `X-Client-Version=1.3.6`（原始无 `v`）、`X-Client-Platform=desktop-windows`、
+    `X-Client-Channel=official`；`X-Org-Code` 仅在 org 非空且非 `personal` 时
+    附带；有设备身份才带 `X-Client-Device-Id` / `X-Client-OS-Version`；有
+    runtime uuid 才带 `X-Raccoon-Runtime-Id`。
+
+    只跑手动 / 测试用途，不在适配器里注册周期性调度器。
+    """
+    auth = str(token or '').strip()
+    if not auth:
+        return False
+    headers: dict[str, str] = {
+        'Authorization': f'Bearer {auth}',
+        'X-Client-Name': C.CLIENT_DIAGNOSTIC_NAME,
+        'X-Client-Version': C.CLIENT_VERSION_RAW,
+        'X-Client-Platform': C.CLIENT_PLATFORM,
+        'X-Client-Channel': C.CLIENT_CHANNEL,
+    }
+    org = _org_code(account)
+    if org:
+        headers['X-Org-Code'] = org
+    device = str(device_id or '').strip()
+    if device:
+        headers['X-Client-Device-Id'] = device
+        version_os = str(os_version or '').strip()
+        if version_os:
+            headers['X-Client-OS-Version'] = version_os
+    runtime_uuid = str(uuid_value or '').strip()
+    if runtime_uuid:
+        headers['X-Raccoon-Runtime-Id'] = runtime_id(runtime_uuid)
+    try:
+        response = await _request(
+            'GET', C.DESKTOP_BASE + C.RUNTIME_HEARTBEAT_PATH,
+            headers=headers, proxy=proxy, timeout=timeout)
+    except (httpx.HTTPError, OSError, ValueError):
+        return False
+    return response.status_code == 204
 
 
 def session_needs_relogin(info: object) -> str:
@@ -615,25 +860,101 @@ def _discounts_of(raw: dict) -> list[dict]:
 
 
 def _thinking_of(raw: dict) -> dict:
+    """归一 `params.raccoon_thinking`（1.3.6 `normalizeRaccoonThinking` 口径）。
+
+    1.3.6 权威输出含 `managed / supported / can_disable / display_levels
+    [{value,label}]`（仅 managed 时带 `default_level`），且要求每档带非空
+    `label`、档位严格递增、首档 `level_1`、多档末档 `level_5`。本仓离线兜底
+    快照（1.3.2 真机目录）的档位只有 `value`，所以这里保留宽容兜底：
+    `label` 缺失时回退成 `value`，同时继续输出 `levels: [value]` 供现有
+    内部调用方（`reasoning_efforts`）使用。其余校验（managed 类型、档位集合、
+    严格递增、首末档、default_level 精确匹配、!managed / !supported 分支）
+    与 1.3.6 一致，不合法整段丢弃。
+    """
     params = raw.get('params') if isinstance(raw.get('params'), dict) else {}
     config_value = params.get('raccoon_thinking') \
         if isinstance(params.get('raccoon_thinking'), dict) else \
         raw.get('raccoon_thinking')
     if not isinstance(config_value, dict):
         return {}
-    levels = config_value.get('display_levels')
+    managed = config_value['managed'] if 'managed' in config_value else True
+    supported = config_value.get('supported')
+    can_disable = config_value.get('can_disable')
+    if not isinstance(managed, bool) or not isinstance(supported, bool) \
+            or not isinstance(can_disable, bool):
+        return {}
+    levels_raw = config_value.get('display_levels')
+    if not isinstance(levels_raw, list):
+        return {}
+    if not managed:
+        if supported or can_disable or levels_raw \
+                or 'default_level' in config_value:
+            return {}
+        return {
+            'managed': False,
+            'supported': False,
+            'can_disable': False,
+            'display_levels': [],
+            'levels': [],
+        }
+    if not supported:
+        if not can_disable or levels_raw \
+                or config_value.get('default_level') != 'off':
+            return {}
+        return {
+            'managed': True,
+            'supported': False,
+            'can_disable': True,
+            'display_levels': [],
+            'levels': [],
+            'default_level': 'off',
+        }
+    order = ('off', 'level_1', 'level_2', 'level_3', 'level_4', 'level_5')
+    display: list[dict] = []
     values: list[str] = []
-    if isinstance(levels, list):
-        for item in levels:
-            if isinstance(item, dict) and item.get('value'):
-                values.append(str(item['value']))
-            elif isinstance(item, str) and item:
-                values.append(item)
+    previous = 0
+    for item in levels_raw:
+        if isinstance(item, dict):
+            value = item.get('value')
+            if not isinstance(value, str) or value not in order \
+                    or value == 'off':
+                return {}
+            if 'label' not in item:
+                # 1.3.2 兼容：旧目录 / 兜底快照的档位只有 `value`。
+                label = value
+            else:
+                label = item.get('label')
+                if not isinstance(label, str) or not label.strip():
+                    return {}
+                label = label.strip()
+        elif isinstance(item, str) and item.strip():
+            # 1.3.2 兼容：旧缓存里数组项可能直接是字符串。
+            value = item.strip()
+            if value not in order or value == 'off':
+                return {}
+            label = value
+        else:
+            return {}
+        index = order.index(value)
+        if index <= previous:
+            return {}
+        previous = index
+        display.append({'value': value, 'label': label})
+        values.append(value)
+    if not values or values[0] != 'level_1' \
+            or (len(values) > 1 and values[-1] != 'level_5'):
+        return {}
+    expected_default = 'off' if can_disable else 'level_1'
+    if config_value.get('default_level') != expected_default:
+        return {}
     return {
-        'supported': bool(config_value.get('supported')),
-        'can_disable': bool(config_value.get('can_disable')),
+        'managed': True,
+        'supported': True,
+        'can_disable': can_disable,
+        'display_levels': display,
+        # 兼容内部老字段：只保留 value 列表。
         'levels': values,
-        'default_level': str(config_value.get('default_level') or ''),
+        'default_level': expected_default,
     }
 
 
@@ -934,7 +1255,8 @@ def _chat_headers(account: dict, token: str, stream: bool) -> dict[str, str]:
         `x-client-channel=official`。
 
     **不要**把渲染器签到接口的 `X-Client-Device-ID` / `Accept-Language` /
-    `X-Raccoon-Language` 混进来：官方 `host_client_info` 根本没有 device_id，
+    `X-Raccoon-Language` 混进来：官方 `host_client_info` 的 device_id 取值为空
+    （`x-client-device-id` 字段存在但被 `_clean_header_value` 过滤不落头），
     这套多余头 + 非 UUID 的 `rc-<hex>` 设备号正是 200109「非官方客户端」的
     强指纹差。这里只做官方真实存在的头。
 
@@ -942,7 +1264,8 @@ def _chat_headers(account: dict, token: str, stream: bool) -> dict[str, str]:
     `Accept` 始终是 `application/json`（不是 `text/event-stream`）。
     """
     # X-Org-Code 是 box-agent `request_auth_headers` 在 hosted 模式下补的，
-    # 官方聊天也会带（个人版空串）。
+    # 官方聊天只在组织码非空且非 personal 时附带（个人版 HostedAuthSnapshot
+    # 映射成空串，不发送该头）。
     out: dict[str, str] = {
         'Accept': 'application/json',
         'Content-Type': 'application/json',
@@ -953,12 +1276,14 @@ def _chat_headers(account: dict, token: str, stream: bool) -> dict[str, str]:
         'X-Stainless-Arch': _stainless_arch(),
         'X-Stainless-Runtime': 'CPython',
         'X-Stainless-Runtime-Version': C.RUNTIME_PYTHON_VERSION,
-        'X-Org-Code': str(account.get('orgCode') or account.get('org_code') or ''),
         'x-client-name': C.CLIENT_NAME,
         'x-client-platform': C.CLIENT_RUNTIME_PLATFORM,
         'x-client-version': C.CLIENT_VERSION,
         'x-client-channel': C.CLIENT_CHANNEL,
     }
+    org = _org_code(account)
+    if org:
+        out['X-Org-Code'] = org
     os_version = _host_os_version()
     if os_version:
         out['x-client-os-version'] = os_version

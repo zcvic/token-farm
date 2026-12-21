@@ -8,7 +8,9 @@
   · v2 流式失败要退回 v1 非流式，再由 `synthesize_stream` 合成 SSE；
   · 签到：1.2.x 靠桌面端 `setting_info` 触发后核对账单；1.3.0 另有
     `points/v2/daily-claim` 显式领取（需要前端阿里云滑块验证码）；
-  · 积分只按「北京时间当天、points > 0」的条目汇总（01:30 前今天/前一天都算）。
+  · 积分只按「北京时间当天、points > 0」的条目汇总（01:30 前今天/前一天都算）；
+  · 1.3.6 新增 IAM 登录态（200901 自动 `iam/confirm` 后重试）与桌面端
+    `sessionPoints` / `runtime/hb`；IAM access **不可 refresh**，到期只能重登。
 """
 from __future__ import annotations
 
@@ -88,6 +90,42 @@ class RaccoonStoreTest(unittest.TestCase):
         self.assertTrue(public['has_refresh_token'])
         self.assertTrue(public['token_auto_refresh'])
         self.assertEqual(public['realm'], 'cn')
+
+    def test_iam_token_detection_and_validity(self) -> None:
+        """1.3.6 `iamTokenIsValid`：issuer 精确、sub 非空、exp 未过期且日期有效。"""
+        iam = _jwt(iss=C.IAM_ISSUER, sub='iam-user', user_id='u-1')
+        self.assertTrue(store.is_iam_token(iam))
+        self.assertFalse(store.is_iam_token(_jwt()))
+        self.assertFalse(store.is_iam_token(_jwt(iss=123)))
+        self.assertFalse(store.is_iam_token(''))
+        self.assertTrue(store.iam_token_is_valid(iam))
+        for bad in (
+                _jwt(iss=C.IAM_ISSUER + '/other', sub='x'),
+                _jwt(iss='https://xiaohuanxiong.com/iam2', sub='x'),
+                _jwt(iss=C.IAM_ISSUER, sub='   '),
+                _jwt(iss=C.IAM_ISSUER, sub=123),
+                _jwt(iss=C.IAM_ISSUER, sub='x', exp=int(time.time()) - 1),
+                _jwt(iss=C.IAM_ISSUER, sub='x', exp='1800000000'),
+                _jwt(iss=C.IAM_ISSUER, sub='x', exp=True),
+                # JS `new Date(exp * 1000)` 超出 ±8.64e15ms 是 Invalid Date。
+                _jwt(iss=C.IAM_ISSUER, sub='x', exp=10 ** 20),
+                _jwt(iss=C.IAM_ISSUER, sub='x', exp=0),
+                'not-a-jwt'):
+            with self.subTest(token=bad):
+                self.assertFalse(store.iam_token_is_valid(bad))
+
+    def test_public_account_marks_iam_and_hides_refresh(self) -> None:
+        """IAM access 不可刷新：对外必须报 `has_refresh_token=false`。"""
+        iam = _jwt(iss=C.IAM_ISSUER, sub='iam-user', user_id='u-42')
+        saved = store.save_account({
+            'uid': 'rc_iam', 'token': iam,
+            'refreshToken': _jwt(user_id='u-42')})
+        public = store.public_account(saved)
+        self.assertTrue(public['is_iam'])
+        self.assertFalse(public['has_refresh_token'])
+        self.assertFalse(public['token_auto_refresh'])
+        # 原始账号文件不动：这里只影响对外视图。
+        self.assertTrue(store.read_account('rc_iam')['refreshToken'])
 
     def test_safe_id_rejects_traversal(self) -> None:
         for bad in ('../x', 'a/b', 'a\\b', '', 'x' * 200):
@@ -341,6 +379,131 @@ class RaccoonCatalogTest(unittest.TestCase):
         sleep.assert_not_awaited()
 
 
+class RaccoonThinkingTest(unittest.TestCase):
+    """1.3.6 `normalizeRaccoonThinking` 的严格校验（保留 1.3.2 缺 label 兜底）。"""
+
+    @staticmethod
+    def _thinking(**overrides) -> dict:
+        config = {
+            'managed': True, 'supported': True, 'can_disable': False,
+            'display_levels': [{'value': 'level_1', 'label': '轻'}],
+            'default_level': 'level_1',
+        }
+        config.update(overrides)
+        if config.get('managed') is False \
+                and 'default_level' not in overrides:
+            config.pop('default_level', None)
+        return {'params': {'raccoon_thinking': config}}
+
+    def test_labels_and_strictly_increasing_levels_are_preserved(self) -> None:
+        out = client._thinking_of(self._thinking(
+            can_disable=True, default_level='off',
+            display_levels=[{'value': 'level_1', 'label': ' 轻 '},
+                            {'value': 'level_3', 'label': '中'},
+                            {'value': 'level_5', 'label': '重'}]))
+        self.assertEqual(out['display_levels'], [
+            {'value': 'level_1', 'label': '轻'},
+            {'value': 'level_3', 'label': '中'},
+            {'value': 'level_5', 'label': '重'}])
+        self.assertEqual(out['levels'], ['level_1', 'level_3', 'level_5'])
+        self.assertEqual(out['default_level'], 'off')
+        # 单档 level_1 合法（多档才要求末档 level_5）。
+        single = client._thinking_of(self._thinking())
+        self.assertEqual(single['levels'], ['level_1'])
+        self.assertEqual(single['display_levels'],
+                         [{'value': 'level_1', 'label': '轻'}])
+
+    def test_managed_false_must_be_completely_empty(self) -> None:
+        out = client._thinking_of(self._thinking(
+            managed=False, supported=False, can_disable=False,
+            display_levels=[]))
+        self.assertEqual(out, {
+            'managed': False, 'supported': False, 'can_disable': False,
+            'display_levels': [], 'levels': []})
+        for overrides in (
+                {'managed': False, 'supported': True, 'can_disable': False,
+                 'display_levels': []},
+                {'managed': False, 'supported': False, 'can_disable': True,
+                 'display_levels': []},
+                {'managed': False, 'supported': False, 'can_disable': False,
+                 'display_levels': [{'value': 'level_1', 'label': '轻'}]},
+                {'managed': False, 'supported': False, 'can_disable': False,
+                 'display_levels': [], 'default_level': 'level_1'}):
+            with self.subTest(overrides=overrides):
+                self.assertEqual(client._thinking_of(
+                    self._thinking(**overrides)), {})
+
+    def test_managed_without_support_must_be_disable_only(self) -> None:
+        out = client._thinking_of(self._thinking(
+            supported=False, can_disable=True, display_levels=[],
+            default_level='off'))
+        self.assertEqual(out, {
+            'managed': True, 'supported': False, 'can_disable': True,
+            'display_levels': [], 'levels': [], 'default_level': 'off'})
+        for overrides in (
+                {'supported': False, 'can_disable': False,
+                 'display_levels': [], 'default_level': 'off'},
+                {'supported': False, 'can_disable': True,
+                 'display_levels': [{'value': 'level_1', 'label': '轻'}],
+                 'default_level': 'off'},
+                {'supported': False, 'can_disable': True,
+                 'display_levels': [], 'default_level': 'level_1'}):
+            with self.subTest(overrides=overrides):
+                self.assertEqual(client._thinking_of(
+                    self._thinking(**overrides)), {})
+
+    def test_malformed_types_and_levels_are_dropped(self) -> None:
+        for overrides in (
+                {'managed': 'yes'},
+                {'managed': 1},
+                {'supported': 'true'},
+                {'can_disable': 0},
+                {'display_levels': None},
+                {'display_levels': 'level_1'},
+                {'default_level': None},
+                {'default_level': 'level_2'},
+                {'can_disable': True, 'default_level': 'level_1'},
+                {'display_levels': [{'value': 'off', 'label': '关'}]},
+                {'display_levels': [{'value': 'level_9', 'label': 'x'}]},
+                {'display_levels': [{'value': 'level_2', 'label': 'x'}]},
+                {'display_levels': [{'value': 'level_1', 'label': ''}]},
+                {'display_levels': [{'value': 'level_1', 'label': '   '}]},
+                {'display_levels': [{'value': 'level_1', 'label': 1}]},
+                {'display_levels': [{'value': 'level_1', 'label': '轻'},
+                                    {'value': 'level_3', 'label': '中'},
+                                    {'value': 'level_4', 'label': '重'}]},
+                {'display_levels': [{'value': 'level_1', 'label': '轻'},
+                                    {'value': 'level_1', 'label': '中'}]},
+                {'display_levels': [{'value': 'level_3', 'label': '中'},
+                                    {'value': 'level_5', 'label': '重'}]},
+                {'display_levels': [{'value': 'level_1', 'label': '轻'},
+                                    {'value': 'off', 'label': '关'}]}):
+            with self.subTest(overrides=overrides):
+                self.assertEqual(client._thinking_of(
+                    self._thinking(**overrides)), {})
+
+    def test_1_3_2_cache_without_labels_is_accepted(self) -> None:
+        out = client._thinking_of({
+            'params': {'raccoon_thinking': {
+                'supported': True, 'can_disable': False,
+                'display_levels': [{'value': 'level_1'}],
+                'default_level': 'level_1'}}})
+        self.assertEqual(out['display_levels'],
+                         [{'value': 'level_1', 'label': 'level_1'}])
+        # 更老的缓存里数组项可能直接是字符串。
+        out = client._thinking_of({
+            'raccoon_thinking': {
+                'managed': True, 'supported': True, 'can_disable': False,
+                'display_levels': ['level_1'],
+                'default_level': 'level_1'}})
+        self.assertEqual(out['levels'], ['level_1'])
+        # 非 dict / 缺档位：整段丢弃（不产生空 thinking 对象）。
+        self.assertEqual(client._thinking_of({'params': {'raccoon_thinking': {
+            'supported': True, 'can_disable': False, 'display_levels': [],
+            'default_level': 'level_1'}}}), {})
+        self.assertEqual(client._thinking_of({}), {})
+
+
 class RaccoonProtocolTest(unittest.TestCase):
     def test_chat_body_strips_reasoning_effort_and_fills_defaults(self) -> None:
         body = client.chat_body({'model': 'sn-glm-5-3',
@@ -511,6 +674,23 @@ class RaccoonProtocolTest(unittest.TestCase):
         self.assertIn('content blocked', error.message)
         # 正常响应里的 error:null 不能被误判
         self.assertIsNone(client.classify(200, {'error': None, 'choices': [{}]}))
+
+    def test_classify_iam_business_codes_are_service_errors(self) -> None:
+        """1.3.6 的 200901~200905 是 IAM 业务错误，**不是**登录失效。"""
+        for code in sorted(C.IAM_BUSINESS_CODES):
+            with self.subTest(code=code):
+                error = client.classify(200, {'code': code,
+                                              'message': 'iam error'})
+                assert error is not None
+                self.assertEqual(error.status, 502)
+                self.assertEqual(error.code, 'service_error')
+                self.assertFalse(client.is_risk_control(error))
+        # 渲染器 200901 需要 confirm；标成 401 会把账号误摘出号池。
+        error = client.classify(200, {'code': C.IAM_CONFIRM_REQUIRED_CODE,
+                                      'message': 'confirm required'})
+        assert error is not None
+        self.assertNotEqual(error.status, 401)
+        self.assertEqual(error.payload['code'], C.IAM_CONFIRM_REQUIRED_CODE)
 
     def test_completion_of_unwraps_data_envelope(self) -> None:
         inner = {'choices': [{'index': 0, 'finish_reason': 'stop',
@@ -870,6 +1050,22 @@ class RaccoonProtocolTest(unittest.TestCase):
         self.assertNotIn('X-Raccoon-Language', headers)
         self.assertNotIn('Accept-Language', headers)
 
+    def test_org_code_header_only_for_real_orgs(self) -> None:
+        """`X-Org-Code` 只在组织码非空且非 `personal` 时发送。"""
+        for raw in ('personal', '', None, '   '):
+            with self.subTest(raw=raw):
+                headers = client._headers({'orgCode': raw}, 'tok', desktop=True)
+                self.assertNotIn('X-Org-Code', headers)
+        headers = client._headers({'orgCode': ' acme '}, 'tok', desktop=True)
+        self.assertEqual(headers['X-Org-Code'], 'acme')
+        self.assertEqual(headers['X-Client-Version'], C.CLIENT_VERSION)
+        # 对话头是另一套（无设备头），但组织码规则相同。
+        chat = client._chat_headers({'orgCode': 'acme'}, 'tok', False)
+        self.assertEqual(chat['X-Org-Code'], 'acme')
+        self.assertNotIn('X-Client-Device-ID', chat)
+        self.assertNotIn('X-Org-Code', client._chat_headers(
+            {'orgCode': 'personal'}, 'tok', False))
+
     def test_claim_daily_grant_falls_back_to_setting_info(self) -> None:
         urls: list[str] = []
 
@@ -1087,6 +1283,298 @@ class RaccoonProtocolTest(unittest.TestCase):
         self.assertIn('重新登录', client.session_needs_relogin({
             'trusted_device': {'trusted': False}}))
 
+    def test_refresh_sends_current_access_and_rejects_iam(self) -> None:
+        seen: dict = {}
+
+        async def fake_request(method, url, **kwargs):
+            seen.update(method=method, url=url,
+                        headers=kwargs.get('headers') or {},
+                        body=kwargs.get('body'))
+            return httpx.Response(200, json={'code': 0, 'data': {
+                'access_token': _jwt(jti='new'),
+                'refresh_token': _jwt(jti='new-refresh')}})
+
+        with mock.patch.object(client, '_request', new=fake_request):
+            out = asyncio.run(client.refresh('old-refresh',
+                                             access_token='cur-access'))
+        self.assertEqual(seen['method'], 'POST')
+        self.assertTrue(seen['url'].endswith('/api/web/auth/v1/refresh'))
+        self.assertEqual(seen['body'], {'refresh_token': 'old-refresh'})
+        self.assertEqual(seen['headers']['Authorization'], 'Bearer cur-access')
+        self.assertTrue(out['access_token'])
+        # 没有当前 access（`scheduleAuth` 的定时刷新）时不带 Authorization。
+        seen.clear()
+        with mock.patch.object(client, '_request', new=fake_request):
+            asyncio.run(client.refresh('old-refresh'))
+        self.assertNotIn('Authorization', seen['headers'])
+        # IAM access 不可刷新：本地直接按登录失效，不打上游。
+        calls: list = []
+
+        async def fake_boom(*args, **kwargs):
+            calls.append(args)
+            return httpx.Response(500)
+
+        with mock.patch.object(client, '_request', new=fake_boom):
+            with self.assertRaises(PlatformError) as ctx:
+                asyncio.run(client.refresh(
+                    'old-refresh',
+                    access_token=_jwt(iss=C.IAM_ISSUER, sub='iam-user')))
+        self.assertEqual(ctx.exception.status, 401)
+        self.assertEqual(ctx.exception.code, 'login_expired')
+        self.assertEqual(calls, [])
+
+    def test_session_info_confirms_iam_once_then_retries(self) -> None:
+        iam = _jwt(iss=C.IAM_ISSUER, sub='iam-user', user_id='u-iam')
+        calls: list[dict] = []
+
+        async def fake_request(method, url, **kwargs):
+            calls.append({'method': method, 'url': url,
+                          'headers': kwargs.get('headers') or {},
+                          'body': kwargs.get('body')})
+            if url.endswith('/user_info'):
+                if sum(1 for c in calls
+                       if c['url'].endswith('/user_info')) == 1:
+                    return httpx.Response(200, json={
+                        'code': C.IAM_CONFIRM_REQUIRED_CODE,
+                        'message': 'need confirm'})
+                return httpx.Response(200, json={'code': 0, 'data': {
+                    'trusted_device': {'device_bind_state': 'bound'}}})
+            return httpx.Response(200, json={'code': 0, 'data': {}})
+
+        with mock.patch.object(client, '_request', new=fake_request):
+            info = asyncio.run(client.session_info(
+                iam, account={'uid': 'rc_1', 'deviceId': 'dev-1'}))
+        self.assertEqual(info['trusted_device']['device_bind_state'], 'bound')
+        self.assertEqual(calls[0]['method'], 'GET')
+        # user_info 走主进程最小账户头：没有 UA / X-Org-Code / 版本头。
+        self.assertEqual(calls[0]['headers'], {
+            'Content-Type': 'application/json',
+            'Authorization': f'Bearer {iam}'})
+        confirm = [c for c in calls if c['url'].endswith('/iam/confirm')]
+        self.assertEqual(len(confirm), 1)
+        self.assertEqual(confirm[0]['method'], 'POST')
+        self.assertEqual(confirm[0]['body'], {})
+        headers = confirm[0]['headers']
+        self.assertEqual(headers['Content-Type'], 'application/json')
+        self.assertEqual(headers['X-Client-Device-ID'], 'dev-1')
+        self.assertEqual(headers['X-Client-Version'], C.CLIENT_VERSION)
+        self.assertEqual(headers['X-Client-Platform'], C.CLIENT_PLATFORM)
+        self.assertNotIn('User-Agent', headers)
+
+    def test_session_info_skips_confirm_for_non_iam_and_expired_iam(self) -> None:
+        urls: list[str] = []
+
+        async def fake_request(method, url, **kwargs):
+            urls.append(url)
+            return httpx.Response(200, json={
+                'code': C.IAM_CONFIRM_REQUIRED_CODE})
+
+        # 非 IAM token 的 200901 只按 IAM 业务错误上报（不 confirm）。
+        with mock.patch.object(client, '_request', new=fake_request):
+            with self.assertRaises(PlatformError) as ctx:
+                asyncio.run(client.session_info(_jwt()))
+        self.assertEqual(ctx.exception.status, 502)
+        self.assertEqual(ctx.exception.code, 'service_error')
+        self.assertEqual(len(urls), 1)
+        # IAM token 已过期：按登录失效，不 confirm。
+        urls.clear()
+        expired = _jwt(iss=C.IAM_ISSUER, sub='iam-user',
+                       exp=int(time.time()) - 1)
+        with mock.patch.object(client, '_request', new=fake_request):
+            with self.assertRaises(PlatformError) as ctx:
+                asyncio.run(client.session_info(expired))
+        self.assertEqual(ctx.exception.status, 401)
+        self.assertEqual(ctx.exception.code, 'login_expired')
+        self.assertEqual(len(urls), 1)
+
+    def test_iam_confirm_requires_code_zero_and_optional_client_headers(
+            self) -> None:
+        seen: list[dict] = []
+        payloads = [{'code': 1}, {'data': {}}, {'code': 0, 'data': {'ok': True}}]
+
+        async def fake_request(method, url, **kwargs):
+            seen.append({'method': method, 'url': url,
+                         'headers': kwargs.get('headers') or {},
+                         'body': kwargs.get('body')})
+            return httpx.Response(200, json=payloads.pop(0))
+
+        with mock.patch.object(client, '_request', new=fake_request):
+            with self.assertRaises(PlatformError) as ctx:
+                asyncio.run(client.iam_confirm('tok'))
+            self.assertEqual(ctx.exception.code, 'bad_request')
+            with self.assertRaises(PlatformError) as ctx:
+                asyncio.run(client.iam_confirm('tok'))
+            self.assertEqual(ctx.exception.code, 'iam_confirm_failed')
+            out = asyncio.run(client.iam_confirm(
+                'tok', {'attribution': 'x'},
+                account={'uid': 'rc_1', 'deviceId': 'dev-1'}))
+        self.assertEqual(out, {'ok': True})
+        first = seen[0]
+        self.assertEqual(first['method'], 'POST')
+        self.assertTrue(first['url'].endswith('/api/web/auth/v1/iam/confirm'))
+        self.assertEqual(first['body'], {})
+        self.assertEqual(first['headers'], {
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer tok'})
+        headers = seen[-1]['headers']
+        self.assertEqual(seen[-1]['body'], {'attribution': 'x'})
+        self.assertEqual(headers['X-Client-Device-ID'], 'dev-1')
+        self.assertEqual(headers['X-Client-Version'], C.CLIENT_VERSION)
+        self.assertEqual(headers['X-Client-Platform'], C.CLIENT_PLATFORM)
+
+    def test_session_points_is_skipped_for_enterprise_local(self) -> None:
+        calls: list = []
+
+        async def fake_request(*args, **kwargs):
+            calls.append(args)
+            return httpx.Response(200, json={'code': 0})
+
+        with mock.patch.object(client, '_request', new=fake_request):
+            self.assertIsNone(asyncio.run(client.session_points(
+                's-1', 'tok', enterprise_local=True)))
+        self.assertEqual(calls, [])
+
+    def test_session_points_cloud_query_and_minimal_headers(self) -> None:
+        seen: dict = {}
+
+        async def fake_request(method, url, **kwargs):
+            seen.update(url=url, headers=kwargs.get('headers') or {})
+            return httpx.Response(200, json={
+                'code': 0, 'data': {'total_points_consumed': 12}})
+
+        with mock.patch.object(client, '_request', new=fake_request):
+            total = asyncio.run(client.session_points(
+                'a/b c', 'tok', runtime_environment='cloud'))
+        self.assertEqual(total, 12)
+        self.assertIn('/sessions/a%2Fb%20c/points-consumed', seen['url'])
+        self.assertTrue(seen['url'].endswith('?runtime_environment=cloud'))
+        # 官方 `hostedModels.request()` 只带 Authorization（+条件 X-Org-Code）。
+        self.assertEqual(seen['headers'], {'Authorization': 'Bearer tok'})
+        seen.clear()
+        with mock.patch.object(client, '_request', new=fake_request):
+            asyncio.run(client.session_points(
+                's-1', 'tok', runtime_environment='local',
+                account={'orgCode': 'personal'}))
+        self.assertNotIn('?', seen['url'])
+        self.assertNotIn('X-Org-Code', seen['headers'])
+        with mock.patch.object(client, '_request', new=fake_request):
+            asyncio.run(client.session_points('s-1', 'tok', org_code='acme'))
+        self.assertEqual(seen['headers']['X-Org-Code'], 'acme')
+
+    def test_session_points_rejects_bad_responses_and_numbers(self) -> None:
+        async def bad_status(method, url, **kwargs):
+            return httpx.Response(500, json={'code': 0})
+
+        async def bad_code(method, url, **kwargs):
+            return httpx.Response(200, json={'code': 200901})
+
+        async def network(method, url, **kwargs):
+            raise httpx.ConnectError('down')
+
+        for fake, expected in ((bad_status, 'session_points_unavailable'),
+                               (bad_code, 'session_points_unavailable'),
+                               (network, 'network_error')):
+            with self.subTest(fake=fake.__name__):
+                with mock.patch.object(client, '_request', new=fake):
+                    with self.assertRaises(PlatformError) as ctx:
+                        asyncio.run(client.session_points('s', 'tok'))
+                self.assertEqual(ctx.exception.code, expected)
+
+        def fake_value(total):
+            async def fake_request(method, url, **kwargs):
+                # 用 text 而不是 json=：httpx 的 json 编码会拒绝 NaN / Inf。
+                return httpx.Response(200, text=json.dumps({
+                    'code': 0, 'data': {'total_points_consumed': total}}))
+            return fake_request
+
+        for raw, expected in ((7, 7), (0, 0), (1.5, 1.5), (-1, None),
+                              ('3', None), (True, None),
+                              (float('nan'), None), (float('inf'), None)):
+            with self.subTest(raw=raw):
+                with mock.patch.object(client, '_request',
+                                       new=fake_value(raw)):
+                    got = asyncio.run(client.session_points('s', 'tok'))
+                self.assertEqual(got, expected)
+        # 没有 data / 字段不是对象：不是错误，只是拿不到数值。
+        async def no_data(method, url, **kwargs):
+            return httpx.Response(200, json={'code': 0, 'data': 'x'})
+        with mock.patch.object(client, '_request', new=no_data):
+            self.assertIsNone(asyncio.run(client.session_points('s', 'tok')))
+
+    def test_runtime_id_matches_the_official_hmac_shape(self) -> None:
+        value = '12345678-1234-4123-8123-123456789abc'
+        self.assertEqual(client.runtime_id(value, now_ms=1_700_000_000_000),
+                         '11b6749b-68aa-8b9e-8846-1bdb56ab1114')
+        # key 统一小写；同一 5 分钟窗口内稳定，跨窗口变化。
+        self.assertEqual(
+            client.runtime_id(value.upper(), now_ms=1_700_000_000_000),
+            client.runtime_id(value, now_ms=1_700_000_000_000))
+        self.assertEqual(client.runtime_id(value, now_ms=0),
+                         client.runtime_id(value, now_ms=299_999))
+        self.assertNotEqual(client.runtime_id(value, now_ms=0),
+                            client.runtime_id(value, now_ms=300_000))
+        parsed = uuid.UUID(client.runtime_id(value))
+        self.assertEqual(parsed.version, 8, '第 6 字节高位固定 0x80')
+        self.assertEqual(parsed.variant, uuid.RFC_4122)
+
+    def test_runtime_heartbeat_headers_and_204(self) -> None:
+        seen: list[dict] = []
+
+        async def fake_request(method, url, **kwargs):
+            seen.append({'method': method, 'url': url,
+                         'headers': kwargs.get('headers') or {}})
+            return httpx.Response(204)
+
+        with mock.patch.object(client, '_request', new=fake_request), \
+                mock.patch.object(client, 'runtime_id', return_value='rid-x'):
+            ok = asyncio.run(client.runtime_heartbeat(
+                {'uid': 'rc_1', 'orgCode': 'acme'}, 'tok',
+                uuid_value='uuid-1', device_id='dev-1',
+                os_version='10.0.19045'))
+        self.assertTrue(ok)
+        first = seen[0]
+        self.assertEqual(first['method'], 'GET')
+        self.assertEqual(first['url'], C.DESKTOP_BASE + '/runtime/hb')
+        headers = first['headers']
+        self.assertEqual(headers['X-Client-Name'], C.CLIENT_DIAGNOSTIC_NAME)
+        self.assertEqual(headers['X-Client-Version'], C.CLIENT_VERSION_RAW)
+        self.assertEqual(headers['X-Client-Version'], '1.3.6')
+        self.assertEqual(headers['X-Client-Platform'], C.CLIENT_PLATFORM)
+        self.assertEqual(headers['X-Client-Channel'], 'official')
+        self.assertEqual(headers['X-Org-Code'], 'acme')
+        self.assertEqual(headers['X-Client-Device-Id'], 'dev-1')
+        self.assertEqual(headers['X-Client-OS-Version'], '10.0.19045')
+        self.assertEqual(headers['X-Raccoon-Runtime-Id'], 'rid-x')
+        self.assertNotIn('Content-Type', headers)
+        # personal / 空组织码不发 X-Org-Code；无设备 / runtime 不带对应头。
+        seen.clear()
+        with mock.patch.object(client, '_request', new=fake_request):
+            asyncio.run(client.runtime_heartbeat(
+                {'orgCode': 'personal'}, 'tok'))
+        headers = seen[0]['headers']
+        for key in ('X-Org-Code', 'X-Client-Device-Id',
+                    'X-Client-OS-Version', 'X-Raccoon-Runtime-Id'):
+            self.assertNotIn(key, headers)
+        # 设备存在但 OS 版本为空：只带设备头。
+        seen.clear()
+        with mock.patch.object(client, '_request', new=fake_request):
+            asyncio.run(client.runtime_heartbeat({}, 'tok', device_id='dev-1'))
+        self.assertEqual(seen[0]['headers']['X-Client-Device-Id'], 'dev-1')
+        self.assertNotIn('X-Client-OS-Version', seen[0]['headers'])
+        # best-effort：空 token 不发请求；非 204 只算失败；网络错误不抛。
+        self.assertFalse(asyncio.run(client.runtime_heartbeat({}, '')))
+
+        async def not_modified(method, url, **kwargs):
+            return httpx.Response(200)
+
+        async def down(method, url, **kwargs):
+            raise httpx.ConnectError('down')
+
+        for fake in (not_modified, down):
+            with mock.patch.object(client, '_request', new=fake):
+                self.assertFalse(
+                    asyncio.run(client.runtime_heartbeat({}, 'tok')))
+
     def test_dump_tool_writes_bodies_without_credentials(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.dict(os.environ, {'WB_RACCOON_DUMP_DIR': tmp}):
@@ -1171,6 +1659,19 @@ class RaccoonAdapterTest(unittest.TestCase):
     def test_import_requires_credentials(self) -> None:
         with self.assertRaises(PlatformError):
             self.adapter.import_account({'name': 'nothing'})
+
+    def test_import_iam_access_discards_refresh(self) -> None:
+        """1.3.6：IAM access 不可刷新，导入时丢弃 refresh（boxAgentAuthFile 同口径）。"""
+        iam = _jwt(iss=C.IAM_ISSUER, sub='iam-user', user_id='u-iam')
+        public = self.adapter.import_account({
+            'access_token': iam,
+            'refresh_token': _jwt(user_id='u-iam', jti='r')})
+        raw = store.read_account(public['uid'])
+        self.assertEqual(raw['token'], iam)
+        self.assertEqual(raw['refreshToken'], '')
+        self.assertTrue(public['is_iam'])
+        self.assertFalse(public['has_refresh_token'])
+        self.assertFalse(public['token_auto_refresh'])
 
     def test_import_from_desktop_reads_auth_json(self) -> None:
         config_dir = Path(self.tmp.name) / 'box-agent' / 'config'
@@ -1282,9 +1783,18 @@ class RaccoonAdapterTest(unittest.TestCase):
         paths = {item['path'] for item in entries if item['path']}
         self.assertIn('~/.office-raccoon/agent/config/auth.json', paths)
         self.assertIn('~/.box-agent/config/auth.json', paths)
+        # 1.3.6 企业版独立 agent home / profile 与设备身份目录。
+        self.assertIn('~/.box-agent-*/config/auth.json', paths)
+        self.assertIn('~/raccoon-enterprise-*/desktop-device-identity.json', paths)
+        self.assertIn('~/AppData/Roaming/raccoon-enterprise-*/'
+                      'desktop-device-identity.json', paths)
         envs = {item.get('env') for item in entries if item.get('env')}
         self.assertIn('RACCOON_DESKTOP_CONFIG_DIR', envs)
         self.assertIn('BOX_AGENT_CONFIG_DIR', envs)
+        self.assertIn('BOX_AGENT_HOME', envs)
+        agent_home = [item for item in entries
+                      if item.get('env') == 'BOX_AGENT_HOME']
+        self.assertEqual(agent_home[0].get('subdir'), 'config')
         names = {item['name'] for item in entries}
         self.assertIn('desktop-device-identity.json', names)
 
@@ -1331,6 +1841,64 @@ class RaccoonAdapterTest(unittest.TestCase):
         self.assertTrue(token)
         self.assertEqual(self.adapter._tokens['rc_1'][1], token)
 
+    def test_iam_access_is_used_without_refresh(self) -> None:
+        """IAM token 不 refresh、也不用普通账号的 300s 提前窗口。"""
+        access = _jwt(iss=C.IAM_ISSUER, sub='iam-user', user_id='u-iam',
+                      exp=int(time.time()) + 60)
+        self._seed(token=access,
+                   refreshToken=_jwt(user_id='u-iam', jti='old'),
+                   expiredAt=store.iso_from_epoch(time.time() + 60))
+
+        async def boom(*args, **kwargs):
+            raise AssertionError('IAM access 不该 refresh')
+
+        with mock.patch.object(client, 'refresh', new=boom):
+            token = asyncio.run(self.adapter._token_for(
+                store.read_account('rc_1'), proxy=None))
+        self.assertEqual(token, access)
+        # 且再次取用时命中缓存（同样不 refresh）。
+        with mock.patch.object(client, 'refresh', new=boom):
+            self.assertEqual(
+                asyncio.run(self.adapter._token_for(
+                    store.read_account('rc_1'), proxy=None)), access)
+
+    def test_expired_iam_access_is_login_expired(self) -> None:
+        access = _jwt(iss=C.IAM_ISSUER, sub='iam-user', user_id='u-iam',
+                      exp=int(time.time()) - 10)
+        self._seed(token=access,
+                   refreshToken=_jwt(user_id='u-iam', jti='old'),
+                   expiredAt=store.iso_from_epoch(time.time() - 10))
+
+        async def boom(*args, **kwargs):
+            raise AssertionError('IAM access 不该 refresh')
+
+        with mock.patch.object(client, 'refresh', new=boom):
+            with self.assertRaises(PlatformError) as ctx:
+                asyncio.run(self.adapter._token_for(
+                    store.read_account('rc_1'), proxy=None))
+        self.assertEqual(ctx.exception.status, 401)
+        self.assertEqual(ctx.exception.code, 'login_expired')
+        self.assertEqual(store.read_account('rc_1')['loginState'], '登录已失效')
+
+    def test_refresh_account_probes_iam_instead_of_refreshing(self) -> None:
+        access = _jwt(iss=C.IAM_ISSUER, sub='iam-user', user_id='u-iam')
+        self._seed(token=access, refreshToken=_jwt(user_id='u-iam', jti='old'))
+        seen: list[str] = []
+
+        async def fake_probe(token, **kwargs):
+            seen.append(token)
+            return {'state': 'ok', 'models': 3, 'message': ''}
+
+        async def boom(*args, **kwargs):
+            raise AssertionError('IAM access 不该 refresh')
+
+        with mock.patch.object(client, 'probe', new=fake_probe), \
+                mock.patch.object(self.adapter, '_token_for', new=boom):
+            public = asyncio.run(self.adapter.refresh_account('rc_1'))
+        self.assertEqual(seen, [access])
+        self.assertEqual(store.read_account('rc_1')['loginState'], '正常')
+        self.assertTrue(public['has_token'])
+
     # ── 模型目录 ──────────────────────────────────────────
     def test_default_alias_maps_to_builtin_default_model(self) -> None:
         self.assertEqual(self.adapter.upstream_model('default'), C.DEFAULT_MODEL)
@@ -1338,6 +1906,32 @@ class RaccoonAdapterTest(unittest.TestCase):
         self.assertEqual(self.adapter.upstream_model('sn-glm-5-3'), 'sn-glm-5-3')
         # `default` 是别名，不该被本地未知模型校验拦下。
         self.adapter._assert_known_model('default')
+
+    def test_public_model_backfills_display_levels_for_legacy_cache(self) -> None:
+        model = self.adapter._public_model({
+            'id': 'sn-glm-5-3',
+            'thinking': {'managed': True, 'supported': True,
+                         'can_disable': False,
+                         'levels': ['level_1', 'level_3', 'level_5'],
+                         'default_level': 'level_1'}})
+        self.assertEqual(model['reasoning_efforts'],
+                         ['level_1', 'level_3', 'level_5'])
+        self.assertEqual(model['thinking']['display_levels'], [
+            {'value': 'level_1', 'label': 'level_1'},
+            {'value': 'level_3', 'label': 'level_3'},
+            {'value': 'level_5', 'label': 'level_5'}])
+        # 新缓存带 display_levels 时原样保留 label，并从 value 补齐 levels。
+        model = self.adapter._public_model({
+            'id': 'sn-glm-5-3',
+            'thinking': {'managed': True, 'supported': True,
+                         'can_disable': False,
+                         'display_levels': [
+                             {'value': 'level_1', 'label': '轻'},
+                             {'value': 'level_3', 'label': '中'}],
+                         'default_level': 'level_1'}})
+        self.assertEqual(model['reasoning_efforts'], ['level_1', 'level_3'])
+        self.assertEqual(model['thinking']['display_levels'][0],
+                         {'value': 'level_1', 'label': '轻'})
 
     def test_unknown_model_is_rejected_locally(self) -> None:
         self._seed()
@@ -2448,6 +3042,150 @@ class RaccoonAdapterTest(unittest.TestCase):
         exc = PlatformError('expired', status=401, code='auth_expired')
         self.assertFalse(self.adapter._cool_down('rc_1', exc))
         self.assertFalse(store.read_account('rc_1').get('coolingUntil'))
+
+
+class RaccoonDesktopImportTest(unittest.TestCase):
+    """本机客户端 auth.json / 设备身份的 1.3.6 读取口径（只读、不联网）。"""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        patch = mock.patch.object(config, 'DATA_DIR', self.root)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def _write(self, path: Path, payload: dict) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, ensure_ascii=False),
+                        encoding='utf-8')
+        return path
+
+    @staticmethod
+    def _clean_env(**overrides) -> dict:
+        env = {'RACCOON_DESKTOP_CONFIG_DIR': '', 'BOX_AGENT_CONFIG_DIR': '',
+               'BOX_AGENT_HOME': '', 'RACCOON_ENTERPRISE_ID': '',
+               'RACCOON_OFFICE_ENTERPRISE_ID': '', 'APPDATA': ''}
+        env.update(overrides)
+        return env
+
+    def test_read_accounts_reads_the_five_box_agent_fields(self) -> None:
+        from server.platforms.raccoon import desktop  # noqa: PLC0415
+
+        config_dir = self.root / 'box-agent' / 'config'
+        access = _jwt(user_id='u-desk')
+        self._write(config_dir / 'auth.json', {
+            'access_token': f'  {access}  ',
+            'refresh_token': '  refresh-1  ',
+            'office_identity': ' enterprise ',
+            'office_org_name': ' 测试组织 ',
+            'office_org_role': ' admin ',
+            'org_code': ' acme ',
+            'nickname': ' 小明 ',
+            'extra': '客户端其它字段',
+        })
+        home = self.root / 'home'
+        home.mkdir()
+        with mock.patch.dict(os.environ, self._clean_env(
+                BOX_AGENT_CONFIG_DIR=str(config_dir))), \
+                mock.patch.object(Path, 'home', return_value=home):
+            accounts = desktop.read_accounts()
+        self.assertEqual(len(accounts), 1)
+        account = accounts[0]
+        self.assertEqual(account['access_token'], access)
+        self.assertEqual(account['refresh_token'], 'refresh-1')
+        self.assertEqual(account['office_identity'], 'enterprise')
+        self.assertEqual(account['office_org_name'], '测试组织')
+        self.assertEqual(account['office_org_role'], 'admin')
+        self.assertEqual(account['orgCode'], 'acme')
+        self.assertEqual(account['nickname'], '小明')
+        self.assertEqual(account['source'], 'desktop')
+        self.assertEqual(account['deviceId'], '')
+
+    def test_read_accounts_drops_refresh_for_iam_access(self) -> None:
+        from server.platforms.raccoon import desktop  # noqa: PLC0415
+
+        iam = _jwt(iss=C.IAM_ISSUER, sub='iam-user', user_id='u-iam')
+        config_dir = self.root / 'box-agent' / 'config'
+        self._write(config_dir / 'auth.json', {
+            'access_token': iam,
+            'refresh_token': _jwt(user_id='u-iam', jti='r')})
+        home = self.root / 'home'
+        home.mkdir()
+        with mock.patch.dict(os.environ, self._clean_env(
+                BOX_AGENT_CONFIG_DIR=str(config_dir))), \
+                mock.patch.object(Path, 'home', return_value=home):
+            accounts = desktop.read_accounts()
+        self.assertEqual(accounts[0]['access_token'], iam)
+        self.assertEqual(accounts[0]['refresh_token'], '')
+
+    def test_device_identity_requires_schema_version_one(self) -> None:
+        from server.platforms.raccoon import desktop  # noqa: PLC0415
+
+        roaming = self.root / 'roaming'
+        identity = roaming / 'office-raccoon' / 'desktop-device-identity.json'
+        home = self.root / 'home'
+        home.mkdir()
+        with mock.patch.dict(os.environ, self._clean_env(
+                APPDATA=str(roaming))), \
+                mock.patch.object(Path, 'home', return_value=home):
+            self._write(identity, {'schemaVersion': 1,
+                                   'clientDeviceId': ' dev-1 '})
+            self.assertEqual(desktop.read_device_id(), 'dev-1')
+            self._write(identity, {'schemaVersion': 2,
+                                   'clientDeviceId': 'dev-2'})
+            self.assertEqual(desktop.read_device_id(), '')
+            self._write(identity, {'schemaVersion': True,
+                                   'clientDeviceId': 'dev-3'})
+            self.assertEqual(desktop.read_device_id(), '')
+            # 旧版没有 schemaVersion 也接受（安装版 1.2.x）。
+            self._write(identity, {'clientDeviceId': 'dev-4'})
+            self.assertEqual(desktop.read_device_id(), 'dev-4')
+
+    def test_device_identity_reads_enterprise_appdata_profile(self) -> None:
+        from server.platforms.raccoon import desktop  # noqa: PLC0415
+
+        roaming = self.root / 'roaming'
+        self._write(roaming / 'raccoon-enterprise-acme'
+                    / 'desktop-device-identity.json',
+                    {'schemaVersion': 1, 'clientDeviceId': 'ent-dev'})
+        home = self.root / 'home'
+        home.mkdir()
+        with mock.patch.dict(os.environ, self._clean_env(
+                APPDATA=str(roaming))), \
+                mock.patch.object(Path, 'home', return_value=home):
+            self.assertEqual(desktop.read_device_id(), 'ent-dev')
+
+    def test_enterprise_box_agent_home_is_scanned(self) -> None:
+        from server.platforms.raccoon import desktop  # noqa: PLC0415
+
+        home = self.root / 'home'
+        access = _jwt(user_id='u-ent')
+        self._write(home / '.box-agent-acme' / 'config' / 'auth.json',
+                    {'access_token': access})
+        with mock.patch.dict(os.environ, self._clean_env()), \
+                mock.patch.object(Path, 'home', return_value=home):
+            roots = desktop.client_roots()
+            self.assertIn(home / '.box-agent-acme' / 'config', roots)
+            accounts = desktop.read_accounts()
+        self.assertEqual([a['access_token'] for a in accounts], [access])
+
+    def test_box_agent_home_requires_a_dedicated_absolute_dir(self) -> None:
+        from server.platforms.raccoon import desktop  # noqa: PLC0415
+
+        with mock.patch.dict(os.environ, self._clean_env(
+                BOX_AGENT_HOME='relative/home')):
+            self.assertEqual(desktop.client_roots(), [])
+        real_home = Path.home()
+        for raw in (str(real_home), str(real_home.parent), real_home.anchor):
+            with self.subTest(raw=raw), mock.patch.dict(os.environ,
+                                                        self._clean_env(
+                                                            BOX_AGENT_HOME=raw)):
+                self.assertEqual(desktop.client_roots(), [])
+        agent_home = self.root / 'agent-home'
+        with mock.patch.dict(os.environ, self._clean_env(
+                BOX_AGENT_HOME=str(agent_home))):
+            self.assertEqual(desktop.client_roots(), [agent_home / 'config'])
 
 
 class RaccoonOpenAISchemaTest(unittest.TestCase):
