@@ -81,6 +81,9 @@ STATE_KEY = 'watchdog_state'
 # 而且每次探测都是对腾讯网站的请求，过密容易被当成爬虫。
 MIN_INTERVAL_MINUTES = 5
 MAX_INTERVAL_MINUTES = 7 * 24 * 60
+# 目录指纹 / 池健康这类本机读接口（不抓腾讯）可以更密，但仍有下限避免空转。
+MIN_MONITOR_SECONDS = 30
+MAX_MONITOR_SECONDS = 7 * 24 * 3600
 
 # 单次抓取的响应体上限。活动页通常 <300KB；设上限是为了防止目标返回
 # 一个巨大的 bundle 把内存与 diff 都拖垮（也避免把整份 JS 存进快照）。
@@ -164,6 +167,24 @@ def _default_config() -> dict:
             'secret': '',
             'timeout_seconds': 10,
         },
+        # 上游模型目录指纹监控（G-P2-8）：默认关。定期读本机网关的
+        # /v1/models（复用网关自己维护的目录，不新起上游抓取），按 id 排序
+        # 取 sha256，变了经现有告警通道推送；首轮只建基线不通知。
+        'catalog_watch': {
+            'enabled': False,
+            'interval_seconds': 3600,
+        },
+        # 池健康告警（M-P2-4）：默认关。按上游分组读 /status，健康账号数跌到
+        # 阈值以下（healthy == 0 立即告警；其余持续 sustain_minutes 分钟后告警）。
+        'pool_watch': {
+            'enabled': False,
+            'interval_seconds': 60,
+            'min_healthy': 1,
+            'sustain_minutes': 5,
+        },
+        # 同一目标告警抑制窗口（分钟）：目录变化 / 池健康 / 页面改版共用，
+        # 避免同一条告警在恢复前反复刷屏。0 = 不抑制。
+        'alert_silence_minutes': 30,
     }
 
 
@@ -315,6 +336,31 @@ async def save_config(raw: object, *, actor: dict | None = None) -> dict:
         host = (parsed_wh.hostname or '').lower()
         if host in ('localhost', '127.0.0.1', '::1', '169.254.169.254'):
             raise ValueError('Webhook 不能指向本机回环或云元数据地址')
+
+    catalog = merged.get('catalog_watch') or {}
+    interval = catalog.get('interval_seconds')
+    if not isinstance(interval, int) or isinstance(interval, bool) \
+            or not MIN_MONITOR_SECONDS <= interval <= MAX_MONITOR_SECONDS:
+        raise ValueError(f'catalog_watch.interval_seconds 必须在 {MIN_MONITOR_SECONDS}-'
+                         f'{MAX_MONITOR_SECONDS} 之间')
+    pool = merged.get('pool_watch') or {}
+    interval = pool.get('interval_seconds')
+    if not isinstance(interval, int) or isinstance(interval, bool) \
+            or not MIN_MONITOR_SECONDS <= interval <= MAX_MONITOR_SECONDS:
+        raise ValueError(f'pool_watch.interval_seconds 必须在 {MIN_MONITOR_SECONDS}-'
+                         f'{MAX_MONITOR_SECONDS} 之间')
+    min_healthy = pool.get('min_healthy')
+    if not isinstance(min_healthy, int) or isinstance(min_healthy, bool) \
+            or not 0 <= min_healthy <= 100000:
+        raise ValueError('pool_watch.min_healthy 必须是 0-100000 的整数')
+    sustain = pool.get('sustain_minutes')
+    if not isinstance(sustain, int) or isinstance(sustain, bool) \
+            or not 0 <= sustain <= 7 * 24 * 60:
+        raise ValueError('pool_watch.sustain_minutes 必须在 0-10080 之间')
+    silence = merged.get('alert_silence_minutes')
+    if not isinstance(silence, int) or isinstance(silence, bool) \
+            or not 0 <= silence <= 7 * 24 * 60:
+        raise ValueError('alert_silence_minutes 必须在 0-10080 之间')
 
     warning = ''
     egress = None
@@ -1172,6 +1218,352 @@ async def test_webhook(cfg: dict) -> dict:
                               event='watchdog.test')
 
 
+# ── 告警通道与抑制 ──────────────────────────────────────────────────────
+def _alert_marks(state: dict | None = None) -> dict[str, int]:
+    """读告警静默记录（键 → 上次告警时间戳）。坏值一律丢弃。"""
+    raw = (state if isinstance(state, dict) else load_state()).get('alert_marks')
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, int] = {}
+    for key, value in raw.items():
+        try:
+            ts = int(value)
+        except (TypeError, ValueError):
+            continue
+        if ts > 0:
+            out[str(key)] = ts
+    return out
+
+
+def _alert_silence_seconds(cfg: dict) -> int:
+    try:
+        minutes = int(cfg.get('alert_silence_minutes', 30))
+    except (TypeError, ValueError):
+        minutes = 30
+    return max(0, minutes) * 60
+
+
+def _alert_suppressed(cfg: dict, state: dict, key: str, now: int | None = None) -> bool:
+    """同一目标在静默窗口内是否已告警过（目录 / 池健康 / 页面改版共用）。"""
+    window = _alert_silence_seconds(cfg)
+    if window <= 0:
+        return False
+    ts = int(time.time()) if now is None else int(now)
+    last = _alert_marks(state).get(key, 0)
+    return last > 0 and ts - last < window
+
+
+def _mark_alert(key: str, now: int | None = None) -> None:
+    ts = int(time.time()) if now is None else int(now)
+    marks = _alert_marks(load_state())
+    # 顺手清掉一周前的旧记录，状态项不能无限增长
+    marks = {k: v for k, v in marks.items() if ts - v < 7 * 24 * 3600}
+    marks[key] = ts
+    _save_state(alert_marks=marks)
+
+
+async def _push_alert(cfg: dict, subject: str, body: str, *, event: str,
+                      extra: dict | None = None) -> dict:
+    """经现有告警通道推送；未配置任何通道时只写日志（告警仍落到日志里）。"""
+    out: dict = {}
+    if (cfg.get('mail') or {}).get('enabled'):
+        out['mail'] = await send_mail(subject, body, cfg=cfg)
+    if (cfg.get('qq') or {}).get('enabled'):
+        out['qq'] = await send_qq(f'{subject}\n\n{body}', cfg=cfg)
+    if (cfg.get('webhook') or {}).get('enabled'):
+        out['webhook'] = await send_webhook(
+            subject, body, cfg=cfg, event=event, extra=extra)
+    if not out:
+        logger.warning('监控告警（未配置通知通道，仅写日志）: %s\n%s', subject, body)
+        return {'ok': False, 'logged_only': True}
+    return out
+
+
+# ── 上游模型目录指纹监控（G-P2-8）────────────────────────────────────────
+_CATALOG_PREVIEW = 8
+
+
+def catalog_fingerprint(items: object) -> tuple[str, list[str]]:
+    """对目录条目按 id 排序后取 sha256：与顺序无关，任一字段变化都会变。"""
+    entries: list[tuple[str, str]] = []
+    ids: list[str] = []
+    for item in (items if isinstance(items, list) else []):
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get('id') or '')
+        try:
+            raw = json.dumps(item, ensure_ascii=False, sort_keys=True,
+                             separators=(',', ':'))
+        except (TypeError, ValueError):
+            continue
+        entries.append((mid, raw))
+        ids.append(mid)
+    entries.sort()
+    ids.sort()
+    digest = hashlib.sha256()
+    for mid, raw in entries:
+        digest.update(mid.encode('utf-8'))
+        digest.update(b'\x00')
+        digest.update(raw.encode('utf-8'))
+        digest.update(b'\x00')
+    return digest.hexdigest(), ids
+
+
+def _preview_ids(ids: list[str], limit: int = _CATALOG_PREVIEW) -> str:
+    if len(ids) <= limit:
+        return ', '.join(ids)
+    return ', '.join(ids[:limit]) + f' 等 {len(ids)} 个'
+
+
+def catalog_diff(prev: list[str], cur: list[str]) -> str:
+    """给出新增/下线的模型（只报前若干个，避免一条消息刷屏）。"""
+    seen = set(prev)
+    now = set(cur)
+    added = [x for x in cur if x not in seen]
+    removed = [x for x in prev if x not in now]
+    parts: list[str] = []
+    if added:
+        parts.append('新增 ' + _preview_ids(added))
+    if removed:
+        parts.append('下线 ' + _preview_ids(removed))
+    if not parts:
+        # 模型集合没变，变的是某个模型的字段（能力/档位/上限）。
+        return '模型集合不变，某个模型的字段有改动（能力/档位/上限等）'
+    return '；'.join(parts)
+
+
+def _catalog_items(data: object) -> list:
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict) and isinstance(data.get('data'), list):
+        return data['data']
+    return []
+
+
+async def _catalog_step(cfg: dict, *, trigger: str = 'manual') -> dict:
+    """读一次本机网关的 /v1/models 并比对指纹。首轮只建基线不通知。"""
+    now = int(time.time())
+    try:
+        ok, data = await wb2api.get_models()
+    except Exception as exc:  # noqa: BLE001
+        ok, data = False, {'error': f'{exc.__class__.__name__}: {exc}'}
+    if not ok:
+        err = data.get('error') if isinstance(data, dict) else str(data)
+        result = {'status': 'error', 'error': str(err or '获取模型目录失败')}
+        _save_state(last_catalog_at=now, last_catalog=result)
+        logger.warning('读取上游模型目录失败: %s', result['error'])
+        return result
+
+    fingerprint, ids = catalog_fingerprint(_catalog_items(data))
+    state = load_state()
+    baseline = state.get('catalog_baseline')
+    baseline = baseline if isinstance(baseline, dict) else {}
+    prev_fp = str(baseline.get('fingerprint') or '')
+    prev_ids = [str(x) for x in (baseline.get('ids') or [])]
+    base_out = {'fingerprint': fingerprint[:16], 'models': len(ids)}
+    if not prev_fp:
+        result = {**base_out, 'status': 'baseline_created'}
+        _save_state(last_catalog_at=now, last_catalog=result, catalog_baseline={
+            'fingerprint': fingerprint, 'ids': ids, 'at': now})
+        logger.info('上游模型目录基线已建立: %d 个模型 fp=%s',
+                    len(ids), fingerprint[:12])
+        return result
+    if fingerprint == prev_fp:
+        result = {**base_out, 'status': 'unchanged'}
+        _save_state(last_catalog_at=now, last_catalog=result)
+        return result
+
+    diff_text = catalog_diff(prev_ids, ids)
+    # 基线总是更新：否则静默期/发送失败期间每次轮询都会对同一变化重复判定。
+    _save_state(catalog_baseline={'fingerprint': fingerprint, 'ids': ids, 'at': now})
+    subject = '检测到上游模型目录变化'
+    body = '\n'.join([
+        '上游模型目录发生变化',
+        f'时间: {time.strftime("%Y-%m-%d %H:%M:%S")}',
+        f'变化: {diff_text}',
+        f'模型数: {len(prev_ids)} -> {len(ids)}',
+        f'指纹: {prev_fp[:12]} -> {fingerprint[:12]}',
+    ])
+    result = {**base_out, 'status': 'changed',
+              'previous_fingerprint': prev_fp[:16], 'diff': diff_text}
+    if _alert_suppressed(cfg, state, 'catalog', now):
+        result['suppressed'] = True
+        logger.info('上游模型目录变化告警处于静默期，跳过: %s', diff_text)
+    else:
+        result['notify'] = await _push_alert(
+            cfg, subject, body, event='watchdog.catalog',
+            extra={'kind': 'catalog', 'models': len(ids),
+                   'previous_models': len(prev_ids)})
+        _mark_alert('catalog', now)
+        logger.warning('上游模型目录变化: %s', diff_text)
+    _save_state(last_catalog_at=now, last_catalog={
+        k: v for k, v in result.items() if k != 'notify'})
+    return result
+
+
+# ── 池健康告警（M-P2-4）────────────────────────────────────────────────
+def _pool_groups() -> list[dict]:
+    """全部启用的上游分组（默认分组永远可用）。"""
+    try:
+        groups = upstreamsvc.list_upstreams()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning('读取上游分组失败，回退默认分组: %s', exc)
+        groups = []
+    if not isinstance(groups, list) or not groups:
+        groups = [{'id': None, 'name': '默认上游', 'base_url': config.WB2API_BASE,
+                   'api_key': '', 'enabled': True, 'is_default': True}]
+    return [g for g in groups if isinstance(g, dict) and g.get('enabled', True)]
+
+
+def _pool_group_key(group: dict) -> str:
+    if group.get('is_default'):
+        return 'pool:default'
+    ident = group.get('id')
+    if ident is None:
+        ident = group.get('name') or 'default'
+    return f'pool:{ident}'
+
+
+def _int_value(value: object, default: int = 0) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+
+
+def _pool_health_from_status(status: dict) -> dict:
+    """从 /status 响应抽健康计数；老版本缺顶层字段时按账号列表兜底。"""
+    accounts = status.get('accounts') if isinstance(status.get('accounts'), list) else []
+    if 'healthy' in status or 'total' in status:
+        return {
+            'healthy': _int_value(status.get('healthy')),
+            'total': _int_value(status.get('total'), len(accounts)),
+            'cooling': _int_value(status.get('cooling')),
+            'disabled': _int_value(status.get('disabled')),
+            'in_flight_full': _int_value(status.get('in_flight_full')),
+        }
+    total = healthy = cooling = disabled = in_flight_full = 0
+    for account in accounts:
+        if not isinstance(account, dict):
+            continue
+        total += 1
+        if account.get('disabled') or account.get('manual_disabled'):
+            disabled += 1
+        elif account.get('cooling'):
+            cooling += 1
+        else:
+            healthy += 1
+            if account.get('in_flight_full'):
+                in_flight_full += 1
+    return {'healthy': healthy, 'total': total, 'cooling': cooling,
+            'disabled': disabled, 'in_flight_full': in_flight_full}
+
+
+async def _pool_step(cfg: dict, *, trigger: str = 'manual') -> dict:
+    """逐个上游分组读 /status，健康账号不足时告警（同目标静默期内抑制）。"""
+    now = int(time.time())
+    pool_cfg = cfg.get('pool_watch') or {}
+    min_healthy = max(0, _int_value(pool_cfg.get('min_healthy'), 1))
+    sustain_seconds = max(0, _int_value(pool_cfg.get('sustain_minutes'), 5)) * 60
+    state = load_state()
+    prev_pool_state = state.get('pool_state')
+    prev_pool_state = prev_pool_state if isinstance(prev_pool_state, dict) else {}
+    new_pool_state: dict[str, dict] = {}
+    results: list[dict] = []
+    for group in _pool_groups():
+        key = _pool_group_key(group)
+        name = str(group.get('name') or '默认上游')
+        try:
+            status = await wb2api.get_status(
+                base_url=group.get('base_url'),
+                api_key=upstreamsvc.forward_api_key(group))
+        except Exception as exc:  # noqa: BLE001
+            status = {'connected': False,
+                      'error': f'{exc.__class__.__name__}: {exc}'}
+        if not isinstance(status, dict):
+            status = {'connected': False, 'error': '上游 /status 返回结构无法识别'}
+        connected = bool(status.get('connected', True))
+        health = _pool_health_from_status(status)
+        healthy = health['healthy']
+        zero = (not connected) or healthy <= 0
+        below = healthy < min_healthy
+        degraded = zero or below
+        prev = prev_pool_state.get(key)
+        prev = prev if isinstance(prev, dict) else {}
+        since = _int_value(prev.get('since'), 0) if degraded else 0
+        if degraded and since <= 0:
+            since = now
+        result = {**health, 'key': key, 'name': name, 'status': 'ok',
+                  'min_healthy': min_healthy, 'connected': connected}
+        if degraded:
+            elapsed = max(0, now - since)
+            ready = zero or sustain_seconds <= 0 or elapsed >= sustain_seconds
+            if not connected:
+                reason = f'上游状态接口不可用：{status.get("error") or "无法连接"}'
+            elif healthy <= 0:
+                reason = '全池没有健康账号（healthy=0）'
+            else:
+                reason = f'健康账号数 {healthy} 低于阈值 {min_healthy}'
+            result['reason'] = reason
+            result['degraded_seconds'] = elapsed
+            new_pool_state[key] = {'since': since, 'at': now,
+                                   'healthy': healthy, 'total': health['total']}
+            if not ready:
+                result['status'] = 'sustaining'
+                result['need_seconds'] = sustain_seconds
+            elif _alert_suppressed(cfg, state, key, now):
+                result['status'] = 'suppressed'
+            else:
+                lines = [
+                    f'上游分组: {name}',
+                    f'时间: {time.strftime("%Y-%m-%d %H:%M:%S")}',
+                    f'状态: {reason}',
+                    f'健康账号: {healthy}/{health["total"]}（阈值 {min_healthy}）',
+                    f'冷却 {health["cooling"]} / 禁用 {health["disabled"]} / '
+                    f'满载 {health["in_flight_full"]}',
+                ]
+                realm_totals = status.get('realm_totals')
+                if isinstance(realm_totals, dict) and realm_totals:
+                    parts = []
+                    for realm, counts in realm_totals.items():
+                        if isinstance(counts, dict):
+                            parts.append(f'{realm}: {counts.get("healthy", 0)}/'
+                                         f'{counts.get("total", 0)}')
+                    if parts:
+                        lines.append('分域健康: ' + '，'.join(parts))
+                if elapsed > 0:
+                    lines.append(f'已持续: {elapsed // 60} 分钟')
+                result['notify'] = await _push_alert(
+                    cfg, f'池健康告警：{name}', '\n'.join(lines),
+                    event='watchdog.pool_health',
+                    extra={'kind': 'pool_health', 'group': name,
+                           'healthy': healthy, 'total': health['total'],
+                           'min_healthy': min_healthy})
+                _mark_alert(key, now)
+                result['status'] = 'alerted'
+                logger.warning('池健康告警 group=%s healthy=%d/%d %s',
+                               name, healthy, health['total'], reason)
+        else:
+            # 恢复只清持续计时，不另发恢复通知（避免与下次告警互相刷屏）。
+            if _int_value(prev.get('since'), 0) > 0:
+                logger.info('池健康恢复 group=%s healthy=%d/%d',
+                            name, healthy, health['total'])
+                result['recovered'] = True
+        results.append(result)
+
+    if any(r['status'] == 'alerted' for r in results):
+        overall = 'alerted'
+    elif any(r['status'] in ('sustaining', 'suppressed') for r in results):
+        overall = 'degraded'
+    else:
+        overall = 'ok'
+    summary = {'status': overall, 'checked_at': now, 'groups': results}
+    _save_state(last_pool_at=now, last_pool=summary, pool_state=new_pool_state)
+    return summary
+
+
 # ── 主流程 ──────────────────────────────────────────────────────────────
 def _should_notify(cfg: dict, verdict: dict, scan: dict | None) -> bool:
     mode = cfg.get('notify_on') or 'change'
@@ -1340,6 +1732,37 @@ def _as_float(value: object) -> float:
 
 
 _run_lock = asyncio.Lock()
+_monitor_lock = asyncio.Lock()
+
+
+async def run_catalog_once(trigger: str = 'manual') -> dict:
+    """立即检查一次模型目录指纹（手动/调度共用）。"""
+    async with _monitor_lock:
+        return await _catalog_step(load_config(), trigger=trigger)
+
+
+async def run_pool_once(trigger: str = 'manual') -> dict:
+    """立即检查一次池健康（手动/调度共用）。"""
+    async with _monitor_lock:
+        return await _pool_step(load_config(), trigger=trigger)
+
+
+def _monitor_due(section: object, state: dict, key: str,
+                 now: int | None = None) -> bool:
+    if not isinstance(section, dict) or not section.get('enabled'):
+        return False
+    ts = int(time.time()) if now is None else now
+    try:
+        last = int(state.get(key) or 0)
+    except (TypeError, ValueError):
+        last = 0
+    try:
+        interval = int(section.get('interval_seconds') or 0)
+    except (TypeError, ValueError):
+        interval = 0
+    if interval <= 0:
+        interval = 3600
+    return ts - last >= interval
 
 
 async def run_once(trigger: str = 'manual') -> dict:
@@ -1368,6 +1791,23 @@ async def run_once(trigger: str = 'manual') -> dict:
             if result['status'] == 'changed':
                 changed.append(result)
 
+        # 目录指纹 / 池健康：手动「立即运行」也顺带跑一轮（各自 enabled 才跑）。
+        catalog_result = None
+        pool_result = None
+        async with _monitor_lock:
+            if (cfg.get('catalog_watch') or {}).get('enabled'):
+                try:
+                    catalog_result = await _catalog_step(cfg, trigger=trigger)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning('模型目录指纹检查失败: %s', exc)
+                    catalog_result = {'status': 'error', 'error': str(exc)}
+            if (cfg.get('pool_watch') or {}).get('enabled'):
+                try:
+                    pool_result = await _pool_step(cfg, trigger=trigger)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning('池健康检查失败: %s', exc)
+                    pool_result = {'status': 'error', 'error': str(exc)}
+
         scan = None
         claim_result = None
         mail_result = None
@@ -1392,8 +1832,13 @@ async def run_once(trigger: str = 'manual') -> dict:
         qq_result = None
         webhook_result = None
         if changed:
+            notify_state = load_state()
             for item in changed:
                 if not _should_notify(cfg, item['verdict'], scan):
+                    continue
+                alert_key = f"target:{item.get('name')}"
+                if _alert_suppressed(cfg, notify_state, alert_key):
+                    logger.info('目标 %s 告警处于静默期，跳过本次通知', item.get('name'))
                     continue
                 subject, body = _format_report(
                     item, item['diff'], item['verdict'], item['keywords'],
@@ -1410,6 +1855,10 @@ async def run_once(trigger: str = 'manual') -> dict:
                         subject, body, cfg=cfg,
                         extra={'target': item.get('name'),
                                'changed': [r['name'] for r in changed]})
+                if (cfg.get('mail') or {}).get('enabled') \
+                        or cfg['qq'].get('enabled') \
+                        or (cfg.get('webhook') or {}).get('enabled'):
+                    _mark_alert(alert_key)
 
         state_result = {
             'trigger': trigger,
@@ -1418,6 +1867,8 @@ async def run_once(trigger: str = 'manual') -> dict:
             'targets': [_state_target(r) for r in target_results],
             'changed': [r['name'] for r in changed],
             'errors': errors,
+            'catalog': catalog_result,
+            'pool': pool_result,
             'scan': ({k: v for k, v in scan.items() if k != 'results'}
                      if isinstance(scan, dict) else None),
             'claim': claim_result,
@@ -1465,6 +1916,25 @@ async def _loop() -> None:
             raise
         except Exception:  # noqa: BLE001
             logger.exception('监控调度器异常')
+        # 目录指纹 / 池健康各自按 interval_seconds 调度，不受页面巡检的
+        # 「小时级」间隔拖累；状态在每轮检查后落库，重启不会重置计时。
+        try:
+            cfg = load_config()
+            if _monitor_due(cfg.get('catalog_watch'), load_state(),
+                            'last_catalog_at'):
+                await run_catalog_once(trigger='schedule')
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            logger.exception('目录指纹调度异常')
+        try:
+            cfg = load_config()
+            if _monitor_due(cfg.get('pool_watch'), load_state(), 'last_pool_at'):
+                await run_pool_once(trigger='schedule')
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            logger.exception('池健康调度异常')
         await asyncio.sleep(_TICK_SECONDS)
 
 
