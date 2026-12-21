@@ -8,8 +8,8 @@ CLI 把 jwtToken 存在 `~/.config/deveco-cli/token.enc`，是一个 AES-256-GCM
   · `keys/<kekId>.bin` 32 字节随机 KEK，`kekId` ∈ `kek-v1..v3`。
 
 三者都是本机普通文件，**没有** DPAPI / 系统钥匙串参与，所以纯标准库就能解开；
-解密复用 `qoder/_vendor/qoder_sign.py` 的纯 Python AES-GCM（部署环境不保证装
-了 `cryptography`，为一个可选的导入功能加二进制依赖不划算）。
+AES-256-GCM 用 `platforms/_os_crypt.py` 的纯 Python 实现（部署环境不保证装了
+`cryptography`，为一个可选的导入功能加二进制依赖不划算）。
 
 路径规则照抄 CLI 的 `getLocalTokenFilePath` / `gl`：
 
@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import bundle
-from ..qoder._vendor.qoder_sign import aes_gcm_decrypt
+from .._os_crypt import aes_gcm_decrypt
 from . import constants as C
 
 __all__ = ['stores', 'storage_paths', 'read_accounts', 'decode_bundle']

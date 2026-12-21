@@ -1,11 +1,26 @@
-"""纯 Python AES-256-GCM（只用于解 Chromium v10/v11 Cookie，无第三方依赖）。
+"""Chromium `os_crypt` 用的两个密码学原语：AES-256-GCM 与 Windows DPAPI。
+
+为什么要自己实现：本仓**不引入第三方运行时依赖**，而解桌面端 Cookie 需要
+`v10` 载荷（AES-256-GCM）和 `Local State` 里的 master key（DPAPI 保护的
+`encrypted_key`）。本机环境也没有装 `cryptography`，所以 AES 与 GCM 都用纯
+标准库写。
 
 AES 用标准 S-box / key expansion；GCM 用标准 GHASH（GF(2^128) 位反射乘法）
-+ CTR。经 NIST GCM test case 3（AES-256）验证。
-
++ CTR。经 NIST GCM test case 3 / 9（AES-256）与 FIPS-197 已知答案验证。
 只支持 12 字节 nonce / 无 AAD / AES-256 —— 正是 Chromium Cookie 的形状。
+
+DPAPI 只在 Windows 可用；其它平台调用会抛 `OSError`，由调用方转成「读不了」
+（见 `chromium.master_key`）。
+
+历史：这两个函数原先分别住在 `coze/_aesgcm.py` 与 `qoder/_vendor/qoder_sign.py`，
+Tabbit / Discovery / 豆包都得跨平台 import 别人的私有模块；2026-12-21 提到
+这一层，qoder 的 vendor 文件改为从这里 import（保持它的对外 API 不变）。
 """
 from __future__ import annotations
+
+import ctypes
+import hmac
+import os
 
 _S = [
 0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
@@ -121,6 +136,51 @@ def aes_gcm_decrypt(key: bytes, nonce: bytes, ciphertext: bytes) -> bytes:
     j0 = nonce + b'\x00\x00\x00\x01'
     expected = bytes(a ^ b for a, b in zip(
         _encrypt_block(j0, rks), s.to_bytes(16, 'big')))
-    if expected != tag:
+    # 常量时间比较：tag 是唯一能判断「密钥对不对」的地方，别泄漏时序。
+    if not hmac.compare_digest(expected, tag):
         raise ValueError('GCM authentication failed')
     return bytes(plain)
+
+
+# ── Windows DPAPI ───────────────────────────────────────────
+class _DATA_BLOB(ctypes.Structure):
+    _fields_ = [('cbData', ctypes.c_ulong),
+                ('pbData', ctypes.POINTER(ctypes.c_char))]
+
+
+def dpapi_unprotect(data: bytes) -> bytes:
+    """Windows `CryptUnprotectData`：解 `Local State` 里 DPAPI 保护的 master key。
+
+    只能在**同一台机器、同一个用户**下解——这正是它作为保护手段的意义，
+    也是「把账号文件拷到别的机器」解不开的原因。非 Windows 抛 `OSError`。
+    """
+    if os.name != 'nt':
+        raise OSError('DPAPI 只在 Windows 可用')
+    from ctypes import wintypes
+    buf = ctypes.create_string_buffer(data)
+    blob_in = _DATA_BLOB(len(data),
+                         ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+    blob_out = _DATA_BLOB()
+    # `use_last_error=True` 才能让 `ctypes.get_last_error()` 拿到真实错误码。
+    crypt32 = ctypes.WinDLL('crypt32', use_last_error=True)
+    crypt32.CryptUnprotectData.argtypes = [
+        ctypes.POINTER(_DATA_BLOB), ctypes.c_void_p,
+        ctypes.POINTER(_DATA_BLOB), ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_ulong, ctypes.POINTER(_DATA_BLOB)]
+    crypt32.CryptUnprotectData.restype = wintypes.BOOL
+    ok = crypt32.CryptUnprotectData(
+        ctypes.byref(blob_in), None, None, None, None, 0,
+        ctypes.byref(blob_out))
+    if not ok:
+        raise OSError(f'CryptUnprotectData failed: {ctypes.get_last_error()}')
+    try:
+        return ctypes.string_at(blob_out.pbData, blob_out.cbData)
+    finally:
+        k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        k32.LocalFree.argtypes = [ctypes.c_void_p]
+        k32.LocalFree.restype = ctypes.c_void_p
+        k32.LocalFree(ctypes.cast(blob_out.pbData, ctypes.c_void_p))
+
+
+__all__ = ['aes_gcm_decrypt', 'dpapi_unprotect']
+

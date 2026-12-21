@@ -480,24 +480,30 @@ class TabbitLoginTest(unittest.TestCase):
 
 
 class TabbitDesktopImportTest(unittest.TestCase):
-    """从本机客户端导入：解密口径 + 站点归属 + 适配器装配（全程离线）。"""
+    """从本机客户端导入：解密口径 + 站点归属 + 适配器装配（全程离线）。
+
+    解密与扫库的公共实现在 `server.platforms.chromium`，Tabbit 只决定
+    「读哪个目录、要哪些域与 Cookie 名」，所以这里打桩公共层。
+    """
 
     def test_decrypt_value_strips_domain_hash(self) -> None:
         import hashlib
-        from server.platforms.tabbit import desktop
+        from server.platforms import _os_crypt, chromium
         host = 'web.tabbit.com'
         plain = hashlib.sha256(host.encode()).digest() + b'token-value'
-        with mock.patch.object(desktop, 'aes_gcm_decrypt', return_value=plain):
-            out = desktop._decrypt_value(b'v10' + b'x' * 40, host, b'k' * 32)
+        with mock.patch.object(_os_crypt, 'aes_gcm_decrypt',
+                               return_value=plain):
+            out = chromium.decrypt_value(b'v10' + b'x' * 40, host, b'k' * 32)
         self.assertEqual(out, 'token-value')
 
     def test_decrypt_value_rejects_bad_blob(self) -> None:
-        from server.platforms.tabbit import desktop
+        from server.platforms import chromium
         # 非 v10 / v20 前缀直接跳过，不解密。
-        self.assertEqual(desktop._decrypt_value(b'v20' + b'x' * 40,
+        self.assertEqual(chromium.decrypt_value(b'v20' + b'x' * 40,
                                                 'web.tabbit.com', b'k' * 32), '')
 
     def test_read_accounts_groups_by_site_and_picks_token(self) -> None:
+        from server.platforms import chromium
         from server.platforms.tabbit import desktop
         host = C.SITES[0].split('://', 1)[1]
         rows = [
@@ -506,9 +512,11 @@ class TabbitDesktopImportTest(unittest.TestCase):
             # skills.* 子域应被忽略
             ('skills.tabbit.com', 'token', b'', 'junk'),
         ]
-        with mock.patch.object(desktop, 'profile_dirs', return_value=[Path('x')]), \
-                mock.patch.object(desktop, '_master_key', return_value=b'k' * 32), \
-                mock.patch.object(desktop, '_cookie_rows', return_value=rows):
+        with mock.patch.object(desktop, 'profile_dirs',
+                               return_value=[Path('x')]), \
+                mock.patch.object(chromium, 'master_key',
+                                  return_value=b'k' * 32), \
+                mock.patch.object(chromium, 'cookie_rows', return_value=rows):
             out = desktop.read_accounts()
         self.assertEqual(len(out), 1)
         self.assertEqual(out[0]['token'], _TOKEN)
@@ -516,13 +524,16 @@ class TabbitDesktopImportTest(unittest.TestCase):
         self.assertEqual(out[0]['site'], C.SITES[0])
 
     def test_read_accounts_falls_back_to_session_cookie(self) -> None:
+        from server.platforms import chromium
         from server.platforms.tabbit import desktop
         host = C.SITES[0].split('://', 1)[1]
         session = 'next-auth.session-token=abc.def'
         rows = [(host, 'next-auth.session-token', b'', session)]
-        with mock.patch.object(desktop, 'profile_dirs', return_value=[Path('x')]), \
-                mock.patch.object(desktop, '_master_key', return_value=b'k' * 32), \
-                mock.patch.object(desktop, '_cookie_rows', return_value=rows):
+        with mock.patch.object(desktop, 'profile_dirs',
+                               return_value=[Path('x')]), \
+                mock.patch.object(chromium, 'master_key',
+                                  return_value=b'k' * 32), \
+                mock.patch.object(chromium, 'cookie_rows', return_value=rows):
             out = desktop.read_accounts()
         self.assertEqual(len(out), 1)
         self.assertEqual(out[0]['token'], session)

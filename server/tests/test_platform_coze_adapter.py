@@ -28,9 +28,9 @@ from pathlib import Path
 from unittest import mock
 
 from server import config
-from server.platforms import registry
+from server.platforms import _os_crypt, chromium, registry
 from server.platforms.base import PlatformError
-from server.platforms.coze import _aesgcm, adapter as coze_singleton
+from server.platforms.coze import adapter as coze_singleton
 from server.platforms.coze import catalog, client, constants as C, desktop, store
 from server.platforms.coze.adapter import CozeAdapter
 
@@ -88,45 +88,46 @@ class CozeAesGcmTest(unittest.TestCase):
         # FIPS-197 AES-256 known-answer test
         key = bytes(range(32))
         pt = bytes.fromhex('00112233445566778899aabbccddeeff')
-        rks = _aesgcm._expand_key(key)
-        self.assertEqual(_aesgcm._encrypt_block(pt, rks).hex(),
+        rks = _os_crypt._expand_key(key)
+        self.assertEqual(_os_crypt._encrypt_block(pt, rks).hex(),
                          '8ea2b7ca516745bfeafc49904b496089')
 
     def test_gcm_empty_plaintext(self) -> None:
         # NIST GCM case 9: AES-256, K=0^32, IV=0^12, empty PT
         key, iv = bytes(32), bytes(12)
         tag = bytes.fromhex('530f8afbc74536b9a963b4f1c4cb738b')
-        self.assertEqual(_aesgcm.aes_gcm_decrypt(key, iv, tag), b'')
+        self.assertEqual(_os_crypt.aes_gcm_decrypt(key, iv, tag), b'')
 
     def test_gcm_rejects_tampering(self) -> None:
         key, iv = bytes(32), bytes(12)
         blob = bytearray(bytes.fromhex('530f8afbc74536b9a963b4f1c4cb738b'))
         blob[-1] ^= 1
         with self.assertRaises(ValueError):
-            _aesgcm.aes_gcm_decrypt(key, iv, bytes(blob))
+            _os_crypt.aes_gcm_decrypt(key, iv, bytes(blob))
 
 
 class CozeDesktopTest(unittest.TestCase):
     def test_decrypt_value_strips_host_hash(self) -> None:
         # Chromium >= 130：明文 = sha256(host_key)(32B) + 真 Cookie 值。
-        # 打桩 GCM 解密，验证 _decrypt_value 会剥掉前缀。
+        # 打桩 GCM 解密，验证 decrypt_value 会剥掉前缀。
         host = '.coze.cn'
         payload = hashlib.sha256(host.encode()).digest() + b'sessionid=abc123'
-        with mock.patch.object(_aesgcm, 'aes_gcm_decrypt', return_value=payload):
-            out = desktop._decrypt_value(b'v10' + b'\x00'*12 + b'\x00'*16,
+        with mock.patch.object(_os_crypt, 'aes_gcm_decrypt',
+                               return_value=payload):
+            out = chromium.decrypt_value(b'v10' + b'\x00'*12 + b'\x00'*16,
                                          host, b'\x00'*32)
         self.assertEqual(out, 'sessionid=abc123')
 
     def test_decrypt_value_without_hash_prefix(self) -> None:
         # 老版本 Chromium（无域哈希前缀）应原样返回。
-        with mock.patch.object(_aesgcm, 'aes_gcm_decrypt',
+        with mock.patch.object(_os_crypt, 'aes_gcm_decrypt',
                                return_value=b'sessionid=plain'):
-            out = desktop._decrypt_value(b'v10' + b'\x00'*12 + b'\x00'*16,
+            out = chromium.decrypt_value(b'v10' + b'\x00'*12 + b'\x00'*16,
                                          '.coze.cn', b'\x00'*32)
         self.assertEqual(out, 'sessionid=plain')
 
     def test_decrypt_value_rejects_v20(self) -> None:
-        self.assertEqual(desktop._decrypt_value(b'v20' + b'\x00'*20,
+        self.assertEqual(chromium.decrypt_value(b'v20' + b'\x00'*20,
                                                 '.coze.cn', b'\x00'*32), '')
 
 
