@@ -2686,6 +2686,8 @@ export type PlatformSwitchField =
   | 'usage_ledger'
   // DuMate：每天到点把有次数的账号抽完（默认开启，次数过期作废）
   | 'auto_draw'
+  // 组合：容量感知选路（默认关闭）
+  | 'capacity_aware'
   | 'native_tools' | 'text_tool_rescue' | 'text_tool_tags'
   | 'tool_protocol_hint' | 'degenerate_call_error' | 'rescue_tail_strict'
   | 'reasoning_effort' | 'reasoning_as_content'
@@ -2767,6 +2769,8 @@ export interface PlatformSettings {
   session_affinity: boolean;
   /** 会话亲和的滑动 TTL（秒，默认 30 分钟） */
   session_affinity_ttl: number;
+  /** 组合：选路前按账号池容量跳过 0 容量成员（默认关闭） */
+  capacity_aware: boolean;
   /** 刷新令牌后是否写回本机客户端（仅 Trae，默认开启） */
   desktop_sync: boolean;
   /** 模型目录缓存时长（秒，仅 Trae，默认 6 小时） */

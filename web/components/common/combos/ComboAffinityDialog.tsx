@@ -49,6 +49,7 @@ export function ComboAffinityDialog({
   const [settings, setSettings] = useState<PlatformSettings | null>(null);
   const [enabled, setEnabled] = useState(true);
   const [ttl, setTtl] = useState('30');
+  const [capacityAware, setCapacityAware] = useState(false);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -61,6 +62,7 @@ export function ComboAffinityDialog({
       setSettings(next);
       setEnabled(next.session_affinity);
       setTtl(String(Math.round(next.session_affinity_ttl / 60)));
+      setCapacityAware(!!next.capacity_aware);
     } catch (e) {
       // 读失败就停在错误态：不能让用户对着上一次的旧值保存，
       // 那会把别的管理员刚改过的设置覆盖回去。
@@ -94,6 +96,7 @@ export function ComboAffinityDialog({
       await platformApi.saveSettings('combo', {
         session_affinity: enabled,
         session_affinity_ttl: minutes * 60,
+        capacity_aware: capacityAware,
       });
       notify.ok(t('combos.affinitySaved'));
       onOpenChange(false);
@@ -171,6 +174,25 @@ export function ComboAffinityDialog({
                     </p>
                   </div>
                 )}
+
+                {/* 容量感知选路：复用原始技术码，不新增 locale 键。 */}
+                <div className="flex items-start justify-between gap-3 rounded-2xl bg-muted px-3 py-2.5">
+                  <div className="min-w-0">
+                    <Label className="font-mono text-xs">
+                      platforms.combo.capacity_aware
+                    </Label>
+                    <p className="mt-0.5 text-[11px] leading-4 text-muted-foreground">
+                      skip members with <code>platform_counts == 0</code>;
+                      WorkBuddy members stay unknown; default off
+                    </p>
+                  </div>
+                  <Switch
+                    checked={capacityAware}
+                    disabled={saving}
+                    aria-label="platforms.combo.capacity_aware"
+                    onCheckedChange={setCapacityAware}
+                  />
+                </div>
               </>
             )}
           </div>

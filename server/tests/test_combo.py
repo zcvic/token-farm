@@ -718,6 +718,135 @@ class ComboChatTest(unittest.TestCase):
         self.assertEqual(original['model'], 'combo/fast', '调用方的 body 不能被改写')
 
 
+class _PoolAdapter(_FakeAdapter):
+    """带本地账号池的假成员平台，用于容量感知选路测试。"""
+
+    def __init__(self, *results: object, name: str = 'pool',
+                 accounts: list[dict] | None = None,
+                 realm_aware: bool = False, routable: bool = True,
+                 realm_of=None) -> None:
+        super().__init__(*results)
+        self.name = name
+        self.accounts = list(accounts) if accounts is not None else [{'uid': 'a'}]
+        self.realm_aware = realm_aware
+        self.routable = routable
+        self._realm_of = realm_of or (lambda _model: None)
+
+    def list_accounts(self) -> list[dict]:
+        return list(self.accounts)
+
+    def realm_of_model(self, model: str) -> str | None:
+        return self._realm_of(model)
+
+
+class ComboCapacityAwareTest(unittest.TestCase):
+    """组合容量感知（默认关闭）：只跳过明确 0 容量的成员，不误杀、不改粘性。"""
+
+    def setUp(self) -> None:
+        combo_adapter._currents.clear()
+        combo_adapter._affinity.clear()
+        combo_adapter._cooldowns.clear()
+        combo.invalidate()
+
+    def _run(self, fake_map: dict, *, aware: bool,
+             raw: list[dict] | None = None, body: dict | None = None):
+        combos = [_combo()] if raw is None else raw
+        combo.invalidate()
+        with mock.patch.object(db, 'get_setting',
+                               lambda key, default=None: combos
+                               if key == 'model_combos' else default), \
+                mock.patch.object(combo_module.runtime_settings,
+                                  'capacity_aware', return_value=aware), \
+                mock.patch.object(combo_module, 'get_platform', fake_map.get):
+            return asyncio.run(combo_adapter.chat('fast', body or {}))
+
+    def test_default_off_keeps_old_routing(self) -> None:
+        p1 = _PoolAdapter(PlatformChat(payload={'ok': True}), accounts=[])
+        p2 = _PoolAdapter(PlatformChat(payload={'ok': True}))
+        outcome = self._run({'p1': p1, 'p2': p2}, aware=False)
+        self.assertEqual(outcome.model, 'p1/m1',
+                         '开关关闭时即使 p1 账号池为空也按旧逻辑选中')
+
+    def test_enabled_skips_zero_capacity_member(self) -> None:
+        p1 = _PoolAdapter(PlatformChat(payload={'ok': True}), accounts=[])
+        p2 = _PoolAdapter(PlatformChat(payload={'ok': True}))
+        outcome = self._run({'p1': p1, 'p2': p2}, aware=True)
+        self.assertEqual(p1.calls, [], '0 容量成员不应被调用')
+        self.assertEqual(outcome.model, 'p2/m2')
+        route = outcome.combo_route or {}
+        self.assertEqual(route.get('chosen'), 'p2/m2')
+        self.assertEqual(route.get('attempts'), ['p2/m2'])
+
+    def test_realm_aware_zero_capacity_in_member_realm_is_skipped(self) -> None:
+        p1 = _PoolAdapter(
+            PlatformChat(payload={'ok': True}),
+            name='trae', realm_aware=True,
+            accounts=[{'uid': 'g', 'realm': 'global'}])
+        p2 = _PoolAdapter(PlatformChat(payload={'ok': True}), name='p2')
+        raw = [_combo(members=[
+            _member('trae', 'm1', realm='cn'), _member('p2', 'm2')])]
+        outcome = self._run({'trae': p1, 'p2': p2}, aware=True, raw=raw)
+        self.assertEqual(p1.calls, [])
+        self.assertEqual(outcome.model, 'p2/m2')
+
+    def test_all_zero_capacity_falls_back_to_old_behavior(self) -> None:
+        p1 = _PoolAdapter(PlatformChat(payload={'ok': True}), accounts=[])
+        p2 = _PoolAdapter(PlatformChat(payload={'ok': True}), accounts=[])
+        outcome = self._run({'p1': p1, 'p2': p2}, aware=True)
+        self.assertEqual(outcome.model, 'p1/m1',
+                         '全部判成 0 容量时不提前判死，仍按旧逻辑尝试')
+
+    def test_workbuddy_member_is_not_skipped(self) -> None:
+        """WorkBuddy 成员无法廉价判定容量：即使账号列表为空也按未知放行。"""
+        p1 = _PoolAdapter(PlatformChat(payload={'ok': True}),
+                          name='workbuddy', routable=False, accounts=[])
+        p2 = _PoolAdapter(PlatformChat(payload={'ok': True}))
+        outcome = self._run({'p1': p1, 'p2': p2}, aware=True)
+        self.assertEqual(outcome.model, 'p1/m1')
+
+    def test_pinned_member_zero_capacity_switches_without_rebinding(self) -> None:
+        body = {'prompt_cache_key': 'conv-cap'}
+        p1 = _PoolAdapter(PlatformChat(payload={'ok': True}),
+                          PlatformChat(payload={'ok': True}))
+        p2 = _PoolAdapter(PlatformChat(payload={'ok': True}))
+        first = self._run({'p1': p1, 'p2': p2}, aware=True, body=body)
+        self.assertEqual(first.model, 'p1/m1')
+        # p1 账号冷却 → 容量 0：本次临时切到 p2，但绑定仍指向 p1。
+        p1.accounts = [{'uid': 'a', 'cooling': True}]
+        second = self._run({'p1': p1, 'p2': p2}, aware=True, body=body)
+        self.assertEqual(second.model, 'p2/m2')
+        route = second.combo_route or {}
+        self.assertEqual(route.get('reason'), 'pinned-unavailable')
+        self.assertEqual(route.get('chosen'), 'p2/m2')
+        bound = combo_adapter._affinity.peek(
+            combo_adapter._binding('fast', session_affinity.affinity_key(body)))
+        self.assertEqual(bound, 'p1/m1', '容量预判不是永久故障：绑定必须保留')
+        # 容量恢复后自动回到原成员，不推进 SWRR 游标。
+        p1.accounts = [{'uid': 'a'}]
+        third = self._run({'p1': p1, 'p2': p2}, aware=True, body=body)
+        self.assertEqual(third.model, 'p1/m1')
+        self.assertEqual((third.combo_route or {}).get('reason'), 'pinned')
+
+    def test_failover_between_servable_members_is_unchanged(self) -> None:
+        p1 = _PoolAdapter(PlatformChat(payload={'ok': True}), accounts=[])
+        p2 = _PoolAdapter(
+            PlatformError('限流', status=429, code='rate_limited'),
+            name='p2')
+        p3 = _PoolAdapter(PlatformChat(payload={'ok': True}), name='p3')
+        raw = [_combo(members=[
+            _member('p1', 'm1'), _member('p2', 'm2'),
+            _member('p3', 'm3')])]
+        outcome = self._run({'p1': p1, 'p2': p2, 'p3': p3},
+                            aware=True, raw=raw)
+        self.assertEqual(p1.calls, [])
+        self.assertEqual(p2.calls, ['m2'])
+        self.assertEqual(p3.calls, ['m3'])
+        self.assertEqual(outcome.model, 'p3/m3')
+        route = outcome.combo_route or {}
+        self.assertEqual(route.get('attempts'), ['p2/m2', 'p3/m3'])
+        self.assertTrue(route.get('switched'))
+
+
 class ComboSnapshotDbTest(unittest.TestCase):
     """配置快照的失效时机：保存后必须**立即**生效，不能等 TTL。
 

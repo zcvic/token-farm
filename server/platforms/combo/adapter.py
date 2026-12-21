@@ -53,6 +53,7 @@ import time
 from dataclasses import replace
 
 from ... import keysvc
+from ...services import capacity
 from ...services import combo as combo_svc
 from ...services import metrics
 from ...services.session_affinity import (SessionAffinity, affinity_key,
@@ -138,6 +139,53 @@ _ROUTE_MAX_ITEMS = 16
 _ROUTE_MAX_TEXT = 200
 
 
+def _member_has_capacity(member: dict, accounts_cache: dict) -> bool | None:
+    """容量预判：`True` 有可用账号 / `False` 明确 0 个 / `None` 无法判定。
+
+    只对本地账号池型成员判定（复用 `services/capacity.py` 口径）。以下情况
+    一律返回 `None`，由选路原样放行，**不误杀**：
+
+      · WorkBuddy 成员（`routable=False`）：账号在密钥绑定的上游池，热路径上
+        拿不到 `/status` 快照；
+      · 组合嵌套成员（平台为 combo）：避免递归；
+      · 适配器读账号列表失败 / 不支持（没有 `list_accounts`）。
+    """
+    platform_name = str(member.get('platform') or '').strip().lower()
+    model = str(member.get('model') or '').strip()
+    if not platform_name or not model:
+        return None
+    adapter = get_platform(platform_name)
+    if adapter is None or getattr(adapter, 'name', '') == 'combo':
+        return None
+    if not getattr(adapter, 'routable', True):
+        return None
+    list_accounts = getattr(adapter, 'list_accounts', None)
+    if not callable(list_accounts):
+        return None
+    if platform_name not in accounts_cache:
+        try:
+            accounts_cache[platform_name] = list_accounts()
+        except Exception as exc:  # noqa: BLE001 —— 容量预判失败按未知放行
+            logger.debug('combo 容量预判：平台 %s 账号列表不可用：%s',
+                         platform_name, exc)
+            accounts_cache[platform_name] = None
+    accounts = accounts_cache[platform_name]
+    if not isinstance(accounts, list):
+        return None
+    realm = (str(member.get('realm') or '').strip()
+             if getattr(adapter, 'realm_aware', False) else '') or None
+    if not realm:
+        try:
+            realm = adapter.realm_of_model(model) or None
+        except Exception as exc:  # noqa: BLE001
+            logger.debug('combo 容量预判：平台 %s 判定模型版本失败：%s',
+                         platform_name, exc)
+            realm = None
+    model_available, _pool_available = capacity.platform_counts(
+        accounts, realm=realm)
+    return model_available > 0
+
+
 def _route_snapshot(reason: str, chosen: dict | None,
                     attempts: list[dict], failures: list[str],
                     cooling: list[str]) -> dict:
@@ -145,7 +193,8 @@ def _route_snapshot(reason: str, chosen: dict | None,
 
     字段口径（日志页原样展示，不做二次推断）：
       · `reason`    —— 初选依据：`pinned`（粘性命中）/ `pinned-cooling`
-                       （粘性成员在冷却，本次临时切走）/
+                       （粘性成员在冷却，本次临时切走）/ `pinned-unavailable`
+                       （粘性成员被容量预判跳过，本次临时切走）/
                        `weighted`（新会话加权）；
       · `chosen`    —— 初选成员（不是最终去向：最终去向看 `attempts` 与日志
                        `mapped_model`）；为空表示一个候选都没有；
@@ -429,12 +478,30 @@ class ComboAdapter(PlatformAdapter):
         had_pin = pinned is not None
 
         now = time.monotonic()
-        available = [m for m in members
+        routing_members = list(members)
+        if runtime_settings.capacity_aware(self.name):
+            # 容量感知（默认关闭）：明确 0 容量的成员不参与本轮选路，避免每轮
+            # 先在没账号的成员上撞一次 no_account。无法判定（WorkBuddy /
+            # 读账号失败）的成员原样保留；全部判成 0 时退回旧行为，不提前判死。
+            accounts_cache: dict = {}
+            kept: list[dict] = []
+            skipped: list[str] = []
+            for member in members:
+                state = _member_has_capacity(member, accounts_cache)
+                if state is False:
+                    skipped.append(f'{member["platform"]}/{member["model"]}')
+                else:
+                    kept.append(member)
+            if skipped and kept:
+                routing_members = kept
+                logger.debug('combo %s: 容量感知跳过 0 容量成员 %s',
+                             combo_name, skipped)
+        available = [m for m in routing_members
                      if not self._cooling(combo_name,
                                           combo_svc.member_key(m), now)]
         if not available:
             # 全部在冷却：冷却只是「优先跳过」，不该让组合彻底不可用。
-            available = list(members)
+            available = list(routing_members)
 
         cooling_keys = [combo_svc.member_key(m) for m in members
                         if self._cooling(combo_name, combo_svc.member_key(m), now)]
@@ -445,8 +512,8 @@ class ComboAdapter(PlatformAdapter):
             chosen = pinned
             rest = combo_svc.alternatives(available, pinned)
         elif had_pin:
-            # 粘住的成员只是暂时冷却：本次临时切到权重最高的可用成员，
-            # **不推进游标、不改绑定**，冷却结束后自动回到原成员。
+            # 粘住的成员只是暂时不可用（冷却 / 容量预判为 0）：本次临时切到
+            # 权重最高的可用成员，**不推进游标、不改绑定**，恢复后自动回原成员。
             ranked = combo_svc.alternatives(available, pinned)
             chosen = ranked[0] if ranked else None
             rest = ranked[1:]
@@ -459,12 +526,17 @@ class ComboAdapter(PlatformAdapter):
                 for candidate in candidates:
                     self._bind(combo_name, candidate, chosen)
         attempts = ([chosen] + rest if chosen else rest)
+        pinned_key = combo_svc.member_key(pinned) if pinned else ''
         if pinned_usable:
             reason = 'pinned'
         elif had_pin:
-            reason = 'pinned-cooling'
+            reason = ('pinned-cooling' if pinned_key in cooling_keys
+                      else 'pinned-unavailable')
         else:
             reason = 'weighted'
+        # 一行说清「这次为什么落到这里」：命中粘性 / 粘性成员在冷却 / 新会话加权。
+        # 排障时最常见的两个问题——「流量为什么全在同一个成员」与「某个成员为什么
+        # 一直没被选中」——都只能靠这一行回答（后者看 cooling 列表）。
         logger.debug(
             'combo %s: affinity=%s reason=%s pinned=%s chosen=%s cooling=%s attempts=%s',
             combo_name, 'yes' if candidates else 'no', reason,
