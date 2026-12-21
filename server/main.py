@@ -252,7 +252,8 @@ if config.CORS_ORIGINS:
 #
 # 预检由这里直接应答：`/v1/*` 只有 POST 路由，OPTIONS 落到路由表会被 405，
 # 浏览器那边就报跨域失败 —— 这是上游 #445 现象的直接来源。
-_CORS_ALLOW_HEADERS = 'authorization,content-type,x-api-key,anthropic-version,x-trace-id'
+_CORS_ALLOW_HEADERS = ('authorization,content-type,x-api-key,anthropic-version,'
+                       'x-trace-id,x-conversation-id')
 
 # 预检里回显 `Access-Control-Request-Headers` 的白名单前缀/全名。
 #

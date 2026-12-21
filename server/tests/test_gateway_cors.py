@@ -256,12 +256,14 @@ class PreflightTest(unittest.TestCase):
         r = self.client.options('/v1/chat/completions', headers={
             'Origin': _OK_ORIGIN,
             'Access-Control-Request-Method': 'POST',
-            'Access-Control-Request-Headers': 'authorization,openai-organization,anthropic-beta',
+            'Access-Control-Request-Headers': 'authorization,openai-organization,anthropic-beta,x-conversation-id',
         })
         self.assertEqual(r.status_code, 204)
         got = r.headers['access-control-allow-headers']
         self.assertIn('openai-organization', got)
         self.assertIn('anthropic-beta', got)
+        # 会话亲和的原生头：浏览器客户端带它时预检必须放行，否则请求发不出去。
+        self.assertIn('x-conversation-id', got)
 
     def test_unknown_headers_are_not_echoed(self) -> None:
         """请求方要的头不能原样全回显 —— 只放白名单里的，其余丢弃。"""

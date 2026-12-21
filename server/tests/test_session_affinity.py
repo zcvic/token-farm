@@ -11,6 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from server.services import requestctx  # noqa: E402
 from server.services import session_affinity as sa  # noqa: E402
 
 
@@ -99,6 +100,49 @@ class AffinityKeyTest(unittest.TestCase):
             self.assertLessEqual(len(value), 40)
             self.assertEqual(value, sa.header_key(raw), '同一键必须稳定')
         self.assertNotEqual(sa.header_key('会话-1'), sa.header_key('会话-2'))
+
+
+class NativeSessionHeaderTest(unittest.TestCase):
+    """`X-Conversation-ID` 也参与会话亲和（WorkBuddy 官方客户端只带这个头）。"""
+
+    def setUp(self) -> None:
+        self._token = requestctx.set_native_session('', '')
+
+    def tearDown(self) -> None:
+        requestctx._native_session.reset(self._token)
+
+    def test_header_used_when_body_has_no_key(self) -> None:
+        requestctx.set_native_session('x-conversation-id', 'chat-a')
+        body = {'messages': [{'role': 'user', 'content': 'hello'}]}
+        self.assertEqual(sa.affinity_key(body),
+                         'header.x-conversation-id:chat-a')
+        self.assertEqual(sa.affinity_key(body),
+                         sa.affinity_key(body), '同一会话多轮必须稳定')
+
+    def test_body_keys_still_win_over_header(self) -> None:
+        requestctx.set_native_session('x-conversation-id', 'chat-a')
+        self.assertEqual(sa.affinity_key({'prompt_cache_key': 'k'}),
+                         'prompt_cache_key:k')
+        self.assertEqual(sa.affinity_key({'conversation_id': 'conv'}),
+                         'conversation_id:conv')
+        self.assertEqual(sa.affinity_key({'metadata': {'session_id': 's'}}),
+                         'metadata.session_id:s')
+
+    def test_empty_header_keeps_message_fallback(self) -> None:
+        body = {'messages': [{'role': 'user', 'content': 'hello'}]}
+        self.assertTrue(sa.affinity_key(body).startswith('messages:'))
+
+    def test_header_parsing(self) -> None:
+        self.assertEqual(
+            requestctx.native_session_from({'x-conversation-id': '  c1 '}),
+            ('x-conversation-id', 'c1'))
+        # 空白 / 换行（日志注入）/ 超长一律当没给
+        for value in ('', '   ', 'c1\ninject: x', 'x' * 5000):
+            self.assertEqual(requestctx.native_session_from(
+                {'x-conversation-id': value}), ('', ''), repr(value[:20]))
+        # 只认 X-Conversation-ID：每请求随机的其他会话头不能冒充会话键
+        self.assertEqual(requestctx.native_session_from(
+            {'x-session-id': 'random'}), ('', ''))
 
 
 class SessionAffinityTest(unittest.TestCase):

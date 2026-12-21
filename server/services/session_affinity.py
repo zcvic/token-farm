@@ -18,8 +18,14 @@
 ## 会话键从哪来
 
 优先级：`prompt_cache_key` → body 里的会话 id → `metadata` 里的会话 id →
-首条 user 消息的哈希。**不用 `user`**：它通常是终端用户而不是会话维度，单用户
-部署里恒定，拿它当键会让所有会话永久粘在第一个目标上。
+入站 `X-Conversation-ID` 头 → 首条 user 消息的哈希。**不用 `user`**：它通常是
+终端用户而不是会话维度，单用户部署里恒定，拿它当键会让所有会话永久粘在第一个
+目标上。
+
+原生会话头放在正文键之后：客户端既给了 `prompt_cache_key` / `conversation_id`
+就用它自己的那个（它比头更明确知道复用边界）；只带头的客户端（WorkBuddy
+官方客户端就是）也不用改请求体。上下文由 `requestctx` 的纯 ASGI 中间件写入，
+所以组合与平台适配器不必各自解析头。
 
 `content_key()` 是另一条独立的兜底：不看任何显式键，只哈希
 「instructions / system + 首条 user」。显式键未命中时用它兜底，避免客户端
@@ -34,6 +40,8 @@ from __future__ import annotations
 import hashlib
 import threading
 import time
+
+from . import requestctx
 
 # 30 分钟没有新请求的会话视为结束，下一次重新按权重选。
 AFFINITY_TTL = 30 * 60
@@ -102,6 +110,14 @@ def affinity_key(body: object) -> str:
             key = _key_text(metadata.get(name))
             if key:
                 return f'metadata.{name}:{key}'
+
+    # 原生会话头（X-Conversation-ID）：正文没给任何会话键时才用。客户端本来
+    # 每轮都带同一个值，不需要它改请求体。
+    header_name, header_value = requestctx.native_session()
+    if header_name:
+        key = _key_text(header_value)
+        if key:
+            return f'header.{header_name}:{key}'
 
     messages = body.get('messages')
     if isinstance(messages, list):

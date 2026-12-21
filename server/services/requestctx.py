@@ -92,6 +92,46 @@ def preferred_account() -> str:
     return _preferred_account.get()
 
 
+# ── 原生会话头（X-Conversation-ID）──────────────────────────
+#
+# WorkBuddy / CodeBuddy 官方客户端的多轮请求用 `X-Conversation-ID` 标记会话
+# （每轮另带 `X-Conversation-Request-ID`，不能拿来当会话）。这个头比请求体里的
+# `prompt_cache_key` 更贴近真实会话，且客户端本来就会发。会话亲和的调用点散落在
+# 组合与十几个平台适配器里，逐处透传既容易漏也会漂移，所以放在请求上下文里
+# 统一取：`session_affinity.affinity_key` 在正文的显式键都没有时读它。
+#
+# 只认这一个头（本期需求）：其余 `x-session-id` 之类在客户端之间语义不一，
+# 有的是每请求随机值，贸然采用会让「同一段对话」退化成每轮重新选路。
+NATIVE_SESSION_HEADER = 'x-conversation-id'
+_SESSION_MAX = 4096
+
+# (头名, 值)；空元组 = 本请求没有原生会话头。头名保留下来只为了在选择理由 /
+# 日志里说清「这个键是哪来的」。
+_native_session: ContextVar[tuple[str, str]] = ContextVar(
+    'native_session', default=('', ''))
+
+
+def native_session_from(headers: dict[str, str]) -> tuple[str, str]:
+    """从入站头里取 `(头名, 值)`；空 / 含控制字符（日志注入）/ 过长一律当没给。"""
+    value = headers.get(NATIVE_SESSION_HEADER)
+    text = value.strip() if isinstance(value, str) else ''
+    if not text or len(text) > _SESSION_MAX:
+        return '', ''
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in text):
+        return '', ''
+    return NATIVE_SESSION_HEADER, text
+
+
+def set_native_session(name: str, value: str) -> object:
+    """写入本请求的原生会话键，返回可用于恢复的 token。"""
+    return _native_session.set((name, value) if name and value else ('', ''))
+
+
+def native_session() -> tuple[str, str]:
+    """本请求的原生会话 `(头名, 值)`；没有时为空元组。"""
+    return _native_session.get()
+
+
 class RequestIdMiddleware:
     """纯 ASGI 中间件：生成/透传 ID、写入响应头、供给 contextvar。"""
 
@@ -107,6 +147,8 @@ class RequestIdMiddleware:
             key.decode('latin-1').lower(): value.decode('latin-1')
             for key, value in (scope.get('headers') or [])
         }
+        # 会话头与请求 ID 同一层：流式生成器收尾记账 / 选路时上下文仍然有效。
+        session_token = set_native_session(*native_session_from(headers))
         rid = ''
         for name in _INBOUND_HEADERS:
             rid = sanitize(headers.get(name))
@@ -133,3 +175,4 @@ class RequestIdMiddleware:
             await self.app(scope, receive, send_with_header)
         finally:
             _current.reset(token)
+            _native_session.reset(session_token)
