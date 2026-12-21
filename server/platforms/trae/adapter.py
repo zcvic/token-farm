@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import secrets
 import time
@@ -441,10 +442,18 @@ class TraeAdapter(PlatformAdapter):
         # 发请求之前就明确拒绝（来源 trae2api-hub c724a65）。
         enterprise.ensure_personal_account(payload)
         raw = payload.get('account') if isinstance(payload.get('account'), dict) else payload
+        token = _pick(raw, 'token', 'accessToken', 'access_token')
         uid = _pick(raw, 'uid', 'user_id', 'userId')
         if not uid:
+            # 只给 token 的导入（临时 token / WorkBuddy 导出）：UP 的刷新接口会
+            # 核对 uid 与 token 里的账号 ID，哈希合成 uid 会被拒
+            # （`refresh token user does not match request user`）。能从 JWT
+            # 载荷读出真实 ID 就用它，读不出再回落到稳定合成 uid。
+            if token:
+                uid = desktop.account_id_from_token(token) or (
+                    'tok-' + hashlib.sha256(token.encode('utf-8')).hexdigest()[:20])
+        if not uid:
             raise PlatformError('缺少 uid', status=400, code='invalid_account')
-        token = _pick(raw, 'token', 'accessToken', 'access_token')
         refresh = _pick(raw, 'refreshToken', 'refresh_token')
         if not token and not refresh:
             raise PlatformError('缺少 token 或 refreshToken', status=400,

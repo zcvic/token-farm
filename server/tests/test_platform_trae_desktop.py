@@ -219,6 +219,64 @@ class DesktopTempTokenTest(unittest.TestCase):
         self.assertEqual(desktop.read_accounts(), [])
 
 
+def _jwt(payload: dict) -> str:
+    """构造仅载荷可读的假 JWT（签名段随便给）。"""
+    def part(obj: dict) -> str:
+        raw = json.dumps(obj, separators=(',', ':')).encode('utf-8')
+        return base64.urlsafe_b64encode(raw).decode('ascii').rstrip('=')
+
+    return part({'alg': 'HS256', 'typ': 'JWT'}) + '.' + part(payload) + '.sig'
+
+
+class TempTokenUidTest(unittest.TestCase):
+    """临时 token 文件：能从 JWT 载荷读出账号 ID 时用它，别自己编。"""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name) / 'home'
+        self.home.mkdir()
+        self.empty_desktop = Path(self.tmp.name) / 'no-desktop'
+        patch = mock.patch.dict(os.environ, {
+            'TRAE_DESKTOP_DIRS': str(self.empty_desktop),
+            'TRAE_USER_HOME': str(self.home),
+        })
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.token_path = self.home / '.trae-cn' / 'trae-jwt-token'
+
+    def _write_token(self, text: str) -> None:
+        self.token_path.parent.mkdir(parents=True, exist_ok=True)
+        self.token_path.write_text(text, encoding='utf-8')
+
+    def test_account_id_from_token_reads_real_id(self) -> None:
+        for payload in ({'data': {'id': '2811869198562643'}},
+                        {'uid': 'u-77'}, {'userId': 'u-88'}):
+            with self.subTest(payload=payload):
+                self.assertEqual(
+                    desktop.account_id_from_token(_jwt(payload)),
+                    next(iter(payload.values())) if 'data' not in payload
+                    else '2811869198562643')
+
+    def test_odd_values_fall_back_to_empty(self) -> None:
+        for payload in ({'data': {}}, {'data': {'id': '../../escape'}},
+                        {'uid': ' '}, {'data': {'id': 'a' * 65}}):
+            with self.subTest(payload=payload):
+                self.assertEqual(desktop.account_id_from_token(_jwt(payload)), '')
+        for token in ('opaque-token', 'a.@@@.c', '', '..'):
+            with self.subTest(token=token):
+                self.assertEqual(desktop.account_id_from_token(token), '')
+
+    def test_temp_token_uses_the_jwt_account_id(self) -> None:
+        self._write_token(_jwt({'data': {'id': '2811869198562643'}}))
+        account = desktop.read_accounts()[0]
+        self.assertEqual(account['uid'], '2811869198562643')
+
+    def test_temp_token_without_readable_id_keeps_synthetic_uid(self) -> None:
+        self._write_token('temp-access-token')
+        self.assertTrue(desktop.read_accounts()[0]['uid'].startswith('tok-'))
+
+
 class ClientModelTest(unittest.TestCase):
     """客户端模型条目 → 目录形状（含「积分消耗速度」）。"""
 

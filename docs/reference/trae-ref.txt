@@ -205,3 +205,26 @@
 #   · 同批 `d6cbd901fcfa`（改名 1214 → deepseek-v4.1-flash）：本仓目录早已用
 #     `deepseek-v4.1-flash-1017` 新名并保留旧 id 别名，无需改。
 
+# 已落地 / 未同步评估（trae，2026-12-21，checked b9db6f2779）
+#   · 已落地 `68396681f2`（issue #35）：`deepseek-v4.1-flash-1214` 只出现在
+#     `solo_agent_remote` 组，且是**唯一不吃 `config_name`** 的模型 —— 带上它
+#     回 4001「the param is invalid」，去掉后 200 且 SSE 正常。落点：
+#     constants.SOLO_AGENT_ONLY 加该 id、新增 SOLO_NO_CONFIG_NAME，
+#     client.build_solo_body 条件写 `config_name`；目录 / 速率表补条目（0.06）。
+#     回归 test_platform_trae_client（两组 function 归属 + 1214 不带 config_name、
+#     兄弟模型仍带）与 test_platform_trae_catalog。
+#   · 已落地 `b9db6f2779`（issue #25）：**只给 token 的导入**要从 access token
+#     的 JWT 载荷里读真实账号 ID（`data.id` / `uid` / `userId`），哈希合成 uid
+#     会让刷新接口回 `refresh token user does not match request user`。落点
+#     desktop.account_id_from_token（不验签，只用于本地命名，`[A-Za-z0-9_-]{1,64}`
+#     之外一律回落），`_temp_account_from_token` 与 adapter.import_account 优先
+#     用它。回归 test_platform_trae_desktop.TempTokenUidTest 与
+#     test_platform_trae_adapter.TokenOnlyImportTest。
+#   · 未同步同提交的面板额度口径（`limit` / `total`，旧快照兼容 `size`）与
+#     「导入后自动预热额度（`creditsRefreshed`）」：那是参考仓自带的
+#     dashboard.html / trae_proxy 面板契约，本仓余额视图是
+#     adapter._credits_from_* 输出的 `credits/remain/limit/used/expires`，从来没有
+#     `size` 字段，也没有「导入后必须立刻显示余额」的承诺（面板按需拉取）。
+#   · 未取 `b9db6f2779` 的 CHANGELOG / CI / dashboard 与自带测试文件：本仓
+#     版本线独立，回归写在 server/tests/ 下。
+

@@ -19,10 +19,12 @@
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import sqlite3
 import sys
@@ -137,14 +139,45 @@ def _temp_token_account(entry: dict) -> dict | None:
     return _temp_account_from_token(token, str(entry.get('realm') or 'cn'))
 
 
+def account_id_from_token(token: str) -> str:
+    """从 access token 的 JWT 载荷里读账号 ID；读不到返回空串。
+
+    用来替代纯粹的哈希合成 uid：上游刷新令牌会核对「refresh token user」与
+    请求用户是否一致，uid 对不上时回 `refresh token user does not match
+    request user`（trae2api-hub `b9db6f2779`，issue #25）。临时 token 文件只有
+    token，没有 userId，能从载荷里读出真实 ID 就不该自己编一个。
+
+    **不验签**：这个 ID 只用来给本地账号文件命名，token 是否有效仍由上游裁决。
+    载荷形状按实测兼容 `data.id` / `uid` / `user_id` / `userId`；只接受
+    `[A-Za-z0-9_-]{1,64}`，其它（含路径穿越、空值）一律回落到哈希合成。
+    """
+    parts = str(token or '').split('.')
+    if len(parts) < 2 or not parts[1]:
+        return ''
+    try:
+        raw = parts[1] + '=' * (-len(parts[1]) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(raw.encode('ascii')).decode('utf-8'))
+    except (ValueError, TypeError, UnicodeError):
+        return ''
+    if not isinstance(payload, dict):
+        return ''
+    uid = payload.get('uid') or payload.get('user_id') or payload.get('userId')
+    if not uid and isinstance(payload.get('data'), dict):
+        uid = payload['data'].get('id') or payload['data'].get('uid')
+    uid = str(uid or '').strip()
+    return uid if re.fullmatch(r'[A-Za-z0-9_-]{1,64}', uid) else ''
+
+
 def _temp_account_from_token(token: str, realm: str) -> dict:
     """临时 token 文本 → 账号结构（登录器上传的那份也走这里）。
 
-    这种 token 没有 userId，用 token 摘要派生一个稳定的合成 uid，保证同一份
-    token 重复导入命中同一个账号文件（而不是每次新建）。
+    token 里能读出真实账号 ID（JWT 载荷）时用它，读不出才用 token 摘要派生
+    合成 uid：同一份 token 重复导入必须命中同一个账号文件（而不是每次新建），
+    同时尽量别让上游在刷新时因为 uid 不匹配而拒绝。
     """
     return {
-        'uid': 'tok-' + hashlib.sha256(token.encode('utf-8')).hexdigest()[:20],
+        'uid': account_id_from_token(token)
+        or 'tok-' + hashlib.sha256(token.encode('utf-8')).hexdigest()[:20],
         'realm': realm,
         'region': 'CN' if realm == 'cn' else '',
         'token': token,

@@ -32,7 +32,12 @@ SOLO_FUNCTION = 'solo_work_lite'
 # 的问题。清单实测 2026-11-20：Seed-Code 在 solo_agent_lite / solo_agent_remote
 # 都能跑，qwen3.8-flash 只有 solo_agent_remote 能跑，所以统一用 remote。
 SOLO_AGENT_FUNCTION = 'solo_agent_remote'
-SOLO_AGENT_ONLY = frozenset({'Doubao-Seed-Code', 'qwen3.8-flash'})
+SOLO_AGENT_ONLY = frozenset({'Doubao-Seed-Code', 'qwen3.8-flash',
+                             'deepseek-v4.1-flash-1214'})
+# 上游对 deepseek-v4.1-flash-1214 的 SOLO 接口**不吃 `config_name`**：带上它反而
+# 回 4001「the param is invalid」。该模型只在 solo_agent / solo_agent_remote 组下发，
+# 不带 config_name 时实测 200 且 SSE 正常（参考仓 68396681f2，issue #35）。
+SOLO_NO_CONFIG_NAME = frozenset({'deepseek-v4.1-flash-1214'})
 PATH_MODEL_LIST = '/api/ide/v1/model_list'
 PATH_SESSION_USAGE = '/api/v1/commercial/get_session_usage'
 # 「用量明细」：按会话分组的逐条扣费记录（客户端 UI 的「用量明细」就是它）。

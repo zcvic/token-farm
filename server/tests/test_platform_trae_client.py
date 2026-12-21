@@ -334,12 +334,28 @@ class BodyTest(unittest.TestCase):
         很容易被误判成 max_tokens / messages 的问题。
         """
         messages = [{'role': 'user', 'content': 'hi'}]
-        for model in ('Doubao-Seed-Code', 'qwen3.8-flash'):
+        for model in ('Doubao-Seed-Code', 'qwen3.8-flash',
+                      'deepseek-v4.1-flash-1214'):
             body = client.build_solo_body(model, messages, {})
             self.assertEqual(body['function'], 'solo_agent_remote', model)
         for model in ('deepseek-v4.1-flash', 'glm-5.3'):
             body = client.build_solo_body(model, messages, {})
             self.assertEqual(body['function'], 'solo_work_lite', model)
+
+    def test_1214_omits_config_name(self) -> None:
+        """`deepseek-v4.1-flash-1214` 的 SOLO 请求不带 `config_name`（带上 4001）。
+
+        参考仓 68396681f2（issue #35）：该模型只在 solo_agent_remote 组，唯一不吃
+        `config_name`；兄弟模型照旧携带，缺了它反而是 4023。
+        """
+        messages = [{'role': 'user', 'content': 'hi'}]
+        for alias in ('deepseek-v4.1-flash-1214', 'DeepSeek-V4.1-Flash-1214'):
+            body = client.build_solo_body(alias, messages, {})
+            self.assertEqual(body['function'], 'solo_agent_remote', alias)
+            self.assertEqual(body['model'], 'deepseek-v4.1-flash-1214', alias)
+            self.assertNotIn('config_name', body, alias)
+        sibling = client.build_solo_body('DeepSeek-V4.1-Flash', messages, {})
+        self.assertEqual(sibling['config_name'], 'deepseek-v4.1-flash')
 
     def test_solo_body_resolves_display_name_to_upstream_key(self) -> None:
         """客户端发显示名（Seed-Code）/ `-solo` 兼容名也要落到正确分组。"""

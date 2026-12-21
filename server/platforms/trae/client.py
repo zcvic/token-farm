@@ -53,6 +53,7 @@ from .constants import (
     PATH_USAGE_GROUP,
     PLUGIN_CHANNEL,
     REALMS,
+    SOLO_NO_CONFIG_NAME,
     USAGE_TYPE_CREDITS,
     normalize_realm,
     realm_hosts,
@@ -1387,9 +1388,12 @@ def build_solo_body(model: str, messages: object, body: dict,
         'messages': messages_norm,
         'function': catalog.solo_function_for(model_name),
         'stream': True,
-        'config_name': model_name,
         'model': model_name,
     }
+    # 少数模型（deepseek-v4.1-flash-1214）的 SOLO 接口带 config_name 反而 4001
+    # 「the param is invalid」；兄弟模型仍要带（见 constants.SOLO_NO_CONFIG_NAME）。
+    if model_name not in SOLO_NO_CONFIG_NAME:
+        payload['config_name'] = model_name
     if session_id:
         payload['session_id'] = str(session_id)
         payload['chat_session_id'] = str(session_id)

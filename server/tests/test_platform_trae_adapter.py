@@ -143,6 +143,36 @@ class ImportAccountTest(_Base):
         self.assertEqual(saved['machineId'], 'mid')
 
 
+class TokenOnlyImportTest(_Base):
+    """只带 token 的导入：uid 取 JWT 载荷里的真实账号 ID（上游 b9db6f2779）。"""
+
+    @staticmethod
+    def _jwt(payload: dict) -> str:
+        import base64 as _b64
+        import json as _json
+
+        def part(obj: dict) -> str:
+            raw = _json.dumps(obj, separators=(',', ':')).encode('utf-8')
+            return _b64.urlsafe_b64encode(raw).decode('ascii').rstrip('=')
+
+        return part({'alg': 'HS256', 'typ': 'JWT'}) + '.' + part(payload) + '.sig'
+
+    def test_uid_comes_from_the_access_token(self) -> None:
+        token = self._jwt({'data': {'id': '2811869198562643'}})
+        out = self.adapter.import_account({'token': token, 'realm': 'cn'})
+        self.assertEqual(out['uid'], '2811869198562643')
+        self.assertEqual(store.read_account('2811869198562643')['token'], token)
+
+    def test_unreadable_token_keeps_a_synthetic_uid(self) -> None:
+        out = self.adapter.import_account({'token': 'opaque-token', 'realm': 'cn'})
+        self.assertTrue(out['uid'].startswith('tok-'))
+
+    def test_no_token_and_no_uid_is_still_rejected(self) -> None:
+        with self.assertRaises(PlatformError) as ctx:
+            self.adapter.import_account({'realm': 'cn'})
+        self.assertEqual(ctx.exception.code, 'invalid_account')
+
+
 class ListModelsTest(_Base):
     def test_cache_miss_after_failed_attempt_uses_catalog_without_network(self) -> None:
         # 先记一次尝试时间：10 分钟内的隐式拉取会被跳过
