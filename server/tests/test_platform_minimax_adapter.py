@@ -555,6 +555,9 @@ class MinimaxAdapterTest(unittest.TestCase):
         self.assertEqual(m4['max_tokens'], 128_000)
         m3 = next(m for m in models if m['id'] == 'minimaxcn/MiniMax-M3')
         self.assertEqual(m3['efforts'], [])
+        # G-P1-17：thinking_mode 透出给 /v1/models 的 can_disable_thinking 判定。
+        self.assertEqual(flash['thinking_mode'], 'forced_on')
+        self.assertEqual(m3['thinking_mode'], 'switchable')
 
     def test_list_models_prefers_live_catalog(self) -> None:
         live = [{'id': 'only-live', 'name': 'only', 'context_length': 10,

@@ -174,7 +174,7 @@ class GatewayAdapter(PlatformAdapter):
         modalities = raw.get('modalities')
         if not isinstance(modalities, list) or not modalities:
             modalities = ['text']
-        return {
+        out = {
             'id': self.public_model_id(model_id, self.store.realm),
             'object': 'model',
             'created': 0,
@@ -192,6 +192,12 @@ class GatewayAdapter(PlatformAdapter):
             'attachment': 'image' in modalities,
             'credit_ratio': None,
         }
+        # 思考声明（G-P1-17）：目录里的 `thinking`（档位表 / 开关能力）原样
+        # 透出，网关据此声明 `can_disable_thinking` 与档位；没有就不写。
+        thinking = raw.get('thinking')
+        if isinstance(thinking, dict) and thinking:
+            out['thinking'] = thinking
+        return out
 
     # ── 账号 ──────────────────────────────────────────────
     def list_accounts(self) -> list[dict]:

@@ -1392,7 +1392,15 @@ class LobsteraiAdapterTest(unittest.TestCase):
         db.set_setting('platforms.lobsterai.models', None)
         with mock.patch.object(client, 'fetch_models', new=empty):
             models = asyncio.run(self.adapter.list_models(refresh=True))
-        self.assertIn('lobsterai/kimi-k3', {m['id'] for m in models})
+        ids = {m['id'] for m in models}
+        self.assertIn('lobsterai/kimi-k3', ids)
+        # G-P1-17：目录里的 thinking（含 off 档位）要原样透出，供 /v1/models
+        # 派生 can_disable_thinking 与 supported_reasoning_levels。
+        k3 = next(m for m in models if m['id'] == 'lobsterai/kimi-k3')
+        self.assertIsInstance(k3.get('thinking'), dict)
+        self.assertTrue(any(
+            option.get('level') == 'off'
+            for option in k3['thinking'].get('options') or []))
 
     def test_registry_and_capabilities(self) -> None:
         self.assertIs(registry.get('lobsterai'), registry.get('lobsterai'))

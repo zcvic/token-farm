@@ -771,7 +771,7 @@ class MinimaxAdapter(PlatformAdapter):
         modalities = raw.get('modalities')
         if not isinstance(modalities, list) or not modalities:
             modalities = ['text']
-        return {
+        out = {
             'id': self.public_model_id(model_id, realm),
             'object': 'model',
             'created': 0,
@@ -790,6 +790,12 @@ class MinimaxAdapter(PlatformAdapter):
             'attachment': bool(raw.get('attachment') or 'image' in modalities),
             'credit_ratio': None,
         }
+        # `thinking_mode`（`switchable` / `forced_on`）：网关据此声明
+        # `can_disable_thinking`（G-P1-17）。空值不写，保持条目干净。
+        mode = str(raw.get('thinking_mode') or '').strip()
+        if mode:
+            out['thinking_mode'] = mode
+        return out
 
     def cached_model_ids(self) -> set[str] | None:
         models = self._cached_models() or catalog.default_models()

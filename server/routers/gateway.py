@@ -1041,6 +1041,10 @@ async def _models_payload(request: Request, key: dict, ip: str):
         payload = _bare_cn_model_ids(payload)
         # 多平台：把 Trae 等平台的模型以 `trae/` 前缀并入同一份清单。
         payload = await _merge_platform_models(payload, key)
+        # 平台条目也要有 models.dev 形状（G-P1-9）。放在合并之后单独跑一遍：
+        # 平台适配器的字段名与上游不同（`context_window` / `max_tokens`），且
+        # 没给能力旗标时不能当成 false（`upstream_entries=False`）。
+        payload = _listing_compat_models(payload, upstream_entries=False)
         # 全局隐藏名单最后裁一次：前面的合并 / 去前缀会改变 id 的写法，
         # 放在最末能同时覆盖上游模型与平台模型。
         payload = modelpolicy.filter_payload(payload)
@@ -1377,22 +1381,221 @@ def _disambiguate_promo_names(payload: object) -> object:
     return {**payload, 'data': out}
 
 
-def _listing_compat_models(payload: object) -> object:
-    """补齐第三方模型目录客户端要读的能力字段（issue #211）。
+#: 这些取值不是「一档强度」，而是「把思考关掉」。models.dev 用
+#: `{"type":"toggle"}` 表达开关，若混进 `values` 客户端会把 off 当成档位发出去。
+_OFF_EFFORT_VALUES = frozenset({'off', 'none', 'disabled'})
+
+#: `thinking_mode` 里明确表示「有开关」的写法（MiniMax 的 `switchable` 等）。
+_CAN_DISABLE_MODES = frozenset({'switchable', 'toggle', 'optional',
+                                'on_off', 'onoff', 'flexible'})
+#: 明确表示「思考常开 / 模型本身不思考」的写法。后者不存在可关的开关，
+#: 所以同样按「不能关」处理。
+_FORCED_THINKING_MODES = frozenset({'forced_on', 'always_on', 'always',
+                                    'off', 'none', 'disabled'})
+
+
+def _off_effort(value: object) -> bool:
+    """是否属于「关闭思考」那一族取值（大小写不敏感）。"""
+    return isinstance(value, str) and value.strip().lower() in _OFF_EFFORT_VALUES
+
+
+def _effort_list(raw: object) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    return [x for x in raw if isinstance(x, str) and x.strip()]
+
+
+def _thinking_option_levels(thinking: dict) -> list[str]:
+    """`thinking.options` → 档位名（LobsterAI 的 `{level, openclawLevel}` 形状）。"""
+    options = thinking.get('options')
+    if not isinstance(options, list):
+        return []
+    out: list[str] = []
+    for option in options:
+        if isinstance(option, str):
+            if option.strip():
+                out.append(option)
+            continue
+        if not isinstance(option, dict):
+            continue
+        for field in ('level', 'value', 'effort', 'openclawLevel'):
+            value = option.get(field)
+            if isinstance(value, str) and value.strip():
+                out.append(value)
+                break
+    return out
+
+
+def _entry_efforts(entry: dict) -> list[str]:
+    """模型声明的档位表（取第一份非空的）。
+
+    三种目录形态并存：上游 Go 用 `reasoning_supported_efforts`，平台适配器用
+    `efforts` / `reasoning_efforts`，Raccoon / LobsterAI 把档位藏在 `thinking`
+    里。这里只做**词表搬运**，不按模型名猜档位。
+    """
+    for field in ('reasoning_supported_efforts', 'efforts',
+                  'reasoning_efforts'):
+        values = _effort_list(entry.get(field))
+        if values:
+            return values
+    thinking = entry.get('thinking')
+    if isinstance(thinking, dict):
+        values = _effort_list(thinking.get('levels'))
+        if values:
+            return values
+        values = _thinking_option_levels(thinking)
+        if values:
+            return values
+    levels = entry.get('supported_reasoning_levels')
+    if isinstance(levels, list):
+        values = [lv.get('effort') for lv in levels if isinstance(lv, dict)]
+        values = [x for x in values if isinstance(x, str) and x.strip()]
+        if values:
+            return values
+    return []
+
+
+def _can_disable_thinking(entry: dict) -> bool:
+    """该模型是否**声明了**可以关掉思考（G-P1-17）。
+
+    只认声明，不按平台名 / 模型名猜：
+
+      · 显式字段优先：`can_disable_thinking`、`thinking.can_disable`。
+        上游说 `false` 就照它，不再从档位表反推；
+      · 否则看目录里的技术信号：`thinking_mode`（`switchable` = 有开关，
+        `forced_on` / `off` = 没有）、档位表里是否出现 `off` / `none` /
+        `disabled`（`thinking.levels` / `thinking.options` 也算）；
+      · 都没有 = 未知，按「不能关」输出——宁可不写 `false` 也不编造 `true`。
+    """
+    explicit = entry.get('can_disable_thinking')
+    if isinstance(explicit, bool):
+        return explicit
+    thinking = entry.get('thinking')
+    if isinstance(thinking, dict):
+        flag = thinking.get('can_disable')
+        if isinstance(flag, bool):
+            return flag
+        if any(_off_effort(x) for x in _effort_list(thinking.get('levels'))):
+            return True
+        if any(_off_effort(x) for x in _thinking_option_levels(thinking)):
+            return True
+    mode = str(entry.get('thinking_mode') or '').strip().lower()
+    if mode in _CAN_DISABLE_MODES:
+        return True
+    if mode in _FORCED_THINKING_MODES:
+        return False
+    for field in ('reasoning_supported_efforts', 'efforts',
+                  'reasoning_efforts'):
+        if any(_off_effort(x) for x in _effort_list(entry.get(field))):
+            return True
+    levels = entry.get('supported_reasoning_levels')
+    if isinstance(levels, list):
+        for level in levels:
+            if isinstance(level, dict) and _off_effort(level.get('effort')):
+                return True
+    options = entry.get('reasoning_options')
+    if isinstance(options, list) and any(
+            isinstance(option, dict) and option.get('type') == 'toggle'
+            for option in options):
+        return True
+    return False
+
+#: 只把**正整数**搬进 `limit`：0 / 负数是「未声明」而不是真实上限，bool 不算数。
+def _positive_int(value: object) -> int | None:
+    return value if type(value) is int and value > 0 else None
+
+
+def _modelsdev_modalities(entry: dict) -> dict:
+    """models.dev 词表的 `modalities`（输入 + 输出）。"""
+    inputs = ['text']
+    if entry.get('supports_images') is True:
+        inputs.append('image')
+    # 输出模态以目录里的出图 / 出视频旗标为准：它们是上游声明过的能力，
+    # 不是从模型名猜的。没有旗标一律按文本理解（本仓上游只有对话通路）。
+    if entry.get('image_generation') is True:
+        outputs = ['image']
+    elif entry.get('video_generation') is True:
+        outputs = ['video']
+    else:
+        outputs = ['text']
+    return {'input': inputs, 'output': outputs}
+
+
+def _modelsdev_limit(entry: dict) -> dict | None:
+    """`limit` = 上下文档位与输出上限（只搬运，不重算）。
+
+    两种目录形态并存：上游 `/v1/models` 用 `context_length` /
+    `max_output_tokens`，平台适配器用 `context_window` / `max_tokens`。取到哪个
+    就用哪个；都没有就整体省略（不编造）。
+    """
+    context = _positive_int(entry.get('context_length')) \
+        or _positive_int(entry.get('context_window'))
+    output = _positive_int(entry.get('max_output_tokens')) \
+        or _positive_int(entry.get('max_tokens'))
+    limit: dict = {}
+    if context:
+        limit['context'] = context
+    if output:
+        limit['output'] = output
+    return limit or None
+
+
+def _modelsdev_reasoning_options(entry: dict) -> list:
+    """models.dev 的 `reasoning_options`：档位列表 + 关闭开关。
+
+    档位来自 `_entry_efforts`（上游 `reasoning_supported_efforts`、平台
+    `efforts` / `reasoning_efforts`、`thinking` 里的档位表），都没有就返回空
+    列表（不编造）。`off` / `none` / `disabled` 从 `values` 里折出去，是否出现过
+    ——或 `can_disable_thinking` 为真——决定要不要追加 `{"type":"toggle"}`。
+    """
+    efforts = _entry_efforts(entry)
+    if not efforts:
+        return []
+    disable = _can_disable_thinking(entry)
+    values = [e for e in efforts if not _off_effort(e)]
+    options: list = []
+    if values:
+        options.append({'type': 'effort', 'values': values})
+    if disable or len(values) < len(efforts):
+        options.append({'type': 'toggle'})
+    return options
+
+
+def _listing_compat_models(payload: object, *, upstream_entries: bool = True) -> object:
+    """补齐第三方模型目录客户端要读的能力字段（issue #211 / G-P1-9）。
 
     上游从 #156 起在它自己的 `/v1/models` 里补了 `modalities` /
     `supported_reasoning_levels`。但面板是**独立进程**，随包分发的上游可能比面板
     旧（补丁只打在上游），于是下游经面板拿到的清单仍缺字段 —— 报告人的 Magpie
     就是这样整条跳过模型、看不到多模态与推理档位的。
 
-    这里在面板侧再补一遍，口径与上游的 `addListingCompat` 一致，且**只增不改**：
+    这里在面板侧再补一遍，口径与上游的 `addListingCompat` 一致并追加
+    models.dev 形状（G-P1-9），且**只增不改**：
 
       · `modalities`：缺字段时补 `{"input": ["text"] + (["image"] if
-        supports_images)}`。文本是所有模型都有的能力；缺整个字段会让客户端
-        直接跳过（这正是 #211 的现场）；
-      · `supported_reasoning_levels`：缺字段且有 `reasoning_supported_efforts`
-        时派生成 `[{"effort": e}]`；没有档位就不编造；
-      · `supports_reasoning`：有档位而字段缺失时补 `true`。
+        supports_images), "output": ["text"] / ["image"] / ["video"]}`。文本是
+        所有模型都有的能力；缺整个字段会让客户端直接跳过（#211 的现场）。
+        出图 / 出视频模型按 `image_generation` / `video_generation` 旗标声明
+        `output`，不靠模型名猜；
+      · `limit`：缺字段时从 `context_length`/`max_output_tokens`（平台条目是
+        `context_window`/`max_tokens`）搬运 `{"context", "output"}`，只搬运不计算。
+        出图 / 出视频模型整段省略（它们的上下文上限没有可比意义）；
+      · `tool_call` / `reasoning`：缺字段时按 `supports_tool_call` /
+        `supports_reasoning` 派生。上游 `/v1/models` 只在 `true` 时输出这两个
+        能力旗标，缺失即「不支持」；平台条目没给就是未知，**不补 false**
+        （`upstream_entries=False` 时走这条保守口径）；
+      · `reasoning_options`：有档位时写 `[{"type":"effort","values":[...]}]`，
+        `off`/`none`/`disabled` 折成 `{"type":"toggle"}`，不混进 `values`；
+      · `can_disable_thinking`（G-P1-17）：模型声明了关思考的开关信号时才写
+        `true`（显式字段 / `thinking_mode` / 档位表里的 off 族），未声明不写；
+      · `supported_reasoning_levels`：**独立构造**。缺字段时由档位表（已排除
+        off 族）生成 `[{"effort": e}]`，`can_disable_thinking` 为真时在最前插
+        `{"effort":"none"}`——不能从追加过 `off` 的 `reasoning_supported_efforts`
+        派生，否则会产出一条客户端不认的 `{"effort":"off"}`；已有字段只补
+        `none`、不覆盖；
+      · `reasoning_supported_efforts`：仅在字段已存在且非空、且能关思考时追加
+        `off`（大小写不敏感、off 全家族去重）；空表不编造；
+      · `supports_reasoning`：有档位（或声明了开关）而字段缺失时补 `true`。
 
     认不出的结构（不是 `{data:[...]}`）原样透传 —— 不在看不懂的响应上动手脚。
     """
@@ -1408,16 +1611,64 @@ def _listing_compat_models(payload: object) -> object:
             continue
         entry = dict(m)
         if 'modalities' not in entry:
-            inputs = ['text']
-            if entry.get('supports_images') is True:
-                inputs.append('image')
-            entry['modalities'] = {'input': inputs}
-        efforts = entry.get('reasoning_supported_efforts')
-        if 'supported_reasoning_levels' not in entry and isinstance(efforts, list):
-            levels = [{'effort': e} for e in efforts if isinstance(e, str) and e]
-            if levels:
-                entry['supported_reasoning_levels'] = levels
+            entry['modalities'] = _modelsdev_modalities(entry)
+        # 出图 / 出视频模型不写 limit：它们没有「上下文窗口」这个概念。
+        image_out = (entry.get('image_generation') is True
+                     or entry.get('video_generation') is True)
+        if 'limit' not in entry and not image_out:
+            limit = _modelsdev_limit(entry)
+            if limit:
+                entry['limit'] = limit
+        if 'tool_call' not in entry:
+            if isinstance(entry.get('supports_tool_call'), bool):
+                entry['tool_call'] = entry['supports_tool_call']
+            elif upstream_entries:
+                entry['tool_call'] = False
+        # 思考声明（G-P1-17）：显式字段优先，否则按目录里的开关信号推断；
+        # 只有真能关时才写 `true`（零值省略，不编造）。
+        disable = _can_disable_thinking(entry)
+        if disable and 'can_disable_thinking' not in entry:
+            entry['can_disable_thinking'] = True
+        # 档位表必须在**追加 off 之前**取：先把 off 塞进 efforts 再派生
+        # levels，会得到 `{"effort":"off"}`——而 models.dev 的档位排序只认
+        # none/minimal/.../max，off 会被忽略，等于关闭选项没出现、还多一条无效档位。
+        declared = _entry_efforts(entry)
+        if 'reasoning' not in entry:
+            if isinstance(entry.get('supports_reasoning'), bool):
+                entry['reasoning'] = entry['supports_reasoning']
+            elif entry.get('reasoning_supported_efforts') or declared or disable:
+                entry['reasoning'] = True
+            elif upstream_entries:
+                entry['reasoning'] = False
+        # `supported_reasoning_levels` 独立构造（不再从追加过 off 的 efforts
+        # 派生）：强度档来自档位表，关闭态用 `{"effort":"none"}` 表达。
+        levels = entry.get('supported_reasoning_levels')
+        if isinstance(levels, list) and levels:
+            if disable and not any(
+                    isinstance(lv, dict) and _off_effort(lv.get('effort'))
+                    for lv in levels):
+                entry['supported_reasoning_levels'] = [
+                    {'effort': 'none'}, *levels]
                 entry.setdefault('supports_reasoning', True)
+        elif not levels:
+            values = [e for e in declared if not _off_effort(e)]
+            built = [{'effort': e} for e in values]
+            if disable:
+                built.insert(0, {'effort': 'none'})
+            if built:
+                entry['supported_reasoning_levels'] = built
+                entry.setdefault('supports_reasoning', True)
+        # `reasoning_supported_efforts` 是上游的档位词表：只在它**已经存在且
+        # 非空**时追加 off，空表整段不动（不编造）。去重按 off 全家族、忽略大小写。
+        if disable:
+            raw = entry.get('reasoning_supported_efforts')
+            if isinstance(raw, list) and raw and not any(
+                    _off_effort(x) for x in raw):
+                entry['reasoning_supported_efforts'] = [*raw, 'off']
+        if 'reasoning_options' not in entry:
+            options = _modelsdev_reasoning_options(entry)
+            if options:
+                entry['reasoning_options'] = options
         out.append(entry)
     return {**payload, 'data': out}
 
