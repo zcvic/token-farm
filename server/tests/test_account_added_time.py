@@ -110,6 +110,9 @@ class AccountAddedTimeTest(unittest.TestCase):
                     files={'files':('new.json',json.dumps(self.result),'application/json')})
             with mock.patch.object(db.time,'time',return_value=1000):
                 response=upload();self.assertEqual(response.status_code,200);self.assertTrue(response.json()['ok'])
-            with mock.patch.object(db.time,'time',return_value=2000):
+            verify = mock.AsyncMock(return_value=(tencent.VERIFY_ALIVE, 'ok', {}))
+            with mock.patch.object(db.time,'time',return_value=2000), \
+                    mock.patch.object(tencent, 'verify_session_by_refresh', verify):
                 response=upload(True);self.assertTrue(response.json()['ok'])
+            self.assertEqual(verify.await_count, 1)
             self.assertEqual(self.listing()[0]['added_at'],1000)

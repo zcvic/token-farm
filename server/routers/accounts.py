@@ -30,6 +30,11 @@ router = APIRouter(prefix='/api', tags=['accounts'])
 
 _ACCOUNT_UPLOAD_MAX_BYTES = 2 * 1024 * 1024
 
+# 覆盖导入前对每份新凭据做刷新验活（M-P1-1）。批量覆盖时不能把上游刷爆，也不能
+# 让一个慢请求拖住整个导入：并发封顶 + 总时限，超时按「未判定」保留原凭据。
+_UPLOAD_VERIFY_CONCURRENCY = 4
+_UPLOAD_VERIFY_TIMEOUT = 20.0
+
 # 一次导出多少个账号算「批量」。达到这个数量就额外打一条 warning：
 # 事故里攻击者正是分多次导出全部 8 个账号，单条审计不够醒目。
 _BULK_EXPORT_ALERT = 5
@@ -42,6 +47,10 @@ def _export_account_name(path: Path) -> str:
 
 class _InvalidUploadProxy(ValueError):
     pass
+
+
+class _TokensPreservedError(Exception):
+    """覆盖写盘失败，但刷新轮换出的新令牌已写回原文件（不丢凭据）。"""
 
 
 def _uploaded_account(raw: object, filename: str) -> dict:
@@ -204,6 +213,8 @@ async def upload_accounts(
     rejected: list[dict] = []
     failed: list[dict] = []
 
+    # ── 阶段 1：解析与本地校验（不写盘、不发网络）──────────────────────────
+    entries: list[dict] = []
     for upload in files:
         name = upload.filename or '未命名文件'
         # 名字不是 .json 的，**在进 try 之前**直接给出可操作的原因。
@@ -232,23 +243,7 @@ async def upload_accounts(
                             config.account_proxy({'proxy': account['proxy']})
                         except ValueError as exc:
                             raise _InvalidUploadProxy(str(exc)) from exc
-                    filename, existed = tencent.write_auth_file(
-                        account, auth_dir, allow_overwrite=overwrite)
-                    # Preserve per-account metadata that write_auth_file intentionally does not
-                    # accept from the login flow.
-                    path = auth_dir / filename
-                    saved = json.loads(path.read_text(encoding='utf-8'))
-                    if account['device_token']:
-                        saved['device_token'] = account['device_token']
-                    if account['proxy']:
-                        saved['proxy'] = account['proxy']
-                    tencent._atomic_write_json(path, saved)
-                    if not existed:
-                        db.record_account_added(account['uid'], auth_dir)
-                    reload.request_reload_or_restart(account['uid'], upstream=_reload_target(group))
-                    item = {'file': filename, 'uid': account['uid'], 'updated': existed}
-                    uploaded.append(item)
-                    (overwritten if existed else added).append(item)
+                    entries.append({'file': name, 'account': account})
                 except tencent.AccountExistsError as exc:
                     rejected.append({'file': name, 'uid': exc.uid, 'message': '账号已存在，未覆盖'})
                 except _InvalidUploadProxy as exc:
@@ -272,6 +267,151 @@ async def upload_accounts(
         except Exception:
             logger.exception('账号文件导入失败 file=%s', name)
             failed.append({'file': name, 'message': '文件导入失败'})
+
+    # ── 阶段 2：判定是否覆盖已有 uid ──────────────────────────────────────
+    # 只有覆盖已有账号才需要验活：新账号不走额外请求，避免批量导入放大上游调用；
+    # 不允许覆盖时直接按「已存在」拒绝，也不该拿新凭据去刷上游（会轮换掉文件里的 RT）。
+    seen_uids: set[str] = set()
+    verify_indices: list[int] = []
+    for idx, item in enumerate(entries):
+        account = item['account']
+        uid = account['uid']
+        existing_path = tencent.find_auth_file_for_uid(uid, auth_dir)
+        existed = existing_path is not None or uid in seen_uids
+        seen_uids.add(uid)
+        item['existing_path'] = existing_path
+        if existed and not overwrite:
+            rejected.append({'file': item['file'], 'uid': uid, 'message': '账号已存在，未覆盖'})
+            item['skip'] = True
+        elif existed:
+            item['needs_verify'] = True
+            verify_indices.append(idx)
+        else:
+            item['needs_verify'] = False
+
+    # ── 阶段 3：有界并发 + 总时限做三态验活 ───────────────────────────────
+    verify_results: dict[int, tuple[str, str, dict]] = {}
+    if verify_indices:
+        sem = asyncio.Semaphore(_UPLOAD_VERIFY_CONCURRENCY)
+        # 同一份凭据（完全相同的请求参数）在一批里出现多次只验一次：refreshToken
+        # 一次性轮换，并发重复验证会把第二份误判成已失效。
+        dedupe: dict[tuple, list[int]] = {}
+        for idx in verify_indices:
+            acct = entries[idx]['account']
+            key = (acct['uid'], acct.get('refresh_token') or '', acct.get('access_token') or '',
+                   acct.get('domain') or '', acct.get('realm') or '',
+                   acct.get('enterprise_id') or '', acct.get('device_token') or '',
+                   acct.get('proxy') or '')
+            dedupe.setdefault(key, []).append(idx)
+
+        async def _verify(account: dict) -> tuple[str, str, dict]:
+            async with sem:
+                return await tencent.verify_session_by_refresh(account)
+
+        async def _verify_all() -> dict[int, tuple[str, str, dict]]:
+            tasks = {
+                asyncio.create_task(_verify(entries[idxs[0]]['account'])): idxs
+                for idxs in dedupe.values()
+            }
+            out: dict[int, tuple[str, str, dict]] = {}
+            try:
+                done, pending = await asyncio.wait(tasks, timeout=_UPLOAD_VERIFY_TIMEOUT)
+            except BaseException:
+                for task in tasks:
+                    task.cancel()
+                raise
+            for task in done:
+                try:
+                    result = task.result()
+                except Exception as exc:  # noqa: BLE001 —— 单条异常不拖垮整批
+                    result = (tencent.VERIFY_INCONCLUSIVE, f'验证异常: {exc}', {})
+                for idx in tasks[task]:
+                    out[idx] = result
+            for task in pending:
+                task.cancel()
+                for idx in tasks[task]:
+                    out[idx] = (tencent.VERIFY_INCONCLUSIVE, '验证超时', {})
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            return out
+
+        verify_results = await _verify_all()
+
+    # ── 阶段 4：按原顺序落盘 ──────────────────────────────────────────────
+    for idx, item in enumerate(entries):
+        if item.get('skip'):
+            continue
+        name, account = item['file'], item['account']
+        try:
+            verified_fields: dict = {}
+            if item.get('needs_verify'):
+                verdict, reason, fields = verify_results.get(
+                    idx, (tencent.VERIFY_INCONCLUSIVE, '未执行验证', {}))
+                if verdict == tencent.VERIFY_DEAD:
+                    logger.info('覆盖导入验活失败（凭据已失效） file=%s uid=%s reason=%s',
+                                name, account['uid'], reason)
+                    rejected.append({'file': name, 'uid': account['uid'],
+                                     'message': '新凭据已失效，未覆盖（保留原凭据）'})
+                    continue
+                if verdict != tencent.VERIFY_ALIVE:
+                    logger.info('覆盖导入验活未判定 file=%s uid=%s reason=%s',
+                                name, account['uid'], reason)
+                    rejected.append({'file': name, 'uid': account['uid'],
+                                     'message': '新凭据未判定，未覆盖（保留原凭据）'})
+                    continue
+                # 验活成功：刷新可能轮换了 refreshToken / 续了到期时间 / 改了 domain，
+                # 必须把**刚拿到的新值**合并进待写入数据，否则落盘的是已作废的旧 RT。
+                verified_fields = {k: fields[k] for k in
+                                   ('access_token', 'refresh_token', 'expires_at', 'domain')
+                                   if fields.get(k) not in (None, '')}
+                account.update(verified_fields)
+            try:
+                filename, existed = tencent.write_auth_file(
+                    account, auth_dir, allow_overwrite=overwrite)
+            except Exception:
+                # 验活已经成功并轮换了 RT：整份覆盖写盘失败时，至少把新令牌就地
+                # 写回原账号文件，不能把刚拿到的新凭据丢掉（旧 RT 已作废）。
+                if verified_fields:
+                    existing = item.get('existing_path') or tencent.find_auth_file_for_uid(
+                        account['uid'], auth_dir)
+                    if existing is not None:
+                        try:
+                            tencent.update_auth_tokens(existing.name, verified_fields, auth_dir)
+                        except Exception:
+                            logger.exception('覆盖写盘失败且新令牌回写失败 file=%s', existing.name)
+                        else:
+                            logger.warning('覆盖写盘失败，已把刷新后的新令牌写回原文件 file=%s',
+                                           existing.name)
+                            raise _TokensPreservedError('账号导入失败（新令牌已保留）')
+                raise
+            # Preserve per-account metadata that write_auth_file intentionally does not
+            # accept from the login flow.
+            path = auth_dir / filename
+            saved = json.loads(path.read_text(encoding='utf-8'))
+            if account['device_token']:
+                saved['device_token'] = account['device_token']
+            if account['proxy']:
+                saved['proxy'] = account['proxy']
+            tencent._atomic_write_json(path, saved)
+            if not existed:
+                db.record_account_added(account['uid'], auth_dir)
+            reload.request_reload_or_restart(account['uid'], upstream=_reload_target(group))
+            item_out = {'file': filename, 'uid': account['uid'], 'updated': existed}
+            uploaded.append(item_out)
+            (overwritten if existed else added).append(item_out)
+        except tencent.AccountExistsError as exc:
+            rejected.append({'file': name, 'uid': exc.uid, 'message': '账号已存在，未覆盖'})
+        except _TokensPreservedError as exc:
+            failed.append({'file': name, 'message': str(exc)})
+        except _InvalidUploadProxy as exc:
+            logger.info('账号线路校验失败 file=%s reason=%s', name, str(exc))
+            rejected.append({'file': name, 'message': '账号线路无效'})
+        except ValueError as exc:
+            logger.info('账号条目校验失败 file=%s reason=%s', name, str(exc))
+            rejected.append({'file': name, 'message': '账号条目无效'})
+        except Exception:
+            logger.exception('账号条目导入失败 file=%s', name)
+            failed.append({'file': name, 'message': '账号导入失败'})
 
     if uploaded or rejected:
         ip = client_ip(request)

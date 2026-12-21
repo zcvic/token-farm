@@ -562,5 +562,76 @@ class RefreshSingleFlightTest(unittest.TestCase):
         self.assertEqual(sent, ['rt-1'])
 
 
+class VerifySessionByRefreshTest(unittest.TestCase):
+    """M-P1-1：verify_session_by_refresh 的三态归类。"""
+
+    def _account(self, **kw: object) -> dict:
+        base = {'uid': UID, 'access_token': 'at', 'refresh_token': 'rt',
+                'domain': '', 'realm': 'cn', 'enterprise_id': '',
+                'device_token': '', 'proxy': ''}
+        base.update(kw)
+        return base
+
+    def _run(self, resp: object = None, exc: Exception | None = None,
+             account: dict | None = None) -> tuple[str, str, dict]:
+        class _Client:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def post(self, url, **kw):
+                if exc is not None:
+                    raise exc
+                return resp
+
+        with mock.patch.object(config, 'http_client', lambda *a, **kw: _Client()):
+            return asyncio.run(tencent.verify_session_by_refresh(account or self._account()))
+
+    def test_success_is_alive_with_rotated_fields(self) -> None:
+        resp = _Resp(200, {'accessToken': 'new-at', 'refreshToken': 'new-rt',
+                           'expiresIn': 3600, 'domain': 'www.codebuddy.cn'})
+        state, _msg, fields = self._run(resp)
+        self.assertEqual(state, tencent.VERIFY_ALIVE)
+        self.assertEqual(fields['access_token'], 'new-at')
+        self.assertEqual(fields['refresh_token'], 'new-rt')
+        self.assertIn('expires_at', fields)
+        self.assertEqual(fields['domain'], 'www.codebuddy.cn')
+
+    def test_explicit_rejection_is_dead(self) -> None:
+        cases = [
+            _DeadResp(401, {'code': 12153},
+                      '{"code":12153,"msg":"Offline user session not found"}'),
+            _DeadResp(403, {'code': 403}, '{"msg":"forbidden"}'),
+            _Resp(200, {'code': 1, 'msg': 'invalid refresh token'}),
+        ]
+        for resp in cases:
+            with self.subTest(resp=resp):
+                state, _msg, _fields = self._run(resp)
+                self.assertEqual(state, tencent.VERIFY_DEAD)
+
+    def test_transient_failures_are_inconclusive(self) -> None:
+        cases = [
+            _DeadResp(500, {}, 'internal error'),
+            _DeadResp(429, {}, 'rate limited'),
+            _DeadResp(408, {}, 'timeout'),
+            _Resp(200, 'not-json'),
+        ]
+        for resp in cases:
+            with self.subTest(resp=resp):
+                state, _msg, _fields = self._run(resp)
+                self.assertEqual(state, tencent.VERIFY_INCONCLUSIVE)
+        state, _msg, _fields = self._run(exc=RuntimeError('network down'))
+        self.assertEqual(state, tencent.VERIFY_INCONCLUSIVE)
+
+    def test_missing_refresh_token_is_inconclusive_without_request(self) -> None:
+        with mock.patch.object(config, 'http_client',
+                               side_effect=AssertionError('不应发请求')):
+            state, _msg, _fields = asyncio.run(tencent.verify_session_by_refresh(
+                self._account(refresh_token='')))
+        self.assertEqual(state, tencent.VERIFY_INCONCLUSIVE)
+
+
 if __name__ == '__main__':
     unittest.main()

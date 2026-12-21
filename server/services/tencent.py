@@ -748,22 +748,61 @@ async def refresh_token(auth: dict) -> tuple[bool, str, dict]:
 
 
 async def _refresh_token_once(auth: dict) -> tuple[bool, str, dict]:
-    ok, message, fields, session_dead = await _refresh_token_request(auth)
+    ok, message, fields, session_dead, _verdict = await _refresh_token_request(auth)
     if ok or not session_dead:
         return ok, message, fields
     adopted = _adopt_newer_tokens_from_disk(auth)
     if adopted is None:
         return ok, message, fields
-    ok, message, fields, _dead = await _refresh_token_request(adopted)
+    ok, message, fields, _dead, _verdict2 = await _refresh_token_request(adopted)
     return ok, message, fields
 
 
-async def _refresh_token_request(auth: dict) -> tuple[bool, str, dict, bool]:
+# 覆盖导入前的凭据验活三态（M-P1-1）。字符串而非枚举：路由层与测试都直接比对。
+VERIFY_ALIVE = 'alive'
+VERIFY_DEAD = 'dead'
+VERIFY_INCONCLUSIVE = 'inconclusive'
+
+
+async def verify_session_by_refresh(account: dict) -> tuple[str, str, dict]:
+    """用刷新接口对待导入的新凭据做三态验活，返回 ``(state, message, fields)``。
+
+    三态口径（与参考仓 VerifySessionByRefresh 对齐）：
+      · alive        —— 刷新成功（拿到新 accessToken），fields 含轮换后的新 token；
+      · dead         —— 上游明确拒绝（4xx，如 401 / 403 / 12153），凭据已失效；
+      · inconclusive —— 无法判定（网络异常 / 5xx / 429 / 响应不可解析 / 没给 refreshToken）。
+    只有 alive 才允许覆盖；dead 与 inconclusive 都保留原凭据。
+
+    为什么**不**直接调用 ``refresh_token()``：
+      · 那个入口按 uid 单飞，若同一账号正被续期巡检刷新，等待者会拿到旧凭据的
+        刷新结果，无法证明**这份待导入的新凭据**还活着；
+      · 它在 12153 时会回读磁盘采纳别人的 RT 重试，等于拿池里现有凭据冒充新凭据验活。
+    这里只对传入的这份凭据发一次刷新请求，结果如实归类。
+
+    不挂 ``_risk_auth_dir``：这是管理员显式覆盖前的独立探活，不该被现有账号的
+    风控暂停状态短路，也不该在探活时触发账号预警的暂停/解除副作用。
+    """
+    auth = {
+        'access_token': str(account.get('access_token') or ''),
+        'refresh_token': str(account.get('refresh_token') or ''),
+        'uid': str(account.get('uid') or ''),
+        'enterprise_id': str(account.get('enterprise_id') or ''),
+        'domain': str(account.get('domain') or ''),
+        'realm': account.get('realm') or None,
+        'device_token': str(account.get('device_token') or ''),
+        'proxy': str(account.get('proxy') or ''),
+    }
+    _ok, message, fields, _session_dead, verdict = await _refresh_token_request(auth)
+    return verdict, message, fields
+
+
+async def _refresh_token_request(auth: dict) -> tuple[bool, str, dict, bool, str]:
     """用 refreshToken 换新的 accessToken（issue #40）。
 
-    返回 `(是否成功, 说明, 新字段, 是否会话已死)`；成功时 `新字段` 含
+    返回 `(是否成功, 说明, 新字段, 是否会话已死, 三态判定)`；成功时 `新字段` 含
     `access_token` / `refresh_token` / `expires_at`（后两者可能缺省 = 上游没返回、
-    保持旧值）。第四个值只给单飞层判断「回读磁盘重试一次」用，公开入口不暴露。
+    保持旧值）。第四个值只给单飞层判断「回读磁盘重试一次」用，第五个值是
+    `verify_session_by_refresh` 的三态结论（alive / dead / inconclusive）。
 
     ## 为什么管理端要自己实现这一步
 
@@ -792,9 +831,9 @@ async def _refresh_token_request(auth: dict) -> tuple[bool, str, dict, bool]:
     if '_risk_auth_dir' in auth:
         from . import accountrisk
         if await accountrisk.paused(str(auth.get('uid') or ''), auth['_risk_auth_dir']):
-            return False, '账号已保护性暂停，未发送刷新请求；请先检查账号预警；限时暂停到期自动允许重试，需人工复核时使用预警中的解除暂停', {}, False
+            return (False, '账号已保护性暂停，未发送刷新请求；请先检查账号预警；限时暂停到期自动允许重试，需人工复核时使用预警中的解除暂停', {}, False, VERIFY_INCONCLUSIVE)
     if not refresh:
-        return False, '该账号没有 refreshToken（只能重新扫码或登录）', {}, False
+        return False, '该账号没有 refreshToken（只能重新扫码或登录）', {}, False, VERIFY_INCONCLUSIVE
 
     realm = realm_of(auth)
     uid = str(auth.get('uid') or '')
@@ -816,7 +855,7 @@ async def _refresh_token_request(auth: dict) -> tuple[bool, str, dict, bool]:
         async with _account_http_client(auth) as client:
             resp = await client.post(url, headers=headers)
     except Exception as exc:  # noqa: BLE001
-        return False, f'刷新异常: {err_text(exc)}', {}, False
+        return False, f'刷新异常: {err_text(exc)}', {}, False, VERIFY_INCONCLUSIVE
 
     if resp.status_code >= 400:
         if resp.status_code == 429:
@@ -825,27 +864,35 @@ async def _refresh_token_request(auth: dict) -> tuple[bool, str, dict, bool]:
                 from . import accountrisk
                 paused = await accountrisk.pause_refresh(str(auth.get('uid') or ''), auth['_risk_auth_dir'], retry_after=_refresh_retry_after(resp))
             return False, ('令牌刷新接口限流（HTTP 429），不是凭证失效；'
-                           + ('已保护性暂停该账号，请查看账号预警' if paused else '请查看账号预警，暂停状态尚未确认')), {}, False
+                           + ('已保护性暂停该账号，请查看账号预警' if paused else '请查看账号预警，暂停状态尚未确认')), {}, False, VERIFY_INCONCLUSIVE
         # 12153 / session dead 的典型表现：refreshToken 也失效了，只能重新登录。
         # 说清楚「该重新扫码」比让用户反复点刷新有用。
+        # 三态：4xx 且非 429 是上游明确拒绝（dead）；408 是超时语义、5xx 是服务端
+        # 故障，都拿不到明确判词，归 inconclusive 保守保留原凭据。
+        status_code = resp.status_code
+        if 400 <= status_code < 500 and status_code not in (408, 429):
+            verdict = VERIFY_DEAD
+        else:
+            verdict = VERIFY_INCONCLUSIVE
         return (False, (f'刷新失败（HTTP {resp.status_code}）——'
                         '若反复失败说明登录态已失效，需重新扫码或登录'), {},
-                _refresh_session_dead(resp.status_code,
-                                      _response_body_text(resp)))
+                _refresh_session_dead(status_code,
+                                      _response_body_text(resp)), verdict)
 
     try:
         data = resp.json()
     except Exception:  # noqa: BLE001
-        return False, '刷新响应不是 JSON', {}, False
+        return False, '刷新响应不是 JSON', {}, False, VERIFY_INCONCLUSIVE
 
     # 上游可能把结果包在 data 里（与登录接口同风格），两种形态都认
     body = (data.get('data') if isinstance(data, dict)
             and isinstance(data.get('data'), dict) else data)
     if not isinstance(body, dict):
-        return False, '刷新响应格式异常', {}, False
+        return False, '刷新响应格式异常', {}, False, VERIFY_INCONCLUSIVE
     new_access = str(body.get('accessToken') or '')
     if not new_access:
-        return False, '刷新响应里没有 accessToken —— 需重新扫码或登录', {}, False
+        # 上游正常应答（JSON 对象）却拒绝发放新 accessToken：按明确拒绝处理。
+        return False, '刷新响应里没有 accessToken —— 需重新扫码或登录', {}, False, VERIFY_DEAD
 
     out: dict = {'access_token': new_access}
     new_refresh = str(body.get('refreshToken') or '')
@@ -867,8 +914,8 @@ async def _refresh_token_request(auth: dict) -> tuple[bool, str, dict, bool]:
     when = out.get('expires_at')
     if when:
         left = max(0, when - int(time.time()))
-        return True, f'刷新成功，新令牌有效期 {left // 86400} 天', out, False
-    return True, '刷新成功（上游未返回有效期，沿用原值）', out, False
+        return True, f'刷新成功，新令牌有效期 {left // 86400} 天', out, False, VERIFY_ALIVE
+    return True, '刷新成功（上游未返回有效期，沿用原值）', out, False, VERIFY_ALIVE
 
 
 # 10001 的两层语义（issue #256）：上游既用它表示「今天已签到」（幂等成功），

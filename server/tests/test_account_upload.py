@@ -1,6 +1,7 @@
 """JSON account import accepts supported exports and isolates bad files."""
 from __future__ import annotations
 
+import asyncio
 import json
 import io
 import tempfile
@@ -14,6 +15,7 @@ from fastapi.testclient import TestClient
 
 from server import config, security
 from server.routers import accounts
+from server.services import tencent
 
 
 class _UploadCase(unittest.TestCase):
@@ -101,23 +103,34 @@ class AccountUploadTest(_UploadCase):
                 'uid': 'same-1', 'access_token': 'old', 'expires_at': 4102444800,
             }), 'application/json')),
         ])
-        response = self.client.post('/api/accounts/upload', files=[
-            ('files', ('second.json', json.dumps({
-                'uid': 'same-1', 'access_token': 'new', 'expires_at': 4102444800,
-            }), 'application/json')),
-        ])
+        verify = mock.AsyncMock(return_value=(tencent.VERIFY_ALIVE, 'ok', {}))
+        with mock.patch.object(accounts.tencent, 'verify_session_by_refresh', verify):
+            response = self.client.post('/api/accounts/upload', files=[
+                ('files', ('second.json', json.dumps({
+                    'uid': 'same-1', 'access_token': 'new', 'expires_at': 4102444800,
+                }), 'application/json')),
+            ])
         self.assertEqual(response.json()['rejected'][0]['uid'], 'same-1')
+        self.assertEqual(verify.await_count, 0, '不覆盖的重复导入不应触发验活请求')
         self.assertEqual(json.loads((self.auth_dir / 'workbuddy-same-1.json').read_text())
                          ['auth']['accessToken'], 'old')
 
-        response = self.client.post('/api/accounts/upload?overwrite=true', files=[
-            ('files', ('second.json', json.dumps({
-                'uid': 'same-1', 'access_token': 'new', 'expires_at': 4102444800,
-            }), 'application/json')),
-        ])
+        verify = mock.AsyncMock(return_value=(tencent.VERIFY_ALIVE, 'ok', {
+            'access_token': 'rotated-at', 'refresh_token': 'rotated-rt',
+            'expires_at': 4102444900}))
+        with mock.patch.object(accounts.tencent, 'verify_session_by_refresh', verify):
+            response = self.client.post('/api/accounts/upload?overwrite=true', files=[
+                ('files', ('second.json', json.dumps({
+                    'uid': 'same-1', 'access_token': 'new', 'refresh_token': 'rt-new',
+                    'expires_at': 4102444800,
+                }), 'application/json')),
+            ])
         self.assertEqual(response.json()['overwritten'][0]['uid'], 'same-1')
-        self.assertEqual(json.loads((self.auth_dir / 'workbuddy-same-1.json').read_text())
-                         ['auth']['accessToken'], 'new')
+        self.assertEqual(verify.await_count, 1)
+        saved = json.loads((self.auth_dir / 'workbuddy-same-1.json').read_text())
+        self.assertEqual(saved['auth']['accessToken'], 'rotated-at')
+        self.assertEqual(saved['auth']['refreshToken'], 'rotated-rt')
+        self.assertEqual(saved['auth']['expiresAt'], 4102444900)
 
     def test_imports_multiple_accounts_from_one_json_array(self) -> None:
         response = self.client.post('/api/accounts/upload', files=[
@@ -383,12 +396,17 @@ class AccountImportHardeningTest(_UploadCase):
                 'auth': {'accessToken': 'at-new', 'refreshToken': 'rt-new',
                          'expiresAt': 4102444801},
             }
-            r2 = self.client.post('/api/accounts/upload?overwrite=true', files=[
-                ('files', ('b.json', json.dumps(second).encode(), 'application/json'))])
+            verify = mock.AsyncMock(return_value=(tencent.VERIFY_ALIVE, 'ok', {
+                'access_token': 'at-new', 'refresh_token': 'rt-rotated'}))
+            with mock.patch.object(accounts.tencent, 'verify_session_by_refresh', verify):
+                r2 = self.client.post('/api/accounts/upload?overwrite=true', files=[
+                    ('files', ('b.json', json.dumps(second).encode(), 'application/json'))])
             self.assertEqual(r2.json()['overwritten'][0]['uid'], 'keep-1')
 
         saved = json.loads((self.auth_dir / 'workbuddy-keep-1.json').read_text(encoding='utf-8'))
         self.assertEqual(saved['auth']['accessToken'], 'at-new')
+        self.assertEqual(saved['auth']['refreshToken'], 'rt-rotated',
+                         '验活轮换出的新 refreshToken 必须落盘，不能写回已作废的旧值')
         self.assertEqual(saved.get('device_token'), 'dt-old', 'device_token 被覆盖导入弄丢了')
         self.assertEqual(saved.get('proxy'), 'route-a',
                          'proxy 被覆盖导入静默清掉了 —— 账号出口会无声改变')
@@ -417,6 +435,153 @@ class AccountImportHardeningTest(_UploadCase):
             self.assertEqual(len(names), len(set(names)), f'出现重复条目：{names}')
             self.assertEqual(names, ['workbuddy-dup-1.json'])
             self.assertEqual(json.loads(archive.read('workbuddy-dup-1.json')), enabled)
+
+
+class ImportVerifyTest(_UploadCase):
+    """M-P1-1：覆盖已有凭据前先验证待导入的新凭据还活着（三态）。"""
+
+    def _seed(self, uid: str = 'v-1') -> Path:
+        path = self.auth_dir / f'workbuddy-{uid}.json'
+        path.write_text(json.dumps({
+            'account': {'uid': uid, 'nickname': '旧'},
+            'auth': {'accessToken': 'old-at', 'refreshToken': 'old-rt',
+                     'expiresAt': 4102444800},
+        }), encoding='utf-8')
+        return path
+
+    def _upload(self, payload: object, *, overwrite: bool = True):
+        return self.client.post(
+            '/api/accounts/upload?overwrite=' + ('true' if overwrite else 'false'),
+            files=[('files', ('new.json', json.dumps(payload), 'application/json'))])
+
+    def test_alive_merges_rotated_tokens_and_overwrites(self) -> None:
+        path = self._seed()
+        seen: list[dict] = []
+
+        async def _verify(account: dict):
+            seen.append(dict(account))
+            return (tencent.VERIFY_ALIVE, '刷新成功', {
+                'access_token': 'rotated-at', 'refresh_token': 'rotated-rt',
+                'expires_at': 4102444900, 'domain': 'www.codebuddy.cn'})
+
+        verify = mock.AsyncMock(side_effect=_verify)
+        with mock.patch.object(accounts.tencent, 'verify_session_by_refresh', verify):
+            body = self._upload({
+                'uid': 'v-1', 'access_token': 'new-at', 'refresh_token': 'new-rt',
+                'expires_at': 4102444800}).json()
+        self.assertEqual(body['overwritten'][0]['uid'], 'v-1')
+        self.assertEqual(verify.await_count, 1)
+        self.assertEqual(seen[0]['refresh_token'], 'new-rt',
+                         '应验证待导入的新凭据，而不是磁盘上的旧凭据')
+        saved = json.loads(path.read_text(encoding='utf-8'))
+        self.assertEqual(saved['auth']['accessToken'], 'rotated-at')
+        self.assertEqual(saved['auth']['refreshToken'], 'rotated-rt')
+        self.assertEqual(saved['auth']['expiresAt'], 4102444900)
+
+    def test_dead_keeps_existing_credentials(self) -> None:
+        path = self._seed()
+        verify = mock.AsyncMock(return_value=(tencent.VERIFY_DEAD, '刷新失败（HTTP 401）', {}))
+        with mock.patch.object(accounts.tencent, 'verify_session_by_refresh', verify):
+            body = self._upload({
+                'uid': 'v-1', 'access_token': 'new-at', 'refresh_token': 'dead-rt',
+                'expires_at': 4102444800}).json()
+        self.assertEqual(body['overwritten'], [])
+        self.assertEqual(body['rejected'][0]['uid'], 'v-1')
+        self.assertIn('已失效', body['rejected'][0]['message'])
+        saved = json.loads(path.read_text(encoding='utf-8'))
+        self.assertEqual(saved['auth']['accessToken'], 'old-at')
+        self.assertEqual(saved['auth']['refreshToken'], 'old-rt')
+
+    def test_inconclusive_keeps_existing_and_reports_undetermined(self) -> None:
+        path = self._seed()
+        verify = mock.AsyncMock(return_value=(tencent.VERIFY_INCONCLUSIVE, '刷新异常: timeout', {}))
+        with mock.patch.object(accounts.tencent, 'verify_session_by_refresh', verify):
+            body = self._upload({
+                'uid': 'v-1', 'access_token': 'new-at', 'refresh_token': 'new-rt',
+                'expires_at': 4102444800}).json()
+        self.assertEqual(body['overwritten'], [])
+        self.assertEqual(body['rejected'][0]['uid'], 'v-1')
+        self.assertIn('未判定', body['rejected'][0]['message'])
+        saved = json.loads(path.read_text(encoding='utf-8'))
+        self.assertEqual(saved['auth']['accessToken'], 'old-at')
+        self.assertEqual(saved['auth']['refreshToken'], 'old-rt')
+
+    def test_missing_refresh_token_is_undetermined_without_request(self) -> None:
+        path = self._seed()
+        with mock.patch.object(config, 'http_client',
+                               side_effect=AssertionError('不应发上游请求')):
+            body = self._upload({
+                'uid': 'v-1', 'access_token': 'new-at',
+                'expires_at': 4102444800}).json()
+        self.assertEqual(body['overwritten'], [])
+        self.assertIn('未判定', body['rejected'][0]['message'])
+        self.assertEqual(json.loads(path.read_text(encoding='utf-8'))['auth']['refreshToken'], 'old-rt')
+
+    def test_new_account_and_non_overwrite_do_not_verify(self) -> None:
+        verify = mock.AsyncMock(return_value=(tencent.VERIFY_ALIVE, 'ok', {}))
+        with mock.patch.object(accounts.tencent, 'verify_session_by_refresh', verify):
+            first = self._upload({'uid': 'fresh-1', 'access_token': 'at',
+                                  'refresh_token': 'rt', 'expires_at': 4102444800})
+            self.assertEqual(first.json()['added'][0]['uid'], 'fresh-1')
+            second = self._upload({'uid': 'fresh-1', 'access_token': 'at2',
+                                   'refresh_token': 'rt2', 'expires_at': 4102444800},
+                                  overwrite=False)
+        self.assertEqual(second.json()['rejected'][0]['message'], '账号已存在，未覆盖')
+        self.assertEqual(verify.await_count, 0, '新账号与不覆盖的导入都不应触发验活')
+
+    def test_batch_verification_is_bounded_and_times_out_as_undetermined(self) -> None:
+        for i in range(8):
+            self._seed(f'batch-{i}')
+        active = 0
+        peak = 0
+
+        async def _verify(_account: dict):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            try:
+                await asyncio.sleep(0.02)
+                return (tencent.VERIFY_ALIVE, 'ok', {})
+            finally:
+                active -= 1
+
+        payload = [{'uid': f'batch-{i}', 'access_token': f'at-{i}',
+                    'refresh_token': f'rt-{i}', 'expires_at': 4102444800}
+                   for i in range(8)]
+        with mock.patch.object(accounts.tencent, 'verify_session_by_refresh', _verify):
+            body = self._upload(payload).json()
+        self.assertEqual(len(body['overwritten']), 8)
+        self.assertLessEqual(peak, accounts._UPLOAD_VERIFY_CONCURRENCY)
+
+        path = self._seed('slow-1')
+
+        async def _slow(_account: dict):
+            await asyncio.sleep(1)
+            return (tencent.VERIFY_ALIVE, 'ok', {})
+
+        with mock.patch.object(accounts, '_UPLOAD_VERIFY_TIMEOUT', 0.05), \
+                mock.patch.object(accounts.tencent, 'verify_session_by_refresh', _slow):
+            body = self._upload({'uid': 'slow-1', 'access_token': 'at',
+                                 'refresh_token': 'rt', 'expires_at': 4102444800}).json()
+        self.assertEqual(body['overwritten'], [])
+        self.assertIn('未判定', body['rejected'][0]['message'])
+        self.assertEqual(json.loads(path.read_text(encoding='utf-8'))['auth']['accessToken'], 'old-at')
+
+    def test_write_failure_after_verify_preserves_rotated_tokens(self) -> None:
+        path = self._seed()
+        verify = mock.AsyncMock(return_value=(tencent.VERIFY_ALIVE, 'ok', {
+            'access_token': 'rotated-at', 'refresh_token': 'rotated-rt'}))
+        with mock.patch.object(accounts.tencent, 'verify_session_by_refresh', verify), \
+                mock.patch.object(accounts.tencent, 'write_auth_file',
+                                  side_effect=OSError('disk full')):
+            body = self._upload({'uid': 'v-1', 'access_token': 'new-at',
+                                 'refresh_token': 'new-rt',
+                                 'expires_at': 4102444800}).json()
+        self.assertEqual(body['overwritten'], [])
+        self.assertIn('新令牌已保留', body['failed'][0]['message'])
+        saved = json.loads(path.read_text(encoding='utf-8'))
+        self.assertEqual(saved['auth']['accessToken'], 'rotated-at')
+        self.assertEqual(saved['auth']['refreshToken'], 'rotated-rt')
 
 
 if __name__ == '__main__':
