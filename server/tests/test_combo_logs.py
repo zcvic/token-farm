@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import sys
 import tempfile
 import time
@@ -49,13 +50,15 @@ class ComboLogsTest(unittest.TestCase):
              error: str | None = None, ts: int | None = None,
              credit: float | None = None,
              first_token: int | None = None,
-             key_id: int | None = None) -> None:
+             key_id: int | None = None,
+             combo_route: str | None = None) -> None:
         db.add_request_log(
             ts=self.now if ts is None else ts,
             key_id=key_id, ip='127.0.0.1', model=model, mapped_model=mapped,
             status=status, prompt_tokens=prompt, completion_tokens=completion,
             latency_ms=latency, first_token_ms=first_token, ua='UA', error=error,
             stream=1, credit=credit, realm=realm, platform='',
+            combo_route=combo_route,
         )
 
     def _seed(self) -> None:
@@ -158,6 +161,26 @@ class ComboLogsTest(unittest.TestCase):
                       'prompt_tokens', 'completion_tokens', 'latency_ms',
                       'error', 'credit', 'cost', 'platform'):
             self.assertIn(field, item)
+
+    def test_combo_route_snapshot_is_exposed_and_bad_json_is_tolerated(self) -> None:
+        """选路现场按 JSON 读回成 dict；坏值 / 历史 NULL 只影响这一行。"""
+        self._add(model='combo/fast', mapped='p2/m2', status=200, latency=10,
+                  combo_route=json.dumps({
+                      'v': 1, 'reason': 'pinned', 'chosen': 'p1/m1',
+                      'switched': True, 'attempts': ['p1/m1', 'p2/m2'],
+                      'failures': ['p1/m1: 限流'], 'cooling': [],
+                  }, ensure_ascii=False))
+        self._add(model='combo/fast', mapped='p1/m1', status=200, latency=10,
+                  combo_route='{not json')
+        items = self._call()['items']
+        self.assertIsNone(items[0]['combo_route'], '坏 JSON 不能把日志页带崩')
+        self.assertEqual(items[1]['combo_route']['reason'], 'pinned')
+        self.assertEqual(items[1]['combo_route']['attempts'], ['p1/m1', 'p2/m2'])
+        self._add(model='trae/x', mapped='trae/x', status=200, latency=10)
+        direct = [i for i in logs_router.list_logs(
+            size=50, user={'username': 'admin'})['items']
+            if i['model'] == 'trae/x'][0]
+        self.assertIsNone(direct['combo_route'])
 
     # ── 列表筛选 ────────────────────────────────────────────
     def test_member_filter_is_exact_and_drives_summary(self) -> None:

@@ -906,6 +906,29 @@ export default function LogsPage() {
                 ['stream', t('logs.rowStream'), detail.stream ? t('common.yes') : t('common.no')],
                 ['ua', 'User-Agent', detail.ua || '—'],
                 ['error', t('logs.rowError'), detail.error || '—'],
+                // 组合的选路现场（`combo_route`）。没有新增词条：这里直接用列名
+                // 与原始技术码（pinned / weighted …），与组合日志弹窗的徽标一致——
+                // 翻译一套新说法反而会让两边对不上。非组合请求整段不显示。
+                ...(detail.combo_route
+                  ? ([
+                      ['comboReason', 'combo_route.reason', detail.combo_route.reason || '—'],
+                      [
+                        'comboAttempts',
+                        'combo_route.attempts',
+                        (detail.combo_route.attempts || []).join(' → ') || '—',
+                      ],
+                      [
+                        'comboFailures',
+                        'combo_route.failures',
+                        (detail.combo_route.failures || []).join(' | ') || '—',
+                      ],
+                      [
+                        'comboCooling',
+                        'combo_route.cooling',
+                        (detail.combo_route.cooling || []).join(', ') || '—',
+                      ],
+                    ] as [string, string, string][])
+                  : []),
               ] as [string, string, string][]).map(([id, k, v]) => {
                 // 这些字段内容较长且常需要贴出来（排查 / 反馈），给出复制入口
                 const copyable = ['ip', 'ua', 'error'].includes(id) && v !== '—';

@@ -214,6 +214,51 @@ class ComboChatTest(unittest.TestCase):
         self.assertEqual(p2.calls, [])
         self.assertEqual(outcome.model, 'p1/m1', '组合必须把真实去向写进 outcome.model')
 
+    def test_success_carries_route_snapshot(self) -> None:
+        """成功结果带回选路现场：初选依据、尝试顺序与最终去向可对得上。"""
+        p1, p2 = self._pair()
+        outcome = self._run({'p1': p1, 'p2': p2})
+        route = outcome.combo_route or {}
+        self.assertEqual(route.get('reason'), 'weighted')
+        self.assertEqual(route.get('chosen'), 'p1/m1')
+        self.assertEqual(route.get('attempts'), ['p1/m1'])
+        self.assertFalse(route.get('switched'))
+        self.assertEqual(route.get('failures'), [])
+        self.assertEqual(route.get('cooling'), [])
+
+    def test_failover_snapshot_records_failure_and_switch(self) -> None:
+        """切换发生时，日志能看出「先试了谁、为什么失败、最后去了谁」。"""
+        p1 = _FakeAdapter(PlatformError('限流', status=429, code='rate_limited'))
+        p2 = _FakeAdapter(PlatformChat(payload={'ok': True}))
+        outcome = self._run({'p1': p1, 'p2': p2})
+        route = outcome.combo_route or {}
+        self.assertEqual(route.get('chosen'), 'p1/m1')
+        self.assertEqual(route.get('attempts'), ['p1/m1', 'p2/m2'])
+        self.assertTrue(route.get('switched'))
+        self.assertEqual(route.get('failures'), ['p1/m1: 限流'])
+
+    def test_sticky_route_snapshot_says_pinned(self) -> None:
+        p1, p2 = self._pair()
+        body = {'prompt_cache_key': 'conv-route'}
+        self._run({'p1': p1, 'p2': p2}, body=body)
+        second = self._run({'p1': p1, 'p2': p2}, body=body)
+        route = second.combo_route or {}
+        self.assertEqual(route.get('reason'), 'pinned')
+        self.assertEqual(route.get('chosen'), 'p1/m1')
+        self.assertEqual(route.get('attempts'), ['p1/m1'])
+
+    def test_all_failed_error_carries_route_snapshot(self) -> None:
+        """全部失败抛出的 PlatformError 也带现场（日志要能解释「试过谁」）。"""
+        p1 = _FakeAdapter(PlatformError('限流', status=429, code='rate_limited'))
+        p2 = _FakeAdapter(PlatformError('额度', status=402, code='quota_exhausted'))
+        with self.assertRaises(PlatformError) as ctx:
+            self._run({'p1': p1, 'p2': p2})
+        route = ctx.exception.route or {}
+        self.assertEqual(route.get('attempts'), ['p1/m1', 'p2/m2'])
+        self.assertTrue(route.get('switched'))
+        self.assertEqual(len(route.get('failures') or []), 2)
+        self.assertEqual(ctx.exception.status, 503)
+
     def test_switches_on_429(self) -> None:
         p1 = _FakeAdapter(PlatformError('限流', status=429, code='rate_limited'))
         p2 = _FakeAdapter(PlatformChat(payload={'ok': True}))

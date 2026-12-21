@@ -730,6 +730,30 @@ export interface LoginClientPairing {
   expires_in: number;
 }
 
+/**
+ * 组合的「选路现场」（`request_logs.combo_route`，见
+ * `server/platforms/combo/adapter.py::_route_snapshot`）。
+ *
+ * 只用于展示与排障，不参与筛选：`reason` 是初选依据，`attempts` 是实际尝试
+ * 顺序（含初选），`failures` 是每次失败的成员 + 原因。null / 缺失 = 非组合
+ * 请求，或该字段上线前的历史记录。
+ */
+export interface ComboRoute {
+  v?: number;
+  /** 初选依据：pinned（粘性命中）/ pinned-cooling（粘性成员冷却）/ weighted */
+  reason: string;
+  /** 初选成员（`平台/模型`，带版本时为 `平台/版本/模型`）；空串 = 无候选 */
+  chosen: string;
+  /** 末次尝试不等于初选：本次发生了故障切换 */
+  switched: boolean;
+  /** 实际尝试过的成员，按发生顺序 */
+  attempts: string[];
+  /** 失败的成员与原因，形如 `trae/x: 429 限流` */
+  failures: string[];
+  /** 本次选路时被跳过的冷却成员 */
+  cooling: string[];
+}
+
 export interface RequestLog {
   id: number;
   ts: number;
@@ -823,6 +847,11 @@ export interface RequestLog {
    * 组合卡片用它区分「同一个模型两版都有」时这次落到了哪一版。
    */
   realm: string;
+  /**
+   * 组合选路现场（JSON 解析后的对象）。null = 非组合请求或旧记录。
+   * 组合日志弹窗用它标出「这次为什么落到这个成员 / 有没有故障切换」。
+   */
+  combo_route: ComboRoute | null;
 }
 
 /** 组合卡片的日志汇总（`/api/logs/combo/{name}`）。 */

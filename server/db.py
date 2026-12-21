@@ -216,7 +216,12 @@ CREATE TABLE IF NOT EXISTS request_logs (
   channel           TEXT,
   -- 请求 ID（同步自 workbuddy2api-panel）：响应头 `X-Request-Id` 的值。
   -- 用户报障时带上它即可在日志页精确定位那一行；NULL = 该功能上线前的记录。
-  request_id        TEXT
+  request_id        TEXT,
+  -- 组合的选路现场（JSON）：`reason`（粘性 / 粘性成员冷却 / 加权）、`chosen`、
+  -- `attempts`（按尝试顺序）、`failures`（成员 + 原因）、`cooling`（跳过谁）。
+  -- NULL = 非组合请求，或该列上线前的历史记录。存 JSON 而不铺成多列：
+  -- 这几个值只用于**展示/排障**，不参与筛选与统计，铺列会把整行读取路径拉宽。
+  combo_route       TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_logs_ts ON request_logs(ts);
 
@@ -951,6 +956,8 @@ _MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     # 请求 ID（同步自 workbuddy2api-panel）：响应头 `X-Request-Id` 的值。
     # 历史行没有它（NULL），日志页按 ID 过滤时只能查到功能上线后的请求。
     ('request_logs', 'request_id', 'TEXT'),
+    # 组合的选路现场（JSON，见建表处注释）。可空：非组合请求与历史行都是 NULL。
+    ('request_logs', 'combo_route', 'TEXT'),
 )
 
 
@@ -1964,8 +1971,8 @@ def add_request_log(**fields: object) -> None:
         'first_frame_ms, ua, error, '
         'stream, credit, realm, account, cache_hit_tokens, cache_miss_tokens, '
         'cache_write_tokens, effort, channel, platform, account_expected, cost, '
-        'request_id) '
-        'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'request_id, combo_route) '
+        'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         (fields.get('ts'), fields.get('key_id'), fields.get('ip'),
          fields.get('model'), fields.get('mapped_model'), fields.get('status'),
          fields.get('prompt_tokens'), fields.get('completion_tokens'),
@@ -1975,7 +1982,8 @@ def add_request_log(**fields: object) -> None:
          fields.get('realm'), fields.get('account'), fields.get('cache_hit_tokens'),
          fields.get('cache_miss_tokens'), fields.get('cache_write_tokens'),
          fields.get('effort'), fields.get('channel'), fields.get('platform'),
-         fields.get('account_expected'), cost, fields.get('request_id')),
+         fields.get('account_expected'), cost, fields.get('request_id'),
+         fields.get('combo_route')),
     )
     _request_log_writes += 1
     if _request_log_writes >= _REQUEST_LOG_CHECK_EVERY:

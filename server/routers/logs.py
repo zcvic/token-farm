@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import re
 import time
 from typing import Annotated
@@ -254,7 +255,25 @@ def _log_item(r) -> dict:
         # NULL = 这个模型没收录价目（glm / kimi / minimax …）或该行在功能上线前
         # 写入 —— 界面显示「—」。绝不能兜成 0：那会被读成「这次调用免费」。
         'cost': r['cost'],
+        # 组合选路现场（JSON，见 `platforms/combo/adapter.py::_route_snapshot`）。
+        # NULL / 解析失败 → None：非组合请求、历史记录，或手工塞坏的值——
+        # 展示字段坏掉不能把整页日志带崩。
+        'combo_route': _route_item(r),
     }
+
+
+def _route_item(r) -> dict | None:
+    """`request_logs.combo_route` → 结构化 dict；缺失 / 坏 JSON 返回 None。"""
+    if 'combo_route' not in r.keys():
+        return None
+    raw = r['combo_route']
+    if not raw:
+        return None
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
 
 
 @router.get('')

@@ -600,7 +600,7 @@ def _account_expected_after_error(exc: Exception) -> bool:
     return not isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
 
 
-def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt: int, ct: int, latency: int, ua: str | None, error: str | None, stream: bool, *, credit: float | None = None, first_token: int | None = None, first_frame: int | None = None, usage: dict | None = None, effort: str | None = None, account: str | None = None, realm: str | None = None, count_requests: bool = False, account_expected: bool = True) -> None:
+def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt: int, ct: int, latency: int, ua: str | None, error: str | None, stream: bool, *, credit: float | None = None, first_token: int | None = None, first_frame: int | None = None, usage: dict | None = None, effort: str | None = None, account: str | None = None, realm: str | None = None, count_requests: bool = False, account_expected: bool = True, combo_route: dict | None = None) -> None:
     """记录调用日志与用量。
 
     credit 为上游返回的真实扣费（usage.credit）。None 表示上游没给，
@@ -633,10 +633,22 @@ def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt:
     `realm` 是适配器给出的**实际账号版本**（`PlatformChat.realm`）。平台模型
     名（`trae/<model>`）不含 `global:` 前缀，只按名字判会把国际版调用记成国内
     版；调用方拿得到实际账号时必须显式传入。None = 按模型名判（旧口径）。
+
+    `combo_route` 是组合适配器带回的选路现场（`PlatformChat.combo_route` /
+    `PlatformError.route`）。只用于展示，因此序列化失败按「没有」处理，
+    绝不因为一条旁路字段影响请求记账。
     """
     if credit is None:
         credit = _usage_credit(usage)
     cache_hit, cache_miss, cache_write = _usage_cache(usage)
+    route_json = None
+    if combo_route:
+        try:
+            route_json = db._clean(
+                json.dumps(combo_route, ensure_ascii=False,
+                           separators=(',', ':')), 2000)
+        except Exception as exc:  # noqa: BLE001 —— 展示字段，坏数据只影响自己
+            logger.debug('组合选路现场序列化失败：%s', exc)
     # 日志与用量统计必须用**同一个时刻**（issue #380）：费用按调用时刻的价目
     # 与峰谷档计价，两处各取一次 time.time() 会在整点边界上算出两个价。
     log_ts = int(time.time())
@@ -730,6 +742,8 @@ def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt:
             # 响应头里那个 `X-Request-Id`：用户报障时带过来即可精确定位。
             # 后台任务（定时任务 / 脚本）不在请求上下文里，此时为空。
             request_id=requestctx.current() or None,
+            # 组合选路现场（JSON）：非组合请求为 NULL。
+            combo_route=route_json,
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning('写入请求日志失败（不影响请求）: %s', exc)
@@ -1917,7 +1931,8 @@ async def _platform_chat(*, adapter, bare_model: str, body: dict, key: dict,
         _record(key, ip, requested_model, mapped_name, exc.status, 0, 0, latency,
                 ua, exc.message, stream, effort=effort,
                 realm=(ctx.realm if ctx else None)
-                or adapter.realm_of_model(bare_model))
+                or adapter.realm_of_model(bare_model),
+                combo_route=getattr(exc, 'route', None))
         return _oai_error(
             exc.message, exc.status,
             _platform_err_type(exc.status, exc.code),
@@ -1945,7 +1960,7 @@ async def _platform_chat(*, adapter, bare_model: str, body: dict, key: dict,
         _record(key, ip, requested_model, actual, outcome.status, pt, ct,
                 latency, ua, outcome.error, False, usage=usage or None,
                 effort=effort, account=outcome.account_hint, realm=outcome.realm,
-                count_requests=True)
+                count_requests=True, combo_route=outcome.combo_route)
         return JSONResponse(payload, status_code=outcome.status)
 
     if outcome.raw_stream is not None:
@@ -2012,7 +2027,8 @@ async def _platform_chat(*, adapter, bare_model: str, body: dict, key: dict,
                         first_token=outcome.first_token_ms,
                         first_frame=first_frame_ms, effort=effort,
                         account=outcome.account_hint, realm=outcome.realm,
-                        count_requests=True)
+                        count_requests=True,
+                        combo_route=outcome.combo_route)
 
         return StreamingResponse(
             raw_generator(), status_code=outcome.status,
@@ -2040,7 +2056,7 @@ async def _platform_chat(*, adapter, bare_model: str, body: dict, key: dict,
                 first_token=first_token_ms, first_frame=first_frame_ms,
                 effort=effort,
                 account=outcome.account_hint, realm=outcome.realm,
-                count_requests=True)
+                count_requests=True, combo_route=outcome.combo_route)
 
     return StreamingResponse(
         platforms.openai_sse(

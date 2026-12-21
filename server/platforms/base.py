@@ -62,12 +62,16 @@ class PlatformError(Exception):
         code: str = 'platform_error',
         retry_after: int | None = None,
         payload: Any = None,
+        route: dict | None = None,
     ) -> None:
         super().__init__(message)
         self.message = str(message)
         self.status = int(status)
         self.code = str(code)
         self.retry_after = retry_after
+        # 组合选路现场：失败请求同样需要「试过谁、为什么都不行」。
+        # 非组合来源保持 None，网关写日志时 `combo_route` 列为 NULL。
+        self.route = route
         self.payload = payload
 
     def as_openai(self) -> dict:
@@ -147,6 +151,14 @@ class PlatformChat:
     realm: str | None = None
     # 首字延迟（毫秒）：原始字节流由适配器自己扫描，网关读这里记账
     first_token_ms: int | None = None
+    # 组合的**选路现场**（只有 `combo/*` 会填，见 `platforms/combo/adapter.py`）：
+    # `{reason, chosen, attempts, failures, cooling}`。网关把它原样写进
+    # `request_logs.combo_route`，日志页据此回答「这次为什么落到这个成员」。
+    #
+    # 为什么放在结果上而不是再发一个旁路事件：一次请求只产生一个结果对象，
+    # 成功 / 失败两条路径都能带着它回到网关，不必依赖额外的进程间通道；
+    # 非组合适配器留空，`combo_route` 列就是 NULL（= 本行不是组合请求）。
+    combo_route: dict | None = None
 
     @property
     def streaming(self) -> bool:

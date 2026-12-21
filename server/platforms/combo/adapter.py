@@ -132,6 +132,42 @@ _COOLDOWN_MAX = 600.0
 # 避免「每轮探测一次坏成员 → 换走 → 冷却结束再探测」的长期抖动。
 _BREAK_AFTER = 3
 
+# 选路现场（`request_logs.combo_route`）的截断：只用于展示，条数 / 文本都封顶，
+# 避免成员很多或上游报错很长时把一条日志行放大。失败原因本身已含成员名。
+_ROUTE_MAX_ITEMS = 16
+_ROUTE_MAX_TEXT = 200
+
+
+def _route_snapshot(reason: str, chosen: dict | None,
+                    attempts: list[dict], failures: list[str],
+                    cooling: list[str]) -> dict:
+    """把这次选路压成一小段可入日志的 JSON。
+
+    字段口径（日志页原样展示，不做二次推断）：
+      · `reason`    —— 初选依据：`pinned`（粘性命中）/ `pinned-cooling`
+                       （粘性成员在冷却，本次临时切走）/
+                       `weighted`（新会话加权）；
+      · `chosen`    —— 初选成员（不是最终去向：最终去向看 `attempts` 与日志
+                       `mapped_model`）；为空表示一个候选都没有；
+      · `attempts`  —— 实际尝试顺序（含初选）。末个不是 `chosen` 即发生了切换；
+      · `failures`  —— 尝试失败的成员与原因，按发生顺序；
+      · `cooling`   —— 本次选路时被跳过的冷却成员。
+
+    `switched` 单独给一个布尔：日志页只读它就能标出「这次是故障切换」，
+    不必两处比对。
+    """
+    chosen_key = combo_svc.member_key(chosen) if chosen else ''
+    attempt_keys = [combo_svc.member_key(m) for m in attempts][:_ROUTE_MAX_ITEMS]
+    return {
+        'v': 1,
+        'reason': reason,
+        'chosen': chosen_key,
+        'switched': bool(attempt_keys and attempt_keys[-1] != chosen_key),
+        'attempts': attempt_keys,
+        'failures': [str(x)[:_ROUTE_MAX_TEXT] for x in failures[:_ROUTE_MAX_ITEMS]],
+        'cooling': cooling[:_ROUTE_MAX_ITEMS],
+    }
+
 
 def _switchable(exc: PlatformError) -> bool:
     """这个失败换一个成员还值得再试吗？"""
@@ -400,7 +436,10 @@ class ComboAdapter(PlatformAdapter):
             # 全部在冷却：冷却只是「优先跳过」，不该让组合彻底不可用。
             available = list(members)
 
-        if had_pin and pinned in available:
+        cooling_keys = [combo_svc.member_key(m) for m in members
+                        if self._cooling(combo_name, combo_svc.member_key(m), now)]
+        pinned_usable = bool(had_pin and pinned in available)
+        if pinned_usable:
             # 粘住的成员仍可用：直接用，**不推进 SWRR 游标**——长会话会把
             # 全局比例带偏，只有新会话才参与加权选路。
             chosen = pinned
@@ -420,23 +459,25 @@ class ComboAdapter(PlatformAdapter):
                 for candidate in candidates:
                     self._bind(combo_name, candidate, chosen)
         attempts = ([chosen] + rest if chosen else rest)
-        # 一行说清「这次为什么落到这里」：命中粘性 / 粘性成员在冷却 / 新会话加权。
-        # 排障时最常见的两个问题——「流量为什么全在同一个成员」与「某个成员为什么
-        # 一直没被选中」——都只能靠这一行回答（后者看 cooling 列表）。
+        if pinned_usable:
+            reason = 'pinned'
+        elif had_pin:
+            reason = 'pinned-cooling'
+        else:
+            reason = 'weighted'
         logger.debug(
             'combo %s: affinity=%s reason=%s pinned=%s chosen=%s cooling=%s attempts=%s',
-            combo_name, 'yes' if candidates else 'no',
-            ('pinned' if had_pin and pinned in available
-             else 'pinned-cooling' if had_pin
-             else 'weighted'),
+            combo_name, 'yes' if candidates else 'no', reason,
             combo_svc.member_key(pinned) if pinned else '-',
             combo_svc.member_key(chosen) if chosen else '-',
-            [combo_svc.member_key(m) for m in members
-             if self._cooling(combo_name, combo_svc.member_key(m), now)],
+            cooling_keys,
             [combo_svc.member_key(m) for m in attempts])
 
         failures: list[str] = []
         errors: list[PlatformError] = []
+        # 实际尝试过的成员（按调用顺序）。与上面的 `attempts` 不同：那是「计划
+        # 顺序」，会被 `MAX_ATTEMPTS` 提前截断，日志里要的是真正发出去的顺序。
+        tried: list[dict] = []
         # 真正打到上游的次数。只有它受 `MAX_ATTEMPTS` 约束：本地失败（没账号 /
         # 并发已满）不出网、不花积分，跳过它们不该挤掉后面健康成员的额度。
         upstream_tries = 0
@@ -474,9 +515,13 @@ class ComboAdapter(PlatformAdapter):
             if ctx is not None and ctx.key and not getattr(adapter, 'routable', True):
                 reject = keysvc.realm_allows(ctx.key, member['model'], member=True)
                 if reject is not None:
+                    message = str(reject)
                     raise PlatformError(
-                        str(reject), status=getattr(reject, 'status', 403),
-                        code=getattr(reject, 'code', 'realm_mismatch'))
+                        message, status=getattr(reject, 'status', 403),
+                        code=getattr(reject, 'code', 'realm_mismatch'),
+                        route=_route_snapshot(
+                            reason, chosen, tried,
+                            [f'{key}: {message}'], cooling_keys))
             # 成员可以指定版本（`cn` / `global`）。组合入口 `combo/<name>` 自身
             # 不属于任何版本，网关传来的 `ctx.realm` 是 None；若不在这里补上，
             # 双区同名模型只能由平台自己猜（MiniMax 会在两版之间按账号分摊，
@@ -509,6 +554,7 @@ class ComboAdapter(PlatformAdapter):
             # 先记一次上游尝试；本地失败（没账号 / 并发满）在下面回滚——它没有
             # 出网，不该占用额度。
             upstream_tries += 1
+            tried.append(member)
             try:
                 # `ctx` 原样透传：WorkBuddy 成员要靠它拿到调用方的密钥与来源 IP
                 # （分组绑定 / 粘性会话都在这两条上）。真实平台忽略这个参数。
@@ -541,6 +587,8 @@ class ComboAdapter(PlatformAdapter):
                             # 都变时不要顺手写入新键，否则绑定表会被随机键撑爆。
                             self._bind(combo_name, hit_key, member)
                         # 已建立绑定 + 临时故障切换：保留原绑定。
+                    outcome.combo_route = _route_snapshot(
+                        reason, chosen, tried, failures, cooling_keys)
                     return outcome
 
             # ── 成员失败：可切换的记冷却并继续，请求级错误原样交出 ──
@@ -560,6 +608,8 @@ class ComboAdapter(PlatformAdapter):
                     # 重新拼一个错误体更接近直连体验（hint 不会丢）。
                     if not outcome.model:
                         outcome.model = key
+                    outcome.combo_route = _route_snapshot(
+                        reason, chosen, tried, failures, cooling_keys)
                     return outcome
                 # 请求本身的问题：换平台也一样失败，把原始状态码与错误码
                 # 透给客户端，它才知道该改哪里。
@@ -614,7 +664,8 @@ class ComboAdapter(PlatformAdapter):
                 retry_after = min(waits)
         raise PlatformError(
             f'组合「{target["name"]}」全部失败：{detail}', status=status,
-            code=code, retry_after=retry_after)
+            code=code, retry_after=retry_after,
+            route=_route_snapshot(reason, chosen, tried, failures, cooling_keys))
 
 
 adapter = ComboAdapter()

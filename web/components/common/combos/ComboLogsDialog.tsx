@@ -508,6 +508,23 @@ function Row({log, comboId}: {log: RequestLog; comboId: string}) {
   const realm = log.realm === 'cn' || log.realm === 'global' ? log.realm : '';
   const tokens = log.prompt_tokens + log.completion_tokens;
   const ok = log.status >= 200 && log.status < 300;
+  // 选路现场只用于展示：原样读，不做推断（缺失 = 非组合 / 旧记录）。
+  // 三个数组就地兜底：这一列是历史 JSON，手工改过或早期版本可能缺键，
+  // 缺一个键不该让整行（乃至整个弹窗）渲染失败。
+  const route = log.combo_route
+    ? {
+        ...log.combo_route,
+        attempts: log.combo_route.attempts || [],
+        failures: log.combo_route.failures || [],
+        cooling: log.combo_route.cooling || [],
+      }
+    : null;
+  const failedKeys = new Set(route?.failures.map((f) => f.split(':')[0]) || []);
+  const routeTitle = route
+    ? [...(route.attempts.length ? [route.attempts.join(' → ')] : []),
+        ...route.failures,
+        ...(route.cooling.length ? [route.cooling.join(', ')] : [])].join('\n')
+    : undefined;
 
   return (
     <Fragment>
@@ -530,6 +547,22 @@ function Row({log, comboId}: {log: RequestLog; comboId: string}) {
             {member && realm ? (
               <span className="rounded-full border border-border/70 px-1.5 py-0.5 text-[10px] text-muted-foreground">
                 {t(`realm.${realm}`)}
+              </span>
+            ) : null}
+            {/* 选路依据：pinned / pinned-cooling / weighted（后端稳定码，
+                与 `request_logs.combo_route.reason` 一致）。带 ↷ 表示这次
+                发生了故障切换——初选成员失败后才落到列表里这个成员。 */}
+            {route?.reason ? (
+              <span
+                className={
+                  'rounded-full border px-1.5 py-0.5 font-mono text-[10px] ' +
+                  (route.switched
+                    ? 'border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400'
+                    : 'border-border/70 text-muted-foreground')
+                }
+                title={routeTitle}
+              >
+                {route.reason}{route.switched ? ' ↷' : ''}
               </span>
             ) : null}
           </span>
@@ -665,6 +698,39 @@ function Row({log, comboId}: {log: RequestLog; comboId: string}) {
         <TableRow className="border-b border-border/40 bg-muted/30 hover:bg-muted/30">
           <TableCell colSpan={13} className="px-3 py-2">
             <div className="grid gap-x-6 gap-y-1 text-[11px] md:grid-cols-2 xl:grid-cols-3">
+              {/* 选路现场：初选依据 + 实际尝试链 + 失败原因。纯数据展示，
+                  用 → 表示顺序、失败成员标黄，与列表里的 ↷ 徽标对应。 */}
+              {route && (
+                <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1 font-mono md:col-span-2 xl:col-span-3">
+                  {route.reason ? (
+                    <span className="text-muted-foreground">{route.reason}</span>
+                  ) : null}
+                  {route.attempts.map((m, i) => (
+                    <Fragment key={`${m}-${i}`}>
+                      {i > 0 && <span className="text-muted-foreground/60">→</span>}
+                      <span
+                        className={
+                          failedKeys.has(m)
+                            ? 'text-amber-600 dark:text-amber-400'
+                            : 'text-foreground'
+                        }
+                      >
+                        {m}
+                      </span>
+                    </Fragment>
+                  ))}
+                  {route.failures.length > 0 && (
+                    <span className="text-amber-600 dark:text-amber-400">
+                      {route.failures.join(' | ')}
+                    </span>
+                  )}
+                  {route.cooling.length > 0 && (
+                    <span className="text-muted-foreground">
+                      {route.cooling.join(', ')}
+                    </span>
+                  )}
+                </div>
+              )}
               <Detail label={t('logs.rowIp')} value={log.ip || '—'} mono />
               <Detail label={t('logs.rowRequestId')} value={log.request_id || '—'} mono />
               <Detail label="User-Agent" value={log.ua || '—'} mono />
