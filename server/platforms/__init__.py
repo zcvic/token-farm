@@ -120,6 +120,17 @@
     有效期 50% 自动续，绝不覆盖 `llmToken`）。上游对话只支持流式，非流式请求
     由适配器现场聚合；签到以「回读 status 的 `claimed`」为唯一判据。登录是手机号
     + 短信验证码（登录即注册）；也能从本机桌面端 / DSH 凭据只读导入。
+  · 华为云 果办 OfficeAce（officeace）—— 原生实现（OfficeClaw / AgentArts），
+    单区域平台，模型名以 `officeace/` 为前缀。两组凭据**用途分离**：模型网关
+    `appKey` / `appSecret`（HTTP Basic，不过期）走 `/v1/chat/completions`
+    与 `/v1/models`；订阅面 STS 三元组（每个请求 `V11-HMAC-SHA256` 签名，
+    约 1 小时过期）走 `/v1/subscription` 查积分、`bonus/claim` 签到、
+    `model-token-rates` 取倍率，由**一次性轮换**的 refresh token + DPoP 私钥
+    续期。上游是原生 OpenAI 协议，SSE 直接透传；目录只列 `/v1/model-token-
+    rates` 白名单里的 7 条可调模型（其余 30 条是占位）。签到幂等：2xx 且
+    `bonus_skus` 为空即「今日已领」，并前后读订阅核对增量。登录是华为云账号
+    OAuth 授权码（PKCE + DPoP，state 轮询，不需要本机回环回调）；也能从本机
+    桌面端 `models.json` 只读导入（只有模型凭据，没有签到 / 额度）。
   · 组合（combo）—— **虚拟平台**：没有账号，只把 `combo/<name>` 按权重
     分发给上面这些真实平台。因此不在界面里露出（`ui_visible=False`）。
 """
@@ -156,6 +167,7 @@ from .deveco import adapter as deveco_adapter
 from .modelscope import adapter as modelscope_adapter
 from .lobsterai import adapter as lobsterai_adapter
 from .quwork import adapter as quwork_adapter
+from .officeace import adapter as officeace_adapter
 from .combo import adapter as combo_adapter
 
 # 注册内置平台。放在 import 之后而不是模块顶层逐个 register，是为了让
@@ -186,6 +198,7 @@ register(deveco_adapter)
 register(modelscope_adapter)
 register(lobsterai_adapter)
 register(quwork_adapter)
+register(officeace_adapter)
 register(combo_adapter)
 
 __all__ = [

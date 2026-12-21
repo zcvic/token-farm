@@ -36,6 +36,7 @@
 | `meoo-ref.txt` | `server/platforms/meoo/` | 秒悟 Meoo |
 | `lobsterai-ref.txt` | `server/platforms/lobsterai/` | LobsterAI（网易有道龙虾） |
 | `quwork-ref.txt` | `server/platforms/quwork/` | QuWork（qurvis）：`magpie-quwork` / `dsh-connect-quwork` |
+| `officeace-ref.txt` | `server/platforms/officeace/` | 华为云果办 OfficeAce：`magpie-officeace` / `dsh-connect-officeAce` / `OfficeAce-Daily` / `magpie-officeace-plugin` / `magpie-officeace-aksk` |
 | `workbuddy-panel-ref.txt` | 面板上游 `workbuddy-manager` | 协议事实与有意偏离 |
 
 ## 约定

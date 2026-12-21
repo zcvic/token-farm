@@ -351,6 +351,11 @@ _LOBSTERAI = _NATIVE_POOL
 # 在适配器内部按「剩余 ≤ 总有效期 50%」自动做，走 `credits_timeout`，不需要
 # 额外的开关（续期只换平台 token，不影响对话）。
 _QUWORK = _NATIVE_POOL
+# 华为云 果办 OfficeAce（OfficeClaw）是原生选号 / 在线目录（`/v1/models`，按
+# 倍率表白名单过滤）/ 签到 / 订阅积分，与 Loomy 同一组策略；没有「保底积分」
+# 选号实现。订阅面 STS 的续期在适配器内部按「剩余 ≤ 总有效期 50%」自动做，
+# 走 `credits_timeout`，不需要额外开关（续期只换 STS 三元组，不影响对话）。
+_OFFICEACE = _NATIVE_POOL
 # 组合是虚拟平台，没有自己的账号 / 目录，但**会话粘性**直接决定它会不会把
 # 同一段对话拆到多个成员平台（缓存作废，上下文被反复重读）。它与 Trae /
 # Loomy 用同一组开关，运维可以关掉或调整时长，而不必改代码 / 重启。
@@ -381,6 +386,7 @@ _BY_PLATFORM: dict[str, frozenset[str]] = {
     'modelscope': _MODELSCOPE,
     'lobsterai': _LOBSTERAI,
     'quwork': _QUWORK,
+    'officeace': _OFFICEACE,
     'combo': _COMBO,
 }
 

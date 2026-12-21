@@ -102,6 +102,15 @@ runable.com 的**网页会话 token**（手工粘贴，没有 refresh、没有�
   模型目录），平台 `token`（约 2 小时）管积分 / 签到并可自动续期，两者不能互相
   替代；上游只实现流式，非流式由客户端聚合；登录只有手机号 + 短信验证码
   （登录即注册），也可从本机桌面端 / DSH 凭据只读导入。
+- **华为云果办 OfficeAce（OfficeClaw · AgentArts）**（`officeace/` 前缀，§31）：
+  单区域平台，**三个域不能混**（CLAW 管登录 / 权限、STS 换临时凭据、推理域管
+  模型与订阅面）；模型网关是原生 OpenAI 兼容但鉴权是 `Basic
+  base64(appKey:appSecret)`（不是 Bearer），凭据不过期；额度 / 签到挂在推理域
+  的订阅面，每个请求做 `V11-HMAC-SHA256`（密钥要派生）并带 `X-Security-Token`；
+  登录是华为云 OAuth2 PKCE + DPoP 的**云端 state 轮询**（不需要本机回调），
+  `refresh_token` 一次性轮换且与 DPoP 私钥绑定，必须**先落盘再使用**；签到
+  幂等（2xx 且 `bonus_skus` 空 = 今天已领）；本机导入只取桌面端 `models.json`
+  的模型网关凭据（能对话，不能签到）。
 
 ---
 
@@ -1130,6 +1139,7 @@ data/platforms/trae/accounts/<uid>.json
 | 魔搭 ModelScope | `platforms/modelscope/` | `ms_` | `apiKey`（`ms-…` 访问令牌）+ 可选 `cookie`（网页会话，自动换出 / 新建令牌），按 `realm` 分池 |
 | LobsterAI | `platforms/lobsterai/` | `lb_` | `accessToken`（JWT）+ `refreshToken` |
 | QuWork | `platforms/quwork/` | `qw_` | `llmToken`（模型，`sk-…`）+ `token`（平台，积分 / 签到），可只给一种 |
+| 华为云果办 OfficeAce | `platforms/officeace/` | `oa_` | `modelAppKey` / `modelAppSecret`（模型网关 Basic，不过期）+ `access` / `secret` / `securityToken` / `projectId`（订阅面 STS）+ `refreshToken` + `dpopJwk`，模型凭据可单独给 |
 
 三个新平台（Discovery / Kilo / Cline）与豆包都**没有** `desktopPath`：它们不读也
 不回写本机客户端，`import_from_desktop` 不存在，管理端的「从本机导入」入口不会
@@ -1274,6 +1284,10 @@ Discovery / 豆包），而「定位 User Data 目录、共享读复制 Cookie �
   签到时由适配器按「剩余 ≤ 总有效期 50%」惰性完成（60 秒节流），不做定时巡检：
   对话只认 `llmToken`，平台 token 失效不换号、不冻号；按小时把整池两小时令牌
   各续一遍只会多打上游。
+- **OfficeAce**：订阅面 STS 约 1 小时、由一次性轮换的 `refreshToken` 续，续期
+  与 DPoP 私钥绑定（换了私钥就续不上），所以同样只在查额度 / 签到时惰性续
+  （60 秒节流 + 先落盘再使用），不进定时巡检：对话只认模型网关凭据，STS 失效
+  不换号、不冻号。刻意不做巡检是因为并发续期会把一次性 token 换废。
 
 「令牌刷新计划」默认开启（每 5 天凌晨 3 点全量刷一遍），对 MiniMax 与 Cline
 尤其重要：设备码登录拿不到 refresh token 的寿命，`refreshExpiredAt` 为空的账号
@@ -4263,3 +4277,121 @@ DevEco Code **没有签到、没有积分 / 余额接口**：`checkin` 明确返
   换号；`llmToken` 401 标失效换号；平台接口 401 只影响平台功能。
 - 不进 `renew.py` 定时巡检（见 §6.2）：平台 token 由适配器在查积分 / 签到时
   惰性续期；对话只认 `llmToken`，不需要定时任务。
+
+## 31. 华为云果办 OfficeAce（OfficeClaw · AgentArts）
+
+原生实现，包 `server/platforms/officeace/`（`constants.py` / `signer.py` /
+`dpop.py` / `store.py` / `catalog.py` / `client.py` / `login.py` /
+`desktop.py` / `adapter.py`）。协议事实来自五个 MIT 社区实现
+（`Practice019/magpie-officeace`、`hxgh776/dsh-connect-officeAce`、
+`L0NE-6/OfficeAce-Daily`、`theseaiying/magpie-officeace-plugin`、
+`tastypear/magpie-officeace-aksk`），只取协议、原生重写，详见
+`docs/reference/officeace-ref.txt`。
+
+### 31.1 单区域与两组凭据
+
+- 单区域平台（`realm_aware=False`），模型名前缀 `officeace/`，账号 uid 前缀
+  `oa_`，配置组沿用 `_NATIVE_POOL`。
+- **三个域不能混**（打错域只会 404 `APIGW.0101`）：
+  - CLAW 域 `https://agentarts.cn-southwest-2.myhuaweicloud.com`：登录 /
+    授权码 / 权限校验 / 接入模型；
+  - 华为云 STS `https://sts.cn-north-4.myhuaweicloud.com/v1/oauth2/tokens`：
+    授权码或 refresh token 换 STS 临时凭据（必须带 DPoP）；
+  - 推理域（凭据里的 `model_api_url_base`）：模型目录 / 对话，以及**订阅面**
+    的额度 / 签到 / 倍率。
+- **两组凭据用途分离**：
+  - 模型网关 Basic 凭据 `modelAppKey` / `modelAppSecret`：对话与
+    `/v1/models`，**不过期**，但不能查额度 / 签到，也是派生 uid 的主凭据；
+  - 订阅面 STS 三元组 `access` / `secret` / `securityToken` + `projectId`：
+    额度 / 签到 / 倍率，约 1 小时过期，由 `refreshToken` 续（**一次性轮换**，
+    与 `dpopJwk` 绑定）。
+  导入可只给模型凭据——能对话 / 拉目录但没有积分与签到；只有模型凭据的账号
+  `can_subscribe=false`，前端按「仅对话」呈现，绝不伪造 0 额度。
+- 导入接受 `modelAppKey` / `model_app_key` / `appKey` / `key` / `apiKey` 与
+  `modelAppSecret` / `appSecret` / `secret` 等别名；`key` 里带冒号时按
+  `key:secret` 拆开；`Authorization: Basic …` 优先于 `api_key`。`token` 这个
+  通用别名有歧义：看起来像 STS（很长且不是 JWT 三段式）就当 `securityToken`，
+  否则当订阅面 `refreshToken`。重复导入按 `modelAppKey` / `refreshToken` /
+  `access` 归到同一条记录。
+- **`refreshToken` 只在明确给了新值时才覆盖**：补模型凭据、改备注都不会清掉
+  还能用的续期密钥。
+
+### 31.2 模型面与请求体
+
+- 推理域基址 `maas_base()` 要认三种形态：裸域名补 `https://`、带 `/v1` 或
+  `/v2` 后缀剥掉、空串回退 `https://api.modelarts-maas.com`。漏掉第一条报
+  `Failed to parse URL`。
+- 鉴权是 `Authorization: Basic base64(appKey:appSecret)`，**不是** Bearer。
+- 上游是**原生 OpenAI 协议**：`/v1/chat/completions`，SSE 里
+  `reasoning_content` / `tool_calls` / usage 都是标准字段，所以对话不做任何
+  形状翻译，只剥掉 `officeace/` 前缀并补 `stream_options.include_usage`。
+- 出站 UA 必须是**完整 Chrome UA**：网关按 `<产品名>/<版本>` 形态识别第三方
+  客户端，命中即 403 `TM.00000001`。UA 不参与签名。
+
+### 31.3 模型目录（37 条里只有 7 条能调）
+
+- `/v1/models` 实测回 37 条，多数是图像 / 视频 / embedding / rerank 或该账号
+  没权限的占位。用订阅面的 `/v1/model-token-rates` 当白名单过滤——把选不了的
+  模型列出来比少给更糟。
+- ⚠ 倍率表的 `model_name` 带**尾部换行**（`"kimi-k3\n"`），必须 trim，否则
+  一条都匹配不上。
+- 倍率表返回空表 = **从未拿到过**（不是「没有模型有倍率」）：保留上一份缓存
+  并重置 20 分钟计时，不拿空表当权威清单；整条链路拿不到就退回内置的 7 条
+  （`glm-5.3-flash` x0.08 … `kimi-k3` x2.38，全部 1M 上下文 / 128K 输出 /
+  纯文本），默认 `glm-5.3`。
+
+### 31.4 额度、续期与签到
+
+| 用途 | 接口 | 口径 |
+| --- | --- | --- |
+| 额度 | `GET /v1/subscription` | `skus[].quotas[]` 里 `sku_attr_code == officeace_points` 的套餐桶（`sku_value` 总额、`current_value` 已用）+ `bonus_skus[]` 活动桶 |
+| 签到 | `POST /v1/subscription/bonus/claim` | 2xx 且 `bonus_skus` 非空 = 本次领到；2xx 且为空 = **今天已领**（`credit:0`） |
+| 倍率 | `GET /v1/model-token-rates` | `{model_name: cost_coefficient}`，20 分钟缓存 |
+| 续期 | STS token 端点 | `grant_type=refresh_token` + DPoP，一次性轮换 |
+
+- 额度分桶：套餐桶 + 活动桶各自有总额 / 已用 / 剩余 / 到期；`.trial` 后缀的
+  套餐**不带到期时间**（试用不过期语义），照实留空不猜。已过期桶仍列出但**不计
+  入**剩余 / 总额；全部过期时退回按全部桶算，避免显示成 0 剩余。
+- 查询失败**不吞**：带原因抛出，由调用方显示。静默变 0 会被当成空号排到队首。
+- 签到幂等：2xx + 空 `bonus_skus` 报 `claimed` + `credit:0` 并盖当天时间戳，
+  不重复记账、不编造 streak；非 2xx 报 `failed` 并带出上游文案。因为响应可能
+  不回点数，签到前后各读一次订阅，用总额增长兜底核对（接口报了点数以接口为准）。
+- 续期：`refresh_token` 一次性轮换且与 DPoP 私钥 / `client_id` 绑定，
+  **先落盘再使用**（落盘失败就中止，否则这个账号永久废掉）；60 秒内最多续一次
+  （并发续期会把 token 换废）；剩余 ≤ 总有效期 50% 才续；`STS5.1806` /
+  `ExpiredRefreshToken` = 已消费 → 只能重新登录。续期失败只记
+  `tokenRefreshAt` 并继续用旧 STS。
+
+### 31.5 网页登录（华为云 OAuth2 PKCE + DPoP，云端 state 轮询）
+
+- `login_start` 先 `POST /v1/claw/auth/state` 登记 state，再生成 PKCE 对与
+  DPoP 私钥，返回 `https://auth.huaweicloud.com/authui/login.html?service=…`
+  的授权页地址；用户在自己的浏览器里登录。
+- 授权码由**云端 state 轮询**取回（`GET /v1/claw/auth/code?state=…`，404 /
+  空 code = 继续等），**没有本机回环回调**——服务端可以跑在任意机器上。因此
+  适配器不声明 `login_submit_callback`，前端只显示链接 + 轮询状态。
+- 拿到 code 后：STS 换凭据 → `GET /v1/claw/client-permission-validate` 读
+  MaaS 的 `model_app_key` / `model_app_secret` / `model_api_url_base`；没给
+  model_info 时自动 `POST /v1/claw/client-subscription`「接入模型」一次（与
+  客户端登录后点「接入华为云 MaaS 模型」同一个端点，幂等）。
+- 会话只在内存里，进程重启需重新发起；轮询上限 10 分钟。
+
+### 31.6 本机导入与调度
+
+- 只读果办桌面端的 `models.json`：`<root>/<账号ID>/models.json`，`<root>`
+  候选 `~/.office-claw/.jiuwenclaw/config/routing_state/users`、
+  `~/.office-claw/config/routing_state/users`、
+  `~/.jiuwenclaw/config/routing_state/users`（`OFFICEACE_CLIENT_DIR` 可覆盖）。
+  认三种形状：`[{api_base, api_key:"key:secret"}]`、
+  `custom_headers.Authorization = "Basic …"`（优先）、
+  `providers.*.model_auth_info.{model_app_key, model_app_secret, model_api_url_base}`。
+- **有意只取一半**：不做 `storage.sqlite` 的 DPAPI `session.cookie` 解密——
+  那属于读用户系统机密、换机器就废，而且模型网关凭据已经够对话。因此桌面端
+  导入的账号**能对话、不能签到 / 查额度**（`can_subscribe=false`），前端与
+  管理端文案都明说这一点。
+- 402（余额耗尽）按 `EXHAUSTED_REST`（30 分钟）冷却；429 / 5xx 走通用冷却与
+  换号；模型网关 401 标 `loginState=登录已失效` 并由网关换号；订阅面 401 只
+  影响额度 / 签到，不冻结对话。
+- 不进 `renew.py` 定时巡检（见 §6.2）：订阅凭据由适配器在查额度 / 签到时惰性
+  续期，且**刻意不做定时巡检**——一次性 refresh token 被并发续两次就换废了。
+

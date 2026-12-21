@@ -182,6 +182,7 @@ const IMPORT_DESC_SUFFIX: Record<string, string> = {
   minimax: 'Minimax',
   modelscope: 'Modelscope',
   quwork: 'Quwork',
+  officeace: 'Officeace',
 };
 
 const IMPORT_PLACEHOLDER_SUFFIX = IMPORT_DESC_SUFFIX;
@@ -255,6 +256,16 @@ const IMPORT_FIELD_OVERRIDE: Record<
       placeholder: 'platforms.importFieldQuworkTokenPlaceholder',
     },
   },
+  officeace: {
+    key: {
+      label: 'platforms.importFieldOfficeaceKey',
+      placeholder: 'platforms.importFieldOfficeaceKeyPlaceholder',
+    },
+    token: {
+      label: 'platforms.importFieldOfficeaceToken',
+      placeholder: 'platforms.importFieldOfficeaceTokenPlaceholder',
+    },
+  },
 };
 
 /**
@@ -282,6 +293,7 @@ const IMPORT_NEEDS_SUFFIX: Record<string, string> = {
   meoo: 'Meoo',
   modelscope: 'Modelscope',
   quwork: 'Quwork',
+  officeace: 'Officeace',
 };
 
 /** 空账号态说明的平台 → i18n 键后缀（`platforms.noAccountsDesc<suffix>`）。 */
@@ -303,6 +315,7 @@ const NO_ACCOUNTS_SUFFIX: Record<string, string> = {
   runable: 'Runable',
   modelscope: 'Modelscope',
   quwork: 'Quwork',
+  officeace: 'Officeace',
 };
 
 /** 积分来源说明的平台 → i18n 键后缀（`platforms.creditsHint<suffix>`）。 */
@@ -322,6 +335,7 @@ const CREDITS_HINT_SUFFIX: Record<string, string> = {
   coze: 'Coze',
   modelscope: 'Modelscope',
   quwork: 'Quwork',
+  officeace: 'Officeace',
 };
 
 /**
@@ -446,6 +460,12 @@ export function PlatformAccountsPanel({
    * 用户会切到一个上游根本没有的 「扫码」入口。
    */
   const quworkLogin = platform === 'quwork';
+  /**
+   * OfficeAce 走华为云 OAuth2（PKCE + DPoP），授权码由云端 state 轮询取回，
+   * **没有本机回环回调**。所以既不走 sms，也不显示「粘贴回调链接」，
+   * 只显示授权页链接 + 轮询状态。
+   */
+  const officeaceLogin = platform === 'officeace';
   const smsOnlyLogin = autoclawLogin || quworkLogin;
   const defaultLoginMode: 'qr' | 'sms' =
     (autoclawLogin && realmScope === 'cn') || quworkLogin ? 'sms' : 'qr';
@@ -1480,9 +1500,11 @@ export function PlatformAccountsPanel({
                         : t('platforms.loginHintAutoclaw'))
                       : quworkLogin
                         ? t('platforms.loginHintQuwork')
-                        : supportsLoginCallback
-                          ? t('platforms.loginHint')
-                          : t('platforms.loginHintDevice')}
+                        : officeaceLogin
+                          ? t('platforms.loginHintOfficeace')
+                          : supportsLoginCallback
+                            ? t('platforms.loginHint')
+                            : t('platforms.loginHintDevice')}
             >
               {loginStarting ? <Loader2 className="animate-spin" /> : <LogIn />}
               {t('platforms.login')}
@@ -2516,9 +2538,11 @@ export function PlatformAccountsPanel({
                             ? t('platforms.loginDescDiscovery')
                             : autoclawLogin
                             ? t('platforms.loginDescAutoclaw')
-                            : loginNeedsLoopback
-                              ? t('platforms.loginDesc')
-                              : t('platforms.loginDeviceDesc')}
+                            : officeaceLogin
+                              ? t('platforms.loginDescOfficeace')
+                              : loginNeedsLoopback
+                                ? t('platforms.loginDesc')
+                                : t('platforms.loginDeviceDesc')}
             </DialogDescription>
           </DialogHeader>
           <DialogBody>

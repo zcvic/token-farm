@@ -521,6 +521,76 @@
         "server/tests/test_platform_deveco_adapter.py"
       ],
       "note": "登录 / 令牌 / 本机凭据的事实来源：dist/cli.js 的 be（APP_ID=1009、CONFIG_DIR_NAME、TOKEN_FILE_NAME、KEY_FILE_NAME、API_VERSION）、Y（apply / temptoken / jwToken / loginSuccess / loginFailed / logout / AGC team list 端点）、Mn（AES-256-GCM 与 kek-v1..v3）与 LocalCrypto（token.enc / token.dek / keys/<kekId>.bin 的加解密与路径）。对话与模型目录 CLI 没有实现，仍以社区实现为准。"
+    },
+    "officeace/magpie": {
+      "ref": "docs/reference/officeace-ref.txt",
+      "repo": "https://github.com/Practice019/magpie-officeace",
+      "branch": "main",
+      "anchor": "cd221f1d9ad82cbd6dfca86eb6e38d263672b925",
+      "checked": "cd221f1d9ad82cbd6dfca86eb6e38d263672b925",
+      "adapter": "server/platforms/officeace",
+      "tests": [
+        "server/tests/test_platform_officeace_adapter.py"
+      ],
+      "watch": [
+        "src/constants.mjs",
+        "src/login.mjs",
+        "src/api.mjs",
+        "src/crypto.mjs",
+        "src/maas.mjs"
+      ],
+      "note": "主参考：三个域的划分、OAuth(PKCE+DPoP) 登录、订阅面积分分桶、每日签到幂等、V11-HMAC-SHA256、订阅回读、maasBaseUrl 归一化、UA 硬校验。docs/internals.md 是自带的真源笔记。"
+    },
+    "officeace/dsh-connect": {
+      "ref": "docs/reference/officeace-ref.txt",
+      "repo": "https://github.com/hxgh776/dsh-connect-officeAce",
+      "branch": "master",
+      "anchor": "82a3b43299572e477bc3745a206008fd44b31d63",
+      "checked": "82a3b43299572e477bc3745a206008fd44b31d63",
+      "adapter": "server/platforms/officeace",
+      "tests": [
+        "server/tests/test_platform_officeace_adapter.py"
+      ],
+      "watch": [
+        "docs/protocol.md"
+      ],
+      "note": "本机桌面端凭据读取与模型网关鉴权 / 路径实测（protocol.md §2.3 的 /v1 口径）。有意偏离：本仓不解 storage.sqlite 的 DPAPI session.cookie，只读 models.json 的模型网关凭据，因此桌面端导入的账号能对话、不能签到 / 查额度。"
+    },
+    "officeace/daily": {
+      "ref": "docs/reference/officeace-ref.txt",
+      "repo": "https://github.com/L0NE-6/OfficeAce-Daily",
+      "branch": "main",
+      "anchor": "41dbf806597dc046f8e1d18f73c773d6f015aa06",
+      "checked": "41dbf806597dc046f8e1d18f73c773d6f015aa06",
+      "adapter": "server/platforms/officeace",
+      "tests": [
+        "server/tests/test_platform_officeace_adapter.py"
+      ],
+      "note": "签到与 trial 开通的 Python 实现、本机 models.json 读取、key:secret 拆分口径。有意不跟：trial 自动开通（会改账号计费状态，适配层只读）。"
+    },
+    "officeace/plugin": {
+      "ref": "docs/reference/officeace-ref.txt",
+      "repo": "https://github.com/theseaiying/magpie-officeace-plugin",
+      "branch": "main",
+      "anchor": "97248976a43cfcf9df47deba4c9a5cb75fa832c8",
+      "checked": "97248976a43cfcf9df47deba4c9a5cb75fa832c8",
+      "adapter": "server/platforms/officeace",
+      "tests": [
+        "server/tests/test_platform_officeace_adapter.py"
+      ],
+      "note": "交叉核对 bonus/claim 的幂等语义与 bonus_skus 形状"
+    },
+    "officeace/aksk": {
+      "ref": "docs/reference/officeace-ref.txt",
+      "repo": "https://github.com/tastypear/magpie-officeace-aksk",
+      "branch": "main",
+      "anchor": "95a3f7ec117620606df5b101d717f5196f7b2120",
+      "checked": "95a3f7ec117620606df5b101d717f5196f7b2120",
+      "adapter": "server/platforms/officeace",
+      "tests": [
+        "server/tests/test_platform_officeace_adapter.py"
+      ],
+      "note": "AK/SK 形态（SDK-HMAC-SHA256）的交叉核对，用于确认 CLAW 域两个端点（权限校验 / 接入模型）的签名与请求头"
     }
   }
 }

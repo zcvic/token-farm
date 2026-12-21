@@ -1,0 +1,207 @@
+# OfficeAce（华为云 果办 / OfficeClaw · AgentArts）协议事实 —— 本仓库 OfficeAce 适配层的参考
+#
+# 参考范围：五个社区实现（均 MIT，2026-12 核对；提交号见 refs.json 的
+# `sources.officeace`）：
+#   · Practice019/magpie-officeace —— 协议最全：OAuth(PKCE+DPoP) 登录、
+#     三个域的划分、订阅面积分分桶、每日签到、V11 签名、订阅回读、
+#     `maasBaseUrl` 归一化、UA 硬校验。其 docs/internals.md 是自带的真源笔记。
+#   · hxgh776/dsh-connect-officeAce —— 本机桌面端凭据读取（storage.sqlite /
+#     Windows 凭据管理器）与**模型网关鉴权 / 路径实测**（protocol.md §2.3）。
+#   · L0NE-6/OfficeAce-Daily —— 签到 / trial 开通的 Python 实现与本机
+#     `models.json` 读取，`key:secret` 拆分口径。
+#   · theseaiying/magpie-officeace-plugin —— 同一协议的另一种实现（交叉核对
+#     `bonus/claim` 的幂等语义与 `bonus_skus` 形状）。
+#   · tastypear/magpie-officeace-aksk —— AK/SK 形态凭据（SDK-HMAC-SHA256）
+#     的交叉核对，用来确认「权限校验 / 接入模型」这两个 CLAW 端点。
+#
+# 全部是 OpenCode / DSH / magpie 插件形态。本项目只取协议事实，在
+# server/platforms/officeace/ 里用 httpx + 标准库原生重写，不引入插件运行时、
+# 不复制源码。
+
+# ── 三个域，不能混 ────────────────────────────────────────
+# 打错域只会得到 404 `APIGW.0101`（社区踩过的坑）。
+#
+#   · CLAW 域 https://agentarts.cn-southwest-2.myhuaweicloud.com
+#       POST /v1/claw/auth/state                  登记 state
+#       GET  /v1/claw/auth/code?state=…           轮询授权码
+#       GET  /v1/claw/client-permission-validate  权限校验 → MaaS 凭据
+#       POST /v1/claw/client-subscription         「接入模型」（补发 model_info）
+#     签名 SDK-HMAC-SHA256（华为云 APIG 的旧式签名），带 `X-Security-Token`。
+#
+#   · 华为云 STS https://sts.cn-north-4.myhuaweicloud.com/v1/oauth2/tokens
+#       form-urlencoded：grant_type=authorization_code | refresh_token
+#       **必须带 DPoP**（`DPoP: <proof>`，htm=POST，htu=token 端点）。
+#
+#   · 推理域（凭据里的 `model_api_url_base`，形如
+#       modelgw-0006.officeace.cn-southwest-2.huaweicloud-agentarts.com）
+#       模型面：`Authorization: Basic base64(appKey:appSecret)`，原生 OpenAI。
+#       订阅面：挂在**推理域**（不是 CLAW 域）：
+#         GET  /v1/subscription              额度分桶
+#         POST /v1/subscription/bonus/claim  每日签到（幂等）
+#         GET  /v1/model-token-rates         可计费清单 + 倍率
+#       订阅面用 **V11-HMAC-SHA256**（见下），不是 SDK-HMAC-SHA256。
+#
+# → constants.CLAW_BASE / TOKEN_URL / SUBSCRIPTION_BASE / OFFICIAL_MAAS_BASE
+
+# ── `maasBaseUrl` 的三种形态（三种都要认）──────────────────
+#   · 不带协议的裸域名 `modelgw-….com`          → 补 `https://`
+#   · 带 `/v1` 或 `/v2` 后缀（桌面端 `api_base` 是 `…/v2`）→ 剥掉后缀
+#   · 空串（实测当前凭据常为空）                → 回退
+#     `https://api.modelarts-maas.com`
+# 漏了第一条就报 `Failed to parse URL`；漏了第三条整条链路 502。
+# → client.maas_base
+
+# ── 模型面 ────────────────────────────────────────────────
+#   · `/v1/models` + `/v1/chat/completions` 实测 200（dsh protocol.md §2.3）。
+#     magpie 用 `/v2`，两条都通；本项目取 `/v1`（与官方 OpenAI 兼容口径一致）。
+#   · 鉴权是 `Basic`，**不是 Bearer**：`Authorization: Basic
+#     base64(model_app_key:model_app_secret)`。写成 Bearer 一律 401。
+#   · 对话是原生 OpenAI：SSE 里 `reasoning_content` / `tool_calls` / usage
+#     都是标准字段，**不做形状转换**（只补 `stream_options.include_usage`）。
+#   · 目录 `/v1/models` 实测回 37 条，其中多数是图像 / 视频 / embedding /
+#     rerank 或该账号没有权限的占位，**真能调的只有 7 条**（见下表）。
+#     把选不了的列出来比少给更糟 —— 用订阅面的 `/v1/model-token-rates`
+#     当白名单过滤；倍率表拿不到就退回内置的 7 条。
+#   · ⚠ `model-token-rates` 里的 `model_name` 带**尾部换行**
+#     （`"kimi-k3\n"`），必须 trim，否则白名单一条都匹配不上。
+#   · 倍率表返回空表 = **从未拿到过**（不是「没有模型有倍率」）：保留上一份
+#     缓存，不拿空表当权威清单。
+# → client.fetch_models / fetch_token_rates / catalog.from_gateway
+#
+# 实测可调 7 条（`cost_coefficient`，全部 1M 上下文 / 128K 输出 / 纯文本）：
+#   glm-5.3-flash         x0.08
+#   deepseek-v4.1-flash   x0.18
+#   deepseek-v4-flash-0731 x0.27
+#   glm-5.1               x0.67
+#   glm-5.2               x0.70
+#   glm-5.3               x0.79   ← 默认模型
+#   kimi-k3               x2.38
+# → constants.SEED_MODELS / DEFAULT_MODEL
+
+# ── V11-HMAC-SHA256（订阅面）──────────────────────────────
+# 与 SDK-HMAC-SHA256 的四处差异，任何一处抄错都是 401：
+#
+#   1. 密钥要**派生**（不是直接用 secret）：
+#        k1     = HMAC-SHA256(key=access, msg=secret)
+#        kSign  = HMAC-SHA256(key=k1,     msg=scope + b"\x01")[:32]
+#        HMAC key = kSign 的 **hex 字符串**（64 字符，不是 32 字节原值）
+#        scope  = `YYYYMMDD/cn-southwest-2/apic`（日期取 X-Sdk-Date 的 UTC 日）
+#   2. 必带 `X-Security-Token`（STS 三元组的第三段）。
+#   3. 必带 `x-subscription-type: v2`。
+#   4. canonical URI **末尾强制补 `/`**；POST 必须签 `Content-Type:
+#      application/json;charset=utf8`（GET 不能带，带了签名对不上）。
+#
+# canonical request 的行序：
+#   METHOD \n canonicalURI \n canonicalQuery \n canonicalHeaders \n
+#   SignedHeaders \n sha256(body)
+# string to sign：
+#   V11-HMAC-SHA256 \n X-Sdk-Date \n scope \n sha256(canonicalRequest)
+# Authorization：
+#   V11-HMAC-SHA256 Credential=<access>/<scope>, SignedHeaders=<a;b;c>,
+#   Signature=<hex>
+# → signer.v11_sign；逐行交叉验证见 test_platform_officeace_adapter.py 的
+#   `_ref_v11`（crypto.mjs 的 Python 直译，独立于本包实现）
+#
+# CLAW 域那两个端点用的是 **SDK-HMAC-SHA256**（`Access=…, SignedHeaders=…,
+# Signature=…`），与订阅面**不是同一个签名**；本项目复用
+# `codearts/signer.py` 的实现，不另写一份。
+
+# ── 登录（OAuth2 PKCE public client + DPoP）───────────────
+#   client_id   = pdp5_for_agentarts（public client，无 secret）
+#   redirect    = https://agentarts.cn-southwest-2.myhuaweicloud.com/v1/claw/auth/callback
+#   1. POST /v1/claw/auth/state              → {state}
+#   2. 浏览器打开
+#        https://auth.huaweicloud.com/authui/login.html?service=<urlencode(
+#          https://auth.huaweicloud.com/authui/v1/oauth2/authorize?…&state=…)>
+#      （PKCE challenge = S256(verifier)，`code_challenge_method=SHA-256`）
+#   3. 轮询 GET /v1/claw/auth/code?state=…   → {code}；404 / 空 code = 继续等
+#   4. POST STS token 端点（带 DPoP）         → credentials{access_key_id,
+#      secret_access_key, security_token, expiration} + refresh_token
+#   5. GET /v1/claw/client-permission-validate（SDK-HMAC）→
+#      subscription.model_info.model_auth_info.{model_app_key, model_app_secret}
+#      + model_info.model_api_url_base + account_id
+#   6. 拿不到 model_info 时 POST /v1/claw/client-subscription（写操作，幂等）
+#      —— 与客户端登录后点「接入华为云 MaaS 模型」是同一个端点。
+#
+# **没有本机回环回调**：授权码由云端 state 轮询取回，所以服务端可以跑在任意
+# 机器上（这点与 Trae / DevEco 的回环回调登录不同）。前端只显示一个链接 +
+# 轮询，不声明 `login_submit_callback`。
+# → client.start_login_sync / poll_login_sync / finish_login_sync + login.py
+
+# ── 续期（最容易出事的一处）──────────────────────────────
+#   · `refresh_token` 是**一次性轮换**的：换发后旧的立即作废。
+#   · 它与 **DPoP 私钥**绑定：续期必须用签发时那把 `dpopJwk`，丢了 / 重建了
+#     就再也续不上（只能重新登录）。私钥要随账号落盘。
+#   · 与 `client_id` 绑定：合并版 CodeArts 凭据可能写成 `codearts-agent`，
+#     续期要沿用 `oauthClient` 里记的那个（`codearts-agent` 还要带
+#     `code_verifier`）。
+#   · STS 成功必须**先落盘再使用**：新 refresh token 已在响应里，进程若在
+#     落盘前崩掉，这个账号就永久废了（旧 token 已被消费）。
+#   · 60 秒内最多续一次（并发查额度 + 签到会把 token 换废）。
+#   · 续期判据：剩余 ≤ 总有效期 50%（拿不到 `iat` 时按 STS_TTL 的一半）。
+#   · `STS5.1806` / `ExpiredRefreshToken` = token 已被消费 → 只能重新登录。
+# → adapter._platform_auth（先落盘再使用）+ client.refresh_sts / should_refresh
+
+# ── 额度分桶（三个桶，语义各不相同）──────────────────────
+#   · `skus[].quotas[]`：套餐桶，只认 `sku_attr_code == "officeace_points"`；
+#     `sku_value` = 总额，`current_value` = **已用**。
+#   · `.trial` 后缀的套餐（体验版 500 积分 / 30 天）**不带到期时间**：照实
+#     留空，不猜一个日期（试用不过期语义）。
+#   · `bonus_skus[]`：活动桶（新用户福利 / 每日签到…），`points` = 总额，
+#     `current_value` = 已用，`expired_time` 可能已过期。
+#   · 已过期桶仍列出（前端收进折叠区），但**不计入**剩余 / 总额；全部过期时
+#     退回「按全部桶算」，避免显示成 0 剩余。
+#   · 查询失败**不吞**：带原因抛出，由调用方显示。静默变 0 会被当成空号排到
+#     队首。
+# → client.subscription_windows + adapter.credits
+
+# ── 签到（幂等）──────────────────────────────────────────
+#   POST /v1/subscription/bonus/claim（V11 签名，**写操作**）
+#   · 2xx 且 `bonus_skus` 非空 → 本次领到，`credit` = 各条 `points` 之和。
+#   · 2xx 且 `bonus_skus` **为空** → **今天已经领过**：报 `claimed` +
+#     `credit: 0`，不是失败，也不是「今天没得领」。宿主才盖当天时间戳。
+#   · 非 2xx → `failed`，把 HTTP 状态与上游文案原样带出，不伪造成功。
+#   · 因为响应可能不回点数，签到前后各读一次 `/v1/subscription`，用总额增长
+#     核对增量（接口报了点数以接口为准，总额增长只做兜底）。
+#   · 每日签到 100 积分；`can_subscribe` 为 false 的账号（只有模型凭据）
+#     明确报「不可签到」，不伪造 0。
+# → client.checkin_outcome + adapter.checkin / checkin_eligible
+
+# ── 出站 UA（硬校验）─────────────────────────────────────
+# 网关按 `<产品名>/<版本>` 形态识别第三方客户端，命中即 403
+# `TM.00000001`（文案是「网络繁忙，请稍后重试」），重试和换号都没用。
+# 调用它的是网页控制台，所以取**完整 Chrome UA**：
+#   Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36
+#   (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36
+# 每个打上游的请求（含 STS、CLAW、订阅面、模型面）都显式带；UA 不参与签名。
+# → constants.UA
+
+# ── 本机桌面端（只读，有意只取一半）─────────────────────
+# 果办桌面端把模型网关地址与 Basic 凭据写在
+#   <root>/<账号ID>/models.json
+# `<root>` 候选：~/.office-claw/.jiuwenclaw/config/routing_state/users、
+# ~/.office-claw/config/routing_state/users、
+# ~/.jiuwenclaw/config/routing_state/users（可用 OFFICEACE_CLIENT_DIR 覆盖）。
+# 三种形状都认：
+#   · [{id, api_base, api_key:"key:secret"}]（最常见）
+#   · custom_headers.Authorization = "Basic base64(key:secret)"（优先于 api_key）
+#   · {providers:{…:{model_auth_info:{model_app_key, model_app_secret,
+#      model_api_url_base}}}}
+#
+# ⚠ **有意偏离**：dsh-connect-officeAce 还会解 `storage.sqlite` 的
+# `session.cookie`（Windows DPAPI 加密）去拿登录态。本仓库**不做**这件事：
+#   · 解 DPAPI 要调 Windows CryptUnprotectData，属于「读用户系统机密」的
+#     越界操作，且换机器就废；
+#   · 只取 `models.json` 的模型网关凭据已经能对话 / 拉目录，那是不变的；
+#   · 因此 desktop 导入的账号**能对话、不能签到 / 查额度**，前端与管理端
+#     文案都明说这一点（`can_subscribe=false`）。
+# → desktop.read_accounts（只读 models.json）+ adapter.import_from_desktop
+
+# ── 有意不跟 ────────────────────────────────────────────
+#   · 不实现「邀请 / 组队」类接口：magpie-officeace 有，但属于账号运营行为，
+#     与本仓库「管自己的号」边界无关。
+#   · 不做 trial 套餐自动开通（OfficeAce-Daily 有）：那会改账号的计费状态，
+#     属于用户自己的操作，适配层只读不写（唯一例外是登录时补发 model_info，
+#     因为不补就没法对话）。
+#   · 不 vendor 任何插件源码 / 不引 magpie 运行时。
+#   · `/v2` 路径不跟（magpie 用 `/v2`，本项目统一 `/v1`）。

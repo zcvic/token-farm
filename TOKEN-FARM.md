@@ -8,8 +8,9 @@
 **Accio（阿里国际站 AI 电商工作台）**、**Runable**、**白鹿（BAILU）**、
 **墨宝（MoBook）**、**Tabbit**、**讯飞星辰（AStudio）**、**秒悟（Meoo）**、
 **Coze（火山引擎 Coze Claw）**、**华为 DevEco Code（DevEco Studio 内置 AI）**、
-**魔搭 ModelScope（魔搭社区）**、**LobsterAI（网易有道龙虾）** 与
-**QuWork（qurvis）** 二十六类账号，统一对外提供 OpenAI 兼容接口。
+**魔搭 ModelScope（魔搭社区）**、**LobsterAI（网易有道龙虾）**、
+**QuWork（qurvis）** 与 **华为云果办 OfficeAce（OfficeClaw · AgentArts）**
+二十七类账号，统一对外提供 OpenAI 兼容接口。
 
 本项目派生自 [`workbuddy-manager`](https://github.com/ithtelab/workbuddy-manager)
 （MIT）。上游的全部能力都保留且行为不变 —— 账号池、扫码纳管、签到保活、密钥分发、
@@ -17,7 +18,7 @@ IP / 模型白名单、用量与日志。在此之上新增：
 
 | 新增 | 位置 | 说明 |
 |---|---|---|
-| 平台适配层 | `server/platforms/` | 以 `Platform` 契约为边界，WorkBuddy 仍委托给 `workbuddy2api`，Trae / Loomy / DuMate / MiniMax Code / Discovery / Kilo / Cline / 豆包 / 灵犀 / 小浣熊 / CodeArts / AutoClaw / Accio / Runable / 白鹿 / 墨宝 / Tabbit / AStudio / Meoo / Coze / DevEco / ModelScope / LobsterAI / QuWork 为原生实现（多数共用 `keystore.py` / `gateway.py` / `openai_gateway.py` 骨架），Qoder 用内置网关 |
+| 平台适配层 | `server/platforms/` | 以 `Platform` 契约为边界，WorkBuddy 仍委托给 `workbuddy2api`，Trae / Loomy / DuMate / MiniMax Code / Discovery / Kilo / Cline / 豆包 / 灵犀 / 小浣熊 / CodeArts / AutoClaw / Accio / Runable / 白鹿 / 墨宝 / Tabbit / AStudio / Meoo / Coze / DevEco / ModelScope / LobsterAI / QuWork / OfficeAce 为原生实现（多数共用 `keystore.py` / `gateway.py` / `openai_gateway.py` 骨架），Qoder 用内置网关 |
 | Trae 适配器 | `server/platforms/trae/` | 账号存储 / 令牌刷新 / 签到 / 额度 / 模型 / 对话（SSE → OpenAI chunk） |
 | Qoder 适配器 | `server/platforms/qoder/` | 账号 / 签到 / 额度 / 模型 / 对话；协议层内置在 `_vendor/`，无需额外部署 |
 | Loomy 适配器 | `server/platforms/loomy/` | 账号 / 微信扫码登录（含手机号补绑）/ 手机验证码登录 / 本机会话导入 / 签到 / 积分 / 模型 / 对话；账号服务与 OpenAI 兼容网关均为原生实现，无额外部署 |
@@ -42,7 +43,8 @@ IP / 模型白名单、用量与日志。在此之上新增：
 | DevEco 适配器 | `server/platforms/deveco/` | 账号（DevEco Code `accessToken` + `jwtToken`，可只给一种，只给 JWT 时导入阶段换一次 accessToken）/ 华为账号 OAuth 回环回调网页登录（固定端口 + 远程粘回调）/ JWT 换发 accessToken 与 401 自动续期重试 / 在线模型目录（`/codeGenie/modelConfig`，黑名单过滤）+ 内置快照 / OpenAI 兼容对话（流式 / 非流式双路径，请求体白名单、多模态降级、GLM-5.3 `</think>` 思维链拆分）/ 错误三形态归一；单区域前缀 `deveco/`，无签到、无积分 / 余额接口 |
 | ModelScope 适配器（魔搭） | `server/platforms/modelscope/` | 账号（`ms-…` 访问令牌，或整段网页 Cookie；`import_fields=('key','cookie')`，`apiKey` 与 `cookie` 分开存储；Cookie 导入 / 刷新 / 对话前自动列出已有令牌，没有就新建一把 `ms-…`；`GET /api/v1/users/tokens/list`、`POST /api/v1/users/tokens`）/ 国内站（`modelscopecn/`）与国际站（`modelscopeai/`）双区，凭据不通用、账号按区隔离（旧 `modelscope/` 与 `modelscopecom/` 兼容）/ OpenAI 兼容对话（流式 / 非流式，模型 ID 带命名空间且大小写敏感）/ 在线模型目录按区独立缓存（过滤图片生成与失效模型）+ 实测快照元数据 / 按次注入 `usage.credit`（未知单价不猜）/ 魔粒余额（Bearer 失败回退 Cookie）与今日用量 / 签到调用登录接口触发并以账单 `EARN` 流水核对到账（未查到不报成功）/ 401 区分未绑阿里云与令牌失效、403 风控不冻号、404 不换号重试、429 按 `Retry-After` 冷却 |
 | QuWork 适配器（qurvis） | `server/platforms/quwork/` | 账号（模型凭据 `llmToken` `sk-…` + 平台 token，可只给一种，`import_fields=('key','token')`）/ 两个 base 分离（模型面 `llm.quwork.cn/v1`，平台面 `llm.rrzu.com`）/ 平台 token 按「剩余 ≤ 总有效期 50%」自动续期，只换平台 token / 手机号 + 短信验证码登录（登录即注册）/ 本机桌面端 sqlite 与 DSH `.credentials.yaml` 只读导入 / 模型目录按 id 合并内置快照 + 12 条兜底 / OpenAI 兼容对话（上游只走流式，非流式本地聚合，工具调用按 `index` 拼接）/ 积分读 `points_entitlement.total_points` / 签到 claim 后回读 status 确认到账；单区域前缀 `quwork/` |
-| 网关分流 | `server/routers/gateway.py` | 模型名带 `traecn/` / `traecom/` / `qodercn/` / `qodercom/` / `loomy/` / `dumate/` / `minimaxcn/` / `minimaxcom/` / `discovery/` / `kilo/` / `cline/` / `doubao/` / `lingxi/` / `raccoon/` / `codearts/` / `autoclawcn/` / `autoclawcom/` / `acciocn/` / `acciocom/` / `runable/` / `bailu/` / `mobook/` / `tabbit/` / `astudio/` / `meoo/` / `coze/` / `deveco/` / `modelscopecn/` / `modelscopeai/` / `quwork/` 前缀走对应平台（旧式 `trae/` / `qoder/` / `minimax/` / `autoclaw/` / `accio/` / `modelscope/` / `modelscopecom/` 继续兼容），其余保持原样走 WorkBuddy |
+| OfficeAce 适配器（华为云果办） | `server/platforms/officeace/` | 账号（模型网关 Basic 凭据 `modelAppKey` / `modelAppSecret`，**不过期**，可单独给；订阅面 STS 三元组 + `refreshToken` + `dpopJwk` 管额度 / 签到，`import_fields=('key','token')`）/ 三个域分离（CLAW 域登录权限、STS 域换凭据、推理域管模型与订阅面）/ 订阅面 `V11-HMAC-SHA256` 签名（密钥派生 + `X-Security-Token` + `x-subscription-type: v2`）/ 原生 OpenAI 兼容对话（`Basic` 鉴权，SSE 直通，只补 `stream_options.include_usage`）/ 华为云 OAuth2 PKCE + DPoP 登录（云端 state 轮询，无本机回调）/ `refresh_token` 一次性轮换、与 DPoP 私钥绑定、先落盘再使用 / 模型目录用 `/v1/model-token-rates` 白名单过滤（37 条里 7 条真能调）+ 内置 7 条兜底 / 额度三桶（套餐 + 活动，`.trial` 无到期）/ 签到幂等（2xx + 空 `bonus_skus` = 今日已领）/ 本机 `models.json` 只读导入（只取模型网关凭据，不能签到）；单区域前缀 `officeace/` |
+| 网关分流 | `server/routers/gateway.py` | 模型名带 `traecn/` / `traecom/` / `qodercn/` / `qodercom/` / `loomy/` / `dumate/` / `minimaxcn/` / `minimaxcom/` / `discovery/` / `kilo/` / `cline/` / `doubao/` / `lingxi/` / `raccoon/` / `codearts/` / `autoclawcn/` / `autoclawcom/` / `acciocn/` / `acciocom/` / `runable/` / `bailu/` / `mobook/` / `tabbit/` / `astudio/` / `meoo/` / `coze/` / `deveco/` / `modelscopecn/` / `modelscopeai/` / `quwork/` / `officeace/` 前缀走对应平台（旧式 `trae/` / `qoder/` / `minimax/` / `autoclaw/` / `accio/` / `modelscope/` / `modelscopecom/` 继续兼容），其余保持原样走 WorkBuddy |
 | 多平台接口 | `server/routers/platforms.py` | `/api/platforms/*`：账号、导入、刷新、签到、额度、模型 |
 | 多平台页面 | `web/app/(main)/accounts/page.tsx`、`models/page.tsx` | 顶部平台下拉切换；账号 / 模型页随平台更换数据源，分版本的平台（Trae / Qoder / MiniMax Code）再按国内版 / 国际版过滤，统计与日志按平台过滤 |
 | 设计文档 | [`docs/multi-platform.md`](docs/multi-platform.md) | 契约、路由、凭据安全、已知限制 |
