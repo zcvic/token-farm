@@ -38,11 +38,16 @@ poolAvailable)`（`internal/pool/state.go:498`）一次给出两个数，路由�
 （`realm.go:29`），按 model 参数（可带 `cn:` / `global:` 前缀）过滤即可。
 
 注意：hidden / allowed 归零这一层依赖 G-P1-16 与 M-P2-3——**G-P1-16 已落地**，
-所以现在可以直接用 `modelHidden` 判；M-P2-3（`models.allowed`）仍未做。别名解析
+**M-P2-3 的 Python 侧（`models.allowed`）也已落地**；Go 侧仍未读 `models.allowed`
+（镜像会写进 `config.json`，等 Go 侧补读）。别名解析
 同理，依赖 G-P1-13（Go 侧 aliases 已判定不做，见「明确不做」；Python
 `modelmap.py` 已覆盖直连以外的路径）。
 
 **成本与风险**：低。只读接口，不改选号。
+
+**状态**：已落地（Python 侧）。口径见 `server/services/capacity.py`，路由在
+`server/routers/gateway.py` 的 `GET /v1/capacity`；组合模型按启用成员聚合，
+WorkBuddy 成员查对应上游的 `/status`。Go 侧仍未加。
 
 ---
 
@@ -346,6 +351,11 @@ credits 占比、`creditsExpiring` 占比、闲置时长，全部是**当前状�
 **成本与风险**：低。唯一要守住的是「纯追加」——任何覆盖都会破坏现有客户端。
 参考仓的验收口径是「原有输出逐字节不变」，本地也应照此写测试。
 
+**状态**：已落地（Python 侧）。`_listing_compat_models` 现在补 `modalities.output`、
+`limit`、`tool_call`、`reasoning`、`reasoning_options`，出图 / 出视频模型省略
+`limit`；只合并平台模型与上游目录各一次，不重复派生。Go 侧 `addListingCompat`
+仍未补这些键。
+
 > 与 **G-P1-17** 的关系容易混淆：「关闭思考」这一个语义在参考仓要写进**三套**词表，
 > 三种写法——models.dev 的 `reasoning_options` 里是 `{"type":"toggle"}`；
 > magpie 私有方言 `supported_reasoning_levels` 里是 `{"effort":"none"}`
@@ -533,6 +543,16 @@ toggle 的存储形态值得先定下来：`stateAccount` 加 `model_off`
 **成本与风险**：低。纯追加，不改路由；唯一风险是 `can_disable_thinking` 的上游字段名
 要确认——写错就永远是 false，功能静默失效。
 
+**状态**：已落地（Python 侧，第 2、4 条；第 3 条按要求等 M-B-15 策略层）。
+`server/routers/gateway.py` 的 `_can_disable_thinking` / `_listing_compat_models`：
+显式 `can_disable_thinking` / `thinking.can_disable` 优先，否则从 `thinking_mode`、
+档位表 off 族与 `reasoning_options` toggle 等目录信号派生；只在为真时输出
+`true`。`reasoning_supported_efforts` 仅在已存在且非空时追加 `off`（大小写不敏感、
+off 全家族去重）；`supported_reasoning_levels` 独立构造（关闭态插
+`{"effort":"none"}`）；`reasoning_default_effort` 保持透传不动。平台侧补透出
+MiniMax 的 `thinking_mode` 与通用网关适配器的 `thinking` 字段。测试在
+`server/tests/test_models_listing_compat.py` 的 `ThinkingDeclarationTest`。
+
 ---
 
 ### G-P2-1　`admin.audit_enabled` + `/admin` 操作审计
@@ -625,8 +645,12 @@ allowed 过滤后的结果）。
 （`G-P1-11`）→ `budget`（`G-P1-4`，依赖 credit 累加，放最后以免「闸做了但看不见它
 在拦什么」）。
 
-`/v1/capacity`（`G-P1-1`）、models.dev shape（`G-P1-9`）、`can_disable_thinking` +
-`off` 档位（`G-P1-17`）、`dump_dir`（`G-P1-14`）都是纯追加，随时可做，不占灰度窗口。
+**已落地**（纯追加，随时可做）：`/v1/capacity`（`G-P1-1`）、models.dev shape
+（`G-P1-9`）、会话亲和的 `X-Conversation-ID` 键、组合选路现场
+（`request_logs.combo_route`）、`can_disable_thinking` + `off` 档位（`G-P1-17`，
+第 3 条待 M-B-15）、组合容量感知选路（默认关闭开关）。
+
+**纯追加、随时可做**：`dump_dir`（`G-P1-14`）。
 
 ### P2 剩余
 

@@ -93,6 +93,25 @@ for chunk in resp:
 
 > 流式请求会自动注入 `stream_options.include_usage=true`，以便精确统计 Token 消耗。
 
+发请求前想先确认「这个模型现在有没有号能服务」，可以查：
+
+```bash
+curl "https://wb.example.com/v1/capacity?model=glm-5.2" \
+  -H "Authorization: Bearer wbk_xxxxxxxx"
+```
+
+返回 `model_available_accounts`（在账号可用的基础上再排掉该模型自己的限流）与
+`available_accounts`（账号级可用数）。组合名也能查，结果是启用成员之和；密钥
+的版本、模型白名单与全局隐藏 / 允许名单照常生效。查询本身不算一次调用。
+
+模型可见性策略（设置 → 模型管理）有两份**全局**名单，直接读写
+`/api/settings/model-policy`：`hidden` 藏掉模型，`allowed` 只开放其中的模型
+（空列表 = 不限制）。两者都同时作用于 `/v1/models` 与点名调用（命中返回 404），
+叠加优先级：`allowed`（实例级上限）→ `hidden`（同时命中以隐藏为准）→ 每把密钥
+的 `models`（再取交集，沿用密钥白名单的 400 错误）；写法同裸名 / `cn:` /
+`global:` 前缀。保存会同时镜像进上游 `config.json` 的 `models.hidden` /
+`models.allowed`（仅更新出现过的键；直连上游端口是否生效取决于上游是否读取）。
+
 <details>
 <summary><b>OpenAI Responses API（Codex / DeepSeek Harness 等）</b></summary>
 

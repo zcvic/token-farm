@@ -136,9 +136,13 @@ git am -3 -p1 --directory=upstream /tmp/sync/0001-*.patch
 - **要排期**（新功能 / 面板可见口径）：`M-P1-3` + `M-P2-17` 续写救援链、`D-8` 模型规则、
   `D-11` 积分语义、`M-B-1` DSML、`M-B-14` picker、`M-B-15` 思考档位策略、`M-B-17` busy、
   `M-B-21` 黄金头集。
-- **纯追加、随时可做**：`G-P1-1` `/v1/capacity`、`G-P1-2` `/metrics`、`G-P1-9` models.dev
-  形状、`G-P1-10` `/admin/tasks/{name}/run`、`G-P1-11` 模型锁视图、`G-P1-14` `dump_dir`、
-  `G-P1-17` `can_disable_thinking`、`G-P1-4` `budget`、`G-P2-1` admin 审计、
+- **已落地**：`G-P1-1` `/v1/capacity`、`G-P1-9` models.dev 形状、会话亲和的
+  `X-Conversation-ID` 键、组合选路现场（`request_logs.combo_route`）、
+  `G-P1-17` `can_disable_thinking` + `off` 档位（Python 侧）、`M-P2-3` 全局
+  `models.allowed` 白名单（Python 侧）、组合容量感知选路（默认关闭开关）。
+- **纯追加、随时可做**：`G-P1-2` `/metrics`、`G-P1-10` `/admin/tasks/{name}/run`、
+  `G-P1-11` 模型锁视图、`G-P1-14` `dump_dir`、
+  `G-P1-4` `budget`、`G-P2-1` admin 审计、
   `G-P2-4` `cmd/login` 版本对齐、`G-P2-8` / `M-P2-4` 目录指纹与池健康告警。
 - **已判定不做**：见两份清单各自的「不做」表（媒体 / MCP / TLS 指纹 / 10105 /
   proxypool / pprof / 内嵌持久作业等）。

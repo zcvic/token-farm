@@ -402,6 +402,14 @@ WorkBuddy 桌面端新版本把 auth 文件里的 `accessToken` / `refreshToken`
 **成本/风险**：低到中；主要是语义与优先级要写清（allowed 与 hidden、
 per-key models 三者如何叠加）。
 
+**状态**：已落地（Python 侧）。`server/services/modelpolicy.py` 在原有 `hidden`
+之外新增独立 `allowed`（空 = 不限制），匹配复用同一套 realm 前缀规则；优先级：
+`allowed`（实例级上限）→ `hidden`（同时命中以隐藏为准）→ per-key `models`
+（再取交集，沿用密钥白名单的既有错误码）。`/v1/models`、chat / responses /
+anthropic 点名调用与 `/v1/capacity` 全部接入；DB 设置 `model_policy` 同时镜像到
+上游 `config.json` 的 `models.hidden` / `models.allowed`（仅更新出现过的键）。
+设置页模型管理里可编辑白名单；Go 侧尚未读取 `models.allowed`。
+
 ---
 
 ### M-P2-4　池健康告警
