@@ -8,8 +8,8 @@
 同一项只在一处展开，另一处只加索引。
 
 - 状态、锚点、参考仓 HEAD 在 `docs/reference/refs.json` 的 `sources.misakano`；
-- 已同步的 `G-P0-1`～`G-P0-4`、`G-P1-12`、`G-P1-15`、`G-P1-16` 与三处**有意偏离**在
-  `docs/reference/workbuddy-panel-ref.txt`；
+- 已同步的 `G-P0-1`～`G-P0-4`、`G-P1-12`、`G-P1-15`、`G-P1-16`、`G-P2-8` 与三处
+  **有意偏离**在 `docs/reference/workbuddy-panel-ref.txt`；
 - 逐批评估记录不再另存，`git log -p docs/upstream-sync-baseline-gaps.md` 就是流水。
 
 编号：本页条目带 `G-`；`upstream-sync-misakano.md` 那份带 `M-`。两边都有 `P2-8`
@@ -585,45 +585,6 @@ GL `workbuddy-ai`）、`decorate_auth_url()` 只补缺不覆盖。
 
 ---
 
-### G-P2-8　上游模型目录指纹监控（`WatchCatalog`）
-
-**能力**：周期对「客户端实际看到的 `/v1/models`」取指纹（条目按 id 排序后
-sha256，与顺序无关，任一字段变化即变），变了就经现有告警通道推送；未配通道时只写
-日志。首轮只建基线不通知（否则每次重启都报一次「变化」）。配置
-`watchdog.enabled` / `interval_seconds`，**默认关**。
-
-为什么要它：上游改目录 / 改能力字段（换模型名、加档位表、改 `can_disable_thinking`、
-下架某模型）时，客户端只会表现为「报错」或「选项没了」，看不出是上游改的。盯住
-这份指纹，变化能第一时间落到告警，而不是等用户来报。
-
-关键设计是**不新起抓取**：指纹取自网关自己维护、已被各类轮询刷新的那份
-`modelList()`，零新增上游调用，而且盯的正是客户端真正拿到的东西（含 hidden /
-allowed 过滤后的结果）。
-
-**来源**：`49f9db49`（第 4 件事，移植 ithtelab/workbuddy-manager #295 的最小形态）；
-参考文件 `internal/server/watchdog.go`（`WatchCatalog` / `catalogFingerprint` /
-`catalogDiff`），调用点 `cmd/server/main.go:600`。
-
-**本地现状**：
-
-- Go 侧**没有**：全仓搜 `WatchCatalog` / `catalogFingerprint` 0 命中；
-- Python `server/services/watchdog.py` 有完整的监控骨架——目标列表、HTML/JS
-  归一化、sha256 指纹、快照落盘（`_save_snapshot` / `load_snapshot`）、变化判定
-  （`_should_notify`）、Webhook / 邮件 / QQ 通道——但它的 `targets` 是**外部页面
-  URL**，监控的是页面改版与补偿领取，**不监控模型目录**（搜 `/v1/models` 0 命中）。
-
-**建议**：**不移植 Go 侧实现**，在 Python watchdog 里加一个「内置目标」类型即可——
-直接读本机网关的 `/v1/models`（或复用它已有的快照表），走同一套指纹与告警通道。
-这样告警只有一条链路、不需要第二份 webhook 配置，也不用把模型目录再抄一份到 Go。
-
-实现时照抄参考仓的三条细节：排序后哈希（否则上游调换顺序就误报）、首轮只建基线、
-变化消息只列前若干个新增/下线模型（`catalogDiff` 的做法，避免一条消息刷屏）。
-
-**成本/风险**：低。默认关；唯一要小心的是别和现有页面改版告警互相刷屏——建议
-共用「同一目标静默 N 分钟」的抑制逻辑。
-
----
-
 ---
 
 ## 建议实施顺序
@@ -654,8 +615,7 @@ allowed 过滤后的结果）。
 
 ### P2 剩余
 
-`admin` 审计（`G-P2-1`）、登录链路版本（`G-P2-4`）、目录指纹监控（`G-P2-8`）
-成本低但优先级低，按需。
+`admin` 审计（`G-P2-1`）、登录链路版本（`G-P2-4`）成本低但优先级低，按需。
 
 ## 明确不做
 

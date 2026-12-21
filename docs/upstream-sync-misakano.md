@@ -11,72 +11,17 @@
 - 逐批评估与提交索引（附录 A–K）不再另存，`git log -p docs/upstream-sync-misakano.md`
   就是流水。
 
-已同步、不再展开：`M-P0-2`、`M-P0-3`、`M-P1-2`、`M-P1-6`、`M-P1-8`～`M-P1-15`、
-`M-P2-13`～`M-P2-16`、`A-1`～`A-8`、`B-2`～`B-4`、`B-8`～`B-11`、`B-16`、`B-19`、
-`D-9`、`D-12`、`E-1`～`E-3`、`F-1`、`F-2`。其中 `M-P2-16`（资料接口空昵称判失败）
-随 `M-B-11` 一起落：`fetch_account_profile` 兼容信封与顶层平铺，昵称 trim 后为空
-按失败抛异常。
+已同步、不再展开：`M-P0-1`、`M-P0-2`、`M-P0-3`、`M-P1-1`、`M-P1-2`、`M-P1-5`～`M-P1-15`、
+`M-P2-4`、`M-P2-13`～`M-P2-16`、`A-1`～`A-8`、`B-2`～`B-4`、`B-8`～`B-11`、`B-16`、
+`B-19`、`D-9`、`D-12`、`E-1`～`E-3`、`F-1`、`F-2`。其中 `M-P2-16`（资料接口空昵称
+判失败）随 `M-B-11` 一起落：`fetch_account_profile` 兼容信封与顶层平铺，昵称 trim 后
+为空按失败抛异常。
 
 编号：本页条目带 `M-`（协议层用 `B-`，后期的排期项用 `D-`）；
 [upstream-sync-baseline-gaps.md](upstream-sync-baseline-gaps.md) 那份带 `G-`。
 两边都有 `P0-1`、`P2-8` 这样的裸编号，同名条目不是同一件事。
 
 ## 待同步：账号、调度与账号健康（M-）
-
-### M-P0-1　11140 风控连坐保护（命中即停手 + 全池暂停）
-
-**能力**
-
-上游把「账号存在异常行为，已被限制使用」（403 / code 11140）判在**设备与出口**
-上，不是判在单个账号上。当前本地网关命中 11140 后只 `Pool.Disable` 这一个号，
-然后 `fail()` + `rotateBackoff()` 继续换下一个号处理**同一个请求**；一个请求
-最多轮转 `MaxRotate`（默认 3）个号，反复请求就能把整池号依次送进风控。
-
-参考仓补了两道闸：
-
-1. **命中即停手**：11140 不再换号，直接把拒绝返回客户端；
-2. **全池暂停**：同一 15 分钟窗口内有 ≥2 个**不同账号**被限制，判定为连坐扫荡，
-   暂停派发 `restriction_hold_seconds`（默认 1800s）；期间请求快速失败
-   `503` + `Retry-After`，不再拿账号去试。
-
-**来源**
-
-- `b494426a` `feat(server): 吸收 hub 的两处加固——入站请求体上限、11140 风控连坐保护`
-- 参考文件：`internal/server/restrict.go`、`internal/upstream/restrict.go`、
-  `internal/server/handler.go`、`internal/upstream/client.go`、
-  `cmd/server/config.go`（`upstream.restriction_hold_seconds`）
-
-**本地现状**
-
-- 已有识别：`upstream/internal/upstream/client.go` 的 `IsUpstreamRestriction`
-  与 `upstream/internal/server/restriction_cooldown_test.go`；
-- `handler.go:1392` 命中后 `Pool.Disable(uid, …)` 再 `return` 出该分支，但外层
-  轮转循环继续（`handler.go:1072` 之后仍走 `rotateBackoff`）；
-- 没有 `restrict.go`、没有全池暂停、没有 `account_restricted_hold` 错误码。
-
-> 同一个提交 `b494426a` 里的**另一半**（入站请求体上限）已在第一批同步中完成
-> （G-P0-2）。本项是剩下的一半，仍需独立做——两者没有代码依赖，只是同源提交。
-
-**建议动作（只改 Go 上游）**
-
-1. 新增 `upstream/internal/server/restrict.go`：`restrictionGate` 状态机，
-   `note(uid, hold)` / `remaining()` / `reset()`，窗口 15 分钟、阈值 2 个不同账号；
-2. `applyErrorPolicy` 在 `IsUpstreamRestriction` 分支返回「停止轮转」信号，
-   主循环据此 `break`，并把客户端响应固定为风控语义；
-3. 请求入口（chat 主链路，其它端点不必挂）先查 `remaining()`，命中则回
-   `503`、`Retry-After: <秒>`、错误码 `account_restricted_hold`；
-4. 配置加 `upstream.restriction_hold_seconds`，默认 1800；`0` 表示只保留
-   「命中即停手」，关闭全池暂停；
-5. 把 `restriction_test.go` / `restrict_test.go` 的用例按本地风格重写。
-
-**成本与风险**
-
-- 成本：中低。状态在进程内、重启清零，无需 DB；
-- 风险：阈值与窗口不能太激进。单号偶发 11140 仍应归账号自己的禁用，只有
-  「窗口内多个不同账号」才暂停全池，否则一次误判会误伤整池；
-- 作用域只挂 chat：11140 只从 chat 返回，其他端点流量与风险都小得多。
-
----
 
 ### M-P0-4　新版桌面端 `$wbEncrypted` auth 文件（解密 + 回写保持加密）
 
@@ -141,52 +86,6 @@ WorkBuddy 桌面端新版本把 auth 文件里的 `accessToken` / `refreshToken`
   客户端还会写 `<name>.<ts>.<pid>.<uuid>.info` 轮转备份），参考仓改为**按 mtime
   升序载入**，最新凭证最后进池。本地 `LoadAuthFiles` 是 `sort.Strings(files)`
   （字典序），陈旧备份可能排在后面胜出。这一条可以单独先做，成本极低。
-
----
-
-### M-P1-1　覆盖已有凭据前先验证新凭据「还活着」
-
-**能力**
-
-导入账号时，如果池里已有同 uid 的账号，参考仓在 `SaveAtomic` 之前先用
-`VerifySessionByRefresh` 做三态判定：
-
-- `alive`（refresh 成功）→ 允许覆盖，落盘的是刚轮换出来的新 refresh token；
-- `dead`（上游明确拒绝）→ 保留原凭据，拒绝覆盖；
-- `inconclusive`（网络 5xx / 429 / 没判词）→ 同样保留原凭据。
-
-起因是把一份旧导出重新导入时，文件里的 refresh token 早已被轮换；直接覆盖会把
-本来能用的账号变成要重新登录，而 `.bak` 不会自动回退。
-
-**来源**
-
-- `e36ad073` `fix(panel): 覆盖已有凭据前先求证新凭据还活着`
-- 参考文件：`internal/panel/import.go`、`internal/panel/import_verify_test.go`
-
-**本地现状**
-
-- 导入入口在 `server/routers/accounts.py`（`allow_overwrite=overwrite`，
-  约 195–240 行），直接调 `tencent.write_auth_file(...)`；
-- 覆盖路径没有「先验证新凭据」这一步；
-- 已有可复用的 `tencent.refresh_token(auth)`（`server/services/tencent.py:535`），
-  能返回新的 access / refresh / 过期时间，也可作为存活判定。
-
-**建议动作（Python 面板侧）**
-
-1. 在 `write_auth_file` 之前判断：目标 uid 是否已存在且本次是覆盖；
-2. 是则对**待写入的新凭据**调用一次 `refresh_token`：
-   - 成功：把返回的新 token 合并进待写入数据，再落盘；
-   - 明确失败（12153 / 401 / 上游拒绝）：标记 rejected，保留原文件；
-   - 网络错误 / 5xx / 429：保守保留原文件，并在返回结果里说明「未判定」；
-3. 新账号（池里没有同 uid）不走额外请求，避免导入大批新号时放大上游调用；
-4. 补单测：三态各一条，覆盖「覆盖成功」「明确失效拒绝」「无法判定保留」。
-
-**成本与风险**
-
-- 成本：低。复用现有 refresh 函数，改动集中在一个导入分支；
-- 风险：refresh 会轮换 refresh token，必须保证「验证成功后写入的是新值」，
-  否则会把账号的 RT 弄成已作废的旧值；
-- 不要在导入大量新号时逐条验证（只对覆盖路径验证）。
 
 ---
 
@@ -271,118 +170,6 @@ WorkBuddy 桌面端新版本把 auth 文件里的 `accessToken` / `refreshToken`
 
 ---
 
-### M-P1-5　只发 `user_id` 的客户端也按内容派生键粘账号
-
-**能力**
-
-上游前缀缓存按账号隔离（`prompt_cache_key` 掺 uid），换号就是全量 miss。只发
-`metadata.user_id` 的客户端被 `ExtractKey` 的 anti-monopoly 闸判成「无会话键」，
-`StickyFallbackKey` 又会因为「带 user_id」主动返回空串，于是每轮都回落加权轮换。
-
-参考仓实测（同一份 3.6k body 连发两次）：
-
-| 客户端带什么 | 是否同号 | 第二轮缓存命中 |
-|---|---|---|
-| `conversation_id` | 是 | 3456/3634（95.1%） |
-| 只有 `user_id` | **否**（两个不同号） | 0/3634 |
-| 什么都不带 | 是 | 3456/3634（95.1%） |
-
-改法：绑定键改成「`sessKey`，为空时用 `DeriveCacheKey`」——后者是
-**system + 首条 user 的内容哈希**，天然是对话级而非用户级：同一用户的并行对话
-首条 user 不同则键不同，照旧分散，anti-monopoly 想避免的「一个 user 全钉同一号」
-不会发生。
-
-**来源**
-
-- `d165e6e1` `fix(session): 只发 user_id 的客户端也按内容派生键粘账号，前缀缓存不再全量 miss`
-- 参考文件：`internal/server/handler.go`、`internal/server/sticky_derived_bind_test.go`
-
-**本地现状**
-
-- `upstream/internal/session/session.go:433` 的 `StickyFallbackKey` 在 body 带
-  `user_id` 时**恒返回空串**（有意为之，注释在 `:425-429`）；
-- 没有 `DeriveCacheKey`，全仓 0 命中；
-- `upstream/internal/server/handler.go:683-685` 用的正是 `StickyFallbackKey`，
-  所以「只发 user_id」的客户端确实每轮换号。
-
-**建议动作（只改 Go 上游）**
-
-1. 新增 `session.DeriveCacheKey(body)`：`system` 文本 + 首条 `user` 文本的
-   sha256 前 16 字节，与 `StickyFallbackKey` 共用 `firstUserText` / 内容签名；
-2. `handler.go` 的 `stickyKey` 取值链改为 `sessKey` → `DeriveCacheKey`，
-   **去掉 `StickyFallbackKey` 的 `hasUserID` 抑制**（抑制的初衷是防 user 维度
-   过粗，而内容哈希是对话级，不触发该问题）；
-3. `StickyFallbackKey` 本身保留：它与 `DeriveCacheKey` 的差别只在是否看 `system`，
-   两者可合并成一个函数 + 参数，但合并会改既有键的前缀，**存量绑定会全量失效
-   一次**——宁可先并存；
-4. 测试：`user_id`-only 请求两轮同号、并行对话不同号、无 `messages` 不伪造键。
-
-**成本与风险**
-
-- 成本：低。一个哈希函数 + 一行取值链；
-- 风险：**这是一次流量分布变更**。改完第一批请求会重新洗一遍绑定，前缀缓存
-  短期 miss 上升，之后才降。参考仓实测的代价是「每条 8k 前缀从 0.02 credit
-  变 0.34」（约 17×）——那是**未命中时**的单价，命中后回到 0.02。要灰度的话
-  先只对「body 里既无 conversation_id 也无 prompt_cache_key」的请求生效。
-
----
-
-### M-P1-7　等上游首帧期间补 SSE 注释帧
-
-**能力**
-
-`StreamHint` 是「首帧否决」设计：上游第一个有效帧到达前一个字节都不写，好处是
-首帧就是错误时可以静默换号，代价是客户端从建连起**零字节干等**，等满整个 TTFB。
-
-大上下文把这个空窗拉到秒级：参考仓线上 160–320k 档 TTFB 中位 2.6s / P90 4.8s，
-320k+ 档 P90 6.1s；而「零内容 + 客户端断开」的中断全部落在 3.46~4.09s 这个带上。
-
-修法：在 chat 流式路径的轮转循环之前包一层 `ResponseWriter`，等首帧期间按
-`server.head_keepalive`（缺省 1500ms）写 SSE **注释帧**（`": "` 开头的 no-op 行）。
-首帧一到心跳立刻停手，正常流一条注释都不多写。
-
-三条不变量（都是踩过的坑）：
-
-1. 注释帧与真实写**共用一把锁**，绝不插进写了一半的事件帧中间；
-2. 注释帧会提交响应头，所以 4 个 `writeOpenAIError*` 要增加「已提交」分支——
-   全号失败时降级成 `200` + error 帧 + `[DONE]`，不再往已提交的 SSE 流里塞 JSON；
-3. 注释帧自己补齐 `Content-Type` / `Cache-Control` / `X-Accel-Buffering`，
-   否则内容类型为空、反代会缓冲。
-
-**来源**
-
-- `8df99ac3` `fix(server): 等上游首帧期间补 SSE 注释帧，客户端不再干等 3~6 秒`
-- 参考文件：`internal/server/headkeepalive.go`、`handler.go`、`cmd/server/config.go`
-
-**本地现状**
-
-- 本地 `handler.go` 的流式路径**没有**任何「已提交响应头」的判定
-  （全仓 `WriteHeader` 只在 `writeJSON` 与 `sse.go:498` 出现），也没有注释帧；
-- `upstream/internal/upstream/sse.go:498` 只在 `StreamHint` 内部设头，说明响应头
-  是等首帧才开始写的——与本项要改的位置一致；
-- 没有 `headkeepalive.go`，也没有 `server.head_keepalive` 配置。
-
-**建议动作（只改 Go 上游）**
-
-1. 新增 `internal/server/headkeepalive.go`：包装 `ResponseWriter`，按间隔写
-   `": \n\n"`，`WriteHeader` / 首次真实 `Write` 后关闭；
-2. 锁要与 `StreamHint` 的写路径共用（`sse.go` 现在没有锁，需要一并加，
-   否则注释帧可能插进帧中间）；
-3. 配置 `server.head_keepalive`，缺省 1500ms，`0` 关闭；
-4. 补「响应头已提交」分支：错误响应在头已发出时降级成 SSE error 帧 + `[DONE]`；
-5. 测试：快首帧零注释、慢首帧按间隔出注释、注释不插进帧中间、头已提交后错误
-   走 SSE 分支。
-
-**成本与风险**
-
-- 成本：中低。主要是并发正确性，参考仓实测热路径开销可忽略（14k 帧/请求约
-  多 0.4ms）；
-- 风险：写坏锁会产出交错帧，比干等更糟。**必须**有「注释不插进半帧」的测试；
-- 与本地的 4 个 `writeOpenAIError*` 有耦合：不做第 4 步就会在头已提交后写出
-  非法 JSON 混流。
-
----
-
 ### M-P2-3　全局模型白名单 `models.allowed`
 
 **来源**：`internal/server/allowed_models_test.go` 等（基线之前）。参考仓的白名单
@@ -409,25 +196,6 @@ per-key models 三者如何叠加）。
 anthropic 点名调用与 `/v1/capacity` 全部接入；DB 设置 `model_policy` 同时镜像到
 上游 `config.json` 的 `models.hidden` / `models.allowed`（仅更新出现过的键）。
 设置页模型管理里可编辑白名单；Go 侧尚未读取 `models.allowed`。
-
----
-
-### M-P2-4　池健康告警
-
-**来源**：参考仓面板的池状态 / 告警能力（基线之前）。
-
-**本地现状**：`server/services/watchdog.py` 主要监控页面改版与补偿领取，
-并通过 Webhook / 邮件 / QQ 发告警；**没有把「健康账号数跌破阈值 / 全池不可服务」
-作为独立告警项**。
-
-**建议**：在现有 watchdog 里加一条池健康检查（例如 `healthy == 0` 或低于阈值
-持续 N 分钟），复用现成 Webhook 通道。成本低，但要注意别和页面改版告警互相刷屏。
-
-> 同一处还要加「上游模型目录指纹监控」（参考仓 `WatchCatalog`），见
-> `upstream-sync-baseline-gaps.md` 的 **G-P2-8**；两者都建议共用同一套告警抑制
-> 逻辑，且都**写进 Python watchdog**，不在 Go 里加 goroutine。
-
-**成本/风险**：低。
 
 ---
 
@@ -614,10 +382,10 @@ Python 侧慢读日志（按需），以及在途名额释放的回归测试（�
 - `dfef02e57a`（TTFB EWMA 选号）：改选号权重的灰度项，账号样本少时 EWMA 抖动会
   放大冷号效应，参考仓自己也没有对比数据。
 
-另外一项**暂缓**：`b957e32b`（6020/6021 带 `retry_after` 时网关内先等一轮）。半边
-依赖参考仓的 `headkeepalive.go`，本地没有；剩下的「等一轮 + `features.busy_retry` /
-`busy_wait_seconds`」要么与 `M-P1-7` 一起评估，要么先确认把本地 `RetryAfter>0`
-直接 `break` 的行为改掉后客户端超时预算够不够，不单独引入半边语义的开关。
+另外一项**暂缓**：`b957e32b`（6020/6021 带 `retry_after` 时网关内先等一轮）。
+`headkeepalive.go` 已随 `M-P1-7` 落进 `upstream/internal/upstream/`；剩下「等一轮 +
+`features.busy_retry` / `busy_wait_seconds`」仍要单独评估——先确认把本地 `RetryAfter>0`
+直接 `break` 的行为改掉后客户端超时预算够不够，不引入半边语义的开关。
 
 ## 一并采纳的参考仓后续修正
 
@@ -626,13 +394,7 @@ Python 侧慢读日志（按需），以及在途名额释放的回归测试（�
 
 | 目标项 | 提交 | 一并采纳的内容 |
 |---|---|---|
-| **M-P0-1**（11140 连坐保护） | `d3edea90`、`de24d38f`、`7dcae8ed` | 判据按 `code==11140`（不看文案）、命中即停手（**首帧同样否决**）、按 realm 分别统计；阈值随池子规模缩放；暂停时长指数退避；平静期后 streak 真的清零 |
 | **M-P0-4**（`$wbEncrypted` auth） | `8622073e` | 回写保持加密、保留桌面端字段与 JSON 类型（数字不要变字符串） |
-| **M-P1-1**（覆盖前先验活） | `6be18704` | 验活改有界并发 + 总时限；轮换后落盘失败不能丢刚拿到的新凭据。本地 `upload_accounts` 目前直接覆盖、不验活 |
-| **M-P1-5**（派生粘性键） | `d700ec56` | 把 caller id（`metadata.user_id` 优先，其次顶层 `user_id`）**掺进**派生哈希，而不是拿它当键：不同下游用户不再撞同一账号，同一用户同一段对话仍稳定。本地 `StickyFallbackKey` 今天对带 `user_id` 的 body 直接返回空串，移植时按「盐」改并重写那段 anti-monopoly 契约注释 |
-
-另外两条**不属于**上表、但同源：`d3edea90` 里「11134 文案不再说队列满」只改文案，
-可随 M-P0-1 顺手；`de24d38f` 的指数退避要配 `7dcae8ed` 的清零，否则退避永远涨。
 
 ## 已判定不做 / 暂不移植
 
