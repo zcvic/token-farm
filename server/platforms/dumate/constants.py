@@ -96,10 +96,12 @@ CHAT_PATH = '/chat/completions'
 # 更新（新模型先上线到这里），也不依赖本机装没装客户端。
 MODELS_PATH = '/models'
 
-# 网页端来源标记（桌面客户端 `console-client.js` 发 `desktop`；本仓网关与
-# 网页接口沿用实测可用的 `web`）。缺 `X-Dumate-Client-Type` 会被当成非浏览器
-# 来源，部分账号直接被拒。
-CLIENT_TYPE = 'web'
+# 客户端来源标记：统一按官方桌面客户端发 `desktop`（`console-client.js` 固定
+# 写 `desktop`）。缺 `X-Dumate-Client-Type` 会被当成非浏览器来源，部分账号直接
+# 被拒；签到接口还会同时校验来源与 `dumate-version`——发 `web` 会返回业务码
+# 410105「您当前版本无法参加此活动，请更新成最新版本」（2026-12-21 实测），
+# 发 `desktop` + 当前版本则正常领取。
+CLIENT_TYPE = 'desktop'
 # 官方桌面客户端在网页请求里还会带这三个「客户端指纹」头（见
 # `build-ts-electron/component/session-proxy/console-client.js`）：
 #   · `X-Requested-With: XMLHttpRequest` —— 网关据此区分 XHR 与直连脚本；

@@ -144,8 +144,9 @@ def _selected_proxy(proxy: str | None) -> str:
 
 
 def _web_headers(cookie: str, base: str = C.WEB_BASE) -> dict[str, str]:
-    # 官方桌面端 `bceConsoleRequest` 在网页请求上同样带 XHR / 版本 / 渠道指纹
-    # （`console-client.js`）；补上后不会被当成「未知版本客户端」。
+    # 官方桌面端 `bceConsoleRequest` 在网页请求上带 XHR / 版本 / 渠道 / 客户端
+    # 类型指纹（`console-client.js`）。签到接口要求 `desktop` + `dumate-version`，
+    # 只发 `web` 会被拒为「当前版本无法参加此活动」（业务码 410105）。
     return {
         'Cookie': cookie,
         'Accept': 'application/json, text/plain, */*',

@@ -84,6 +84,9 @@ Cookie 导入时如果账号文件里没有它，适配器会在探活（`refres
   并把这次发放时刻记进账号的 `checkin.auto_grant_at`，反复点签到不会重复计入
   「积分收支」。最近一次真正到账的 `earned_credit` / `earned_at` 会持久化，
   重载后仍可见；`month_points` / `total_times` / `sign_in_days` 原样透传给面板。
+  签到接口同时校验 `X-Dumate-Client-Type` 与 `dumate-version`：必须按桌面端发
+  `desktop` + 当前版本，只发 `web` 会被业务码 `410105` 拒掉
+  （「您当前版本无法参加此活动，请更新成最新版本」）。
 - **对话消耗**：`GET /points/records/usage?startAt=&endAt=&page=&limit=`
   （必须带 `startAt` / `endAt`，否则报「参数错误:StartAt」）。`consumedPoints`
   是窗口内总扣费，`list[]` 是逐条扣费（`createdAt` 秒、`pointsChange` 带负号
@@ -261,7 +264,9 @@ token 锁，同一把锁不可重入会死锁。所有写接口由路由记审�
   `dumate-version` / `X-Dumate-Channel`）在出网日志里并没有出现：网关不依赖，
   保留是因为多一个已知头不会更糟，删掉也换不来收益。网页接口（token / 签到 /
   任务等）也补了同样的 XHR / 版本 / 渠道指纹（与桌面端 `console-client.js`
-  同口径），`X-Dumate-Client-Type` 保持实测可用的 `web`。
+  同口径），`X-Dumate-Client-Type` 统一发官方桌面端的 `desktop`；签到接口
+  要求 `desktop` + `dumate-version`，发 `web` 会返回业务码 `410105`
+  「您当前版本无法参加此活动，请更新成最新版本」（2026-12-21 实测）。
 - **请求节奏**：上游的「用户级限流」按**用户维度**记滑动窗口
   （`user_rate_limit_exceeded`，实测 `Retry-After` 可达数分钟）。官方客户端在
   一条会话里一次只发一个请求，而本仓单账号并发放宽到 2，连发几轮就会整窗口被

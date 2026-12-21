@@ -189,12 +189,36 @@ class DumateWebFallbackTest(unittest.TestCase):
                 method, path, _COOKIE, body=body))
 
     def test_web_headers_carry_desktop_client_fingerprint(self) -> None:
-        """网页接口同样带官方客户端的 XHR / 版本 / 渠道指纹头。"""
+        """网页接口同样带官方桌面客户端的 XHR / 版本 / 渠道 / 来源头。"""
         headers = client._web_headers(_COOKIE)
         self.assertEqual(headers['X-Requested-With'], 'XMLHttpRequest')
         self.assertEqual(headers['dumate-version'], C.APP_VERSION)
         self.assertEqual(headers['X-Dumate-Channel'], C.CLIENT_CHANNEL)
-        self.assertEqual(headers['X-Dumate-Client-Type'], C.CLIENT_TYPE)
+        self.assertEqual(headers['X-Dumate-Client-Type'], 'desktop')
+        self.assertEqual(C.CLIENT_TYPE, 'desktop')
+
+    def test_claim_login_bonus_sends_desktop_identity(self) -> None:
+        """签到必须按桌面端身份发：web 来源会被 410105 拒掉。"""
+        seen: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            if request.url.host == 'www.dumate.cn':
+                return httpx.Response(403, json={'error': 'forbidden'})
+            self.assertEqual(request.method, 'POST')
+            self.assertEqual(request.url.path, C.LOGIN_BONUS_PATH)
+            self.assertEqual(request.headers['X-Dumate-Client-Type'], 'desktop')
+            self.assertEqual(request.headers['dumate-version'], C.APP_VERSION)
+            return httpx.Response(200, json={'code': 0, 'result': True})
+
+        def factory(timeout, **kwargs):
+            return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+        with mock.patch.object(config, 'http_client', new=factory):
+            payload = asyncio.run(client.claim_login_bonus(_COOKIE))
+        self.assertTrue(payload['result'])
+        self.assertEqual([r.url.host for r in seen],
+                         ['www.dumate.cn', 'dumate.baidu.com'])
 
     def test_user_info_exposes_bce_identity(self) -> None:
         """`/user/info` 的 `bceAccountId` 要暴露给导入 / 探活层落盘。"""
