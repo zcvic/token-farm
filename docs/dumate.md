@@ -220,6 +220,13 @@ token 锁，同一把锁不可重入会死锁。所有写接口由路由记审�
   的别名不进目录，内部 `model-*`（`model-text` 除外）、OCR / 向量 / 重排 / 生图
   条目也被过滤；已下线的 `BG-*` / `minimax-m4` / `glm-53` / `glm-54` /
   `deepseek-v4-pro` 不再保留。
+- **实测模型映射 / 积分 / 速率（2026-12-21）**：`glm-5`、`dm-auto-model` L0 档、
+  `qianfan-ocr`、`qwen2.5-vl-32b-instruct` 等实际路由到
+  `deepseek-v4.1-flash-low-latency-1017`（DeepSeek-V4.1 Flash，约 1× 价格档）；
+  `qwen3.5-397b-a17b` 实际为 `qwen3.8-flash`；`qwen3.5-35b-a3b` 实际为
+  `n2p5sdmw_qwen35-35b-a3b`；`model-tm-deepseek` 内部调用不扣积分。
+  完整 42 条模型的实测结果见
+  [`dumate-model-benchmark-2026-12-21.md`](dumate-model-benchmark-2026-12-21.md)。
 - `reasoning` 标记取客户端 `thinking.mode`（`switchable` / `always` 算会思考，
   `never` 不算）：1.0.103 目录里是 `dm-auto-model/text.L1` /
   `dm-auto-model/text.L2` / `ernie-v55-flash-preview` / `kimi-k31` /
