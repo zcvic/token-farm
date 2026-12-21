@@ -101,11 +101,24 @@ namespace TokenFarmLogin
         /// <summary>开一个临时配置的浏览器窗口，并连上它的调试接口。</summary>
         public static BrowserSession Launch(string url)
         {
+            return Launch(url, null);
+        }
+
+        /// <summary>
+        /// 同上；`cancelled` 非空时用于在用户已经关掉登录窗口后尽快中止
+        /// 启动等待（否则会在后台空等最多 40 秒，浏览器还会被拉起来）。
+        /// </summary>
+        public static BrowserSession Launch(string url, Func<bool> cancelled)
+        {
             string exe = Locate();
             if (exe.Length == 0)
             {
                 throw new InvalidOperationException(
                     "没找到 Chrome / Edge / Brave。请安装它们之一，或改用「粘贴 Cookie」");
+            }
+            if (cancelled != null && cancelled())
+            {
+                throw new OperationCanceledException();
             }
             int port = FreePort();
             string dir = Path.Combine(Path.GetTempPath(),
@@ -132,7 +145,7 @@ namespace TokenFarmLogin
             }
             try
             {
-                string wsUrl = WaitForPage(process, port);
+                string wsUrl = WaitForPage(process, port, cancelled);
                 CdpClient cdp = CdpClient.Connect(new Uri(wsUrl));
                 BrowserSession session = new BrowserSession();
                 session._process = process;
@@ -182,13 +195,17 @@ namespace TokenFarmLogin
         }
 
         /// <summary>等浏览器把页面开出来：`/json/list` 里有 page 目标才算就绪。</summary>
-        private static string WaitForPage(Process process, int port)
+        private static string WaitForPage(Process process, int port, Func<bool> cancelled)
         {
             string endpoint = "http://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture)
                               + "/json/list";
             DateTime deadline = DateTime.UtcNow.AddSeconds(40);
             while (DateTime.UtcNow < deadline)
             {
+                if (cancelled != null && cancelled())
+                {
+                    throw new OperationCanceledException();
+                }
                 if (process.HasExited)
                 {
                     throw new InvalidOperationException("浏览器启动后立刻退出了");
@@ -568,7 +585,15 @@ namespace TokenFarmLogin
             tcp.NoDelay = true;
             tcp.ReceiveTimeout = 20000;
             tcp.SendTimeout = 20000;
-            tcp.Connect(ws.Host, ws.Port);
+            // Chrome 的 `/json/list` 在 Windows 上有时给 `ws://localhost:…`。
+            // 直接连主机名可能先解析到 `::1`，而调试端口只绑在 IPv4 回环上；
+            // 统一改连 127.0.0.1（握手里的 Host 仍保留原值）。
+            string host = ws.Host;
+            if (string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase))
+            {
+                host = "127.0.0.1";
+            }
+            tcp.Connect(host, ws.Port);
             CdpClient client = new CdpClient();
             client._tcp = tcp;
             client._stream = tcp.GetStream();

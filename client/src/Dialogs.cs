@@ -263,7 +263,18 @@ namespace TokenFarmLogin
                 Button copy = new Button();
                 copy.Text = "复制链接";
                 copy.SetBounds(130, 400, 100, 28);
-                copy.Click += delegate { Clipboard.SetText(target); };
+                copy.Click += delegate
+                {
+                    try
+                    {
+                        Clipboard.SetText(target);
+                    }
+                    catch (Exception)
+                    {
+                        MessageBox.Show(this, "剪贴板被其它程序占用，请稍后再试。",
+                            "扫码登录");
+                    }
+                };
                 Controls.Add(copy);
             }
 
@@ -359,19 +370,28 @@ namespace TokenFarmLogin
             base.Dispose(disposing);
         }
 
+        /// <summary>关闭当前二维码窗口（登录成功 / 失败 / 取消 / 重新开始时要收掉它）。</summary>
+        public static void CloseCurrent()
+        {
+            QrForm current = _current;
+            if (current == null)
+            {
+                return;
+            }
+            _current = null;
+            try
+            {
+                current.Close();
+            }
+            catch (Exception)
+            {
+                // 已经关了。
+            }
+        }
+
         public static void Show(IWin32Window owner, string qr, string fallbackUrl)
         {
-            if (_current != null)
-            {
-                try
-                {
-                    _current.Close();
-                }
-                catch (Exception)
-                {
-                    // 已经关了。
-                }
-            }
+            CloseCurrent();
             QrForm form = new QrForm(qr, fallbackUrl ?? "");
             form.FormClosed += delegate { _current = null; };
             _current = form;
@@ -420,7 +440,7 @@ namespace TokenFarmLogin
         private string _cookie;
         private bool _busy;
         private bool _launched;
-        private bool _closed;
+        private volatile bool _closed;
 
         private BrowserCookieForm(string title, string url, IList<string> domains,
                                   IList<string> names)
@@ -491,10 +511,14 @@ namespace TokenFarmLogin
 
         private void Launch()
         {
+            if (_closed)
+            {
+                return;
+            }
             BrowserSession session;
             try
             {
-                session = BrowserSession.Launch(_url);
+                session = BrowserSession.Launch(_url, delegate { return _closed; });
             }
             catch (Exception ex)
             {
@@ -507,22 +531,38 @@ namespace TokenFarmLogin
                 });
                 return;
             }
-            Ui(delegate
+            if (_closed || IsDisposed)
             {
-                if (_closed)
+                // 用户在浏览器启动期间已经关掉了窗口：Ui() 会直接丢弃回调，
+                // 所以必须在进入 Ui 之前把会话收掉，否则浏览器进程与临时配置
+                // 目录会一直留在后台。
+                session.Dispose();
+                return;
+            }
+            try
+            {
+                BeginInvoke((Action)delegate
                 {
-                    session.Dispose();
-                    return;
-                }
-                _launched = true;
-                _session = session;
-                _hint.Text = "已打开 " + session.BrowserName + " 的独立窗口。"
-                    + Environment.NewLine
-                    + "请在那个窗口里完成登录（别关掉它），登录器会自动读取 Cookie。";
-                _status.Text = "等待登录…";
-                _readButton.Enabled = true;
-                _timer.Start();
-            });
+                    if (_closed || IsDisposed)
+                    {
+                        session.Dispose();
+                        return;
+                    }
+                    _launched = true;
+                    _session = session;
+                    _hint.Text = "已打开 " + session.BrowserName + " 的独立窗口。"
+                        + Environment.NewLine
+                        + "请在那个窗口里完成登录（别关掉它），登录器会自动读取 Cookie。";
+                    _status.Text = "等待登录…";
+                    _readButton.Enabled = true;
+                    _timer.Start();
+                });
+            }
+            catch (InvalidOperationException)
+            {
+                // 窗口句柄已经销毁：BeginInvoke 投递不进去，直接收掉会话。
+                session.Dispose();
+            }
         }
 
         /// <summary>读一次 Cookie。`manual` = 用户点了「立即读取」。</summary>

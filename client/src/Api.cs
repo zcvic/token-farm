@@ -154,10 +154,29 @@ namespace TokenFarmLogin
         /// <summary>把从本机读到的凭据文件（base64）交上去导入。</summary>
         public Dictionary<string, object> ImportLocal(string platform, IList<object> files)
         {
+            return ImportLocal(platform, files, "/api/login-client/accounts/import-local");
+        }
+
+        /// <summary>
+        /// 同上，但导入路径来自 manifest 的 `local_import.endpoint`：客户端不写死
+        /// 服务端路由，服务端以后换路径（或挂子路径）时旧客户端也能跟上。
+        /// </summary>
+        public Dictionary<string, object> ImportLocal(string platform, IList<object> files,
+                                                      string endpoint)
+        {
+            string path = (endpoint ?? "").Trim();
+            if (path.Length == 0)
+            {
+                path = "/api/login-client/accounts/import-local";
+            }
+            if (!path.StartsWith("/", StringComparison.Ordinal))
+            {
+                path = "/" + path;
+            }
             Dictionary<string, object> body = new Dictionary<string, object>();
             body["platform"] = platform;
             body["files"] = files;
-            return Post("/api/login-client/accounts/import-local", body);
+            return Post(path, body);
         }
 
         // ── 传输 ──────────────────────────────────────────────
@@ -183,7 +202,9 @@ namespace TokenFarmLogin
             request.Timeout = 20000;
             request.ReadWriteTimeout = 20000;
             request.Accept = "application/json";
-            request.UserAgent = "TokenFarmLogin/1.0";
+            string version = Program.ClientVersion;
+            request.UserAgent = "TokenFarmLogin/"
+                + (version.Length > 0 && version != "0.0.0" ? version : "1.0");
             if (Token.Length > 0)
             {
                 request.Headers["Authorization"] = "Bearer " + Token;

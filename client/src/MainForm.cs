@@ -39,6 +39,9 @@ namespace TokenFarmLogin
         // 「从本机读文件导入」的清单（manifest 的 `local_import`）：客户端只
         // 负责按路径把文件读成 base64，怎么解由服务端决定。
         public readonly List<LocalFile> LocalImportFiles = new List<LocalFile>();
+        // 导入接口路径也来自 manifest（`local_import.endpoint`）；老服务端没有
+        // 这个字段时由 ApiClient 回退到默认路径。
+        public string LocalImportEndpoint = "";
 
         // 「打开登录页 → 由登录器读浏览器 Cookie」的清单（manifest 的 `browser`）。
         // 客户端据此调起本机浏览器、按域名筛 Cookie；Cookie 名只用来判断
@@ -129,6 +132,9 @@ namespace TokenFarmLogin
         // 形态提示的「底稿」：倒计时追加在它后面，结束时能原样还原。
         private string _modeBase = "";
         private bool _polling;
+        // 连续轮询失败次数：偶发断网照常重试，连续多次失败就别每 2 秒刷一条
+        // 日志，也别让用户对着一个永远连不上的会话白等。
+        private int _pollErrors;
         private bool _updatingRealm;
         private bool _bindPrompted;
         private string _shownQr = "";
@@ -136,7 +142,9 @@ namespace TokenFarmLogin
 
         public MainForm()
         {
-            Text = AppTitle;
+            string version = Program.ClientVersion;
+            Text = version.Length > 0 && version != "0.0.0"
+                ? AppTitle + " v" + version : AppTitle;
             // 用 ClientSize 而不是 Width/Height：控件的坐标都落在**客户区**里，
             // 而 Width/Height 含标题栏与边框（实测 640 的外框只有 601 的客户区，
             // 底部那行状态栏就被切掉了）。640 x 660 是「日志组 426..622 +
@@ -319,6 +327,8 @@ namespace TokenFarmLogin
             {
                 _logBox.AppendText(DateTime.Now.ToString("HH:mm:ss") + "  " + message
                                    + Environment.NewLine);
+                _logBox.SelectionStart = _logBox.TextLength;
+                _logBox.ScrollToCaret();
             });
         }
 
@@ -359,15 +369,42 @@ namespace TokenFarmLogin
                 catch (ApiException ex)
                 {
                     Log(label + " 失败：" + ex.Message);
+                    // 401 表示设备令牌被停用 / 删除 / 过期：继续拿着它只会让
+                    // 每个按钮都失败，直接清掉本机凭据并提示重新配对。
+                    // 配对本身没有令牌，它的 401 是「用户名或密码不对」，不能
+                    // 当成令牌失效处理。
+                    if (ex.Status == 401 && label != "配对")
+                    {
+                        HandleAuthFailure();
+                        return;
+                    }
+                    // 登录会话在服务端已经不存在（重启 / 过期清理 / 已被取消）：
+                    // 继续轮询只会每 2 秒报一次错，直接收尾让用户重新开始。
+                    if ((ex.Status == 404 || ex.Status == 410) && IsLoginAction(label))
+                    {
+                        EndSession("登录会话已失效：" + ex.Message);
+                        return;
+                    }
                     SetStatus(label + " 失败：" + ex.Message);
-                    // 配对失败的状态码带着「下一步该做什么」，别浪费掉。
-                    string hint = PairHint(ex);
-                    if (hint.Length > 0 && label == "配对")
+                    if (label == "刷新平台")
                     {
                         Ui(delegate
                         {
-                            MessageBox.Show(this, ex.Message + Environment.NewLine
-                                + Environment.NewLine + hint, AppTitle,
+                            _connLabel.Text = "连接失败";
+                            _connLabel.ForeColor = Color.Firebrick;
+                        });
+                    }
+                    if (label == "配对")
+                    {
+                        // 配对失败的状态码带着「下一步该做什么」，别浪费掉。
+                        // 网络错误这类没有 hint 的也要弹出来：状态栏一闪而过，
+                        // 用户点了「配对」却什么都没发生会以为按钮坏了。
+                        string hint = PairHint(ex);
+                        string text = ex.Message + (hint.Length > 0
+                            ? Environment.NewLine + Environment.NewLine + hint : "");
+                        Ui(delegate
+                        {
+                            MessageBox.Show(this, text, AppTitle,
                                 MessageBoxButtons.OK, MessageBoxIcon.Warning);
                         });
                     }
@@ -376,6 +413,124 @@ namespace TokenFarmLogin
                 {
                     Log(label + " 出错：" + ex.Message);
                     SetStatus(label + " 出错：" + ex.Message);
+                    if (label == "刷新平台")
+                    {
+                        Ui(delegate
+                        {
+                            _connLabel.Text = "连接失败";
+                            _connLabel.ForeColor = Color.Firebrick;
+                        });
+                    }
+                }
+            });
+        }
+
+        /// <summary>哪些动作失败 404/410 时意味着「这次登录会话已经没了」。</summary>
+        private static bool IsLoginAction(string label)
+        {
+            return label == "查询登录状态"
+                || label == "提交回调"
+                || label == "提交 Cookie"
+                || label == "提交验证码"
+                || label == "发送验证码";
+        }
+
+        /// <summary>
+        /// 设备令牌失效：清掉本机保存的令牌，停止所有登录相关的后台动作，
+        /// 并把界面恢复成「需要重新配对」的状态。
+        /// </summary>
+        private void HandleAuthFailure()
+        {
+            ForgetState();
+            _loginId = "";
+            _loginFlow = "";
+            _sessionSeconds = 0;
+            _pollErrors = 0;
+            _bindPrompted = false;
+            _shownQr = "";
+            _shownUserCode = "";
+            StopListeners();
+            Ui(delegate
+            {
+                _pollTimer.Stop();
+                _platforms.Clear();
+                _list.Items.Clear();
+                _realmBox.Items.Clear();
+                _startButton.Enabled = false;
+                _startButton.Text = "开始登录";
+                _modeBase = "";
+                _modeLabel.Text = "";
+                _pasteButton.Visible = false;
+                _importButton.Visible = false;
+                _localButton.Visible = false;
+                _browserButton.Visible = false;
+                _sessionSeconds = 0;
+                QrForm.CloseCurrent();
+                _connLabel.Text = "凭据已失效，请重新配对";
+                _connLabel.ForeColor = Color.Firebrick;
+                _statusLabel.Text = "凭据已失效，请重新配对";
+            });
+        }
+
+        /// <summary>
+        /// 结束当前登录会话（超时 / 服务端会话丢失 / 连续断网）：停轮询、
+        /// 收监听器与二维码窗口，并清掉会话标识。
+        /// </summary>
+        private void EndSession(string message)
+        {
+            StopListeners();
+            _loginId = "";
+            _loginFlow = "";
+            _sessionSeconds = 0;
+            _pollErrors = 0;
+            _bindPrompted = false;
+            _shownQr = "";
+            _shownUserCode = "";
+            Ui(delegate
+            {
+                _pollTimer.Stop();
+                _pasteButton.Visible = false;
+                _sessionSeconds = 0;
+                _modeLabel.Text = _modeBase;
+                QrForm.CloseCurrent();
+                if (message.Length > 0)
+                {
+                    _statusLabel.Text = message;
+                }
+            });
+        }
+
+        /// <summary>
+        /// 在后台取消服务端会话。取消失败（会话早已过期 / 404）不打扰用户，
+        /// 也不要覆盖当前状态栏——它多半正在显示「已取消」或新会话的提示。
+        /// </summary>
+        private void CancelServerSession(string platform, string loginId)
+        {
+            if (loginId.Length == 0)
+            {
+                return;
+            }
+            ApiClient api = _api;
+            if (api == null)
+            {
+                return;
+            }
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    api.Cancel(platform, loginId);
+                }
+                catch (ApiException ex)
+                {
+                    if (ex.Status != 404 && ex.Status != 410 && ex.Status != 401)
+                    {
+                        Log("取消登录 失败：" + ex.Message);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log("取消登录 出错：" + ex.Message);
                 }
             });
         }
@@ -430,14 +585,14 @@ namespace TokenFarmLogin
             }
         }
 
-        private void SaveState()
+        private void SaveState(string name)
         {
             try
             {
                 Dictionary<string, object> state = new Dictionary<string, object>();
                 state["server"] = _serverUrl;
                 state["token"] = _token;
-                state["name"] = _nameBox.Text.Trim();
+                state["name"] = (name ?? "").Trim();
                 File.WriteAllText(StatePath(), _json.Serialize(state), Encoding.UTF8);
             }
             catch (Exception ex)
@@ -474,7 +629,7 @@ namespace TokenFarmLogin
             {
                 ApiClient api = new ApiClient(_serverUrl, "");
                 Dictionary<string, object> outObj = api.PairWithCode(name, code);
-                ApplyPairResult(outObj);
+                ApplyPairResult(outObj, name);
             });
         }
 
@@ -494,7 +649,7 @@ namespace TokenFarmLogin
                 ApiClient api = new ApiClient(_serverUrl, "");
                 Dictionary<string, object> outObj =
                     api.PairWithPassword(name, user, password);
-                ApplyPairResult(outObj);
+                ApplyPairResult(outObj, name);
             });
         }
 
@@ -528,15 +683,23 @@ namespace TokenFarmLogin
             }
         }
 
-        private void ApplyPairResult(Dictionary<string, object> outObj)
+        private void ApplyPairResult(Dictionary<string, object> outObj, string name)
         {
             _token = ApiClient.Str(outObj, "token");
             _api = new ApiClient(_serverUrl, _token);
             // 密码只在这一步用过：不落盘、不留在控件里。
-            Ui(delegate { _passBox.Text = ""; _codeBox.Text = ""; });
-            SaveState();
+            Ui(delegate
+            {
+                _passBox.Text = "";
+                _codeBox.Text = "";
+                _connLabel.Text = "配对成功，正在加载平台…";
+                _connLabel.ForeColor = Color.DimGray;
+            });
+            SaveState(name);
             Log("配对成功，设备编号 " + ApiClient.Str(outObj, "id"));
-            LoadManifest();
+            // 配对与刷新分开跑：manifest 拉取失败不该把「配对」报成失败
+            // （令牌其实已经存好了），错误提示也应该走「刷新平台」那条路。
+            Run("刷新平台", LoadManifest);
         }
 
         // ── manifest ──────────────────────────────────────────
@@ -588,9 +751,16 @@ namespace TokenFarmLogin
             {
                 _list.Items.Clear();
                 _platforms.Clear();
+                _realmBox.Items.Clear();
                 _startButton.Enabled = false;
+                _startButton.Text = "开始登录";
+                _modeBase = "";
                 _modeLabel.Text = "";
                 _pasteButton.Visible = false;
+                _importButton.Visible = false;
+                _localButton.Visible = false;
+                _browserButton.Visible = false;
+                QrForm.CloseCurrent();
                 _connLabel.Text = "登录器版本过旧";
                 _connLabel.ForeColor = Color.Firebrick;
                 MessageBox.Show(this, text, AppTitle, MessageBoxButtons.OK,
@@ -626,25 +796,7 @@ namespace TokenFarmLogin
         private void LoadManifest()
         {
             _api = new ApiClient(_serverUrl, _token);
-            Dictionary<string, object> manifest;
-            try
-            {
-                manifest = _api.Manifest();
-            }
-            catch (ApiException ex)
-            {
-                if (ex.Status == 401)
-                {
-                    // 令牌被停用 / 删除 / 过期：不要让它继续留在本机。
-                    ForgetState();
-                    Ui(delegate
-                    {
-                        _connLabel.Text = "凭据已失效，请重新配对";
-                        _connLabel.ForeColor = Color.Firebrick;
-                    });
-                }
-                throw;
-            }
+            Dictionary<string, object> manifest = _api.Manifest();
             if (!CheckManifestVersion(manifest))
             {
                 // 版本过旧：字段含义可能已经变了，不再往下解析。界面上留一句
@@ -718,6 +870,7 @@ namespace TokenFarmLogin
                     }
                 }
                 Dictionary<string, object> local = ApiClient.Dict(item, "local_import");
+                info.LocalImportEndpoint = ApiClient.Str(local, "endpoint");
                 foreach (object fileRaw in ApiClient.Arr(local, "files"))
                 {
                     Dictionary<string, object> file = fileRaw as Dictionary<string, object>;
@@ -945,20 +1098,17 @@ namespace TokenFarmLogin
             string previousLoginId = _loginId;
             StopListeners();
             _pollTimer.Stop();
+            QrForm.CloseCurrent();
             _loginId = "";
+            _loginFlow = "";
             _shownQr = "";
             _shownUserCode = "";
             _bindPrompted = false;
             _sessionSeconds = 0;
+            _pollErrors = 0;
             _modeLabel.Text = _modeBase;
             _pasteButton.Visible = false;
-            if (previousLoginId.Length > 0)
-            {
-                Run("取消上一次登录", delegate
-                {
-                    _api.Cancel(previousPlatform, previousLoginId);
-                });
-            }
+            CancelServerSession(previousPlatform, previousLoginId);
             _loginPlatform = info.Name;
             if (flow == "cookie" || flow == "key")
             {
@@ -1048,6 +1198,7 @@ namespace TokenFarmLogin
             _loginId = ApiClient.Str(started, "login_id");
             _loginFlow = flow;
             _pollTicks = 0;
+            _pollErrors = 0;
             _bindPrompted = false;
             _shownQr = "";
             _shownUserCode = "";
@@ -1175,8 +1326,22 @@ namespace TokenFarmLogin
         {
             Ui(delegate
             {
-                string text = "在打开的页面上输入这串设备码：" + Environment.NewLine
-                    + Environment.NewLine + userCode;
+                // 复制到剪贴板：设备码只有八位左右，手抄容易抄错一个字符，
+                // 而抄错了服务端只会一直等不到授权。先复制再弹窗，用户看到
+                // 弹窗时剪贴板里已经有了。
+                bool copied = false;
+                try
+                {
+                    Clipboard.SetText(userCode);
+                    copied = true;
+                }
+                catch (Exception)
+                {
+                    // 剪贴板被别的程序占着：用户还能手抄。
+                }
+                string text = "在打开的页面上输入这串设备码："
+                    + (copied ? "（已复制到剪贴板）" : "（请手动抄写）")
+                    + Environment.NewLine + Environment.NewLine + userCode;
                 if (url.Length > 0)
                 {
                     text += Environment.NewLine + Environment.NewLine + url;
@@ -1185,16 +1350,6 @@ namespace TokenFarmLogin
                     + "登录器会自动轮询结果。";
                 MessageBox.Show(this, text, AppTitle, MessageBoxButtons.OK,
                     MessageBoxIcon.Information);
-                // 复制到剪贴板：设备码只有八位左右，手抄容易抄错一个字符，
-                // 而抄错了服务端只会一直等不到授权。
-                try
-                {
-                    Clipboard.SetText(userCode);
-                }
-                catch (Exception)
-                {
-                    // 剪贴板被别的程序占着：用户还能手抄。
-                }
             });
         }
 
@@ -1217,23 +1372,100 @@ namespace TokenFarmLogin
             string loginId = _loginId;
             Run("发送验证码", delegate
             {
-                _api.SendCode(platform, loginId, phone);
+                try
+                {
+                    _api.SendCode(platform, loginId, phone);
+                }
+                catch (ApiException ex)
+                {
+                    Log("发送验证码 失败：" + ex.Message);
+                    if (ex.Status == 401)
+                    {
+                        HandleAuthFailure();
+                        return;
+                    }
+                    if (ex.Status == 404 || ex.Status == 410)
+                    {
+                        EndSession("登录会话已失效：" + ex.Message);
+                        return;
+                    }
+                    SetStatus("发送验证码 失败：" + ex.Message);
+                    // 手机号填错 / 上游拒发时让用户能改号重来：解除「只提示
+                    // 一次」的闸门，下一次 poll 会重新弹手机号输入框。
+                    Ui(delegate
+                    {
+                        if (_loginId != loginId)
+                        {
+                            return;
+                        }
+                        MessageBox.Show(this, ex.Message, AppTitle, MessageBoxButtons.OK,
+                            MessageBoxIcon.Warning);
+                        _bindPrompted = false;
+                    });
+                    return;
+                }
                 Log("验证码已发送");
                 Ui(delegate
                 {
-                    string code = TextPromptForm.Ask(this, "绑定手机号", "短信验证码", "", false);
-                    if (code.Length == 0)
+                    if (_loginId != loginId)
                     {
-                        // 短信已经发出去了，但用户不输码：这一轮同样到此为止，
-                        // 否则轮询会一直停在 `needs_bind` 白等到超时。
-                        CancelLogin(platform, loginId, "已取消绑定手机号，请重新开始登录");
                         return;
                     }
-                    Run("提交验证码", delegate
-                    {
-                        HandleLoginPayload(_api.SubmitCode(platform, loginId, code));
-                    });
+                    AskBindCode(platform, loginId);
                 });
+            });
+        }
+
+        /// <summary>绑定手机号流程里的输码步骤；验证码不对可以原地重输，不必从头扫码。</summary>
+        private void AskBindCode(string platform, string loginId)
+        {
+            if (_loginId != loginId)
+            {
+                return;
+            }
+            string code = TextPromptForm.Ask(this, "绑定手机号", "短信验证码", "", false);
+            if (code.Length == 0)
+            {
+                // 短信已经发出去了，但用户不输码：这一轮同样到此为止，
+                // 否则轮询会一直停在 `needs_bind` 白等到超时。
+                CancelLogin(platform, loginId, "已取消绑定手机号，请重新开始登录");
+                return;
+            }
+            Run("提交验证码", delegate
+            {
+                Dictionary<string, object> outObj;
+                try
+                {
+                    outObj = _api.SubmitCode(platform, loginId, code);
+                }
+                catch (ApiException ex)
+                {
+                    Log("提交验证码 失败：" + ex.Message);
+                    if (ex.Status == 401)
+                    {
+                        HandleAuthFailure();
+                        return;
+                    }
+                    if (ex.Status == 404 || ex.Status == 410)
+                    {
+                        EndSession("登录会话已失效：" + ex.Message);
+                        return;
+                    }
+                    SetStatus("提交验证码 失败：" + ex.Message);
+                    // 验证码输错不该把整次登录判死：提示原因后回到输码框。
+                    Ui(delegate
+                    {
+                        if (_loginId != loginId)
+                        {
+                            return;
+                        }
+                        MessageBox.Show(this, ex.Message, AppTitle, MessageBoxButtons.OK,
+                            MessageBoxIcon.Warning);
+                        AskBindCode(platform, loginId);
+                    });
+                    return;
+                }
+                HandleLoginPayload(outObj);
             });
         }
 
@@ -1245,13 +1477,16 @@ namespace TokenFarmLogin
                 _pollTimer.Stop();
                 _pasteButton.Visible = false;
                 _sessionSeconds = 0;
+                _pollErrors = 0;
                 _modeLabel.Text = _modeBase;
+                QrForm.CloseCurrent();
             });
             _loginId = "";
+            _loginFlow = "";
             SetStatus(message);
             // 服务端那边的会话也要取消：它一直占着一个待处理的登录会话，
             // 而并发上限有限，白占着会让别人登不上。
-            Run("取消登录", delegate { _api.Cancel(platform, loginId); });
+            CancelServerSession(platform, loginId);
         }
 
         private void StartSmsLogin(PlatformInfo info, string realm)
@@ -1266,29 +1501,108 @@ namespace TokenFarmLogin
                 Dictionary<string, object> started =
                     _api.StartLogin(info.Name, realm, "sms");
                 string loginId = ApiClient.Str(started, "login_id");
-                _api.SendCode(info.Name, loginId, phone);
+                if (loginId.Length == 0)
+                {
+                    throw new ApiException("面板没有返回登录会话", 0);
+                }
+                // 先把会话记下来：后面的发送 / 提交失败都要能取消它，取消按钮
+                // 与 401 处理也才有东西可清。
+                _loginPlatform = info.Name;
+                _loginId = loginId;
+                _loginFlow = "sms";
+                _modeBase = FlowLabel("sms");
+                Ui(delegate
+                {
+                    _modeLabel.Text = _modeBase;
+                    _pasteButton.Visible = false;
+                });
+                try
+                {
+                    _api.SendCode(info.Name, loginId, phone);
+                }
+                catch (ApiException ex)
+                {
+                    Log("发送验证码 失败：" + ex.Message);
+                    if (ex.Status == 401)
+                    {
+                        HandleAuthFailure();
+                        return;
+                    }
+                    if (ex.Status != 404 && ex.Status != 410)
+                    {
+                        SetStatus("发送验证码 失败：" + ex.Message);
+                    }
+                    EndSession("发送验证码失败：" + ex.Message);
+                    CancelServerSession(info.Name, loginId);
+                    Ui(delegate
+                    {
+                        MessageBox.Show(this, ex.Message, AppTitle, MessageBoxButtons.OK,
+                            MessageBoxIcon.Warning);
+                    });
+                    return;
+                }
                 Log("验证码已发送");
                 // 收码要在 UI 线程上弹窗，提交又回到后台线程。
                 Ui(delegate
                 {
-                    string code = TextPromptForm.Ask(this, "短信登录", "短信验证码", "", false);
-                    if (code.Length == 0)
+                    if (_loginId != loginId)
                     {
-                        // 用户放弃输入：服务端那个会话还挂着（并发上限有限，
-                        // 白占着会让别人登不上），一并取消。
-                        CancelLogin(info.Name, loginId, "已取消短信登录");
                         return;
                     }
-                    Run("提交验证码", delegate
-                    {
-                        Dictionary<string, object> outObj =
-                            _api.SubmitCode(info.Name, loginId, code);
-                        _loginPlatform = info.Name;
-                        _loginId = loginId;
-                        _loginFlow = "sms";
-                        HandleLoginPayload(outObj);
-                    });
+                    AskSmsCode(info, loginId);
                 });
+            });
+        }
+
+        /// <summary>短信登录的输码步骤；验证码不对可以原地重输，不必重新发短信。</summary>
+        private void AskSmsCode(PlatformInfo info, string loginId)
+        {
+            if (_loginId != loginId)
+            {
+                return;
+            }
+            string code = TextPromptForm.Ask(this, "短信登录", "短信验证码", "", false);
+            if (code.Length == 0)
+            {
+                // 用户放弃输入：服务端那个会话还挂着（并发上限有限，
+                // 白占着会让别人登不上），一并取消。
+                CancelLogin(info.Name, loginId, "已取消短信登录");
+                return;
+            }
+            Run("提交验证码", delegate
+            {
+                Dictionary<string, object> outObj;
+                try
+                {
+                    outObj = _api.SubmitCode(info.Name, loginId, code);
+                }
+                catch (ApiException ex)
+                {
+                    Log("提交验证码 失败：" + ex.Message);
+                    if (ex.Status == 401)
+                    {
+                        HandleAuthFailure();
+                        return;
+                    }
+                    if (ex.Status == 404 || ex.Status == 410)
+                    {
+                        EndSession("登录会话已失效：" + ex.Message);
+                        return;
+                    }
+                    SetStatus("提交验证码 失败：" + ex.Message);
+                    Ui(delegate
+                    {
+                        if (_loginId != loginId)
+                        {
+                            return;
+                        }
+                        MessageBox.Show(this, ex.Message, AppTitle, MessageBoxButtons.OK,
+                            MessageBoxIcon.Warning);
+                        AskSmsCode(info, loginId);
+                    });
+                    return;
+                }
+                HandleLoginPayload(outObj);
             });
         }
 
@@ -1473,17 +1787,18 @@ namespace TokenFarmLogin
             // 其实早就过期了；这里到点就停，并告诉用户具体等了多久。
             if (_sessionSeconds > 0 && RemainingSeconds() <= 0)
             {
-                _pollTimer.Stop();
-                _modeLabel.Text = _modeBase;
-                SetStatus("登录会话已超时（约 " + (_sessionSeconds / 60) + " 分钟），请重新开始");
+                int minutes = Math.Max(1, _sessionSeconds / 60);
+                string message = "登录会话已超时（约 " + minutes + " 分钟），请重新开始";
+                Log(message);
+                EndSession(message);
                 return;
             }
             // 老服务端 / 平台没给 `expires_in` 时的保底：15 分钟。
             if (_sessionSeconds <= 0 && _pollTicks > 450)
             {
-                _pollTimer.Stop();
-                _modeLabel.Text = _modeBase;
-                SetStatus("登录会话超时，请重新开始");
+                string message = "登录会话超时，请重新开始";
+                Log(message);
+                EndSession(message);
                 return;
             }
             UpdateCountdown();
@@ -1495,13 +1810,59 @@ namespace TokenFarmLogin
                 try
                 {
                     Dictionary<string, object> outObj = _api.Poll(platform, loginId);
+                    _pollErrors = 0;
                     HandleLoginPayload(outObj);
+                }
+                catch (ApiException ex)
+                {
+                    HandlePollError(ex);
+                }
+                catch (Exception ex)
+                {
+                    HandlePollFailure(ex.Message);
                 }
                 finally
                 {
                     _polling = false;
                 }
             });
+        }
+
+        /// <summary>轮询返回的业务错误：401 / 404 / 410 直接收尾，其余按连续失败计数。</summary>
+        private void HandlePollError(ApiException ex)
+        {
+            if (ex.Status == 401)
+            {
+                Log("查询登录状态 失败：" + ex.Message);
+                HandleAuthFailure();
+                return;
+            }
+            if (ex.Status == 404 || ex.Status == 410)
+            {
+                Log("查询登录状态 失败：" + ex.Message);
+                EndSession("登录会话已失效：" + ex.Message);
+                return;
+            }
+            HandlePollFailure(ex.Message);
+        }
+
+        private void HandlePollFailure(string message)
+        {
+            _pollErrors += 1;
+            // 偶发断网不刷屏：前两次照常提示，之后每 10 次提醒一次，用户仍能
+            // 从日志里看出「还在重试」。
+            if (_pollErrors <= 2 || _pollErrors % 10 == 0)
+            {
+                Log("查询登录状态 失败：" + message
+                    + "（连续第 " + _pollErrors + " 次）");
+                SetStatus("查询登录状态 失败：" + message);
+            }
+            if (_pollErrors >= 15)
+            {
+                string text = "与面板的连接中断，请检查网络后重新开始登录";
+                Log(text);
+                EndSession(text);
+            }
         }
 
         /// <summary>这次登录会话还剩几秒（0 = 已经到点）。</summary>
@@ -1550,6 +1911,13 @@ namespace TokenFarmLogin
                 SetStatus("登录成功" + (label.Length > 0 ? "：" + label : "")
                           + (uid.Length > 0 ? "（" + Mask(uid) + "）" : ""));
                 Log("账号已入库，可以关闭浏览器了");
+                _loginId = "";
+                _loginFlow = "";
+                _sessionSeconds = 0;
+                _pollErrors = 0;
+                _shownQr = "";
+                _shownUserCode = "";
+                _bindPrompted = false;
                 Ui(delegate
                 {
                     _pollTimer.Stop();
@@ -1557,8 +1925,8 @@ namespace TokenFarmLogin
                     _startButton.Enabled = true;
                     _sessionSeconds = 0;
                     _modeLabel.Text = _modeBase;
+                    QrForm.CloseCurrent();
                 });
-                _loginId = "";
                 return;
             }
             if (status == "error" || status == "expired")
@@ -1567,14 +1935,21 @@ namespace TokenFarmLogin
                 string text = message.Length > 0 ? message : "登录失败，请重新开始";
                 SetStatus(text);
                 Log(text);
+                _loginId = "";
+                _loginFlow = "";
+                _sessionSeconds = 0;
+                _pollErrors = 0;
+                _shownQr = "";
+                _shownUserCode = "";
+                _bindPrompted = false;
                 Ui(delegate
                 {
                     _pollTimer.Stop();
                     _pasteButton.Visible = false;
                     _sessionSeconds = 0;
                     _modeLabel.Text = _modeBase;
+                    QrForm.CloseCurrent();
                 });
-                _loginId = "";
                 return;
             }
             if (status == "needs_bind")
@@ -1584,10 +1959,11 @@ namespace TokenFarmLogin
                 // 按 `needs_bind` 切到 `bind/sendMsg`）。
                 //
                 // 只弹一次：`poll` 每 2 秒回来一次，状态一直是 `needs_bind`，
-                // 不加这个闸门就会每 2 秒弹一个手机号输入框。
-                SetStatus("需要绑定手机号才能完成登录");
+                // 不加这个闸门就会每 2 秒弹一个手机号输入框。发送失败时会把这个
+                // 闸门放开，让用户能改号重试。
                 if (!_bindPrompted)
                 {
+                    SetStatus("需要绑定手机号才能完成登录");
                     _bindPrompted = true;
                     Ui(delegate { PromptBindPhone(); });
                 }
@@ -1695,6 +2071,7 @@ namespace TokenFarmLogin
                 return;
             }
             List<object> files = new List<object>();
+            string endpoint = info.LocalImportEndpoint;
             // 同一个文件名可能有多处候选（CLI 与插件各存一份、kek-v1..v3 里只有
             // 一份是真的）。全部读上来交给服务端试，客户端不判断「哪份才对」。
             HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1771,7 +2148,7 @@ namespace TokenFarmLogin
             Log("读到本机凭据文件：" + string.Join("、", found.ToArray()));
             Run("从本机导入", delegate
             {
-                Dictionary<string, object> outObj = _api.ImportLocal(info.Name, files);
+                Dictionary<string, object> outObj = _api.ImportLocal(info.Name, files, endpoint);
                 Dictionary<string, object> imported = ApiClient.Dict(outObj, "imported");
                 string uid = ApiClient.Str(imported, "uid");
                 string name = ApiClient.Str(imported, "name");
@@ -2112,6 +2489,7 @@ namespace TokenFarmLogin
         {
             _pollTimer.Stop();
             StopListeners();
+            QrForm.CloseCurrent();
             base.OnFormClosing(e);
         }
     }

@@ -202,15 +202,17 @@ namespace TokenFarmLogin
                         body = ReadBody(stream, contentLength);
                     }
                     string target = "";
+                    string method = "";
                     string[] parts = requestLine.Split(' ');
                     if (parts.Length >= 2)
                     {
+                        method = parts[0];
                         target = parts[1];
                     }
                     // 路径不在本次登录的回调形状里就当杂音：浏览器会自动请求
                     // favicon，端口扫描器也会乱连，而 `_hit` 只有一次机会——
                     // 让杂音吃掉它，真正的回调就进不来了。
-                    bool ignored = !PathMatches(target);
+                    bool ignored = !MethodMatches(method) || !PathMatches(target, method, body);
                     WriteResponse(stream, ignored ? 404 : 200);
                     if (ignored)
                     {
@@ -240,6 +242,13 @@ namespace TokenFarmLogin
             }
         }
 
+        /// <summary>回调只可能是浏览器的 GET 跳转或表单 POST，其它方法一律当杂音。</summary>
+        private static bool MethodMatches(string method)
+        {
+            return string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase);
+        }
+
         /// <summary>
         /// 请求路径是否匹配本次登录的回调形状。
         ///
@@ -247,7 +256,7 @@ namespace TokenFarmLogin
         /// （前缀，如 AutoClaw 的 `/auth/callback-`）。两个都没给时**放行
         /// 一切**——那是老服务端的 manifest，宁可多收一个杂音也不要漏掉回调。
         /// </summary>
-        private bool PathMatches(string target)
+        private bool PathMatches(string target, string method, string body)
         {
             if (target.Length == 0)
             {
@@ -278,9 +287,16 @@ namespace TokenFarmLogin
                 return true;
             }
             // DevEco 的 appid 1009 在部分版本上把表单 POST 到 `/`（授权页里
-            // 写死的地址随上游版本变过）。路径对不上但有表单体时仍然收下：
-            // 服务端会按参数名解析，`code` 不匹配就会被它拒掉，不存在放行风险。
-            return _path.Length > 0 && path == "/";
+            // 写死的地址随上游版本变过）。路径对不上但**带表单体的 POST** 时
+            // 仍然收下：服务端会按参数名解析，`code` 不匹配就会被它拒掉。
+            //
+            // 必须同时要求 POST 与非空表单体：只认路径 `/` 的话，端口扫描器
+            // 或浏览器随便一个 GET `/` 就会把一次性回调吃掉（真正带 code 的
+            // 那次反而被 404），这正是 `_hit` 只有一次机会时最坏的情况。
+            return _path.Length > 0
+                && path == "/"
+                && string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase)
+                && body.Length > 0;
         }
 
         private static string ReadHead(NetworkStream stream)

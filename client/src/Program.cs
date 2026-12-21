@@ -1,6 +1,8 @@
 using System;
+using System.IO;
 using System.Net;
 using System.Reflection;
+using System.Text;
 using System.Windows.Forms;
 
 namespace TokenFarmLogin
@@ -50,6 +52,21 @@ namespace TokenFarmLogin
             }
             // 证书校验保持系统默认：登录器会把凭据送回面板，这里不能放水。
 
+            // 兜底：任何没被业务代码接住的异常都写一份日志到
+            // `%APPDATA%\token-farm-login\error.log`，并给用户一句人话，
+            // 而不是让 WinForms 默认的英文崩溃对话框把窗口直接带走。
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+            Application.ThreadException += delegate(object sender,
+                                                     System.Threading.ThreadExceptionEventArgs e)
+            {
+                ReportCrash(e.Exception);
+            };
+            AppDomain.CurrentDomain.UnhandledException += delegate(object sender,
+                                                                  UnhandledExceptionEventArgs e)
+            {
+                ReportCrash(e.ExceptionObject as Exception);
+            };
+
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             try
@@ -58,8 +75,43 @@ namespace TokenFarmLogin
             }
             catch (Exception ex)
             {
-                MessageBox.Show(ex.ToString(), "token-farm 登录器",
-                    MessageBoxButtons.OK, MessageBoxIcon.Error);
+                ReportCrash(ex);
+            }
+        }
+
+        /// <summary>把未处理异常追加到本机日志，并提示用户去哪里看。</summary>
+        private static void ReportCrash(Exception ex)
+        {
+            string detail = ex == null ? "未知错误" : ex.ToString();
+            string path = "";
+            try
+            {
+                string dir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                    "token-farm-login");
+                Directory.CreateDirectory(dir);
+                path = Path.Combine(dir, "error.log");
+                File.AppendAllText(path,
+                    "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "] "
+                    + detail + Environment.NewLine + Environment.NewLine,
+                    Encoding.UTF8);
+            }
+            catch (Exception)
+            {
+                // 日志写不进去也不能再抛异常。
+            }
+            string text = "登录器遇到未处理的错误：" + Environment.NewLine
+                + (ex == null ? detail : ex.Message)
+                + (path.Length > 0 ? Environment.NewLine + Environment.NewLine
+                    + "详情已写入：" + path : "");
+            try
+            {
+                MessageBox.Show(text, "token-farm 登录器", MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+            }
+            catch (Exception)
+            {
+                // 界面已经不可用。
             }
         }
     }
