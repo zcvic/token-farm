@@ -215,10 +215,10 @@ CI 打包时固定了文件排序、mtime 与属主，并让 gzip 不写时间�
 
 ## 发布包里放哪些文档
 
-发布包只装**用户文档**（`docs/` 下的 13 篇：使用指南、功能一览、界面预览、开发与架构、
-安全说明、API Token、账号出口线路、安全审查报告、发布包签名、页面监控、QQ 机器人、
-Prometheus 指标、Qoder 接入），外加 `docs/images/` 里的截图。名单在
-`.github/workflows/release.yml` 的 `docs-pack` 段，由
+发布包只装**用户文档**（`docs/` 下 README 引用闭包里的那些：使用指南、功能一览、
+界面预览、开发与架构、安全说明、API Token、账号出口线路、安全审查报告、发布包签名、
+页面监控、QQ 机器人、Prometheus 指标、各平台接入指南等），外加 `docs/images/`
+里的截图。名单在 `.github/workflows/release.yml` 的 `docs-pack` 段，由
 `server/tests/test_docs_packaging.py` 双向守着（README 链到的必须在名单里；名单里
 不许有 README 链不到的），打包时还有一道反向核对（包内 `docs/` 出现计划外文件即失败）。
 
