@@ -15,8 +15,9 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import config, db, iputil, keysvc, platforms, upstreamsvc
 from ..platforms import settings as platform_settings
-from ..services import (metrics, modelcatalog, modelmap, modelpolicy, requestctx,
-                        upstreamtimeout, wbforward)
+from ..services import (capacity, metrics, modelcatalog, modelmap, modelpolicy,
+                        requestctx, upstreamtimeout, wbforward, wb2api)
+from ..services import combo as combo_service
 from ..config import _env_int
 from ..routers.codex_models import codex_catalog
 from ..routers.security import get_config as get_security_config
@@ -1007,6 +1008,190 @@ def key_usage(request: Request):
         # 这几个数字是面板**已记录**的值，读取时刻即 snapshot_at；不是向上游现问的。
         'snapshot_at': now,
         'data_source': 'panel-recorded',
+    }
+
+
+# ── 模型可用容量（G-P1-1）────────────────────────────────
+# 只读回答「这个模型现在有几号能服务」，供面板 / 脚本在发请求前判断容量，
+# 不必靠 503 撞出来。两个数的口径见 `services/capacity.py`：
+#
+#   · available_accounts       —— 账号级可用的号数（停用 / 仅签到 / 冷却 /
+#     熔断降权 / 刷新风险 / 在途占满都排除）；
+#   · model_available_accounts —— 再排掉该模型专属的限制（WorkBuddy 的 6004
+#     模型级限流）。平台适配器的账号没有模型维度，两者相同。
+#
+# 鉴权走 `_authorize`（与 chat 同一套密钥 / IP / 版本 / 白名单 / 频控）；模型
+# 隐藏名单命中时**不报 404**，只把 `model_available_accounts` 归零——隐藏是
+# 「不该被调用」，不是「不存在」，与参考实现口径一致。
+def _adapter_realm_of_model(adapter, model: str) -> str | None:
+    """平台适配器按目录判定的版本；判不出 / 抛异常都按「不分版本」处理。"""
+    try:
+        realm = adapter.realm_of_model(model)
+    except Exception as exc:  # noqa: BLE001 —— 判定失败不该让容量查询失败
+        logger.debug('平台 %s 判定模型版本失败：%s', adapter.name, exc)
+        return None
+    return realm or None
+
+
+async def _capacity_status(key: dict, *, ip: str, requested: str,
+                           effective: str, ua: str | None,
+                           cache: dict) -> tuple[dict | None, JSONResponse | None]:
+    """取密钥绑定分组的 `/status`；同一次容量查询内只取一次（组合成员共用）。"""
+    if 'value' in cache:
+        return cache['value']
+    upstream, err = _upstream_for(key, ip=ip, model=requested,
+                                  mapped=effective, ua=ua)
+    if err is not None:
+        cache['value'] = (None, err)
+        return cache['value']
+    try:
+        status = await wb2api.get_status(
+            base_url=upstream.get('base_url'),
+            api_key=upstreamsvc.forward_api_key(upstream))
+    except Exception as exc:  # noqa: BLE001
+        status = {'connected': False, 'error': str(exc)}
+    if not isinstance(status, dict) or not status.get('connected'):
+        detail = status.get('error') if isinstance(status, dict) else None
+        resp = _oai_error(f'上游不可用: {detail or "未连接"}', 503,
+                          'api_error', 'upstream_unavailable')
+        cache['value'] = (None, resp)
+    else:
+        cache['value'] = (status, None)
+    return cache['value']
+
+
+_MAX_COMBO_DEPTH = 4
+
+
+async def _combo_capacity(combo_name: str, *, key: dict, ip: str,
+                          requested: str, ua: str | None, cache: dict,
+                          depth: int) -> tuple[int, int, JSONResponse | None]:
+    """组合容量 = 启用成员容量之和（成员可带版本）。
+
+    组合没有自己的账号，直接按虚拟平台返回 0 会把「配了账号的组合」说成没
+    容量。逐成员按各自平台口径求和；WorkBuddy 成员复用同一份 `/status` 快照。
+    成员指向组合时按深度上限截断，防止配置成环时递归失控。
+    """
+    if depth >= _MAX_COMBO_DEPTH:
+        return 0, 0, None
+    combo = combo_service.cached(combo_name)
+    if combo is None:
+        return 0, 0, None
+    model_available = 0
+    available = 0
+    for member in combo_service.enabled_members(combo):
+        platform_name = str(member.get('platform') or '').strip().lower()
+        member_model = str(member.get('model') or '').strip()
+        if not platform_name or not member_model:
+            continue
+        adapter = platforms.get(platform_name)
+        if adapter is None:
+            continue
+        if adapter.name == 'combo':
+            sub_model, sub_available, err = await _combo_capacity(
+                member_model, key=key, ip=ip, requested=requested, ua=ua,
+                cache=cache, depth=depth + 1)
+            if err is not None:
+                return 0, 0, err
+            model_available += sub_model
+            available += sub_available
+            continue
+        if not getattr(adapter, 'routable', True):
+            # WorkBuddy 成员：版本写在模型名前缀里，账号在密钥绑定的上游池。
+            status, err = await _capacity_status(
+                key, ip=ip, requested=requested, effective=member_model,
+                ua=ua, cache=cache)
+            if err is not None:
+                return 0, 0, err
+            m, a = capacity.workbuddy_counts(
+                status.get('accounts') or [], model=member_model,
+                realm=db.realm_of_model(member_model))
+        else:
+            realm = (str(member.get('realm') or '').strip()
+                     if getattr(adapter, 'realm_aware', False) else '') or None
+            if not realm:
+                realm = _adapter_realm_of_model(adapter, member_model)
+            try:
+                accounts = adapter.list_accounts()
+            except Exception as exc:  # noqa: BLE001 —— 单个成员异常不拖垮整次查询
+                logger.debug('容量查询：平台 %s 账号列表不可用：%s',
+                             adapter.name, exc)
+                continue
+            m, a = capacity.platform_counts(accounts, realm=realm)
+        model_available += m
+        available += a
+    return model_available, available, None
+
+
+async def _capacity_counts(model: str, *, route, key: dict, ip: str,
+                           requested: str, ua: str | None, cache: dict,
+                           depth: int = 0) -> tuple[int, int, JSONResponse | None]:
+    """按路由来源算 `(model_available, available, error_response)`。"""
+    if route is not None:
+        platform_name, bare_model, realm_hint = route
+        adapter = platforms.get(platform_name)
+        if adapter is None:
+            return 0, 0, None
+        if adapter.name == 'combo':
+            return await _combo_capacity(
+                bare_model, key=key, ip=ip, requested=requested, ua=ua,
+                cache=cache, depth=depth)
+        realm = realm_hint or _adapter_realm_of_model(adapter, bare_model)
+        try:
+            accounts = adapter.list_accounts()
+        except Exception as exc:  # noqa: BLE001 —— 容量查询不因单个平台异常失败
+            logger.debug('容量查询：平台 %s 账号列表不可用：%s', adapter.name, exc)
+            return 0, 0, None
+        model_available, available = capacity.platform_counts(accounts,
+                                                              realm=realm)
+        return model_available, available, None
+
+    status, err = await _capacity_status(key, ip=ip, requested=requested,
+                                         effective=model, ua=ua, cache=cache)
+    if err is not None:
+        return 0, 0, err
+    model_available, available = capacity.workbuddy_counts(
+        status.get('accounts') or [], model=model,
+        realm=db.realm_of_model(model))
+    return model_available, available, None
+
+
+@router.get('/v1/capacity')
+async def model_capacity(request: Request):
+    """`GET /v1/capacity?model=`：该模型当前可服务的账号数（G-P1-1）。"""
+    requested = str(request.query_params.get('model') or '').strip()
+    if not requested:
+        return _oai_error('缺少 model 参数', 400, 'invalid_request_error',
+                          'missing_model')
+    mapped = _map_model(requested)
+    effective = mapped or requested
+    route = platforms.route_model(effective)
+    key, ip, err = _authorize(request, requested, mapped=mapped,
+                              platform_model=route is not None)
+    if err is not None:
+        return err
+    ua = request.headers.get('user-agent')
+    model_available, available, err = await _capacity_counts(
+        effective, route=route, key=key, ip=ip, requested=requested,
+        ua=ua, cache={})
+    if err is not None:
+        return err
+    # 可见性策略命中：列表里看不到、点名调用 404，容量按 0 报（不额外暴露原因）。
+    if (modelpolicy.is_hidden(requested)
+            or modelpolicy.is_hidden(effective)
+            or not modelpolicy.is_allowed(requested)
+            or not modelpolicy.is_allowed(effective)
+            or not keysvc.model_allowed(key, requested)):
+        model_available = 0
+    # 与 `/v1/models` / `/v1/usage` 同一口径：管理端点记一条 0-token 日志
+    # （能看到谁在探测），但**不写模型名**——写请求名会让组合卡片的日志把它
+    # 当成一次真实调用（`combo/fast` 出现在成员列表里却没有成员），也会在
+    # 日志页的模型筛选中混进一堆探活行。
+    _record(key, ip, '', '', 200, 0, 0, 0, ua, None, False)
+    return {
+        'model': effective,
+        'model_available_accounts': int(model_available),
+        'available_accounts': int(available),
     }
 
 
