@@ -165,6 +165,54 @@
 #     `code=710012001` 时碰巧能发现。`POST /alice/user/launch/core` 另给
 #     `data.web_id` / `data.ttwid`，可用于导入时回填 `webId`。
 #     → client.probe、constants.SETTING_PATH / LAUNCH_PATH
+#   · 账号资料 / 会话归属：`GET https://accounts.doubao.com/passport/account/info/v2/`
+#     （query `account_sdk_source=web` / `sdk_version=2.2.11-doubao.0` /
+#     `device_platform=web` / `aid=497858`，客户端 `entry-cli-router/main.js`
+#     的 `e8()` 原样参数；带整段 Cookie）。
+#     2026-12-21 真实桌面 Cookie 实测：`data.app_id=1044603`（**即使请求里的
+#     `aid` 传的是 497858**——`app_id` 是会话自己的，不是请求参数）、
+#     `name` / `screen_name` / `avatar_url` / `mobile="133******41"` /
+#     `user_id_str=1607956949108364`。
+#     失效也是 HTTP 200：`{"message":"error","data":{"error_code":13,
+#     "name":"account_info_error","description":"会话过期，请重新登录"}}`，
+#     只能看 `error_code` 判失效。
+#     用途：① 判桌面 / 网页会话（`app_id` 497858 = 网页，1044603 / 582478 = 桌面）
+#     → `localAppId`，决定参数与能否自动签到；② 回填昵称 / 邮箱。
+#     → client.account_info、store.session_kind、adapter.refresh_account /
+#     adapter._profile_patch、platforms/doubao/login.py
+#   · 网页登录：字节 Passport 的扫码 / 短信要 `sign` / `a_bogus` /
+#     `x-tt-passport-aid-sign` 三层签名（参考仓 README 自己也说确认环节会失败），
+#     因此**不做**扫码 / 短信，走「打开 `https://www.doubao.com/chat/` → 用户登录
+#     → 整段 Cookie 粘回 / 登录器用 CDP 从独立浏览器窗口读回」这一种
+#     （`loginclient._FLOWS['doubao'] = web_paste`，`_BROWSER['doubao']` 读
+#     `doubao.com` 域下 `sessionid` / `sid_tt`）。提交时调 `account_info` 校验：
+#     `error_code != 0` → 401 拒绝；通过后按探到的 `app_id` 写 `localAppId`
+#     （没探到才按网页会话 497858 兜底），回填昵称 / 邮箱，`source='web'`。
+#     → platforms/doubao/login.py、loginclient._FLOWS / _BROWSER
+#   · 手工导入仍是离线路径（`import_account` 不联网）：`source='web'` 时
+#     `localAppId` 缺省 497858，其余按桌面 1044603。手工粘贴的网页 Cookie 若没标
+#     来源，会在 `refresh_account`（回填资料时纠正归属）或签到那次 `710010702`
+#     之后用 Passport 确认并改判，之后不再重复失败。
+#     → adapter.import_account / refresh_account / checkin
+#   · 从本机桌面客户端导入（`import_from_desktop`，离线）：只读
+#     `%LOCALAPPDATA%\DoubaoWork\User Data\{Default\Network\Cookies, Local State}`。
+#     2026-12-21 实测该库 29 条 `.doubao.com` Cookie（`sessionid` / `sid_tt` /
+#     `ttwid` / `s_v_web_id` / `odin_tt` / `passport_csrf_token` …），全部是
+#     `v10` + AES-256-GCM，master key = `Local State` 的 `os_crypt.encrypted_key`
+#     剥 `DPAPI` 前缀后经 `CryptUnprotectData` 解出，明文前 32 字节是
+#     `sha256(host_key)` 域哈希。⚠️ **导入前要完全退出客户端**（含托盘图标）：
+#     客户端运行期间独占 `Cookies` 库，2026-12-21 实测 `CreateFileW`（带
+#     `FILE_SHARE_READ|WRITE|DELETE`）直接返回 `ERROR_SHARING_VIOLATION`，共享读
+#     救不了。读不了时 `import_from_desktop` 返回的 `message` 明确提示「先完全退出
+#     客户端」，与「没有登录态」区分开（`desktop.read_accounts()` 返回
+#     `(entries, error)`）。解密与扫库的公共实现在 `platforms/chromium.py`
+#     （`read_error` / `cookie_rows` / `master_key` / `decrypt_value`），密码学原语在
+#     `platforms/_os_crypt.py`。
+#     导入口径：`.doubao.com` 与 `www.doubao.com` 合并成**一条**账号（按 host
+#     分组会把同一登录态导成两条）；登录态只认 `sessionid` / `sid_tt` /
+#     `session_tt`——`ttwid` / `s_v_web_id` 是设备指纹，未登录也有值，当登录态会
+#     把「打开过但没登录」的机器导进来。`localAppId` 落 1044603（桌面会话）。
+#     → platforms/doubao/desktop.py、adapter.import_from_desktop
 #   · 上游**不返回 usage**：参考实现按「输出字符 ÷ 1.7」估算。本仓沿用同一口径
 #     （`constants.CHARS_PER_TOKEN`），并在代码 / 文档里标明这是估算值、不能拿去对账。
 #     → chat.StreamTranslator.usage_dict
@@ -233,11 +281,12 @@
 #     写）、遇到 502 自动去掉旧 id 用压平历史重试一次。复用可用平台设置
 #     `conversation_reuse` 关闭。
 #     → server/platforms/doubao/conversations.py、chat.history_digest、adapter
-#   · **扫码登录**：Passport `get_qrcode` 在客户端侧带 `sign` / `a_bogus` /
+#   · **登录**：Passport `get_qrcode` 在客户端侧带 `sign` / `a_bogus` /
 #     `x-tt-passport-aid-sign` 三层签名；参考仓 README 明说内置参数能出码但 App
-#     确认环节仍可能失败，**推荐抓包导入 Cookie**。本仓因此
-#     `supports_web_login=False`，只提供抓包导入——提供一个必然失败的入口只会误导
-#     用户。
+#     确认环节仍可能失败，**推荐抓包导入 Cookie**。本仓不提供扫码 / 短信入口，
+#     但提供「网页登录」：打开登录页后粘贴整段 Cookie，登录器（`web_paste` +
+#     `_BROWSER`）还能自动从独立浏览器窗口读回；提交时用 Passport 资料接口
+#     校验并识别会话归属（见「协议事实」里的账号资料一条）。
 #   · **SSE 心跳**：参考实现按 `heartbeat_seconds` 补 `: ping` 防中间层判超时。本仓
 #     的流式出口由网关统一管理，豆包上游本身有心跳事件，暂不额外补帧。
 #   · **agent 工具链**：MCP server（`72c8ffe82b` / `6f26ba01d2` 的 MCP / agent
@@ -247,7 +296,8 @@
 #     失败重试（`cf4a7f3af9`，避免流式请求卡成空响应）。本仓是纯文本转发，
 #     工具调用由下游客户端执行；在网关里执行本地命令既违背单向转发边界，
 #     也没有可信的工作目录与权限模型。
-#   · **扫码登录 `aid=497858`**（`660fbc4aa3`）：本仓只支持抓包导入 Cookie，见上。
+#   · **扫码登录 `aid=497858`**（`660fbc4aa3`）：本仓不提供扫码登录（Passport 三层
+#     签名），只提供「打开登录页 → 粘贴 / 读浏览器 Cookie」的网页登录，见上。
 #   · 不引入参考仓的 HTTP 服务、面板、密钥分发与按密钥用量统计（本仓的密钥 /
 #     白名单 / 统计是同一套）。
 #   · 不做批量注册、验证码绕过、风控规避；仅限本人及亲属授权账号。

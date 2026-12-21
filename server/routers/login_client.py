@@ -229,7 +229,7 @@ async def login_callback(login_id: str, body: dict = Body(...),
     form = str(payload.get('body') or '').strip()
     if form and '?' not in callback and '=' in form:
         callback = callback + '?' + form
-    # Tabbit / Discovery 这条「回调」其实是**整段网页 Cookie**（16 KB 上限，
+    # Tabbit / Discovery / 豆包这条「回调」其实是**整段网页 Cookie**（16 KB 上限，
     # 见 platforms/tabbit/login.py 的 `_MAX_PASTE_LEN`）。8 KB 会在浏览器
     # Cookie 多几个域时就误报「回调地址过长」，所以对齐适配器的上限。
     if len(callback) > 16 * 1024:

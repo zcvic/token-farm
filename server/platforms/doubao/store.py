@@ -90,14 +90,19 @@ def normalize_cookie(raw: object) -> str:
 
 
 def has_login(cookie: object) -> bool:
-    """Cookie 里是否至少有一个登录态字段。
+    """Cookie 里是否至少有一个**会话级**登录态字段。
 
     只要求「有一个」而不是全部：豆包的字段集合会随客户端版本变化，缺
     `passport_csrf_token` 时对话仍然可用；反过来一个都没有必然 401，导入时
     就该拒绝，而不是等到第一次对话才报错。
+
+    但「有一个」指的是 `sessionid` / `sid_tt` / `session_tt`（见
+    `constants.SESSION_FIELDS`），**不是**任何认识的字段：`ttwid` /
+    `s_v_web_id` / `odin_tt` 是设备指纹，打开过一次客户端就有值，认它们会让
+    一条未登录的 Cookie 导入成功、然后在第一次对话时才 401。
     """
     jar = parse_cookie(cookie)
-    return any(jar.get(field) for field in C.COOKIE_FIELDS)
+    return any(jar.get(field) for field in C.SESSION_FIELDS)
 
 
 def cookie_summary(cookie: object) -> dict:
@@ -201,6 +206,37 @@ def is_disabled(account: dict) -> bool:
 def is_checkin_only(account: dict) -> bool:
     """「仅签到」位：不参与推理选号（不消耗额度），签到照常。"""
     return bool(account.get('checkinOnly'))
+
+
+# ── 会话归属（桌面 / 网页）──────────────────────────────────
+DESKTOP = 'desktop'
+WEB = 'web'
+UNKNOWN_KIND = ''
+
+
+def session_kind(app_id: object) -> str:
+    """把 `localAppId` / Passport 的 `app_id` 归成 `desktop` / `web` / `''`。
+
+    为什么要归一而不是直接比 `== 497858`：桌面端历史上用过两个 aid（2.40 的
+    `582478` 与 2.41.x 的 `1044603`），两者都是桌面会话；把「已知桌面 aid」
+    列出来比「只认一个」稳，也让 `checkin_eligible` 与 `client._query` 用同一
+    口径判断。未知值（用户手填 / 上游新增 aid）按桌面处理：桌面参数对网页
+    Cookie 仍然可用，反过来（网页参数发给桌面会话）才会让对话失败。
+
+    `app_id` 为空的账号（导入时没填、也没探到）同样按桌面处理——老账号文件
+    里就有这种，改判定会让它们突然不能自动签到。
+    """
+    value = str(app_id or '').strip()
+    if not value:
+        return UNKNOWN_KIND
+    if value == C.WEB_LOCAL_APP_ID:
+        return WEB
+    return DESKTOP
+
+
+def checkin_allowed(app_id: object) -> bool:
+    """只有**确认是网页会话**才不允许接口签到，未知一律放行。"""
+    return session_kind(app_id) != WEB
 
 
 # ── 读 ─────────────────────────────────────────────────────

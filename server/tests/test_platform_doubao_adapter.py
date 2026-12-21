@@ -84,8 +84,13 @@ class DoubaoStoreTest(unittest.TestCase):
         self.assertEqual(store.normalize_cookie(raw),
                          'sessionid=a; sid_tt=b; ttwid=c')
 
-    def test_has_login_accepts_any_known_field(self) -> None:
-        self.assertTrue(store.has_login('ttwid=only-one'))
+    def test_has_login_requires_session_field(self) -> None:
+        """设备指纹不算登录态：`ttwid` 打开过客户端就有，认它等于导入废号。"""
+        self.assertTrue(store.has_login('sessionid=only-one'))
+        self.assertTrue(store.has_login('sid_tt=only-one'))
+        self.assertTrue(store.has_login('session_tt=only-one'))
+        self.assertFalse(store.has_login('ttwid=only-one'))
+        self.assertFalse(store.has_login('s_v_web_id=1; passport_csrf_token=2'))
         self.assertFalse(store.has_login('foo=1; bar=2'))
         self.assertFalse(store.has_login(''))
 
@@ -1119,6 +1124,62 @@ class DoubaoClientTest(unittest.TestCase):
         out = asyncio.run(run())
         self.assertEqual(out['state'], 'unknown')
 
+    def test_account_info_returns_session_app_id_and_profile(self) -> None:
+        """Passport 资料接口：`app_id` 是会话归属，`name` 用来回填昵称。"""
+        payload = {
+            'message': 'success',
+            'data': {'app_id': 1044603, 'user_id_str': '1607956949108364',
+                     'name': 'A柒', 'screen_name': 'A柒', 'email': '',
+                     'mobile': '133******41',
+                     'avatar_url': 'https://p3-passport.example/a.png'},
+        }
+
+        def reply(request):
+            self.assertIn('/passport/account/info/v2/', str(request.url))
+            self.assertIn('account_sdk_source=web', str(request.url))
+            return httpx.Response(200, json=payload)
+
+        async def run():
+            with mock.patch.object(config, 'http_client',
+                                   lambda *a, **k: _client(reply)):
+                return await client.account_info(self._account())
+
+        out = asyncio.run(run())
+        self.assertEqual(out['state'], 'ok')
+        self.assertEqual(out['app_id'], '1044603')
+        self.assertEqual(out['name'], 'A柒')
+        self.assertEqual(out['uid'], '1607956949108364')
+
+    def test_account_info_error_code_13_is_invalid(self) -> None:
+        """失效也是 HTTP 200，只能读 `data.error_code`（2026-12-21 实测形状）。"""
+        payload = {'message': 'error',
+                   'data': {'description': '会话过期，请重新登录',
+                            'error_code': 13, 'name': 'account_info_error',
+                            'session_key': '', 'user_id': 0}}
+
+        def reply(request):
+            return httpx.Response(200, json=payload)
+
+        async def run():
+            with mock.patch.object(config, 'http_client',
+                                   lambda *a, **k: _client(reply)):
+                return await client.account_info(self._account())
+
+        out = asyncio.run(run())
+        self.assertEqual(out['state'], 'invalid')
+        self.assertIn('会话过期', out['message'])
+
+    def test_account_info_without_data_is_unknown(self) -> None:
+        def reply(request):
+            return httpx.Response(200, json={'message': 'success', 'data': {}})
+
+        async def run():
+            with mock.patch.object(config, 'http_client',
+                                   lambda *a, **k: _client(reply)):
+                return await client.account_info(self._account())
+
+        self.assertEqual(asyncio.run(run())['state'], 'unknown')
+
     def test_checkin_raises_401_for_business_login_expiry(self) -> None:
         envelope = {'data': None, 'code': 710012001,
                     'msg': '登录已过期，请重新登录'}
@@ -1193,6 +1254,23 @@ class DoubaoAdapterTest(unittest.TestCase):
         self.assertEqual(store.read_account(public['uid'])['localAppId'],
                          C.DEFAULT_LOCAL_APP_ID)
 
+    def test_import_from_web_login_defaults_to_web_app_id(self) -> None:
+        """`source='web'` 没带 `localAppId` 时按网页会话（497858），不能签到。
+
+        网页登录 / 浏览器读到的 Cookie 是网页会话；落成桌面默认值会让它去调
+        签到接口（710010702，还可能吞掉当天额度）。
+        """
+        public = self.adapter.import_account(
+            {'cookie': _COOKIE, 'source': 'web'})
+        self.assertEqual(public['local_app_id'], C.WEB_LOCAL_APP_ID)
+        self.assertFalse(self.adapter.checkin_eligible(public))
+        # 显式给的 `localAppId`（登录模块探到的 Passport `app_id`）优先。
+        explicit = self.adapter.import_account(
+            {'cookie': 'sessionid=another-session; sid_tt=2',
+             'source': 'web', 'localAppId': C.DEFAULT_LOCAL_APP_ID})
+        self.assertEqual(explicit['local_app_id'], C.DEFAULT_LOCAL_APP_ID)
+        self.assertTrue(self.adapter.checkin_eligible(explicit))
+
     def test_import_rejects_cookie_without_login_state(self) -> None:
         with self.assertRaises(PlatformError) as ctx:
             self.adapter.import_account({'cookie': 'foo=1; bar=2'})
@@ -1206,9 +1284,49 @@ class DoubaoAdapterTest(unittest.TestCase):
         async def fake_probe(account, **kwargs):
             return {'state': 'ok', 'message': ''}
 
-        with mock.patch.object(client, 'probe', new=fake_probe):
+        async def fake_info(account, **kwargs):
+            return {'state': 'unknown', 'message': ''}
+
+        with mock.patch.object(client, 'probe', new=fake_probe), \
+                mock.patch.object(client, 'account_info', new=fake_info):
             public = asyncio.run(self.adapter.refresh_account('db_1'))
         self.assertEqual(public['login_state'], '正常')
+
+    def test_refresh_account_fills_profile_and_fixes_web_session(self) -> None:
+        """探活后顺手回填昵称、纠正判错归属的会话（网页 Cookie 不能自动签到）。"""
+        self._seed(localAppId=C.DEFAULT_LOCAL_APP_ID)
+
+        async def fake_probe(account, **kwargs):
+            return {'state': 'ok', 'message': ''}
+
+        async def fake_info(account, **kwargs):
+            return {'state': 'ok', 'app_id': C.WEB_LOCAL_APP_ID,
+                    'name': 'A柒', 'email': 'a@b.c'}
+
+        with mock.patch.object(client, 'probe', new=fake_probe), \
+                mock.patch.object(client, 'account_info', new=fake_info):
+            public = asyncio.run(self.adapter.refresh_account('db_1'))
+        self.assertEqual(public['nickname'], 'A柒')
+        self.assertEqual(public['email'], 'a@b.c')
+        self.assertEqual(public['local_app_id'], C.WEB_LOCAL_APP_ID)
+        self.assertFalse(self.adapter.checkin_eligible(public))
+
+    def test_refresh_account_keeps_desktop_aid_between_known_values(self) -> None:
+        """两个桌面 aid（582478 / 1044603）之间不该来回改号。"""
+        self._seed(localAppId='582478')
+
+        async def fake_probe(account, **kwargs):
+            return {'state': 'ok', 'message': ''}
+
+        async def fake_info(account, **kwargs):
+            return {'state': 'ok', 'app_id': C.DEFAULT_LOCAL_APP_ID,
+                    'name': 'A柒'}
+
+        with mock.patch.object(client, 'probe', new=fake_probe), \
+                mock.patch.object(client, 'account_info', new=fake_info):
+            public = asyncio.run(self.adapter.refresh_account('db_1'))
+        self.assertEqual(public['local_app_id'], '582478')
+        self.assertTrue(self.adapter.checkin_eligible(public))
 
     def test_refresh_account_raises_401_when_cookie_invalid(self) -> None:
         self._seed()
@@ -1216,11 +1334,85 @@ class DoubaoAdapterTest(unittest.TestCase):
         async def fake_probe(account, **kwargs):
             return {'state': 'invalid', 'message': 'Cookie 无效'}
 
-        with mock.patch.object(client, 'probe', new=fake_probe):
+        async def fake_info(account, **kwargs):
+            raise AssertionError('登录已失效时不该再查资料')
+
+        with mock.patch.object(client, 'probe', new=fake_probe), \
+                mock.patch.object(client, 'account_info', new=fake_info):
             with self.assertRaises(PlatformError) as ctx:
                 asyncio.run(self.adapter.refresh_account('db_1'))
         self.assertEqual(ctx.exception.status, 401)
         self.assertEqual(store.read_account('db_1')['loginState'], '登录已失效')
+
+    # ── 网页登录 ──────────────────────────────────────────
+    def test_web_login_records_session_app_id_and_profile(self) -> None:
+        """网页登录：校验 Cookie、按 Passport 的 app_id 写归属、回填昵称。"""
+        started = self.adapter.login_start(realm='cn', mode='qr')
+        login_id = started['login_id']
+        self.assertEqual(started['url'], C.LOGIN_URL)
+        self.assertEqual(started['status'], 'pending')
+
+        seen: list[dict] = []
+
+        async def fake_info(account, **kwargs):
+            seen.append(account)
+            return {'state': 'ok', 'app_id': '497858', 'name': 'A柒',
+                    'email': ''}
+
+        with mock.patch.object(client, 'account_info', new=fake_info):
+            out = self.adapter.login_submit_callback(login_id, _COOKIE)
+        self.assertEqual(out['status'], 'success')
+        self.assertEqual(seen[0]['cookie'], _COOKIE)
+        account = out['account']
+        self.assertEqual(account['local_app_id'], C.WEB_LOCAL_APP_ID)
+        self.assertEqual(account['nickname'], 'A柒')
+        self.assertEqual(account['source'], 'web')
+        self.assertFalse(self.adapter.checkin_eligible(account))
+        self.assertEqual(self.adapter.login_poll(login_id)['status'], 'success')
+        self.assertTrue(self.adapter.login_cancel(login_id))
+
+    def test_web_login_rejects_expired_cookie(self) -> None:
+        started = self.adapter.login_start()
+        login_id = started['login_id']
+
+        async def fake_info(account, **kwargs):
+            return {'state': 'invalid', 'message': '会话过期，请重新登录'}
+
+        with mock.patch.object(client, 'account_info', new=fake_info):
+            with self.assertRaises(PlatformError) as ctx:
+                self.adapter.login_submit_callback(
+                    login_id, 'sessionid=dead; sid_tt=dead')
+        self.assertEqual(ctx.exception.status, 401)
+        self.assertEqual(ctx.exception.code, 'login_invalid_cookie')
+        self.assertEqual(self.adapter.login_poll(login_id)['status'], 'error')
+        self.adapter.login_cancel(login_id)
+
+    def test_web_login_falls_back_to_probe_when_account_info_unknown(self) -> None:
+        started = self.adapter.login_start()
+        login_id = started['login_id']
+
+        async def fake_info(account, **kwargs):
+            return {'state': 'unknown', 'message': '连接失败'}
+
+        async def fake_probe(account, **kwargs):
+            return {'state': 'ok', 'message': ''}
+
+        with mock.patch.object(client, 'account_info', new=fake_info), \
+                mock.patch.object(client, 'probe', new=fake_probe):
+            out = self.adapter.login_submit_callback(login_id, _COOKIE)
+        self.assertEqual(out['status'], 'success')
+        # 没探到 app_id 时按网页会话兜底。
+        self.assertEqual(out['account']['local_app_id'], C.WEB_LOCAL_APP_ID)
+        self.adapter.login_cancel(login_id)
+
+    def test_web_login_rejects_paste_without_login_fields(self) -> None:
+        started = self.adapter.login_start()
+        login_id = started['login_id']
+        with self.assertRaises(PlatformError) as ctx:
+            self.adapter.login_submit_callback(login_id, 'foo=1; bar=2')
+        self.assertEqual(ctx.exception.status, 400)
+        self.assertEqual(ctx.exception.code, 'login_no_credential')
+        self.adapter.login_cancel(login_id)
 
     # ── 模型目录 ──────────────────────────────────────────
     def test_list_models_is_offline_and_prefixed(self) -> None:
@@ -1301,6 +1493,159 @@ class DoubaoAdapterTest(unittest.TestCase):
                          'person-glm-5-3-261111')
         self.assertEqual(self.adapter.upstream_model('vendor-custom-key-9000'),
                          'vendor-custom-key-9000', '目录外的 key 原样透传')
+
+    # ── 从本机客户端导入 ──────────────────────────────────
+    def test_desktop_import_merges_hosts_into_one_account(self) -> None:
+        """同一份登录态散在 `.doubao.com` 与 `www.doubao.com`，要合并成一条。
+
+        按 host 分组会把桌面端导成两个账号（一个只有 sessionid、一个只有
+        `s_v_web_id`），号池里立刻多一条废号。
+        """
+        from server.platforms import chromium
+        from server.platforms.doubao import desktop
+
+        rows = [
+            ('.doubao.com', 'sessionid', b'', 'sid-abc'),
+            ('.doubao.com', 'sid_tt', b'', 'sid-abc'),
+            ('.doubao.com', 'ttwid', b'', 'tt-1'),
+            ('www.doubao.com', 's_v_web_id', b'', 'verify_1'),
+            # 别的域不该进来。
+            ('.feishu.cn', 'session', b'', 'nope'),
+        ]
+        with mock.patch.object(desktop, 'profile_dirs',
+                               return_value=[Path('x')]), \
+                mock.patch.object(chromium, 'cookie_db',
+                                  return_value=Path('x/Cookies')), \
+                mock.patch.object(chromium, 'read_error', return_value=''), \
+                mock.patch.object(chromium, 'master_key', return_value=None), \
+                mock.patch.object(chromium, 'cookie_rows', return_value=rows):
+            entries, error = desktop.read_accounts()
+        self.assertEqual(error, '')
+        self.assertEqual(len(entries), 1)
+        entry = entries[0]
+        self.assertEqual(entry['source'], 'desktop')
+        self.assertEqual(entry['localAppId'], C.DEFAULT_LOCAL_APP_ID)
+        jar = store.parse_cookie(entry['cookie'])
+        self.assertEqual(jar['sessionid'], 'sid-abc')
+        self.assertEqual(jar['s_v_web_id'], 'verify_1')
+        self.assertNotIn('session', jar)
+
+    def test_desktop_import_ignores_device_fingerprint_only(self) -> None:
+        """只有 `ttwid` / `s_v_web_id` 不算登录态——打开过客户端但没登录也会写。"""
+        from server.platforms import chromium
+        from server.platforms.doubao import desktop
+
+        rows = [
+            ('.doubao.com', 'ttwid', b'', 'tt-1'),
+            ('www.doubao.com', 's_v_web_id', b'', 'verify_1'),
+        ]
+        with mock.patch.object(desktop, 'profile_dirs',
+                               return_value=[Path('x')]), \
+                mock.patch.object(chromium, 'cookie_db',
+                                  return_value=Path('x/Cookies')), \
+                mock.patch.object(chromium, 'read_error', return_value=''), \
+                mock.patch.object(chromium, 'master_key', return_value=None), \
+                mock.patch.object(chromium, 'cookie_rows', return_value=rows):
+            entries, error = desktop.read_accounts()
+        self.assertEqual(entries, [])
+        # 读得到、只是没登录：不该报「请退出客户端」。
+        self.assertEqual(error, '')
+
+    def test_desktop_import_reports_locked_cookie_db(self) -> None:
+        """客户端开着时库被独占：要回报「先退出客户端」，而不是「没有登录」。
+
+        2026-12-21 实测：豆包客户端运行时 `CreateFileW` 直接
+        `ERROR_SHARING_VIOLATION`，共享位救不了——面板必须给出可执行的提示。
+        """
+        from server.platforms import chromium
+        from server.platforms.doubao import desktop
+
+        locked = 'Cookie 库正被客户端独占，请先完全退出客户端（含托盘图标）再点导入'
+        with mock.patch.object(desktop, 'profile_dirs',
+                               return_value=[Path('x')]), \
+                mock.patch.object(chromium, 'cookie_db',
+                                  return_value=Path('x/Cookies')), \
+                mock.patch.object(chromium, 'read_error', return_value=locked):
+            entries, error = desktop.read_accounts()
+        self.assertEqual(entries, [])
+        self.assertEqual(error, locked)
+
+    def test_desktop_import_decrypts_v10_rows(self) -> None:
+        """`encrypted_value` 要按 `v10` 解开，并剥掉 Chromium >= 130 的域哈希。"""
+        import hashlib
+        from server.platforms import chromium
+        from server.platforms.doubao import desktop
+
+        host = '.doubao.com'
+        plain = hashlib.sha256(host.encode()).digest() + b'sid-from-v10'
+        rows = [(host, 'sessionid', b'v10' + b'\x00' * 12 + b'\x00' * 16, '')]
+        with mock.patch.object(desktop, 'profile_dirs',
+                               return_value=[Path('x')]), \
+                mock.patch.object(chromium, 'cookie_db',
+                                  return_value=Path('x/Cookies')), \
+                mock.patch.object(chromium, 'read_error', return_value=''), \
+                mock.patch.object(chromium, 'master_key',
+                                  return_value=b'k' * 32), \
+                mock.patch.object(chromium, 'cookie_rows', return_value=rows), \
+                mock.patch.object(chromium._os_crypt, 'aes_gcm_decrypt',
+                                  return_value=plain):
+            entries, _ = desktop.read_accounts()
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(store.parse_cookie(entries[0]['cookie'])['sessionid'],
+                         'sid-from-v10')
+
+    def test_import_from_desktop_reports_sources_and_accounts(self) -> None:
+        """适配器把桌面端导入装配成与手工导入一致的返回结构。"""
+        from server.platforms.doubao import desktop
+
+        with mock.patch.object(desktop, 'read_accounts',
+                               return_value=([{'cookie': _COOKIE,
+                                               'source': 'desktop',
+                                               'localAppId': C.DEFAULT_LOCAL_APP_ID}],
+                                             '')), \
+                mock.patch.object(desktop, 'storage_paths',
+                                  return_value=[{'path': 'x', 'user': 'Default'}]):
+            out = self.adapter.import_from_desktop()
+        self.assertEqual(out['platform'], 'doubao')
+        self.assertEqual(out['sources'], [{'path': 'x', 'user': 'Default'}])
+        self.assertEqual(out['failed'], [])
+        self.assertEqual(out['message'], '')
+        self.assertEqual(len(out['imported']), 1)
+        account = out['imported'][0]
+        self.assertEqual(account['source'], 'desktop')
+        self.assertEqual(account['local_app_id'], C.DEFAULT_LOCAL_APP_ID)
+        # 桌面会话可以自动签到。
+        self.assertTrue(self.adapter.checkin_eligible(account))
+
+    def test_import_from_desktop_surfaces_lock_message(self) -> None:
+        """库被锁住时把原因透传给面板（与「没有登录态」区分开）。"""
+        from server.platforms.doubao import desktop
+
+        with mock.patch.object(desktop, 'read_accounts',
+                               return_value=([], '请先退出客户端')), \
+                mock.patch.object(desktop, 'storage_paths', return_value=[]):
+            out = self.adapter.import_from_desktop()
+        self.assertEqual(out['imported'], [])
+        self.assertEqual(out['message'], '请先退出客户端')
+
+    def test_import_from_desktop_is_offline_and_never_raises(self) -> None:
+        """读不到 / 解不开只是空列表；一条坏凭据也只进 `failed`。"""
+        from server.platforms.doubao import desktop
+
+        with mock.patch.object(desktop, 'read_accounts', return_value=([], '')), \
+                mock.patch.object(desktop, 'storage_paths', return_value=[]):
+            out = self.adapter.import_from_desktop()
+        self.assertEqual(out['imported'], [])
+        self.assertEqual(out['failed'], [])
+
+        bad = [{'cookie': 'foo=1; bar=2', 'source': 'desktop'}]
+        with mock.patch.object(desktop, 'read_accounts',
+                               return_value=(bad, '')), \
+                mock.patch.object(desktop, 'storage_paths', return_value=[]):
+            out = self.adapter.import_from_desktop()
+        self.assertEqual(out['imported'], [])
+        self.assertEqual(len(out['failed']), 1)
+        self.assertEqual(out['failed'][0]['code'], 'invalid_account')
 
     # ── 选号 / 冷却 ───────────────────────────────────────
     def test_candidates_skip_disabled_checkin_only_and_cooling(self) -> None:
@@ -1943,12 +2288,43 @@ class DoubaoAdapterTest(unittest.TestCase):
                     calls.append(account)
                     return payload
 
-                with mock.patch.object(client, 'checkin', new=fake_checkin):
+                async def fake_info(account, **kwargs):
+                    return {'state': 'unknown', 'message': ''}
+
+                with mock.patch.object(client, 'checkin', new=fake_checkin), \
+                        mock.patch.object(client, 'account_info', new=fake_info):
                     out = asyncio.run(self.adapter.checkin('db_1'))
                 self.assertFalse(out['ok'])
                 self.assertEqual(out['earned_credit'], 0)
                 raw = store.read_account('db_1')
                 self.assertEqual(raw['checkin']['last_result'], expected)
+
+    def test_checkin_710010702_reclassifies_web_session(self) -> None:
+        """手工粘贴的网页 Cookie 没标来源时，靠签到时那一次 710010702 改判。
+
+        导入是离线路径（没法验证会话归属），默认按桌面处理；第一次签到被拒后
+        用 Passport 的 `app_id` 确认是网页会话，写回 `localAppId`，之后不再重复
+        失败。
+        """
+        self._seed(localAppId=C.DEFAULT_LOCAL_APP_ID)
+
+        async def fake_checkin(account, **kwargs):
+            return {'ok': False, 'already': False, 'code': 'upstream_error',
+                    'upstream_code': 710010702, 'message': '上游拒绝',
+                    'reward': '', 'reward_amount': 0, 'days': None}
+
+        async def fake_info(account, **kwargs):
+            return {'state': 'ok', 'app_id': C.WEB_LOCAL_APP_ID, 'name': 'A柒'}
+
+        with mock.patch.object(client, 'checkin', new=fake_checkin), \
+                mock.patch.object(client, 'account_info', new=fake_info):
+            out = asyncio.run(self.adapter.checkin('db_1'))
+        self.assertIn('网页会话', out['message'])
+        raw = store.read_account('db_1')
+        self.assertEqual(raw['localAppId'], C.WEB_LOCAL_APP_ID)
+        self.assertEqual(raw['nickname'], 'A柒')
+        self.assertEqual(raw['checkin']['last_result'], 'no_campaign')
+        self.assertFalse(self.adapter.checkin_eligible(raw))
 
     def test_checkin_skips_web_cookie_without_calling_upstream(self) -> None:
         # 网页版 Cookie 自动签到会被上游 710010702 拒绝，甚至吞额度：

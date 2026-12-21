@@ -127,11 +127,14 @@ class DoubaoAdapter(PlatformAdapter):
     label = '豆包（Doubao）'
     # 每日签到（`POST /alice/ug/campaign/landing/checkin`）。
     supports_checkin = True
-    # 扫码登录需要 Passport 三层签名，社区实现也不稳（参考仓 README 明说）。
-    # 这里只支持抓包导入 Cookie，不提供一个必然失败的登录入口。
-    supports_web_login = False
+    # 网页登录：打开 www.doubao.com 登录 → 粘贴 / 由登录器读整段 Cookie。
+    # 没有扫码 / 短信（字节 Passport 要三层签名），但也不是「只能自己抓包」：
+    # 见 `platforms/doubao/login.py` 的说明。
+    supports_web_login = True
     # 凭证就是已登录 www.doubao.com 的整段网页 Cookie，面板允许直接粘贴。
     supports_cookie_import = True
+    # 从本机桌面客户端（DoubaoWork）只读导入 Cookie：见 `desktop.py`。
+    supports_desktop_import = True
     # 单区域平台。
     realm_aware = False
     homepage = 'https://www.doubao.com'
@@ -181,7 +184,18 @@ class DoubaoAdapter(PlatformAdapter):
 
         接受 `{account: {...}}` 与扁平对象两种形状；`cookie` / `cookies` /
         `token` 都按 Cookie 处理。导入阶段**不联网**，探活在 `refresh_account`
-        或第一次对话时发生。
+        或第一次对话时发生——这也是「手工粘贴一份过期 Cookie」不该报错的原因。
+
+        `source` 决定没传 `localAppId` 时的默认会话类型：
+
+          · `web` —— 网页登录 / 浏览器读到的 Cookie，一定是网页会话
+            （`aid=497858`，不能自动签到）。`platforms/doubao/login.py` 走这条，
+            并且**优先**用 Passport 探到的真实 `app_id`；
+          · 其它（`manual` / `desktop` / 未传）—— 按桌面会话，与老账号文件一致。
+
+        注意「导入」与「识别」是两件事：`source` 只描述**这份 Cookie 从哪来**，
+        真正的会话归属由 `app_id`（Passport 的 `data.app_id`）回答。两者冲突时
+        以 `app_id` 为准（`login.py` 会把探到的值原样传进来）。
         """
         if not isinstance(payload, dict):
             raise PlatformError('账号必须是 JSON 对象', status=400,
@@ -196,8 +210,8 @@ class DoubaoAdapter(PlatformAdapter):
                                 code='invalid_account')
         if not store.has_login(cookie):
             raise PlatformError(
-                'Cookie 里没有登录态字段（需要 sessionid / sid_tt / ttwid 之一），'
-                '请从已登录的 www.doubao.com 复制完整 Cookie',
+                'Cookie 里没有登录态字段（需要 sessionid / sid_tt / session_tt '
+                '之一），请从已登录的 www.doubao.com 复制完整 Cookie',
                 status=400, code='invalid_account')
 
         try:
@@ -207,6 +221,12 @@ class DoubaoAdapter(PlatformAdapter):
                                 code='invalid_account') from exc
 
         old = store.read_account(uid) or {}
+        source = _pick(raw, 'source') or str(old.get('source') or 'manual')
+        app_id = _pick(raw, 'localAppId', 'local_app_id', 'appId') \
+            or str(old.get('localAppId') or '')
+        if not app_id:
+            app_id = C.WEB_LOCAL_APP_ID if source == store.WEB \
+                else C.DEFAULT_LOCAL_APP_ID
         account = {
             **old,
             'uid': uid,
@@ -215,14 +235,13 @@ class DoubaoAdapter(PlatformAdapter):
             or str(old.get('deviceId') or ''),
             'webId': _pick(raw, 'webId', 'web_id')
             or str(old.get('webId') or ''),
-            'localAppId': _pick(raw, 'localAppId', 'local_app_id', 'appId')
-            or str(old.get('localAppId') or C.DEFAULT_LOCAL_APP_ID),
+            'localAppId': app_id,
             'name': _pick(raw, 'name') or str(old.get('name') or ''),
             'nickname': _pick(raw, 'nickname', 'displayName')
             or str(old.get('nickname') or ''),
             'email': _pick(raw, 'email') or str(old.get('email') or ''),
             'proxy': _pick(raw, 'proxy', 'egress') or str(old.get('proxy') or ''),
-            'source': _pick(raw, 'source') or str(old.get('source') or 'manual'),
+            'source': source,
             'lastRefreshError': '',
             'loginState': '正常',
         }
@@ -236,9 +255,49 @@ class DoubaoAdapter(PlatformAdapter):
         self._credits.pop(uid, None)
         return store.delete_account(account_id)
 
+    # ── 从本机客户端导入 ──────────────────────────────────
+    def import_from_desktop(self, *, realm: str | None = None) -> dict:
+        """从本机豆包桌面客户端（DoubaoWork）只读导入已登录的 Cookie。
+
+        接口返回结构与手工导入一致。客户端没装 / 没登录 / 解密失败都只是
+        返回空列表，由前端提示用户先在客户端里登录，而不是把整次导入报红。
+
+        客户端**运行时独占** `Cookies` 库，这时读不到——`message` 会明确说
+        「请先退出客户端」，与「没有登录」区分开（两者该做的动作不同）。
+
+        桌面会话按 `localAppId=1044603` 落库（能自动签到）；真正的会话归属
+        仍以 Passport 的 `app_id` 为准，`refresh_account` 会再核一次。
+        """
+        from . import desktop  # noqa: PLC0415 —— 只在此处加载 Windows 相关依赖
+
+        entries, error = desktop.read_accounts()
+        imported: list[dict] = []
+        failed: list[dict] = []
+        for entry in entries:
+            try:
+                imported.append(self.import_account(entry))
+            except PlatformError as exc:
+                failed.append({'error': exc.message, 'code': exc.code})
+            except ValueError as exc:
+                failed.append({'error': str(exc), 'code': 'invalid_account'})
+        return {
+            'platform': self.name,
+            'sources': desktop.storage_paths(),
+            'imported': imported,
+            'failed': failed,
+            # 读不了（锁住 / 权限）与「没有登录态」是两件事，面板文案不同。
+            'message': error,
+        }
+
     async def refresh_account(self, account_id: str, *,
                               force: bool = False) -> dict:
-        """Cookie 探活（不是续期）：豆包没有 refresh token。"""
+        """Cookie 探活（不是续期）：豆包没有 refresh token。
+
+        探活之后还会做一次 Passport 资料查询（`client.account_info`）：那份回包
+        带着 `app_id`——**会话自己的**应用 id——所以顺手把「网页会话被当成桌面
+        会话」的老账号纠正过来（网页会话不能自动签到，查询参数也不一样），
+        并把昵称 / 邮箱补上。资料查询失败只影响资料与归属判断，不影响探活结论。
+        """
         account = self._require(account_id)
         uid = str(account.get('uid') or '')
         if not self._cookie_of(account):
@@ -257,6 +316,7 @@ class DoubaoAdapter(PlatformAdapter):
         elif state == 'ok':
             patch['loginState'] = '正常'
             patch['lastRefreshError'] = ''
+            patch.update(await self._profile_patch(account))
         else:
             patch['lastRefreshError'] = str(out.get('message') or '')[:200]
         saved = store.patch_account(uid, patch)
@@ -267,6 +327,55 @@ class DoubaoAdapter(PlatformAdapter):
                                 status=401, code='login_expired')
         return store.public_account(saved)
 
+    async def _profile_patch(self, account: dict) -> dict:
+        """用 Passport 资料补昵称 / 邮箱，并纠正会话归属（只返回要写的字段）。"""
+        try:
+            info = await client.account_info(
+                account, proxy=self._proxy_for(account),
+                timeout=runtime_settings.credits_timeout(self.name))
+        except Exception:  # noqa: BLE001 —— 资料是锦上添花，不能把刷新打挂
+            logger.debug('doubao account_info failed', exc_info=True)
+            return {}
+        if str(info.get('state') or '') != 'ok':
+            return {}
+        patch: dict[str, Any] = {}
+        nickname = str(info.get('name') or '').strip()
+        if nickname:
+            patch['nickname'] = nickname
+        email = str(info.get('email') or '').strip()
+        if email:
+            patch['email'] = email
+        # 归一后比较：桌面端的两个历史 aid 之间不该来回改号，但「网页 ↔ 桌面」
+        # 判错一次就会让签到/参数一直用错上下文，必须纠正。
+        detected = str(info.get('app_id') or '').strip()
+        current = str(account.get('localAppId') or '').strip()
+        if detected and not current:
+            patch['localAppId'] = detected
+        elif detected and store.session_kind(detected) \
+                != store.session_kind(current):
+            patch['localAppId'] = detected
+        return patch
+
+    # ── 网页登录 ──────────────────────────────────────────
+    def login_start(self, *, realm: str | None = None,
+                    mode: str | None = None) -> dict:
+        """打开豆包登录页，由用户粘贴 Cookie 或登录器从浏览器读出来提交。"""
+        from . import login as loginmod  # noqa: PLC0415 —— login 反向依赖 adapter
+        return loginmod.start(realm, mode or '')
+
+    def login_poll(self, login_id: str) -> dict:
+        from . import login as loginmod  # noqa: PLC0415
+        return loginmod.poll(login_id)
+
+    def login_cancel(self, login_id: str) -> bool:
+        from . import login as loginmod  # noqa: PLC0415
+        return loginmod.cancel(login_id)
+
+    def login_submit_callback(self, login_id: str, callback: str) -> dict:
+        """把整段 Cookie 交给登录模块：校验、识别会话归属、回填资料并落盘。"""
+        from . import login as loginmod  # noqa: PLC0415
+        return loginmod.submit_callback(login_id, callback)
+
     # ── 任务 ──────────────────────────────────────────────
     def checkin_eligible(self, account: dict) -> bool:
         """网页版 Cookie（`localAppId=497858`）不参与自动签到。
@@ -276,11 +385,13 @@ class DoubaoAdapter(PlatformAdapter):
         用这个钩子跳过这类账号，而不是每天记一条注定失败的流水。
 
         两种键都要认：内部账号文件用 `localAppId`，对外结构（批量签到拿到的
-        是 `list_accounts()` 的公开条目）用 `local_app_id`。
+        是 `list_accounts()` 的公开条目）用 `local_app_id`。判定本身在
+        `store.checkin_allowed`：只有**确认**是网页会话才拦，`app_id` 未知的
+        老账号照常签到（否则会凭空停掉一批本来能签的桌面号）。
         """
         app_id = str(account.get('localAppId')
                      or account.get('local_app_id') or '').strip()
-        return app_id != C.WEB_LOCAL_APP_ID
+        return store.checkin_allowed(app_id)
 
     async def checkin(self, account_id: str) -> dict:
         """每日签到。上游按自然日幂等，重复调用不会多发。"""
@@ -332,8 +443,25 @@ class DoubaoAdapter(PlatformAdapter):
         else:
             last_result = 'error'
 
+        # `710010702` 还有一种解释：这份 Cookie 其实是**网页会话**（活动按客户端
+        # 版本放行）。手工粘贴的 Cookie 导入时没法联网验证归属，就会落到桌面默认
+        # 值上，于是每天再失败一次、还可能第一次就吞掉当天额度。这里用 Passport
+        # 的 `app_id` 确认一次，确认是网页会话就改判：写回 `localAppId`，之后的
+        # `checkin_eligible` 直接跳过它。
+        extra: dict[str, Any] = {}
+        if last_result == 'upstream_error' and store.checkin_allowed(
+                account.get('localAppId')):
+            profile = await self._profile_patch(account)
+            if store.session_kind(profile.get('localAppId')) == store.WEB:
+                extra = profile
+                last_result = 'no_campaign'
+                message = ('这份 Cookie 是网页会话（app_id='
+                           f'{profile.get("localAppId")}），上游不放行接口签到；'
+                           '请在豆包客户端手动签到，对话与额度查询正常')
+
         try:
             store.patch_account(uid, {
+                **extra,
                 'checkin': {
                     'last_at': int(time.time()),
                     'last_result': last_result,

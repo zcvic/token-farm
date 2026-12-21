@@ -90,11 +90,14 @@ _FLOWS: dict[str, str] = {
     # 标成 `qr` 而不是让它落到兜底的 `server_relay`——两者客户端行为相同，
     # 但界面提示不同（「扫码」而不是「浏览器授权」）。
     'dumate': QR,
-    # Tabbit / Discovery 的 `login_submit_callback` 收的是**整段 Cookie**
+    # Tabbit / Discovery / 豆包 的 `login_submit_callback` 收的是**整段 Cookie**
     # （不是回调地址）：远端部署时服务端读不到用户电脑上的浏览器 Cookie，
     # 必须由客户端打开登录页、让用户把 Cookie 粘回来。
     'tabbit': WEB_PASTE,
     'discovery': WEB_PASTE,
+    # 豆包只有这一种网页登录（字节 Passport 的扫码 / 短信要三层签名）；客户端
+    # 走 `web_paste` 时还会用 `browser` 清单起独立浏览器窗口自动读 Cookie。
+    'doubao': WEB_PASTE,
 }
 
 # 按区域的差异（AutoClaw：国内是短信，国际是 OAuth 回环）

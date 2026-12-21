@@ -39,7 +39,7 @@ powershell -ExecutionPolicy Bypass -File client\build.ps1
    | 设备码 | Qoder / Kilo / Cline / MiniMax | 登录器弹出设备码（已复制到剪贴板） |
    | 扫码 | Loomy / DuMate | 登录器弹出二维码；微信若要绑手机号会接着收验证码 |
    | 网页登录 + 浏览器 Cookie | Tabbit / Discovery / 豆包 / 灵犀 / Coze 等 | 自动打开独立浏览器窗口，登录完成自动读 Cookie；也可点「从浏览器登录」 |
-   | 网页 Cookie / 凭据 | 豆包、灵犀、ModelScope 等 | 点「导入凭据」粘贴整段 Cookie 或账号 JSON |
+   | 网页 Cookie / 凭据 | 灵犀 / ModelScope / 豆包（兜底）等 | 点「导入凭据」粘贴整段 Cookie 或账号 JSON；这条路不联网校验，能走「开始登录」就优先走 |
    | 分项导入 | 白鹿、墨宝、AStudio、Meoo、DevEco | 每个字段一个框（DevEco 是 accessToken / jwtToken） |
    | 从本机导入 | DevEco / Trae / Raccoon / Loomy / DuMate / Qoder | 直接读本机官方客户端 / CLI 已保存的登录态，不用手抄 token（Qoder 仅 CLI；一次可导入多个账号） |
 

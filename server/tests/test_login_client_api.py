@@ -231,6 +231,11 @@ class ClientApiRouteTest(_RouteTest):
         for item in body['platforms']:
             self.assertIn('flows', item)
             self.assertTrue(item['flows'])
+        items = {p['name']: p for p in body['platforms']}
+        # 豆包走网页登录（粘贴 / 浏览器读 Cookie），不是手工导入：
+        # 它要由服务端校验 Cookie 并识别会话归属，兜底成 `cookie` 就绕过了那一步。
+        self.assertEqual(items['doubao']['flows']['default'], loginclient.WEB_PASTE)
+        self.assertIn('sessionid', items['doubao']['browser']['names'])
 
     def test_device_token_cannot_call_admin_routes(self) -> None:
         """设备令牌不是管理员令牌：它连设备管理都碰不到。"""
@@ -269,14 +274,15 @@ class ClientApiRouteTest(_RouteTest):
         self.assertEqual(r.status_code, 400, r.text)
 
     def test_callback_accepts_a_long_cookie(self) -> None:
-        """Tabbit / Discovery 收的是整段 Cookie（上限 16 KB），不能被 8 KB 卡掉。"""
+        """Tabbit / Discovery / 豆包 收的是整段 Cookie（上限 16 KB），不能被 8 KB 卡掉。"""
         token = self._pair_device()
         cookie = 'x' * (9 * 1024)
-        r = self.c.post('/api/login-client/login/abc/callback',
-                        json={'platform': 'tabbit', 'url': cookie},
-                        headers=self._bearer(token))
-        # 不是 400「回调内容过长」即可：会话不存在会返回 404，那是正常的下一步。
-        self.assertNotEqual(r.status_code, 400, r.text)
+        for platform in ('tabbit', 'doubao'):
+            r = self.c.post('/api/login-client/login/abc/callback',
+                            json={'platform': platform, 'url': cookie},
+                            headers=self._bearer(token))
+            # 不是 400「回调内容过长」即可：会话不存在会返回 404，那是正常的下一步。
+            self.assertNotEqual(r.status_code, 400, platform + ': ' + r.text)
 
     def test_import_requires_account_object(self) -> None:
         token = self._pair_device()

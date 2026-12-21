@@ -135,7 +135,7 @@ DELETE /api/login-client/devices/{id}         # 删除
 |---|---|
 | `client_loopback` | 打开授权页；按 `callback_url`（随机端口）或 manifest 的固定端口在本机监听；把原始回调交回面板 |
 | `server_relay` | 只打开授权页；服务端已经能把回调中继回来（没装登录器时的兜底） |
-| `web_paste` | 打开登录页；用户登录后把**整段 Cookie / 会话 JSON** 粘回来（Tabbit / Discovery） |
+| `web_paste` | 打开登录页；用户登录后把**整段 Cookie / 会话 JSON** 粘回来（Tabbit / Discovery / 豆包） |
 | `device_code` | 打开授权页；若轮询结果里带 `user_code` 就显示出来，等用户授权（Qoder / Kilo / Cline / MiniMax） |
 | `qr` / `sms` | 展示二维码 / 收短信验证码，再轮询 |
 | `cookie` / `key` | 粘贴整段 Cookie 或裸凭据，走 `POST /accounts/import` |
@@ -336,10 +336,11 @@ client\dist\TokenFarmLogin.exe.sha256
      独立浏览器窗口**：在窗口里完成登录即可，登录器读到登录态 Cookie 自动收尾
      （也可以直接点「从浏览器登录」按钮走这条路，不点「开始登录」也行）；
    - 微信扫码转「绑手机号」（Loomy）时，登录器会接着收短信验证码；
-5. Cookie / Key 类平台（豆包、灵犀、ModelScope 等）点「导入凭据」，粘贴整段
+5. 支持粘贴凭据的平台（灵犀 / ModelScope 等）也可以点「导入凭据」，粘贴整段
    Cookie 或账号 JSON；同时认两种凭据的（白鹿、墨宝、AStudio、Meoo、DevEco）会
    分项填写——API Key 和网页 Cookie 各一个框，填错地方服务端只会回一句看不懂的
-   提示。
+   提示。网页登录平台（豆包 / 灵犀 / Tabbit 等）的「导入凭据」只是兜底：它**不
+   联网校验**，Cookie 过期要等第一次对话才发现，能走「开始登录」就优先走那条。
 6. 装了官方客户端 / CLI 的平台（DevEco、Trae、Raccoon、Loomy、DuMate、Qoder）
    还有第三条路：点「从本机导入」，登录器按 manifest 的 `local_import` 读本机
    已保存的登录态，服务端解密后直接入库——不用手抄 token，也不用再登录一次
@@ -363,7 +364,11 @@ client\dist\TokenFarmLogin.exe.sha256
   （服务端会在下一次 `poll` 里带上同一个码，但客户端刻意不反复弹窗打扰用户）。
   码已经在剪贴板里了，粘贴即可。
 - **`local_import` 依赖官方客户端已登录**：本机没登录过就没有凭据文件，登录器
-  会列出它找过的路径，并提示改用「导入凭据」手贴。
+  会列出它找过的路径，并提示改用「导入凭据」手贴。Chromium 系客户端（Tabbit /
+  Coze / 豆包）的 Cookie 库**不走**这条：解密需要 `Local State` 的 DPAPI 主密钥，
+  而客户端刻意不解密（它只按路径读文件），所以 manifest 里没有 `local_import`
+  清单，「从本机导入」只在**面板**里出现（服务端与客户端同机时才有意义）。远程
+  部署时豆包改用「网页登录」或粘贴 Cookie。
 - **macOS / Linux**：客户端目前只做 Windows。跨平台的关键成本不在回调（任何
   语言都能占端口），而在 Cookie：Windows 现在靠「调起浏览器 + CDP」，跨到
   macOS / Linux 时同样的套路改改进程路径与 WS 客户端即可，不依赖 WebView2 /
@@ -387,4 +392,5 @@ client\dist\TokenFarmLogin.exe.sha256
 | 「从浏览器登录」说没找到 Chrome / Edge / Brave | 本机没有这三者之一；安装其一，或改用「粘贴 Cookie」 |
 | 「从浏览器登录」打开了窗口但一直「等待登录」 | 确认是在**那个独立窗口**里登录，不是自己常用的浏览器；临时配置里没有已登录的会话 |
 | 「从浏览器登录」报「调试端口没有就绪」 | 端口被瞬时占用或安全软件拦截；重新点一次「从浏览器登录」 |
+| 「粘贴 Cookie」提示没找到登录态字段（豆包） | 要的是整段 Cookie，且必须含 `sessionid` / `sid_tt` / `session_tt` 之一；只复制 `ttwid` / `s_v_web_id` 这类设备指纹不算登录（打开过网页就会有值） |
 | 提示「面板要求登录器版本不低于 …」 | 服务端已经用上新字段了，旧客户端按旧理解解析只会「点了没反应」；到发布页下载最新的 `TokenFarmLogin.exe` |

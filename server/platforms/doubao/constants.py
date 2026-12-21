@@ -31,6 +31,9 @@ from __future__ import annotations
 
 # ── 上游 ────────────────────────────────────────────────────
 BASE_URL = 'https://www.doubao.com'
+# 网页版登录入口：登录功能（`platforms/doubao/login.py`）让用户在这里登录，
+# 再把整段 Cookie 交回来。
+LOGIN_URL = 'https://www.doubao.com/chat/'
 CHAT_PATH = '/chat/completion'
 CHECKIN_PATH = '/alice/ug/campaign/landing/checkin'
 # 只读的签到活动面板（`daily_signin` 任务、今日是否已签、连签天数、待领额度）。
@@ -49,6 +52,23 @@ SETTING_PATH = '/samantha/user/setting/get'
 # 启动信息（只读，POST `{}`）：`data.web_id` / `data.ttwid`。桌面端 Cookie 导入
 # 时可用它回填 `webId`，比从 Cookie 里反解 `s_v_web_id` 可靠。
 LAUNCH_PATH = '/alice/user/launch/core'
+
+# Passport 账号资料（只读，GET）：昵称 / 头像 / 手机号 / **会话所属的 app_id**。
+#
+# 为什么值得多打这一个接口：
+#   · `data.app_id` 是**会话自己的**应用 id，不由请求参数决定——2026-12-21 实测，
+#     桌面 Cookie 无论 `aid` 传 497858 还是 1044603，都返回 `app_id=1044603`；
+#   · 于是它能回答「这份 Cookie 是桌面会话还是网页会话」，这正是
+#     `adapter.checkin_eligible` / `client._query` 需要的那一位（网页 Cookie
+#     不能自动签到，也要换一套查询参数）；
+#   · 顺带回填昵称，面板不用只显示 `db_<hash>`。
+#
+# 失效形状也是 HTTP 200：`{"data":{"error_code":13,"name":"account_info_error",
+# "description":"会话过期，请重新登录"},"message":"error"}`，识别看 `error_code`。
+ACCOUNT_INFO_URL = 'https://accounts.doubao.com/passport/account/info/v2/'
+# 网页 SDK 的固定参数（客户端 `entry-cli-router/main.js` 里 `e8()` 的原样值）。
+ACCOUNT_SDK_SOURCE = 'web'
+ACCOUNT_SDK_VERSION = '2.2.11-doubao.0'
 
 # 上游不认 OpenAI 的 `model`，只认豆包内部的 `model_item_key`。空模型名补
 # 这个（参考实现的 `default_model`）。
@@ -127,9 +147,14 @@ PWSH_VERSION = '7.6.4'
 # 签到活动场景（实测：桌面端「每日签到」）。
 CHECKIN_SCENE = 'pc_incentive_task_mvp_v3'
 
-# Cookie 里必须至少有一个登录态字段，否则请求必然 401。
-COOKIE_FIELDS = ('sessionid', 'sid_tt', 'session_tt', 'ttwid', 's_v_web_id',
-                 'odin_tt', 'passport_csrf_token', 'passport_csrf_token_default')
+# 会话级字段：有其中一个才算「已登录」，一个都没有则请求必然 401。
+#
+# 为什么**不**把 `ttwid` / `s_v_web_id` / `odin_tt` 算进来：它们是设备指纹，
+# 未登录的访客也会被写入（打开过一次客户端或网页就有值），拿它当登录态会
+# 导入一条永远 401 的账号；`passport_csrf_token` 只是 CSRF 令牌，同理。
+# 手工粘贴、网页登录（`login.py`）与本机导入（`desktop.py`）三条路共用这一份
+# 判断，避免出现「导入成功但第一次对话就失败」。
+SESSION_FIELDS = ('sessionid', 'sid_tt', 'session_tt')
 
 # 默认本地应用 id：与桌面端的 `aid` 一致。真实客户端的
 # `agent_task_param.local_app_id` 就是 `String(getParam("aid"))`

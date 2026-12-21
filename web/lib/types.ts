@@ -3318,6 +3318,11 @@ export interface PlatformImportResult {
   failed: {uid?: string; error: string; code?: string}[];
   /** 一键导入时还会带上读取过的客户端存储路径 */
   sources?: string[];
+  /**
+   * 一键导入没导到账号时的原因说明（例如豆包客户端还开着、Cookie 库被独占）；
+   * 与「没有登录态」的默认文案区分开，面板直接展示这条。
+   */
+  message?: string;
 }
 
 /**

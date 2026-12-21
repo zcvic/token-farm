@@ -405,7 +405,7 @@ namespace TokenFarmLogin
     /// </summary>
     internal sealed class BrowserCookieForm : Form
     {
-        // 服务端对整段 Cookie 有 16KB 上限（见 discovery / tabbit 的
+        // 服务端对整段 Cookie 有 16KB 上限（见 discovery / tabbit / 豆包 的
         // `_MAX_PASTE_LEN`）；留一点余量，先带登录态那些。
         private const int MaxHeaderChars = 15 * 1024;
 

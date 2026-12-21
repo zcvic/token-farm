@@ -728,3 +728,85 @@ async def probe(account: dict, *, proxy: str | None = None,
         return {'state': 'unknown',
                 'message': '上游未返回 is_login，登录态未知'}
     return {'state': 'ok', 'message': ''}
+
+
+def _account_info_params(account: dict) -> dict[str, str]:
+    """Passport 账号资料接口的查询参数。
+
+    `aid` 一律用网页 SDK 的 497858：这个接口属于网页账号体系（客户端
+    `entry-cli-router/main.js` 也是这么调的）。它**不决定**返回的 `app_id`——
+    那份会话属于哪个应用由 Cookie 自己决定，实测桌面 Cookie 传 497858 仍然
+    回 `app_id=1044603`，所以这里不需要按账号切参数。
+    """
+    return {
+        'account_sdk_source': C.ACCOUNT_SDK_SOURCE,
+        'sdk_version': C.ACCOUNT_SDK_VERSION,
+        'device_platform': 'web',
+        'aid': C.WEB_LOCAL_APP_ID,
+        'device_id': store.device_of(account),
+    }
+
+
+async def account_info(account: dict, *, proxy: str | None = None,
+                       timeout: float = C.QUOTA_TIMEOUT) -> dict:
+    """Passport 账号资料：`{state, message, app_id, name, email, mobile, ...}`。
+
+    两个用途合在一次请求里完成：
+
+      · **判会话归属**：`data.app_id` 是 497858（网页）还是 1044603 / 582478
+        （桌面）。这决定要不要按网页端下发查询参数、能不能自动签到；
+      · **回填资料**：`name` / `screen_name` / `avatar_url`，账号列表不必只显示
+        `db_<hash>`。
+
+    失效形状（HTTP 200）：`{"message":"error","data":{"error_code":13,
+    "name":"account_info_error","description":"会话过期，请重新登录"}}`。
+    `error_code` != 0 一律按 `invalid`，`description` 原样回给界面。
+
+    **不抛异常**，与 `probe` 同口径：登录流程要靠 `invalid` 拒绝坏 Cookie，
+    刷新要靠 `unknown` 保留原状态，都不该变成异常。
+    """
+    cookie = str(account.get('cookie') or '')
+    if not cookie:
+        return {'state': 'invalid', 'message': '缺少 Cookie'}
+    try:
+        async with config.http_client(
+                httpx.Timeout(timeout, connect=10),
+                proxy=_selected_proxy(proxy), lane='doubao') as client:
+            response = await client.get(
+                C.ACCOUNT_INFO_URL, params=_account_info_params(account),
+                headers=_web_headers(cookie))
+    except httpx.HTTPError as exc:
+        return {'state': 'unknown', 'message': f'连接失败：{exc}'}
+
+    payload = _json(response)
+    body = payload if isinstance(payload, dict) else {}
+    data = body.get('data') if isinstance(body.get('data'), dict) else {}
+    if response.status_code in (401, 403):
+        return {'state': 'invalid',
+                'message': _error_text(payload, f'HTTP {response.status_code}')}
+    if response.status_code >= 500:
+        return {'state': 'unknown',
+                'message': _error_text(payload, f'HTTP {response.status_code}')}
+    # `error_code` 是这里唯一可靠的判定位：`message` 只有 success / error，
+    # 而 HTTP 状态码两种情况都是 200。
+    error_code = data.get('error_code')
+    try:
+        failed = int(error_code or 0) != 0
+    except (TypeError, ValueError):
+        failed = bool(error_code)
+    if failed:
+        return {'state': 'invalid',
+                'message': str(data.get('description')
+                               or body.get('message') or '会话过期，请重新登录')}
+    if not data:
+        return {'state': 'unknown', 'message': '上游未返回账号资料'}
+    return {
+        'state': 'ok',
+        'message': '',
+        'app_id': str(data.get('app_id') or '').strip(),
+        'uid': str(data.get('user_id_str') or data.get('user_id') or '').strip(),
+        'name': str(data.get('screen_name') or data.get('name') or '').strip(),
+        'email': str(data.get('email') or '').strip(),
+        'mobile': str(data.get('mobile') or '').strip(),
+        'avatar_url': str(data.get('avatar_url') or '').strip(),
+    }

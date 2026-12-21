@@ -872,9 +872,11 @@ export function PlatformAccountsPanel({
     if (!value) {
       notify.warn(platform === 'tabbit'
         ? t('platforms.loginCallbackRequiredTabbit')
-        : platform === 'discovery'
-          ? t('platforms.loginCallbackRequiredDiscovery')
-          : t('platforms.loginCallbackRequired'));
+        : platform === 'doubao'
+          ? t('platforms.loginCallbackRequiredDoubao')
+          : platform === 'discovery'
+            ? t('platforms.loginCallbackRequiredDiscovery')
+            : t('platforms.loginCallbackRequired'));
       return;
     }
     setCallbackBusy(true);
@@ -934,9 +936,11 @@ export function PlatformAccountsPanel({
         platform, realmAware ? realmScope : undefined);
       notify.dismiss(pending);
       if (!result.imported.length && !result.failed.length) {
-        notify.info(platform === 'tabbit'
+        // 服务端有明确原因（如「Cookie 库被客户端独占，请先退出客户端」）时优先展示，
+        // 不要被「没有登录态」的通用文案盖掉。
+        notify.info(result.message || (platform === 'tabbit'
           ? t('platforms.desktopNoneTabbit')
-          : t('platforms.desktopNone'));
+          : t('platforms.desktopNone')));
       } else if (result.imported.length && !result.failed.length) {
         notify.ok(t('platforms.desktopDone', {n: result.imported.length}));
       } else {
@@ -2663,9 +2667,11 @@ export function PlatformAccountsPanel({
                   <div className="text-[11px] font-medium text-foreground">
                     {platform === 'tabbit'
                       ? t('platforms.loginCallbackLabelTabbit')
-                      : platform === 'discovery'
-                        ? t('platforms.loginCallbackLabelDiscovery')
-                        : t('platforms.loginCallbackLabel')}
+                      : platform === 'doubao'
+                        ? t('platforms.loginCallbackLabelDoubao')
+                        : platform === 'discovery'
+                          ? t('platforms.loginCallbackLabelDiscovery')
+                          : t('platforms.loginCallbackLabel')}
                   </div>
                   <form
                     className="flex items-center gap-1.5"
@@ -2684,9 +2690,11 @@ export function PlatformAccountsPanel({
                               ? t('platforms.loginCallbackPlaceholderAccio')
                               : platform === 'tabbit'
                                 ? t('platforms.loginCallbackPlaceholderTabbit')
-                                : platform === 'discovery'
-                                  ? t('platforms.loginCallbackPlaceholderDiscovery')
-                                  : t('platforms.loginCallbackPlaceholder')}
+                                : platform === 'doubao'
+                                  ? t('platforms.loginCallbackPlaceholderDoubao')
+                                  : platform === 'discovery'
+                                    ? t('platforms.loginCallbackPlaceholderDiscovery')
+                                    : t('platforms.loginCallbackPlaceholder')}
                       className="h-8 rounded-xl text-xs"
                       disabled={callbackBusy}
                       autoComplete="off"
@@ -2701,9 +2709,11 @@ export function PlatformAccountsPanel({
                       {callbackBusy ? <Loader2 className="animate-spin" /> : null}
                       {platform === 'tabbit'
                         ? t('platforms.loginCallbackSubmitTabbit')
-                        : platform === 'discovery'
-                          ? t('platforms.loginCallbackSubmitDiscovery')
-                          : t('platforms.loginCallbackSubmit')}
+                        : platform === 'doubao'
+                          ? t('platforms.loginCallbackSubmitDoubao')
+                          : platform === 'discovery'
+                            ? t('platforms.loginCallbackSubmitDiscovery')
+                            : t('platforms.loginCallbackSubmit')}
                     </Button>
                   </form>
                   <p className="text-[11px] leading-5 text-muted-foreground">
@@ -2717,9 +2727,11 @@ export function PlatformAccountsPanel({
                             ? t('platforms.loginCallbackHintAccio')
                             : platform === 'tabbit'
                               ? t('platforms.loginCallbackHintTabbit')
-                              : platform === 'discovery'
-                                ? t('platforms.loginCallbackHintDiscovery')
-                                : t('platforms.loginCallbackHint')}
+                              : platform === 'doubao'
+                                ? t('platforms.loginCallbackHintDoubao')
+                                : platform === 'discovery'
+                                  ? t('platforms.loginCallbackHintDiscovery')
+                                  : t('platforms.loginCallbackHint')}
                   </p>
                 </div>
               )}

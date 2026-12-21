@@ -694,8 +694,9 @@ Kilo 与 Cline 也不实现 `login_submit_callback`（没有可粘贴的回调�
   `{"api_key": "…", "uaa_token": "…"}` JSON，走同一条校验 / 建 Key 流程；面板与
   浏览器不在同一台机器时靠它完成登录。
 
-Cookie 库被浏览器占用时，实现用共享读把 `Cookies` 及其 WAL 复制到临时目录再查，
-不修改浏览器文件。`DISCOVERY_BROWSER_DATA_DIR` 可覆盖 User Data 目录（测试 / 非标准
+实现把 `Cookies` 及其 WAL 复制到临时目录再查（先尝试共享读打开），不修改浏览器
+文件；若库正被浏览器独占而读不到，则当作这一轮没读到、下一轮再试。
+`DISCOVERY_BROWSER_DATA_DIR` 可覆盖 User Data 目录（测试 / 非标准
 安装）。这条路径**不是** `import_from_desktop`：它只读浏览器 Cookie，不读也不回写
 任何桌面客户端。
 
@@ -1194,6 +1195,33 @@ access token、不能刷新，也没有 userId，导入时按 token 摘要生成
 `storage.json.bak-trae-gateway`，用临时文件 + `os.replace` 原子替换。回写失败
 只记日志，绝不让「同步失败」连累刷新结果。手工粘贴 token 的账号（没有
 `desktopPath`）不会去碰客户端的文件。
+
+**共用的一层：`server/platforms/chromium.py`**
+
+读本机 Chromium 系客户端的 Cookie 库是好几家平台共同的需求（Tabbit / Coze /
+Discovery / 豆包），而「定位 User Data 目录、共享读复制 Cookie 库、`Local State`
+→ DPAPI → master key、`v10` / `v11` → AES-256-GCM → 剥域哈希」这几步与平台无关，
+原先各平台各写一份。现在集中在 `chromium.py`，各平台 `desktop.py` 只留差异：
+
+| 平台 | 读什么 | 认哪些 Cookie |
+| --- | --- | --- |
+| Tabbit | `%LOCALAPPDATA%\Tabbit Browser\User Data` | `web.tabbit.com` / `web.tabbit.ai` 的 `token` / `next-auth.session-token` |
+| Coze | `%APPDATA%\Coze` | `.coze.cn` 的会话字段 |
+| Discovery | 本机 Chrome / Edge / Brave / Chromium | 控制台域的 `uaa-token`，按 `creation_utc` 取最新 |
+| 豆包 | `%LOCALAPPDATA%\DoubaoWork\User Data` | `doubao.com` 子域的 `sessionid` / `sid_tt`（合并多 host 成一条） |
+
+公共层对外只有这些：`user_data_dir` / `cookie_db` / `profile_dirs`（定位）、
+`read_file_shared` / `cookie_rows`（共享读 + 查询）、`master_key` /
+`decrypt_value` / `value_of`（解密）。密码学原语在 `platforms/_os_crypt.py`
+（纯标准库 AES-256-GCM + Windows DPAPI），Qoder 的 vendor 文件也从这里转发，
+不再跨平台 import 别人的私有模块。
+
+`read_file_shared` 用 `FILE_SHARE_READ|WRITE|DELETE` 打开——**对方也共享打开时**
+能读；但 Chromium 系客户端常把 Cookie 库以**独占**方式持有，这时共享位救不了。
+2026-12-21 实测豆包桌面端运行期间 `CreateFileW` 直接返回
+`ERROR_SHARING_VIOLATION`，必须完全退出客户端（含托盘图标）。公共层的
+`read_error` 把这类错误翻译成可执行提示，豆包的 `import_from_desktop` 会带在
+响应的 `message` 里，面板优先展示它，而不是笼统的「没有登录态」。
 
 ### 6.2 令牌自动续期（哪些平台、什么阈值）
 
@@ -1982,20 +2010,46 @@ Qoder 的协议包含 COSY 签名、设备指纹、OAuth 设备授权、模型�
 > Agent 运行时（`sbox` / `cloud-desktop` / `terminal_conpty` /
 > `.doubaowork/agent_mode/workspace`）对应 `agent_task_param` 那组字段，无头
 > 网关不实现（见 14.2 第 3 条）。所以导入桌面客户端的 Cookie 与导入网页 Cookie
-> 等价，不需要单独的 `doubaowork` 平台。
+> 在**协议**上等价，不需要单独的 `doubaowork` 平台；但**会话归属**不同——
+> 桌面会话（`app_id=1044603`）能自动签到，网页会话（`497858`）不能，见 14.1。
 
 ### 14.1 凭据与导入
 
-凭证是**网页 Cookie**：`sessionid` / `sid_tt` / `session` / `ttwid` /
-`s_v_web_id` / `odin_tt` / `passport_csrf_token` 至少有一个（导入时校验，避免
-等第一次对话才 401）。没有 OAuth、没有 refresh token，Cookie 失效只能重新登录
-网页版再抓一次。
+凭证是**网页 Cookie**（`sessionid` / `sid_tt` / `session_tt` / `ttwid` /
+`s_v_web_id` / `odin_tt` / `passport_csrf_token` …）。导入时只要求**会话级**字段
+`sessionid` / `sid_tt` / `session_tt` 至少有一个——`ttwid` / `s_v_web_id` 是设备
+指纹，未登录也有值，认它们会让一条未登录的 Cookie 导入成功、第一次对话才 401。
+没有 OAuth、没有 refresh token，Cookie 失效只能重新登录网页版再抓一次。
 
 - uid 由 `sessionid` 派生（缺失时退到 `sid_tt`，再退到整串 Cookie 的哈希），
   前缀 `db_`；同一份登录态重复导入覆盖同一条账号。
+- **从本机客户端导入**：账号页点「从本机导入」，`desktop.py` 只读扫描
+  `%LOCALAPPDATA%\DoubaoWork\User Data`。Cookie 全在 `.doubao.com` 下（29 条，
+  含 `sessionid` / `sid_tt` / `ttwid` / `s_v_web_id` / `odin_tt` /
+  `passport_csrf_token` 等），是 `v10` + AES-256-GCM，master key 由 DPAPI 保护；
+  解密与共享读走公共层 `platforms/chromium.py`（见 6.1 末尾）。**导入前要完全
+  退出豆包客户端**（含托盘图标）：客户端运行期间独占 `Cookies` 库，2026-12-21
+  实测 `CreateFileW` 返回 `ERROR_SHARING_VIOLATION`；这时接口的 `message` 会提示
+  「先完全退出客户端」，与「没有登录态」区分开，面板优先展示这条说明。
+  `.doubao.com` 与 `www.doubao.com` 的 Cookie
+  合并成一条账号，只认 `sessionid` / `sid_tt` / `session_tt` 为登录态——
+  `ttwid` / `s_v_web_id` 是设备指纹，打开过客户端但没登录也会有值，不能当成已登录。
+  桌面会话按 `localAppId=1044603` 落库，可自动签到。`DOUBAO_USER_DATA_DIR` 可
+  覆盖目录。
 - 面板的「手工导入」支持直接粘贴整段 Cookie（后端认 `{cookie: ...}`），也能粘
-  JSON。**没有**扫码登录：Passport 三层签名在参考实现里自己也不稳，提供一个
-  必然失败的入口只会误导用户。
+  JSON。
+- **网页登录**（面板「网页登录」/ 登录客户端）：打开 `https://www.doubao.com/chat/`，
+  登录后把整段 Cookie 粘回来；登录客户端走 `web_paste` + `_BROWSER['doubao']`，
+  会另开独立浏览器窗口用 CDP 自动读 `doubao.com` 域下的 `sessionid` / `sid_tt`。
+  提交时用 Passport 账号资料接口校验并识别会话归属（见下）。**不做**扫码 / 短信：
+  字节 Passport 的三层签名在参考实现里自己也不稳，提供一个必然失败的入口只会
+  误导用户。
+- **会话归属看 Passport 的 `app_id`**：`GET accounts.doubao.com/passport/account/info/v2/`
+  返回的 `data.app_id` 是**会话自己的**应用 id（实测桌面 Cookie 请求时 `aid`
+  传 497858 仍回 `1044603`），`497858` = 网页会话、`1044603` / `582478` = 桌面
+  会话。登录时按它写 `localAppId`（探不到才按网页 497858 兜底）；`refresh_account`
+  会顺手用同一份回包纠正判错归属的老账号并回填昵称 / 邮箱；签到收到
+  `710010702` 时也会确认一次，确认为网页会话就改判、之后不再重复失败。
 - Cookie 明文只落盘（`data/platforms/doubao/accounts/<uid>.json`，文件锁 + 原子
   替换 + 0600），接口只回摘要（有哪些字段、`sessionid` 尾部 6 位、长度）。
 
@@ -3658,11 +3712,14 @@ Tabbit 的登录在**桌面客户端内**完成（网页 `/login` 在普通浏�
 表单；发码接口有美团滑块验证），所以面板不提供短信验证码登录。获取登录态有两条路：
 
 1. **从本机导入（推荐）**：在 Tabbit 浏览器里登录后，账号页点「从本机导入」。
-   `desktop.py` 只读扫描 `%LOCALAPPDATA%\Tabbit Browser\User Data`：
-   `Local State` 的 `os_crypt.encrypted_key` 经 DPAPI 解出 32 字节 AES key，
+   `desktop.py` 只读扫描 `%LOCALAPPDATA%\Tabbit Browser\User Data`：`Local State`
+   的 `os_crypt.encrypted_key` 经 DPAPI 解出 32 字节 AES key，
    `Default\Network\Cookies` 里的 `v10` 载荷解出后剥掉前 32 字节 `sha256(host_key)`
    域哈希，取 `web.tabbit.com` 的 `token`（退回 `next-auth.session-token`）与
-   `user_id`。客户端开着时用共享读绕开独占锁。`TABBIT_USER_DATA_DIR` 可覆盖目录。
+   `user_id`。客户端开着时先尝试共享读；若库被独占则要先退出客户端再导入。
+   `TABBIT_USER_DATA_DIR` 可覆盖目录。
+   解密与扫库的公共实现在 `server/platforms/chromium.py`（见 6.3），Tabbit 只留
+   「读哪个目录、要哪些域与 Cookie 名」。
 2. **手工导入 / 粘贴 Cookie**：在已登录的 Tabbit 里按 F12 → Console 执行
    `document.cookie`，整段粘回来；后端先用 `GET /proxy/v0/user/base-info` 验证再
    落盘。整段 Cookie 只含 `next-auth.session-token` 时按原样回放，不会被塞进

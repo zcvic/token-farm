@@ -975,7 +975,7 @@ namespace TokenFarmLogin
                 SetStatus("这个平台还不支持在登录器里登录，请回面板操作");
                 return;
             }
-            // `web_paste`（Tabbit / Discovery）同样是「打开登录页」起步，区别只在
+            // `web_paste`（Tabbit / Discovery / 豆包）同样是「打开登录页」起步，区别只在
             // 收尾：回调不是地址而是**整段 Cookie**，由用户在页面里复制后粘回来。
             // 传给 `mode` 的仍是 `qr`——这些适配器的 `mode` 只是路由统一签名的一部分。
             //
@@ -1359,7 +1359,7 @@ namespace TokenFarmLogin
                 SetStatus("先点「开始登录」，再把浏览器地址栏里的完整链接粘回来");
                 return;
             }
-            // `web_paste`（Tabbit / Discovery）要的是**整段 Cookie**，不是地址；
+            // `web_paste`（Tabbit / Discovery / 豆包）要的是**整段 Cookie**，不是地址；
             // 提示写错会让用户把一条 URL 粘进来，然后收到「没读到凭据」。
             bool pasteCookie = _loginFlow == "web_paste";
             string url = TextPromptForm.Ask(this, pasteCookie ? "粘贴 Cookie" : "粘贴回调",
