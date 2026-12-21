@@ -282,9 +282,55 @@ class DoubaoBuildBodyTest(unittest.TestCase):
                          ['reasoning_effort'], '5')
         self.assertEqual(glm['option']['conversation_init_ext']
                          ['reasoning_effort'], '5')
-        # 非数字沿用该模型的默认档；auto 的默认档是 8（客户端同款）。
-        self.assertEqual(self._body(model='auto', effort='high')['option']
+        # 认不出的文字档位沿用该模型的默认档；auto 的默认档是 8（客户端同款）。
+        self.assertEqual(self._body(model='auto', effort='turbo')['option']
                          ['model_config']['reasoning_effort'], 8)
+        self.assertEqual(self._body(model='auto', effort='')['option']
+                         ['model_config']['reasoning_effort'], 8)
+
+    def test_named_efforts_map_to_client_levels(self) -> None:
+        """文字档位要翻成客户端真实数字，而不是一律回落默认档。
+
+        映射取自客户端 `reasoning_effort_config.option_list` 的
+        `level → name`（低3 / 中4 / 高5 / 极高6 / 最高7 / 自动8）。
+        """
+        effort = lambda model, raw: self._body(model=model, effort=raw)[
+            'option']['model_config']['reasoning_effort']
+        # 中文显示名（客户端菜单原文）
+        self.assertEqual(effort('deepseek-v4-flash', '低'), 3)
+        self.assertEqual(effort('deepseek-v4-flash', '中'), 4)
+        self.assertEqual(effort('deepseek-v4-flash', '高'), 5)
+        self.assertEqual(effort('deepseek-v4-flash', '极高'), 6)
+        self.assertEqual(effort('deepseek-v4-flash', '最高'), 7)
+        self.assertEqual(effort('auto', '自动'), 8)
+        # OpenAI / Codex 的英文档位（大小写不敏感）
+        self.assertEqual(effort('deepseek-v4-flash', 'low'), 3)
+        self.assertEqual(effort('deepseek-v4-flash', 'medium'), 4)
+        self.assertEqual(effort('deepseek-v4-flash', 'high'), 5)
+        self.assertEqual(effort('deepseek-v4-flash', 'xhigh'), 6)
+        self.assertEqual(effort('deepseek-v4-flash', 'max'), 7)
+        self.assertEqual(effort('deepseek-v4-flash', 'HIGH'), 5)
+        # 翻出来的数字仍要过本模型档位校验：GLM 没有 4 / 6，
+        # `medium`(4) / `xhigh`(6) 都回落默认档 5。
+        self.assertEqual(effort('glm-5.4', 'medium'), 5)
+        self.assertEqual(effort('glm-5.4', 'xhigh'), 5)
+        self.assertEqual(effort('glm-5.4', 'max'), 7)
+        self.assertEqual(effort('glm-5.4', 'low'), 3)
+        # Qwen 4 只认 3 / 5 / 6：`high`(5) 合法，`max`(7) 回落默认 5。
+        self.assertEqual(effort('qwen4-max', 'high'), 5)
+        self.assertEqual(effort('qwen4-max', 'max'), 5)
+
+    def test_effort_label_table_matches_the_client(self) -> None:
+        """标签表必须与 `MODEL_REASONING` 的档位集合自洽，不能出现孤儿标签。"""
+        for entry in C.DEFAULT_MODELS:
+            for level in entry['reasoning_levels']:
+                self.assertIn(level, C.EFFORT_LABELS, entry['id'])
+                self.assertIn(str(level), entry['reasoning_labels'], entry['id'])
+            self.assertEqual(
+                entry['reasoning_efforts'],
+                [str(level) for level in entry['reasoning_levels']])
+            self.assertEqual(entry['reasoning_default_effort'],
+                             entry['reasoning_effort'])
 
     def test_work_mode_fields_are_present_and_sandbox_is_not_requested(self) -> None:
         option = self._body()['option']
@@ -629,6 +675,42 @@ class DoubaoClientTest(unittest.TestCase):
         self.assertEqual(ctx.exception.status, 401)
         self.assertEqual(ctx.exception.code, 'login_expired')
 
+    def test_open_chat_recognises_the_real_login_expired_envelope(self) -> None:
+        """真实登录过期是 HTTP 200 + `code=710012001`（2026-12-21 实测）。"""
+        envelope = {'data': None, 'code': 710012001,
+                    'msg': '登录已过期，请重新登录', 'message': 'login invalid',
+                    'error': {'code': 710012001,
+                              'message': '登录已过期，请重新登录'}}
+
+        def reply(request):
+            return httpx.Response(200, json=envelope)
+
+        async def run():
+            with mock.patch.object(config, 'http_client',
+                                   lambda *a, **k: _client(reply)):
+                await client.open_chat(self._account(), {})
+
+        with self.assertRaises(PlatformError) as ctx:
+            asyncio.run(run())
+        self.assertEqual(ctx.exception.status, 401)
+        self.assertEqual(ctx.exception.code, 'login_expired')
+        self.assertIn('登录', ctx.exception.message)
+
+    def test_business_code_does_not_leak_into_a_successful_chat(self) -> None:
+        """`code=0` 的正常 SSE 不受新判定影响。"""
+        def reply(request):
+            return httpx.Response(
+                200, headers={'content-type': 'text/event-stream'},
+                content=_sse(('CHUNK_DELTA', {'text': 'ok'})))
+
+        async def run():
+            with mock.patch.object(config, 'http_client',
+                                   lambda *a, **k: _client(reply)):
+                response = await client.open_chat(self._account(), {})
+                await response.aclose()
+
+        asyncio.run(run())  # 不抛异常即可
+
     def test_open_chat_maps_429_and_5xx(self) -> None:
         async def run(status):
             def reply(request):
@@ -714,6 +796,15 @@ class DoubaoClientTest(unittest.TestCase):
         self.assertFalse(ok['already'])
         self.assertEqual(ok['reward_amount'], 30)
         self.assertEqual(ok['days'], 4)
+        # 没有 reward_type 时沿用旧口径（积分）。
+        self.assertEqual(ok['reward'], '30 积分')
+
+        # 真实 `daily_signin` 发的是 `quota_grant`（额度），不是积分。
+        quota = asyncio.run(run({'code': 0, 'data': {
+            'checked_in': True, 'reward_amount': 400,
+            'reward_type': 'quota_grant', 'continuous_days': 1}}))
+        self.assertEqual(quota['reward'], '400 额度')
+        self.assertEqual(quota['reward_type'], 'quota_grant')
 
         already = asyncio.run(run({'code': 0, 'data': {'idempotent': True}}))
         self.assertTrue(already['already'])
@@ -759,6 +850,27 @@ class DoubaoClientTest(unittest.TestCase):
         self.assertEqual(out['days'], 5)
         self.assertTrue(out['status']['checked_in_today'])
 
+    def test_checkin_recheck_login_expired_raises_401(self) -> None:
+        """写接口回 710010702、回查却已登录失效：不能报「上游系统错误」。"""
+        expired = {'code': 710012001, 'msg': '登录已过期，请重新登录',
+                   'data': None}
+
+        def reply(request):
+            if 'v3/detail' in str(request.url):
+                return httpx.Response(200, json=expired)
+            return httpx.Response(200, json={'code': 710010702,
+                                             'message': 'system error'})
+
+        async def run():
+            with mock.patch.object(config, 'http_client',
+                                   lambda *a, **k: _client(reply)):
+                return await client.checkin(self._account())
+
+        with self.assertRaises(PlatformError) as ctx:
+            asyncio.run(run())
+        self.assertEqual(ctx.exception.status, 401)
+        self.assertEqual(ctx.exception.code, 'login_expired')
+
     def test_checkin_710010702_is_not_reported_as_no_campaign(self) -> None:
         # 活动还在、今天还没签：如实报「上游系统错误」，而不是「没有活动」。
         detail = {'code': 0, 'data': {'tasks': [{
@@ -785,6 +897,55 @@ class DoubaoClientTest(unittest.TestCase):
         self.assertIn('710010702', out['message'])
         self.assertFalse(out['status']['checked_in_today'])
         self.assertTrue(out['status']['available'])
+
+    def test_checkin_status_parses_the_real_daily_signin_shape(self) -> None:
+        """2026-12-21 真实账号的 `v3/detail` 形状（其余任务混在一起）。"""
+        payload = {'code': 0, 'data': {'tasks': [
+            {'campaign_code': 'c2b_guide', 'task_kind': 'c2b_guide',
+             'task_status': 0},
+            {'campaign_code': 'select_work_fields', 'task_kind': 'chat_activity',
+             'task_status': 2},
+            {'campaign_code': 'daily_signin', 'task_kind': 'daily_signin',
+             'task_status': 1, 'daily_checkin': {
+                 'checked_in_today': False, 'continuous_days': 0,
+                 'last_checkin_date': '2026-12-17', 'total_days': 5,
+                 'reward': {'reward_amount': 400, 'reward_type': 'quota_grant'}}},
+        ]}}
+
+        def reply(request):
+            return httpx.Response(200, json=payload)
+
+        async def run():
+            with mock.patch.object(config, 'http_client',
+                                   lambda *a, **k: _client(reply)):
+                return await client.checkin_status(self._account())
+
+        out = asyncio.run(run())
+        self.assertTrue(out['known'])
+        self.assertTrue(out['available'])
+        self.assertFalse(out['checked_in_today'])
+        self.assertEqual(out['continuous_days'], 0)
+        self.assertEqual(out['total_days'], 5)
+        self.assertEqual(out['reward_amount'], 400)
+        self.assertEqual(out['reward_type'], 'quota_grant')
+        self.assertFalse(out['login_expired'])
+
+    def test_checkin_status_without_signin_task_is_known_empty(self) -> None:
+        payload = {'code': 0, 'data': {'tasks': [
+            {'campaign_code': 'c2b_guide', 'task_status': 0}]}}
+
+        def reply(request):
+            return httpx.Response(200, json=payload)
+
+        async def run():
+            with mock.patch.object(config, 'http_client',
+                                   lambda *a, **k: _client(reply)):
+                return await client.checkin_status(self._account())
+
+        out = asyncio.run(run())
+        self.assertTrue(out['known'])
+        self.assertFalse(out['available'])
+        self.assertIn('没有每日签到活动', out['message'])
 
     def test_quota_sums_window_limits_and_cleans_amounts(self) -> None:
         payload = {'code': 0, 'data': {
@@ -847,6 +1008,151 @@ class DoubaoClientTest(unittest.TestCase):
         out = asyncio.run(run())
         self.assertEqual(out['total'], 0.0)
         self.assertEqual(out['percent'], 0.0)
+
+    def test_quota_login_expired_is_401_not_zero(self) -> None:
+        """HTTP 200 + `code=710012001` 必须报登录失效。
+
+        旧实现只看 HTTP 状态，把过期账号算成「额度 0」，面板上看不出区别，
+        也不会触发换号——这是最容易被误当成「额度用完了」的静默故障。
+        """
+        envelope = {'data': None, 'code': 710012001,
+                    'msg': '登录已过期，请重新登录', 'message': 'login invalid'}
+
+        def reply(request):
+            return httpx.Response(200, json=envelope)
+
+        async def run():
+            with mock.patch.object(config, 'http_client',
+                                   lambda *a, **k: _client(reply)):
+                await client.quota(self._account())
+
+        with self.assertRaises(PlatformError) as ctx:
+            asyncio.run(run())
+        self.assertEqual(ctx.exception.status, 401)
+        self.assertEqual(ctx.exception.code, 'login_expired')
+
+    def test_quota_other_business_code_is_an_upstream_error(self) -> None:
+        """非登录类业务码不能当「额度 0」，也不该判成 Cookie 失效。"""
+        def reply(request):
+            return httpx.Response(200, json={'code': 500001, 'msg': '系统繁忙',
+                                             'data': None})
+
+        async def run():
+            with mock.patch.object(config, 'http_client',
+                                   lambda *a, **k: _client(reply)):
+                await client.quota(self._account())
+
+        with self.assertRaises(PlatformError) as ctx:
+            asyncio.run(run())
+        self.assertEqual(ctx.exception.status, 502)
+        self.assertEqual(ctx.exception.code, 'upstream_error')
+
+    def test_probe_reads_is_login_from_account_settings(self) -> None:
+        """探活走 `/samantha/user/setting/get`：`is_login` 是直接答案。
+
+        2026-12-21 实测两种 Cookie 都回 HTTP 200 + `code=0`，区别只在
+        `data.is_login`——只看状态码根本发现不了失效账号。
+        """
+        def reply(request):
+            self.assertIn('/samantha/user/setting/get', str(request.url))
+            return httpx.Response(200, json={'code': 0, 'data': {'is_login': True}})
+
+        async def run():
+            with mock.patch.object(config, 'http_client',
+                                   lambda *a, **k: _client(reply)):
+                return await client.probe(self._account())
+
+        self.assertEqual(asyncio.run(run())['state'], 'ok')
+
+    def test_probe_reports_invalid_when_is_login_is_false(self) -> None:
+        def reply(request):
+            return httpx.Response(200, json={'code': 0,
+                                             'data': {'is_login': False}})
+
+        async def run():
+            with mock.patch.object(config, 'http_client',
+                                   lambda *a, **k: _client(reply)):
+                return await client.probe(self._account())
+
+        out = asyncio.run(run())
+        self.assertEqual(out['state'], 'invalid')
+        self.assertTrue(out['message'])
+
+    def test_probe_without_is_login_and_with_data_is_unknown(self) -> None:
+        """结构换了（有 data 却没有 `is_login`）不能凭「没报错」当健康。"""
+        def reply(request):
+            return httpx.Response(200, json={'code': 0, 'data': {'lang': 'zh'}})
+
+        async def run():
+            with mock.patch.object(config, 'http_client',
+                                   lambda *a, **k: _client(reply)):
+                return await client.probe(self._account())
+
+        self.assertEqual(asyncio.run(run())['state'], 'unknown')
+
+    def test_probe_reports_invalid_for_business_login_expiry(self) -> None:
+        envelope = {'data': None, 'code': 710012001,
+                    'msg': '登录已过期，请重新登录'}
+
+        def reply(request):
+            return httpx.Response(200, json=envelope)
+
+        async def run():
+            with mock.patch.object(config, 'http_client',
+                                   lambda *a, **k: _client(reply)):
+                return await client.probe(self._account())
+
+        out = asyncio.run(run())
+        self.assertEqual(out['state'], 'invalid')
+        self.assertIn('登录', out['message'])
+
+    def test_probe_unknown_business_code_is_not_ok(self) -> None:
+        """业务码非 0 时不能报 ok——否则面板会把抖动的上游当成健康账号。"""
+        def reply(request):
+            return httpx.Response(200, json={'code': 500001, 'msg': '系统繁忙'})
+
+        async def run():
+            with mock.patch.object(config, 'http_client',
+                                   lambda *a, **k: _client(reply)):
+                return await client.probe(self._account())
+
+        out = asyncio.run(run())
+        self.assertEqual(out['state'], 'unknown')
+
+    def test_checkin_raises_401_for_business_login_expiry(self) -> None:
+        envelope = {'data': None, 'code': 710012001,
+                    'msg': '登录已过期，请重新登录'}
+
+        def reply(request):
+            return httpx.Response(200, json=envelope)
+
+        async def run():
+            with mock.patch.object(config, 'http_client',
+                                   lambda *a, **k: _client(reply)):
+                return await client.checkin(self._account())
+
+        with self.assertRaises(PlatformError) as ctx:
+            asyncio.run(run())
+        self.assertEqual(ctx.exception.status, 401)
+        self.assertEqual(ctx.exception.code, 'login_expired')
+
+    def test_checkin_status_marks_login_expiry_separately(self) -> None:
+        """回查面板遇到登录过期时不能落成「没有活动」。"""
+        envelope = {'data': None, 'code': 710012001,
+                    'msg': '登录已过期，请重新登录'}
+
+        def reply(request):
+            return httpx.Response(200, json=envelope)
+
+        async def run():
+            with mock.patch.object(config, 'http_client',
+                                   lambda *a, **k: _client(reply)):
+                return await client.checkin_status(self._account())
+
+        out = asyncio.run(run())
+        self.assertFalse(out['known'], '登录过期不是「没有活动」')
+        self.assertTrue(out['login_expired'])
+        self.assertIn('登录', out['message'])
 
 
 # ── 适配器 ──────────────────────────────────────────────────
@@ -938,6 +1244,44 @@ class DoubaoAdapterTest(unittest.TestCase):
         self.assertEqual(by_id['doubao/auto']['credit_ratio'], 0.0)
         self.assertTrue(
             all(isinstance(m['credit_ratio'], float) for m in models))
+
+    def test_list_models_exposes_reasoning_efforts(self) -> None:
+        """档位元数据要出现在 `/v1/models`，否则调用方只能传数字还得猜。"""
+        models = asyncio.run(self.adapter.list_models())
+        by_id = {m['id']: m for m in models}
+        glm = by_id['doubao/glm-5.4']
+        # GLM 只有 3 / 5 / 7，默认 5；对外是字符串数组（OpenAI 风格的档位名）。
+        self.assertEqual(glm['reasoning_efforts'], ['3', '5', '7'])
+        self.assertEqual(glm['reasoning_supported_efforts'], ['3', '5', '7'])
+        self.assertEqual(glm['reasoning_default_effort'], '5')
+        # 聊天测试台读 `efforts`，与上面同源。
+        self.assertEqual(glm['efforts'], ['3', '5', '7'])
+        deepseek = by_id['doubao/deepseek-v4-flash']
+        self.assertEqual(deepseek['reasoning_efforts'],
+                         ['3', '4', '5', '6', '7'])
+        self.assertEqual(by_id['doubao/auto']['reasoning_default_effort'], '8')
+        # 每个模型都得有，不能只有一部分模型能选档位。
+        self.assertTrue(all(m['reasoning_efforts'] for m in models))
+        self.assertTrue(all(m['reasoning_default_effort'] for m in models))
+
+    def test_catalog_preserves_effort_metadata(self) -> None:
+        """`normalize()` 不能把档位丢掉：请求体校验靠的就是它。"""
+        models = catalog.normalize([
+            {'id': 'x', 'reasoning_efforts': ['3', '5'],
+             'reasoning_default_effort': '5'},
+            {'id': 'y', 'reasoning_levels': (3, 4, 5),
+             'reasoning_effort': '4'},
+        ])
+        by_id = {m['id']: m for m in models}
+        self.assertEqual(by_id['x']['reasoning_efforts'], ['3', '5'])
+        self.assertEqual(by_id['x']['reasoning_default_effort'], '5')
+        # 只有整数元组时也要派生出字符串数组。
+        self.assertEqual(by_id['y']['reasoning_efforts'], ['3', '4', '5'])
+        self.assertEqual(by_id['y']['reasoning_default_effort'], '4')
+        # 归一后的条目直接交给 normalize_effort 也要按模型校验。
+        self.assertEqual(by_id['x']['reasoning_levels'], (3, 5))
+        self.assertEqual(chat.normalize_effort('4', by_id['x']), '5')
+        self.assertEqual(chat.normalize_effort('high', by_id['y']), '5')
 
     def test_catalog_ratio_zero_is_free_not_unknown(self) -> None:
         models = catalog.normalize([
@@ -1545,6 +1889,25 @@ class DoubaoAdapterTest(unittest.TestCase):
         self.assertEqual(raw['checkin']['last_result'], 'ok')
         self.assertEqual(raw['checkin']['continuous_days'], 4)
 
+    def test_checkin_quota_reward_is_not_credits(self) -> None:
+        """真实 `daily_signin` 发 400 额度（`quota_grant`），不能记成 400 积分。"""
+        self._seed()
+
+        async def fake_checkin(account, **kwargs):
+            return {'ok': True, 'already': False, 'code': 0,
+                    'message': '', 'reward': '400 额度',
+                    'reward_amount': 400, 'reward_type': 'quota_grant',
+                    'days': 1}
+
+        with mock.patch.object(client, 'checkin', new=fake_checkin):
+            out = asyncio.run(self.adapter.checkin('db_1'))
+        self.assertTrue(out['ok'])
+        self.assertEqual(out['reward'], '400 额度')
+        self.assertEqual(out['earned_credit'], 0)
+        raw = store.read_account('db_1')
+        self.assertEqual(raw['checkin']['reward'], '400 额度')
+        self.assertEqual(raw['checkin']['last_result'], 'ok')
+
     def test_checkin_already_earns_nothing(self) -> None:
         self._seed()
 
@@ -1607,6 +1970,10 @@ class DoubaoAdapterTest(unittest.TestCase):
                          'no_campaign')
 
     def test_checkin_eligible_only_for_desktop_cookie(self) -> None:
+        # 桌面客户端的 aid 是 1044603（`local_app_id` 就是 `getParam("aid")`）。
+        # 老账号文件里残留的 582478 也是桌面会话，同样不该被跳过。
+        self.assertTrue(self.adapter.checkin_eligible(
+            {'localAppId': C.DEFAULT_LOCAL_APP_ID}))
         self.assertTrue(self.adapter.checkin_eligible({'localAppId': '582478'}))
         self.assertTrue(self.adapter.checkin_eligible({}))
         self.assertFalse(

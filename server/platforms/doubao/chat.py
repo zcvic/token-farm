@@ -67,8 +67,16 @@ def _text_of(content: object) -> str:
 def normalize_effort(raw: object, entry: object = None) -> str:
     """思考强度：只接受该模型支持的档位，其余用模型默认档。
 
-    OpenAI 的 `low/medium/high` 与豆包的档位没有公开映射，猜一个数字比忽略
-    更难解释；所以只在客户端显式给了数字、且这个模型确实支持该档位时透传。
+    客户端传进来的有三种形状，都要认：
+
+      · **数字**（`"6"`）：豆包的原生档位，合法就透传；
+      · **中文显示名**（`"高"` / `"极高"`）：客户端菜单上的原文；
+      · **OpenAI / Codex 的英文档位**（`low` / `medium` / `high` / `xhigh` /
+        `max`）：按 `constants.EFFORT_ALIASES` 做语义近似，再受本模型档位校验。
+
+    旧实现只认数字，其余一律回落到默认档——调用方传 `high` 等于没传，这与
+    「上游确实有高低档」的事实不符。近似映射只决定**候选数字**，最终仍要过
+    `reasoning_levels`：模型不支持就回落默认档，不会把非法档位发上去。
 
     档位**必须按模型校验**：GLM 只认 3 / 5 / 7，Qwen 4 只认 3 / 5 / 6，
     豆包 2.1 Lite 还多一个 8。传了不支持的档位时上游不会报参数错误，而是
@@ -77,13 +85,21 @@ def normalize_effort(raw: object, entry: object = None) -> str:
     """
     text = str(raw or '').strip()
     info = entry if isinstance(entry, dict) else {}
-    default = str(info.get('reasoning_effort') or C.REASONING_EFFORT)
+    default = str(info.get('reasoning_effort')
+                  or info.get('reasoning_default_effort')
+                  or C.REASONING_EFFORT)
     levels = info.get('reasoning_levels')
-    if not text.isdigit():
+    allowed = {str(level) for level in levels} if levels else None
+    if text.isdigit():
+        candidate = text
+    else:
+        mapped = C.EFFORT_ALIASES.get(text.lower())
+        candidate = str(mapped) if mapped is not None else ''
+    if not candidate:
         return default
-    if levels and text not in {str(level) for level in levels}:
+    if allowed and candidate not in allowed:
         return default
-    return text
+    return candidate
 
 
 def _clip_head_tail(text: str, max_chars: int) -> str:

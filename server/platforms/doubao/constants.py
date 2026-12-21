@@ -1,8 +1,15 @@
 """豆包（www.doubao.com）协议常量。
 
-协议事实来自社区实现 `yyydsz/doubao2api`（MIT）的 `internal/doubao`、
-`internal/config`、`internal/server/{handler,checkin,quota}.go` 与
-`config.example.json`（2026-11 实抓）：
+协议事实有两个来源，且**以本机客户端实测为准**（社区实现
+`yyydsz/doubao2api` 只作交叉验证）：
+
+  · 本机 DoubaoWork **2.41.19**（Chromium 147.0.7727.149）的真实出网请求与
+    本地配置，2026-12-21 复核：`aid=1044603`、`pc_version=2.41.19`、
+    `runtime_version=3.50.6`（见下方版本段注释）；
+  · 参考实现的 `internal/doubao`、`internal/config`、
+    `internal/server/{handler,checkin,quota}.go` 与 `config.example.json`。
+
+稳定事实：
 
   · 凭证是**网页 Cookie**（`sessionid` / `sid_tt` / `ttwid` / `s_v_web_id` /
     `odin_tt` / `passport_csrf_token`），没有 OAuth、没有 refresh token；
@@ -12,7 +19,10 @@
   · 签到：`POST /alice/ug/campaign/landing/checkin`，body `{"scene": ...}`；
   · 额度：`POST /alice/commerce/sale/subscription/quota/summary/`，
     `window_limits[].{total_amount,used_amount,used_percent}`，
-    `total_amount` 可能带千分位逗号。
+    `total_amount` 可能带千分位逗号；
+  · **业务错误一律 HTTP 200**：登录态失效是
+    `{"code": 710012001, "msg": "登录已过期，请重新登录"}`，不是 401。
+    所以每个 alice 接口都必须自己看 `code`，不能只看 HTTP 状态。
 
 这里只放地址、稳定参数与模型表；协议细节在 `client.py` / `chat.py`，账号存储
 在 `store.py`。
@@ -29,25 +39,50 @@ CHECKIN_PATH = '/alice/ug/campaign/landing/checkin'
 CHECKIN_DETAIL_PATH = '/alice/ug/campaign/v3/detail/'
 QUOTA_PATH = '/alice/commerce/sale/subscription/quota/summary/'
 
+# 账号设置（只读）：`data.is_login` 直接回答「这个 Cookie 还认不认」。
+# 2026-12-21 实测：真实桌面 Cookie → `is_login: true`；伪造 Cookie →
+# `is_login: false`（两种都是 HTTP 200 + `code=0`）。探活用它，比借额度接口
+# 更准：额度接口对过期 Cookie 回 `code=710012001`，但对「有登录态、只是没套餐」
+# 的账号也可能没数据，两者容易混。
+SETTING_PATH = '/samantha/user/setting/get'
+
+# 启动信息（只读，POST `{}`）：`data.web_id` / `data.ttwid`。桌面端 Cookie 导入
+# 时可用它回填 `webId`，比从 Cookie 里反解 `s_v_web_id` 可靠。
+LAUNCH_PATH = '/alice/user/launch/core'
+
 # 上游不认 OpenAI 的 `model`，只认豆包内部的 `model_item_key`。空模型名补
 # 这个（参考实现的 `default_model`）。
 DEFAULT_MODEL = 'deepseek-v4-flash'
 
-# 客户端版本：活动 / 模型按版本放行。2026-12-17 按本机 DoubaoWork 2.41.9
-# 的真实出网请求对齐（`pc_version=2.41.9` / `runtime_version=3.50.1`，UA 带
-# `SamanthaDoubao/2.41.9`）。参考仓 README 记的 2.32.6 / 3.42.0 与
-# config.example.json 里的 2.30.1 / 3.37.4 都是旧值。
-PC_VERSION = '2.41.9'
-RUNTIME_VERSION = '3.50.1'
+# 客户端版本：活动 / 模型按版本放行。2026-12-21 按本机 DoubaoWork **2.41.19**
+# 的真实出网请求对齐（`pc_version=2.41.19` / `runtime_version=3.50.6`，UA 带
+# `SamanthaDoubao/2.41.19`）。同日复核前端日志里的全部 `(aid, pc_version,
+# runtime_version)` 组合只有两种：2.41.9 / 3.50.1（旧构建）与 2.41.19 / 3.50.6
+# （当前构建），`aid` 两者都是 1044603。
+#
+# 参考仓 README 记的 2.32.6 / 3.42.0、`config.example.json` 里的 2.30.1 /
+# 3.37.4 都是旧值；本文件此前的 2.41.9 / 3.50.1 也是上一版客户端的值。
+PC_VERSION = '2.41.19'
+RUNTIME_VERSION = '3.50.6'
 
 UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-      '(KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36 SamanthaDoubao/2.41.9')
+      '(KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36 SamanthaDoubao/2.41.19')
+
+# 桌面客户端的 `aid`。取值来源：`entry-main/main.js` 的 `mn=()=>1044603`、
+# `entry-moa/main.js` 的 `kW: 1044603`，以及前端日志里 86 条真实请求的
+# `aid` / `real_aid`（全部是 1044603）。
+#
+# ⚠️ 上游**不校验**这个值：2026-12-21 用真实桌面 Cookie 对
+# `/quota/summary/` 实测 `aid=582478`、`1044603`、`497858` 三者都返回
+# `code=0` + 完整数据。所以它只影响「这次请求看起来像哪个客户端」，
+# 不是鉴权开关；对齐真实客户端是为了少一次风险判定。
+DESKTOP_AID = '1044603'
 
 # `/chat/completion` 与两个 alice 接口共用的查询参数。参考实现从
 # `upstream.query` 原样带过来；缺少这些参数时上游会按「网页匿名会话」处理。
 QUERY: dict[str, str] = {
-    'aid': '582478',
-    'real_aid': '582478',
+    'aid': DESKTOP_AID,
+    'real_aid': DESKTOP_AID,
     'channel': 'win',
     'client_platform': 'pc_client',
     'device_platform': 'web',
@@ -96,10 +131,15 @@ CHECKIN_SCENE = 'pc_incentive_task_mvp_v3'
 COOKIE_FIELDS = ('sessionid', 'sid_tt', 'session_tt', 'ttwid', 's_v_web_id',
                  'odin_tt', 'passport_csrf_token', 'passport_csrf_token_default')
 
-# 默认本地应用 id（与桌面端一致）。
-DEFAULT_LOCAL_APP_ID = '582478'
+# 默认本地应用 id：与桌面端的 `aid` 一致。真实客户端的
+# `agent_task_param.local_app_id` 就是 `String(getParam("aid"))`
+# （`ai-views` 的 `34618.js` / `80095.js` / `async-skill-message-lifecycle.js`），
+# 而 `aid` 是 1044603，所以这里不能是别的值。
+DEFAULT_LOCAL_APP_ID = DESKTOP_AID
 # 网页版的 aid。`localAppId` 是这个值的账号，对话参数要按网页端下发，且**不**
 # 自动签到：参考实现实测网页 Cookie 调签到会返回 710010702，甚至吞掉当天额度。
+# 客户端里 497858 只用于 Passport 账号信息（`/passport/account/info/v2/`）与
+# 网页 SDK，不是桌面会话的 aid。
 WEB_LOCAL_APP_ID = '497858'
 
 # ── 超时（秒）──────────────────────────────────────────────
@@ -120,9 +160,11 @@ QUOTA_TIMEOUT = 20.0
 # `item_id`（auto=9 / doubao-2.1-pro=5 / 其余 10001）参考仓只用于面板展示，
 # 不参与 `/chat/completion` 请求体，因此不落目录。
 #
-# 这张表对齐的是**桌面客户端 DoubaoWork 2.41.9 的模型菜单**（2026-12-17 从
-# 客户端本地配置 `support_models` + `item_list` 抄下来的 20 条），而不是参考仓
-# 的旧快照。`model_item_key` 写错时上游**不会报错**，而是静默用默认模型回答
+# 这张表对齐的是**桌面客户端 DoubaoWork 2.41.19 的模型菜单**（2026-12-17 从
+# 客户端本地配置 `support_models` + `item_list` 抄下来的 20 条，2026-12-21 按
+# 2.41.19 的 `Preferences` → `samantha.local_storage_for_web.frontend-request-cache`
+# 逐条复核，`model_item_key` / `memory_profile` / `total_window_size` / `ratio`
+# 全部一致），而不是参考仓的旧快照。`model_item_key` 写错时上游**不会报错**，而是静默用默认模型回答
 # （实测：随便编一个 key 也能返回正文），所以没列进目录的模型只能靠猜 key，
 # 表现为「选了 GLM / Qwen 却回豆包」。新增模型时按客户端里的
 # `model_item_key` / `model_extra_params` 原样抄。
@@ -210,10 +252,11 @@ DEFAULT_MODELS: list[dict] = [
 ]
 
 # 每个模型支持的**思考档位**与默认档（2026-12-17 从 DoubaoWork 2.41.9 的
-# `reasoning_effort_config` 抄下）。档位不是全局统一的：GLM 只有 3/5/7，
-# Qwen 4 是 3/5/6，豆包 2.1 Lite / 自动多一个 8。传了模型不支持的档位时
-# 上游**不会**报参数错误，而是回正文「出了点问题，请稍后重试。」，看起来
-# 像模型答错。`chat.normalize_effort` 依据这张表校验 / 回落。
+# `reasoning_effort_config` 抄下，2026-12-21 按 2.41.19 复核仍逐项一致）。
+# 档位不是全局统一的：GLM 只有 3/5/7，Qwen 4 是 3/5/6，豆包 2.1 Lite / 自动
+# 多一个 8。传了模型不支持的档位时上游**不会**报参数错误，而是回正文
+# 「出了点问题，请稍后重试。」，看起来像模型答错。`chat.normalize_effort`
+# 依据这张表校验 / 回落。
 MODEL_REASONING: dict[str, tuple[str, tuple[int, ...]]] = {
     'auto': ('8', (8, 3, 4, 5)),
     'doubao-2.2-turbo': ('5', (3, 4, 5)),
@@ -237,10 +280,49 @@ MODEL_REASONING: dict[str, tuple[str, tuple[int, ...]]] = {
     'step-5': ('5', (3, 4, 5, 6, 7)),
 }
 
+# 档位数字 → 客户端里的显示名。2026-12-21 从 DoubaoWork 2.41.19 的
+# `reasoning_effort_config.option_list[].{level,name}` 汇总：20 个模型的
+# option 里只有这 6 个数字档，且每个数字在所有模型上的名字都一致（无冲突）。
+#
+# 它的用途只有一个：客户端（OpenAI / Anthropic / Codex 的调用方）习惯传
+# `low` / `medium` / `high` 这类**文字档位**，而豆包只认数字。旧实现遇到文字
+# 一律回落到该模型默认档，等于「传 high 也没用」；有了这张表就能把文字档位
+# 翻成真实数字（且仍受每个模型自己的 `reasoning_levels` 校验）。
+EFFORT_LABELS: dict[int, str] = {
+    3: '低',
+    4: '中',
+    5: '高',
+    6: '极高',
+    7: '最高',
+    8: '自动',
+}
+
+# 文字档位 → 数字。三套词表都认，按「同一含义」对齐：
+#   · 中文显示名（客户端菜单原文）；
+#   · OpenAI / Codex 的 `low` / `medium` / `high` / `xhigh` / `max`；
+#   · 各模型 `reasoning_levels` 的自然序（`minimal` 视为最低档）。
+#
+# 注意这是**语义近似**而不是上游事实：豆包没有公开 `low→3` 的映射。取值依据
+# 是「顺序一致 + 该模型支持的最接近档」——例如 GLM 只有 3/5/7，`medium` 落到
+# 5（而不是 4，4 会被上游静默换成错误文案）。翻出来的数字仍要过
+# `reasoning_levels` 校验，不支持就回落默认档，不会发出非法档位。
+EFFORT_ALIASES: dict[str, int] = {
+    '低': 3, 'low': 3, 'minimal': 3,
+    '中': 4, 'medium': 4, 'normal': 4,
+    '高': 5, 'high': 5,
+    '极高': 6, 'xhigh': 6, 'veryhigh': 6,
+    '最高': 7, 'max': 7,
+    '自动': 8, 'auto': 8,
+}
+
 for _entry in DEFAULT_MODELS:
     _default_effort, _levels = MODEL_REASONING[_entry['id']]
     _entry['reasoning_effort'] = _default_effort
     _entry['reasoning_levels'] = _levels
+    _entry['reasoning_efforts'] = [str(level) for level in _levels]
+    _entry['reasoning_default_effort'] = _default_effort
+    _entry['reasoning_labels'] = {
+        str(level): EFFORT_LABELS.get(level, str(level)) for level in _levels}
 del _entry, _default_effort, _levels
 
 # 兼容别名（参考实现的 `model_aliases`）：客户端写 `doubao` / `deepseek`

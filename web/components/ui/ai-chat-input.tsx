@@ -24,6 +24,14 @@ const EFFORT_LABEL_KEYS: Record<string, string> = {
   high: 'effort.high',
   xhigh: 'effort.xhigh',
   max: 'effort.max',
+  // 豆包的上游档位是数字（3~8），显示名对齐客户端菜单；
+  // 调用时原样发回数字，由服务端按模型校验。
+  '3': 'effort.low',
+  '4': 'effort.medium',
+  '5': 'effort.high',
+  '6': 'effort.extreme',
+  '7': 'effort.max',
+  '8': 'effort.auto',
 };
 
 /** 档位显示名（非组件环境也能用：读模块级当前语言）。 */

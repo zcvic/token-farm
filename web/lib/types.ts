@@ -2417,7 +2417,8 @@ export interface PlatformAccount {
   /** desktop = 一键导入自本机客户端（刷新后会回写 IDE）；web = 网页登录；manual = 手工粘贴 */
   source: 'desktop' | 'web' | 'manual';
   /**
-   * 上游应用 id（豆包）：`582478` = 桌面客户端，`497858` = 网页版。
+   * 上游应用 id（豆包）：`1044603` = 桌面客户端当前 aid（旧版 `582478` 同为桌面），
+   * `497858` = 网页版。
    * 网页版账号不支持接口签到（会被上游 710010702 拒绝），批量签到会跳过它。
    */
   local_app_id?: string;

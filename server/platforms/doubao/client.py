@@ -38,6 +38,13 @@ __all__ = ['iter_events', 'open_chat', 'checkin', 'checkin_status', 'quota',
 # 只能按文案归类；认不出的一律当上游错误（不冻号、不换号）。
 _LOGIN_HINTS = ('登录', '未登录', 'login', 'session', 'unauthorized', 'passport')
 
+# alice 系接口的**业务码**（HTTP 一律 200）：`710012001` 是登录态失效。
+# 2026-12-21 用假 Cookie 实测四个接口都回
+# `{"code": 710012001, "msg": "登录已过期，请重新登录", "data": null}`，
+# HTTP 200、`content-type: application/json`——只看 HTTP 状态会把过期账号
+# 当成「额度 0 / 没有活动」，这正是旧实现的静默故障点。
+_LOGIN_EXPIRED_CODES = frozenset({'710012001'})
+
 
 # ── 通用 ────────────────────────────────────────────────────
 def _selected_proxy(proxy: str | None) -> str:
@@ -109,8 +116,12 @@ def _json(response: httpx.Response) -> object:
 
 
 def _error_text(payload: object, fallback: str) -> str:
+    # `msg` 在前：豆包的真实错误信封是
+    # `{"code": 710012001, "msg": "登录已过期，请重新登录", "message": "login invalid"}`，
+    # `msg` 是面向用户的中文文案，`message` 是给日志看的英文标识。优先 `msg`
+    # 才能把「登录已过期」原样呈现给面板，而不是一句 `login invalid`。
     if isinstance(payload, dict):
-        for key in ('message', 'msg', 'desc', 'error_msg'):
+        for key in ('msg', 'message', 'desc', 'error_msg'):
             value = payload.get(key)
             if value:
                 return str(value)
@@ -151,6 +162,48 @@ def _retry_after(response: httpx.Response) -> int | None:
 def _looks_like_login_error(message: str) -> bool:
     text = str(message or '').lower()
     return any(hint in text for hint in _LOGIN_HINTS)
+
+
+def _code_of(payload: object) -> str:
+    """上游业务码（字符串化）。`code` / `error.code` 都可能出现。"""
+    if not isinstance(payload, dict):
+        return ''
+    for key in ('code', 'error_code', 'status_code'):
+        value = payload.get(key)
+        if value not in (None, ''):
+            return str(value)
+    error = payload.get('error')
+    if isinstance(error, dict):
+        value = error.get('code')
+        if value not in (None, ''):
+            return str(value)
+    return ''
+
+
+def _is_login_expired(payload: object) -> bool:
+    """这个错误信封是不是「登录态失效」。
+
+    两条判定缺一不可，但任一命中即可：业务码 `710012001`（实测），或文案里
+    出现登录类关键词（上游换码时的兜底）。HTTP 状态不参与——豆包把这类错误
+    也塞进 200。
+    """
+    if _code_of(payload) in _LOGIN_EXPIRED_CODES:
+        return True
+    return _looks_like_login_error(_error_text(payload, ''))
+
+
+def _business_error(payload: object, *, fallback_status: int = 502) -> PlatformError:
+    """HTTP 200 但业务码非 0：翻成带「换不换号」语义的 `PlatformError`。
+
+    调用方（`checkin` / `quota` / `probe` / `checkin_status`）都用它，避免每个
+    接口各写一遍「200 也要看 code」。
+    """
+    message = _error_text(payload, f'上游业务码 {_code_of(payload)}')
+    if _is_login_expired(payload):
+        return PlatformError(message, status=401, code='login_expired',
+                             payload=payload)
+    return PlatformError(message, status=fallback_status,
+                         code='upstream_error', payload=payload)
 
 
 def _response_error(response: httpx.Response, text: str,
@@ -287,7 +340,10 @@ async def open_chat(account: dict, body: dict, *, proxy: str | None = None,
         except ValueError:
             payload = None
         message = _error_text(payload, text[:200] or '对话接口未返回 SSE')
-        status = 401 if _looks_like_login_error(message) else 502
+        # 登录过期在 HTTP 200 + JSON 信封里（`code=710012001`），不是 401；
+        # 按业务码判定，文案只做兜底。
+        expired = _is_login_expired(payload)
+        status = 401 if expired or _looks_like_login_error(message) else 502
         raise PlatformError(message, status=status,
                             code='login_expired' if status == 401
                             else 'bad_upstream', payload=payload)
@@ -314,8 +370,8 @@ async def checkin_status(account: dict, *, proxy: str | None = None,
     """
     out: dict[str, Any] = {
         'known': False, 'available': False, 'checked_in_today': None,
-        'continuous_days': None, 'reward_amount': None,
-        'total_days': None, 'message': '',
+        'continuous_days': None, 'reward_amount': None, 'reward_type': None,
+        'total_days': None, 'message': '', 'login_expired': False,
     }
     cookie = str(account.get('cookie') or '')
     if not cookie:
@@ -340,7 +396,11 @@ async def checkin_status(account: dict, *, proxy: str | None = None,
         return out
     code = payload.get('code')
     if code not in (None, '', 0, '0'):
+        # 登录过期（`710012001`）与「没有投放这个活动组」必须分开：前者是账号
+        # 问题，后者是账号本来就没这个任务。`known=False` 让调用方知道「没查到」，
+        # 不要把未知当成「没有活动」。
         out['message'] = _error_text(payload, f'上游 code={code}')
+        out['login_expired'] = _is_login_expired(payload)
         return out
 
     data = payload.get('data') if isinstance(payload.get('data'), dict) else {}
@@ -363,10 +423,18 @@ async def checkin_status(account: dict, *, proxy: str | None = None,
     reward = detail.get('reward') if isinstance(detail.get('reward'), dict) else {}
     out.update({
         'known': True,
+        # `task_status` 是**活动本身**的状态，不是「今天签没签」：真实数据里
+        # 未投放的任务是 0（`c2b_guide`）、可参与的是 1（`daily_signin`）、
+        # 已完成待领奖的是 2（`select_work_fields`）。只有 0 才算没有活动，
+        # 今天签没签只看 `checked_in_today`。
         'available': task.get('task_status') not in (0, '0'),
         'checked_in_today': bool(detail.get('checked_in_today')),
         'continuous_days': _int_or_none(detail.get('continuous_days')),
         'reward_amount': _int_or_none(reward.get('reward_amount')),
+        # 奖励单位。真实 `daily_signin` 的 reward 是
+        # `{reward_amount: 400, reward_type: "quota_grant"}` —— 400 **额度**，
+        # 不是 400 积分；消息里按类型写单位，别把额度说成积分。
+        'reward_type': str(reward.get('reward_type') or '').strip() or None,
         'total_days': _int_or_none(detail.get('total_days')),
     })
     return out
@@ -406,7 +474,11 @@ async def checkin(account: dict, *, proxy: str | None = None,
         code = int(body.get('code') or 0)
     except (TypeError, ValueError):
         code = 0
-    message = str(body.get('message') or body.get('msg') or '')
+    message = str(body.get('msg') or body.get('message') or '')
+    # 登录过期也是 HTTP 200（`code=710012001`）。这里必须抛 401：适配器据此
+    # 记「登录已失效」并换号，而不是往签到流水里写一条普通 error。
+    if _is_login_expired(body):
+        raise _business_error(body)
     already = bool(data.get('idempotent')) or any(
         hint in message.lower() for hint in _ALREADY_HINTS)
     checked = bool(data.get('checked_in')) or code == 0 and not already
@@ -418,6 +490,13 @@ async def checkin(account: dict, *, proxy: str | None = None,
         # 活动存在、上游这次没放行：先回查面板再下结论（写请求可能已经生效，
         # 只是回执是错误）。回查不到时如实说明「上游错误」，不要编成「无活动」。
         status = await checkin_status(account, proxy=proxy, timeout=timeout)
+        # 回查发现登录态已经失效：写接口的 710010702 只是表象，真正该做的是
+        # 换号 / 重新登录。这里必须抛 401，而不是让调用方看到「上游系统错误」
+        # 然后当成可重试的抖动。
+        if status.get('login_expired'):
+            raise PlatformError(
+                str(status.get('message') or '登录已过期，请重新登录'),
+                status=401, code='login_expired')
         if status.get('checked_in_today'):
             return {'ok': True, 'already': True, 'code': 0,
                     'message': '今日已签到', 'reward': '', 'reward_amount': 0,
@@ -448,11 +527,14 @@ async def checkin(account: dict, *, proxy: str | None = None,
                 'message': message or '签到结果未知', 'reward': '',
                 'reward_amount': 0, 'days': None}
     reward = _int_or_none(data.get('reward_amount')) or 0
+    # 写接口的回执里 `reward_type` 不一定有（幂等命中时连 `reward_amount` 都没有）；
+    # 缺省时按积分写，与旧行为一致，拿到了类型就按类型写单位。
     return {
         'ok': True, 'already': False, 'code': 0,
         'message': message or '签到成功',
-        'reward': f'{reward} 积分' if reward else '',
+        'reward': _reward_text(reward, data.get('reward_type')),
         'reward_amount': reward,
+        'reward_type': str(data.get('reward_type') or '') or None,
         'days': _int_or_none(data.get('continuous_days')),
     }
 
@@ -479,6 +561,23 @@ def _num(value: object) -> float | None:
 def _int_or_none(value: object) -> int | None:
     number = _num(value)
     return int(number) if number is not None else None
+
+
+# 奖励类型 → 中文单位。真实 `daily_signin` 的 reward_type 是 `quota_grant`
+# （额度），把 400 说成「400 积分」会让用户以为积分收支多了一笔。
+_REWARD_UNITS = {
+    'quota_grant': '额度', 'quota': '额度', 'quota_grant_credit': '额度',
+    'credit': '积分', 'credits': '积分', 'points': '积分', 'integral': '积分',
+}
+
+
+def _reward_text(amount: object, kind: object = '') -> str:
+    """`reward_amount` + `reward_type` → 给人看的「N 额度 / N 积分」。"""
+    value = _int_or_none(amount) or 0
+    if not value:
+        return ''
+    unit = _REWARD_UNITS.get(str(kind or '').strip().lower(), '积分')
+    return f'{value} {unit}'
 
 
 def _epoch_seconds(value: object) -> int:
@@ -546,6 +645,10 @@ async def quota(account: dict, *, proxy: str | None = None,
     if response.status_code >= 400:
         raise _response_error(response, text, payload)
     body = payload if isinstance(payload, dict) else {}
+    # HTTP 200 也可能是错误信封（`code=710012001` 登录过期）。只看状态码会把
+    # 过期账号记成「额度 0」，比报错更糟——用户以为号还在、只是用完了。
+    if _code_of(body) not in ('', '0'):
+        raise _business_error(body)
     data = body.get('data') if isinstance(body.get('data'), dict) else body
     out: dict[str, Any] = {'total': 0.0, 'used': 0.0, 'groups': []}
     _collect_quota(data, out)
@@ -565,9 +668,18 @@ async def probe(account: dict, *, proxy: str | None = None,
                 timeout: float = C.QUOTA_TIMEOUT) -> dict:
     """Cookie 探活：返回 `{state, message}`，`state` ∈ `ok` / `invalid` / `unknown`。
 
-    豆包没有「查我是不是登录了」的只读接口，这里借额度接口：HTTP 200 且不是
-    登录类错误文案就算 `ok`。**不抛异常**——探活是「看一眼」，不该把账号页
-    打挂；真正要报错的路径是 `open_chat`。
+    走 `/samantha/user/setting/get`：`data.is_login` 就是「这个 Cookie 还认不认」
+    的直接答案。2026-12-21 实测，真实桌面 Cookie 返回 `is_login: true`、伪造
+    Cookie 返回 `is_login: false`，两种都是 HTTP 200 + `code=0`——所以只能读
+    `is_login`，不能看状态码。旧实现借额度接口，对过期 Cookie 恰好会回
+    `code=710012001` 才碰巧能发现；账号「有登录态、只是没套餐」时容易把
+    「没数据」与「没登录」混起来。
+
+    仍然保留额度接口那套判定作为兜底：上游换接口 / 换 schema（`is_login`
+    缺失）时按业务码与文案归类，不把未知当 `ok`。
+
+    **不抛异常**——探活是「看一眼」，不该把账号页打挂；真正要报错的路径是
+    `open_chat`。
     """
     cookie = str(account.get('cookie') or '')
     if not cookie:
@@ -577,12 +689,11 @@ async def probe(account: dict, *, proxy: str | None = None,
                 httpx.Timeout(timeout, connect=10),
                 proxy=_selected_proxy(proxy), lane='doubao') as client:
             response = await client.post(
-                C.BASE_URL + C.QUOTA_PATH, params=_query(account),
+                C.BASE_URL + C.SETTING_PATH, params=_query(account),
                 headers=_web_headers(cookie), content=b'{}')
     except httpx.HTTPError as exc:
         return {'state': 'unknown', 'message': f'连接失败：{exc}'}
 
-    text = response.text
     payload = _json(response)
     if response.status_code in (401, 403):
         return {'state': 'invalid',
@@ -590,10 +701,30 @@ async def probe(account: dict, *, proxy: str | None = None,
     if response.status_code >= 500:
         return {'state': 'unknown',
                 'message': _error_text(payload, f'HTTP {response.status_code}')}
+    body = payload if isinstance(payload, dict) else {}
+    data = body.get('data') if isinstance(body.get('data'), dict) else {}
+    # 首选：上游自己给的登录态。`false` 是明确的「Cookie 不再有效」，不能当未知。
+    login = data.get('is_login')
+    if isinstance(login, bool):
+        if login:
+            return {'state': 'ok', 'message': ''}
+        return {'state': 'invalid',
+                'message': _error_text(payload, '登录已失效（上游 is_login=false）')}
     message = _error_text(payload, '')
-    if response.status_code < 400 and _looks_like_login_error(message):
-        return {'state': 'invalid', 'message': message}
+    if _is_login_expired(payload):
+        return {'state': 'invalid',
+                'message': message or '登录已过期，请重新登录'}
     if response.status_code >= 400:
         return {'state': 'unknown',
                 'message': message or f'HTTP {response.status_code}'}
+    code = _code_of(payload)
+    if code not in ('', '0'):
+        # 非登录类业务错误（上游抖动 / 参数变化）：不能当 ok，也不该判失效。
+        return {'state': 'unknown',
+                'message': message or f'上游业务码 {code}'}
+    if data:
+        # 有 data 却没有 `is_login`：上游结构变了。有数据说明这台账号接口
+        # 是通的，但不能凭「没报错」断言登录态。
+        return {'state': 'unknown',
+                'message': '上游未返回 is_login，登录态未知'}
     return {'state': 'ok', 'message': ''}

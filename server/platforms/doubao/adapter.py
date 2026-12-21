@@ -314,6 +314,11 @@ class DoubaoAdapter(PlatformAdapter):
         ok = bool(out.get('ok'))
         already = bool(out.get('already'))
         reward = int(out.get('reward_amount') or 0)
+        # 奖励单位是 `quota_grant`（额度）还是积分，决定能不能记进「积分收入」。
+        # 真实 `daily_signin` 发的是 400 **额度**（`reward_type=quota_grant`），
+        # 把它记成 400 积分会让跨平台收入统计虚增；额度变化由 `usage()` 单独展示。
+        reward_kind = str(out.get('reward_type') or '').lower()
+        is_quota = reward_kind in ('quota_grant', 'quota', 'quota_grant_credit')
         message = str(out.get('message') or '')
         # 记账口径：上游系统错误（710010702）与「没有活动」要分开，别都写成
         # error——前者是「活动在、这次没放行」，后者是账号本来就没这个任务。
@@ -347,8 +352,9 @@ class DoubaoAdapter(PlatformAdapter):
             'already': already,
             'credits': 0,
             # 收入用上游给的奖励数额：没有余额差值可算，`reward_amount` 就是
-            # 这次实际到账（幂等命中时是 0）。
-            'earned_credit': 0 if already else reward,
+            # 这次实际到账（幂等命中时是 0）。但只有积分类奖励计入；额度类
+            # 奖励（`quota_grant`）进的是额度账户，不是积分账户。
+            'earned_credit': 0 if (already or is_quota) else reward,
             'message': message or ('今日已签到' if already else
                                    ('签到成功' if ok else '签到失败')),
             'uid': uid,
@@ -460,6 +466,9 @@ class DoubaoAdapter(PlatformAdapter):
         ratio = _num(raw.get('ratio'))
         if ratio is None:
             ratio = _num(raw.get('credit_ratio'))
+        efforts = [str(item) for item in raw.get('reasoning_efforts') or []
+                   if str(item or '').strip()]
+        default_effort = str(raw.get('reasoning_default_effort') or '')
         return {
             'id': self.public_model_id(model_id, store.REALM),
             'object': 'model',
@@ -471,6 +480,16 @@ class DoubaoAdapter(PlatformAdapter):
             'context_window': int(_num(raw.get('context_length')) or 0),
             'max_tokens': int(_num(raw.get('max_tokens')) or 0),
             'supports_reasoning': bool(raw.get('reasoning')),
+            # 思考档位：豆包只认数字（3~8），但档位随模型不同。对外列出来，
+            # 客户端才不会把 `high` 当成「上游没有档位」而静默丢掉。
+            # `reasoning_supported_efforts` 是网关补齐 `supported_reasoning_levels`
+            # 时读的字段（见 routers/gateway.py 的 `_listing_compat_models`）。
+            'reasoning_efforts': efforts,
+            'reasoning_supported_efforts': efforts,
+            'reasoning_default_effort': default_effort,
+            # 聊天测试台读的是 `efforts`（routers/playground.py）；与上面同源，
+            # 只是沿用界面统一的字段名。档位值保持上游原生的数字字符串。
+            'efforts': efforts,
             'modalities': {'input': ['text']},
             'model_name': model_id,
             # 豆包只吃文本：附件 / 图片本轮不支持，界面据此隐藏上传入口。

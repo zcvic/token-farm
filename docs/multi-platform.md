@@ -971,14 +971,24 @@ Discovery 的目录是 OpenAI schema，`/v1/models` 同时承担**额度探针**
 缓存 → 降级」三级，平台设置里也刻意**不给** `catalog_ttl` / `catalog_retry_ttl`
 / `catalog_timeout`——露出来就是「保存成功但不生效」的假开关。
 
-内置 18 条（2026-12-14 按 DoubaoWork 2.40.11 模型菜单抄录）：`auto`、
-`doubao-2.1-lite` / `pro`、`deepseek-v4-flash` / `pro`、`glm-5.4` / `5.3` /
-`5.3-flash`、`kimi-k3`、`kimi-k3.1-pro`、`kimi-k3.1-pro-fast`、`minimax-m4`、
-`mimo-v2.6-pro` / `flash`、`qwen4-max`、`qwen3.8-max` / `flash`、`step-5`。
+内置 20 条（2026-12-21 按 DoubaoWork 2.41.19 的本地配置复核）：`auto`、
+`doubao-2.1-lite` / `pro`、`doubao-2.2-turbo`、`deepseek-v4-flash` / `pro`、
+`glm-5.4` / `5.3` / `5.3-flash`、`kimi-k3`、`kimi-k3.1-pro`、
+`kimi-k3.1-pro-fast`、`minimax-m4`、`minimax-m4-fast`、`mimo-v2.6-pro` /
+`flash`、`qwen4-max`、`qwen3.8-max` / `flash`、`step-5`。
 参考实现曾把两个 GLM 模型记为「上游报错」而不收录；复核发现是思考档位不合法
 （GLM 只认 3 / 5 / 7），按模型校验档位后可以正常调用。目录外的 `model_item_key`
 仍原样透传（与 Discovery 的 `force-model` 相反：**不改写**客户端要的模型，否则
 报错指不回适配器）。
+
+**档位是数字，不是文字**：20 个模型的 `reasoning_effort_config` 只接受
+3 / 4 / 5 / 6 / 7 / 8（显示名为 低 / 中 / 高 / 极高 / 最高 / 自动），且各模型
+支持的范围不同。适配器会先把调用方传来的 `low` / `medium` / `high` /
+`xhigh` / `max`（以及中文档位名）翻成候选数字，再按该模型的范围校验；不支持就回落
+到该模型的默认档。`/v1/models` 同时给出 `reasoning_efforts` /
+`reasoning_default_effort`，测试台的档位下拉不用再猜。CLI
+（`@bytedance/doubao-cli` 2.41.1）的文本档位与桌面数字档位不是一一对应，
+不能照抄。
 
 #### 灵犀的目录
 
@@ -999,7 +1009,7 @@ Discovery 的目录是 OpenAI schema，`/v1/models` 同时承担**额度探针**
 
 **推理档位（`efforts`）**：平台模型条目可以带 `efforts`（如
 `['low','high','max']`），测试台的模型下拉据此显示档位选择器；空数组 = 不显示。
-目前三个平台提供：
+目前四个平台提供：
 
 - **Kilo**：上游 `opencode.reasoning_options` 归一而来。`[]`（推理常开）→ 单档
   `high`；只有 `toggle` → `none` / `high`；有 `effort` 档位 → 去重后按上游
@@ -1013,6 +1023,9 @@ Discovery 的目录是 OpenAI schema，`/v1/models` 同时承担**额度探针**
   `enable_thinking:false`（只删 `reasoning_effort` 不够，上游仍会按默认档思考）。
 - **灵犀**：目录里声明了 `reasoning_efforts` 的模型原样透传（当前实测均为
   `['low','high','max']`）；没有声明的模型是空数组，界面不显示档位选择器。
+- **豆包**：档位是上游自己的数字（`['3','5','7']` 这类），随模型不同；原样
+  列出是为了与真实请求体一致。调用方传文字档位（`low` / `high` 等）也可以，
+  适配器会先翻成候选数字再按该模型范围校验（见上文「豆包的目录」）。
 
 **Kilo 网关地址可覆盖**：默认 `https://ai-gateway.kilo.ai/api/v1`。设
 `KILO_AI_GATEWAY_URL` 可指向自建 / 代理网关（末尾斜杠自动剥掉）；只配了 legacy
@@ -1986,7 +1999,8 @@ Qoder 的协议包含 COSY 签名、设备指纹、OAuth 设备授权、模型�
 - Cookie 明文只落盘（`data/platforms/doubao/accounts/<uid>.json`，文件锁 + 原子
   替换 + 0600），接口只回摘要（有哪些字段、`sessionid` 尾部 6 位、长度）。
 
-可选的设备字段随账号落盘：`deviceId` / `webId` / `localAppId`（默认 `582478`）。
+可选的设备字段随账号落盘：`deviceId` / `webId` / `localAppId`（默认 `1044603`，
+即桌面客户端当前的 `aid`；老账号里残留的 `582478` 也按桌面会话处理）。
 缺 `deviceId` 时由 Cookie 哈希派生稳定值（`store.device_of`）——上游用
 `device_id` / `fp=verify_<dev>` / `tea_uuid` 做风控，同一个账号每次随机换设备
 指纹等于自己制造风险特征。
@@ -1994,8 +2008,8 @@ Qoder 的协议包含 COSY 签名、设备指纹、OAuth 设备授权、模型�
 ### 14.2 对话协议
 
 `POST https://www.doubao.com/chat/completion`，查询参数是 `constants.QUERY`
-（`aid=582478`、`os=windows`、`pc_version=2.40.11`、`runtime_version=3.49.5`、
-`language=zh` 等，2026-12-14 按本机 DoubaoWork 2.40.11 对齐）加上逐请求的
+（`aid=1044603`、`os=windows`、`pc_version=2.41.19`、`runtime_version=3.50.6`、
+`language=zh` 等，2026-12-21 按本机 DoubaoWork 2.41.19 对齐）加上逐请求的
 `device_id` / `fp` / `tea_uuid` / `web_tab_id`；缺这些参数上游会按匿名网页会话
 处理，表现为「200 但没有正文」。
 
@@ -2087,6 +2101,9 @@ Qoder 的协议包含 COSY 签名、设备指纹、OAuth 设备授权、模型�
 Qwen 4 / 3.8 只认 3 / 5 / 6，Auto / 豆包 2.1 Lite 多一个 8。传了不支持的档位时
 上游不报参数错误，而是把正文换成「出了点问题，请稍后重试。」，所以
 `chat.normalize_effort` 会回落到该模型的默认档（见 `constants.MODEL_REASONING`）。
+调用方习惯传的文字档位会先按客户端显示名表翻成候选数字（低 3 / 中 4 / 高 5 /
+极高 6 / 最高 7 / 自动 8；也认 `low` / `medium` / `high` / `xhigh` / `max`），
+再按本模型的档位范围校验——不支持的组合仍回落默认档，不会把非法数字发上去。
 
 ### 14.3 usage 是估算值
 
@@ -2098,12 +2115,21 @@ Qwen 4 / 3.8 只认 3 / 5 / 6，Auto / 豆包 2.1 Lite 多一个 8。传了不�
 ### 14.4 签到与额度
 
 - 签到：`POST /alice/ug/campaign/landing/checkin`，body
-  `{"scene": "pc_incentive_task_mvp_v3"}`。判定顺序：`data.idempotent` 或文案含
-  「已签到 / already」→ 已签到；`code=0` → `data.checked_in` 成功；`code=710010702`
-  → 上游系统错误（活动仍在、这次没放行），回查活动面板后区分「其实已签上 / 仍然
-  没签上」；`code=2 / campaign not found` → 当前账号没有活动；其余算失败。上游按
-  自然日幂等，重复调用不会多发。`earned_credit` 用 `reward_amount`（幂等命中时为
-  0），同时把 `continuous_days` / `reward` 写入账号快照。
+  `{"scene": "pc_incentive_task_mvp_v3"}`（真实客户端还带 `biz_params` /
+  `AgwCommonParam`，本仓只下发 `scene`，实测可用）。判定顺序：`data.idempotent`
+  或文案含「已签到 / already」→ 已签到；`code=0` → `data.checked_in` 成功；
+  `code=710010702` → 上游系统错误（活动仍在、这次没放行），回查活动面板后区分
+  「其实已签上 / 仍然没签上」；`code=2 / campaign not found` → 当前账号没有活动；
+  其余算失败。上游按自然日幂等，重复调用不会多发。`earned_credit` 只在奖励类型
+  是积分时用 `reward_amount`（幂等命中时为 0）；额度类奖励（`reward_type=
+  quota_grant`，真实日签就是 400 **额度**）不进积分账户，只把「400 额度」写进
+  `reward` 文案，同时把 `continuous_days` 写入账号快照。
+- 只读签到面板：`POST /alice/ug/campaign/v3/detail/`，body
+  `{"campaign_group_code": "pc_incentive_task_mvp_v3"}`。任务里 `task_status`
+  是**活动状态**（0 未投放 / 1 可参与 / 2 已完成待领奖），今天签没签看
+  `daily_checkin.checked_in_today`；`reward.{reward_amount,reward_type}` 给出
+  待领奖励。写接口被 710010702 拒绝时用它回查，避免把「上游系统错误」误报成
+  「没有活动」；回查发现登录态已失效则直接按 401 报错。
 - **网页版 Cookie 不自动签到**：`localAppId=497858` 的账号（只登录过
   `www.doubao.com` 的 Cookie）走 `checkin_eligible=False`，批量签到直接跳过，
   单账号签到返回明确说明而不是打上游。原因是参考实现实测：网页登录态调签到
@@ -2116,9 +2142,15 @@ Qwen 4 / 3.8 只认 3 / 5 / 6，Auto / 豆包 2.1 Lite 多一个 8。传了不�
   `total_amount` 可能是带千分位 / `¥` / `$` 的字符串，统一清洗；每个窗口的
   `end_time`（**毫秒**时间戳，先换算成秒）作为到期明细。`credits()` 返回剩余额度
   （`unit='credits'`），并写 `quota` 快照供账号页展示。
-- 探活：豆包没有「查我是不是登录了」的只读接口，`client.probe` 借额度接口，
-  200 且不是登录类文案 → `ok`。只在「刷新」按钮 / `refresh_account` 里调用，
-  **不**进巡检（见 §6.2）。
+- **业务错误是 HTTP 200**：登录态失效回
+  `{"code": 710012001, "msg": "登录已过期，请重新登录"}`，对话 / 签到 / 签到面板
+  / 额度四个接口都一样。每个接口都先看业务码再解析数据：额度接口遇到它必须
+  报 401（旧实现会静默算成「额度 0」），签到 / 面板同理；非登录类业务码按上游
+  错误处理，不误判成 Cookie 失效。
+- 探活：`POST /samantha/user/setting/get`，`data.is_login` 直接给出登录态
+  （真实 Cookie `true`、伪造 Cookie `false`，两者都是 HTTP 200 + `code=0`）。
+  `POST /alice/user/launch/core` 另给 `data.web_id` / `data.ttwid`。探活只在
+  「刷新」按钮 / `refresh_account` 里调用，**不**进巡检（见 §6.2）。
 
 ### 14.5 账号调度
 
@@ -2134,10 +2166,6 @@ Qwen 4 / 3.8 只认 3 / 5 / 6，Auto / 豆包 2.1 Lite 多一个 8。传了不�
 
 ### 14.6 有意不跟
 
-- **上游会话复用**：参考实现会保存 `SSE_ACK` 的 `conversation_id`，下一轮带回去。
-  这里每轮都重发「压平后的历史 + 最后一条 user」：复用上游会话会让客户端重发
-  的全文与上游已有历史叠在一起（上下文翻倍），而且上游会话被外部删除 / 过期时
-  会静默失败，排查成本很高。
 - **扫码登录 / 批量注册**：见 §14.1。
 - **附件 / 图片**：本轮只做文本；模型条目 `attachment=False`，界面据此隐藏上传
   入口。
@@ -2152,9 +2180,10 @@ Qwen 4 / 3.8 只认 3 / 5 / 6，Auto / 豆包 2.1 Lite 多一个 8。传了不�
 
 ### 14.7 模型目录与积分倍率
 
-豆包没有在线模型目录接口，`catalog.py` 是内置快照（18 个模型，2026-12-14 按
-本机 DoubaoWork 2.40.11 的模型菜单抄录）。每条包含 `model_item_key` /
-`memory_profile` / `total_window_size` 以及 `ratio`（积分消耗倍率）。
+豆包没有在线模型目录接口，`catalog.py` 是内置快照（20 个模型，2026-12-21 按
+本机 DoubaoWork 2.41.19 的本地配置复核）。每条包含 `model_item_key` /
+`memory_profile` / `total_window_size`、思考档位（`reasoning_efforts` /
+`reasoning_default_effort`）以及 `ratio`（积分消耗倍率）。
 
 `ratio` 取自客户端模型标签（`0.80x` 这类），对外映射成 `/v1/models` 的
 `credit_ratio`（面板「积分倍率」列）：
@@ -2164,6 +2193,7 @@ Qwen 4 / 3.8 只认 3 / 5 / 6，Auto / 豆包 2.1 Lite 多一个 8。传了不�
 | `auto` | 0（免费） |
 | `doubao-2.1-lite` | 0.01（限时） |
 | `doubao-2.1-pro` | 0.65 |
+| `doubao-2.2-turbo` | 0.05 |
 | `deepseek-v4-flash` | 0.01（限时） |
 | `deepseek-v4-pro` | 0.46 |
 | `glm-5.4` | 0.80 |
@@ -2173,6 +2203,7 @@ Qwen 4 / 3.8 只认 3 / 5 / 6，Auto / 豆包 2.1 Lite 多一个 8。传了不�
 | `kimi-k3.1-pro` | 0.95 |
 | `kimi-k3.1-pro-fast` | 1.44 |
 | `minimax-m4` | 0.38 |
+| `minimax-m4-fast` | 0.76 |
 | `mimo-v2.6-pro` | 0.07 |
 | `mimo-v2.6-flash` | 0.03 |
 | `qwen4-max` | 0.47 |
@@ -2187,6 +2218,9 @@ Qwen 4 / 3.8 只认 3 / 5 / 6，Auto / 豆包 2.1 Lite 多一个 8。传了不�
 思考档位同样按模型区分（`constants.MODEL_REASONING`）：GLM 5.4 / 5.3 / 5.3 Flash
 只认 `3 / 5 / 7`，Qwen 4 Max / 3.8 Max / 3.8 Flash 只认 `3 / 5 / 6`，Auto 与豆包
 2.1 Lite 支持 `8`，其余多为 `3~7`；默认档除 Auto / Lite 是 8 外都是 5。
+数字与客户端显示名的对应是固定且全模型一致的：3 低 / 4 中 / 5 高 / 6 极高 /
+7 最高 / 8 自动；调用方传中文名或 `low|medium|high|xhigh|max` 也会先翻成数字
+再按模型校验。
 
 ---
 

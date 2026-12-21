@@ -455,8 +455,9 @@ def public_account(account: dict) -> dict:
         'has_refresh_token': False,
         'token_preview': mask_cookie(cookie),
         'source': source,
-        # 上游应用 id：`582478` = 桌面客户端，`497858` = 网页版。批量签到按它
-        # 跳过网页 Cookie（见 `adapter.checkin_eligible`），所以必须对外可见。
+        # 上游应用 id：`1044603` = 桌面客户端当前的 aid（旧版 2.40 用 `582478`，
+        # 两者都是桌面会话），`497858` = 网页版。批量签到按它跳过网页 Cookie
+        # （见 `adapter.checkin_eligible`），所以必须对外可见。
         'local_app_id': str(account.get('localAppId') or ''),
         'createdAt': int(account.get('createdAt') or 0),
         'updatedAt': int(account.get('updatedAt') or 0),

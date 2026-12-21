@@ -248,8 +248,8 @@ async def playground_models(
                     # 测试台按裸模型名发送，`/chat` 负责补 `<平台>/` 前缀。
                     'id': str(m.get('model_name') or m.get('id') or ''),
                     'name': str(m.get('name') or m.get('model_name') or m.get('id') or ''),
-                    # 档位来自适配器清单：目前只有 Kilo 提供（`reasoning_options`）；
-                    # 其它平台给空数组 = 不显示档位选择器。
+                    # 档位来自适配器清单的 `efforts`；空数组 = 不显示档位
+                    # 选择器。豆包的原生档位是数字（3~8），前端负责映射显示名。
                     'efforts': [str(x) for x in (m.get('efforts') or [])
                                 if str(x or '').strip()],
                     'series': str(m.get('realm') or ''),

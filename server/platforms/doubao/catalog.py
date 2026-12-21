@@ -29,6 +29,10 @@ def normalize(models: object) -> list[dict]:
         modalities = raw.get('modalities')
         if not isinstance(modalities, list) or not modalities:
             modalities = ['text']
+        efforts = _efforts(raw)
+        default_effort = str(
+            _first_present(raw, 'reasoning_default_effort',
+                           'reasoning_effort') or '')
         out.append({
             'id': model_id,
             'name': str(raw.get('name') or model_id),
@@ -44,7 +48,32 @@ def normalize(models: object) -> list[dict]:
                 raw.get('total_window_size') or C.TOTAL_WINDOW_SIZE),
             # 积分消耗倍率：0 = 免费，None = 未知（不要混用）。
             'ratio': _ratio(_first_present(raw, 'ratio', 'credit_ratio')),
+            # 思考档位：`reasoning_efforts` 是字符串数组（对外 `/v1/models`
+            # 用），`reasoning_levels` 是内部校验用的整数元组。两者同源，
+            # 缺一个时由另一个派生，别让目录与请求体校验各说一套。
+            'reasoning_efforts': efforts,
+            # 与 `constants.MODEL_REASONING` 的派生态一致：`normalize_effort`
+            # 读的就是整数元组，缺了它会把任何数字档位都当成合法。
+            'reasoning_levels': tuple(
+                int(value) for value in efforts if value.isdigit()),
+            # `normalize_effort` 读的是 `reasoning_effort`（与 constants 条目
+            # 同名），两个键都写上，避免两条路径的默认档各说一套。
+            'reasoning_effort': default_effort,
+            'reasoning_default_effort': default_effort,
         })
+    return out
+
+
+def _efforts(raw: dict) -> list[str]:
+    """条目的思考档位（字符串数组），按客户端顺序去重。"""
+    values = raw.get('reasoning_efforts')
+    if not isinstance(values, list) or not values:
+        values = raw.get('reasoning_levels')
+    out: list[str] = []
+    for value in values if isinstance(values, (list, tuple)) else []:
+        text = str(value).strip()
+        if text and text not in out:
+            out.append(text)
     return out
 
 

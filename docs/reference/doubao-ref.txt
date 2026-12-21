@@ -41,14 +41,24 @@
 #     `x-flow-trace: 04-<32位>-<16位>-01`、`Referer: https://www.doubao.com/`、
 #     `User-Agent`（桌面端 UA，带 `SamanthaDoubao/<pc_version>`）。
 #     → client._chat_headers
-#   · 查询参数：`aid=582478` / `os=windows` / `pc_version=2.40.11` /
-#     `runtime_version=3.49.5` 等一批固定值（2026-12-14 本机 DoubaoWork 2.40.11
-#     实测；参考仓 README 的 2.32.6 / 3.42.0 与 config.example.json 里的
-#     2.30.1 / 3.37.4 都是旧值），外加逐请求的
+#   · 查询参数：`aid=1044603` / `os=windows` / `pc_version=2.41.19` /
+#     `runtime_version=3.50.6` / `pkg_type=release_version` / `version_code=20800`
+#     等一批固定值（2026-12-21 按本机 DoubaoWork **2.41.19** 的真实出网请求
+#     复核；同日日志里只有 2.41.9/3.50.1 与 2.41.19/3.50.6 两种组合，`aid`
+#     都是 1044603。参考仓 README 的 2.32.6 / 3.42.0 与 config.example.json 里的
+#     2.30.1 / 3.37.4 都是旧值，本文件此前记的 2.40.11/3.49.5 与 aid=582478 也是
+#     旧值），外加逐请求的
 #     `device_id` / `fp=verify_<dev>` / `tea_uuid=<dev>` / `web_tab_id=<uuid>`，
 #     账号有 `web_id` 时再带 `web_id`。`device_id` 缺省由 Cookie 哈希派生（参考实现
 #     `shortHash`），同一个账号每次换设备指纹等于自己制造风控特征。
-#     → client._query、store.device_of
+#     `aid` 的取值来源是客户端自己的常量（`entry-main/main.js` 的
+#     `mn=()=>1044603`、`entry-moa/main.js` 的 `kW: 1044603`），而账号里的
+#     `local_app_id` 就是 `String(getParam("aid"))`（`ai-views/34618.js`），所以
+#     桌面账号的 `localAppId` 也应落到 1044603。
+#     ⚠️ 上游**不校验** `aid`：2026-12-21 用真实桌面 Cookie 对
+#     `/quota/summary/` 实测 `aid=582478` / `1044603` / `497858` 都回
+#     `code=0` + 完整数据。它只影响「这次请求看起来像哪个客户端」，不是鉴权。
+#     → client._query、store.device_of、constants.QUERY / DESKTOP_AID
 #   · **不校验 `a_bogus`**：参考仓的签名是可选的（`sign_command` / `a_bogus` 两个
 #     配置项都留空即可），纯 HTTP 直连可用。
 #     → client.open_chat（URL 里不追加签名参数）
@@ -109,29 +119,69 @@
 #     文案含「已签到 / already」→ 已签到；`code=710010702` → 上游系统错误，回查
 #     活动面板后区分「其实已签上 / 仍然没签上」；`code=2 / campaign not found` →
 #     当前账号没有活动；其余算失败。⚠️ `biz_params` 若要带必须是**对象**，传字符串
-#     会 400（本仓不发）。
+#     会 400（本仓不发）。真实客户端 `DailyCheckIn` 的 body 就是
+#     `{scene, biz_params, AgwCommonParam}`，本仓只下发 `scene`。
+#     只读回查用 `POST /alice/ug/campaign/v3/detail/` body
+#     `{"campaign_group_code": "pc_incentive_task_mvp_v3"}`，取 `tasks[]` 里
+#     `campaign_code=daily_signin` 的任务：
+#     `task_status` 是**活动本身**的状态、不是签到状态：0 = 未投放
+#     （真实数据里 `c2b_guide` 是 0）、1 = 可参与（`daily_signin`）、
+#     2 = 已完成待领奖（`select_work_fields`）；`daily_checkin.checked_in_today`
+#     才是今天签没签；
+#     `daily_checkin.{continuous_days,total_days,last_checkin_date}` 与
+#     `daily_checkin.reward.{reward_amount,reward_type}`（`reward_type` 为
+#     `quota_grant` 时单位是额度，不是积分）。
+#     2026-12-21 真实账号实测：`code=0` + 3 个任务，其中 daily_signin 的
+#     `checked_in_today=false` / `continuous_days=0` / `total_days=5` /
+#     `reward_amount=400`。其他 scene 值（`_v2` / `_mvp` / `daily_signin` / 空）
+#     调写接口都回 `campaign not found`——`pc_incentive_task_mvp_v3` 是唯一可用的。
 #     → client.checkin、client.checkin_status
 #   · 网页版 Cookie（`local_app_id=497858`）**不自动签到**：参考实现实测会得到
 #     710010702，甚至有概率吞掉当天额度（活动按客户端版本放行）。这类账号的对话
 #     要换一套查询参数：`aid`/`real_aid`=497858、`web_platform=browser`、
 #     `doubao_device_platform=web`，并去掉 `client_platform` / `runtime` /
-#     `runtime_version`。桌面客户端 Cookie（582478）不受影响。
+#     `runtime_version`。桌面客户端 Cookie（aid=1044603）不受影响；老账号文件里
+#     残留的 582478 同样是桌面会话，照常签到。
 #     → client._query、adapter.checkin_eligible、adapter.checkin
 #   · 额度：POST https://www.doubao.com/alice/commerce/sale/subscription/quota/summary/，
 #     body `{}` → 递归找 `window_limits[]`，累加 `total_amount` / `used_amount`。
 #     `total_amount` 是**带千分位的字符串**（如 `"1,000"`），还要能清掉 `¥` / `$` /
 #     空格。`window_limits[].end_time` 是**毫秒**时间戳（参考实现按 /1000 转日期），
 #     本仓内部要求秒，`_collect_quota` 负责换算。
+#     2026-12-21 真实账号实测吻合：套餐窗口 2,142（used 0）+ 赠送窗口 1,400
+#     （used 263）→ total 3542 / remaining 3279，与上游自带
+#     `quota_remaining_amount: "3,279"` 完全一致。
 #     → client.quota / _collect_quota
+#   · **业务错误一律 HTTP 200**：`{"code": 710012001, "msg": "登录已过期，请重新登录",
+#     "message": "login invalid", "data": null}`。2026-12-21 用伪造 Cookie 实测
+#     对话 / 签到 / 签到面板 / 额度四个接口都是这个形状（content-type 仍是 JSON）。
+#     只看 HTTP 状态会把过期账号静默算成「额度 0 / 没有活动」，必须逐接口看
+#     `code` 并把 710012001 归成 401 login_expired。错误文案优先取 `msg`（中文
+#     面向用户），`message` 只是英文标识。
+#     → client._code_of / _is_login_expired / _business_error
+#   · 探活：`POST /samantha/user/setting/get` body `{}` → `data.is_login`。
+#     2026-12-21 实测真实 Cookie 为 true、伪造 Cookie 为 false，且两者都是
+#     HTTP 200 + `code=0`——失效账号只能靠这个布尔值发现，借额度接口只在
+#     `code=710012001` 时碰巧能发现。`POST /alice/user/launch/core` 另给
+#     `data.web_id` / `data.ttwid`，可用于导入时回填 `webId`。
+#     → client.probe、constants.SETTING_PATH / LAUNCH_PATH
 #   · 上游**不返回 usage**：参考实现按「输出字符 ÷ 1.7」估算。本仓沿用同一口径
 #     （`constants.CHARS_PER_TOKEN`），并在代码 / 文档里标明这是估算值、不能拿去对账。
 #     → chat.StreamTranslator.usage_dict
 #   · 模型表：豆包**没有公开的模型列表接口**，可调用模型由客户端版本与账号权益决定，
 #     名字是内部的 `model_item_key`。所以本仓的目录是**内置快照**，平台设置里
-#     不给 `catalog_*`（那会是假开关）。2026-12-14 按本机 DoubaoWork 2.40.11 的
-#     模型菜单补齐到 18 条（auto / 豆包 2.1 Lite·Pro / DeepSeek V4.1 Flash·V4 Pro /
+#     不给 `catalog_*`（那会是假开关）。2026-12-21 按本机 DoubaoWork 2.41.19 的
+#     本地配置（`Preferences` 的
+#     `samantha.local_storage_for_web.frontend-request-cache`）复核到 **20 条**
+#     （auto / 豆包 2.1 Lite·Pro / 豆包 2.2 Turbo / DeepSeek V4.1 Flash·V4 Pro /
 #     GLM 5.4·5.3·5.3 Flash / Kimi K3·K3.1 Pro·K3.1 Pro 高速 / MiniMax M4 /
-#     MiMo V2.6 Pro·Flash / Qwen 4 Max·3.8 Max·3.8 Flash / Step 5）。
+#     MiMo V2.6 Pro·Flash / Qwen 4 Max·3.8 Max·3.8 Flash / Step 5），
+#     `model_item_key` / `memory_profile` / `total_window_size` / `ratio` 与
+#     2.41.9 的快照逐条一致。
+#     CLI（`@bytedance/doubao-cli` 2.41.1）的 `model list --json` 返回 19 条，
+#     但 id 是数字（`9` / `5101` / `12263429378`）、思考档位是文本
+#     （含 `minimal` / `xhigh`），与桌面 `model_item_key` + 数字档位是两套体系，
+#     **不能**直接并入桌面目录。
 #     每条目录项带 `ratio`（积分消耗倍率，取自客户端标签：auto 免费=0、
 #     doubao-2.1-lite 限时 0.01、doubao-2.1-pro 0.65、deepseek-v4-flash 限时 0.01、
 #     deepseek-v4-pro 0.46、glm-5.4/5.3 0.80、glm-5.3-flash 0.08、kimi-k3 1.48、
@@ -140,7 +190,8 @@
 #     flash 0.05、step-5 0.38）。对外映射为 `/v1/models` 的 `credit_ratio`：
 #     0 = 明确免费，null = 未知（界面 `—`），两者不能混用。`item_id`
 #     （auto=9 / pro=5 / 其余 10001）只用于面板展示，不参与请求体，因此不落目录。
-#   · **思考档位按模型校验**（2026-12-14 从客户端 `reasoning_effort_config` 抄下）：
+#   · **思考档位按模型校验**（2026-12-21 按 2.41.19 的 `reasoning_effort_config`
+#     复核，与 2.41.9 逐项一致）：
 #     GLM 只认 3 / 5 / 7，Qwen 4 / 3.8 只认 3 / 5 / 6，Auto / 豆包 2.1 Lite 多一个 8，
 #     其余多为 3~7。传了不支持的档位时上游**不报参数错误**，而是回正文
 #     「出了点问题，请稍后重试。」（实测 GLM 5.4 + effort=4），必须回落到该模型
@@ -148,6 +199,22 @@
 #     chat.normalize_effort
 #     参考实现旧快照里 GLM 5.3 报错、所以没列进目录；实测那是档位不合法所致，
 #     按档位校验后可以正常调用，现已收录。
+#   · **档位数字 → 客户端显示名**（20 个模型的 `option_list[].{level,name}` 汇总，
+#     所有模型同名，无冲突）：3=低 / 4=中 / 5=高 / 6=极高 / 7=最高 / 8=自动。
+#     调用方（OpenAI / Codex 风格）常传 `low|medium|high|xhigh|max`，旧实现一律
+#     回落默认档，等于「传 high 也没用」。现在先按别名表翻成候选数字
+#     （`minimal→3` / `medium→4` / `high→5` / `xhigh→6` / `max→7` / `auto→8`），
+#     再受该模型档位校验：不支持就回落默认档，绝不发非法档位。这是**语义近似**
+#     （上游没有公开 `low→3` 的映射），依据是顺序一致 + 取该模型支持的最接近档。
+#     CLI 2.41.1 的文本档位（含 `minimal` / `xhigh` / 无 `auto`）与桌面数字档位
+#     不是一一对应，不能直接照抄。
+#     → constants.EFFORT_LABELS / EFFORT_ALIASES、chat.normalize_effort
+#   · 目录项同时保留 `reasoning_efforts`（字符串数组）、`reasoning_levels`（整数
+#     元组，`normalize_effort` 校验用）、`reasoning_effort` 与
+#     `reasoning_default_effort`。`/v1/models` 暴露为 `reasoning_efforts` /
+#     `reasoning_supported_efforts` / `reasoning_default_effort`（口径同
+#     modelscope / raccoon），客户端才能发现档位；聊天测试台读的 `efforts`
+#     也同步给出（保持原生数字字符串，前端映射成客户端中文显示名）。
 #     → constants.DEFAULT_MODELS、catalog.normalize、adapter._public_model
 
 # 未同步评估（2026-12-04，checked cdfce2f4..ec9103516c）

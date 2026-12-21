@@ -1177,7 +1177,9 @@
     "medium": "Medium",
     "high": "High",
     "xhigh": "Very high",
-    "max": "Max"
+    "max": "Max",
+    "extreme": "Extremely high",
+    "auto": "Auto"
   },
   "chat": {
     "ph1": "Ask something to try this model…",
