@@ -144,11 +144,16 @@ def _selected_proxy(proxy: str | None) -> str:
 
 
 def _web_headers(cookie: str, base: str = C.WEB_BASE) -> dict[str, str]:
+    # 官方桌面端 `bceConsoleRequest` 在网页请求上同样带 XHR / 版本 / 渠道指纹
+    # （`console-client.js`）；补上后不会被当成「未知版本客户端」。
     return {
         'Cookie': cookie,
         'Accept': 'application/json, text/plain, */*',
         'Accept-Language': 'zh-CN,zh;q=0.9',
+        'X-Requested-With': 'XMLHttpRequest',
         'X-Dumate-Client-Type': C.CLIENT_TYPE,
+        'dumate-version': C.APP_VERSION,
+        'X-Dumate-Channel': C.CLIENT_CHANNEL,
         'Referer': base + '/app',
         'Origin': base,
         'User-Agent': C.UA,

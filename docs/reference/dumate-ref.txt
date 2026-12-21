@@ -150,10 +150,11 @@
 #   401 / 业务码 / 错误文案处理。读接口失败不拖垮整页：task_status 按路回落上次
 #   缓存，并把 `{endpoint, code, message}` 放进 errors。
 
-# 安装版客户端核对（DumateApp 1.0.102.652）
-#   版本号取自 `resources/app.asar` 内 `package.json`（`version` / `buildVersion`），
-#   另有 `electron.log`（`Dumate starting, v1.0.102.652`）与 `Main.log`
-#   （`currentVersion="1.0.102.652"`）佐证。
+# 安装版客户端核对（DumateApp 1.0.103.676）
+#   版本号取自 `resources/app.asar` 内 `package.json`（`version=1.0.103` /
+#   `buildVersion=676`），另有 `Main.log`（`currentVersion="1.0.103.676"`）与
+#   内置 opencode 日志的 `opencode/0.0.0-master-202612171422
+#   DumateApp/1.0.103.676` 佐证。
 #   来源：`resources/app.asar` 解包 + `%APPDATA%\qianfan-desktop-app\log\
 #   desktop-main\*.log` + 运行中的
 #   `qianfan_desk_xdg/<account>/config/opencode/opencode.json`。
@@ -205,13 +206,15 @@
 #    `user_domain_id` 都用真实 id；只有补齐失败才退回 `global`。
 #
 #  ⑤.1 官方出网头与请求体（2026-12-10 样本 1.0.101.613；版本段已跟到
-#       1.0.102.652，字段集合未变）
+#       1.0.103.676，字段集合未变）
 #    `%APPDATA%\qianfan-desktop-app\log\desktop-main\Gateway.log` 的
 #    `To remote-llm: POST https://dumate-svc.baidu.com/gateway/apis/v1/
 #    chat/completions` 行记录了 dumate-main-server **真正发给网关**的请求：
 #      · User-Agent 末尾固定是 `DumateApp/<版本>.<构建>`（样本
-#        `DumateApp/1.0.101.613`，本仓按安装版发 `DumateApp/1.0.102.652`；
-#        前缀是调用方，opencode 走 `ai-sdk/...`，Go 侧走
+#        `DumateApp/1.0.101.613`，本仓按安装版发 `DumateApp/1.0.103.676`；
+#        前缀是调用方，opencode 走 `ai-sdk/...`，1.0.103 内置的
+#        `@ai-sdk/openai-compatible@1.0.32` 配
+#        `@ai-sdk/provider-utils@3.0.21` + Bun 1.4.5，Go 侧走
 #        `Go-http-client/1.1`）；
 #      · Baggage 带 `dumate.uid` / `dumate.request_id` / `dumate.session_id` /
 #        `user.id` / `dumate.device_id`（本机代理转发的那条全有，内部辅助调用
@@ -278,6 +281,22 @@
 #    `always` 算，`never` 不算）判定，因此新增 `deepseek-v4-pro` /
 #    `dm-auto-model/text.L2` / `minimax-m4` / `qwen38-flash` / `qwen4-max`
 #    五个；快照 `asOf=2026-12-14`。
+#    2026-12-21 复核（客户端 1.0.103.676）：`Main.log` 记录启动时请求
+#    `GET https://dumate-svc.baidu.com/gateway/apis/v1/models` 并
+#    `sync opencode models succeeded`，用户 `opencode.json` 被重写为 42 条；
+#    按同一套过滤规则（去掉内部 `model-*`（`model-text` 除外）/ OCR / 向量 /
+#    重排 / 生图，以及指向已有条目的别名 `glm-5` → `model-text`）得到
+#    18 个对话模型：dm-auto-model/{mm.L0,mm.L1,mm.L2,text.L0,text.L1,text.L2}、
+#    doubao-seed-2-0-pro、doubao-seed-2-1-lite、ernie-v55-flash-preview、
+#    kimi-k31、model-text、qwen2.5-vl-32b-instruct、qwen3.5-27b、
+#    qwen3.5-35b-a3b、qwen3.5-397b-a17b、qwen3.8-max、qwen38-flash、
+#    qwen4-max；`thinking.mode=switchable` 的是 `dm-auto-model/text.L1`、
+#    `dm-auto-model/text.L2`、`ernie-v55-flash-preview`、`kimi-k31`、
+#    `qwen38-flash`、`qwen4-max` 六个。快照 `asOf=2026-12-21`。
+#    1.0.103 桌面端网页请求（`console-client.js`）会带 `X-Requested-With` /
+#    `dumate-version` / `X-Dumate-Channel` / `X-Dumate-Client-Type: desktop` /
+#    `X-Dumate-Device-Id`；本仓 `_web_headers` 补齐前三个指纹头，
+#    `X-Dumate-Client-Type` 仍用实测可用的 `web`。
 #
 #  ⑧ 桌面凭据文件
 #    `%APPDATA%\qianfan-desktop-app\auth.json` 的 `cookies` 与历史
@@ -300,8 +319,8 @@
 #   · 不做批量注册、验证码绕过、风控规避；仅限本人及亲属授权账号。
 #   · 不引入参考仓的 HTTP 服务与面板，也不把它的账号目录格式搬过来。
 #   · 模型目录：本仓 catalog.py 与参考仓同一条四级降级（云端 `/gateway/apis/v1/models`
-#     → 桌面 opencode.json → 进程缓存 → 包内 catalog.json），快照已跟到 2026-12-14
-#     的 34 条；云端那级只在显式刷新时拉，失败一律降级不抛。参考仓的
+#     → 桌面 opencode.json → 进程缓存 → 包内 catalog.json），快照已跟到 2026-12-21
+#     的 18 条；云端那级只在显式刷新时拉，失败一律降级不抛。参考仓的
 #     `src/dumate-catalog.js` 只作对照，不重复造一层。
 #   · 积分钱包分池与实测倍率探针：前者是参考仓面板的数据面（本仓积分口径已
 #     独立）；后者要真机打两次付费请求解斜率，不适合随包跑。

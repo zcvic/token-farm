@@ -96,8 +96,9 @@ CHAT_PATH = '/chat/completions'
 # 更新（新模型先上线到这里），也不依赖本机装没装客户端。
 MODELS_PATH = '/models'
 
-# 与桌面 / 网页客户端一致的来源标记。缺 `X-Dumate-Client-Type` 会被当成
-# 非浏览器来源，部分账号直接被拒。
+# 网页端来源标记（桌面客户端 `console-client.js` 发 `desktop`；本仓网关与
+# 网页接口沿用实测可用的 `web`）。缺 `X-Dumate-Client-Type` 会被当成非浏览器
+# 来源，部分账号直接被拒。
 CLIENT_TYPE = 'web'
 # 官方桌面客户端在网页请求里还会带这三个「客户端指纹」头（见
 # `build-ts-electron/component/session-proxy/console-client.js`）：
@@ -108,18 +109,19 @@ CLIENT_TYPE = 'web'
 # 部分新模型（BG-*）走更严的频控。这三项对旧接口无副作用，统一补齐。
 #
 # `APP_VERSION` 是应用版本（`DuMate.exe` 的 FileVersion），`APP_BUILD` 是构建号：
-# 官方出网 UA 写成 `DumateApp/1.0.102.652`。1.0.102 的两段取自安装包
+# 官方出网 UA 写成 `DumateApp/1.0.103.676`。1.0.103 的两段取自安装包
 # `resources/app.asar` 里的 `package.json`（`version` / `buildVersion`），并有
-# `electron.log`（`Dumate starting, v1.0.102.652`）、`Main.log`
-# （`currentVersion="1.0.102.652"`）两处独立佐证，不是推测值。
-APP_VERSION = '1.0.102'
-APP_BUILD = '652'
+# `Main.log`（`currentVersion="1.0.103.676"`）佐证，不是推测值。
+APP_VERSION = '1.0.103'
+APP_BUILD = '676'
 CLIENT_CHANNEL = 'default'
 # 对话网关的 User-Agent。官方桌面客户端转发到 `dumate-svc` 时整串是
 # `<调用方 UA> DumateApp/<版本>.<构建>`（opencode 走 ai-sdk，出网日志里就是
 # 下面这串）；`DumateApp/...` 后缀是网关识别「官方客户端」的标记，缺了会落到
 # 更严的频控档位。网页接口仍用浏览器 UA（见 `UA`）。
-CHAT_UA = ('ai-sdk/openai-compatible/1.0.32 ai-sdk/provider-utils/3.0.20 '
+# 1.0.103 内置的 `@ai-sdk/openai-compatible@1.0.32` 搭配
+# `@ai-sdk/provider-utils@3.0.21`（exe 主模块文件表顺序可核对），Bun 仍为 1.4.5。
+CHAT_UA = ('ai-sdk/openai-compatible/1.0.32 ai-sdk/provider-utils/3.0.21 '
            f'runtime/bun/1.4.5 DumateApp/{APP_VERSION}.{APP_BUILD}')
 # 对话体的 `extra_parameters.request_source`：官方客户端固定写 `qianfan-desk`
 # （`dumate-main-server` 的 `handler.injectExtraParameters` 注入）。
@@ -249,4 +251,4 @@ def _load_catalog() -> list[dict]:
 
 
 CATALOG = _load_catalog()
-CATALOG_AS_OF = '2026-12-14'
+CATALOG_AS_OF = '2026-12-21'

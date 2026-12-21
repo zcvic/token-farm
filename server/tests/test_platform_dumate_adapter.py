@@ -124,33 +124,39 @@ class DumateCatalogTest(unittest.TestCase):
         models = catalog.default_models()
         ids = {m['id'] for m in models}
         self.assertIn('model-text', ids)
-        self.assertIn('glm-53', ids)
+        self.assertIn('qwen4-max', ids)
         self.assertTrue(all(m['type'] == 'chat' for m in models))
 
     def test_default_catalog_tracks_installed_app_models(self) -> None:
-        """内置快照按 2026-12-14 客户端 / 线上 `/models` 刷新（1.0.102.652）。"""
+        """内置快照按 2026-12-21 客户端目录刷新（1.0.103.676，42 条 → 18 个对话模型）。"""
         ids = {m['id'] for m in catalog.default_models()}
-        for model_id in ('BG-5.6-S', 'BG-6-A', 'BG-6.1-S', 'minimax-m4',
-                         'glm-54', 'qwen4-max'):
+        for model_id in ('dm-auto-model/mm.L0', 'dm-auto-model/text.L0',
+                         'ernie-v55-flash-preview', 'kimi-k31', 'qwen4-max'):
             with self.subTest(model=model_id):
                 self.assertIn(model_id, ids)
-        # 旧目录的 gpt-* 已下线：留着只会让兜底列表多几个 404 的模型。
-        for stale in ('gpt-5-6-sol', 'gpt-6-sol', 'gpt-6-astra'):
+        # 旧目录的 gpt-* / BG-* / minimax-m4 / glm-53 / glm-54 已下线：
+        # 留着只会让兜底列表多几个 404 的模型。
+        for stale in ('gpt-5-6-sol', 'gpt-6-sol', 'gpt-6-astra', 'BG-5.6-S',
+                      'BG-6-A', 'minimax-m4', 'glm-53', 'glm-54',
+                      'deepseek-v4-pro'):
             with self.subTest(model=stale):
                 self.assertNotIn(stale, ids)
         self.assertNotIn('glm-5', ids)
         self.assertNotIn('tmp1-model-text', ids,
                          '临时重复条目不应进内置目录')
-        self.assertEqual(C.CATALOG_AS_OF, '2026-12-14')
+        self.assertEqual(C.CATALOG_AS_OF, '2026-12-21')
 
     def test_default_catalog_marks_thinking_models(self) -> None:
         """客户端 `thinking.mode != never` 的模型在快照里都要标 reasoning。"""
         models = {m['id']: m for m in catalog.default_models()}
-        for model_id in ('deepseek-v4-pro', 'dm-auto-model/text.L1',
-                         'dm-auto-model/text.L2', 'kimi-k31', 'minimax-m4',
+        for model_id in ('dm-auto-model/text.L1', 'dm-auto-model/text.L2',
+                         'ernie-v55-flash-preview', 'kimi-k31',
                          'qwen38-flash', 'qwen4-max'):
             with self.subTest(model=model_id):
                 self.assertTrue(models[model_id]['reasoning'])
+        for model_id in ('model-text', 'qwen3.8-max'):
+            with self.subTest(model=model_id):
+                self.assertFalse(models[model_id]['reasoning'])
 
     def test_source_path_uses_env_override(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -181,6 +187,14 @@ class DumateWebFallbackTest(unittest.TestCase):
         with mock.patch.object(config, 'http_client', new=factory):
             return asyncio.run(client._web_json(
                 method, path, _COOKIE, body=body))
+
+    def test_web_headers_carry_desktop_client_fingerprint(self) -> None:
+        """网页接口同样带官方客户端的 XHR / 版本 / 渠道指纹头。"""
+        headers = client._web_headers(_COOKIE)
+        self.assertEqual(headers['X-Requested-With'], 'XMLHttpRequest')
+        self.assertEqual(headers['dumate-version'], C.APP_VERSION)
+        self.assertEqual(headers['X-Dumate-Channel'], C.CLIENT_CHANNEL)
+        self.assertEqual(headers['X-Dumate-Client-Type'], C.CLIENT_TYPE)
 
     def test_user_info_exposes_bce_identity(self) -> None:
         """`/user/info` 的 `bceAccountId` 要暴露给导入 / 探活层落盘。"""
@@ -745,7 +759,7 @@ class DumateAdapterTest(unittest.TestCase):
         models = asyncio.run(self.adapter.list_models())
         ids = {m['id'] for m in models}
         self.assertIn('dumate/model-text', ids)
-        self.assertIn('dumate/glm-53', ids)
+        self.assertIn('dumate/qwen4-max', ids)
         self.assertTrue(all(m['realm'] == 'cn' for m in models))
         self.assertIn('dumate/model-text', self.adapter.cached_model_ids())
 
@@ -845,10 +859,10 @@ class DumateAdapterTest(unittest.TestCase):
 
     def test_list_models_exposes_efforts_for_known_backend(self) -> None:
         models = {m['model_name']: m for m in asyncio.run(self.adapter.list_models())}
-        self.assertEqual(models['deepseek-v41-flash']['efforts'],
+        self.assertEqual(models['model-text']['efforts'],
                          ['none', 'high', 'max'],
                          '`low` 归一成 `high`，对外不再单列')
-        self.assertEqual(models['glm-53']['efforts'], [],
+        self.assertEqual(models['qwen4-max']['efforts'], [],
                          '非白名单后端不显示档位选择器')
 
     # ── 选号 ──────────────────────────────────────────────
@@ -939,7 +953,7 @@ class DumateAdapterTest(unittest.TestCase):
                          'model-text')
         self.assertEqual(self.adapter.upstream_model(' DeepSeek-V41-Flash '),
                          'model-text')
-        self.assertEqual(self.adapter.upstream_model('glm-53'), 'glm-53')
+        self.assertEqual(self.adapter.upstream_model('qwen4-max'), 'qwen4-max')
         body = self.adapter.chat_body('deepseek-v41-flash',
                                       {'messages': [{'role': 'user',
                                                      'content': 'hi'}]})
@@ -1045,7 +1059,7 @@ class DumateAdapterTest(unittest.TestCase):
 
         with mock.patch.object(client, 'fetch_token', new=fake_token), \
                 mock.patch.object(client, 'chat', new=fake_chat):
-            asyncio.run(self.adapter.chat('glm-53', {
+            asyncio.run(self.adapter.chat('qwen4-max', {
                 'messages': [{'role': 'user', 'content': 'hi'}],
                 'max_tokens': 1000, 'max_completion_tokens': 4096,
             }))
@@ -1065,7 +1079,7 @@ class DumateAdapterTest(unittest.TestCase):
 
         with mock.patch.object(client, 'fetch_token', new=fake_token), \
                 mock.patch.object(client, 'chat', new=fake_chat):
-            asyncio.run(self.adapter.chat('glm-53', {
+            asyncio.run(self.adapter.chat('qwen4-max', {
                 'messages': [{'role': 'user', 'content': 'hi'}],
                 'max_completion_tokens': 2048,
             }))
@@ -1106,7 +1120,7 @@ class DumateAdapterTest(unittest.TestCase):
 
         with mock.patch.object(client, 'fetch_token', new=fake_token), \
                 mock.patch.object(client, 'chat', new=fake_chat):
-            asyncio.run(self.adapter.chat('glm-53', {
+            asyncio.run(self.adapter.chat('qwen4-max', {
                 'messages': [{'role': 'user', 'content': 'hi'}],
                 'reasoning_effort': 'none',
             }))
@@ -1116,7 +1130,7 @@ class DumateAdapterTest(unittest.TestCase):
         self.assertNotIn('enable_thinking', captured)
 
     def test_chat_sends_desktop_gateway_identity(self) -> None:
-        """BG-* 只认桌面身份头：账号的 bceAccountId / deviceId 必须随请求发出。"""
+        """QianfanPersonalQuota 模型只认桌面身份头：bceAccountId / deviceId 必须随请求发出。"""
         self._seed(bceAccountId='bce-1', deviceId='1|windows.deadbeef')
         captured: dict = {}
 
@@ -1129,7 +1143,7 @@ class DumateAdapterTest(unittest.TestCase):
 
         with mock.patch.object(client, 'fetch_token', new=fake_token), \
                 mock.patch.object(client, 'chat', new=fake_chat):
-            asyncio.run(self.adapter.chat('BG-6-A', {
+            asyncio.run(self.adapter.chat('qwen4-max', {
                 'messages': [{'role': 'user', 'content': 'hi'}]}))
 
         self.assertEqual(captured['account_id'], 'bce-1')
@@ -1156,7 +1170,7 @@ class DumateAdapterTest(unittest.TestCase):
 
         with mock.patch.object(client, 'fetch_token', new=fake_token), \
                 mock.patch.object(client, 'open_chat', new=fake_open):
-            asyncio.run(self.adapter.chat('BG-6-A', {
+            asyncio.run(self.adapter.chat('qwen4-max', {
                 'messages': [{'role': 'user', 'content': 'hi'}],
                 'stream': True}))
 
@@ -1287,6 +1301,10 @@ class DumateAdapterTest(unittest.TestCase):
             'tok', account_id='bce-9', device_id='1|windows.abc',
             request_id='rid-1', session_id='ses_abc', title='  你好\n世界  ')
         self.assertEqual(headers['User-Agent'], C.CHAT_UA)
+        self.assertEqual(C.CHAT_UA,
+                         'ai-sdk/openai-compatible/1.0.32 '
+                         'ai-sdk/provider-utils/3.0.21 '
+                         'runtime/bun/1.4.5 DumateApp/1.0.103.676')
         self.assertTrue(headers['User-Agent'].endswith(
             f'DumateApp/{C.APP_VERSION}.{C.APP_BUILD}'))
         self.assertEqual(headers['Accept'], '*/*')

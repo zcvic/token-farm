@@ -212,13 +212,15 @@ token 锁，同一把锁不可重入会死锁。所有写接口由路由记审�
 - 对外模型 id 统一加 `dumate/` 前缀（如 `dumate/model-text`）。
 - 模型清单优先读本机客户端 `qianfan_desk_xdg/<account>/config/opencode/opencode.json`
   ，其次读缓存，最后回落到包内 `catalog.json` 快照。
-- 内置快照按 2026-12-14 客户端目录（1.0.102.652）刷新（`asOf=2026-12-14`）：
-  共 34 个对话模型；`dm-auto-model/text.L1` 与 `kimi-k31` 的 `limit.output`
-  由 1048576 收到 128000。临时条目 `tmp1-model-text` 与 `model-text` 重复，
-  不收进目录；已下线的 `gpt-5-6-*` / `gpt-6-*` 也不再保留。
+- 内置快照按 2026-12-21 客户端目录（1.0.103.676）刷新（`asOf=2026-12-21`）：
+  客户端启动时同步的 42 条模型里过滤出 18 个对话模型；`glm-5` 是 `model-text`
+  的别名不进目录，内部 `model-*`（`model-text` 除外）、OCR / 向量 / 重排 / 生图
+  条目也被过滤；已下线的 `BG-*` / `minimax-m4` / `glm-53` / `glm-54` /
+  `deepseek-v4-pro` 不再保留。
 - `reasoning` 标记取客户端 `thinking.mode`（`switchable` / `always` 算会思考，
-  `never` 不算）：2026-12-14 新增 `deepseek-v4-pro` / `dm-auto-model/text.L2` /
-  `minimax-m4` / `qwen38-flash` / `qwen4-max` 五个。它只影响模型列表的
+  `never` 不算）：1.0.103 目录里是 `dm-auto-model/text.L1` /
+  `dm-auto-model/text.L2` / `ernie-v55-flash-preview` / `kimi-k31` /
+  `qwen38-flash` / `qwen4-max` 六个。它只影响模型列表的
   「支持推理」标记与筛选；真正的档位下发仍只走 `reasoning.py` 的白名单。
 - 上游只认 `max_tokens`：`max_completion_tokens` 会先收敛成单一 `max_tokens`
   （两值不等取较大者），再按模型实测上限钳制。
@@ -229,11 +231,11 @@ token 锁，同一把锁不可重入会死锁。所有写接口由路由记审�
   占位）。2026-12-10 实测 BG-* 缺设备号或来源头会回 400
   `required headers invalid: bad request`；旧模型带上无副作用。
 - **按官方出网日志逐项对齐**（`Gateway.log` 的 `To remote-llm` 行；字段集合取自
-  2026-12-10 的 1.0.101.613 样本，版本段已跟到安装版 1.0.102.652）：
+  2026-12-10 的 1.0.101.613 样本，版本段已跟到安装版 1.0.103.676）：
 
   | 出网字段 | token-farm 取值 |
   | --- | --- |
-  | `User-Agent` | `<ai-sdk 前缀> DumateApp/1.0.102.652`，见 `constants.CHAT_UA` |
+  | `User-Agent` | `<ai-sdk 前缀> DumateApp/1.0.103.676`，见 `constants.CHAT_UA` |
   | `Baggage` | `dumate.uid` / `dumate.request_id` / `dumate.session_id` / `user.id` / `dumate.device_id` |
   | `X-Dumate-Session-Title` | 首条用户消息的纯文本（≤60 字），见 `_session_title` |
   | `X-Dumate-Request-Id` | 每次新 UUID（`X-Bce-Request-Id` 同值） |
@@ -246,7 +248,8 @@ token 锁，同一把锁不可重入会死锁。所有写接口由路由记审�
   （用户级限流）会比官方客户端来得早得多。`Baggage` 则是网关的用户 / 会话计数
   键。两者都**只补缺不覆盖**：调用方自己带的键原样保留。
 
-  2026-12-14 用安装版 `dumate-main-server.exe`（1.0.102.652）反汇编复核：
+  2026-12-14 用安装版 `dumate-main-server.exe`（1.0.102.652）反汇编复核；
+  2026-12-21 复核 1.0.103.676 仍保留同一组常量与头注入：
   `handler.extractAndOverrideLLMRequest` 注入的 `request_source` 固定为
   `qianfan-desk`，`user_domain_id` 取后端 `DUMATE_ACCOUNT_ID`（即登录态里的
   `bceAccountId`）；`helpers.AddDumateHeaders` 从登录态设置
@@ -256,7 +259,9 @@ token 锁，同一把锁不可重入会死锁。所有写接口由路由记审�
   所以本仓把「补不齐真实 `bceAccountId`」视为身份缺失，而不是换一个假用户。
 - **入站那一段的头**（`X-Requested-With` / `X-Dumate-Client-Type` /
   `dumate-version` / `X-Dumate-Channel`）在出网日志里并没有出现：网关不依赖，
-  保留是因为多一个已知头不会更糟，删掉也换不来收益。
+  保留是因为多一个已知头不会更糟，删掉也换不来收益。网页接口（token / 签到 /
+  任务等）也补了同样的 XHR / 版本 / 渠道指纹（与桌面端 `console-client.js`
+  同口径），`X-Dumate-Client-Type` 保持实测可用的 `web`。
 - **请求节奏**：上游的「用户级限流」按**用户维度**记滑动窗口
   （`user_rate_limit_exceeded`，实测 `Retry-After` 可达数分钟）。官方客户端在
   一条会话里一次只发一个请求，而本仓单账号并发放宽到 2，连发几轮就会整窗口被

@@ -1,44 +1,7 @@
 {
-  "asOf": "2026-12-14",
-  "source": "installed opencode.json QianfanPersonalQuota.models (client 1.0.102.652; 58 entries, 34 chat)",
+  "asOf": "2026-12-21",
+  "source": "installed opencode.json QianfanPersonalQuota.models (client 1.0.103.676; 42 entries, 18 chat)",
   "models": [
-    {
-      "id": "deepseek-v4-flash-0731",
-      "name": "deepseek-v4-flash-0731",
-      "context": 200000,
-      "output": 32000,
-      "tool_call": true,
-      "reasoning": false,
-      "attachment": false,
-      "input": [
-        "text"
-      ]
-    },
-    {
-      "id": "deepseek-v4-pro",
-      "name": "deepseek-v4-pro",
-      "context": 1000000,
-      "output": 384000,
-      "tool_call": true,
-      "reasoning": true,
-      "attachment": false,
-      "input": [
-        "text"
-      ]
-    },
-    {
-      "id": "deepseek-v41-flash",
-      "name": "deepseek-v41-flash",
-      "context": 1000000,
-      "output": 384000,
-      "tool_call": true,
-      "reasoning": true,
-      "attachment": true,
-      "input": [
-        "text",
-        "image"
-      ]
-    },
     {
       "id": "dm-auto-model/mm.L0",
       "name": "dm-auto-model/mm.L0",
@@ -144,18 +107,6 @@
       ]
     },
     {
-      "id": "ernie-4.5-turbo-vl-32k",
-      "name": "ernie-4.5-turbo-vl-32k",
-      "context": 200000,
-      "output": 32000,
-      "tool_call": true,
-      "reasoning": false,
-      "attachment": false,
-      "input": [
-        "text"
-      ]
-    },
-    {
       "id": "ernie-v55-flash-preview",
       "name": "ernie-v55-flash-preview",
       "context": 1024000,
@@ -168,169 +119,10 @@
       ]
     },
     {
-      "id": "glm-53",
-      "name": "glm-53",
-      "context": 1000000,
-      "output": 128000,
-      "tool_call": true,
-      "reasoning": true,
-      "attachment": false,
-      "input": [
-        "text"
-      ]
-    },
-    {
-      "id": "glm-53-flash",
-      "name": "glm-53-flash",
-      "context": 1000000,
-      "output": 128000,
-      "tool_call": true,
-      "reasoning": true,
-      "attachment": true,
-      "input": [
-        "text",
-        "image",
-        "video"
-      ]
-    },
-    {
-      "id": "glm-54",
-      "name": "glm-54",
-      "context": 1000000,
-      "output": 128000,
-      "tool_call": true,
-      "reasoning": true,
-      "attachment": true,
-      "input": [
-        "text",
-        "image",
-        "video"
-      ]
-    },
-    {
-      "id": "BG-5.6-S",
-      "name": "BG-5.6-S",
-      "context": 1050000,
-      "output": 128000,
-      "tool_call": true,
-      "reasoning": false,
-      "attachment": true,
-      "input": [
-        "text",
-        "image"
-      ]
-    },
-    {
-      "id": "BG-5.6-T",
-      "name": "BG-5.6-T",
-      "context": 1050000,
-      "output": 128000,
-      "tool_call": true,
-      "reasoning": false,
-      "attachment": true,
-      "input": [
-        "text",
-        "image"
-      ]
-    },
-    {
-      "id": "BG-6-A",
-      "name": "BG-6-A",
-      "context": 1050000,
-      "output": 128000,
-      "tool_call": true,
-      "reasoning": false,
-      "attachment": true,
-      "input": [
-        "text",
-        "image"
-      ]
-    },
-    {
-      "id": "BG-6-S",
-      "name": "BG-6-S",
-      "context": 1050000,
-      "output": 128000,
-      "tool_call": true,
-      "reasoning": false,
-      "attachment": true,
-      "input": [
-        "text",
-        "image"
-      ]
-    },
-    {
-      "id": "BG-6.1-S",
-      "name": "BG-6.1-S",
-      "context": 1050000,
-      "output": 128000,
-      "tool_call": true,
-      "reasoning": false,
-      "attachment": true,
-      "input": [
-        "text",
-        "image"
-      ]
-    },
-    {
-      "id": "BG-6.2-A",
-      "name": "BG-6.2-A",
-      "context": 1050000,
-      "output": 128000,
-      "tool_call": true,
-      "reasoning": false,
-      "attachment": true,
-      "input": [
-        "text",
-        "image"
-      ]
-    },
-    {
-      "id": "BG-6.2-S",
-      "name": "BG-6.2-S",
-      "context": 1050000,
-      "output": 128000,
-      "tool_call": true,
-      "reasoning": false,
-      "attachment": true,
-      "input": [
-        "text",
-        "image"
-      ]
-    },
-    {
-      "id": "kimi-k3",
-      "name": "kimi-k3",
-      "context": 1048576,
-      "output": 1048576,
-      "tool_call": true,
-      "reasoning": false,
-      "attachment": true,
-      "input": [
-        "text",
-        "image",
-        "video"
-      ]
-    },
-    {
       "id": "kimi-k31",
       "name": "kimi-k31",
       "context": 1048576,
       "output": 128000,
-      "tool_call": true,
-      "reasoning": true,
-      "attachment": true,
-      "input": [
-        "text",
-        "image",
-        "video"
-      ]
-    },
-    {
-      "id": "minimax-m4",
-      "name": "minimax-m4",
-      "context": 1000000,
-      "output": 256000,
       "tool_call": true,
       "reasoning": true,
       "attachment": true,
