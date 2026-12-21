@@ -8,13 +8,34 @@ import (
 	"workbuddy2api/internal/auth"
 )
 
-// TestChatStreamEmptyUpstreamLogged502 RED：上游 200 + 空流（0 有效帧）时，
-// StreamHint 写 error 帧 + [DONE] 兜底（wire 200），但日志状态必须收敛为 502
-// 观测——此前 `_ =` 吞错把失败流记成 200 假成功（排障被误导）。
+// TestChatStreamEmptyUpstreamLogged502 上游 200 + 空流（0 有效帧）：
+//   - 零字节空流走首帧否决（HeadVetoError）：一个字节都不写，换号；单号池轮转耗尽
+//     收敛为 503（客户端可重试），不再以 200 + error 帧假成功兜底；
+//   - 只有注释行（响应头已提交）才走旧兜底：wire 200 + error 帧 + [DONE]，日志 502。
 func TestChatStreamEmptyUpstreamLogged502(t *testing.T) {
 	withChatLog(t)
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
 		return 200, "", true // 空 body，非 SSE
+	})
+	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
+	h := NewHandler(Config{Pool: p, Upstream: up})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[{"role":"user","content":"hi"}]}`)))
+	if rec.Code != 503 {
+		t.Fatalf("code=%d want 503 (empty stream vetoed before any byte written)", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), "data: [DONE]") {
+		t.Errorf("vetoed stream must not write SSE body: %s", rec.Body)
+	}
+}
+
+// TestChatStreamCommentThenEmptyLogged502 注释行先到（响应头已提交）后零有效帧：
+// 走旧兜底 wire 200 + error 帧 + [DONE]，日志状态收敛为 502 观测。
+func TestChatStreamCommentThenEmptyLogged502(t *testing.T) {
+	withChatLog(t)
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		return 200, ": comment\n\n", true
 	})
 	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
 	h := NewHandler(Config{Pool: p, Upstream: up})

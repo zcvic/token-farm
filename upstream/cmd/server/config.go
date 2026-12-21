@@ -153,6 +153,12 @@ type Config struct {
 		// HTTP2 出站启用 HTTP/2（issue #392）。默认 false：现行 HTTP/1.1 路径经过
 		// 长流/代理/WAF 验证；开启前请确认 SSE 长流与线路代理在目标网络可用。
 		HTTP2 bool `json:"http2"`
+		// RestrictionHoldSeconds 11140 风控连坐的全池暂停时长（秒），缺省 1800。
+		// 上游把「账号存在异常行为」判在设备/出口上：一个请求顺着换号打下去会把
+		// 一串账号送进风控。命中 11140 网关一律就地停手（不换号）；同一 15 分钟窗
+		// 内出现阈值个不同账号被限制时，再全池暂停这么久（期间 503 + Retry-After）。
+		// 0 = 关掉全池暂停，只保留「命中即停手」。改动需重启进程。
+		RestrictionHoldSeconds int `json:"restriction_hold_seconds"`
 	} `json:"upstream"`
 
 	Features struct {
@@ -264,6 +270,7 @@ func Default() *Config {
 	// 消除 issue #49 的默认值漂移）。
 	c.Schedule = config.DefaultSchedule()
 	c.Upstream.TimeoutSeconds = 120
+	c.Upstream.RestrictionHoldSeconds = 1800
 	// HeaderTimeoutSeconds/IdleTimeoutSeconds 默认 0（未设置态），回落见 normalize()。
 	c.Upstream.HeaderTimeoutSeconds = 0
 	c.Upstream.IdleTimeoutSeconds = 0
@@ -378,6 +385,11 @@ func applyEnv(c *Config) {
 	if v := os.Getenv("WB2A_IDLE_TIMEOUT_SECONDS"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
 			c.Upstream.IdleTimeoutSeconds = n
+		}
+	}
+	if v := os.Getenv("WB2A_RESTRICTION_HOLD_SECONDS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			c.Upstream.RestrictionHoldSeconds = n
 		}
 	}
 	if v := os.Getenv("WB2A_USER_AGENT"); v != "" {
@@ -589,6 +601,10 @@ func (c *Config) normalize() error {
 	}
 	if c.Upstream.IdleTimeoutSeconds <= 0 {
 		c.Upstream.IdleTimeoutSeconds = 300
+	}
+	// 11140 连坐暂停时长：0 = 关闭（只保留命中即停手），负值无意义。
+	if c.Upstream.RestrictionHoldSeconds < 0 {
+		return fmt.Errorf("upstream.restriction_hold_seconds: 负值 %d 无意义（0 = 关闭）", c.Upstream.RestrictionHoldSeconds)
 	}
 	if !strings.HasPrefix(c.Listen, ":") && !strings.Contains(c.Listen, ":") {
 		c.Listen = ":" + c.Listen

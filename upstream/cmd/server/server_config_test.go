@@ -22,6 +22,9 @@ func TestServerConfigDefaults(t *testing.T) {
 	if c.ShutdownTimeoutDur != 30*time.Second {
 		t.Errorf("shutdown_timeout 默认 %v，期望 30s", c.ShutdownTimeoutDur)
 	}
+	if c.Upstream.RestrictionHoldSeconds != 1800 {
+		t.Errorf("restriction_hold_seconds 默认 %d，期望 1800", c.Upstream.RestrictionHoldSeconds)
+	}
 }
 
 // TestServerConfigExplicitValues 显式配置必须生效。
@@ -30,6 +33,7 @@ func TestServerConfigExplicitValues(t *testing.T) {
 	c.Server.MaxPayloadBytes = 128 << 20
 	c.Server.ReadTimeout = "120s"
 	c.Server.ShutdownTimeout = "90s"
+	c.Upstream.RestrictionHoldSeconds = 60
 	if err := c.normalize(); err != nil {
 		t.Fatalf("normalize: %v", err)
 	}
@@ -108,5 +112,16 @@ func TestServerConfigBadDuration(t *testing.T) {
 		if !strings.Contains(err.Error(), tc.key) {
 			t.Errorf("%s=%q 的报错没点出键名：%v", tc.key, tc.val, err)
 		}
+	}
+	// 11140 连坐暂停时长：负值无意义，0 = 关闭（合法）。
+	c := Default()
+	c.Upstream.RestrictionHoldSeconds = -1
+	if err := c.normalize(); err == nil || !strings.Contains(err.Error(), "restriction_hold_seconds") {
+		t.Errorf("负 restriction_hold_seconds 应报错并点出键名，got %v", err)
+	}
+	c = Default()
+	c.Upstream.RestrictionHoldSeconds = 0
+	if err := c.normalize(); err != nil {
+		t.Errorf("restriction_hold_seconds=0 应合法（仅命中即停手）：%v", err)
 	}
 }

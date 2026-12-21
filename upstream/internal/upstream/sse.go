@@ -27,6 +27,24 @@ var errEmptyStream = errors.New("upstream stream contained no valid data events"
 // upstream_parse 同语义），与客户端断连类错误区分。
 func IsEmptyStreamError(err error) bool { return errors.Is(err, errEmptyStream) }
 
+// HeadVetoError 首帧否决：网关向客户端写出第一个字节**之前**，上游第一帧就是
+// error 帧（6004 限流 / 审核 / 会话失效），或干脆一个有效帧都没有。
+//
+// 为什么单独成一类：这一帧不是「已开流的失败」，整次尝试对客户端无痕——调用方
+// 可以照常换号重试，客户端最终拿到别的账号的成功响应，而不是「HTTP 200 + error
+// 帧」（SSE 一旦发过字节就无法改状态码，此前只能这么兜底）。
+//
+// Payload 是 error 帧原文（空串 = 零有效帧），供调用方按分类处置账号，并在轮转
+// 全败时把原文透传给客户端。
+type HeadVetoError struct{ Payload string }
+
+func (e *HeadVetoError) Error() string {
+	if e.Payload == "" {
+		return "upstream produced no frame before head commit"
+	}
+	return "upstream error frame before head commit: " + e.Payload
+}
+
 // errTruncatedStream 上游流「中途断掉」：转发过有效帧，但既没有 finish_reason
 // 也没有 data: [DONE] 就 EOF（服务端流超时、限流后直接关 TCP 等）。
 // 与 errEmptyStream 分开：那是「一帧都没有」，这是「有内容但没正常收尾」——
@@ -510,6 +528,51 @@ func normalizeStreamToolCalls(obj map[string]any, state map[streamToolKey]*strea
 	}
 }
 
+// StreamErrorFrame 识别「HTTP 200 流里内嵌的失败帧」，返回 (code, message, ok)。
+//
+// 上游把安全策略拦截（11140 request illegal）这类失败塞在 SSE 里，报文是**顶层**
+// {code,msg,displayMsg}——既没有 choices 也没有 error。normalizeFrame 的白名单会把
+// code/msg 一并剥掉，客户端于是只看到「干净地停止、无任何失败」，我们自己的日志也只
+// 剩一条「段无 finish 结束」，把策略拦截误记成上游断流。
+//
+// 判据必须**窄**：只认「没有 choices 的帧」——正文里出现「安全审核」「request illegal」
+// 甚至字面 11140 都是常态（模型讨论这类话题时就会说这几个词），按文本判必误伤。
+func StreamErrorFrame(obj map[string]any) (int, string, bool) {
+	if _, has := obj["choices"]; has {
+		return 0, "", false
+	}
+	if _, has := obj["error"]; has { // 已是标准 error 帧：走既有 error-passthrough
+		return 0, "", false
+	}
+	code, _ := obj["code"].(float64)
+	if code <= 0 {
+		return 0, "", false
+	}
+	msg, _ := obj["msg"].(string)
+	if msg == "" {
+		msg, _ = obj["displayMsg"].(string)
+	}
+	return int(code), msg, true
+}
+
+// streamErrorPayload 把内嵌失败帧改写成标准 error 帧：客户端据此看到真实失败，
+// 而不是一个空 chunk。code/message 原样带上，requestId 有则带上（排障靠它对上游工单），
+// 其余字段不编造。
+func streamErrorPayload(code int, msg, payload string) string {
+	e := map[string]any{"message": msg, "code": code}
+	var obj map[string]any
+	if json.Unmarshal([]byte(payload), &obj) == nil {
+		if rid, ok := obj["requestId"].(string); ok && rid != "" {
+			e["requestId"] = rid
+		}
+	}
+	raw, err := json.Marshal(map[string]any{"error": e})
+	if err != nil {
+		return payload
+	}
+	return string(raw)
+}
+
 // normalizeFrame 以 OpenAI 流式规范白名单重建帧：仅保留标准字段，
 // 剔除上游噪声（finish_reason:"" → null、空 content/refusal、空 tool_calls 列表、
 // 空占位 function_call、顶层未知字段），空 delta 键一律省略，
@@ -617,6 +680,9 @@ func Stream(w http.ResponseWriter, r io.Reader) error {
 // error.gateway_hint。hintFn 为 nil 或返回空串 → 原样透传（零改写）。
 // 空流兜底 error 帧（"empty upstream stream"）不带 hint（网关本地故障形态
 // 未覆盖，不编造）。
+//
+// 首帧否决：**首个字节写出前**，若上游第一帧就是 error 帧或整个流零有效帧，
+// 不写任何字节直接返回 HeadVetoError —— 调用方换号重试即可，客户端无痕。
 func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string) error {
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
@@ -773,6 +839,20 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string) 
 			}
 			return 1, nil
 		}
+		// 流内失败帧（HTTP 200 内嵌 {code,msg,displayMsg}，无 choices）：白名单会把
+		// code/msg 剥掉，客户端只看到「干净地停止、无任何失败」——如实透出为 error 帧，
+		// 并留一行日志（此前这种帧完全无痕，策略拦截被误记成上游断流）。
+		if code, msg, ok := StreamErrorFrame(obj); ok {
+			log.Printf("WARN: [upstream] 流内失败帧（HTTP 200 内嵌）code=%d msg=%q → 如实透出为 error 帧", code, msg)
+			errorSent = true
+			if werr := flushTail(); werr != nil {
+				return 0, werr
+			}
+			if werr := writeRaw(streamErrorPayload(code, msg, payload)); werr != nil {
+				return 0, werr
+			}
+			return 1, nil
+		}
 		// reasoningBackfill：记录整轮是否出现正文/工具调用，并累积思考原文。
 		// 放在错误帧早退之后 —— 上游错误帧不属于正常内容，不该参与判定。
 		if ReasoningFallbackEnabled() {
@@ -838,6 +918,10 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string) 
 
 	br := bufio.NewReaderSize(r, 64*1024)
 	validFrames := 0
+	// headOpen 首帧否决窗口：尚未向客户端写出任何字节。窗口内遇到上游 error 帧
+	// （或整个流零有效帧）就返回 HeadVetoError 而不写字节——上层据此换号重试，
+	// 客户端看不到这次失败（见 HeadVetoError）。
+	headOpen := true
 readLoop:
 	for {
 		line, err := br.ReadString('\n')
@@ -849,14 +933,53 @@ readLoop:
 			sawDone = true
 			break readLoop
 		case strings.HasPrefix(trimmed, "data: "):
-			n, werr := writeFrame(strings.TrimPrefix(trimmed, "data: "))
+			payload := strings.TrimPrefix(trimmed, "data: ")
+			if headOpen {
+				headOpen = false
+				// 带 error 键的帧即上游 error-passthrough 形态（判据同 writeFrame）：
+				// 它不含可用正文，换号重试对客户端无痕。
+				// 粘帧（issue #197）：首行是 `{a} {b}` 时整行解析失败，首帧是其中第一个对象。
+				// 不拆开探测的话粘在第一个位置的 error 帧会漏过否决，响应头照常提交、
+				// 客户端拿到 200 + error 帧（writeFrame 随后才拆）。
+				var probe map[string]any
+				first := payload
+				if json.Unmarshal([]byte(first), &probe) != nil {
+					probe = nil
+					if parts := splitConcatenatedJSON(payload); len(parts) > 1 {
+						first = parts[0]
+						if json.Unmarshal([]byte(first), &probe) != nil {
+							probe = nil
+						}
+					}
+				}
+				if probe != nil {
+					if _, hasErr := probe["error"]; hasErr {
+						return &HeadVetoError{Payload: first}
+					}
+					// 流内失败帧（HTTP 200 内嵌顶层 {code,msg}，无 choices；判据同
+					// writeFrame 的 StreamErrorFrame）：首帧即失败同样否决换号——否则
+					// 响应头一旦提交，可重试的失败（11140 审核拦截、6021 队列满）就只能
+					// 以「200 + error 帧」透给客户端。payload 改写成标准 error 帧后再带出，
+					// FrameKind 与末端错误映射的口径和 writeFrame 的透出形态一致。
+					if code, msg, ok := StreamErrorFrame(probe); ok {
+						return &HeadVetoError{Payload: streamErrorPayload(code, msg, first)}
+					}
+				}
+			}
+			n, werr := writeFrame(payload)
 			validFrames += n
 			if werr != nil {
 				return werr
 			}
 		case trimmed != "":
-			// 注释/其他行：原样透传
+			// 注释/其他行：原样透传，并补回帧分隔空行。
+			// shortcut: 这一行就提交了响应头，首帧否决窗口随之关闭（首帧即注释的
+			// 形态罕见，不为此缓冲整段头部）。补空行避免与下一个 data 帧粘连。
+			headOpen = false
 			if _, werr := io.WriteString(w, line); werr != nil {
+				return werr
+			}
+			if _, werr := io.WriteString(w, "\n"); werr != nil {
 				return werr
 			}
 			if fl != nil {
@@ -871,11 +994,16 @@ readLoop:
 			return err
 		}
 	}
-	// 空流（0 有效帧）：先写一帧 error（绕过 normalizeFrame 原样保留 error 字段），
-	// 再补 [DONE] 保证客户端能正常收尾，并返回非 nil error 供调用方记录。
+	// 空流（0 有效帧）：尚未写出任何字节时先走首帧否决（上层换号比补一帧假成功的
+	// error 更有价值）；已经写过注释行（响应头已提交）则只能照旧兜底——先写一帧
+	// error（绕过 normalizeFrame 原样保留 error 字段），再补 [DONE] 保证客户端能正常
+	// 收尾，并返回非 nil error 供调用方记录。
 	// 网关本地空流兜底帧走 hintFn=nil 的直写路径：该形态未覆盖（不编造 hint），
 	// 且 writeRaw 的 hintFn 闭包在空流路径下可能携带上一帧的上下文造成误配。
 	if validFrames == 0 {
+		if headOpen {
+			return &HeadVetoError{}
+		}
 		_ = writeRaw(`{"error":{"message":"upstream stream ended before completion (empty upstream stream)","type":"upstream_error","code":"upstream_parse"}}`)
 	}
 	// 保证恰好写一个 [DONE]（上游漏发时兜底补上）。

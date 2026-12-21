@@ -69,7 +69,14 @@ func GatewayHint(kind ErrKind, msg string, ctx HintContext) string {
 	case ErrAuthRejected:
 		return "account credential rejected by upstream (401); the gateway disables this account after repeated hits"
 	case ErrUpstreamBusy:
-		return "upstream capacity signal (queueing or provider overload); switching accounts does not help, retry after the indicated delay"
+		// 11134 供应商过载：同属容量信号，但不是排队——换个模型是有效出路，说「队列满」
+		// 会把人引去查排队。
+		if IsProviderOverloaded(msg) {
+			return "the upstream model provider is temporarily overloaded (not an account problem); retry after the Retry-After delay or switch to another model"
+		}
+		// 6021 queue.full：渠道级容量满载。措辞明确「不是账号问题、换号无意义」，
+		// 指引客户端短等待后重试（SDK 指数退避天然适配）。
+		return "upstream admission queue is full (channel-level capacity, not an account problem); retry after a short wait"
 	case ErrHardCredit:
 		// 不能说「等签到恢复」：国际版账号**没有签到活动**（本网关日志：国际版签到
 		// 活动未开启，跳过），积分只能靠充值/订阅恢复。旧文案对 global 号的持有者
@@ -154,6 +161,11 @@ func FrameKind(payload string) ErrKind {
 	if IsModelRateLimit(payload) {
 		return ErrSoftRate
 	}
+	// 11140 账号风控限制文书要 code + 文案同时成立，而 code 在帧的 error.code 上、不在
+	// message 里：只拿 message 去 Classify 会把它判成普通 4xx，首帧否决后照样换号。
+	if IsRestricted(payload) {
+		return ErrAccountFault
+	}
 	var f struct {
 		Error struct {
 			Code    any    `json:"code"`
@@ -221,6 +233,11 @@ func isInvalidImageData(body string) bool {
 		strings.Contains(lower, "invalid_image_data") ||
 		strings.Contains(lower, "replace the image")
 }
+
+// HasCodeMarker 包外判据入口（server 侧 applyErrorPolicy 分野用）：按 codeMarker 的空白
+// 容差在原文里找业务码。同一条 msg 骑不同 code 的故障要靠它区分——例如 "request illegal"
+// 既是 11140 授权风控，也是 "11-128" 渠道校验拦截（见 handler 的 ErrAccountFault 分支）。
+func HasCodeMarker(body, code string) bool { return codeMarker(strings.ToLower(body), code) }
 
 // codeMarker JSON code 字段命中（`"code":N` / `"code": N` / `"code":"N"` 形态，
 // 与 IsModelBlocked 的 code 判定同容差口径）。lower 须为小写 body。

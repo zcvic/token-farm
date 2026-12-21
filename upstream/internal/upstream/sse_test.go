@@ -2,6 +2,7 @@ package upstream
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -983,49 +984,107 @@ func TestAggregateEmptyStreamError(t *testing.T) {
 	}
 }
 
-// TestStreamEmptyFramesCase 覆盖流式空流检测：0 有效帧时写 error 帧（error 字段存活）,
-// 恰好一个 [DONE]，并返回非 nil error。
+// TestStreamEmptyFramesCase 覆盖流式空流检测：
+//   - 一个字节都没写就零有效帧（空流 / 只有 [DONE]）→ HeadVetoError，不写任何字节（上层换号）；
+//   - 先来了注释行（响应头已提交）才零有效帧 → 旧兜底：写 error 帧（error 字段存活）+
+//     恰好一个 [DONE]，并返回 errEmptyStream。
 func TestStreamEmptyFramesCase(t *testing.T) {
-	cases := []struct {
+	vetoCases := []struct {
 		name string
 		raw  string
 	}{
 		{"空流", ""},
-		{"只有注释行", ": comment\n\n"},
 		{"只有 DONE", "data: [DONE]\n\n"},
 	}
-	for _, c := range cases {
+	for _, c := range vetoCases {
 		t.Run(c.name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
 			err := Stream(rec, strings.NewReader(c.raw))
-			if err == nil {
-				t.Fatalf("expected error, got nil")
+			var hv *HeadVetoError
+			if !errors.As(err, &hv) {
+				t.Fatalf("expected HeadVetoError, got %v", err)
 			}
-			body := rec.Body.String()
-			if n := strings.Count(body, "data: [DONE]"); n != 1 {
-				t.Errorf("[DONE] count=%d want 1: %q", n, body)
+			if hv.Payload != "" {
+				t.Errorf("empty stream veto payload=%q want empty", hv.Payload)
 			}
-			// error 帧必须原样保留 error 字段（未被 normalizeFrame 白名单剥掉）
-			var e map[string]any
-			found := false
-			for _, ln := range strings.Split(body, "\n") {
-				ln = strings.TrimSpace(ln)
-				if strings.HasPrefix(ln, "data: ") {
-					payload := strings.TrimPrefix(ln, "data: ")
-					if payload == "[DONE]" {
-						continue
-					}
-					if json.Unmarshal([]byte(payload), &e) == nil {
-						if em, ok := e["error"].(map[string]any); ok && em["message"] == "upstream stream ended before completion (empty upstream stream)" && em["type"] == "upstream_error" && em["code"] == "upstream_parse" {
-							found = true
-						}
+			if rec.Body.Len() != 0 {
+				t.Errorf("veto must not write any byte, got %q", rec.Body.String())
+			}
+		})
+	}
+
+	t.Run("只有注释行", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		err := Stream(rec, strings.NewReader(": comment\n\n"))
+		if !IsEmptyStreamError(err) {
+			t.Fatalf("expected empty-stream error after comment, got %v", err)
+		}
+		body := rec.Body.String()
+		if n := strings.Count(body, "data: [DONE]"); n != 1 {
+			t.Errorf("[DONE] count=%d want 1: %q", n, body)
+		}
+		// error 帧必须原样保留 error 字段（未被 normalizeFrame 白名单剥掉）
+		var e map[string]any
+		found := false
+		for _, ln := range strings.Split(body, "\n") {
+			ln = strings.TrimSpace(ln)
+			if strings.HasPrefix(ln, "data: ") {
+				payload := strings.TrimPrefix(ln, "data: ")
+				if payload == "[DONE]" {
+					continue
+				}
+				if json.Unmarshal([]byte(payload), &e) == nil {
+					if em, ok := e["error"].(map[string]any); ok && em["message"] == "upstream stream ended before completion (empty upstream stream)" && em["type"] == "upstream_error" && em["code"] == "upstream_parse" {
+						found = true
 					}
 				}
 			}
-			if !found {
-				t.Errorf("error frame absent or error field stripped: %q", body)
-			}
-		})
+		}
+		if !found {
+			t.Errorf("error frame absent or error field stripped: %q", body)
+		}
+	})
+}
+
+// TestStreamHeadVetoErrorFrame 首帧即 error 帧：返回 HeadVetoError 带原文，不写任何字节。
+func TestStreamHeadVetoErrorFrame(t *testing.T) {
+	const errFrame = `{"error":{"message":"rate limited","code":"6004"}}`
+	raw := "data: " + errFrame + "\n\ndata: [DONE]\n\n"
+	rec := httptest.NewRecorder()
+	err := Stream(rec, strings.NewReader(raw))
+	var hv *HeadVetoError
+	if !errors.As(err, &hv) {
+		t.Fatalf("expected HeadVetoError, got %v", err)
+	}
+	if hv.Payload != errFrame {
+		t.Errorf("payload=%q want %q", hv.Payload, errFrame)
+	}
+	if rec.Body.Len() != 0 {
+		t.Errorf("veto must not write any byte, got %q", rec.Body.String())
+	}
+}
+
+// TestStreamHeadVetoEmbeddedCodeFrame 首帧为内嵌失败帧（顶层 {code,msg} 无 choices）：
+// 否决并带出改写成标准 error 帧的 payload（code/message/requestId 保留）。
+func TestStreamHeadVetoEmbeddedCodeFrame(t *testing.T) {
+	const frame = `{"code":11140,"msg":"request illegal","requestId":"r1","displayMsg":{"zh":"账号存在异常行为"}}`
+	raw := "data: " + frame + "\n\ndata: [DONE]\n\n"
+	rec := httptest.NewRecorder()
+	err := Stream(rec, strings.NewReader(raw))
+	var hv *HeadVetoError
+	if !errors.As(err, &hv) {
+		t.Fatalf("expected HeadVetoError, got %v", err)
+	}
+	if rec.Body.Len() != 0 {
+		t.Errorf("veto must not write any byte, got %q", rec.Body.String())
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(hv.Payload), &obj); err != nil {
+		t.Fatalf("veto payload not JSON: %q", hv.Payload)
+	}
+	em, _ := obj["error"].(map[string]any)
+	if em["code"] != float64(11140) || em["message"] != "request illegal" || em["requestId"] != "r1" {
+		t.Errorf("unexpected veto payload: %v", em)
 	}
 }
 

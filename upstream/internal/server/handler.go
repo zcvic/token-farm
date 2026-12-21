@@ -103,6 +103,10 @@ type Config struct {
 	// 关闭时 /admin/* 一律 404（而非 403——不向外暴露"这里存在管理面"）。
 	AdminEnabled bool
 
+	// RestrictionHold 11140 风控连坐的全池暂停时长（upstream.restriction_hold_seconds，
+	// 缺省 1800s）。命中 11140 一律就地停手；同域窗口内多个不同账号被限制时，该域暂停
+	// 派发这么久。0 = 关掉全池暂停，只保留「命中即停手」。见 restrict.go。
+	RestrictionHold time.Duration
 	// Scheduler 定时任务调度器（可选；nil = 不提供余额刷新端点）。
 	// 仅供 POST /v1/balance/refresh：手动触发一次全池余额刷新，
 	// 让 /status 的 credits 立刻反映上游真实值（不必等到下一个签到时刻）。
@@ -152,6 +156,8 @@ type Handler struct {
 	// wafIP WAF IP 级拦截状态机（fail-fast，wafip.go）：短窗多号 WAF 403 →
 	// 激活期轮转遇 WAF 403 直接终止（不放大请求量）。进程内状态、重启清零。
 	wafIP wafIPGate
+	// restrict 11140 风控连坐保护按域状态机（restrict.go）。进程内状态、重启清零。
+	restrict restrictionGate
 
 	// largeUsed 最近承接过大上下文请求的号（uid → 时刻），见 LargeRequestBytes。
 	largeMu   sync.Mutex
@@ -737,6 +743,18 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 请求级统计：出口即打一行表格日志（任何路径都会走到）。
 	st := newChatStat(time.Now(), body, peek.Stream)
 	defer st.done()
+
+	// 11140 风控连坐暂停（restrict.go）：本域同一窗口里已经有多个账号被上游判「异常行为」，
+	// 说明这轮扫荡是冲设备/出口来的。此时再拿账号去试只会扩大损失，直接快速失败。
+	if d := h.restrict.remaining(realm); d > 0 {
+		secs := int(d.Seconds() + 0.999)
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		writeOpenAIErrorHint(w, http.StatusServiceUnavailable, "account_restricted_hold",
+			fmt.Sprintf("upstream restricted several accounts recently (403 / code 11140); dispatch paused for %ds to avoid further bans — do not rotate accounts or retry in a loop", secs),
+			"wait for the restriction hold to expire or appeal to WorkBuddy; rotating accounts during a restriction wave gets more of them banned")
+		st.status = http.StatusServiceUnavailable
+		return
+	}
 
 	tried := map[string]bool{}
 	var lastErr error
@@ -1422,6 +1440,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			lastErr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody), RetryAfter: uerr.RetryAfter}
 			h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
 			fail(acct.UID)
+			// 11140 风控连坐（restrict.go）：上游判的是设备/出口而不是单个账号，换号等于
+			// 把下一个号也送进去 → 就地停手，并把这次限制喂给所属域的暂停判定。
+			if h.noteRestriction(acct, kind, string(respBody)) {
+				break
+			}
 			// WAF IP 级 fail-fast（优先于 rotateBackoff 退避——IP 级拦截时退避无意义，
 			// 任务书设计纪律）：该次 WAF 403 喂入 IP 级状态机，若激活（短窗多号命中，
 			// IP 被拦而非账号）则立即终止轮转——继续换号只会把请求放大 MaxRotate 倍
@@ -1457,6 +1480,36 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			sErr := upstream.StreamHint(w, stats, upstream.FrameHintFunc(func() upstream.HintContext {
 				return h.hintContext(bareModel, reqHasImage)
 			}))
+			// 首帧否决（见 upstream.HeadVetoError）：网关一个字节都没写出，这次尝试对
+			// 客户端完全无痕——按错误类型处置账号后换号，而不是把「HTTP 200 + error 帧」
+			// 透给客户端（SSE 发过字节就改不了状态码，此前只能这么兜底）。
+			var hv *upstream.HeadVetoError
+			if errors.As(sErr, &hv) {
+				st.status = http.StatusServiceUnavailable
+				// 上游 body 是活的（200 长流），随轮转立即关闭，不留给函数末尾的 defer 堆 fd。
+				rc.Close()
+				fail(acct.UID)
+				if hv.Payload == "" {
+					// 零有效帧：上游缺陷，不是账号的问题（不罚号），但换号值得一试。
+					lastErr = sErr
+					log.Printf("WARN: [server] stream acct=%s model=%s: empty upstream stream (no byte written, rotating)", logfmt.Label(acct.UID, acct.Nickname), bareModel)
+				} else {
+					// 帧内错误没有独立 HTTP 状态：末端映射只看 Kind，Status 仅作信封占位。
+					kind := upstream.FrameKind(hv.Payload)
+					h.applyErrorPolicy(acct.UID, kind, hv.Payload, bareModel, nil)
+					lastErr = &upstream.Error{Kind: kind, Msg: hv.Payload}
+					log.Printf("WARN: [server] stream acct=%s model=%s: upstream error frame before first byte kind=%s payload=%s (rotating)",
+						logfmt.Label(acct.UID, acct.Nickname), bareModel, kind, logfmt.Truncate(hv.Payload, 200))
+					// 11140 风控限制与 HTTP 路径同口径：就地停手，不把下一个号也送进去。
+					if h.noteRestriction(acct, kind, hv.Payload) {
+						break
+					}
+				}
+				if !rotateBackoff(i, r.Context()) {
+					break // ctx 取消：终止轮转（首帧否决换号退避）
+				}
+				continue
+			}
 			if upstream.IsEmptyStreamError(sErr) {
 				// 上游 200 但空流（0 有效帧）：StreamHint 已写 error 帧 + [DONE]
 				// 兜底（HTTP 头已发出只能 200），但这是上游缺陷不是成功——日志/
@@ -1571,6 +1624,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			status = http.StatusTooManyRequests
 			code = "upstream_busy"
 			msg = "upstream is busy; retry after a short wait"
+			if upstream.IsProviderOverloaded(ue.Msg) {
+				// 11134 不是排队：本地兜底文案（上游原文为空时才用得上）照实说供应商过载。
+				msg = "upstream model provider is temporarily overloaded; retry after a short wait or switch to another model"
+			}
 			if ue.RetryAfter > 0 {
 				// 向上取整：8.4s 报 9s，客户端不会早醒一毫秒又撞同一堵墙。
 				secs := int((ue.RetryAfter + time.Second - 1) / time.Second)
@@ -1808,30 +1865,35 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		// 坏了去重扫，扫完还是被禁（凭证从来没问题）。账号本身是好的，禁用是误判。
 		// 上游层已先做过换路径兜底（/v2 → /console，见 upstream.chatPaths）；两条都被
 		// 拒才走到这里：软冷却让它退出轮换（别被反复选中），但**不清凭证、不标禁用**。
-		if upstream.IsChannelCheck(body) {
-			// chatCompletions 已直接透传；防御调用同样不罚账号。
-			return
-		}
-		if upstream.IsUpstreamRestriction(body) {
-			// 11140 + 「账号存在异常行为，已被限制使用」= 上游账号封禁，需向腾讯申诉；
-			// 重新登录不能解除，也不该在池子里反复重试。
-			//
-			// 0043 曾把它当「可自行恢复」做 45 分钟软冷却，但现场反馈是账号一直在
-			// 「冷却中」循环、面板看不出哪个号被封（issue #376）；这里恢复为明确
-			// 禁用并写清原因 —— 面板据此显示「账号被封禁」、移出重登队列、停止
-			// 继续消耗请求（与 #361 的封禁展示同一口径）。
+		// 11140 账号风控限制文书（「账号存在异常行为，已被限制使用」/ "unusual activity"）
+		// 必须先于 request illegal 判：同一响应常同时带 "request illegal" 与中文风控文书，
+		// 两者的禁用理由与对外提示不同（前者写申诉/明确封禁，后者是历史授权风控）。
+		if upstream.IsRestricted(body) {
 			h.cfg.Pool.Disable(uid, "account banned by upstream ("+
 				upstreamCodeLabel(body, uerr)+
 				", 账号存在异常行为/已被限制使用, appeal required, re-login ineffective)")
 			return
 		}
 		if strings.Contains(lowerBody, "request illegal") {
+			// 11-128 渠道校验也会带 "request illegal"：请求级可自愈拦截，只软冷却该号
+			// （密码/凭证本身有效），绝不能硬禁用。
+			if upstream.HasCodeMarker(body, "11-128") {
+				h.cfg.Pool.CooldownSoftRate(uid, h.cfg.SoftCooldown, time.Time{},
+					"channel verification blocked ("+upstreamCodeLabel(body, uerr)+" request illegal)")
+				return
+			}
 			// 理由里带**响应自己的码**（issue #201 缺陷 1：此前写死 11140，而真实响应
 			// 是 http 400 + code 11-128 —— 按 11140 去搜会把排障方向带偏）。
 			h.cfg.Pool.Disable(uid, fmt.Sprintf(
 				"account banned by upstream (request illegal, %s), re-login required",
 				upstreamCodeLabel(body, uerr),
 			))
+			return
+		}
+		if upstream.IsChannelCheck(body) {
+			// chatCompletions 已直接透传；防御调用同样不硬禁用。
+			h.cfg.Pool.CooldownSoftRate(uid, h.cfg.SoftCooldown, time.Time{},
+				"channel check ("+upstreamCodeLabel(body, uerr)+")")
 			return
 		}
 		if strings.Contains(lowerBody, "conversation id missing") {

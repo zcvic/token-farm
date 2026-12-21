@@ -27,7 +27,7 @@ func TestGatewayHintKindMap(t *testing.T) {
 		{"11115 prompt too long", ErrPromptTooLong, `{"code":11115,"msg":"prompt is too long"}`, "request context exceeds the model's limit; reduce history/message size"},
 		{"WAF 403", ErrWafBlock, `<html><head><title>403 Forbidden</title></head></html>`, "upstream WAF blocked the gateway; retry after the block window"},
 		{"429 soft rate", ErrSoftRate, `{"code":6004,"msg":"rate limited"}`, "rate limited by upstream; retry after reset"},
-		{"6020 queue", ErrUpstreamBusy, `{"code":6020,"msg":"queue.waiting.title"}`, "upstream capacity signal (queueing or provider overload); switching accounts does not help, retry after the indicated delay"},
+		{"6020 queue", ErrUpstreamBusy, `{"code":6020,"msg":"queue.waiting.title"}`, "upstream admission queue is full (channel-level capacity, not an account problem); retry after a short wait"},
 		{"11140 account fault", ErrAccountFault, `{"code":11140,"msg":"request illegal"}`, "account-level fault at upstream (auth/quota state); the gateway will rotate or disable this account"},
 		{"12153 session dead", ErrSessionDead, `{"code":12153,"msg":"Offline user session not found"}`, "account session expired at upstream; the account is disabled until re-login"},
 		{"402 hard credit", ErrHardCredit, `{"code":1,"msg":"余额不足"}`, "account credits exhausted at upstream; CN accounts recover via the next daily check-in, global accounts need a top-up"},
@@ -224,7 +224,9 @@ func TestStreamHintAttachesGatewayHint(t *testing.T) {
 // （与 Stream 行为一致，无 gateway_hint 键、无 JSON 重排）。
 func TestStreamHintNoHintLeavesVerbatim(t *testing.T) {
 	const errFrame = `{"error":{"message":"misc","code":"x"}}`
-	raw := "data: " + errFrame + "\n\ndata: [DONE]\n\n"
+	// 首帧为干净帧：error 帧在开流之后出现，走 error-passthrough 原样透传
+	// （首帧即 error 帧会被 HeadVetoError 否决，见 TestStreamHeadVetoErrorFrame）。
+	raw := "data: {\"id\":\"x1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\ndata: " + errFrame + "\n\ndata: [DONE]\n\n"
 	rec := httptest.NewRecorder()
 	if err := StreamHint(rec, strings.NewReader(raw), func(string) string { return "" }); err != nil {
 		t.Fatal(err)

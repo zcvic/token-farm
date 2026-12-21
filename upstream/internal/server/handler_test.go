@@ -478,10 +478,8 @@ func TestChatSoftCoolsOnRateLimitBody(t *testing.T) {
 
 // TestChatAccountFault11140Disables 账号级授权封禁（11140 request illegal，实测为
 // global 账号 auth_forbidden 风控）：软冷却到期也不会自动恢复（需重新 OAuth 登录），
-// 到期后重新选号只会再撞 403 浪费轮换——故**硬禁用**（不在池中参与选号），同一请求
-// 轮换到下一个号、后续请求直接跳过。
-// 修复前 Classify 对 403+request illegal 归 ErrClient → applyErrorPolicy 走 default
-// 只换号不罚，坏号留在可用池反复被选中刷风控；软冷却列后来只是临时止血，到期复发。
+// 故**硬禁用**。11140 风控判在设备/出口上，命中即停手、不再换号（restrict.go）——
+// 换下一个号只会把它也送进风控。
 func TestChatAccountFault11140Disables(t *testing.T) {
 	calls := map[string]int{}
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
@@ -503,12 +501,12 @@ func TestChatAccountFault11140Disables(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
-	if rec.Code != 200 {
-		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+	if rec.Code != 503 {
+		t.Fatalf("code=%d want 503 (11140 stops rotation): body=%s", rec.Code, rec.Body)
 	}
-	// 坏号只打一次即被禁用并轮换到 good：无无限重试。
-	if calls["Bearer at-bad"] != 1 || calls["Bearer at-good"] != 1 {
-		t.Errorf("calls=%v want bad/good 各 1 次", calls)
+	// 命中 11140 即停手：只打 bad 一次，不再把 good 也送进风控。
+	if calls["Bearer at-bad"] != 1 || calls["Bearer at-good"] != 0 {
+		t.Errorf("calls=%v want bad=1 good=0 (stop rotation on restriction)", calls)
 	}
 	st, _ := p.Status("bad")
 	if !st.Disabled {
@@ -524,7 +522,7 @@ func TestChatAccountFault11140Disables(t *testing.T) {
 		t.Errorf("硬禁用由 disabled 表达，不应叠加冷却状态: %+v", st)
 	}
 
-	// 禁用生效：后续请求（冷却早过期）也不再选中 bad（不再刷上游风控）。
+	// 禁用生效：后续请求（冷却早过期）也不再选中 bad，由 good 正常服务。
 	before := calls["Bearer at-bad"]
 	rec2 := httptest.NewRecorder()
 	h.ServeHTTP(rec2, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))

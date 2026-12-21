@@ -828,6 +828,11 @@ func IsUpstreamQueue(body string) bool {
 	return hasBusinessCode(body, "6020") || hasBusinessCode(body, "6021")
 }
 
+// IsProviderOverloaded 报告 body 是否为 11134「模型供应商暂时不可用」。它与 6020/6021
+// 同属上游容量信号（ErrUpstreamBusy），但不是排队：给客户端的提示与末端兜底文案应按
+// 供应商过载表述（换模型才是出路），不能沿用「队列满」。
+func IsProviderOverloaded(body string) bool { return hasBusinessCode(body, "11134") }
+
 func Classify(status int, body string) ErrKind {
 	// 11102/14401「该模型 id 上游不存在」须最先判：它是「模型在上游不存在」的确定
 	// 性答复，语义比计费/限流都更具体——若不先判，msg 里的 "service info not found"
@@ -854,6 +859,12 @@ func Classify(status int, body string) ErrKind {
 	// （429+14017 必须 accountFault，401+12153 混排 "rate limit" 必须 sessionDead）。
 	if sessionDeadRule.hit(body, lower) {
 		return ErrSessionDead
+	}
+	// 11140 账号风控限制文书（code 11140 + 「账号存在异常行为」/ "unusual activity"）：
+	// 与同 code 的模型级限流 / 泛化模型限制分开（判据见 restrict.go）。归账号级故障由
+	// applyErrorPolicy 禁用该号，并由 handler 的 noteRestriction 停手、计入连坐暂停。
+	if IsRestricted(body) {
+		return ErrAccountFault
 	}
 	// 401 兜底（**无 12153** 的纯 401）：上游网关拦截页、空体、纯 HTML 都落到
 	// 这里。单列 ErrAuthRejected 而不是 ErrClient —— 见该 errkind 的注释：
@@ -894,7 +905,7 @@ func Classify(status int, body string) ErrKind {
 	// 归 ErrUpstreamBusy = 不罚号 + body 侧解析 retry_policy.retry_after 后不轮转，
 	// 与 6020/6021 同一族（上游容量信号，自带重试口径）。
 	// 只认结构化 code：没有业务码的 5xx 仍是 ErrServer（别把上游偶发 500 当容量信号）。
-	if hasBusinessCode(body, "11134") {
+	if IsProviderOverloaded(body) {
 		return ErrUpstreamBusy
 	}
 	// status==429 先于 hardRule（fork-scan-absorb T-3）：限流响应 body
@@ -1500,26 +1511,6 @@ const (
 // 文案两种语言都可能出现：中文「渠道校验」与英文 displayTips 的 channel verification
 // / official client；`request illegal` 这类历史 msg 也可能随同一封套出现，所以不能
 // 拿 msg 当判据。
-// IsUpstreamRestriction 判断响应是否是上游的「账号风控限制」（不是凭证失效）。
-//
-// 现场（2026-11-01，CN）：403 + `{"code":11140,"msg":"request illegal"}`，但封套里
-// displayMsg 明确写着「账号存在异常行为，已被限制使用」、displayTips 让用户「提交反馈
-// 申诉」。这类限制是**可申诉、会自行解除**的账号级风控，不是 OAuth 凭证被拒 ——
-// 按永久禁用处理会把还能救回来的号直接踢出池子（现场 6 个号被误标为「需重新登录」）。
-//
-// 只认带「异常行为 / unusual activity」话术的 11140；不带这层话术的
-// `request illegal`（历史上 global 的 auth_forbidden）仍走原有硬禁用策略。
-func IsUpstreamRestriction(body string) bool {
-	if !strings.Contains(body, "11140") {
-		return false
-	}
-	lower := strings.ToLower(body)
-	return strings.Contains(lower, "unusual activity") ||
-		strings.Contains(body, "异常行为") ||
-		strings.Contains(body, "異常行為") ||
-		strings.Contains(lower, "abnormal")
-}
-
 func IsChannelCheck(body string) bool {
 	lower := strings.ToLower(body)
 	if !codeMarker(lower, "11128") && !codeMarker(lower, "11-128") {
