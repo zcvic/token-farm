@@ -100,6 +100,18 @@ def panel_password_is_default(accounts_dir):
     return not panel_password_binding(accounts_dir)
 
 
+def panel_password_legacy_default(accounts_dir):
+    """True when the stored state says the old built-in default password was in use.
+
+    Before v1.10.2 setting the panel password to the built-in "admin" stored only
+    panel_password_default=true with an empty hash. Those installs are locked
+    after upgrade just like a fresh one, but the reason is different: the old
+    default was disabled, not "you never set one" (issue #187).
+    """
+    data = load(accounts_dir)
+    return data.get("panel_password_default") is True
+
+
 def verified_panel_password_binding(accounts_dir, password):
     """Return the exact credential revision that was verified, or empty on failure."""
     if (not isinstance(password, str) or len(password) > 1024

@@ -292,3 +292,30 @@
 #   Qoder 实现，本仓 Qoder 走 _vendor/qoder_proxy.py，不因此改 vendor；协议事实
 #   记在 raccoon-ref.txt 的 2026-12-21 段。
 
+# 整目录 re-vendor（qoder，2026-12-21，checked 566db04afc）
+#   · 本轮不再逐个文件三方合并，直接 `tools/vendor_qoder.py --source` 整目录
+#     追平到 1.10.9（566db04afc），再把四类本地补丁按落点重放：账号权重
+#     （normalize_weight / selection_weight / Account.weight / _weighted_pick /
+#     _rotate_pick / set_weight + /accounts/weight 路由）、明文导出
+#     （/accounts/export 只对持有网关 API Key 的调用方放开 secrets=1）、导入来源
+#     白名单（normalise_import_row 放行 import / desktop-app）。--check 与
+#     test_qoder_vendor 全绿。
+#   · 带入的上游修复（均为协议层事实，无本仓额外改动）：
+#     - `#184` 合并**全部** system/developer 消息（此前只留第一条，多段系统提示
+#       会丢）；QD_MERGE_SYSTEM_MESSAGES=off 可退回旧行为。
+#     - `#185` 默认保护**最近三条**工具结果不被压缩省略，省略标记改为工具中立
+#       措辞；QD_TOOL_RESULT_KEEP=0 可全关。agent 负载里最常被吃掉的正是最后几条
+#       工具输出，旧行为表现是「模型看不见刚跑的命令」。
+#     - `#187` 面板状态区分「禁用旧内置 admin 口令」与「全新安装」，
+#       panel_password_legacy_default；登录提示与一次性终端改密说明同步更新。
+#       本仓 embedded.py 首启仍随机落一个口令哈希，语义不变。
+#     - `#188` 信贷加权路由的平滑状态**按账号 uid** 记（上一版误用 session_key，
+#       每个新会话都会挑最重的号），全零账本按「余额未知」处理，不再把退化数据
+#       当成 0 权重。
+#   · 未取 `987ea6d247` chore(release) 与 `566db04afc` 的测试夹具改动：
+#     CHANGELOG / VERSION 常量本仓不跟版本线；`_test_qoder.py` 不在 vendor 清单。
+#     `f5f3031dc2` / `1f7c84edd0` 的协议实现（qoder_routing.py 的信贷加权选号）
+#     与 `8e08af74e` 的 #184/#185/#188 一样随整目录带入，同提交的
+#     dashboard.html / i18n / docs/routing-workbench-local.md 不移植——本仓有
+#     自己的管理端，面板契约不跟。
+

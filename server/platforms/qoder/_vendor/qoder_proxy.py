@@ -77,7 +77,7 @@ from .qoder_accounts import (get_realm_config, gateway_candidates,
                             local_vm_status)
 from pathlib import Path
 
-VERSION = "1.10.8"
+VERSION = "1.10.9"
 
 CURRENT_REALM = os.environ.get("QD_PROXY_DEFAULT_REALM", "cn")
 
@@ -2599,6 +2599,8 @@ def runtime_settings_view():
     return {
         "panel_password_is_default":
             qoder_settings.panel_password_is_default(ACCOUNTS_DIR),
+        "panel_password_legacy_default":
+            qoder_settings.panel_password_legacy_default(ACCOUNTS_DIR),
         "api_key_set": bool(key),
         "api_key_set_by_panel": API_KEY_FILE_SET,
         "api_key_masked": masked,
@@ -6940,6 +6942,7 @@ def _flatten_content_text(content):
 # 这里只削减**历史**（当前轮的 tool 结果必须完整保留）：信封前缀
 # （TOOL_RESULT_MARKER + name + "]\n"）逐字节不变，只动正文。
 TOOL_RESULT_KEEP_DEFAULT = 2000        # 单侧保留字符数（默认值，可由环境覆盖）
+TOOL_RESULT_KEEP_TAIL_DEFAULT = 3      # tail 模式默认保护的最近工具结果条数（issue #185）
 _TOOL_RESULT_SHRINK_MARGIN = 200       # 削后至少要省这么多字符，才值得加省略标记
 
 
@@ -6999,13 +7002,15 @@ def _shrink_tool_result(text, keep):
     # issue #48：省略标记必须是**固定串**——带字数会让「同一条工具结果」
     # 在不同轮次产生不同字节（内容一旦变化/重试，数字就变），直接打断上游
     # 前缀缓存。字数信息换不来什么，去掉。
+    # issue #185：标记要中性，工具结果不只来自命令（读文件 / 查资料 / 列表）。
+    # 仍然必须是固定串、不含字数，保住 #48 的前缀缓存稳定性。
     marker = ("\n[[qoder-proxy: 已省略中间内容；"
-              "需要完整内容请重新执行该命令]]\n")
+              "如需完整内容，请重新调用对应工具或读取原始内容]]\n")
     return head + marker + tail
 
 
 def _tool_result_scope():
-    """削减范围策略（issue #48）：返回 ("tail", N) / ("all", 0) / ("turn", 0)。
+    """削减范围策略（issue #48 / #185）：返回 ("tail", N) / ("all", 0) / ("turn", 0)。
 
     为什么需要它：旧规则 `_current_turn_start` 会随请求形态**滑动**——
     连续工具调用时 `_cur_start=1`（全不削），用户插一句话后 `_cur_start` 跳到
@@ -7013,12 +7018,14 @@ def _tool_result_scope():
     序列化成不同字节，上游前缀缓存从第一条被削处开始整段失效（实测命中率
     从 95-99% 掉到 8%）。
 
-    新默认 `tail`：只保护**最后 N 条**工具结果（默认 1），更早的一律削——
-    同一结果一旦被削，字节里不再有任何随轮次变化的成分（标记已改固定串），
-    因此只有「从最后一条滑出保护窗」的那一条会变，缓存中断点被限制在一处。
+    新默认 `tail`：只保护**最后 N 条**工具结果（issue #185 起默认 3），更早的
+    一律削——同一结果一旦被削，字节里不再有任何随轮次变化的成分（标记已固定
+    串），因此只有「滑出保护窗」的那一条会变，缓存中断点被限制在一处。
+    保护最近 3 条能覆盖一轮并行工具调用和紧接着的追问；仍需要完整历史的重型
+    agent 可以设 QD_TOOL_RESULT_KEEP=0 完全关闭削减。
 
     环境变量 QD_TOOL_RESULT_SCOPE：
-      tail（默认） 保护最后 QD_TOOL_RESULT_KEEP_TAIL 条（默认 1）
+      tail（默认） 保护最后 QD_TOOL_RESULT_KEEP_TAIL 条（默认 3）
       all          全部削减（缓存最稳，但当轮长输出也会被截）
       turn         旧行为（当前轮全保，形态相关——仅兼容用）
     """
@@ -7028,9 +7035,9 @@ def _tool_result_scope():
     if scope in ("turn", "history", "legacy", "current"):
         return "turn", 0
     try:
-        n = int(os.environ.get("QD_TOOL_RESULT_KEEP_TAIL") or 1)
+        n = int(os.environ.get("QD_TOOL_RESULT_KEEP_TAIL") or TOOL_RESULT_KEEP_TAIL_DEFAULT)
     except Exception:
-        n = 1
+        n = TOOL_RESULT_KEEP_TAIL_DEFAULT
     return "tail", max(0, n)
 
 
@@ -7166,11 +7173,30 @@ def structured_tool_history_enabled(model="", model_key="", realm="",
     return False
 
 
+def _merge_system_messages_enabled():
+    """Whether all system/developer messages are merged into one prompt (issue #184).
+
+    Default on. QD_MERGE_SYSTEM_MESSAGES=0 / off / false / no / disable disables
+    it and restores the old "first non-empty system message wins" behaviour.
+    Read per call so tests and operators can flip it without a restart of the
+    module-level switch.
+    """
+    raw = os.environ.get("QD_MERGE_SYSTEM_MESSAGES")
+    if raw is None or not str(raw).strip():
+        return True
+    return str(raw).strip().lower() not in ("0", "off", "false", "no", "disable",
+                                           "disabled")
+
+
 def flatten_messages(messages, keep_reasoning=False, structured=False):
     """把客户端会话压平成 Qoder 上游可接受的 {role, content} 序列。
 
     返回 (system_text, flat_msgs, images)：
-      - 首个 system/developer 消息抽为 system_text（模板 system 的替换源）
+      - 所有 system/developer 消息按出现顺序用空行合并成 system_text（模板 system 的
+        替换源）；issue #184：pydantic-ai 等客户端把每条 instruction 单独发成一条
+        system 消息，旧实现只取第一条会静默丢掉后面的指令栈。没有 system 消息
+        （或内容全为空）时仍为 None，回退规则不变。QD_MERGE_SYSTEM_MESSAGES=0 /
+        off 可回退到旧的「只取第一条」行为。
       - user/assistant 原位保留（content 压平为字符串）
       - tool 结果：structured=True 时保留 {role:"tool", tool_call_id, content}
         （content 恒为空字符串而非 null——task-31 实测 null 会让上游转换层丢掉
@@ -7185,13 +7211,15 @@ def flatten_messages(messages, keep_reasoning=False, structured=False):
         backfill_reasoning_content 的兼容处理在真实请求路径上完全失效。
     """
     system_text = None
+    _system_parts = []
+    _merge_system = _merge_system_messages_enabled()
     flat, images = [], []
     # 暴露面削减只作用于历史（当前轮的 tool 结果必须完整保留）。
     _keep = _tool_result_keep_chars()
     # issue #48：削减范围必须**与请求形态无关**。旧规则按「当前轮起点」滑动，
     # 用户每发一条消息就把全部历史工具结果重削一遍 -> 同一条消息在不同轮次
     # 序列化成不同字节 -> 上游前缀缓存整段失效（实测命中率 95%+ -> 8%）。
-    # 新默认 tail：只保护最后 N 条工具结果，更早的一律削（且削后字节恒定）。
+    # 新默认 tail：只保护最后 N 条工具结果（#185 起 N=3），更早的一律削（且削后字节恒定）。
     _scope, _tail_n = _tool_result_scope()
     _protect = set()
     if _keep:
@@ -7210,8 +7238,11 @@ def flatten_messages(messages, keep_reasoning=False, structured=False):
         images.extend(imgs)
         text = sanitize_text(text) if isinstance(text, str) else text
         if role in ("system", "developer"):
-            if system_text is None and text:
-                system_text = text
+            if text:
+                if _merge_system:
+                    _system_parts.append(text)
+                elif system_text is None:
+                    system_text = text
             continue
         if role == "tool":
             name = ""
@@ -7288,6 +7319,8 @@ def flatten_messages(messages, keep_reasoning=False, structured=False):
             flat.append(item)
         elif role:  # 未知角色一律降级为 user，不静默丢弃
             flat.append({"role": "user", "content": text or ""})
+    if _merge_system and _system_parts:
+        system_text = "\n\n".join(_system_parts)
     return system_text, flat, images
 
 
@@ -12063,6 +12096,8 @@ class Handler(BaseHTTPRequestHandler):
                 "panel_password_required": True,
                 "panel_password_is_default":
                     qoder_settings.panel_password_is_default(ACCOUNTS_DIR),
+                "panel_password_legacy_default":
+                    qoder_settings.panel_password_legacy_default(ACCOUNTS_DIR),
                 "authenticated": self._panel_ok(),
             }
             info["api_key_set"] = bool(API_KEY)

@@ -2126,9 +2126,9 @@ class Account(object):
             "userType": self.user_type,
             "organizationId": self.organization_id,
             "organizationName": self.organization_name,
-            "note": self.note,
             # 账号权重（0 = 未设置，等效 1.0），选号分摊用。
             "weight": self.weight,
+            "note": self.note,
         }
 
     def inference_eligible(self):
@@ -2253,9 +2253,9 @@ class Account(object):
             # issue #74：#69 只给 to_dict（写文件/导出）加了 note，public()
             # （面板 /accounts 的数据源）漏了——保存后当场能看见，15 秒后
             # 轮询覆盖就消失。纯展示字段，加进来没有副作用。
-            "note": self.note,
             # 账号权重（0 = 未设置，等效 1.0），选号分摊用。
             "weight": self.weight,
+            "note": self.note,
         }
 
     def save(self, directory):
@@ -4735,7 +4735,7 @@ class AccountPool(object):
         return self._weighted_pick(cands)
 
     def _rotate_pick(self, realm=None, exclude=None, model=None, allowed_uids=None):
-        """加权轮转 + 两轮降权扫描（task-74 三族之三）。
+        """纯 round-robin + 两轮降权扫描（task-74 三族之三）。
 
         第一轮先跳过降权窗口内的账号（degraded()），第二轮不跳过——降权号仍然
         可用（不是封禁），只是没有更健康候选时才回落使用（不楔死）。

@@ -383,22 +383,67 @@ def qmc_decrypt(blob: str, uid: str) -> bytes:
 def aes_gcm_decrypt(key: bytes, nonce: bytes, sealed: bytes) -> bytes:
     """AES-GCM 解密（key 支持 16/24/32 字节），带 tag 严格校验。
 
-    实现已提到 `platforms/_os_crypt.py`（Chromium Cookie / 桌面端 auth.v1.dat
-    共用同一份纯标准库代码），这里只保留原签名做兼容转发。
+    用于桌面端 auth.v1.dat（Chromium os_crypt "v10" 布局）。
     """
+    if len(sealed) < 16:
+        raise ValueError("gcm payload too short")
+    if len(nonce) != 12:
+        raise ValueError("gcm nonce must be 12 bytes")
+    if len(key) not in (16, 24, 32):
+        raise ValueError("gcm key must be 16/24/32 bytes")
     if len(key) == 24:
         raise ValueError("AES-192 not supported by the pure implementation")
-    from ..._os_crypt import aes_gcm_decrypt as _impl
-    return _impl(key, nonce, sealed)
+    ct, tag = sealed[:-16], sealed[-16:]
+    rks = _expand_key(key)
+    base = nonce + b"\x00\x00\x00\x01"           # J0 = nonce||1
+    high = int.from_bytes(base, "big") & ~0xFFFFFFFF
+    low = (int.from_bytes(base[-4:], "big") + 1) & 0xFFFFFFFF
+    out = bytearray()
+    for off in range(0, len(ct), 16):
+        ks = _aes_ecb_block((high | low).to_bytes(16, "big"), rks)
+        chunk = ct[off:off + 16]
+        out.extend(a ^ b for a, b in zip(chunk, ks))
+        low = (low + 1) & 0xFFFFFFFF
+    h = _aes_ecb_block(b"\x00" * 16, rks)
+    y, hh = 0, int.from_bytes(h, "big")
+    for off in range(0, len(ct), 16):
+        blk = ct[off:off + 16].ljust(16, b"\x00")
+        y = _gf128_mul(y ^ int.from_bytes(blk, "big"), hh)
+    y = _gf128_mul(y ^ (len(ct) * 8), hh)        # lenA=0
+    j0_enc = _aes_ecb_block(base, rks)
+    expect = bytes(a ^ b for a, b in zip(y.to_bytes(16, "big"), j0_enc))
+    if not hmac.compare_digest(expect, tag):
+        raise ValueError("GCM authentication failed")
+    return bytes(out)
 
 
 def dpapi_unprotect(data: bytes) -> bytes:
-    """Windows DPAPI CryptUnprotectData（读取 os_crypt 保护的对称密钥用）。
+    """Windows DPAPI CryptUnprotectData（读取 os_crypt 保护的对称密钥用）。"""
+    if os.name != "nt":
+        raise OSError("DPAPI only available on Windows")
+    import ctypes
+    from ctypes import wintypes
 
-    实现见 `platforms/_os_crypt.py`；这里转发，保持 vendor 模块对外签名不变。
-    """
-    from ..._os_crypt import dpapi_unprotect as _impl
-    return _impl(data)
+    class DATA_BLOB(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD),
+                    ("pbData", ctypes.POINTER(ctypes.c_byte))]
+
+    crypt32 = ctypes.windll.crypt32
+    fun = crypt32.CryptUnprotectData
+    fun.argtypes = [ctypes.POINTER(DATA_BLOB), wintypes.LPCWSTR,
+                    ctypes.POINTER(DATA_BLOB), ctypes.c_void_p,
+                    wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(DATA_BLOB)]
+    fun.restype = wintypes.BOOL
+    in_blob = DATA_BLOB(len(data),
+                        (ctypes.c_byte * len(data)).from_buffer_copy(data))
+    out_blob = DATA_BLOB()
+    if not fun(ctypes.byref(in_blob), None, None, None, None, 0,
+               ctypes.byref(out_blob)):
+        raise OSError("CryptUnprotectData failed: %d" % ctypes.get_last_error())
+    try:
+        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+    finally:
+        ctypes.windll.kernel32.LocalFree(out_blob.pbData)
 
 
 def chromium_decrypt_v10(blob: bytes, key: bytes) -> bytes:
