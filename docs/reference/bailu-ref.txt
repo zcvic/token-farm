@@ -74,3 +74,11 @@
 #     生效）：都是浏览器 Cookie 侧车生命周期，本仓 BAILU 不支持网页登录
 #     （supports_web_login=False），没有受控浏览器窗口或 Node 运行时，不适用。
 
+# 未同步评估（bailu，2026-12-21，checked ee55228ee3）
+#   · `f53bd8dfa5`（browser runtime：Windows 上 Chrome 写 DevToolsActivePort 时
+#     读取可能回 EBUSY / EPERM / EACCES，参考实现把它当作「还没写完」继续轮询到
+#     超时，并给 spawn 前 rm 旧文件加 maxRetries / retryDelay 重试）：共享浏览器
+#     运行时生命周期修复；本仓 BAILU 不支持网页登录（supports_web_login=False），
+#     无浏览器侧车 / Node 运行时，不适用。其余 153 条均为浏览器运行时同步与
+#     插件注册表 / 文档，自动跳过。
+

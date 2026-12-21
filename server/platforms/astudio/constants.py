@@ -114,12 +114,45 @@ SEED_MODELS: list[dict] = [
      'context_window': 1048576, 'max_output_tokens': 32768},
     {'slug': 'xdeepseek-flash-in', 'display_name': 'DeepSeek-V4.1-Flash',
      'context_window': 1048576, 'max_output_tokens': 100000},
+    # 窗口与输出上限是暂定值（同族模型的数，plugins#2734），上游目录给出真值后改。
+    {'slug': 'zhipu/glm-5.4', 'display_name': 'GLM-5.4',
+     'context_window': 1048576, 'max_output_tokens': 100000},
+    {'slug': 'zhipu/glm-5.3', 'display_name': 'GLM-5.3',
+     'context_window': 1048576, 'max_output_tokens': 100000},
+    {'slug': 'zhipu/glm-5.3-flash', 'display_name': 'GLM-5.3-Flash',
+     'context_window': 1048576, 'max_output_tokens': 100000},
+    {'slug': 'moonshot/kimi-k2.8-preview', 'display_name': 'Kimi-K2.8-Preview',
+     'context_window': 1048576, 'max_output_tokens': 100000},
 ]
 
 # 目录滞后于网关时补位的模型（参考实现 EXTRA_CATALOG）。
+# 2026-12-19（plugins#2734）：目录只给 6 个，桌面端列 11 个；智谱、月之暗面经
+# AStudio 网关转发的 4 个第三方 id 直调网关都返 200，reasoning.effort 的
+# none/high/max 都收。它们的窗口与输出上限是暂定值（同族模型的数），不是上游给的。
+_THIRD_PARTY_LEVELS = [
+    {'effort': 'none', 'description': '关闭思考'},
+    {'effort': 'high', 'description': '高强度思考'},
+    {'effort': 'max', 'description': '最大强度思考'},
+]
+
+
+def _third_party_catalog(slug: str, display_name: str) -> dict:
+    return {
+        'slug': slug, 'display_name': display_name,
+        'context_window': 1048576, 'max_output_tokens': 100000,
+        'input_modalities': ['text'], 'supported_in_api': True,
+        'visibility': 'list',
+        'supported_reasoning_levels': [dict(x) for x in _THIRD_PARTY_LEVELS],
+    }
+
+
 EXTRA_CATALOG: list[dict] = [
     {'slug': 'xdeepseek-flash-in', 'display_name': 'DeepSeek-V4.1-Flash',
      'context_window': 1048576, 'max_output_tokens': 100000,
      'input_modalities': ['text'], 'supported_in_api': True,
      'visibility': 'list'},
+    _third_party_catalog('zhipu/glm-5.4', 'GLM-5.4'),
+    _third_party_catalog('zhipu/glm-5.3', 'GLM-5.3'),
+    _third_party_catalog('zhipu/glm-5.3-flash', 'GLM-5.3-Flash'),
+    _third_party_catalog('moonshot/kimi-k2.8-preview', 'Kimi-K2.8-Preview'),
 ]

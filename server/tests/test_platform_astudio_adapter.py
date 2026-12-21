@@ -172,6 +172,55 @@ class AStudioCatalogTest(unittest.TestCase):
         ids = [m['id'] for m in rows]
         self.assertEqual(ids.count('xdeepseek-flash-in'), 1)
 
+    def test_third_party_models_fill_reported_six_model_catalog(self) -> None:
+        # plugins#2734：目录只给 6 个，桌面端列 11 个；第三方 4 个由 EXTRA 补位。
+        reported = ('xopglm52', 'astronclaw-auto', 'xopdsv4flash0731in',
+                    'xopdeepseekv4pro0813', 'spark-x2.6', 'spark-x2.6-4b')
+        rows = catalog.from_catalog({'data': {'models': [
+            {'slug': slug, 'display_name': slug, 'context_window': 4096,
+             'max_output_tokens': 512, 'input_modalities': ['text'],
+             'visibility': 'list', 'supported_in_api': True,
+             'supported_reasoning_levels': [{'effort': 'high'}]}
+            for slug in reported]}})
+        by_id = {m['id']: m for m in rows}
+        expected = {
+            'zhipu/glm-5.4': 'GLM-5.4',
+            'zhipu/glm-5.3': 'GLM-5.3',
+            'zhipu/glm-5.3-flash': 'GLM-5.3-Flash',
+            'moonshot/kimi-k2.8-preview': 'Kimi-K2.8-Preview',
+        }
+        self.assertTrue(set(reported).issubset(by_id))
+        for slug, name in expected.items():
+            item = by_id[slug]
+            self.assertEqual(item['name'], name)
+            self.assertTrue(item['reasoning'])
+            self.assertEqual(item['context_length'], 1048576)
+            self.assertEqual(item['max_tokens'], 100000)
+            self.assertEqual(item['modalities'], ['text'])
+        self.assertEqual(len(rows), 11)
+
+    def test_third_party_extra_only_when_absent_and_seed_lists_them(self) -> None:
+        third = ('zhipu/glm-5.4', 'zhipu/glm-5.3',
+                 'zhipu/glm-5.3-flash', 'moonshot/kimi-k2.8-preview')
+        self.assertTrue(set(third).issubset(
+            {raw['slug'] for raw in C.SEED_MODELS}))
+        extras = {raw['slug']: raw for raw in C.EXTRA_CATALOG}
+        for slug in third:
+            levels = extras[slug].get('supported_reasoning_levels') or []
+            for level in ('none', 'high', 'max'):
+                self.assertIn(level, [x['effort'] for x in levels])
+        rows = catalog.from_catalog({'data': {'models': [
+            {'slug': 'zhipu/glm-5.4', 'display_name': 'GLM-5.4（目录）',
+             'context_window': 123, 'max_output_tokens': 45}]}})
+        by_id = {m['id']: m for m in rows}
+        self.assertEqual(by_id['zhipu/glm-5.4']['name'], 'GLM-5.4（目录）')
+        self.assertEqual(by_id['zhipu/glm-5.4']['context_length'], 123)
+        self.assertEqual([m['id'] for m in rows].count('zhipu/glm-5.4'), 1)
+        # 隐藏/下架的第三方 slug 不复活。
+        hidden = catalog.from_catalog({'data': {'models': [
+            {'slug': 'zhipu/glm-5.3', 'visibility': 'hidden'}]}})
+        self.assertNotIn('zhipu/glm-5.3', [m['id'] for m in hidden])
+
     def test_normalize_idempotent(self) -> None:
         once = catalog.normalize([{'slug': 'spark-x2.6'}])
         twice = catalog.normalize(once)

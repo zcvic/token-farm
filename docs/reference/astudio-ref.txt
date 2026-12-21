@@ -121,3 +121,29 @@
 #     恢复）：浏览器 Cookie 侧车生命周期，本仓 AStudio 不支持网页登录
 #     （supports_web_login=False），不适用。
 
+# 2026-12-21 同步（magpie-community/plugins 020ecc61a5..ee55228ee3）
+#   · 已取 `6d55a4f819`（astudio 0.2.14，plugins#2734）目录补位 4 个第三方模型：
+#     `zhipu/glm-5.4`（GLM-5.4）/ `zhipu/glm-5.3`（GLM-5.3）/
+#     `zhipu/glm-5.3-flash`（GLM-5.3-Flash）/ `moonshot/kimi-k2.8-preview`
+#     （Kimi-K2.8-Preview）。2026-12-19 实测账号自己的目录接口只返 6 个（桌面端
+#     列 11 个），这 4 个 id 直调 `/model-gateway/v1/responses` 都返 200，且
+#     `reasoning.effort` 的 none / high / max 三档都收；它们由智谱、月之暗面经
+#     AStudio 网关转发，扣通用积分。参考实现同时写进 `BOOTSTRAP`（启动 / 目录
+#     拉取失败兜底，不带 reasoning 档位）与 `EXTRA_CATALOG`（目录滞后补位；目录
+#     已列同名 slug 时以目录为准，标 `hidden` / `supported_in_api:false` 视为
+#     下架，补位表不复活），EXTRA 条目带 reasoning 档位（none 关闭思考 / high
+#     高强度思考 / max 最大强度思考），使目录行判为 reasoning 模型。本仓落点
+#     `constants.SEED_MODELS` + `constants.EXTRA_CATALOG`（`_third_party_catalog`），
+#     回归 server/tests/test_platform_astudio_adapter.py。
+#     注意：`context_window=1048576` / `max_output_tokens=100000` 是参考实现按同族
+#     模型填的**暂定值**，插件与上游目录都没给真值；上游给出后改。
+#   · 未取 `d31ad625e1`（astudio 0.2.16）：iFLYTEK 对 magpie 登录 / 提供商列表
+#     下发 HTTP 401 封禁策略，插件只做风险标记 / 提示 UI；本仓 AStudio 只支持
+#     粘贴凭据，没有插件登录流程与风险声明界面，无落点（账号被上游封禁的正常
+#     处理由适配层既有错误分类覆盖）。
+#   · 未取 `bc61ccd89a`（astudio 0.2.15）：粘贴账号用可选展示值命名——参考实现把
+#     身份 `uid` 与展示名 `name` / `nickname` 分开；本仓账号名由用户自填，无落点。
+#   · 未取 `f53bd8dfa5`（browser runtime：Windows 上读 Chrome 正在写的
+#     DevToolsActivePort 回 EBUSY/EPERM/EACCES 时继续轮询，rm 旧文件也重试）：
+#     本仓 AStudio 不支持网页登录，无浏览器侧车 / Node 运行时，不适用。
+

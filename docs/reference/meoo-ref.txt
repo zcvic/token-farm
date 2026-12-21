@@ -123,3 +123,12 @@
 #   · 未取 `130575c790c`（meoo 0.1.6 签到恢复隔离 Chromium 会话）：浏览器
 #     Cookie 侧车生命周期，本仓 Meoo 不支持网页登录，不适用。
 
+# 未同步评估（meoo，2026-12-21，checked ee55228ee3）
+#   · `b647776f77`（meoo 0.1.8，plugins#2663/#2715：usage read 在 hook 返回前
+#     完成刷新）：本仓 server/platforms/meoo/adapter.py 的 `credits()` 已返回
+#     TTL 内缓存、过期时同步刷新一次后再返回，等价覆盖，无需改。
+#   · `f53bd8dfa5`（browser runtime：Windows 上 DevToolsActivePort 被写时读取
+#     回 EBUSY/EPERM/EACCES 继续等）：本仓 Meoo 不支持网页登录
+#     （supports_web_login=False），无浏览器侧车 / Node 运行时，不适用；其余
+#     152 条为浏览器运行时与注册表变动，自动跳过。
+
