@@ -27,7 +27,7 @@
       "repo": "https://github.com/misakano7545/workbuddy2api-panel",
       "branch": "main",
       "anchor": "963af342bbbde1ef8ae779559eb617e901cf2753",
-      "checked": "da0c8b3351d91511259e7c34c4ac59660ac89c42",
+      "checked": "02542a6532a1ff058f64d9c585b92ae83d1ce77c",
       "adapter": "upstream",
       "tests": [
         "server/tests/test_docs_packaging.py"
@@ -44,8 +44,8 @@
       "ref": "docs/reference/trae-ref.txt",
       "repo": "https://github.com/shuishuipingan/trae2api-hub",
       "branch": "main",
-      "anchor": "c53f13c273d3aa703963db1cb9bcad02f4d2154f",
-      "checked": "c53f13c273d3aa703963db1cb9bcad02f4d2154f",
+      "anchor": "b9db6f2779d1690a0347232ff1fb02d3f97609e1",
+      "checked": "b9db6f2779d1690a0347232ff1fb02d3f97609e1",
       "adapter": "server/platforms/trae",
       "tests": [
         "server/tests/test_platform_trae_adapter.py",
@@ -66,8 +66,8 @@
       "ref": "docs/reference/qoder-ref.txt",
       "repo": "https://github.com/shuishuipingan/qoder2api-hub",
       "branch": "main",
-      "anchor": "56a0104798f23c22f39ed4e5b3b47fd6161de6a1",
-      "checked": "56a0104798f23c22f39ed4e5b3b47fd6161de6a1",
+      "anchor": "566db04afc2b41ea8af8ed54f2bbae7639f7a14c",
+      "checked": "566db04afc2b41ea8af8ed54f2bbae7639f7a14c",
       "adapter": "server/platforms/qoder",
       "tests": [
         "server/tests/test_platform_qoder_adapter.py",
@@ -410,7 +410,7 @@
       "repo": "https://github.com/magpie-community/plugins",
       "branch": "main",
       "anchor": "657539dbefded0495d5c5be87efc8e864994cd3d",
-      "checked": "ee55228ee36dd504ecbdba1fb234b86a5faafded",
+      "checked": "34d11e58b651302638aff2389f2b0087dd2cc4e8",
       "adapter": "server/platforms/discovery",
       "tests": [
         "server/tests/test_platform_discovery_adapter.py"
@@ -427,7 +427,7 @@
       "repo": "https://github.com/magpie-community/plugins",
       "branch": "main",
       "anchor": "9338e8c484d3e572718dc0b8755f2596a5947537",
-      "checked": "ee55228ee36dd504ecbdba1fb234b86a5faafded",
+      "checked": "34d11e58b651302638aff2389f2b0087dd2cc4e8",
       "adapter": "server/platforms/bailu",
       "tests": [
         "server/tests/test_platform_bailu_adapter.py"
@@ -441,7 +441,7 @@
       "repo": "https://github.com/magpie-community/plugins",
       "branch": "main",
       "anchor": "323dbbecaab4423f8a6597571f26c5d7c1861aa0",
-      "checked": "ee55228ee36dd504ecbdba1fb234b86a5faafded",
+      "checked": "34d11e58b651302638aff2389f2b0087dd2cc4e8",
       "adapter": "server/platforms/mobook",
       "tests": [
         "server/tests/test_platform_mobook_adapter.py"
@@ -455,7 +455,7 @@
       "repo": "https://github.com/magpie-community/plugins",
       "branch": "main",
       "anchor": "9cd8120e8db1b77d874715b316819b59cf5948e3",
-      "checked": "ee55228ee36dd504ecbdba1fb234b86a5faafded",
+      "checked": "34d11e58b651302638aff2389f2b0087dd2cc4e8",
       "adapter": "server/platforms/tabbit",
       "tests": [
         "server/tests/test_platform_tabbit_adapter.py"
@@ -469,7 +469,7 @@
       "repo": "https://github.com/magpie-community/plugins",
       "branch": "main",
       "anchor": "6d55a4f819be3316361c606452fd4c3c18bd3f7d",
-      "checked": "ee55228ee36dd504ecbdba1fb234b86a5faafded",
+      "checked": "34d11e58b651302638aff2389f2b0087dd2cc4e8",
       "adapter": "server/platforms/astudio",
       "tests": [
         "server/tests/test_platform_astudio_adapter.py"
@@ -483,7 +483,7 @@
       "repo": "https://github.com/magpie-community/plugins",
       "branch": "main",
       "anchor": "9d9f656952d780990eaa4248921d7983f18b4415",
-      "checked": "ee55228ee36dd504ecbdba1fb234b86a5faafded",
+      "checked": "34d11e58b651302638aff2389f2b0087dd2cc4e8",
       "adapter": "server/platforms/meoo",
       "tests": [
         "server/tests/test_platform_meoo_adapter.py"
