@@ -2296,12 +2296,15 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
     if auth_err:
         return auth_err
 
-    # 全局隐藏名单（与 /v1/chat/completions 同口径）：列表里藏掉之后，点名调用
-    # 也要拒绝，否则存下 id 的客户端仍能绕过展示策略。
+    # 全局可见性策略（与 /v1/chat/completions 同口径）：列表里藏掉 / 没放进
+    # 允许名单的模型，点名调用也要拒绝，否则存下 id 的客户端仍能绕过展示策略。
     if (gateway.modelpolicy.is_hidden(mapped or model)
-            or gateway.modelpolicy.is_hidden(model)):
+            or gateway.modelpolicy.is_hidden(model)
+            or not gateway.modelpolicy.is_allowed(mapped or model)
+            or not gateway.modelpolicy.is_allowed(model)):
         gateway._record(key, ip, model, mapped or '', 404, 0, 0, 0,
-                        request.headers.get('user-agent'), '模型已被隐藏', False,
+                        request.headers.get('user-agent'),
+                        '模型不可用（可见性策略）', False,
                         account_expected=False)
         return _failed(f'模型不存在: {model}', 404, 'invalid_request_error',
                        'model_not_found')

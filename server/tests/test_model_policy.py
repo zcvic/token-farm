@@ -146,5 +146,69 @@ class MatchSemanticsTest(unittest.TestCase):
         self.assertFalse(modelpolicy.is_hidden(None))
 
 
+class AllowedPolicyTest(_Base):
+    """M-P2-3：全局允许白名单的保存、镜像、匹配与与隐藏名单的交集。"""
+
+    def test_mirrors_allowed_into_upstream_config(self) -> None:
+        result = modelpolicy.save({'hidden': ['old'], 'allowed': ['glm-5.2',
+                                                                 'cn:qwen-3']})
+        self.assertEqual(result['allowed'], ['glm-5.2', 'cn:qwen-3'])
+        self.assertEqual(self._models().get('allowed'),
+                         ['glm-5.2', 'cn:qwen-3'])
+        self.assertEqual(self._models().get('hidden'), ['old'])
+        self.assertEqual(modelpolicy.load()['allowed'],
+                         ['glm-5.2', 'cn:qwen-3'])
+
+    def test_hidden_only_save_preserves_allowed(self) -> None:
+        modelpolicy.save({'allowed': ['glm-5.2']})
+        self.assertEqual(self._models().get('allowed'), ['glm-5.2'])
+        modelpolicy.save({'hidden': ['qwen-3']})
+        self.assertEqual(modelpolicy.load()['allowed'], ['glm-5.2'],
+                         '未传 allowed 时不该把它清空')
+        self.assertEqual(self._models().get('allowed'), ['glm-5.2'])
+
+    def test_empty_allowed_removes_key_but_keeps_hidden(self) -> None:
+        modelpolicy.save({'hidden': ['old'], 'allowed': ['glm-5.2']})
+        modelpolicy.save({'allowed': []})
+        self.assertNotIn('allowed', self._models())
+        self.assertEqual(self._models().get('hidden'), ['old'])
+
+    def test_allowed_match_semantics_follow_realm_rules(self) -> None:
+        modelpolicy.save({'allowed': ['glm-5.2', 'cn:qwen-3']})
+        for model in ('glm-5.2', 'cn:glm-5.2', 'global:glm-5.2', 'GLM-5.2'):
+            self.assertTrue(modelpolicy.is_allowed(model), model)
+        self.assertTrue(modelpolicy.is_allowed('cn:qwen-3'))
+        self.assertTrue(modelpolicy.is_allowed('qwen-3'), '裸名默认按 cn 解释')
+        self.assertFalse(modelpolicy.is_allowed('global:qwen-3'))
+        self.assertFalse(modelpolicy.is_allowed('other-model'))
+
+    def test_empty_allowed_restricts_nothing(self) -> None:
+        modelpolicy.save({'hidden': []})
+        for model in ('glm-5.2', 'combo/fast', 'trae/x', None, ''):
+            self.assertTrue(modelpolicy.is_allowed(model), model)
+
+    def test_filter_payload_applies_intersection(self) -> None:
+        modelpolicy.save({'hidden': ['qwen-3'],
+                          'allowed': ['glm-5.2', 'cn:qwen-3', 'trae/x']})
+        payload = {'object': 'list', 'data': [
+            {'id': 'glm-5.2'},
+            {'id': 'global:glm-5.2'},
+            {'id': 'cn:qwen-3'},       # allowed 但 hidden：以隐藏为准
+            {'id': 'trae/x'},
+            {'id': 'trae/y'},          # 不在 allowed
+            {'id': 'global:qwen-3'},   # allowed 只覆盖 cn
+            {'no_id': True},           # 认不出的条目原样保留
+        ]}
+        out = modelpolicy.filter_payload(payload)
+        self.assertEqual([m.get('id') for m in out['data']],
+                         ['glm-5.2', 'global:glm-5.2', 'trae/x', None])
+        self.assertEqual(out['object'], 'list')
+
+    def test_filter_payload_no_policy_returns_same_object(self) -> None:
+        modelpolicy.save({'hidden': [], 'allowed': []})
+        payload = {'data': [{'id': 'x'}]}
+        self.assertIs(modelpolicy.filter_payload(payload), payload)
+
+
 if __name__ == '__main__':
     unittest.main()

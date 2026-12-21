@@ -1220,10 +1220,11 @@ export const settingsApi = {
   modelMap: () => get<Record<string, string>>('/api/settings/model-map'),
   saveModelMap: (body: Record<string, string>) =>
     post<Record<string, string>>('/api/settings/model-map', body),
-  /** 全局隐藏模型名单：列表与点名调用同时生效（见 services/modelpolicy） */
-  modelPolicy: () => get<{hidden: string[]}>('/api/settings/model-policy'),
-  saveModelPolicy: (body: {hidden: string[]}) =>
-    post<{hidden: string[]}>('/api/settings/model-policy', body),
+  /** 全局模型可见性策略：`hidden` 藏掉 + `allowed` 只开放这些（空 = 不限制）。
+   *  列表与点名调用同时生效；`allowed` ∩ `hidden` 以隐藏为准（见 services/modelpolicy） */
+  modelPolicy: () => get<{hidden: string[]; allowed: string[]}>('/api/settings/model-policy'),
+  saveModelPolicy: (body: {hidden?: string[]; allowed?: string[]}) =>
+    post<{hidden: string[]; allowed: string[]}>('/api/settings/model-policy', body),
   users: () => get<UserItem[]>('/api/users'),
   /** 管理端审计日志（登录/改密码/增删用户等，仅管理员可读） */
   auditLogs: (limit = 200) => get<AuditLogPage>('/api/audit-logs', {limit}),

@@ -1890,13 +1890,16 @@ async def _chat(request: Request, upstream_path: str):
     if mapped:
         body['model'] = mapped
 
-    # 全局隐藏名单（同步自 workbuddy2api-panel）：列表里藏掉之后，点名调用也要
-    # 拒绝——只藏列表等于没藏，客户端存下 id 后照样能调。返回 404 而不是 403：
-    # 对调用方来说它与「模型不存在」没有区别，不额外暴露这是一条策略。
+    # 全局可见性策略（同步自 workbuddy2api-panel）：列表里藏掉 / 没放进允许
+    # 名单之后，点名调用也要拒绝——只藏列表等于没藏，客户端存下 id 后照样能调。
+    # 返回 404 而不是 403：对调用方来说它与「模型不存在」没有区别，不额外暴露
+    # 这是一条策略。allowed 是实例级上限，hidden 在其后生效（见 services/modelpolicy）。
     if (modelpolicy.is_hidden(mapped or requested_model)
-            or modelpolicy.is_hidden(requested_model)):
+            or modelpolicy.is_hidden(requested_model)
+            or not modelpolicy.is_allowed(mapped or requested_model)
+            or not modelpolicy.is_allowed(requested_model)):
         _record(key, ip, requested_model or '', mapped or '', 404, 0, 0, 0,
-                request.headers.get('user-agent'), '模型已被隐藏', False)
+                request.headers.get('user-agent'), '模型不可用（可见性策略）', False)
         return _oai_error(f'模型不存在: {requested_model or "（未指定）"}', 404,
                           'invalid_request_error', 'model_not_found')
 

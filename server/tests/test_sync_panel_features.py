@@ -148,8 +148,9 @@ class ModelPolicyTest(unittest.TestCase):
     def test_save_normalizes_duplicates_and_empty(self) -> None:
         with mock.patch.object(modelpolicy.db, 'set_setting') as setter:
             result = modelpolicy.save({'hidden': [' A ', 'a', '', 3, 'B']})
-        self.assertEqual(result, {'hidden': ['A', 'B']})
-        setter.assert_called_once_with(modelpolicy.SETTING_KEY, {'hidden': ['A', 'B']})
+        self.assertEqual(result, {'hidden': ['A', 'B'], 'allowed': []})
+        setter.assert_called_once_with(
+            modelpolicy.SETTING_KEY, {'hidden': ['A', 'B'], 'allowed': []})
 
 
 class _FakeResponse:

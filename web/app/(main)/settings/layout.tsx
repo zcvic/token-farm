@@ -1087,6 +1087,10 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
   const [optimisticHidden, setOptimisticHidden] = useState<string[] | null>(null);
   const hiddenModels: string[] = optimisticHidden ?? values.modelPolicy?.hidden ?? [];
   const [hiddenInput, setHiddenInput] = useState('');
+  /** 全局允许白名单（`models.allowed`）的乐观值；空 = 不限制 */
+  const [optimisticAllowed, setOptimisticAllowed] = useState<string[] | null>(null);
+  const allowedModels: string[] = optimisticAllowed ?? values.modelPolicy?.allowed ?? [];
+  const [allowedInput, setAllowedInput] = useState('');
 
   const [models, setModels] = useState<ModelInfo[]>([]);
   /** 模型列表来源：dynamic = 上游实时拉取，static = 上游内置回退表 */
@@ -1395,6 +1399,20 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
       if (await reload()) setOptimisticHidden(null);
     } catch (e) {
       setOptimisticHidden(null);
+      notify.err(errText(e));
+    }
+  }
+
+  /** 保存全局允许白名单（`models.allowed`）；与隐藏名单同一套乐观更新策略。 */
+  async function saveAllowedModels(next: string[]) {
+    setOptimisticAllowed(next);
+    try {
+      const r = await settingsApi.saveModelPolicy({allowed: next});
+      setOptimisticAllowed(r.allowed);
+      notify.ok(t('settings.saved'));
+      if (await reload()) setOptimisticAllowed(null);
+    } catch (e) {
+      setOptimisticAllowed(null);
       notify.err(errText(e));
     }
   }
@@ -2258,6 +2276,70 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
               {!hiddenModels.length && (
                 <div className="py-4 text-center text-xs text-muted-foreground">
                   {t('settings.hiddenModelsEmpty')}
+                </div>
+              )}
+            </div>
+            <p className="mt-3 text-[11px] text-muted-foreground">
+              {t('settings.hiddenModelsHint')}
+            </p>
+          </div>
+
+          {/* ═══ 全局允许白名单 `models.allowed`（M-P2-3）：用原始技术码，不新增 locale 键。 */}
+          <div className="rounded-[20px] bg-muted p-4">
+            <div className="mb-1 flex items-center gap-2 text-sm font-medium">
+              <code className="rounded bg-background/70 px-1.5 py-0.5 text-xs">models.allowed</code>
+            </div>
+            <div className="mb-3 text-[11px] text-muted-foreground">
+              <code>[]</code> = unrestricted · <code>allowed ∩ hidden</code> → hidden wins ·
+              <code className="ml-1">key.models</code> → intersect
+            </div>
+            <div className="grid grid-cols-1 items-end gap-3 sm:grid-cols-4">
+              <div className="space-y-1.5 sm:col-span-3">
+                <Label className="text-[11px] text-muted-foreground">
+                  {t('settings.hiddenModelsPlaceholder')}
+                </Label>
+                <Input
+                  value={allowedInput}
+                  onChange={(e) => setAllowedInput(e.target.value)}
+                  placeholder="glm-5.2 / cn:glm-5.2 / global:glm-5.2"
+                  className="bg-background font-mono text-xs"
+                  disabled={!isAdmin}
+                />
+              </div>
+              <Button
+                className="rounded-full"
+                disabled={!isAdmin || !allowedInput.trim()}
+                onClick={() => {
+                  const next = allowedInput.trim();
+                  setAllowedInput('');
+                  if (!allowedModels.some((x) => x.toLowerCase() === next.toLowerCase())) {
+                    void saveAllowedModels([...allowedModels, next]);
+                  }
+                }}
+              >
+                <Plus />
+                <code>allowed</code>
+              </Button>
+            </div>
+            <div className="mt-3 space-y-1.5">
+              {allowedModels.map((name) => (
+                <div key={name} className="flex items-center justify-between rounded-xl bg-background/60 px-3 py-2">
+                  <code className="text-xs">{name}</code>
+                  {isAdmin && (
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="h-7 w-7 rounded-md text-red-500 hover:text-red-600"
+                      onClick={() => void saveAllowedModels(allowedModels.filter((x) => x !== name))}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </Button>
+                  )}
+                </div>
+              ))}
+              {!allowedModels.length && (
+                <div className="py-4 text-center text-xs text-muted-foreground">
+                  <code>models.allowed = []</code>
                 </div>
               )}
             </div>

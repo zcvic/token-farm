@@ -1525,12 +1525,16 @@ async def messages(request: Request):
                                    platform_model=platform_route is not None)
     if auth_err:
         return auth_err
-    # 全局隐藏名单（与 /v1/chat/completions 同口径）：只藏列表不拦点名调用
-    # 等于没藏。404 与「模型不存在」同形，不额外暴露策略。
+    # 全局可见性策略（与 /v1/chat/completions 同口径）：只藏列表不拦点名调用
+    # 等于没藏；allowed 是实例级上限，hidden 在其后生效。
+    # 404 与「模型不存在」同形，不额外暴露策略。
     if (gateway.modelpolicy.is_hidden(mapped or model)
-            or gateway.modelpolicy.is_hidden(model)):
+            or gateway.modelpolicy.is_hidden(model)
+            or not gateway.modelpolicy.is_allowed(mapped or model)
+            or not gateway.modelpolicy.is_allowed(model)):
         gateway._record(key, ip, model, mapped or '', 404, 0, 0, 0,
-                        request.headers.get('user-agent'), '模型已被隐藏', False,
+                        request.headers.get('user-agent'),
+                        '模型不可用（可见性策略）', False,
                         account_expected=False)
         return _err(f'模型不存在: {model}', 404, 'not_found_error')
     ua = request.headers.get('user-agent')

@@ -75,14 +75,16 @@ def _start_services() -> None:
                      '、'.join(weak_admins))
     _warn_if_exposed()
     _warn_weak_upstream_key()
-    # 隐藏名单的存量镜像（幂等）：这次同步之前名单只存在数据库里，Go 侧看不到。
+    # 模型名单的存量镜像（幂等）：这次同步之前名单只存在数据库里，Go 侧看不到。
     # 启动时补写一次，让「升级后直连上游端口」立刻与面板一致；写失败只 WARN。
     try:
-        _hidden = modelpolicy.load().get('hidden') or []
-        if _hidden:
-            modelpolicy.mirror_to_upstream(_hidden)
+        _policy = modelpolicy.load()
+        _hidden = _policy.get('hidden') or []
+        _allowed = _policy.get('allowed') or []
+        if _hidden or _allowed:
+            modelpolicy.mirror_to_upstream(_hidden, _allowed)
     except Exception as exc:  # noqa: BLE001 —— 旁路同步，失败不影响启动
-        logger.warning('隐藏名单镜像到上游 config.json 失败: %s', exc)
+        logger.warning('模型名单镜像到上游 config.json 失败: %s', exc)
     # 给「抽奖码」这一列上线之前建的红包补码（幂等）：没有码就拼不出抽奖链接，
     # 等于那些红包只能自己发 key、没法让大家抽。
     filled = redpacket.backfill_codes()

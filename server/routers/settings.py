@@ -124,20 +124,24 @@ def save_model_map(body: dict[str, str], user: dict = Depends(security.require_a
 # ── 模型可见性（同步自 workbuddy2api-panel）────────────────
 @router.get('/settings/model-policy')
 def get_model_policy(user: dict = Depends(security.current_user)) -> dict:
-    """当前隐藏名单。只读身份即可查看（列表本身不含敏感信息）。"""
+    """当前隐藏名单与全局允许名单。只读身份即可查看（不含敏感信息）。"""
     return modelpolicy.load()
 
 
 @router.post('/settings/model-policy')
 def save_model_policy(body: dict, request: Request,
                       user: dict = Depends(security.require_admin)) -> dict:
-    """保存隐藏名单。列表与点名调用同时生效，见 services/modelpolicy。"""
+    """保存可见性策略（`hidden` 藏掉 / `allowed` 只开放这些）。
+
+    未出现的键保持原值，见 services/modelpolicy.save；列表与点名调用同时生效。
+    """
     try:
         result = modelpolicy.save(body)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     security.audit(user, 'update_model_policy', '',
-                   f"隐藏 {len(result['hidden'])} 个模型；来源 {client_ip(request)}")
+                   f"隐藏 {len(result['hidden'])} 个模型；"
+                   f"允许 {len(result['allowed'])} 个模型；来源 {client_ip(request)}")
     return result
 
 
