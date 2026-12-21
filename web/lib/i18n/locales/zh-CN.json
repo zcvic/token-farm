@@ -2851,6 +2851,7 @@
     "modelLabel": "模型",
     "modelPlaceholder": "模型名（如 deepseek-V3）",
     "catalogEmpty": "还没有可用的平台模型：先导入账号并刷新令牌",
+    "catalogLoading": "正在加载平台模型目录…",
     "catalogError": "部分平台的模型目录取不到：{message}。可以手填模型名，或稍后重试。",
     "adminOnly": "只有管理员能修改组合配置；当前为只读。",
     "affinitySettings": "会话粘性",

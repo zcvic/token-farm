@@ -3105,6 +3105,7 @@
     "modelLabel": "模型",
     "modelPlaceholder": "模型名（如 deepseek-V3）",
     "catalogEmpty": "還沒有可用的平台模型：先匯入帳號並重新整理權杖",
+    "catalogLoading": "正在載入平台模型目錄…",
     "catalogError": "部分平台的模型目錄取不到：{message}。可以手動填寫模型名，或稍後重試。",
     "adminOnly": "只有管理員能修改組合設定；目前為唯讀。",
     "affinitySettings": "工作階段黏著",

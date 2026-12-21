@@ -168,6 +168,7 @@ export default function CombosPage() {
   const [combos, setCombos] = useState<Combo[]>([]);
   const [catalog, setCatalog] = useState<PlatformCatalogPlatform[]>([]);
   const [catalogError, setCatalogError] = useState('');
+  const [catalogLoading, setCatalogLoading] = useState(true);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState('');
@@ -176,27 +177,40 @@ export default function CombosPage() {
   /** 正在查看请求日志的组合名；null = 弹窗关闭 */
   const [logCombo, setLogCombo] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
+  const loadCombos = useCallback(async () => {
     setLoading(true);
     setError('');
     try {
-      const [list, cat] = await Promise.all([
-        comboApi.list(),
-        platformApi.catalog().catch((e: unknown) => {
-          // 目录只是「选成员」的辅助数据：它取不到时仍然要看得到已有组合，
-          // 否则一个平台令牌过期就会让整页变成错误页。
-          setCatalogError(errText(e));
-          return {platforms: [] as PlatformCatalogPlatform[]};
-        }),
-      ]);
+      const list = await comboApi.list();
       setCombos(list.combos);
-      setCatalog(cat.platforms);
     } catch (e) {
       setError(errText(e));
     } finally {
       setLoading(false);
     }
   }, []);
+
+  // 目录只是「选成员」的辅助数据，而且每个平台都可能要拉一次上游目录：
+  // 它和组合列表分开加载，列表先渲染，目录在后台补齐，不再让整页卡在骨架屏。
+  const loadCatalog = useCallback(async () => {
+    setCatalogLoading(true);
+    setCatalogError('');
+    try {
+      const cat = await platformApi.catalog();
+      setCatalog(cat.platforms);
+    } catch (e) {
+      // 刷新失败时保留上一次可用目录：至少还能继续用已有平台/模型编辑；
+      // 首次加载失败时 catalog 仍为空，成员行会退回手填模型名。
+      setCatalogError(errText(e));
+    } finally {
+      setCatalogLoading(false);
+    }
+  }, []);
+
+  const load = useCallback(() => {
+    void loadCombos();
+    void loadCatalog();
+  }, [loadCombos, loadCatalog]);
 
   useEffect(() => {
     void load();
@@ -358,6 +372,7 @@ export default function CombosPage() {
     () => combos.reduce((sum, c) => sum + c.members.length, 0),
     [combos],
   );
+  const refreshing = loading || catalogLoading;
 
   const header = (
     <>
@@ -384,17 +399,17 @@ export default function CombosPage() {
               variant="outline"
               size="sm"
               className="rounded-full"
-              disabled={loading}
-              onClick={() => void load()}
+              disabled={refreshing}
+              onClick={load}
             >
-              {loading ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+              {refreshing ? <Loader2 className="animate-spin" /> : <RefreshCw />}
               {t('common.refresh')}
             </Button>
             {isAdmin && (
               <Button
                 size="sm"
                 className="rounded-full"
-                disabled={busy !== '' || draft !== null}
+                disabled={busy !== '' || draft !== null || catalogLoading}
                 onClick={startNew}
               >
                 <Plus />
@@ -418,6 +433,16 @@ export default function CombosPage() {
         <LoadError variant="page" message={error} onRetry={load} />
       ) : (
         <>
+          {catalogLoading && (
+            <div
+              role="status"
+              className="flex items-center gap-2 rounded-[16px] bg-muted/60 px-3.5 py-2.5 text-[11px] text-muted-foreground"
+            >
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              {t('combos.catalogLoading')}
+            </div>
+          )}
+
           {!!catalogError && (
             <div className="rounded-[16px] border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-[11px] text-amber-700 dark:text-amber-400">
               {t('combos.catalogError', {message: catalogError})}
@@ -455,7 +480,12 @@ export default function CombosPage() {
                 className="flex flex-col items-center justify-center p-8 text-center"
               >
                 {isAdmin && (
-                  <Button size="sm" className="mt-1 rounded-full" onClick={startNew}>
+                  <Button
+                    size="sm"
+                    className="mt-1 rounded-full"
+                    disabled={catalogLoading}
+                    onClick={startNew}
+                  >
                     <Plus />
                     {t('combos.add')}
                   </Button>
@@ -469,7 +499,7 @@ export default function CombosPage() {
                   key={combo.name}
                   combo={combo}
                   busy={busy === `delete:${combo.name}`}
-                  editDisabled={!isAdmin || busy !== '' || draft !== null}
+                  editDisabled={!isAdmin || busy !== '' || draft !== null || catalogLoading}
                   deleteDisabled={!isAdmin || busy !== ''}
                   onEdit={() => setDraft(toDraft(combo))}
                   onDelete={() => void removeCombo(combo)}

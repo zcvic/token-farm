@@ -3132,6 +3132,7 @@
     "modelLabel": "Model",
     "modelPlaceholder": "Model name (e.g. deepseek-V3)",
     "catalogEmpty": "No platform models available yet: import an account and refresh its token first",
+    "catalogLoading": "Loading platform model catalogs…",
     "catalogError": "Some platform catalogs could not be loaded: {message}. You can type a model name manually or retry later.",
     "adminOnly": "Only administrators can change combos; this view is read-only.",
     "affinitySettings": "Session affinity",

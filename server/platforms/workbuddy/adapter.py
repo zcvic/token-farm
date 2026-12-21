@@ -23,6 +23,8 @@
 """
 from __future__ import annotations
 
+import asyncio
+
 from ... import upstreamsvc
 from ...services import modelcatalog, wbforward
 from ..base import (ChatContext, PlatformAdapter, PlatformChat, PlatformError)
@@ -111,11 +113,16 @@ class WorkBuddyMemberAdapter(PlatformAdapter):
         """
         out: list[dict] = []
         seen: set[str] = set()
-        for realm in ('cn', 'global'):
-            try:
-                payload = await modelcatalog.catalog(realm, force=refresh)
-            except Exception:  # noqa: BLE001 —— 单版本取不到不影响另一版本
-                continue
+        # 两个版本的目录互不依赖，并发拉取：WorkBuddy 的缓存为空时每个版本
+        # 都要去问腾讯接口，串行等于把两边等待时间相加，打开组合编辑页会明显变慢。
+        realms = ('cn', 'global')
+        payloads = await asyncio.gather(
+            *(modelcatalog.catalog(realm, force=refresh) for realm in realms),
+            return_exceptions=True,
+        )
+        for realm, payload in zip(realms, payloads):
+            if isinstance(payload, BaseException) or not isinstance(payload, dict):
+                continue  # 单版本取不到不影响另一版本
             for item in payload.get('models') or []:
                 bare = str(item.get('id') or '').strip()
                 if not bare:

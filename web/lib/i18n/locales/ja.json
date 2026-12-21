@@ -3105,6 +3105,7 @@
     "modelLabel": "モデル",
     "modelPlaceholder": "モデル名（例: deepseek-V3）",
     "catalogEmpty": "利用可能なプラットフォームモデルがありません。先にアカウントをインポートしてトークンを更新してください",
+    "catalogLoading": "プラットフォームのモデル一覧を読み込み中…",
     "catalogError": "一部のプラットフォームのモデル一覧を取得できませんでした: {message}。モデル名を手入力するか、後でもう一度お試しください。",
     "adminOnly": "組み合わせの変更は管理者のみ可能です。現在は読み取り専用です。",
     "affinitySettings": "セッション固定",

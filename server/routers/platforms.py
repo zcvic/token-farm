@@ -43,6 +43,12 @@ relay_router = APIRouter(tags=['platforms'])
 
 # 积分查询并发：只读状态接口，比签到宽松一档；账号很多时也不至于把站点打满。
 _CREDITS_CONCURRENCY = 4
+# 跨平台模型目录里单个平台的等待上限（秒）。
+# 每个适配器的目录请求本来就会走各自的缓存 / 网络超时，但此前是一个平台
+# 接一个平台串行等：27 个平台里只要几个首次拉取或超时，打开页面就要干等
+# 几十秒。现在并发发起，单个平台再慢也只拖累自己这一条；超过上限就先把它
+# 标成错误返回（编辑页仍可手填模型名），不挡住其他平台和整个请求。
+_CATALOG_PLATFORM_TIMEOUT = 12.0
 # 「永久冷却」的截止时刻（2099-12-31 23:59:59 UTC）。与 Trae 存储层里的
 # 常量同值；路由层不 import 平台内部模块，否则每接一个平台都要改这里。
 _PERMANENT_UNTIL = 4102444799
@@ -188,23 +194,33 @@ async def model_catalog(user: dict = Depends(security.current_user)) -> dict:
 
     收录范围是 `ui_visible or combo_member`：组合的编辑页要能选 WorkBuddy
     （它没有平台下拉/账号页，只作为成员存在），其余页面拿到的仍是可见平台。
+
+    各平台**并发**取目录并各自限时：串行等待会让打开组合页的时间等于所有
+    平台耗时之和（首次拉取 / 网络超时叠加起来可达几十秒）。并发后总耗时只
+    取决于最慢的那个平台，且超过上限的平台只在自己的条目上记 `error`。
     """
-    out = []
-    for adapter in all_adapters():
-        if not (getattr(adapter, 'ui_visible', True)
-                or getattr(adapter, 'combo_member', False)):
-            continue
-        item: dict[str, Any] = {'name': adapter.name,
-                                'label': adapter.label, 'models': [],
-                                # 池级权重：WorkBuddy 的账号权重在上游池里整池
-                                # 生效，成员权重与它不是一个口径，前端据此提示。
-                                'pool_weight': bool(getattr(adapter, 'pool_weight', False)),
-                                # 是否分版本（`traecn/x` / `traecom/x`）。组合编辑页
-                                # 据此决定要不要显示「版本」选择器：非分版本平台
-                                # 的模型名本身就是唯一名字，多一个下拉只会误导。
-                                'realm_aware': bool(getattr(adapter, 'realm_aware', False))}
+    adapters: list[Any] = [
+        adapter for adapter in all_adapters()
+        if getattr(adapter, 'ui_visible', True)
+        or getattr(adapter, 'combo_member', False)
+    ]
+
+    async def _catalog_item(adapter: Any) -> dict:
+        item: dict[str, Any] = {
+            'name': adapter.name,
+            'label': adapter.label,
+            'models': [],
+            # 池级权重：WorkBuddy 的账号权重在上游池里整池
+            # 生效，成员权重与它不是一个口径，前端据此提示。
+            'pool_weight': bool(getattr(adapter, 'pool_weight', False)),
+            # 是否分版本（`traecn/x` / `traecom/x`）。组合编辑页
+            # 据此决定要不要显示「版本」选择器：非分版本平台
+            # 的模型名本身就是唯一名字，多一个下拉只会误导。
+            'realm_aware': bool(getattr(adapter, 'realm_aware', False)),
+        }
         try:
-            models = await adapter.list_models()
+            models = await asyncio.wait_for(
+                adapter.list_models(), timeout=_CATALOG_PLATFORM_TIMEOUT)
             # 组合成员按 `平台 + 裸模型名 + 版本` 保存：双区同名模型（MiniMax /
             # Qoder）在目录里是两条区域化 ID，组合要能分别选中，所以去重键必须
             # 带上版本；早先只按裸名去重会把国际版那条直接丢掉，用户无法指定
@@ -224,13 +240,19 @@ async def model_catalog(user: dict = Depends(security.current_user)) -> dict:
                 seen.add(dedupe)
                 unique.append(m)
             item['models'] = unique
+        except asyncio.TimeoutError:
+            logger.warning('平台模型目录超时（%s，超过 %.0fs）',
+                           adapter.name, _CATALOG_PLATFORM_TIMEOUT)
+            item['error'] = f'获取模型目录超时（超过 {int(_CATALOG_PLATFORM_TIMEOUT)} 秒）'
         except PlatformError as exc:
             item['error'] = exc.message
         except Exception as exc:  # noqa: BLE001 —— 单个平台异常不拖垮整份清单
             logger.warning('平台模型目录异常（%s）: %s', adapter.name, exc)
             item['error'] = str(exc)
-        out.append(item)
-    return {'platforms': out}
+        return item
+
+    out = await asyncio.gather(*(_catalog_item(adapter) for adapter in adapters))
+    return {'platforms': list(out)}
 
 
 # ── 平台设置（单账号并发上限 / 签到节奏）──────────────────
