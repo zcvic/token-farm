@@ -943,6 +943,75 @@
 #   · `12e2eac149`（CHANGELOG 版本号）与 `985e2a7e9a`（merge commit）：发版记录，
 #     不适用。
 
+# ── 2026-12-21 同步（misakano 8b4682eda1..da0c8b3351）──
+#   · 已取 `963af342bb`（#11153 补空 assistant 重试；模型目录拉取失败沿用旧快照）：
+#     · 11153「the conversation must end with a user message」：个别模型拒绝
+#       「工具结果后直接跟 user 消息」的历史（工具执行后补提醒 / 工具图片 / 中途
+#       插话），换号必再撞、与账号无关。本仓 Go 侧落点
+#       upstream/internal/upstream/aftertools.go：`IsAfterToolsRefused` 同时认
+#       业务码 `11153`（`"code": N` 键值，数字边界避免 111530 误中）与文案
+#       `must end with a user message`；`ReplyAfterTools` 深拷贝后仅在「结尾是
+#       若干 user、其前紧邻一条 tool」时在 tool 与 user 之间插
+#       `{"role":"assistant","content":""}`，结尾 assistant（prefill）等形态不碰；
+#       进程级记忆 `RememberAfterTools` / `AfterToolsRemembered` /
+#       `ReplyAfterToolsIfKnown`（出站前直修）/ `ResetAfterToolsMemory`。
+#       client.go 的 Classify 把未修的 11153 归 ErrBadParams（请求级 400，不罚号、
+#       不轮转整池）；handler.go 命中时可修形态只修一次、记住模型、同号重试一次
+#       （`pinnedRetryUID` 钉号、`i--` 不占 MaxRotate 槽位、不罚号），修过仍拒或
+#       形态不符则透传上游 400 原文不轮转。回归 aftertools_test.go（server/）
+#       与 aftertools_test.go（upstream/）。
+#     · 目录拉取失败沿用上次成功快照：CN `dynamicModelsCache` 负缓存冷却期内与
+#       拉取失败（含空列表）都返回上次成功 ids，不再让 /v1/models 的 cn: 段整段
+#       消失；global 侧 `fetchGlobalModelsOnce` 负缓存与探测失败同样保留上次
+#       names/infos，不清空。回归 server/models_stale_test.go、
+#       upstream/global_models_stale_test.go。
+#   · 已取 `075bff32cd`（11133 偶发同号重试一次）：11133
+#     `model_param_invalid` 既定是请求级 fail-fast（同 body 换号也拒），但线上实测
+#     会偶发（同一段 236K 前缀 19s 后重放成功，且上游拒前已烧数秒）。本仓 Go 侧
+#     在 handler.go 的 ErrClient 请求参数拒绝分支加 `paramInvalidRetried`：首次
+#     命中且 `upstream.IsModelParamInvalid` 时等 `paramInvalidRetryWait`（500ms，
+#     backoff.go；测试 TestMain 置 0）后钉死同号重试一次（保账号级前缀缓存，
+#     不换号、不罚号、不占 MaxRotate 槽位），仍 11133 才按原样 400 透传。
+#     hint.go 导出 `IsModelParamInvalid`。回归 handler_test.go /
+#     model_param_invalid_retry_test.go。
+#   · 已取 `0ba6610d75` 的**后端协议字段**：`Status` 增加 `InFlightMax`
+#     （JSON 字段 `in_flight_max`；单账号在途上限，按 realm 分档，
+#     0/负 = 不限），`statusOf` 填 `p.inFlightLimit(e)`，让「在途 3」能看出离满
+#     还有多远、以及为何撞满后分不到流量。参考仓同提交的面板「已用 / 上限」列
+#     及其前端测试是本仓没有的 Go 内嵌面板 UI，不移植。回归
+#     upstream/internal/pool/inflightstatus_test.go。
+#   · 已取 `ef88b1c9e7`（issue #406 Codex 原生模型目录）：Go 侧新增
+#     `GET /codex/models`（Bearer，同 api_key），返回 Codex ModelsResponse
+#     `{"models":[ModelInfo...]}`，数据由同一份 `modelList()` 投影。协议事实
+#     （字段口径 / client_version 过滤 / 不编造上下文档位 / 不声明服务端工具）
+#     与 Python 侧落点见 raccoon-ref.txt 的 2026-12-21 段；本仓落点
+#     upstream/internal/server/codexmodels.go + handler.go 路由登记，回归
+#     codexmodels_test.go。同提交 README 说明不移植。
+#   · 未取 `da0c8b3351`（issue #417 OpenCode 模板切 2.x providers/package/settings
+#     语法）：参考仓 Go `internal/agentcfg` 与内嵌面板「生成客户端配置」功能，
+#     本仓没有该模块、没有 Go/Python 的 OpenCode 配置生成器，无落点。
+#   · 未取 `bb10e891ca`（issue #414 面板配置页语音合成 / 识别开关）、
+#     `409d86f89a` / `2fbdcda41e` / `117210afc8`（issue #409 面板模型规则页账号
+#     状态列与 N 日内到期同步挂/摘规则）、`1bbdeb1498` / `50190180bc` 桌面侧栏
+#     可收起、`5e5553fa0f` / `9577125cc5` / `ee93400fc2` 面板前端测试补桩、
+#     `5d35dc080b` / `bd5145506a` 吐字速率时序图、`5db3c4a457` Token 时序图可读性、
+#     `52d814ae08` 用量单位切换、`9ea9f6ccef` 顶栏 GitHub 入口、`dc373414d7` 余额
+#     趋势曲线降采样：均为参考仓内嵌面板 UI / 前端测试，本仓面板是 Python，
+#     不移植。
+#   · 未取 `f9b80cae32`（Responses 补 message phase / 输出项 ID 唯一 / 空 id 与
+#     call_id 兜底）：本仓 Python responses 层早已有 phase、唯一 ID 与空 call_id
+#     兜底，Go sse.go 的 89e7d92e72 也已覆盖，无需改。
+#   · 未取 `d92d3eb1dd`（主目录去重已存在的付费变体）：本仓无付费变体目录合并。
+#   · 未取 `427afd8e76` / `6fc4b773bd`（重启清单把 nil 与空切片/map 视为等价）：
+#     本仓无 restartRequiredFields 配置差异重启清单。
+#   · 未取 `f67a1af022` / `5749e677c1`（今日到期积分优先清仓硬路由开关
+#     expiring_today_first）：本仓无 followExpiringToday 路由与积分到期清仓语义。
+#   · 未取 `81ff8cf9bd`（toolonly_enabled 开关，豁免声明 SendToUser 的投递类
+#     Agent 的合成续写）：本仓无 toolonly / 合成 nudges 链路。
+#   · 未取 `b9737089f5`（降级换模型后按新模型重解析会话粘性，issue #407）：本仓
+#     Go handler 没有模型降级换模型分支（applyFallback / tryPoolQuotaFallback），
+#     无落点。
+
 
 
 

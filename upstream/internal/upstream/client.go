@@ -955,6 +955,13 @@ func Classify(status int, body string) ErrKind {
 	if status == http.StatusBadRequest && isEmptyMessage(lower) {
 		return ErrEmptyMessage
 	}
+	// 11153「must end with a user message」：个别模型拒绝「工具结果后直接跟用户
+	// 消息」的历史。请求形态级拒绝、与账号无关——归请求级参数错误，别落 ErrClient
+	// 把健康号轮转一遍（handler 在分类前会先做一次插空 assistant 的重试，见
+	// aftertools.go；走到这里说明修过仍被拒，按参数错误透传 400）。
+	if IsAfterToolsRefused(body) {
+		return ErrBadParams
+	}
 	// 内容策略拦截（HTTP 400 + 审核文案）：判在通用 ErrClient 之前。
 	// 这是误报信号，不罚账号，由网关降级重试处理（见 handler.applyErrorPolicy）。
 	// 请求体解析失败（HTTP 400 + Unmarshal chat params failed / code 11101）：

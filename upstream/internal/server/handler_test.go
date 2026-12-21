@@ -32,6 +32,8 @@ import (
 func TestMain(m *testing.M) {
 	chatLogEnabled = false
 	rotateBackoffBase = 0
+	// 11133 偶发重试的等待同样置 0：否则每个 11133 用例要真睡 500ms。
+	paramInvalidRetryWait = 0
 	upstream.ResetLookupChainForTest()
 	os.Exit(m.Run())
 }

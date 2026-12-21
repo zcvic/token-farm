@@ -225,6 +225,7 @@ func NewHandler(cfg Config) *Handler {
 	// 15001 搜索配额软冷却（见 tool_search.go）。
 	h.mux.HandleFunc("POST /v1/tools/search", h.withAuth(h.toolSearch))
 	h.mux.HandleFunc("GET /v1/models", h.withAuth(h.models))
+	h.mux.HandleFunc("GET /codex/models", h.withAuth(h.codexModels))
 	h.mux.HandleFunc("GET /status", h.withAuth(h.status))
 	h.mux.HandleFunc("GET /v1/stats", h.withAuth(h.stats))
 	h.mux.HandleFunc("POST /v1/stats/reset", h.withAuth(h.statsReset))
@@ -626,8 +627,9 @@ func (h *Handler) fetchDynamicModels() []upstream.ModelInfo {
 	}
 	// 失败负缓存：冷却期内不再请求上游。
 	if !dynamicModelsCache.lastFail.IsZero() && time.Since(dynamicModelsCache.lastFail) < modelsFetchFailCooldown {
+		stale := dynamicModelsCache.ids
 		dynamicModelsCache.RUnlock()
-		return nil
+		return stale
 	}
 	dynamicModelsCache.RUnlock()
 
@@ -640,10 +642,18 @@ func (h *Handler) fetchDynamicModels() []upstream.ModelInfo {
 		// 拉取失败只进负缓存（5min lastFail），不 NoteError（P1-6/发现 6）：
 		// NoteError 喂的是 chat 熔断器，models 端点偶发 5xx 跨界惩罚 chat 通道
 		// 健康的账号；models 拉取失败 ≠ 账号 chat 不可用。
+		if err == nil {
+			err = fmt.Errorf("models api returned empty list")
+		}
+		log.Printf("WARN: [server] /v1/models: CN 模型目录拉取失败（%s 内不再重试，先沿用上次成功快照）: %v",
+			modelsFetchFailCooldown, err)
 		dynamicModelsCache.Lock()
 		dynamicModelsCache.lastFail = time.Now()
+		stale := dynamicModelsCache.ids
 		dynamicModelsCache.Unlock()
-		return nil
+		// 失败回退：TTL 已过也先沿用上次成功快照——直接返回空会让 /v1/models 的
+		// cn: 段整段消失（客户端缓存随之清空），等下一次拉取成功才回来。
+		return stale
 	}
 	dynamicModelsCache.Lock()
 	dynamicModelsCache.ids = infos
@@ -730,6 +740,19 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	tried := map[string]bool{}
 	var lastErr error
+	// paramInvalidRetried 本次请求是否已为 11133（模型供应商拒绝参数）同号重试过一次。
+	// 11133 的既定口径是请求级 fail-fast（同 body 换号也拒），但线上实测它也会偶发：
+	// 2026-12-18 同一段 236K 前缀 19s 后下一轮完全相同报文就成功了，且上游拒前已烧
+	// 数秒（不像参数校验的秒拒）。故给一次同号重试（保住账号级前缀缓存，不换号不罚号、
+	// 不占 MaxRotate 槽位），仍 11133 才按原样 400 透传。
+	paramInvalidRetried := false
+	// afterToolsApplied 本次请求是否已做过 11153 修复（工具结果与尾部 user 之间
+	// 插空 assistant，见 upstream/aftertools.go）。只做一次：形态修过仍被拒就是
+	// 同一形态的确定性拒绝，重复插只会改坏历史。
+	afterToolsApplied := false
+	// pinnedRetryUID 非空 = 下一轮要钉死用这个账号重试（11133 偶发 / 11153 修复）。
+	// 同号才能保住账号级前缀缓存，换号就是几十万 token 的全量 miss。
+	pinnedRetryUID := ""
 	// 多号同时限流时，整池恢复时刻是**最早**那个重置墙钟（issue #403）。记录
 	// 最早的一条 6004 原文，末端若整体仍以限流收场就用它，而不是最后轮到的号
 	// 的（会更晚，让客户端白等一整个周期）。
@@ -983,7 +1006,17 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// tried 里已有它 = 本次请求已经试过并失败，不再重复尝试（否则会在一个
 		// 坏号上耗尽轮转次数，反而比不指定更差）。
 		var acct *auth.Auth
-		if preferredUID != "" && !tried[preferredUID] {
+		if pinnedRetryUID != "" {
+			// 钉死同号重试（11133 偶发 / 11153 修复）：不走 sticky / tried 路径。
+			// 该号若已不可用（冷却 / 在途占满 / 模型限额）→ PickByUIDForModel 返回
+			// nil，下面照常回落常规选号。
+			acct = h.cfg.Pool.PickByUIDForModel(pinnedRetryUID, bareModel)
+			pinnedRetryUID = ""
+			if acct != nil && realm != "" && acct.Realm() != realm {
+				acct = nil
+			}
+		}
+		if acct == nil && preferredUID != "" && !tried[preferredUID] {
 			if a := h.cfg.Pool.PickByUIDForModel(preferredUID, bareModel); a != nil &&
 				(realm == "" || a.Realm() == realm) {
 				acct = a
@@ -1111,6 +1144,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// hopTiming 记本跳的分段耗时（见 upstream.timing）：换号时用最后一次尝试的
 		// 分段覆盖，与 st.status 同一口径（日志反映的是最终那次）。
 		var hopTiming upstream.ChatTiming
+		// 11153 记忆：该模型拒过「工具结果后直接跟 user」的历史 → 出站前先补空
+		// assistant（aftertools.go），不必每条都先吃一次 400 再重试。
+		body = upstream.ReplyAfterToolsIfKnown(bareModel, body)
 		rc, status, respBody, terr := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, body, clientIP, chatMeta, &hopTiming)
 		st.prep, st.do = hopTiming.Prep, hopTiming.Do
 		// 分类信封一次成型：upstream 已在错误路径返回 *upstream.Error（Kind +
@@ -1166,6 +1202,38 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				st.status = status
 				writeOpenAIErrorHint(w, status, "channel_check_rejected", string(respBody),
 					"upstream channel verification rejected this request; account availability is unchanged")
+				return
+			}
+			// 11153「the conversation must end with a user message」：个别模型拒绝
+			// 「工具结果后直接跟用户消息」的历史。请求形态问题、与账号无关（换号必然
+			// 再撞）：在工具结果与尾部 user 之间补一条空 assistant 后同号重试一次，
+			// 不罚号、不占轮转预算；后续同模型请求由上面的记忆直修，不再先吃一次 400。
+			if upstream.IsAfterToolsRefused(string(respBody)) {
+				if !afterToolsApplied {
+					if fixed, ok := upstream.ReplyAfterTools(body); ok {
+						body = fixed
+						afterToolsApplied = true
+						upstream.RememberAfterTools(bareModel)
+						delete(tried, acct.UID)
+						failKeepBinding()
+						log.Printf("WARN: [server] 11153 acct=%s model=%s: inserted empty assistant between tool result and user message, retry once",
+							logfmt.Label(acct.UID, acct.Nickname), bareModel)
+						pinnedRetryUID = acct.UID
+						i--
+						continue
+					}
+				}
+				// 形态不符（结尾是 assistant / 无 user）或修过仍被拒：确定性的请求级
+				// 参数错误，不轮转不罚号，400 透传上游原文。
+				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
+				failKeepBinding()
+				msg := string(respBody)
+				if strings.TrimSpace(msg) == "" {
+					msg = "the conversation must end with a user message"
+				}
+				writeOpenAIErrorHint(w, http.StatusBadRequest, "invalid_request", msg,
+					h.hintOf(kind, string(respBody), bareModel, reqHasImage, uerr))
+				st.status = http.StatusBadRequest
 				return
 			}
 			// 内容拦截：先走请求级抢救（拆句 → 搬家 → 中性替换，最多三级），
@@ -1292,6 +1360,19 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 因此这里 fail-fast：400 + 上游原文，不轮转、不罚号（本分支不进
 			// applyErrorPolicy，ErrClient 的 NoteFailures 不会执行）。
 			if kind == upstream.ErrClient && upstream.IsRequestParamRejected(string(respBody)) {
+				// 11133 偶发：同号重试一次（见 paramInvalidRetried 注释）。
+				if upstream.IsModelParamInvalid(string(respBody)) && !paramInvalidRetried {
+					paramInvalidRetried = true
+					log.Printf("retry: model=%s acct=%s upstream 11133 model_param_invalid（疑似偶发），%s 后同号重试一次",
+						bareModel, acct.UID, paramInvalidRetryWait)
+					if !sleepCtx(r.Context(), paramInvalidRetryWait) {
+						break // 客户端已断连：不必再试
+					}
+					failKeepBinding()
+					pinnedRetryUID = acct.UID // 下一轮钉死同号（保住前缀缓存）
+					i--                        // 重试不消耗 MaxRotate 槽位
+					continue
+				}
 				failKeepBinding()
 				msg := string(respBody)
 				if strings.TrimSpace(msg) == "" {

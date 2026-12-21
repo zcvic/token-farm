@@ -533,6 +533,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		Until:            e.until,
 		SoftStreak:       e.softStreak,
 		InFlight:         int(e.inFlight.Load()),
+		InFlightMax:      p.inFlightLimit(e),
 		BreakerFails:     e.fails,
 		BreakerUntil:     e.breakerUntil,
 	}

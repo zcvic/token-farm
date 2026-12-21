@@ -57,6 +57,11 @@ func backoffAfter(n int) time.Duration {
 	return jitterDur(d)
 }
 
+// paramInvalidRetryWait 11133（模型供应商拒绝参数）偶发拒绝的同号重试等待。
+// 上游拒绝前已烧数秒（非参数校验秒拒），隔一小会儿再打一次有机会换到正常节点；
+// 测试置 0 跳过真实等待（TestMain 已置）。
+var paramInvalidRetryWait = 500 * time.Millisecond
+
 // sleepCtx 可取消的等待：ctx 取消立即返回 false（客户端断连/优雅停机不必等退避
 // 睡醒），等满返回 true。d<=0 立即放行。与 scheduler.sleepCtx 同模式（该函数未
 // 导出且 scheduler 不宜被 server 反向依赖，按任务书「等价物」口径在消费侧实现）。
