@@ -408,7 +408,7 @@ func ExtractKey(body []byte) string {
 	return ""
 }
 
-// StickyFallbackKey 为**无会话标识**的客户端派生会话级稳定粘性键。
+// StickyFallbackKey 为**无会话标识**的客户端派生会话级稳定粘性键（仅首条 user）。
 //
 // 为什么需要：OpenAI 兼容协议本身没有会话 ID 字段。dsh / Codex / Cherry Studio 等
 // 客户端的请求体里既无 conversationId 也无 metadata，ExtractKey 恒返回空串 →
@@ -440,6 +440,68 @@ func StickyFallbackKey(body []byte) string {
 	}
 	sum := sha256.Sum256([]byte(text))
 	return "fb:" + hex.EncodeToString(sum[:16])
+}
+
+// derivedKeyPrefix 派生键前缀，与显式会话 id 及旧 StickyFallbackKey（"fb:"）命名空间隔离。
+const derivedKeyPrefix = "d-"
+
+// DeriveCacheKey 按内容派生会话级粘性键：system 文本 + 首条 user 内容签名，
+// 并掺入调用方标识（metadata.user_id 优先，其次顶层 user_id）作盐。
+//
+// 与 StickyFallbackKey 的差别：
+//   - 看 system 文本（同一条开场白在不同 system 下是不同的对话）；
+//   - 不设 hasUserID 抑制——只发 user_id 的客户端也按内容派生键粘账号，
+//     避免每轮回落加权轮换导致上游前缀缓存全量 miss（M-P1-5）；
+//   - user_id 只作盐：键仍是对话级（同一用户的并行对话首条 user 不同则键不同），
+//     不是 user 维度粘性（anti-monopoly 契约不破）；不同下游用户内容相同也不会
+//     撞到同一账号（参考仓 d700ec56 / #234）。
+//
+// 无 body / 无 messages / 无 user 文本 → ""（调用方回落无粘性，不伪造会话）。
+func DeriveCacheKey(body []byte) string {
+	if len(body) == 0 {
+		return ""
+	}
+	var obj struct {
+		Metadata struct {
+			UserID string `json:"user_id"`
+		} `json:"metadata"`
+		UserID   string `json:"user_id"`
+		Messages []struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return ""
+	}
+	if len(obj.Messages) == 0 {
+		return ""
+	}
+	systemText, firstUserText := "", ""
+	for i := range obj.Messages {
+		role := obj.Messages[i].Role
+		switch role {
+		case "system", "developer":
+			if systemText == "" {
+				systemText = strings.TrimSpace(contentText(obj.Messages[i].Content))
+			}
+		case "user":
+			// 首条 user 决定键；即便它无可签名内容也不往后找（往后找会让键随会话
+			// 推进而漂移，破坏「同会话恒同键」）。
+			firstUserText = strings.TrimSpace(contentSignature(obj.Messages[i].Content))
+			goto done
+		}
+	}
+done:
+	if firstUserText == "" {
+		return ""
+	}
+	caller := obj.Metadata.UserID
+	if caller == "" {
+		caller = obj.UserID
+	}
+	sum := sha256.Sum256([]byte(caller + "\x00" + systemText + "\x00" + firstUserText))
+	return derivedKeyPrefix + hex.EncodeToString(sum[:16])
 }
 
 // hasUserID 报告 body 是否携带 user 维度标识（metadata.user_id 或顶层 user_id）。

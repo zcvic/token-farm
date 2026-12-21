@@ -767,12 +767,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	sessKey := session.ExtractKey(body)
 	// stickyKey 是**粘性专用**键，与 sessKey（会话头族聚合用）分开：
 	// sessKey 为空时（OpenAI 兼容客户端——dsh / Codex 等既无 conversationId 也无
-	// metadata）用首条 user 消息派生会话级 fallback 键，使粘性仍能生效。
+	// metadata）用内容派生键（system + 首条 user，user_id 作盐）——只发 user_id 的
+	// 客户端同样获得对话级粘性，上游前缀缓存不再每轮全量 miss（M-P1-5）。
 	// 不能直接改 sessKey：那会连带改变上游头族轮级复合键（sessKey 入键）的聚合
 	// 语义，属于另一条链路的契约。
 	stickyKey := sessKey
 	if stickyKey == "" {
-		stickyKey = session.StickyFallbackKey(body)
+		stickyKey = session.DeriveCacheKey(body)
 	}
 	// 大上下文请求（本地增强）：在解析粘性之前先判定，sticky 模式据此只复用
 	// 已有绑定、不新建绑定（首绑交给下面的 largeExclusions 分散）。
