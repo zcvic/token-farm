@@ -277,6 +277,8 @@ func main() {
 		CreditFloor:          cfg.Pool.CreditFloor,
 		// 11140 风控连坐暂停时长（0 = 仅命中即停手，不暂停派发）。
 		RestrictionHold: time.Duration(cfg.Upstream.RestrictionHoldSeconds) * time.Second,
+		// 等上游首帧期间的 SSE 注释帧间隔（server.head_keepalive，缺省 1.5s）。
+		HeadKeepalive: cfg.HeadKeepaliveDur,
 		// 入站 chat 请求体上限（server.max_payload_bytes，normalize 已保证 > 0）。
 		MaxPayloadBytes: cfg.Server.MaxPayloadBytes,
 		// 全局隐藏名单（config.json 的 models.hidden，10s 热加载）：

@@ -676,6 +676,14 @@ func Stream(w http.ResponseWriter, r io.Reader) error {
 	return StreamHint(w, r, nil)
 }
 
+// StreamOption StreamHint 的可选行为开关。
+type StreamOption func(*streamOptions)
+
+type streamOptions struct {
+	// headKeepalive 首帧心跳间隔（见 headkeepalive.go）；0 = 关闭。
+	headKeepalive time.Duration
+}
+
 // StreamHint 同 Stream，但上游 error 帧透出前把 hintFn(payload) 的返回值写入
 // error.gateway_hint。hintFn 为 nil 或返回空串 → 原样透传（零改写）。
 // 空流兜底 error 帧（"empty upstream stream"）不带 hint（网关本地故障形态
@@ -683,7 +691,13 @@ func Stream(w http.ResponseWriter, r io.Reader) error {
 //
 // 首帧否决：**首个字节写出前**，若上游第一帧就是 error 帧或整个流零有效帧，
 // 不写任何字节直接返回 HeadVetoError —— 调用方换号重试即可，客户端无痕。
-func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string) error {
+func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, opts ...StreamOption) error {
+	o := streamOptions{}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&o)
+		}
+	}
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
 	h.Set("Cache-Control", "no-cache")
@@ -922,9 +936,38 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string) 
 	// （或整个流零有效帧）就返回 HeadVetoError 而不写字节——上层据此换号重试，
 	// 客户端看不到这次失败（见 HeadVetoError）。
 	headOpen := true
+	// 首帧心跳（见 headkeepalive.go）：否决窗口开着时经辅助协程读行、本协程按节拍写注释帧；
+	// 窗口一关就直接读。注释帧不关闭否决窗口（它不是上游内容，首帧仍可能是 error 帧要换号）。
+	// 注释帧的写失败不在这里返回（此时辅助协程可能正在读）：只停掉心跳，真实帧的写会碰到
+	// 同一个错误并正常返回。
+	var hb *headHeartbeat
+	hbDead := false
+	if o.headKeepalive > 0 {
+		hb = newHeadHeartbeat(br, o.headKeepalive)
+		defer hb.stop()
+	}
+	heartbeat := func() {
+		if hbDead {
+			return
+		}
+		if _, werr := io.WriteString(w, ": keepalive\n\n"); werr != nil {
+			hbDead = true
+			return
+		}
+		// 只能直接 Flush：辅助协程此刻可能正在读 br。
+		if fl != nil {
+			fl.Flush()
+		}
+	}
+	readLine := func() (string, error) {
+		if hb != nil && headOpen {
+			return hb.readLine(heartbeat)
+		}
+		return br.ReadString('\n')
+	}
 readLoop:
 	for {
-		line, err := br.ReadString('\n')
+		line, err := readLine()
 		trimmed := strings.TrimRight(line, "\r\n")
 		switch {
 		case strings.HasPrefix(trimmed, "data: [DONE]"):
@@ -995,7 +1038,7 @@ readLoop:
 		}
 	}
 	// 空流（0 有效帧）：尚未写出任何字节时先走首帧否决（上层换号比补一帧假成功的
-	// error 更有价值）；已经写过注释行（响应头已提交）则只能照旧兜底——先写一帧
+	// error 更有价值）；已经写过注释/心跳行（响应头已提交）则只能照旧兜底——先写一帧
 	// error（绕过 normalizeFrame 原样保留 error 字段），再补 [DONE] 保证客户端能正常
 	// 收尾，并返回非 nil error 供调用方记录。
 	// 网关本地空流兜底帧走 hintFn=nil 的直写路径：该形态未覆盖（不编造 hint），

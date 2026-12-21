@@ -22,6 +22,9 @@ func TestServerConfigDefaults(t *testing.T) {
 	if c.ShutdownTimeoutDur != 30*time.Second {
 		t.Errorf("shutdown_timeout 默认 %v，期望 30s", c.ShutdownTimeoutDur)
 	}
+	if c.HeadKeepaliveDur != 1500*time.Millisecond {
+		t.Errorf("head_keepalive 默认 %v，期望 1500ms", c.HeadKeepaliveDur)
+	}
 	if c.Upstream.RestrictionHoldSeconds != 1800 {
 		t.Errorf("restriction_hold_seconds 默认 %d，期望 1800", c.Upstream.RestrictionHoldSeconds)
 	}
@@ -33,6 +36,7 @@ func TestServerConfigExplicitValues(t *testing.T) {
 	c.Server.MaxPayloadBytes = 128 << 20
 	c.Server.ReadTimeout = "120s"
 	c.Server.ShutdownTimeout = "90s"
+	c.Server.HeadKeepalive = "250ms"
 	c.Upstream.RestrictionHoldSeconds = 60
 	if err := c.normalize(); err != nil {
 		t.Fatalf("normalize: %v", err)
@@ -46,6 +50,9 @@ func TestServerConfigExplicitValues(t *testing.T) {
 	if c.ShutdownTimeoutDur != 90*time.Second {
 		t.Errorf("shutdown_timeout=%v", c.ShutdownTimeoutDur)
 	}
+	if c.HeadKeepaliveDur != 250*time.Millisecond {
+		t.Errorf("head_keepalive=%v", c.HeadKeepaliveDur)
+	}
 }
 
 // TestServerConfigZeroTimeoutIsMeaningful 显式 "0" 与「没写」必须是两件事：
@@ -54,6 +61,7 @@ func TestServerConfigZeroTimeoutIsMeaningful(t *testing.T) {
 	c := Default()
 	c.Server.ReadTimeout = "0"
 	c.Server.ShutdownTimeout = "0"
+	c.Server.HeadKeepalive = "0"
 	if err := c.normalize(); err != nil {
 		t.Fatalf("normalize: %v", err)
 	}
@@ -62,6 +70,9 @@ func TestServerConfigZeroTimeoutIsMeaningful(t *testing.T) {
 	}
 	if c.ShutdownTimeoutDur != 0 {
 		t.Errorf("显式 0 应保留为 0（立即退出），got %v", c.ShutdownTimeoutDur)
+	}
+	if c.HeadKeepaliveDur != 0 {
+		t.Errorf("显式 0 应保留为 0（关闭心跳），got %v", c.HeadKeepaliveDur)
 	}
 }
 
@@ -97,11 +108,16 @@ func TestServerConfigBadDuration(t *testing.T) {
 		{"server.read_timeout", "-5s"},
 		{"server.shutdown_timeout", "abc"},
 		{"server.shutdown_timeout", "-1s"},
+		{"server.head_keepalive", "abc"},
+		{"server.head_keepalive", "-1s"},
 	} {
 		c := Default()
-		if tc.key == "server.read_timeout" {
+		switch tc.key {
+		case "server.read_timeout":
 			c.Server.ReadTimeout = tc.val
-		} else {
+		case "server.head_keepalive":
+			c.Server.HeadKeepalive = tc.val
+		default:
 			c.Server.ShutdownTimeout = tc.val
 		}
 		err := c.normalize()

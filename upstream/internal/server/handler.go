@@ -107,6 +107,9 @@ type Config struct {
 	// 缺省 1800s）。命中 11140 一律就地停手；同域窗口内多个不同账号被限制时，该域暂停
 	// 派发这么久。0 = 关掉全池暂停，只保留「命中即停手」。见 restrict.go。
 	RestrictionHold time.Duration
+	// HeadKeepalive 等上游首帧期间的 SSE 注释帧间隔（server.head_keepalive）。
+	// 0 = 关闭（回到「首帧否决窗口内零字节」的旧行为）。见 headkeepalive.go。
+	HeadKeepalive time.Duration
 	// Scheduler 定时任务调度器（可选；nil = 不提供余额刷新端点）。
 	// 仅供 POST /v1/balance/refresh：手动触发一次全池余额刷新，
 	// 让 /status 的 credits 立刻反映上游真实值（不必等到下一个签到时刻）。
@@ -743,6 +746,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 请求级统计：出口即打一行表格日志（任何路径都会走到）。
 	st := newChatStat(time.Now(), body, peek.Stream)
 	defer st.done()
+
+	// 等上游首帧期间向客户端补 SSE 注释帧（见 headkeepalive.go）：大上下文 TTFB
+	// 可达 3~6 秒，而 StreamHint 首帧否决窗口内一个字节都不写，客户端会把它当
+	// 「连接僵死」自行放弃。包装只记录「响应头是否已提交」，心跳本身在 StreamHint
+	// 里按节拍写（同一协程，绝不插进帧中间）；写过注释后后续错误由 writeOpenAIError*
+	// 的「已提交」分支降级成协议内 error 帧。
+	if h.cfg.HeadKeepalive > 0 && peek.Stream {
+		w = &sseCommitWriter{ResponseWriter: w}
+	}
 
 	// 11140 风控连坐暂停（restrict.go）：本域同一窗口里已经有多个账号被上游判「异常行为」，
 	// 说明这轮扫荡是冲设备/出口来的。此时再拿账号去试只会扩大损失，直接快速失败。
@@ -1479,7 +1491,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 组装请求上下文做判定）。
 			sErr := upstream.StreamHint(w, stats, upstream.FrameHintFunc(func() upstream.HintContext {
 				return h.hintContext(bareModel, reqHasImage)
-			}))
+			}), upstream.WithHeadKeepalive(h.cfg.HeadKeepalive))
 			// 首帧否决（见 upstream.HeadVetoError）：网关一个字节都没写出，这次尝试对
 			// 客户端完全无痕——按错误类型处置账号后换号，而不是把「HTTP 200 + error 帧」
 			// 透给客户端（SSE 发过字节就改不了状态码，此前只能这么兜底）。
@@ -1969,6 +1981,10 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func writeOpenAIError(w http.ResponseWriter, status int, code, msg string) {
+	if k, ok := w.(*sseCommitWriter); ok && k.Committed() {
+		k.writeErrorFrame(status, "api_error", code, msg, "")
+		return
+	}
 	writeJSON(w, status, map[string]any{
 		"error": map[string]any{
 			"message": msg,
@@ -1982,6 +1998,10 @@ func writeOpenAIError(w http.ResponseWriter, status int, code, msg string) {
 // error.gateway_hint（hint 为空串时不带字段——未覆盖形态不编造）。
 // message 仍是上游原文透传（hint 只做并列补充，绝不替换/包装 message）。
 func writeOpenAIErrorHint(w http.ResponseWriter, status int, code, msg, hint string) {
+	if k, ok := w.(*sseCommitWriter); ok && k.Committed() {
+		k.writeErrorFrame(status, "api_error", code, msg, hint)
+		return
+	}
 	if hint == "" {
 		writeOpenAIError(w, status, code, msg)
 		return

@@ -59,6 +59,10 @@ type Config struct {
 		// ShutdownTimeout 收到 SIGTERM / 更新重启时等在途请求排干的窗口（如 "30s"）。
 		// 空 = 默认 30s；显式 "0" = 不等待，直接 Close（在途 SSE 会被立刻掐断）。
 		ShutdownTimeout string `json:"shutdown_timeout"`
+		// HeadKeepalive 等上游首帧期间向客户端补 SSE 注释帧的间隔。
+		// 缺省 "1500ms"；"0" = 关闭（回到首帧否决窗口内零字节的旧行为）。
+		// 改动需重启进程。
+		HeadKeepalive string `json:"head_keepalive"`
 	} `json:"server"`
 
 	Cooldown struct {
@@ -254,6 +258,8 @@ type Config struct {
 	// 所以用指针以外的额外布尔区分「显式 0」与「没写」，见 normalize）。
 	ReadTimeoutDur     time.Duration `json:"-"`
 	ShutdownTimeoutDur time.Duration `json:"-"`
+	// HeadKeepaliveDur 解析后的首帧心跳间隔（缺省 1.5s，0 = 关闭）。
+	HeadKeepaliveDur time.Duration `json:"-"`
 }
 
 // Default 默认配置。
@@ -659,6 +665,11 @@ func (c *Config) normalizeServer() error {
 		return err
 	}
 	if c.ShutdownTimeoutDur, err = parseServerDur("server.shutdown_timeout", c.Server.ShutdownTimeout, 30*time.Second); err != nil {
+		return err
+	}
+	// 首帧心跳间隔：空回落 1.5s（等上游首帧期间补 SSE 注释帧，见 headkeepalive.go）；
+	// "0" 合法（关闭，回到零字节旧行为）；负值 fail fast。
+	if c.HeadKeepaliveDur, err = parseServerDur("server.head_keepalive", c.Server.HeadKeepalive, 1500*time.Millisecond); err != nil {
 		return err
 	}
 	return nil
