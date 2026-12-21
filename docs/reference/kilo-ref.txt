@@ -150,3 +150,8 @@
 #     `ai-gateway`，不实现受管权限策略，无落点。
 #   · `d472b22d96`（release v7.9.0）：发版提交，本仓版本线独立，不跟。
 
+# 未同步评估（kilo，2026-12-21，checked f5ef1d1cb4）
+#   · `e615748f03`（release v7.10.0）：版本号 / CHANGELOG / changeset 清理，不改变
+#     `api.kilo.ai` / `ai-gateway` 协议形状；本仓版本线独立，不跟。其余 171 条
+#     改动在 packages/opencode、kilo-docs、CI 与文档 changeset，自动跳过。
+
