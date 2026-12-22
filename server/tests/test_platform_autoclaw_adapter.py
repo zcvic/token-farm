@@ -1135,7 +1135,11 @@ class AutoclawAdapterTest(unittest.TestCase):
         self.assertTrue(adapter.supports_checkin)
         self.assertTrue(adapter.supports_tasks())
         self.assertFalse(adapter.supports_cookie_import)
-        self.assertFalse(hasattr(adapter, 'import_from_desktop'))
+        # 本机客户端导入（Electron safeStorage 信封）：已实现，登录器据此显示
+        # 「从本机导入」按钮。
+        self.assertTrue(callable(getattr(adapter, 'import_from_desktop', None)))
+        self.assertTrue(callable(getattr(adapter, 'import_local_bundle', None)))
+        self.assertTrue(callable(getattr(adapter, 'local_import_spec', None)))
         # 路由按 `hasattr` 判断两条登录路径：短信 + 粘回调都必须有。
         for name in ('login_start', 'login_poll', 'login_cancel',
                      'login_send_code', 'login_submit_code',

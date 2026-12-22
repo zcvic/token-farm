@@ -408,6 +408,87 @@ class AutoclawAdapter(PlatformAdapter):
         self._forget_model_cool(uid)
         return store.public_account(store.save_account(account))
 
+    # ── 从本机客户端导入 ──────────────────────────────────
+    def import_from_desktop(self, *, realm: str | None = None) -> dict:
+        """一键导入本机 AutoClaw 桌面端已登录的账号（只读）。
+
+        AutoClaw 2.x 把每个账号的凭据存在 `account-credentials.enc`（Electron
+        safeStorage，DPAPI + AES-256-GCM），master key 在 `Local State`。这里
+        只读不写，逐账号解密后按普通导入落盘。`realm` 忽略（每个 token 自己带区
+        域信息，见 `protocol.realm_hint`）。
+        """
+        from . import desktop  # noqa: PLC0415 —— desktop 只被这条路径使用
+
+        imported: list[dict] = []
+        failed: list[dict] = []
+        for entry in desktop.read_accounts():
+            try:
+                imported.append(self.import_account(entry))
+            except PlatformError as exc:
+                failed.append({'error': exc.message, 'code': exc.code})
+            except ValueError as exc:
+                failed.append({'error': str(exc), 'code': 'invalid_account'})
+        return {
+            'platform': self.name,
+            'sources': [str(item['path']) for item in desktop.storage_paths()],
+            'imported': imported,
+            'failed': failed,
+        }
+
+    def import_local_bundle(self, files: object) -> dict:
+        """登录器「从本机导入」：解用户电脑上传的 `.enc` + DPAPI 主密钥。
+
+        与 `import_from_desktop` 的区别只在**文件从哪来**：那条路径读的是
+        token-farm 所在机器，这里读的是用户电脑（经登录器上传）。登录器只做
+        机器绑定的 DPAPI 解包，AES-GCM 与字段提取都在 `desktop.read_bundle`。
+        """
+        from . import desktop  # noqa: PLC0415
+
+        imported: list[dict] = []
+        failed: list[dict] = []
+        for entry in desktop.read_bundle(files):
+            try:
+                imported.append(self.import_account(entry))
+            except PlatformError as exc:
+                failed.append({'error': exc.message, 'code': exc.code})
+            except ValueError as exc:
+                failed.append({'error': str(exc), 'code': 'invalid_account'})
+        return {'platform': self.name, 'imported': imported, 'failed': failed}
+
+    @staticmethod
+    def local_import_spec() -> dict:
+        """manifest 里「从本机读哪些文件」的清单（客户端读、服务端解）。
+
+        AutoClaw 2.x 的账号凭据信封是 Electron safeStorage（Chromium 同款
+        DPAPI + AES-256-GCM）：DPAPI 只能在用户那台机器上解，所以清单里带上
+        `Local State`，并要求登录器把里面的 `os_crypt.encrypted_key` 用 DPAPI
+        解开后以 `master-key` 发上来（`dpapi` 段）。每个账号目录下的
+        `account-credentials.enc`（`v10` 信封）与 `account-profile.json`（明文，
+        补手机号）都上传；账号目录名是哈希，用 `*` 通配符覆盖。
+        `AUTOCLAW_USER_DATA_DIR` 可覆盖 `%APPDATA%\\AutoClaw-official`。
+        """
+        from . import desktop  # noqa: PLC0415
+
+        base = '%APPDATA%/AutoClaw-official'
+        return {
+            'files': [
+                {'name': desktop.CREDENTIALS_FILE,
+                 'path': f'{base}/accounts/*/{desktop.CREDENTIALS_FILE}',
+                 'env': 'AUTOCLAW_USER_DATA_DIR', 'subdir': 'accounts/*'},
+                {'name': desktop.PROFILE_FILE,
+                 'path': f'{base}/accounts/*/{desktop.PROFILE_FILE}',
+                 'env': 'AUTOCLAW_USER_DATA_DIR', 'subdir': 'accounts/*'},
+                # 只用来解 DPAPI 主密钥，不上传。
+                {'name': desktop.LOCAL_STATE_NAME,
+                 'path': f'{base}/{desktop.LOCAL_STATE_NAME}',
+                 'env': 'AUTOCLAW_USER_DATA_DIR', 'send': False},
+            ],
+            'dpapi': [
+                {'file': desktop.LOCAL_STATE_NAME,
+                 'key_path': 'os_crypt.encrypted_key', 'out': 'master-key'},
+            ],
+        }
+
     def delete_account(self, account_id: str) -> bool:
         uid = str(account_id or '')
         self._credits.pop(uid, None)
