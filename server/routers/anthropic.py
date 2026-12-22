@@ -975,6 +975,10 @@ class _StreamTranslator:
         self.think_buf = ''                      # 思考全文（用于算签名）
         self.next_index = 0
         self.tool_seen = False
+        # 工具块「属于哪个上游 index」+ name 到达前攒下的参数（见 feed 里的注释）。
+        # 上游 tool_calls 按 index 分片，一个 index 一个调用；只有 name 到达才开块。
+        self.tool_open_for: int | None = None
+        self.tool_args: dict[int, str] = {}
         # 正文里漏出的 <think:SUF> 标签拆分（issue #194）。与 reasoning_content
         # 共用同一个 thinking 块，但只在正文**以** <think: 开头时启用。
         self.think_tag = _ThinkTagSplitter()
@@ -1152,7 +1156,21 @@ class _StreamTranslator:
                 out += self._close(self.text_index)
                 self.text_index = None
 
+            # 上游偶尔先发参数、后发 name（首片只有 id/arguments）。块一旦开出，
+            # content_block_start 里的 name 就定死了，`name:""` 客户端派发不了，
+            # 所以必须等 name 到达才开块——而 name 到达前收到的参数片段如果直接
+            # 丢，前缀就永久缺了一块（客户端拼出的 JSON 不完整，工具调用直接失败）。
+            # 按 index 攒起来，开块时整段补发（与 Go 侧 messages.go 的 anthTool.args
+            # 同口径）。已经开过块的调用走正常分片透传，不再进缓冲。
+            idx = call.get('index')
+            try:
+                idx = int(idx) if idx is not None else 0
+            except (TypeError, ValueError):
+                idx = 0
             name = fn.get('name')
+            args = fn.get('arguments')
+            is_open = self.tool_index is not None and self.tool_open_for == idx
+
             if name:
                 # 新工具：关掉上一个，开一个新的
                 if self.tool_index is not None:
@@ -1160,6 +1178,7 @@ class _StreamTranslator:
                 self.tool_index = self.next_index
                 self.next_index += 1
                 self.tool_seen = True
+                self.tool_open_for = idx
                 out.append(_event('content_block_start', {
                     'type': 'content_block_start',
                     'index': self.tool_index,
@@ -1170,15 +1189,31 @@ class _StreamTranslator:
                         'input': {},
                     },
                 }))
+                # 开块时把 name 到达前攒下的参数（含本帧）整段补发，否则前面
+                # 片段永久丢失。
+                buffered = self.tool_args.pop(idx, '')
+                if isinstance(args, str) and args:
+                    buffered += args
+                if buffered:
+                    out.append(_event('content_block_delta', {
+                        'type': 'content_block_delta',
+                        'index': self.tool_index,
+                        'delta': {'type': 'input_json_delta', 'partial_json': buffered},
+                    }))
+                continue
 
-            args = fn.get('arguments')
-            if isinstance(args, str) and args and self.tool_index is not None:
+            if not isinstance(args, str) or not args:
+                continue
+            if is_open:
                 # 分片原样透传，拼接交给客户端（我们无从判断 JSON 何时完整）
                 out.append(_event('content_block_delta', {
                     'type': 'content_block_delta',
                     'index': self.tool_index,
                     'delta': {'type': 'input_json_delta', 'partial_json': args},
                 }))
+            else:
+                # name 还没到：先攒着，等 name 到达随开块一起发。
+                self.tool_args[idx] = self.tool_args.get(idx, '') + args
 
         finish = choice.get('finish_reason')
         if finish:

@@ -534,6 +534,44 @@ class StreamTranslatorTest(unittest.TestCase):
         delta = next(e for e in events if e[0] == 'content_block_delta')
         self.assertEqual(delta[1]['delta'], {'type': 'input_json_delta', 'partial_json': '{"a'})
 
+    def test_args_before_name_are_buffered_and_replayed(self) -> None:
+        """首片只有 id/arguments、name 后到时，先到的参数不能丢。
+
+        块一旦开出，`content_block_start.name` 就定死了，所以必须等 name 才开块；
+        但 name 到达前收到的参数片段如果直接丢，客户端拼出的 JSON 就是残的。
+        这里钉住「攒起来、开块时整段补发」的行为。
+        """
+        t = _StreamTranslator('m')
+        first = _parse(t.feed({'choices': [{'delta': {'tool_calls': [
+            {'index': 0, 'id': 'call_1', 'function': {'arguments': '{"a'}},
+        ]}}]}))
+        # name 未到：不许开块（否则 name:"" 定死），也不许发 delta（块还不存在）
+        self.assertFalse([e for e in first if e[0] == 'content_block_start'])
+        self.assertFalse([e for e in first if e[0] == 'content_block_delta'])
+
+        second = _parse(t.feed({'choices': [{'delta': {'tool_calls': [
+            {'index': 0, 'function': {'name': 'f', 'arguments': '":1}'}},
+        ]}}]}))
+        start = next(e for e in second if e[0] == 'content_block_start')
+        self.assertEqual(start[1]['content_block']['name'], 'f')
+        deltas = [e[1]['delta']['partial_json'] for e in second
+                  if e[0] == 'content_block_delta']
+        # 先到的 '{"a' 与 name 同帧的 '":1}' 必须拼成完整参数
+        self.assertEqual(''.join(deltas), '{"a":1}')
+
+    def test_name_first_then_args_not_buffered(self) -> None:
+        """正常形态（首片带 name）不改变行为：参数逐片透传，不重复发。"""
+        t = _StreamTranslator('m')
+        t.feed({'choices': [{'delta': {'tool_calls': [
+            {'index': 0, 'id': 'c', 'function': {'name': 'f', 'arguments': '{"a'}},
+        ]}}]})
+        events = _parse(t.feed({'choices': [{'delta': {'tool_calls': [
+            {'index': 0, 'function': {'arguments': '":1}'}},
+        ]}}]}))
+        deltas = [e[1]['delta']['partial_json'] for e in events
+                  if e[0] == 'content_block_delta']
+        self.assertEqual(deltas, ['":1}'])
+
     def test_text_to_tool_switches_blocks(self) -> None:
         """文本块与工具块不能并存：切到工具前必须先关掉文本块，索引也不能串。"""
         t = _StreamTranslator('m')
