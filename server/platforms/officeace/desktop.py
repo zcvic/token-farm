@@ -171,3 +171,36 @@ def read_accounts() -> list[dict]:
                 'nickname': parsed.get('name') or '',
             })
     return out
+
+
+def read_bundle(files: object) -> list[dict]:
+    """登录器「从本机导入」：解客户端上传的 `models.json`。
+
+    与 `read_accounts` 的区别只在**文件从哪来**：那条路径读的是 token-farm
+    所在机器，这里读的是用户电脑（经登录器上传）。`models.json` 是明文 JSON，
+    客户端只负责按路径读成 base64；解析与字段提取都在服务端。
+    """
+    from .. import bundle as bundle_mod
+
+    blobs = bundle_mod.read(files)
+    seen: set[str] = set()
+    out: list[dict] = []
+    for raw in blobs.get(C.DESKTOP_MODELS_FILE) or ():
+        try:
+            data: Any = json.loads(raw.decode('utf-8-sig'))
+        except (UnicodeDecodeError, ValueError):
+            continue
+        for entry in _entry_of(data):
+            parsed = _parse(entry)
+            if parsed is None:
+                continue
+            fingerprint = f"{parsed['modelAppKey']}:{parsed['modelAppSecret']}"
+            if fingerprint in seen:
+                continue
+            seen.add(fingerprint)
+            out.append({
+                **parsed,
+                'source': 'desktop',
+                'nickname': parsed.get('name') or '',
+            })
+    return out

@@ -625,5 +625,55 @@ class OfficeAceAdapter(GatewayAdapter):
             'failed': failed,
         }
 
+    def import_local_bundle(self, files: object) -> dict:
+        """登录器「从本机导入」：解用户电脑上传的 `models.json`。
+
+        与 `import_from_desktop` 的区别只在**文件从哪来**：那条路径读的是
+        token-farm 所在机器，这里读的是用户电脑（经登录器上传）。`models.json`
+        是明文 JSON，客户端只负责按路径读成 base64，解析与字段提取在
+        `desktop.read_bundle`。
+        """
+        from . import desktop  # noqa: PLC0415
+
+        imported: list[dict] = []
+        failed: list[dict] = []
+        for account in desktop.read_bundle(files):
+            try:
+                imported.append(self.import_account(account))
+            except (PlatformError, ValueError) as exc:
+                failed.append({
+                    'uid': str(account.get('id')
+                               or account.get('modelAppKey') or '')[:16],
+                    'error': getattr(exc, 'message', str(exc)),
+                })
+        return {'platform': self.name, 'imported': imported, 'failed': failed}
+
+    @staticmethod
+    def local_import_spec() -> list[dict]:
+        """manifest 里「从本机读哪些文件」的清单（客户端读、服务端解）。
+
+        果办桌面端的模型网关凭据在明文 `models.json` 里；账号 id 夹在路径里
+        （`routing_state/users/<账号ID>/models.json`），所以用 `*` 通配符让客户端
+        把所有账号的文件都读上来，服务端再按 key 去重。`OFFICEACE_CLIENT_DIR`
+        是官方的覆盖变量（可以直接指向某个 models.json 或搜索根目录）。
+        """
+        from . import desktop  # noqa: PLC0415
+
+        name = desktop.C.DESKTOP_MODELS_FILE
+        return [
+            {'name': name,
+             'path': f'~/AppData/Roaming/.office-claw/.jiuwenclaw/config/'
+                     f'routing_state/users/*/{name}',
+             'env': 'OFFICEACE_CLIENT_DIR', 'subdir': 'routing_state/users/*'},
+            {'name': name,
+             'path': f'~/AppData/Roaming/.office-claw/config/routing_state/'
+                     f'users/*/{name}',
+             'env': 'OFFICEACE_CLIENT_DIR', 'subdir': 'routing_state/users/*'},
+            {'name': name,
+             'path': f'~/AppData/Roaming/.jiuwenclaw/config/routing_state/'
+                     f'users/*/{name}',
+             'env': 'OFFICEACE_CLIENT_DIR', 'subdir': 'routing_state/users/*'},
+        ]
+
 
 adapter = OfficeAceAdapter()
