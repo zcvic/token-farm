@@ -3,14 +3,18 @@
   "api_key": "test_key",
   "auth_dir": "./auths",
   "state_file": "./data/state.json",
+  "proxies": {},
+  "reasoning_as_content": true,
   "cooldown": {
     "soft_rate": "600s",
-    "soft_rate_max": "2h"
+    "soft_rate_max": "2h",
+    "credit_exhausted": ""
   },
   "server": {
     "max_payload_bytes": 67108864,
     "read_timeout": "300s",
-    "shutdown_timeout": "30s"
+    "shutdown_timeout": "30s",
+    "head_keepalive": "1500ms"
   },
   "models": {
     "hidden": []
@@ -32,6 +36,10 @@
     ],
     "keepalive_refresh_window": "720h",
     "makeup_cards_per_round": 0,
+    "account_delay_min_seconds": 0,
+    "account_delay_max_seconds": 0,
+    "random_delay_minutes": 0,
+    "activity_report_count": 0,
     "school_hours": [
       12
     ],
@@ -65,7 +73,8 @@
     "client_name": "WorkBuddy",
     "passthrough_ip": false,
     "gzip_body": true,
-    "http2": false
+    "http2": false,
+    "restriction_hold_seconds": 1800
   },
   "features": {
     "sanitize_blacklist_fingerprints": true,
@@ -83,6 +92,10 @@
   "pool": {
     "max_in_flight": 3,
     "max_in_flight_global": 2,
+    "large_request_bytes": 262144,
+    "large_request_cooldown": "90s",
+    "large_request_mode": "sticky",
+    "credit_floor": 0,
     "breaker_threshold": 3,
     "breaker_cooldown": "30m",
     "breaker_cooldown_max": "6h",
