@@ -150,6 +150,57 @@ class CozeAdapter(GatewayAdapter):
             'failed': failed,
         }
 
+    def import_local_bundle(self, files: object) -> dict:
+        """登录器「从本机导入」：解用户电脑上传的 Coze Cookie 库与 DPAPI 主密钥。
+
+        与 `import_from_desktop` 的区别只在**文件从哪来**：那条路径读的是
+        token-farm 所在机器，这里读的是用户电脑（经登录器上传）。登录器只做
+        机器绑定的 DPAPI 解包，AES-GCM 与 Cookie 语义都在 `desktop.read_bundle`。
+        """
+        from . import desktop  # noqa: PLC0415
+
+        imported: list[dict] = []
+        failed: list[dict] = []
+        for entry in desktop.read_bundle(files):
+            try:
+                imported.append(self.import_account(entry))
+            except PlatformError as exc:
+                failed.append({'error': exc.message, 'code': exc.code})
+            except ValueError as exc:
+                failed.append({'error': str(exc), 'code': 'invalid_account'})
+        return {'platform': self.name, 'imported': imported, 'failed': failed}
+
+    @staticmethod
+    def local_import_spec() -> dict:
+        """manifest 里「从本机读哪些文件」的清单（客户端读、服务端解）。
+
+        Coze 桌面端（Electron 1.x）的 Cookie 库是 Chromium 的 DPAPI +
+        AES-256-GCM：DPAPI 只能在用户那台机器上解，所以清单里除了 `Cookies`
+        还带上 `Local State`，并要求登录器把里面的 `os_crypt.encrypted_key`
+        用 DPAPI 解开后以 `master-key` 发上来（`dpapi` 段）。`Local State` 本身
+        不必上传（`send: False`），AES-GCM 解密仍在服务端。
+        `COZE_USER_DATA_DIR` 是官方的用户目录覆盖；Coze 是平铺布局
+        （`%APPDATA%\\Coze\\Network\\Cookies`），没有 `Default` / `Profile *`。
+        """
+        from . import desktop  # noqa: PLC0415
+
+        base = '%APPDATA%/Coze'
+        cookie_rel = desktop.COOKIE_REL.as_posix()
+        return {
+            'files': [
+                {'name': 'Cookies', 'path': f'{base}/{cookie_rel}',
+                 'env': 'COZE_USER_DATA_DIR', 'subdir': 'Network'},
+                # 只用来解 DPAPI 主密钥，不上传。
+                {'name': desktop.LOCAL_STATE_NAME,
+                 'path': f'{base}/{desktop.LOCAL_STATE_NAME}',
+                 'env': 'COZE_USER_DATA_DIR', 'send': False},
+            ],
+            'dpapi': [
+                {'file': desktop.LOCAL_STATE_NAME,
+                 'key_path': 'os_crypt.encrypted_key', 'out': 'master-key'},
+            ],
+        }
+
     def delete_account(self, account_id: str) -> bool:
         self._quota.pop(str(account_id or ''), None)
         return store.delete_account(account_id)
