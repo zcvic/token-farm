@@ -436,8 +436,14 @@ class ClientApiRouteTest(_RouteTest):
         names = {item['name'] for item in deveco['files']}
         self.assertIn('token.enc', names)
         # 装了桌面客户端 / CLI 的平台都应能「从本机导入」：凭据在用户电脑上，
-        # 远程服务端读不到，只能由登录器按清单读文件。
-        for name in ('trae', 'raccoon', 'loomy', 'dumate', 'qoder'):
+        # 远程服务端读不到，只能由登录器按清单读文件。大多数平台附带一个
+        # `dpapi` 段：Cookie 库 / 凭据信封是 Chromium DPAPI + AES-GCM，主密钥
+        # 只能在用户那台机器上解，客户端负责把解出的 32 字节主密钥作为
+        # `master-key` 发上来。纯明文来源的平台（officeace / quwork / minimax）
+        # 没有 `dpapi` 段。
+        for name in ('trae', 'raccoon', 'loomy', 'dumate', 'qoder', 'doubao',
+                     'coze', 'tabbit', 'mobook', 'autoclaw', 'codearts',
+                     'officeace', 'quwork', 'minimax'):
             spec = items[name]['local_import']
             self.assertIsNotNone(spec, name)
             self.assertTrue(spec['files'], name)
@@ -445,8 +451,16 @@ class ClientApiRouteTest(_RouteTest):
                 self.assertTrue(item['name'], name)
                 # 每个条目必须有路径模板或环境变量覆盖，否则客户端不知道读哪
                 self.assertTrue(item.get('path') or item.get('env'), item)
-        # 没实现这个钩子的平台字段为 null，客户端据此不显示按钮。
-        self.assertIsNone(items['autoclaw']['local_import'])
+        # 走 DPAPI 的平台额外声明主密钥解包：客户端从 `Local State` 里解出
+        # 32 字节主密钥、以 `master-key` 上传。
+        for name in ('doubao', 'coze', 'tabbit', 'mobook', 'autoclaw',
+                     'codearts'):
+            spec = items[name]['local_import']
+            self.assertTrue(spec.get('dpapi'), name)
+            self.assertEqual(spec['dpapi'][0]['out'], 'master-key', name)
+        # 纯明文来源的平台不声明 DPAPI。
+        for name in ('officeace', 'quwork', 'minimax'):
+            self.assertFalse(items[name]['local_import'].get('dpapi'), name)
 
     def test_import_local_reports_multiple_accounts(self) -> None:
         """一次上传可能带出多个账号（双区 / 多用户）：客户端按计数提示。"""
