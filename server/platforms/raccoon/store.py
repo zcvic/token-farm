@@ -140,6 +140,27 @@ def jwt_iss(token: object) -> str:
     return value if isinstance(value, str) else ''
 
 
+def normalize_issuer(value: object) -> str:
+    """把 issuer 归一成「只有 host + path」的形态，便于等价比较。
+
+    上游 `iamToken.js` 的每个调用方都用 `${new URL(ORIGIN).host}/iam`——**不带
+    协议**；生产 token 的 `iss` 实测就是 `xiaohuanxiong.com/iam`。但同一份代码
+    里也有 `NEXT_PUBLIC_IAM_ISSUER` 这类「按 URL 写」的配置入口，历史账号 /
+    手工粘贴的 token 里出现过 `https://xiaohuanxiong.com/iam`。两种写法指的是
+    同一个签发方，不该因为一个协议前缀就把账号判成失效，所以比较前统一剥掉
+    协议与结尾斜杠。
+    """
+    text = str(value or '').strip()
+    if not text:
+        return ''
+    lowered = text.lower()
+    for prefix in ('https://', 'http://'):
+        if lowered.startswith(prefix):
+            text = text[len(prefix):]
+            break
+    return text.rstrip('/')
+
+
 def is_iam_token(token: object) -> bool:
     """是否 IAM 签发的 access token（1.3.6 `iamToken.js`：`iss` 以 `/iam` 结尾）。
 
@@ -153,10 +174,16 @@ def is_iam_token(token: object) -> bool:
 
 def iam_token_is_valid(token: object, *, issuer: str = C.IAM_ISSUER,
                        now: float | None = None) -> bool:
-    """对齐 1.3.6 `iamTokenIsValid`：issuer / 非空 sub / 未过期 / 日期有效。"""
+    """对齐 1.3.6 `iamTokenIsValid`：issuer / 非空 sub / 未过期 / 日期有效。
+
+    issuer 用 `normalize_issuer` 归一后比较：上游权威写法是
+    `xiaohuanxiong.com/iam`（只有 host），但带协议的等价写法也接受——否则
+    生产上每一条 IAM 账号都会被误判成「已过期或无效」。
+    """
     try:
         payload = jwt_payload(token)
-        if not payload or payload.get('iss') != issuer:
+        if not payload or normalize_issuer(payload.get('iss')) \
+                != normalize_issuer(issuer):
             return False
         subject = payload.get('sub')
         if not isinstance(subject, str) or not subject.strip():

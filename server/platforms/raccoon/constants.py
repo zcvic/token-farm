@@ -35,7 +35,15 @@ LLM_V2 = f'{ORIGIN}/api/web/llm/v2'
 LLM_V1 = f'{ORIGIN}/api/web/llm/v1'
 AUTH_BASE = f'{ORIGIN}/api/web/auth/v1'
 IAM_AUTH_BASE = f'{ORIGIN}/api/iam/v1/auth'
-IAM_ISSUER = f'{ORIGIN}/iam'
+#: IAM issuer 的**权威写法**：上游 `iamToken.js` 的每个调用方都用
+#: `${new URL(ORIGIN).host}/iam`——只有 host，**不带协议**；生产 token 的
+#: `iss` 实测就是 `xiaohuanxiong.com/iam`。这里必须按上游原样保存，不要补
+#: `https://`：`iamTokenIsValid` 是严格相等比较，多一个协议就永远不匹配，
+#: 会让每一条 IAM 账号都被误判成「已过期或无效」。
+IAM_ISSUER = 'xiaohuanxiong.com/iam'
+#: 带协议的等价写法（旧文档 / 手工导入可能按 URL 写）。比较时由
+#: `store.normalize_issuer` 归一，两种写法都认。
+IAM_ISSUER_URL = f'{ORIGIN}/iam'
 POINTS_BASE = f'{ORIGIN}/api/web/points/v1'
 POINTS_V2_BASE = f'{ORIGIN}/api/web/points/v2'
 OFFICE_BASE = f'{ORIGIN}/api/web/office/v3'

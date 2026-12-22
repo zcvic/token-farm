@@ -114,6 +114,35 @@ class RaccoonStoreTest(unittest.TestCase):
             with self.subTest(token=bad):
                 self.assertFalse(store.iam_token_is_valid(bad))
 
+    def test_iam_issuer_accepts_both_authoritative_and_url_forms(self) -> None:
+        """issuer 两种写法都认：上游权威是 `host/iam`（无协议），带协议也等价。
+
+        生产事故回归：常量曾写成 `https://xiaohuanxiong.com/iam`，而生产 token
+        的 `iss` 是 `xiaohuanxiong.com/iam`，严格相等让**每一条** IAM 账号签到都
+        报「IAM access token 已过期或无效，无法刷新」。
+        """
+        # 权威写法：只有 host（上游 `${new URL(ORIGIN).host}/iam`）。
+        self.assertEqual(C.IAM_ISSUER, 'xiaohuanxiong.com/iam')
+        self.assertFalse(C.IAM_ISSUER.startswith('http'))
+        host_form = _jwt(iss='xiaohuanxiong.com/iam', sub='iam-user')
+        url_form = _jwt(iss='https://xiaohuanxiong.com/iam', sub='iam-user')
+        for token in (host_form, url_form):
+            with self.subTest(iss=store.jwt_iss(token)):
+                self.assertTrue(store.is_iam_token(token))
+                self.assertTrue(store.iam_token_is_valid(token))
+                # 用另一种写法当 issuer 参数也必须成立。
+                self.assertTrue(store.iam_token_is_valid(
+                    token, issuer=C.IAM_ISSUER_URL))
+                self.assertTrue(store.iam_token_is_valid(
+                    token, issuer=C.IAM_ISSUER))
+        self.assertEqual(store.normalize_issuer('https://xiaohuanxiong.com/iam/'),
+                         store.normalize_issuer('xiaohuanxiong.com/iam'))
+        # 归一化不能把别的签发方也放过。
+        self.assertFalse(store.iam_token_is_valid(
+            _jwt(iss='https://evil.example/iam', sub='x')))
+        self.assertFalse(store.iam_token_is_valid(
+            _jwt(iss='xiaohuanxiong.com/iam/other', sub='x')))
+
     def test_public_account_marks_iam_and_hides_refresh(self) -> None:
         """IAM access 不可刷新：对外必须报 `has_refresh_token=false`。"""
         iam = _jwt(iss=C.IAM_ISSUER, sub='iam-user', user_id='u-42')
