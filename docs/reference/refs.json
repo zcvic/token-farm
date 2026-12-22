@@ -26,8 +26,8 @@
       "ref": "docs/reference/workbuddy-panel-ref.txt",
       "repo": "https://github.com/misakano7545/workbuddy2api-panel",
       "branch": "main",
-      "anchor": "963af342bbbde1ef8ae779559eb617e901cf2753",
-      "checked": "02542a6532a1ff058f64d9c585b92ae83d1ce77c",
+      "anchor": "942bfe10eaf5024b71cf572019de3024d775d038",
+      "checked": "942bfe10eaf5024b71cf572019de3024d775d038",
       "adapter": "upstream",
       "tests": [
         "server/tests/test_docs_packaging.py"
@@ -44,8 +44,8 @@
       "ref": "docs/reference/trae-ref.txt",
       "repo": "https://github.com/shuishuipingan/trae2api-hub",
       "branch": "main",
-      "anchor": "b9db6f2779d1690a0347232ff1fb02d3f97609e1",
-      "checked": "b9db6f2779d1690a0347232ff1fb02d3f97609e1",
+      "anchor": "df27aba540c115fe60bb6063cb70ff82dae5ed66",
+      "checked": "df27aba540c115fe60bb6063cb70ff82dae5ed66",
       "adapter": "server/platforms/trae",
       "tests": [
         "server/tests/test_platform_trae_adapter.py",
@@ -97,8 +97,8 @@
       "ref": "docs/reference/dumate-ref.txt",
       "repo": "https://github.com/wearetheone777/dumate2api",
       "branch": "main",
-      "anchor": "02bf1360aa8dd4ea4b7a4920848428d4ba4773ec",
-      "checked": "74e803c5f36b0a8ed92162dcc639c957ce2778c8",
+      "anchor": "105b5049d9a70c627342f7a8ccc24860a8f19d03",
+      "checked": "105b5049d9a70c627342f7a8ccc24860a8f19d03",
       "adapter": "server/platforms/dumate",
       "tests": [
         "server/tests/test_platform_dumate_adapter.py"
@@ -124,7 +124,7 @@
       "repo": "https://github.com/Kilo-Org/kilocode",
       "branch": "main",
       "anchor": "bfdec5496922452222223c01b4cc6c89305b0279",
-      "checked": "f5ef1d1cb4cfd26b8cfbf37f31e10a9691a31913",
+      "checked": "4f686c32cc0d94f0aea0e1846d8a575f9a620d1f",
       "adapter": "server/platforms/kilo",
       "tests": [
         "server/tests/test_platform_kilo_adapter.py"
@@ -243,8 +243,8 @@
       "ref": "docs/reference/raccoon-ref.txt",
       "repo": "https://github.com/RobbsLuo/Coding2API",
       "branch": "main",
-      "anchor": "ba0451d5d53fba884f34686ef00a31f33770c92f",
-      "checked": "ba0451d5d53fba884f34686ef00a31f33770c92f",
+      "anchor": "03bd565837c57538c5981828487b4657c36f0a1b",
+      "checked": "03bd565837c57538c5981828487b4657c36f0a1b",
       "adapter": "server/platforms/raccoon",
       "tests": [
         "server/tests/test_platform_raccoon_adapter.py",

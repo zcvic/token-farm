@@ -228,3 +228,34 @@
 #   · 未取 `b9db6f2779` 的 CHANGELOG / CI / dashboard 与自带测试文件：本仓
 #     版本线独立，回归写在 server/tests/ 下。
 
+# 已落地 / 未同步评估（trae，2026-12-22，checked df27aba540）
+#   · 已落地 `df27aba540` 的用量缓存解析（参考 `trae_usage.py` / `usage_fields`
+#     / `_solo_cached_tokens` / `trae_anthropic.chat_usage_to_anthropic`）：只读
+#     prompt 侧缓存字段（`prompt_cache_hit_tokens` / `cache_read_input_tokens` /
+#     `cached_tokens`，含 `prompt_tokens_details.cached_tokens`），多别名并存取
+#     最大有效值；显式 0 是已知值，负数 / 布尔 / 非整数视为未上报（不伪造 0），
+#     绝不从 `completion_tokens_details` 读缓存。落点
+#     server/platforms/trae/chat.py::normalize_usage（`_nonneg_int` /
+#     `_cached_tokens_from`），未上报时省略该字段；回归
+#     test_platform_trae_client.py 新增 3 项缓存解析用例。
+#   · 已落地 `df27aba540` 的 SOLO 稳定会话身份（参考 `_solo_body` /
+#     `_solo_session_id` / `_first_solo_user_text` / `_stable_uuid`）：SOLO
+#     `llm_utils_chat` 请求体默认带稳定 `session_id` / `chat_session_id`（显式
+#     `conversation_id` / `session_id` / `metadata.conversation_id` 优先，否则用
+#     首条 user 文本 + API key scope 派生 UUID，图片 part 按 URL 哈希参与指纹），
+#     `request_id` 每次独立 uuid4。落点 server/platforms/trae/client.py
+#     （`_first_solo_user_text` / `stable_uuid` / `_explicit_solo_session` /
+#     `solo_session_id` / `build_solo_body`）与 adapter.py（`_key_scope(ctx)` 经
+#     `chat` → `_chat_accounts` → `_chat_once` 透传 `session_scope`）；显式
+#     `session_id` 入参保留给明细计量模式（`credit_meter=detail` 仍用随机
+#     24-hex）。回归 `SoloSessionIdentityTest`、`ChatAffinityTest.
+#     test_chat_passes_api_key_scope_to_solo_session`。
+#   · 前缀亲和（参考 `AFFINITY_BY_PREFIX` / `derive_affinity_key`）：本仓
+#     adapter 早已有 `SessionAffinity` + `affinity_key` 内容兜底（显式键缺失时
+#     按 instructions/system + 首条 user 哈希），受 `session_affinity` 开关控制，
+#     无需改。
+#   · 未同步 `4f7e9836e1`（`deepseek-v4.1-flash-1214` 的 agent-v3
+#     `create_agent_task` 传输）：本仓没有 agent-v3 / `create_agent_task` 通道，
+#     只落地 SOLO 侧，IDE `build_chat_body` 保持原样；`8d2bb0bd09` 是测试提交，
+#     不移植；`df27aba540` 的 agent-v3 前缀稳定改动同样不适用。
+

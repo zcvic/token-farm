@@ -1129,3 +1129,39 @@
 #   · 未取 `b5a721919b` / `bd3221ed26` / `cbbcb23f81`：参考仓内嵌 Go 面板的清仓
 #     窗口下拉选项、限流提示文案（issue #420）与「账号 × 剩余天数」矩阵，本仓
 #     面板是 Python，不移植。
+
+# 2026-12-22 同步（workbuddy2api-panel，02542a6532..942bfe10ea）
+#   · 已取 `ca43d6e689`：`config.example.json` 补齐 13 个缺失键（proxies /
+#     reasoning_as_content / cooldown.credit_exhausted / server.head_keepalive /
+#     schedule.account_delay_min_seconds / schedule.account_delay_max_seconds /
+#     schedule.random_delay_minutes / schedule.activity_report_count /
+#     upstream.restriction_hold_seconds / pool.large_request_bytes /
+#     pool.large_request_cooldown / pool.large_request_mode / pool.credit_floor），
+#     并在 `cmd/server/example_config_test.go` 新增
+#     `TestConfigExampleCoversAllConfigKeys`（把 Default() 序列化后的键与示例
+#     摊平对比，只查「Config 有而示例缺」，跳过 `_` 注释键）。落点
+#     upstream/config.example.json、upstream/cmd/server/example_config_test.go。
+#   · 已取 `9c6a652644`（生产实现，回归先行 `9234433f56`）：
+#     `normalizeStreamToolCalls` 只在首见或后续真正透传非空 `function.name` 后记
+#     `nameSent`，首片只有 id/arguments 时后到的 name 不再被当重复分片剥掉；
+#     messages 适配器在 name 到达前缓存 arguments，开块时整段补发
+#     input_json_delta。Go 侧 upstream/internal/upstream/sse.go 已有等价实现
+#     （`nameSent` 仅非空 name 时置位）；本仓无 Go `/v1/messages`，Python
+#     server/routers/anthropic.py 的 `_StreamTranslator` 已补 name 到达前的
+#     arguments 缓冲（`tool_args`），回归 server/tests/test_anthropic_messages.py。
+#   · 已取 `8bbd6850d7`（回归先行 `db4f7e5973`）：tool_search 入站体改走
+#     `h.readBody(w, r)`，超限统一 413 `payload_too_large`。落点
+#     upstream/internal/server/tool_search.go、tool_search_test.go。
+#   · `172c6391d4`（回归先行 `ff1f2c9971`：写侧互斥 / 坏文件降级 / 失败恢复
+#     dirty）与 `df5e443fbc`（任务日志落盘失败不清 dirty）：本仓状态落盘已由既
+#     有 safefile + dirty 机制覆盖，不改。
+#   · `c6506b7043`（回归先行 `419e182391`：面板跨站写闸 / API no-store / 三处
+#     静默不生效）：本仓面板是 Python，无 Go `internal/panel` 写闸可移植；既有
+#     server/security.py::current_user、Cookie `samesite='lax'`、
+#     WB_CORS_ORIGINS 白名单与 server/main.py 的 no-store 已覆盖等价语义。
+#   · `c33a112571`（启动期 6 个字段的重启提示）：本仓 upstream 没有
+#     `restartRequiredFields` / `saveConfig` 面板热改路径；`7376163dd8`（反代后
+#     同源保存按 Sec-Fetch-Site 判跨站）：本仓无 `internal/panel` 跨站写闸，
+#     既有中间件已覆盖，均不移植。
+#   · `33505d9b16`、`942bfe10ea`：参考仓面板前端文案 / 吐字速率折线空档样式，
+#     本仓没有对应页面，不移植。

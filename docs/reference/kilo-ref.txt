@@ -155,3 +155,11 @@
 #     `api.kilo.ai` / `ai-gateway` 协议形状；本仓版本线独立，不跟。其余 171 条
 #     改动在 packages/opencode、kilo-docs、CI 与文档 changeset，自动跳过。
 
+# 未同步评估（kilo，2026-12-22，checked 4f686c32cc）
+#   · `f5ef1d1cb4..4f686c32cc` 共 31 条非 merge 提交（如 `cbe381fe13` auth、
+#     `4d65e5d93d` account、`0d65301726` CLI 策略、`c3746bf166` JetBrains、
+#     `3eefadde8b` docs(gateway)）全部落在 `packages/opencode` /
+#     `packages/kilo-docs` / JetBrains / VS Code / CLI / telemetry / auth 与
+#     发布 changeset，未触及 watch 的 `packages/kilo-gateway/**`；不改变
+#     `api.kilo.ai` / `ai-gateway` 协议形状，本仓适配层 0 取，只推进 checked。
+

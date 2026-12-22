@@ -389,3 +389,71 @@
 #   · 未取同提交的其余部分：`src/admin/routes/models.js` 与面板的 source 徽标、
 #     `docs/ENV-VARS.md`、`CLAUDE.md` 都是参考仓自己的面板与文档。
 
+# 2026-12-22 同步（dumate2api 74e803c5f3..105b5049d9）
+#   · 已取 `a1f287d0f4` / `03586c2217` 的协议事实：
+#     · 写接口来源改为 `source: 'pc'`：`complete_task` 与 `draw` 的 body 走
+#       `constants.ACTIVITY_SOURCE_PC`（读接口 tasks / draw/status 与邀请码仍用
+#       `web`），`draw` 额外发请求头 `X-Bce-Request-Id`（与 body 内
+#       `x-bce-request-id` / `request_id` 同值）；`_web_headers` / `_web_json`
+#       支持可选 `headers` 并在换域重试时保留。
+#     · `NotInCurrentWindow`（1000 + `GrowthPlanTask/NotInCurrentWindow`）按跳过
+#       处理：`adapter._task_not_in_window` 大小写不敏感匹配 `exc.message` /
+#       `payload.message` / `payload.msg`，`_complete_tasks` 写入
+#       `ok: False, skipped: True, not_in_window: True`，不重试、不计
+#       `fail_count`，聚合消息区分「需手动完成」与「不在时间窗」。
+#     · `store.parse_cookie` / `normalize_cookie` 改为引号感知切分（只有值的
+#       首字符处算开引号，引号内 `;` / `=` 不分隔；`O'Brien` 等值中引号不触发），
+#       `parse_cookie` 去掉成对外层引号且同名首份胜出，`normalize_cookie` 丢弃
+#       空 / 无等号 / 空名片段后按 `; ` 拼回。**有意偏离**：参考 `cookie.js` 会给
+#       含特殊字符（`:` / `|` / `;` / `=` / 空白 / 引号）的值重加引号，本仓保留
+#       片段原文不加引号，避免改变既有 `BDUSS` 等值的原样传输口径。
+#     · 已移植请求体修形：新增 `server/platforms/dumate/bodyfix.py`（对齐
+#       `src/dumate-body-fix.js`：schema 删 `$schema` / `$id` / `$defs` /
+#       `definitions` / `examples` / `exclusiveMinimum` / `exclusiveMaximum`、
+#       本地 `$ref` 内联、嵌套 `type` 数组收敛并为组合键补正、补
+#       `parameters.type=object` 与 `properties`、丢弃重复/无名工具、
+#       `tool_calls.arguments` 对象/空串转字符串且仅含工具调用的 assistant
+#       `content` 置 null、消息 name 用 sha256 8 位后缀截断到 128（工具声明
+#       name 不动）、删 `parallel_tool_calls` 与悬空 `tool_choice`），在
+#       `adapter._chat_once` 出网前调用 `bodyfix.apply(payload)`；只替换变更的
+#       嵌套对象，不原地改调用方共享的 messages / tools。回归
+#       `DumateBodyFixTest` 与 `test_chat_applies_strict_body_fix_before_sending`。
+#     · 参考 `drawStatus` 的 GET 不带 `source` 查询；本仓沿用既有的
+#       `?source=web`（实测可用），本轮不改。
+#   · 已有等价实现、不改：`retry-after` 解析与 429 透传
+#     （`client._retry_after_seconds` / `adapter._task_write`）、SSE 空闲看门狗
+#     （`wbforward.has_data_frame` + `STREAM_IDLE_TIMEOUT`）、请求头形状与
+#     per-account bceAccountId（`client._gateway_headers` /
+#     `_ensure_identity`）、签到桌面头与严格回读单飞（既有 `f31254cba4` 等价
+#     + `adapter._task_lock`）、desktop 多 profile 导入 / 设备号、任务 410121
+#     （`_task_already_granted`）、`remaining_draws` 缺省 / null 不伪造 0
+#     （`client._optional_int`）、模型别名表（`MODEL_ALIASES`）。
+#   · 未同步的有意取舍：
+#     · `f31254cba4`（签到桌面头 issue #30）：本仓已由 `241c0365f5` 等价落地
+#       （`_web_headers` 发 `X-Dumate-Client-Type: desktop` 等），不改。
+#     · `e347b5a936`（denied 按账号累计、403 model_access_denied 归模型级）：
+#       既有 `_chat_error` / `_cool_down` 已覆盖。
+#     · 远程图片内联（`image-inline.js`）：参考仓会下载消息里的远程图片并内联
+#       进请求体；本仓不做服务端代抓（额外任意 URL 抓取面 + 带宽），图片仍由
+#       调用方内联或原样透传。
+#     · `Set-Cookie` 合并与 302 同域 cookie 轮换：参考仓在 `_web_json` 里合并
+#       响应 cookie 并对只读 GET 轮换重试；本仓账号 cookie 是导入的固定整串，
+#       不做登录态自动轮换。
+#     · 每账号北京日界任务上限与活动页闸（`task-caps.js` / `pageStatus`）：
+#       参考仓账号池运维限流策略，不属于协议事实；本仓任务由用户显式/定时触发。
+#     · 可用性探针持久化并隐藏 dead/denied 模型：参考仓面板的模型可用性状态，
+#       与 `03586c2217` 的 visibleOnly 选档同属面板口径，本仓不引入。
+#     · 只读限流诊断 `GET /api/dumate/user/rate_limit/check?clientType=desktop&
+#       enableTimer=true`（解析 `modelThrottleInfo.throttled`，返回模型降级
+#       状态而非用户级交互窗口）：参考仓面板诊断端点，本仓暂无对应面板入口，
+#       记录为候选。
+#     · `think-scrub.js`：参考仓自己也未接入数据流，本仓无对应逻辑。
+#     · `body-slim.js`：参考仓默认关闭的无损去重，无默认行为变化，不移植。
+#     · `10254b2fa1` / `61749fe118`（ASR 双通道与 `/v1/audio/transcriptions`）：
+#       本仓没有音频转写路由，不移植。
+#     · `105b5049d9`（release v2.4.0）、`695cb99e32`（测试 timer）、
+#       `f168375143`（参考仓 CI / run-all 工程护栏）、`bcb7763475` /
+#       `5dbc43b1d7` / `536bd408ff` / `23bc1ad4b3` / `395882a2e3` /
+#       `ef24aa586a`（参考仓面板前端巡检）：发版 / 测试 / 工程护栏 / 前端，
+#       本仓版本线与界面独立，不跟。
+
