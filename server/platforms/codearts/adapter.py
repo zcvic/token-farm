@@ -383,6 +383,85 @@ class CodeArtsAdapter(PlatformAdapter):
         self._credits.pop(uid, None)
         return store.public_account(store.save_account(account))
 
+    # ── 从本机客户端导入 ──────────────────────────────────
+    def import_from_desktop(self, *, realm: str | None = None) -> dict:
+        """一键导入本机 CodeArts Agent 已登录的华为云会话（只读）。
+
+        会话存在 VS Code secret storage（`state.vscdb` 里的 `HuaweiCloudSession`
+        信封，Electron safeStorage = DPAPI + AES-256-GCM），master key 在
+        `Local State`。这里只读不写，逐会话解密后按普通导入落盘。`realm` 忽略
+        （CodeArts 只有 cn-north-4 一个区域）。
+        """
+        from . import desktop  # noqa: PLC0415 —— desktop 只被这条路径使用
+
+        imported: list[dict] = []
+        failed: list[dict] = []
+        for entry in desktop.read_accounts():
+            try:
+                imported.append(self.import_account(entry))
+            except PlatformError as exc:
+                failed.append({'error': exc.message, 'code': exc.code})
+            except ValueError as exc:
+                failed.append({'error': str(exc), 'code': 'invalid_account'})
+        return {
+            'platform': self.name,
+            'sources': [str(item['path']) for item in desktop.storage_paths()],
+            'imported': imported,
+            'failed': failed,
+        }
+
+    def import_local_bundle(self, files: object) -> dict:
+        """登录器「从本机导入」：解用户电脑上传的 `state.vscdb` + DPAPI 主密钥。
+
+        与 `import_from_desktop` 的区别只在**文件从哪来**：那条路径读的是
+        token-farm 所在机器，这里读的是用户电脑（经登录器上传）。登录器只做
+        机器绑定的 DPAPI 解包，AES-GCM 与会话字段提取都在 `desktop.read_bundle`。
+        """
+        from . import desktop  # noqa: PLC0415
+
+        imported: list[dict] = []
+        failed: list[dict] = []
+        for entry in desktop.read_bundle(files):
+            try:
+                imported.append(self.import_account(entry))
+            except PlatformError as exc:
+                failed.append({'error': exc.message, 'code': exc.code})
+            except ValueError as exc:
+                failed.append({'error': str(exc), 'code': 'invalid_account'})
+        return {'platform': self.name, 'imported': imported, 'failed': failed}
+
+    @staticmethod
+    def local_import_spec() -> dict:
+        """manifest 里「从本机读哪些文件」的清单（客户端读、服务端解）。
+
+        CodeArts Agent 的登录会话在 VS Code secret storage：`state.vscdb` 里
+        `HuaweiCloudSession` 信封是 Electron safeStorage（Chromium 同款 DPAPI +
+        AES-256-GCM）。DPAPI 只能在用户那台机器上解，所以清单里带上 `Local State`，
+        并要求登录器把里面的 `os_crypt.encrypted_key` 用 DPAPI 解开后以
+        `master-key` 发上来（`dpapi` 段）。`Local State` 本身不必上传
+        （`send: False`），AES-GCM 解密仍在服务端。
+        `CODEARTS_USER_DATA_DIR` 可覆盖 `%APPDATA%\\codearts-agent`。
+        """
+        from . import desktop  # noqa: PLC0415
+
+        base = '%APPDATA%/codearts-agent'
+        vscdb_rel = desktop.VSCDB_REL.as_posix()
+        return {
+            'files': [
+                {'name': 'state.vscdb', 'path': f'{base}/{vscdb_rel}',
+                 'env': 'CODEARTS_USER_DATA_DIR',
+                 'subdir': 'User/globalStorage'},
+                # 只用来解 DPAPI 主密钥，不上传。
+                {'name': desktop.LOCAL_STATE_NAME,
+                 'path': f'{base}/{desktop.LOCAL_STATE_NAME}',
+                 'env': 'CODEARTS_USER_DATA_DIR', 'send': False},
+            ],
+            'dpapi': [
+                {'file': desktop.LOCAL_STATE_NAME,
+                 'key_path': 'os_crypt.encrypted_key', 'out': 'master-key'},
+            ],
+        }
+
     def delete_account(self, account_id: str) -> bool:
         uid = str(account_id or '')
         self._drop_token(uid)
