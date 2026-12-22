@@ -42,6 +42,10 @@ namespace TokenFarmLogin
         // 导入接口路径也来自 manifest（`local_import.endpoint`）；老服务端没有
         // 这个字段时由 ApiClient 回退到默认路径。
         public string LocalImportEndpoint = "";
+        // 需要客户端用 DPAPI 解开的机器绑定密钥（manifest 的 `local_import.dpapi`）。
+        // 豆包的 Chromium Cookie 库就是这一类：解码主密钥只能在用户那台机器上做，
+        // 解出来的 32 字节作为派生文件发上去，AES-GCM 仍在服务端。
+        public readonly List<LocalDpapiKey> LocalDpapi = new List<LocalDpapiKey>();
 
         // 「打开登录页 → 由登录器读浏览器 Cookie」的清单（manifest 的 `browser`）。
         // 客户端据此调起本机浏览器、按域名筛 Cookie；Cookie 名只用来判断
@@ -82,6 +86,19 @@ namespace TokenFarmLogin
         // `<env 值>[/<Subdir>]/<Name>`。官方 CLI 的 config 目录就靠这个定位。
         public string Env = "";
         public string Subdir = "";
+        // 读来只给 `local_import.dpapi` 当输入、**不上传**（例如 Chromium 的
+        // `Local State`：只从中解出 DPAPI 主密钥，文件本身没必要交给服务端）。
+        public bool Send = true;
+    }
+
+    /// <summary>客户端要用 DPAPI 从某个已读文件里解出来的密钥。</summary>
+    internal sealed class LocalDpapiKey
+    {
+        public string File = "";
+        // 文件内 JSON 的点路径，默认 `os_crypt.encrypted_key`。
+        public string KeyPath = "";
+        // 解出来后以这个文件名发上去（如 `master-key`）。
+        public string Out = "";
     }
 
     internal sealed class MainForm : Form
@@ -92,7 +109,9 @@ namespace TokenFarmLogin
         // 十几个；这个上限（与服务端 bundle 的上限一致）是防止通配符写错时
         // 把整个目录扫进上传请求。
         private const int MaxLocalFiles = 48;
-        private const int MaxLocalFileBytes = 512 * 1024;
+        // 单个文件上限：凭据文件都很小，但豆包的 `Cookies` 是 Chromium 的
+        // SQLite 库，可能到几百 KB；放到 4 MB，与服务端 bundle 的上限一致。
+        private const int MaxLocalFileBytes = 4 * 1024 * 1024;
 
         private readonly JavaScriptSerializer _json = new JavaScriptSerializer();
 
@@ -884,10 +903,32 @@ namespace TokenFarmLogin
                     entry.Env = ApiClient.Str(file, "env");
                     entry.Subdir = ApiClient.Str(file, "subdir");
                     entry.Required = ApiClient.Bool(file, "required");
+                    // `send: false` 的文件只当 DPAPI 的输入，不放进上传请求。
+                    object sendValue;
+                    entry.Send = !(file.TryGetValue("send", out sendValue)
+                        && sendValue is bool && !(bool)sendValue);
                     if (entry.Name.Length > 0
                         && (entry.Path.Length > 0 || entry.Env.Length > 0))
                     {
                         info.LocalImportFiles.Add(entry);
+                    }
+                }
+                // 机器绑定的 DPAPI 密钥（豆包的 Chromium Cookie 库）：客户端解出来
+                // 后作为派生文件一起交上去，AES-GCM 与字段提取仍在服务端。
+                foreach (object dpapiRaw in ApiClient.Arr(local, "dpapi"))
+                {
+                    Dictionary<string, object> dp = dpapiRaw as Dictionary<string, object>;
+                    if (dp == null)
+                    {
+                        continue;
+                    }
+                    LocalDpapiKey key = new LocalDpapiKey();
+                    key.File = ApiClient.Str(dp, "file");
+                    key.KeyPath = ApiClient.Str(dp, "key_path");
+                    key.Out = ApiClient.Str(dp, "out");
+                    if (key.File.Length > 0 && key.Out.Length > 0)
+                    {
+                        info.LocalDpapi.Add(key);
                     }
                 }
                 Dictionary<string, object> browser = ApiClient.Dict(item, "browser");
@@ -2078,6 +2119,9 @@ namespace TokenFarmLogin
             List<string> found = new List<string>();
             List<string> missing = new List<string>();
             HashSet<string> missingSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            // 按名字保留原始字节：`send: false` 的文件不上传，但要给 DPAPI 当输入。
+            Dictionary<string, List<byte[]>> byName =
+                new Dictionary<string, List<byte[]>>(StringComparer.OrdinalIgnoreCase);
             foreach (LocalFile entry in info.LocalImportFiles)
             {
                 List<string> paths = ResolveLocalPaths(entry);
@@ -2095,7 +2139,7 @@ namespace TokenFarmLogin
                     byte[] data;
                     try
                     {
-                        data = File.ReadAllBytes(path);
+                        data = ReadLocalFile(path);
                     }
                     catch (Exception ex)
                     {
@@ -2112,8 +2156,19 @@ namespace TokenFarmLogin
                         Log("跳过过大的文件（" + data.Length + " 字节）：" + path);
                         continue;
                     }
+                    List<byte[]> bucket;
+                    if (!byName.TryGetValue(entry.Name, out bucket))
+                    {
+                        bucket = new List<byte[]>();
+                        byName[entry.Name] = bucket;
+                    }
+                    bucket.Add(data);
                     string key = entry.Name + "|" + Convert.ToBase64String(data);
                     if (!seen.Add(key))
+                    {
+                        continue;
+                    }
+                    if (!entry.Send)
                     {
                         continue;
                     }
@@ -2133,6 +2188,45 @@ namespace TokenFarmLogin
                 {
                     break;
                 }
+            }
+            // 机器绑定的 DPAPI 主密钥（豆包的 Chromium Cookie 库）：客户端只做
+            // 这一步（`ProtectedData.Unprotect`），解出来的 32 字节作为派生文件
+            // 上传；AES-GCM 解密与 Cookie 语义仍在服务端。
+            foreach (LocalDpapiKey keySpec in info.LocalDpapi)
+            {
+                List<byte[]> sources;
+                if (!byName.TryGetValue(keySpec.File, out sources) || sources.Count == 0)
+                {
+                    Log("没有读到 DPAPI 源文件：" + keySpec.File);
+                    if (missingSeen.Add(keySpec.File))
+                    {
+                        missing.Add(keySpec.File);
+                    }
+                    continue;
+                }
+                byte[] master = null;
+                foreach (byte[] source in sources)
+                {
+                    master = Dpapi.UnprotectChromiumKey(source, keySpec.KeyPath);
+                    if (master != null)
+                    {
+                        break;
+                    }
+                }
+                if (master == null)
+                {
+                    Log("DPAPI 解不开 " + keySpec.File + " 里的主密钥");
+                    if (missingSeen.Add(keySpec.Out))
+                    {
+                        missing.Add(keySpec.Out + "（DPAPI 解不开）");
+                    }
+                    continue;
+                }
+                Dictionary<string, object> derived = new Dictionary<string, object>();
+                derived["name"] = keySpec.Out;
+                derived["data"] = Convert.ToBase64String(master);
+                files.Add(derived);
+                found.Add(keySpec.Out + "（DPAPI 解出）");
             }
             if (files.Count == 0)
             {
@@ -2171,6 +2265,24 @@ namespace TokenFarmLogin
                 Log("从本机导入成功（" + info.Label + "）：" + count + " 个账号"
                     + (failed > 0 ? "，" + failed + " 个未能导入" : ""));
             });
+        }
+
+        /// <summary>
+        /// 读一个本机文件，**共享读**：豆包 / 浏览器这类 Chromium 客户端可能正
+        /// 持有 Cookie 库。共享位能读到时就不必让用户先退出；仍然读不到由调用方
+        /// 把异常提示出来（客户端独占时只能退出后再试）。
+        /// </summary>
+        private static byte[] ReadLocalFile(string path)
+        {
+            using (FileStream stream = new FileStream(path, FileMode.Open,
+                FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                using (MemoryStream memory = new MemoryStream())
+                {
+                    stream.CopyTo(memory);
+                    return memory.ToArray();
+                }
+            }
         }
 
         /// <summary>

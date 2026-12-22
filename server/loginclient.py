@@ -474,7 +474,8 @@ def _realms(adapter: Any) -> list[dict[str, str]]:
 
 
 def _local_import(adapter: Any) -> dict[str, Any] | None:
-    """「从用户本机读文件导入」的清单（DevEco / Trae / Raccoon / Loomy / DuMate / Qoder）。
+    """「从用户本机读文件导入」的清单（DevEco / Trae / Raccoon / Loomy / DuMate /
+    Qoder / 豆包）。
 
     客户端装在**用户自己的电脑**上，服务端读不到那些文件；manifest 把路径
     写出来，客户端只负责把文件原样读成 base64 发上来。加密信封与字段提取
@@ -484,19 +485,35 @@ def _local_import(adapter: Any) -> dict[str, Any] | None:
     路径用 `~` 开头的模板：客户端展开成用户主目录即可；`%VAR%` 与通配符
     `*` / `?` 由客户端展开（只允许用户机器自己的目录）。平台没实现这个钩子
     就是 `null`。
+
+    `local_import_spec()` 既可以返回文件列表（绝大多数平台），也可以返回
+    `{'files': [...], 'dpapi': [...]}`：豆包的 Chromium Cookie 库是 DPAPI +
+    AES-256-GCM，DPAPI 只能在用户那台机器上解，所以清单额外声明「把哪个文件
+    里的 DPAPI 主密钥解出来、以什么名字发上来」（`dpapi` 段）。AES-GCM 与
+    Cookie 语义仍在服务端。多出来的键原样并进 manifest。
     """
     spec = getattr(adapter, 'local_import_spec', None)
     if not callable(spec):
         return None
     try:
-        files = list(spec() or ())
+        raw = spec() or ()
     except Exception:  # noqa: BLE001 —— 清单失败不该让整个 manifest 500
         logger.debug('local_import spec failed for %s', adapter, exc_info=True)
         return None
+    extra: dict[str, Any] = {}
+    if isinstance(raw, dict):
+        files = list(raw.get('files') or ())
+        extra = {key: value for key, value in raw.items() if key != 'files'}
+    else:
+        files = list(raw)
     if not files:
         return None
-    return {'files': files,
-            'endpoint': '/api/login-client/accounts/import-local'}
+    out: dict[str, Any] = {
+        'files': files,
+        'endpoint': '/api/login-client/accounts/import-local',
+    }
+    out.update(extra)
+    return out
 
 
 def _browser(adapter: Any) -> dict[str, Any] | None:

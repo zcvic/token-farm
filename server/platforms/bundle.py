@@ -19,11 +19,13 @@ import binascii
 #: 一次导入允许的文件数。正常清单最多二十来个（DevEco 的 KEK、Trae 的双区、
 #: Qoder 的多 profile），留足余量但不允许无限。
 MAX_FILES = 48
-#: 单个文件上限。`auth.json` / `storage.json` 都远小于这个；Qoder 的账号
-#: 文件也只有几 KB。放大到这个量级只是为了不误伤历史 profile。
-MAX_FILE = 512 * 1024
-#: 总大小上限（base64 前的字节数）。
-MAX_TOTAL = 2 * 1024 * 1024
+#: 单个文件上限。凭据文件（`auth.json` / `storage.json` / 账号文件）都远小于
+#: 这个；但豆包的 `Cookies` 是 Chromium 的 SQLite 库，可能到几百 KB，
+#: 所以放到 4 MB，避免把正常账号误判成「文件过大」。
+MAX_FILE = 4 * 1024 * 1024
+#: 总大小上限（base64 前的字节数）。Cookie 库 + Local State 一起上传，
+#: 留到 8 MB。
+MAX_TOTAL = 8 * 1024 * 1024
 
 
 def read(files: object, *, limit: int = MAX_FILES,

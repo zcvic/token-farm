@@ -41,7 +41,7 @@ powershell -ExecutionPolicy Bypass -File client\build.ps1
    | 网页登录 + 浏览器 Cookie | Tabbit / Discovery / 豆包 / 灵犀 / Coze 等 | 自动打开独立浏览器窗口，登录完成自动读 Cookie；也可点「从浏览器登录」 |
    | 网页 Cookie / 凭据 | 灵犀 / ModelScope / 豆包（兜底）等 | 点「导入凭据」粘贴整段 Cookie 或账号 JSON；这条路不联网校验，能走「开始登录」就优先走 |
    | 分项导入 | 白鹿、墨宝、AStudio、Meoo、DevEco | 每个字段一个框（DevEco 是 accessToken / jwtToken） |
-   | 从本机导入 | DevEco / Trae / Raccoon / Loomy / DuMate / Qoder | 直接读本机官方客户端 / CLI 已保存的登录态，不用手抄 token（Qoder 仅 CLI；一次可导入多个账号） |
+   | 从本机导入 | DevEco / Trae / Raccoon / Loomy / DuMate / Qoder / 豆包 | 直接读本机官方客户端 / CLI 已保存的登录态，不用手抄 token（Qoder 仅 CLI；豆包需先完全退出桌面客户端；一次可导入多个账号） |
 
 设备令牌存在 `%APPDATA%\token-farm-login\device.json`，**不存密码**。面板里可以
 随时停用或删除这台设备。
@@ -51,7 +51,11 @@ powershell -ExecutionPolicy Bypass -File client\build.ps1
 - 只做「占回调端口 + 提交凭据」，不实现任何平台协议；
 - 设备令牌只能发起登录、提交回调、导入账号，读不到日志 / 密钥 / 设置；
 - 浏览器 Cookie 抓取：调起**独立临时配置**的浏览器窗口，读明文 Cookie 只按
-  manifest 下发的域名筛选，不读本机 Cookie 库、不解密任何东西；要重新登录一次；
+  manifest 下发的域名筛选；不读本机 Cookie 库、不解密任何东西；要重新登录一次；
+- 「从本机导入」：按 manifest 的路径读文件转 base64；**唯一的例外是豆包**——
+  它的 Chromium Cookie 库是 DPAPI + AES-256-GCM，DPAPI 只能在用户这台机器解，
+  所以登录器只把 `Local State` 里的主密钥用 DPAPI 解开（32 字节），AES-GCM
+  解密与 Cookie 语义仍在服务端；
 - 不自动点选页面、不碰人机验证；
 - 目前只有 Windows 版（Cookie 读取走「调起浏览器 + CDP」，跨平台只是进程路径
   与 WebSocket 客户端的事，不依赖内嵌 WebView2）。

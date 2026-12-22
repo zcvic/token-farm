@@ -83,7 +83,7 @@ using System.Reflection;
 Write-Step ('编译登录器 ' + $Version + '（程序集 ' + $assemblyVersion + '）')
 & $csc -nologo -target:winexe -codepage:65001 -optimize+ `
     ('-out:' + $outExe) `
-    -reference:System.dll,System.Core.dll,System.Drawing.dll,System.Windows.Forms.dll `
+    -reference:System.dll,System.Core.dll,System.Drawing.dll,System.Windows.Forms.dll,System.Security.dll `
     ('-reference:' + $webExtensions) `
     $assemblyInfo `
     $sources

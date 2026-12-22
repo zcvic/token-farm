@@ -182,7 +182,8 @@ POST 到用户电脑上，不必经面板中继改写华为页面——这条链
 （`token.enc` + `token.dek` + `keys/kek-vN.bin`）；Trae 的 `storage.json` 是
 iCube 信封；DuMate 的 Cookie 是 AES-256-GCM（配 `.cookie-key`）；Raccoon /
 Loomy 的 `auth.json` / `auth-session.json` 与 Qoder CLI 的账号文件各有自己的
-形状。manifest 的 `local_import` 给出清单，客户端只负责按路径读成 base64：
+形状；**豆包桌面端（DoubaoWork）的 Cookie 库是 Chromium 的 DPAPI + AES-256-GCM**。
+manifest 的 `local_import` 给出清单，客户端只负责按路径读成 base64：
 
 ```jsonc
 "local_import": {
@@ -218,10 +219,35 @@ Loomy 的 `auth.json` / `auth-session.json` 与 Qoder CLI 的账号文件各有�
 4. **路径可以带通配符 `*` / `?`**：Loomy 的公共目录里有一段随用户 / 安装
    变化的 `<hash>`，Qoder 的 `user*` 要覆盖多个 profile 与 VPC 实例目录。
    客户端逐段展开通配符，把匹配到的每一份都读上来；单次最多 48 个文件、
-   单文件 512 KB（超过上限的文件跳过，不让通配符误扫大文件拖垮上传）。
+   单文件 4 MB（超过上限的文件跳过，不让通配符误扫大文件拖垮上传；豆包的
+   Chromium `Cookies` 是 SQLite 库，可能到几百 KB，所以上限放到 4 MB）。
 5. **一次可能导入多个账号**（Trae 双区、Loomy 多用户、DuMate 历史 profile、
    同一机器多处安装）。服务端把全部有效凭据入库，路由返回第一个脱敏账号
    与计数字段。
+6. **`dpapi` 段：机器绑定的主密钥由客户端解**（豆包桌面端）。Chromium 的
+   Cookie 库是两层：`Local State` 里的主密钥用 **DPAPI** 保护（只能在同一台
+   机器、同一个用户下解），Cookie 本身用这个主密钥做 AES-256-GCM。服务端
+   在远端时解不开 DPAPI，所以 manifest 额外声明：
+
+   ```jsonc
+   "local_import": {
+     "files": [
+       {"name": "Cookies", "path": "%LOCALAPPDATA%/DoubaoWork/User Data/Default/Network/Cookies", ...},
+       {"name": "Local State", "path": "%LOCALAPPDATA%/DoubaoWork/User Data/Local State",
+        "send": false}   // 只用来解主密钥，文件本身不上传
+     ],
+     "dpapi": [{"file": "Local State",
+                "key_path": "os_crypt.encrypted_key", "out": "master-key"}]
+   }
+   ```
+
+   客户端从 `Local State` 取出 `os_crypt.encrypted_key`（base64），剥掉
+   `DPAPI` 前缀，用 `ProtectedData.Unprotect` 解出 32 字节主密钥，以
+   `master-key` 的名字和 `Cookies` 一起上传；AES-256-GCM 解密与「哪些
+   Cookie 算登录态」仍在服务端。这是客户端唯一做的加密动作，且只在
+   manifest 声明了 `dpapi` 时触发——与浏览器走 CDP 读明文 Cookie 是同一类
+   取舍（机器绑定的那一步只能在用户机器上做）。豆包客户端运行时**独占**
+   `Cookies` 库，导入前必须完全退出（含托盘图标）。
 
 请求体只有文件名与内容，**不带路径**——路径是用户电脑上的私事，服务端既
 读不到也不该信：
@@ -345,7 +371,7 @@ client\dist\TokenFarmLogin.exe.sha256
    分项填写——API Key 和网页 Cookie 各一个框，填错地方服务端只会回一句看不懂的
    提示。网页登录平台（豆包 / 灵犀 / Tabbit 等）的「导入凭据」只是兜底：它**不
    联网校验**，Cookie 过期要等第一次对话才发现，能走「开始登录」就优先走那条。
-6. 装了官方客户端 / CLI 的平台（DevEco、Trae、Raccoon、Loomy、DuMate、Qoder）
+6. 装了官方客户端 / CLI 的平台（DevEco、Trae、Raccoon、Loomy、DuMate、Qoder、豆包）
    还有第三条路：点「从本机导入」，登录器按 manifest 的 `local_import` 读本机
    已保存的登录态，服务端解密后直接入库——不用手抄 token，也不用再登录一次
    网页。Qoder 这里只取 CLI 的登录态；桌面 App 的凭据由系统密钥保护，换一台
