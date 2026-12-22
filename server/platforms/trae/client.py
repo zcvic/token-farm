@@ -18,9 +18,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import datetime
+import hashlib
 import json
 import logging
 import time
+import uuid
 from typing import Any, AsyncIterator
 
 import httpx
@@ -1355,8 +1357,110 @@ def solo_headers(account: dict) -> dict[str, str]:
     return headers
 
 
+def _first_solo_user_text(messages: object) -> str:
+    """第一条 user 消息的稳定文本指纹输入（与参考仓 SOLO session_id 同口径）。"""
+    if not isinstance(messages, (list, tuple)):
+        messages = [messages] if isinstance(messages, dict) else []
+    for item in messages:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get('role') or '').strip().lower() != 'user':
+            continue
+        content = item.get('content')
+        if isinstance(content, str) and content.strip():
+            return content.strip()
+        if isinstance(content, list):
+            parts: list[str] = []
+            for part in content:
+                if isinstance(part, str):
+                    parts.append(part)
+                elif isinstance(part, dict):
+                    ptype = str(part.get('type') or '').lower()
+                    if ptype in ('text', 'input_text') or 'text' in part:
+                        value = part.get('text')
+                        if value is None:
+                            value = part.get('content')
+                        if value is not None:
+                            parts.append(str(value))
+                    else:
+                        url = part.get('image_url')
+                        if isinstance(url, dict):
+                            url = url.get('url')
+                        if not isinstance(url, str):
+                            url = part.get('url')
+                        if isinstance(url, str) and url:
+                            parts.append('[image:%s]' % hashlib.sha256(
+                                url.encode('utf-8')).hexdigest()[:16])
+            text = '\n'.join(parts).strip()
+            if text:
+                return text
+        elif isinstance(content, dict):
+            text = str(content.get('text') or content.get('content') or '').strip()
+            if text:
+                return text
+    return ''
+
+
+def stable_uuid(text: object) -> str:
+    """由文本派生稳定 UUIDv4 形状的标识（同输入恒同输出）。"""
+    raw = bytearray(hashlib.sha256(str(text).encode('utf-8')).digest()[:16])
+    raw[6] = (raw[6] & 0x0F) | 0x40
+    raw[8] = (raw[8] & 0x3F) | 0x80
+    h = bytes(raw).hex()
+    return '%s-%s-%s-%s-%s' % (h[:8], h[8:12], h[12:16], h[16:20], h[20:32])
+
+
+def _explicit_solo_session(body: object) -> str:
+    """从请求体取显式会话标识（conversation_id / session_id / metadata）。"""
+    if not isinstance(body, dict):
+        return ''
+    metadata = body.get('metadata')
+    candidates = (
+        body.get('conversation_id'),
+        body.get('session_id'),
+        metadata.get('conversation_id') if isinstance(metadata, dict) else None,
+    )
+    for value in candidates:
+        if value in (None, ''):
+            continue
+        text = str(value).strip()
+        if text:
+            return text
+    return ''
+
+
+def solo_session_id(messages: object, body: object = None, *, model: str = '',
+                    session_scope: str = '',
+                    explicit_session: str | None = None) -> str:
+    """SOLO `llm_utils_chat` 的稳定会话号（上游按它归组用量与 prompt cache）。
+
+    优先显式会话标识（`conversation_id` / `session_id` / `metadata`），否则用
+    首条 user 消息的文本指纹，并按 API key scope 隔离，避免不同调用方撞号。
+    同一对话的后续轮次、工具回执续写与重试都保持同一个 session_id。
+    """
+    scope = str(session_scope or '')
+    if explicit_session is None:
+        explicit_session = _explicit_solo_session(body)
+    if explicit_session:
+        basis = 'solo-session|%s|%s' % (scope, explicit_session)
+    else:
+        first = _first_solo_user_text(messages)
+        if not first:
+            if isinstance(messages, (list, tuple)):
+                head = messages[:1] if messages else messages
+            else:
+                head = messages
+            fallback = head if head not in (None, '', []) else model
+            first = json.dumps(fallback, ensure_ascii=False, sort_keys=True)
+        basis = 'solo-first|%s|%s' % (scope, first)
+    return stable_uuid(basis)
+
+
 def build_solo_body(model: str, messages: object, body: dict,
                     *, session_id: str | None = None,
+                    request_id: str | None = None,
+                    session_scope: str = '',
+                    explicit_session: str | None = None,
                     max_tokens: int | None = None,
                     protocol_hint: bool | None = None,
                     reasoning_effort: bool | None = None) -> dict:
@@ -1365,7 +1469,9 @@ def build_solo_body(model: str, messages: object, body: dict,
     `config_name` 与 `model` 要同时给：上游按 `config_name` 找模型配置、
     按 `model` 计费，缺一个就是 4023 / 4001。
 
-    `session_id` 与 IDE 通道同样作用：它是「用量明细」的归属键。
+    `session_id` 与 IDE 通道同样作用：它是「用量明细」的归属键，上游还按它
+    归组 prompt cache。未显式传入时按对话稳定派生（见 `solo_session_id`）；
+    显式传入（例如逐请求明细计量）则原样使用。`request_id` 每次请求独立。
 
     `max_tokens` 只是**默认值**（面板的 `solo_max_tokens`）：客户端显式传了
     `max_tokens` / `max_completion_tokens` / `max_output_tokens` 时以客户端为准。
@@ -1394,9 +1500,14 @@ def build_solo_body(model: str, messages: object, body: dict,
     # 「the param is invalid」；兄弟模型仍要带（见 constants.SOLO_NO_CONFIG_NAME）。
     if model_name not in SOLO_NO_CONFIG_NAME:
         payload['config_name'] = model_name
+    if session_id is None:
+        session_id = solo_session_id(
+            messages, body, model=model_name, session_scope=session_scope,
+            explicit_session=explicit_session)
     if session_id:
         payload['session_id'] = str(session_id)
         payload['chat_session_id'] = str(session_id)
+    payload['request_id'] = str(request_id or uuid.uuid4())
     # 思考 token 与正文共享输出预算。客户端不传时不能空着——空着走上游
     # 默认值，思考一长就只剩 reasoning，正文和工具调用全被挤掉。
     budget = (body.get('max_tokens')

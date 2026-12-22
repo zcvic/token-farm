@@ -84,6 +84,17 @@ def _noop() -> None:
     """未占位时的空释放动作（`_ensure_token` 失败等路径复用同一段收尾）。"""
 
 
+def _key_scope(ctx: ChatContext | None) -> str:
+    """API key 维度的会话隔离标识（用于 SOLO session_id 的 scope）。"""
+    key = ctx.key if ctx is not None else None
+    if not isinstance(key, dict):
+        return ''
+    value = key.get('id')
+    if value in (None, ''):
+        return ''
+    return str(value)
+
+
 def _lease_releaser(limiter: AccountLimiter, lease) -> Callable[[], None]:
     """把一个已占到的名额包成**只释放一次**的闭包。
 
@@ -1171,11 +1182,13 @@ class TraeAdapter(PlatformAdapter):
         里释放（客户端断开也会走到 `PlatformChat.aclose`）。在 `chat()`
         返回时就释放会让上限形同虚设——那时流才刚开始。
 
-        `ctx` 是本签名的公共参数（见 `platforms/base.py`）。Trae 用不上它：
-        选哪个账号由自己的池决定，与调用方是谁无关——收下并忽略即可。
+        `ctx` 提供按 API key 隔离的 session scope（`ctx.key['id']`）：SOLO 通道的
+        稳定 session_id 按它隔离，避免两把密钥的首条消息相同而撞到同一个上游
+        会话。其余选号仍由 Trae 自己的账号池决定。
         """
         return await self._chat_accounts(
-            model, body, realm_hint=ctx.realm if ctx else None)
+            model, body, realm_hint=ctx.realm if ctx else None,
+            session_scope=_key_scope(ctx))
 
     def _cool_down(self, uid: str, exc: PlatformError, channel: str) -> bool:
         """按设置把出错的账号冻结一段时间；返回 True = 应换下一个账号。
@@ -1210,7 +1223,8 @@ class TraeAdapter(PlatformAdapter):
         return True
 
     async def _chat_accounts(self, model: str, body: dict,
-                             realm_hint: str | None = None) -> PlatformChat:
+                             realm_hint: str | None = None,
+                             session_scope: str = '') -> PlatformChat:
         wrapper_model = f'{self.model_prefix}{model}'
         runtime = runtime_settings.load(self.name)
         # 同一会话粘同一账号：上游 prompt cache 按账号隔离（见 session_affinity）。
@@ -1251,7 +1265,8 @@ class TraeAdapter(PlatformAdapter):
                     result = await self._chat_once(
                         ready, model, body, wrapper_model, channel=channel,
                         request_timeout=runtime['request_timeout'],
-                        idle_timeout=runtime['idle_timeout'])
+                        idle_timeout=runtime['idle_timeout'],
+                        session_scope=session_scope)
                 except PlatformError as exc:
                     # 失败换号 / 换通道前先把名额还回去，否则这个账号会永久少一个槽。
                     release()
@@ -1495,7 +1510,8 @@ class TraeAdapter(PlatformAdapter):
 
     async def _chat_once(self, account: dict, model: str, body: dict,
                          wrapper_model: str, *, channel: str,
-                         request_timeout: float, idle_timeout: float) -> PlatformChat:
+                         request_timeout: float, idle_timeout: float,
+                         session_scope: str = '') -> PlatformChat:
         # 这次实际用的是哪个版本的账号：统计/日志必须按它归档，而不是按模型名
         # ——`trae/<model>` 没有 `global:` 前缀，按名字只会永远落到国内版。
         realm = _db_realm(account.get('realm'))
@@ -1527,6 +1543,7 @@ class TraeAdapter(PlatformAdapter):
                 payload = client.build_solo_body(
                     model, body.get('messages'), body,
                     max_tokens=runtime_settings.solo_max_tokens(self.name),
+                    session_scope=session_scope,
                     **build_flags)
                 response = await client.open_solo_chat(
                     account, payload, timeout=request_timeout)

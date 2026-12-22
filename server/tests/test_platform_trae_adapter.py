@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from server import config, db
-from server.platforms.base import PlatformError
+from server.platforms.base import ChatContext, PlatformChat, PlatformError
 from server.platforms.trae import catalog, client, store
 from server.platforms.trae import chat as chatmod
 from server.platforms.trae.adapter import TraeAdapter, _credit_expiries
@@ -480,6 +480,28 @@ class CandidateTest(_Base):
 
 class ChatAffinityTest(_Base):
     """对话路径：会话键来自请求体，账号/上游错误要释放绑定。"""
+
+    def test_chat_passes_api_key_scope_to_solo_session(self) -> None:
+        """SOLO 稳定 session_id 按 API key 隔离：ctx.key['id'] 要透传到 _chat_once。"""
+        store.save_account({'uid': 'cn-1', 'realm': 'cn', 'token': 't'})
+        seen: list[dict] = []
+
+        async def chat_once(account, model, body, wrapper_model, **kwargs):  # noqa: ANN001
+            seen.append(kwargs)
+            return PlatformChat(payload={'ok': True})
+
+        with mock.patch.object(
+                self.adapter, '_ensure_token',
+                mock.AsyncMock(side_effect=lambda account: account)), \
+             mock.patch.object(
+                self.adapter, '_chat_once', mock.AsyncMock(side_effect=chat_once)):
+            asyncio.run(self.adapter.chat(
+                'glm-5.2', {'messages': [{'role': 'user', 'content': 'hi'}]},
+                ChatContext(key={'id': 'key-42'}, realm='cn')))
+            asyncio.run(self.adapter.chat(
+                'glm-5.2', {'messages': [{'role': 'user', 'content': 'hi'}]}))
+        self.assertEqual(seen[0].get('session_scope'), 'key-42')
+        self.assertEqual(seen[1].get('session_scope'), '')
 
     def test_upstream_error_releases_affinity(self) -> None:
         store.save_account({'uid': 'cn-1', 'realm': 'cn', 'token': 't'})

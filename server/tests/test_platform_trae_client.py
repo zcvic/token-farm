@@ -765,6 +765,59 @@ class TranslateTest(unittest.TestCase):
                          ['total_tokens'], 4)
         self.assertEqual(chatmod.normalize_usage({'unexpected': 1}), {})
 
+    def test_cache_hit_prompt_side_aliases_take_max(self) -> None:
+        """缓存命中只认 prompt 侧字段，占位 0 不能盖掉嵌套的真实值。"""
+        cases = [
+            ({'prompt_cache_hit_tokens': 7}, 7),
+            ({'cache_read_input_tokens': '5'}, 5),
+            ({'cached_tokens': 4}, 4),
+            ({'prompt_tokens_details': {'cached_tokens': 3}}, 3),
+            ({'prompt_tokens_details': {'cache_read_input_tokens': 6}}, 6),
+            ({'cache_read_input_tokens': 0,
+              'prompt_tokens_details': {'cached_tokens': 8}}, 8),
+            ({'prompt_cache_hit_tokens': 0}, 0),
+            ({'cached_tokens': '0'}, 0),
+        ]
+        for extra, expected in cases:
+            with self.subTest(extra=extra):
+                out = chatmod.normalize_usage(
+                    {'prompt_tokens': 100, 'completion_tokens': 1, **extra})
+                self.assertEqual(out['prompt_cache_hit_tokens'], expected)
+                self.assertEqual(out['prompt_tokens_details']['cached_tokens'],
+                                 expected)
+
+    def test_cache_hit_invalid_or_completion_side_is_unknown(self) -> None:
+        """非法/负数/布尔/小数与 completion 侧同名字段都视为「上游没报」。"""
+        for extra in (
+            {'cached_tokens': None},
+            {'cached_tokens': -1},
+            {'cache_read_input_tokens': 'invalid'},
+            {'cached_tokens': True},
+            {'cached_tokens': 1.5},
+            {'completion_tokens_details': {'cached_tokens': 5}},
+            {'completion_tokens_details': {'cache_read_input_tokens': 9}},
+            {'prompt_tokens_details': {'cached_tokens': -3}},
+        ):
+            with self.subTest(extra=extra):
+                out = chatmod.normalize_usage(
+                    {'prompt_tokens': 100, 'completion_tokens': 1, **extra})
+                self.assertNotIn('prompt_cache_hit_tokens', out)
+                self.assertNotIn('cached_tokens',
+                                 out.get('prompt_tokens_details', {}))
+
+    def test_unknown_cache_not_fabricated_as_zero(self) -> None:
+        """上游没报缓存字段时不能补一个 0——「未知」与「命中 0」要分开。"""
+        out = chatmod.normalize_usage(
+            {'prompt_tokens': 100, 'completion_tokens': 10, 'total_tokens': 110})
+        self.assertNotIn('prompt_cache_hit_tokens', out)
+        self.assertNotIn('prompt_tokens_details', out)
+        # 显式有效 0 仍按已知 0 记录
+        zero = chatmod.normalize_usage(
+            {'prompt_tokens': 100, 'completion_tokens': 10,
+             'prompt_cache_hit_tokens': 0})
+        self.assertEqual(zero['prompt_cache_hit_tokens'], 0)
+        self.assertEqual(zero['prompt_tokens_details']['cached_tokens'], 0)
+
     def test_midstream_error_is_surfaced(self) -> None:
         """已经出过正文再报错，不能伪装成正常结束（旧行为是 finish=stop）。"""
         lines = (self._sse('output', {'response': '说到一半'})
@@ -2641,6 +2694,71 @@ class UsageDetailTest(unittest.TestCase):
                                       session_id='abc')
         self.assertEqual(solo['session_id'], 'abc')
         self.assertNotIn('session_id', client.build_chat_body('seed_m8', messages, {}))
+
+
+class SoloSessionIdentityTest(unittest.TestCase):
+    """SOLO session_id 按对话稳定、request_id 每请求独立（参考仓 df27aba540）。"""
+
+    def test_solo_body_session_id_stable_and_request_id_unique(self) -> None:
+        first = {'messages': [{'role': 'user', 'content': 'hello'}]}
+        second = {'messages': [
+            {'role': 'user', 'content': 'hello'},
+            {'role': 'assistant', 'content': 'hi'},
+            {'role': 'user', 'content': 'next'},
+        ]}
+        tool_turn = {'messages': [
+            {'role': 'user', 'content': 'hello'},
+            {'role': 'assistant', 'content': None, 'tool_calls': [
+                {'id': 'c1', 'type': 'function',
+                 'function': {'name': 'f', 'arguments': '{}'}}]},
+            {'role': 'tool', 'tool_call_id': 'c1', 'content': 'ok'},
+        ]}
+        b1 = client.build_solo_body('glm-5.3', first['messages'], first,
+                                    session_scope='key-a')
+        b2 = client.build_solo_body('glm-5.3', second['messages'], second,
+                                    session_scope='key-a')
+        b3 = client.build_solo_body('glm-5.3', tool_turn['messages'], tool_turn,
+                                    session_scope='key-a')
+        b4 = client.build_solo_body(
+            'glm-5.3', [{'role': 'user', 'content': 'other'}],
+            {'messages': [{'role': 'user', 'content': 'other'}]},
+            session_scope='key-a')
+        b5 = client.build_solo_body('glm-5.3', first['messages'], first,
+                                    session_scope='key-b')
+        self.assertEqual(b1['session_id'], b2['session_id'])
+        self.assertEqual(b1['session_id'], b3['session_id'])
+        self.assertNotEqual(b1['session_id'], b4['session_id'])
+        self.assertNotEqual(b1['session_id'], b5['session_id'],
+                            '不同 API key 的首条消息相同也不能撞号')
+        self.assertNotEqual(b1['request_id'], b2['request_id'])
+        self.assertEqual(len(b1['session_id']), 36)
+        self.assertEqual(len(b1['request_id']), 36)
+
+    def test_explicit_conversation_id_wins_over_first_message(self) -> None:
+        messages = [{'role': 'user', 'content': 'hello'}]
+        derived = client.build_solo_body('glm-5.3', messages, {})
+        b6 = client.build_solo_body(
+            'glm-5.3', messages, {'metadata': {'conversation_id': 'conv-xyz'}})
+        b7 = client.build_solo_body(
+            'glm-5.3', messages, {'conversation_id': 'conv-xyz'})
+        self.assertEqual(b6['session_id'], b7['session_id'])
+        self.assertNotEqual(b6['session_id'], derived['session_id'])
+
+    def test_multimodal_first_user_text_is_stable(self) -> None:
+        png = ('data:image/png;base64,'
+               'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8'
+               '/x8AAwMCAO+ip1sAAAAASUVORK5CYII=')
+        messages = [{'role': 'user', 'content': [
+            {'type': 'text', 'text': '看图'},
+            {'type': 'image_url', 'image_url': {'url': png}},
+        ]}]
+        first = client.build_solo_body('glm-5.3', messages, {})
+        second = client.build_solo_body(
+            'glm-5.3', messages + [
+                {'role': 'assistant', 'content': 'ok'},
+                {'role': 'user', 'content': '继续'},
+            ], {})
+        self.assertEqual(first['session_id'], second['session_id'])
 
 
 class SoloEventTest(unittest.TestCase):

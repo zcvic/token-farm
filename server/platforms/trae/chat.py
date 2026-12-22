@@ -51,11 +51,67 @@ def _pick_int(payload: dict, *names: str) -> int | None:
     return None
 
 
+# 提示词缓存命中数在 Trae / 各上游的别名。**只读 prompt 侧字段**：
+# `completion_tokens_details` 里的同名字段不是提示词缓存，不能算命中。
+_CACHE_HIT_KEYS = ('prompt_cache_hit_tokens', 'cache_read_input_tokens',
+                   'cached_tokens')
+
+
+def _nonneg_int(value: object) -> int | None:
+    """合法计数 → 非负整数；负数 / 布尔 / 小数 / NaN / 非法串 → None（未知）。
+
+    显式 0 是合法值（「这次确实没命中」），与 None（「上游没报」）必须分开。
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float):
+        if value != value or value in (float('inf'), float('-inf')):
+            return None
+        if not value.is_integer():
+            return None
+        return int(value) if value >= 0 else None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            number = int(text, 10)
+        except ValueError:
+            return None
+        return number if number >= 0 else None
+    return None
+
+
+def _cached_tokens_from(usage: dict) -> int | None:
+    """从 usage 的 prompt 侧字段取缓存命中数；没报返回 None。
+
+    有些网关会同时给一个占位的 0 和嵌套的真实值
+    （`prompt_tokens_details.cached_tokens`），按第一个命中字段取值会让真实
+    命中被 0 盖掉，所以取全部有效值的最大值。
+    """
+    sources = [usage]
+    details = usage.get('prompt_tokens_details')
+    if isinstance(details, dict):
+        sources.append(details)
+    values: list[int] = []
+    for source in sources:
+        for key in _CACHE_HIT_KEYS:
+            if key in source:
+                value = _nonneg_int(source.get(key))
+                if value is not None:
+                    values.append(value)
+    return max(values) if values else None
+
+
 def normalize_usage(raw: object) -> dict:
     """把 Trae 的 token_usage 归一成 OpenAI usage。
 
     认不出的结构返回空 dict —— 记账侧把「没有 usage」与「用了 0 token」
-    分得很开（前者存 NULL），编造一个 0 会让统计失真。
+    分得很开（前者存 NULL），编造一个 0 会让统计失真。缓存字段同理：
+    上游没报任何有效缓存值时**不写** `prompt_cache_hit_tokens`（不伪造 0%
+    命中），显式报 0 才记 0。
     """
     if not isinstance(raw, dict):
         return {}
@@ -77,14 +133,24 @@ def normalize_usage(raw: object) -> dict:
         'completion_tokens': completion or 0,
         'total_tokens': (prompt or 0) + (completion or 0),
     }
-    for src_name, dst_name in (('prompt_cache_hit_tokens', 'prompt_cache_hit_tokens'),
-                               ('cached_tokens', 'prompt_cache_hit_tokens'),
-                               ('prompt_cache_miss_tokens', 'prompt_cache_miss_tokens'),
-                               ('prompt_cache_write_tokens', 'prompt_cache_write_tokens'),
-                               ('credit', 'credit')):
-        value = source.get(src_name)
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            usage[dst_name] = int(value) if dst_name != 'credit' else float(value)
+    cached = _cached_tokens_from(source)
+    pdet_in = source.get('prompt_tokens_details')
+    pdet = dict(pdet_in) if isinstance(pdet_in, dict) else {}
+    if cached is not None:
+        usage['prompt_cache_hit_tokens'] = cached
+        pdet['cached_tokens'] = cached
+    else:
+        # 上游没报有效缓存命中：别把原样透传的占位/非法 cached_tokens 带出去
+        pdet.pop('cached_tokens', None)
+    if pdet:
+        usage['prompt_tokens_details'] = pdet
+    for src_name in ('prompt_cache_miss_tokens', 'prompt_cache_write_tokens'):
+        value = _nonneg_int(source.get(src_name))
+        if value is not None:
+            usage[src_name] = value
+    credit = source.get('credit')
+    if isinstance(credit, (int, float)) and not isinstance(credit, bool):
+        usage['credit'] = float(credit)
     return usage
 
 
