@@ -189,12 +189,22 @@ class GatewayPassthroughTest(unittest.TestCase):
         #     把 `tools` 清单压成一段文本提示词（与 runable/chat.py 同性质），
         #     上游只回单条文本；本文件只构造上行 content，不碰网关转发热路径。
         #   · platforms/doubao/chat.py：豆包同样没有原生 function calling——请求侧
-        #     把客户端 `tools` 写进提示词，收尾把约定的 JSON / 文本调用解析成
+        #     把客户端 `tools` 写进提示词，约定模型输出
+        #     `<doubao_tool_call>…</doubao_tool_call>`（兼容旧的 `tool_calls` JSON）；
+        #     流式用 ToolStreamFilter 拦截标签并透传普通正文，收尾解析成
         #     `tool_calls`，历史压平保留工具轮次；属于模拟层，只作用于 `doubao/`
         #     前缀，不碰网关转发热路径。
-        #   · platforms/doubao/adapter.py：上一条的**收尾判定器**——带 tools 的
-        #     请求停用上游会话复用，非流式出口区分「只有工具调用」与空响应，并
-        #     把流式结果交给 chat.py 的解析器；不直接改写工具帧。
+        #   · platforms/doubao/adapter.py：上一条的**预算与出口适配**——带 tools 的
+        #     请求停用上游会话复用，传入 `tool_choice` / `max_tokens` 并区分
+        #     「只有工具调用」与空响应；不直接改写工具帧。
+        #   · platforms/dumate/bodyfix.py：DuMate 上游网关更严格，请求侧做等价
+        #     合法化——把 `tool_calls[].function.arguments` 归一成字符串（空值补
+        #     `"{}"`）、纯工具 assistant 轮 `content` 置 `null`、清理无效
+        #     `tool_choice` / `parallel_tool_calls` 与过长的消息 `name`；不改写
+        #     响应里的工具帧，也不碰网关转发热路径。
+        #   · platforms/dumate/adapter.py：在发送上行请求前调用 `bodyfix.apply` 修形
+        #     （注释里的 `tool_calls` 即该来源），响应仍原样透传上游字节，不解析
+        #     也不重写任何工具帧。
         #   · platforms/deveco/client.py：上游原生支持工具调用，`tool_calls` /
         #     `tool_call_id` 只是消息字段白名单里的原样透传；本文件不解析、不
         #     重写任何工具帧，转发仍是逐字节透传（思维链拆分只动 content）。
@@ -228,7 +238,8 @@ class GatewayPassthroughTest(unittest.TestCase):
                  'platforms/coze/client.py', 'platforms/deveco/client.py',
                  'platforms/meoo/client.py', 'platforms/lobsterai/client.py',
                  'platforms/quwork/client.py',
-                 'platforms/doubao/chat.py', 'platforms/doubao/adapter.py'}
+                 'platforms/doubao/chat.py', 'platforms/doubao/adapter.py',
+                 'platforms/dumate/adapter.py', 'platforms/dumate/bodyfix.py'}
         root = Path(__file__).resolve().parents[2] / 'server'
         # Qoder 的内置网关是**第三方源码副本**（vendor 自 qoder2api-hub），它的
         # `tool_calls` 处理属于 Qoder 私有协议 ↔ OpenAI 的翻译层，与 trae/chat.py

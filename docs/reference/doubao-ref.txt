@@ -308,7 +308,7 @@
 #     下发。参考仓据此维护 `model_aliases`，本仓把它固化成
 #     `constants.DEFAULT_MODELS`。
 
-# 已同步评估（doubao，2026-12-11，anchor 2c2890a371）
+# 已同步评估（doubao，2026-12-11，anchor 2c2890a371；工具调用模拟 2026-12-22 补记）
 #   · `2c2890a371` 是参考仓一次约 1.3 万行的功能合并（Responses API / 通用
 #     tool+MCP 桥 / 视觉 / 代理 / 优先池 / 额度故障切换 / 面板）。与本仓协议层
 #     相关的部分已经按纯文本边界落地：
@@ -317,9 +317,16 @@
 #         模式注入「禁用内置工具」约束；压平历史加 24K/10K 预算与按角色摘要；
 #         10019 file_operation_block 折叠为 reasoning；思考标题去重；option 默认
 #         字段补齐。
-#       - 本仓没有对应改动：视觉（ImageX 上传 + 签名）、工具调用桥
-#         （`<doubao_tool_call>` 解析 / MCP / Responses / Anthropic）、代理 / 优先池 /
-#         额度故障切换 / 面板。原因见「有意偏离」与下方三条事实。
+#       - `internal_doubao_tools.go` / `internal_server_handler.go`：客户端 tools
+#         走提示词模拟。本仓同样不内置 function calling，已在 `platforms/doubao/`
+#         接纯文本模拟层：`<doubao_tool_call>…</doubao_tool_call>` 为主协议，兼容
+#         旧 `{"tool_calls":[...]}` JSON；`ToolStreamFilter` 流式拦截（普通正文
+#         尽早透传、跨 chunk、多调用、JSON 轻修、工具名白名单），`tool_choice`
+#         （required / 指定工具 / none）、`max_tokens` 输出预算截断与 usage 估算
+#         同步补齐；工具由下游客户端执行，网关不代执行 / 不引入 MCP 服务。
+#       - 本仓没有对应改动：视觉（ImageX 上传 + 签名）、网关内执行工具调用桥
+#         （agent bridge / MCP / sandbox）、代理 / 优先池 / 额度故障切换 / 面板。
+#         原因见「有意偏离」与下方三条事实。
 #   · 记录备查（未来要接时的事实）：
 #       - 视觉：豆包上游不接受 OpenAI 的 `image_url`，图片要先上传到豆包 ImageX，
 #         再以 `block_type=10052` 的 attachment_block 引用（`type:1`、identifier、
@@ -336,8 +343,9 @@
 #         doubao_activity_reward_quota`）判断是否全部耗尽，冷却时长取最早一个已
 #         核验窗口的 end_time（上限 7 天）；无法核验只做短时内存冷却，绝不写
 #         持久化长冷却。
-#   · 本仓不取实现：doubao 适配层是纯文本转发（chat.py 不解析 tools / 图片），
-#     视觉要新增 ImageX 上传与签名子系统，工具桥要在网关内解析并执行 / 回传调用，
-#     与本仓「下游客户端执行工具」的边界冲突；Responses API / Anthropic / 代理 /
-#     优先池 / 面板在本仓是统一网关的另一套实现。等真正需要豆包看图或工具调用时
-#     再按上面三条事实单独接。
+#   · 本仓不取实现：doubao 适配层仍是纯文本转发（图片不进），工具调用只把
+#     客户端声明的 tools 写进提示词，再把模型返回的调用还原成 OpenAI
+#     `tool_calls` 交给下游客户端执行；不在网关内执行 / 不引入 MCP / agent
+#     bridge。视觉要新增 ImageX 上传与签名子系统；Responses API / Anthropic /
+#     代理 / 优先池 / 面板在本仓是统一网关的另一套实现（协议转换在统一路由层）。
+#     等真正需要豆包看图或网关内工具执行时再按上面三条事实单独接。

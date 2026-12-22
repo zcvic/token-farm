@@ -2136,19 +2136,31 @@ Qoder 的协议包含 COSY 签名、设备指纹、OAuth 设备授权、模型�
 豆包没有原生 function calling，带 `tools` / 旧式 `functions` 的请求走提示词模拟
 （与 Runable / Coze 同一思路，网关**不代执行**任何工具）：
 
-- 请求侧：`chat.tool_brief` 把工具清单压成紧凑文本（上限 6000 字符），以
-  `[工具调用协议]` 插在正文前，约定模型需要工具时只输出
-  `{"tool_calls":[{"id":"call_…","type":"function","function":{"name":"…","arguments":"<JSON 字符串>"}}]}`；
+- 请求侧：`chat.tool_brief` 把工具清单压成紧凑文本（上限 6000 字符，兼容
+  OpenAI `{type,function}`、Responses 平铺与 Anthropic `input_schema`），以
+  `[工具调用协议]` 插在正文前，约定模型需要工具时输出
+  `<doubao_tool_call>{"name":"…","arguments":{…}}</doubao_tool_call>`，一次可输出
+  多个标签并行调用；`tool_choice` 的 `required` / 指定工具会追加强制要求，`none`
+  不注入协议也不启用工具过滤。旧式
+  `{"tool_calls":[{"id":…,"type":"function","function":{…}}]}` JSON 继续兼容。
   历史预算同步扣掉协议长度，避免首轮超长 502。历史压平时 `assistant.tool_calls`
   写成 `助手：…工具调用：<JSON>`，`role=tool` 写成
   `工具返回(name)[call_id=…]：…`，工具轮次不会丢上下文。
-- 响应侧：带 tools 时正文先**缓冲**，收尾用 `chat.parse_tool_calls` 解析——优先认
-  约定的 JSON（兼容 ```json 围栏与前后说明文字），普通 JSON 不误判；模型改写成
-  `[tool_call] name(args)` / DSML 等文本形态时兜底交给 `tools/text_tools.parse_calls`。
-  命中就只发 `delta.tool_calls` / `message.tool_calls`（`finish_reason: "tool_calls"`，
-  非流式 `content` 为空），没命中才一次性发正文（`stop`）；工具调用轮不算空响应。
-- 会话复用：带 tools 的请求**不复用**上游会话（复用只发最后一条 user 会丢掉工具
-  调用与结果的历史），每轮按新会话重发压平历史，也不把工具轮写进缓存。
+- 响应侧：`chat.ToolStreamFilter` 流式拦截标签——普通正文尽早透传，仅缓冲疑似
+  标签边界、标签内部与回复开头的旧 JSON 形态；支持跨 chunk、单块多调用、
+  JSON 轻修（非法转义 / 真实换行 / 尾随逗号 / 连续对象 / 缺括号 / 字符串化
+  arguments / 代码围栏）与工具名白名单校验（容忍大小写、下划线、连字符差异），
+  解析失败的标签原样退回正文。流式调用在 `finish()` 统一下发 `delta.tool_calls`
+  （带 `index`），非流式聚合为 `message.tool_calls` 且 `content` 为空
+  （`finish_reason: "tool_calls"`）；模型改写成 `[tool_call] name(args)` / DSML
+  等文本形态时，非流式兜底交给 `tools/text_tools.parse_calls`。
+  `max_tokens` / `max_completion_tokens` / `max_output_tokens` 按「字符 ÷ 1.7」
+  折算输出预算：文本超限截断并标 `length`，工具调用只保留完整前缀、丢弃超限调用；
+  正文已截断则丢弃全部工具调用。`brief` 只在从未收到任何原始正文时兜底，不会把
+  被过滤的工具 JSON 泄漏成正文。
+- 会话复用：带 tools 的请求**不复用**上游会话（`tool_choice=none` 也算声明了
+  tools；复用只发最后一条 user 会丢掉工具调用与结果的历史），每轮按新会话重发
+  压平历史，也不把工具轮写进缓存。
 - 模型目录的 `tool_call` 由 `false` 改为 `true`；`AGENT_TOOLS_ENABLED` 仍为
   `False`，本地 Agent 桥接 / 沙箱字段依旧不下发。
 
@@ -2191,8 +2203,9 @@ Qwen 4 / 3.8 只认 3 / 5 / 6，Auto / 豆包 2.1 Lite 多一个 8。传了不�
 
 豆包 SSE 里没有 token 计数。`chat.StreamTranslator` 按「字符 ÷ 1.7」估算
 （`constants.CHARS_PER_TOKEN`），`usage.prompt_tokens` 用请求体里最终发给上游的
-提示文本长度、`completion_tokens` 用已产出正文字符数。这是**估算**，不是上游
-账单；统计页的数字只用于趋势与配额参考，不能拿去对账。
+提示文本长度、`completion_tokens` 用已产出正文、思考标题与返回的 `tool_calls`
+（工具名 + 参数）字符数估算；命中 `max_tokens` 截断时不超过该上限。这是**估算**，
+不是上游账单；统计页的数字只用于趋势与配额参考，不能拿去对账。
 
 ### 14.4 签到与额度
 

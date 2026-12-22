@@ -5,8 +5,9 @@
   · 请求：OpenAI `messages` → 豆包 `content_block[block_type=10000]`。豆包没有
     「多轮消息数组」这个概念，历史只能压成一段文本（参考实现的
     `flatten_history`）。图片本轮不支持；`tools` 不下发（豆包没有原生
-    function calling），带 `tools` 时把工具清单写进提示词、约定模型输出 JSON，
-    收尾解析成 OpenAI `tool_calls`，由客户端执行。
+    function calling），带 `tools` 时把工具清单写进提示词，约定模型输出
+    `<doubao_tool_call>...</doubao_tool_call>`（兼容旧的 `tool_calls` JSON），
+    流式拦截 / 收尾解析成 OpenAI `tool_calls`，由客户端执行。
   · 响应：豆包 SSE 事件 → OpenAI chunk / Chat Completion。正文同时取
     `CHUNK_DELTA.text` 与 `STREAM_CHUNK` 里 `block_type=10000` 的
     `text_block.text`（两种事件会在同一条流里交替出现，谁都不是完整的）；
@@ -20,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import random
 import re
 import socket
@@ -385,31 +387,40 @@ _NO_BUILTIN_TOOL_TAIL = (
 )
 
 # 客户端声明了 tools 时：仍然禁止豆包内置沙箱 / 文件 / 技能工具，但允许按约定的
-# JSON 发起客户端工具调用（由客户端执行，网关不代执行）。
+# `<doubao_tool_call>` 标签发起客户端工具调用（兼容旧的 tool_calls JSON；由客户端
+# 执行，网关不代执行）。
 _NO_BUILTIN_TOOL_GUARD_TOOLS = (
     '[API运行约束] 当前处于纯文本 API 对话环境，严禁调用豆包内置的本地/云端工具、'
     '技能文档（skill）、文件读写、终端命令或沙箱环境；请勿读取任何技能说明或创建'
-    '外部文件。客户端声明的工具只能通过下方约定的 tool_calls JSON 发起，由客户端'
-    '执行；不需要工具时直接把完整回答与代码输出在当前回复正文中。\n\n'
+    '外部文件。客户端声明的工具只能通过下方约定的 <doubao_tool_call> 标签（或兼容的 '
+    'tool_calls JSON）发起，由客户端执行；不需要工具时直接把完整回答与代码输出在'
+    '当前回复正文中。\n\n'
 )
 _NO_BUILTIN_TOOL_TAIL_TOOLS = (
     '\n\n[重要执行约束] 严禁调用豆包内置沙箱、本地设备连接、技能文档或文件读写/'
-    '交付工具，不要创建外部文件或后台等待。需要客户端工具时只输出约定的 tool_calls '
-    'JSON；否则直接把完整回答与代码输出在当前回复正文中。'
+    '交付工具，不要创建外部文件或后台等待。需要客户端工具时只输出约定的 '
+    '<doubao_tool_call> 标签（或兼容的 tool_calls JSON）；否则直接把完整回答与代码'
+    '输出在当前回复正文中。'
 )
 
-# 豆包没有原生 function calling：带 tools 时把工具清单写进提示词，约定模型只输出
-# 一段 JSON；收尾解析成 OpenAI tool_calls 返回客户端（与 Runable / Coze 同一思路）。
+# 豆包没有原生 function calling：带 tools 时把工具清单写进提示词，约定模型输出
+# `<doubao_tool_call>` 标签；网关流式拦截 / 收尾解析成 OpenAI tool_calls 返回
+# 客户端执行。旧的 `{"tool_calls":[...]}` JSON 形态继续兼容（参考实现同思路）。
+TOOL_CALL_OPEN = '<doubao_tool_call>'
+TOOL_CALL_CLOSE = '</doubao_tool_call>'
 TOOL_INSTRUCTION = """[工具调用协议]
 你可以使用客户端声明的以下工具（由客户端执行，不是豆包内置工具）：
 {tools}
 
 调用规则：
-1. 需要调用工具时，只输出一个 JSON 对象，不要输出 markdown 代码围栏或其它正文：
-   {"tool_calls":[{"id":"call_<随机>","type":"function","function":{"name":"<工具名>","arguments":"<JSON 字符串形式的参数>"}}]}
-2. arguments 必须是 JSON 编码后的字符串；一次可以调用多个工具，放进 tool_calls 数组。
+1. 需要调用工具时，只输出工具调用标签，不要输出 markdown 代码围栏或其它正文：
+   <doubao_tool_call>{"name":"<工具名>","arguments":{"参数名":"参数值"}}</doubao_tool_call>
+2. 一次可以输出多个 <doubao_tool_call> 标签并行调用；arguments 必须是合法 JSON
+   对象，字符串里的反斜杠（如 \\\\s、\\\\d、\\\\n）请按 JSON 规则双写转义；工具名必须
+   与上方清单完全一致。
 3. 历史里的「工具调用：…」与「工具返回…」是之前轮次的调用和结果，可据此继续推理。
-4. 不需要工具时直接正常回答纯文本，不要输出 tool_calls JSON。
+4. 不需要工具时直接正常回答纯文本，不要输出 <doubao_tool_call> 标签或 tool_calls
+   JSON。
 """
 
 TOOL_BRIEF_MAX_CHARS = 6000
@@ -417,7 +428,11 @@ _CODE_FENCE = re.compile(r'```(?:json)?\s*([\s\S]*?)```', re.I)
 
 
 def tool_names(tools: object) -> list[str]:
-    """从 OpenAI `tools` / 旧式 `functions` 取出声明的工具名（去重、保序）。"""
+    """从 OpenAI `tools` / 旧式 `functions` 取出声明的工具名（去重、保序）。
+
+    同时兼容 Responses 的平铺 `{name, description, parameters}` 与 Anthropic 的
+    `{name, description, input_schema}`：没有 `function` 包裹时直接读顶层字段。
+    """
     names: list[str] = []
     for tool in tools if isinstance(tools, (list, tuple)) else []:
         if not isinstance(tool, dict):
@@ -427,6 +442,52 @@ def tool_names(tools: object) -> list[str]:
         if name and name not in names:
             names.append(name)
     return names
+
+
+def parse_tool_choice(raw: object) -> str:
+    """规范化 OpenAI / Anthropic 的 tool_choice。
+
+    返回 `auto` / `none` / `required` / `tool:<name>`。
+    """
+    if raw is None:
+        return 'auto'
+    if isinstance(raw, str):
+        text = raw.strip()
+        key = text.lower()
+        if not key or key == 'auto':
+            return 'auto'
+        if key == 'none':
+            return 'none'
+        if key in ('required', 'any'):
+            return 'required'
+        if key.startswith('tool:'):
+            target = text[len('tool:'):].strip()
+            return ('tool:' + target) if target else 'auto'
+        return 'tool:' + text
+    if isinstance(raw, dict):
+        kind = str(raw.get('type') or '').strip().lower()
+        if kind == 'none':
+            return 'none'
+        if kind in ('required', 'any'):
+            return 'required'
+        if kind in ('auto', ''):
+            return 'auto'
+        if kind in ('tool', 'function'):
+            fn = raw.get('function') if isinstance(raw.get('function'), dict) else {}
+            name = str(raw.get('name') or fn.get('name') or '').strip()
+            return ('tool:' + name) if name else 'required'
+    return 'auto'
+
+
+def _tool_choice_note(choice: str) -> str:
+    if choice == 'required':
+        return ('\n5. 【强制要求】本轮必须至少调用一个上方清单中的工具，'
+                '不得只做纯文本回答。\n')
+    if choice.startswith('tool:'):
+        target = choice[len('tool:'):].strip()
+        return (f'\n5. 【强制要求】本轮必须调用工具 "{target}"，'
+                '不得调用其它工具或只做纯文本回答。\n')
+    return ''
 
 
 def tool_brief(tools: object) -> str:
@@ -459,89 +520,608 @@ def tool_brief(tools: object) -> str:
     return text
 
 
-def _normalize_call(raw: object) -> dict | None:
+def _norm_tool_key(name: str) -> str:
+    text = str(name or '').strip().lower()
+    for ch in ('_', '-'):
+        text = text.replace(ch, ' ')
+    return ' '.join(text.split())
+
+
+def _match_tool_name(name: str, allowed: tuple[str, ...]) -> str:
+    """按声明清单校验工具名；容忍大小写 / 下划线 / 连字符差异。"""
+    candidate = str(name or '').strip()
+    if not candidate:
+        return ''
+    if not allowed:
+        return candidate
+    if candidate in allowed:
+        return candidate
+    want = _norm_tool_key(candidate)
+    matched = [item for item in allowed if _norm_tool_key(item) == want]
+    return matched[0] if len(matched) == 1 else ''
+
+
+def _repair_tool_json(text: str) -> str:
+    """修复模型输出 JSON 的常见轻微语法错误。
+
+    - 字符串内非法转义（`\\s` / `\\d` / `\\.` / `\\'` / `\\$` 等）补成双反斜杠；
+    - 字符串内未转义的真实换行 / 回车 / 制表符 / 控制字符转义；
+    - 对象 / 数组末尾多余尾随逗号剔除。
+    """
+    out: list[str] = []
+    in_str = False
+    i = 0
+    size = len(text)
+    while i < size:
+        ch = text[i]
+        if not in_str:
+            if ch == '"':
+                in_str = True
+                out.append(ch)
+                i += 1
+                continue
+            if ch == ',':
+                j = i + 1
+                while j < size and text[j] in ' \t\r\n':
+                    j += 1
+                if j < size and text[j] in '}]':
+                    i += 1
+                    continue
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_str = False
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '\\':
+            if i + 1 >= size:
+                out.append('\\\\')
+                i += 1
+                continue
+            nxt = text[i + 1]
+            if nxt in '"\\/bfnrt':
+                out.append('\\' + nxt)
+                i += 2
+                continue
+            if nxt == 'u':
+                if i + 5 < size and all(
+                        c in '0123456789abcdefABCDEF'
+                        for c in text[i + 2:i + 6]):
+                    out.append(text[i:i + 6])
+                    i += 6
+                    continue
+                out.append('\\\\u')
+                i += 2
+                continue
+            # 非法单反斜杠补成双反斜杠，不吞掉下一个字符。
+            out.append('\\\\')
+            i += 1
+            continue
+        if ch == '\n':
+            out.append('\\n')
+        elif ch == '\r':
+            out.append('\\r')
+        elif ch == '\t':
+            out.append('\\t')
+        elif ord(ch) < 0x20:
+            out.append(f'\\u{ord(ch):04x}')
+        else:
+            out.append(ch)
+        i += 1
+    return ''.join(out)
+
+
+def _strip_code_fence(text: str) -> str:
+    base = str(text or '').strip()
+    if not base.startswith('```'):
+        return base
+    nl = base.find('\n')
+    if nl >= 0:
+        base = base[nl + 1:]
+    else:
+        base = base[3:]
+    base = base.strip()
+    if base.endswith('```'):
+        base = base[:-3].strip()
+    return base
+
+
+def _extract_json_envelope(text: str) -> str:
+    starts = [i for i in (text.find('{'), text.find('[')) if i >= 0]
+    if not starts:
+        return ''
+    start = min(starts)
+    ends = [i for i in (text.rfind('}'), text.rfind(']')) if i >= 0]
+    if not ends:
+        return ''
+    end = max(ends)
+    if end <= start:
+        return ''
+    return text[start:end + 1].strip()
+
+
+def _balance_trailing_closers(text: str) -> str:
+    """补全末尾缺失的 `}` / `]`（只处理模型截断常见的 1~3 层）。"""
+    stack: list[str] = []
+    in_str = False
+    escaped = False
+    for ch in text:
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == '\\':
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in '{[':
+            stack.append(ch)
+        elif ch == '}' and stack and stack[-1] == '{':
+            stack.pop()
+        elif ch == ']' and stack and stack[-1] == '[':
+            stack.pop()
+    if not in_str and 0 < len(stack) <= 3:
+        return text + ''.join('}' if item == '{' else ']'
+                             for item in reversed(stack))
+    return text
+
+
+def _decode_json_sequence(text: str) -> list[object]:
+    """解析连续拼接的多个 JSON 对象：`{...}\\n{...}`。"""
+    decoder = json.JSONDecoder()
+    source = str(text or '').lstrip()
+    if not source:
+        return []
+    out: list[object] = []
+    index = 0
+    while index < len(source):
+        while index < len(source) and source[index] in ' \t\r\n,;':
+            index += 1
+        if index >= len(source):
+            break
+        try:
+            obj, end = decoder.raw_decode(source, index)
+        except (TypeError, ValueError):
+            break
+        out.append(obj)
+        index = end
+    return out
+
+
+def _json_obj_candidates(text: str) -> list[object]:
+    """把一段可能的 JSON 文本按「原样 / 修复 / 截取 / 补括号」逐个尝试。"""
+    base = _strip_code_fence(text)
+    if not base:
+        return []
+    variants: list[str] = []
+    seen: set[str] = set()
+
+    def add(value: str) -> None:
+        value = str(value or '').strip()
+        if value and value not in seen:
+            seen.add(value)
+            variants.append(value)
+
+    add(base)
+    add(_repair_tool_json(base))
+    for value in list(variants):
+        env = _extract_json_envelope(value)
+        if env and env != value:
+            add(env)
+            add(_repair_tool_json(env))
+    for value in list(variants):
+        balanced = _balance_trailing_closers(value)
+        if balanced != value:
+            add(balanced)
+            add(_repair_tool_json(balanced))
+            env = _extract_json_envelope(balanced)
+            if env and env != balanced:
+                add(env)
+
+    out: list[object] = []
+    for value in variants:
+        try:
+            out.append(json.loads(value))
+            continue
+        except (TypeError, ValueError):
+            pass
+        sequence = _decode_json_sequence(value)
+        if sequence:
+            out.append(sequence if len(sequence) > 1 else sequence[0])
+    return out
+
+
+def _normalize_arguments(raw: object) -> str:
+    """把 arguments 统一成合法 JSON 字符串。"""
+    if raw is None:
+        return '{}'
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return '{}'
+        for candidate in (text, _repair_tool_json(text)):
+            try:
+                parsed = json.loads(candidate)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(parsed, str):
+                # 兼容 arguments 被模型写成转义字符串： "{\"city\":\"北京\"}"
+                inner = parsed.strip()
+                if not inner:
+                    return '{}'
+                for inner_cand in (inner, _repair_tool_json(inner)):
+                    try:
+                        inner_obj = json.loads(inner_cand)
+                    except (TypeError, ValueError):
+                        continue
+                    if isinstance(inner_obj, (dict, list)) or inner_obj is None:
+                        return json.dumps(
+                            inner_obj if inner_obj is not None else {},
+                            ensure_ascii=False, separators=(',', ':'))
+                return '{}'
+            if isinstance(parsed, (dict, list)):
+                return json.dumps(parsed, ensure_ascii=False,
+                                  separators=(',', ':'))
+        return '{}'
+    if isinstance(raw, (dict, list)):
+        try:
+            return json.dumps(raw, ensure_ascii=False,
+                              separators=(',', ':'))
+        except (TypeError, ValueError):
+            return '{}'
+    return '{}'
+
+
+def _normalize_call(raw: object, allowed: tuple[str, ...] = (),
+                    id_factory=None) -> dict | None:
     if not isinstance(raw, dict):
         return None
     fn = raw.get('function') if isinstance(raw.get('function'), dict) else raw
     name = str(fn.get('name') or raw.get('name') or '').strip()
     if not name:
         return None
-    arguments = fn.get('arguments', fn.get('parameters', raw.get('arguments')))
-    if arguments is None:
-        arguments = fn.get('input', {})
-    if not isinstance(arguments, str):
-        try:
-            arguments = json.dumps(arguments, ensure_ascii=False)
-        except (TypeError, ValueError):
-            arguments = '{}'
+    matched = _match_tool_name(name, allowed)
+    if not matched:
+        return None
+    args_raw = fn.get('arguments', None)
+    if args_raw is None:
+        args_raw = fn.get('parameters', None)
+    if args_raw is None:
+        args_raw = raw.get('arguments', None)
+    if args_raw is None:
+        args_raw = raw.get('input', None)
+    if args_raw is None:
+        args_raw = raw.get('parameters', None)
+    arguments = _normalize_arguments(args_raw)
     call_id = str(raw.get('id') or '').strip()
     if not call_id:
-        call_id = 'call_' + uuid.uuid4().hex[:12]
+        call_id = id_factory() if callable(id_factory) else (
+            'call_' + uuid.uuid4().hex[:12])
     return {'id': call_id, 'type': 'function',
-            'function': {'name': name, 'arguments': arguments}}
+            'function': {'name': matched, 'arguments': arguments}}
 
 
-def _calls_from_json(obj: object, allowed: set[str] | None = None) -> list[dict]:
-    raw_list: list = []
+def _calls_from_json(obj: object, allowed: tuple[str, ...] = (),
+                     id_factory=None) -> list[dict]:
+    """从任意 JSON 值里提取工具调用（支持嵌套 / 连续多个对象）。"""
     if isinstance(obj, list):
-        raw_list = obj
-    elif isinstance(obj, dict):
-        if isinstance(obj.get('tool_calls'), list):
-            raw_list = obj['tool_calls']
-        elif isinstance(obj.get('tool_call'), dict):
-            raw_list = [obj['tool_call']]
-        elif ('name' in obj and any(k in obj for k in (
-                'arguments', 'parameters', 'input'))):
-            raw_list = [obj]
-    calls = [call for call in (_normalize_call(item) for item in raw_list)
-             if call is not None]
-    if allowed:
-        calls = [call for call in calls
-                 if call['function']['name'] in allowed]
-    return calls
+        calls: list[dict] = []
+        for item in obj:
+            calls.extend(_calls_from_json(item, allowed, id_factory))
+        return calls
+    if not isinstance(obj, dict):
+        return []
+    if isinstance(obj.get('tool_calls'), list):
+        return _calls_from_json(obj['tool_calls'], allowed, id_factory)
+    if isinstance(obj.get('tool_call'), dict):
+        return _calls_from_json([obj['tool_call']], allowed, id_factory)
+    if 'name' in obj or isinstance(obj.get('function'), dict):
+        call = _normalize_call(obj, allowed, id_factory)
+        return [call] if call is not None else []
+    return []
+
+
+def _calls_from_text(raw: str, allowed: tuple[str, ...] = (),
+                     id_factory=None) -> list[dict]:
+    for obj in _json_obj_candidates(raw):
+        calls = _calls_from_json(obj, allowed, id_factory)
+        if calls:
+            return calls
+    return []
 
 
 def parse_tool_calls(text: str, tool_names_declared: object = ()) -> list[dict]:
     """把模型正文解析成 OpenAI `tool_calls`；不是调用时返回空列表。
 
-    优先认约定的 `{"tool_calls":[...]}` JSON（兼容 ```json 围栏与前后说明文字）；
-    模型不按约定、改写成 `[tool_call] name(args)` / DSML 等文本形态时，兜底交给
+    优先解析 `<doubao_tool_call>...</doubao_tool_call>` 标签（支持多个 / 未闭合
+    收尾）；其次兼容旧的 `{"tool_calls":[...]}` JSON（含代码围栏与前后说明文字）；
+    模型改写成 `[tool_call] name(args)` / DSML 等文本形态时，兜底交给
     `server.tools.text_tools.parse_calls`（与 Trae / AStudio 共用同一还原层）。
     """
     raw = str(text or '').strip()
     if not raw:
         return []
-    allowed = {str(name).strip() for name in tool_names_declared
-               if str(name).strip()} \
-        if isinstance(tool_names_declared, (list, tuple, set)) else set()
+    declared = [str(name).strip() for name in tool_names_declared
+                if str(name).strip()] \
+        if isinstance(tool_names_declared, (list, tuple, set)) else []
+    allowed = tuple(declared)
+    # 1) 主协议：XML 标签（含未闭合的最后一个标签，尽力修复解析）
+    tag_bodies: list[str] = []
+    cursor = 0
+    while True:
+        start = raw.find(TOOL_CALL_OPEN, cursor)
+        if start < 0:
+            break
+        body_start = start + len(TOOL_CALL_OPEN)
+        end = raw.find(TOOL_CALL_CLOSE, body_start)
+        if end < 0:
+            tag_bodies.append(raw[body_start:])
+            break
+        tag_bodies.append(raw[body_start:end])
+        cursor = end + len(TOOL_CALL_CLOSE)
+    tag_calls: list[dict] = []
+    for body in tag_bodies:
+        tag_calls.extend(_calls_from_text(body, allowed))
+    if tag_calls:
+        return tag_calls
+
+    # 2) 旧协议：JSON（含代码围栏 / 前后说明 / 嵌套在正文里）
     candidates: list[str] = []
     for match in _CODE_FENCE.finditer(raw):
         candidates.append(match.group(1).strip())
     candidates.append(raw)
-    for candidate in list(candidates):
-        for opener, closer in (('{', '}'), ('[', ']')):
-            start, end = candidate.find(opener), candidate.rfind(closer)
-            if 0 <= start < end:
-                candidates.append(candidate[start:end + 1])
+    seen_candidates: set[str] = set()
     for candidate in candidates:
-        if not candidate:
+        if not candidate or candidate in seen_candidates:
             continue
-        try:
-            obj = json.loads(candidate)
-        except (TypeError, ValueError):
-            continue
-        calls = _calls_from_json(obj, allowed)
+        seen_candidates.add(candidate)
+        calls = _calls_from_text(candidate, allowed)
         if calls:
             return calls
+
+    # 3) 文本形态兜底
     try:
         from ...tools import text_tools
         calls, _rest = text_tools.parse_calls(raw, tool_names_declared)
     except Exception:  # noqa: BLE001 —— 兜底解析失败就当纯文本
         calls = []
-    return [call for call in (
-        _normalize_call({'name': item.get('name'),
-                         'arguments': item.get('arguments')})
-        for item in calls if isinstance(item, dict)) if call is not None]
+    out: list[dict] = []
+    for item in calls if isinstance(calls, list) else []:
+        if not isinstance(item, dict):
+            continue
+        call = _normalize_call(item, allowed)
+        if call is not None:
+            out.append(call)
+    return out
+
+
+# 旧协议 `{"tool_calls":[...]}` 的流式嗅探前缀与缓冲上限：只在回复开头
+# （或围栏代码块）出现这些前缀时才缓冲，普通正文仍尽早透传。
+_LEGACY_JSON_MARKERS = (
+    '{"tool_calls"', '{"tool_call"', '{"name"', '{"function"', '[{"',
+)
+_LEGACY_JSON_LIMIT = 65536
+
+
+class ToolStreamFilter:
+    """流式拦截 `<doubao_tool_call>...</doubao_tool_call>` 与旧 JSON 工具调用。
+
+    普通正文零延迟透传，仅在疑似标签边界、标签内部或回复开头的旧 JSON 形态
+    缓冲；支持标签跨 chunk、单块多个调用、JSON 修复与工具名白名单校验
+    （对齐参考实现 ToolStreamFilter，并保留旧 `{"tool_calls":[...]}` 兜底）。
+    """
+
+    def __init__(self, tools: object = (), *, id_prefix: str = 'call_') -> None:
+        source = tools if isinstance(tools, (list, tuple, set)) else ()
+        self.allowed = tuple(
+            name for name in (str(item).strip() for item in source) if name)
+        self.id_prefix = id_prefix or 'call_'
+        self.pending = ''
+        self.in_tag = False
+        self.calls: list[dict] = []
+        self.seq = 0
+        self._at_start = True
+        self._legacy = False
+
+    def _next_id(self) -> str:
+        self.seq += 1
+        return f'{self.id_prefix}{uuid.uuid4().hex[:12]}_{self.seq}'
+
+    def _parse_payload(self, raw: str) -> list[dict]:
+        return _calls_from_text(raw, self.allowed, self._next_id)
+
+    def _partial_prefix_len(self, text: str) -> int:
+        maximum = min(len(text), len(TOOL_CALL_OPEN) - 1)
+        for size in range(maximum, 0, -1):
+            if text.endswith(TOOL_CALL_OPEN[:size]):
+                return size
+        return 0
+
+    @staticmethod
+    def _legacy_prefix_kind(text: str) -> str:
+        if not text:
+            return 'wait'
+        # 容忍 `{ "tool_calls"` / `{\n  "name"` 这类带空白的美化 JSON；
+        # 去掉空白后再比对前缀，普通正文仍会在前几个字符就判定为非调用。
+        compact = re.sub(r'\s+', '', text)
+        if not compact:
+            return 'wait'
+        for marker in _LEGACY_JSON_MARKERS:
+            if compact.startswith(marker):
+                return 'legacy'
+        if any(marker.startswith(compact) for marker in _LEGACY_JSON_MARKERS):
+            return 'wait'
+        return 'no'
+
+    def _legacy_candidate(self) -> str:
+        s = self.pending.lstrip()
+        if not s:
+            return 'wait'
+        if s.startswith('```'):
+            nl = s.find('\n')
+            if nl < 0:
+                return 'wait' if len(s) < 32 else 'no'
+            lang = s[3:nl].strip().lower()
+            if lang not in ('', 'json'):
+                return 'no'
+            body = s[nl + 1:].lstrip()
+            if not body:
+                return 'wait'
+            return self._legacy_prefix_kind(body)
+        if '```'.startswith(s):
+            return 'wait'
+        return self._legacy_prefix_kind(s)
+
+    def _resolve_legacy(self, *, flush: bool = False):
+        """尝试解析开头的旧 JSON；返回 (kind, consumed, '', calls) 或 None。"""
+        lead = len(self.pending) - len(self.pending.lstrip())
+        s = self.pending[lead:]
+        if not s:
+            return ('text', len(self.pending), '', []) if flush else None
+        fenced = s.startswith('```')
+        close = -1
+        if fenced:
+            nl = s.find('\n')
+            if nl < 0:
+                if not flush and len(self.pending) < _LEGACY_JSON_LIMIT:
+                    return None
+                return ('text', len(self.pending), '', [])
+            lang = s[3:nl].strip().lower()
+            if lang not in ('', 'json'):
+                return ('text', len(self.pending), '', [])
+            rest = s[nl + 1:]
+            close = rest.find('```')
+            if close >= 0:
+                raw = rest[:close]
+                consumed = lead + nl + 1 + close + 3
+            elif flush:
+                raw = rest
+                consumed = len(self.pending)
+            else:
+                return None
+        else:
+            raw = s
+            consumed = len(self.pending)
+
+        if flush:
+            calls = _calls_from_text(raw, self.allowed, self._next_id)
+            if calls:
+                return ('call', len(self.pending), '', calls)
+            return ('text', len(self.pending), '', [])
+
+        source = raw.lstrip()
+        try:
+            obj, end = json.JSONDecoder().raw_decode(source, 0)
+        except (TypeError, ValueError):
+            if fenced and close >= 0:
+                calls = _calls_from_text(raw, self.allowed, self._next_id)
+                if calls:
+                    return ('call', consumed, '', calls)
+                return ('text', consumed, '', [])
+            if len(self.pending) >= _LEGACY_JSON_LIMIT:
+                calls = _calls_from_text(raw, self.allowed, self._next_id)
+                if calls:
+                    return ('call', len(self.pending), '', calls)
+                return ('text', len(self.pending), '', [])
+            return None
+        if not fenced:
+            consumed = lead + (len(raw) - len(source)) + end
+        calls = _calls_from_json(obj, self.allowed, self._next_id)
+        if calls:
+            return ('call', consumed, '', calls)
+        return ('text', consumed, '', [])
+
+    def feed(self, chunk: str) -> str:
+        if not chunk:
+            return ''
+        self.pending += chunk
+        out: list[str] = []
+        while True:
+            if self.in_tag:
+                end = self.pending.find(TOOL_CALL_CLOSE)
+                if end < 0:
+                    break
+                raw_body = self.pending[:end]
+                self.pending = self.pending[end + len(TOOL_CALL_CLOSE):]
+                self.in_tag = False
+                parsed = self._parse_payload(raw_body)
+                if parsed:
+                    self.calls.extend(parsed)
+                else:
+                    # 解析失败原样退回，避免丢信息。
+                    out.append(TOOL_CALL_OPEN + raw_body + TOOL_CALL_CLOSE)
+                continue
+            if self._legacy:
+                result = self._resolve_legacy()
+                if result is None:
+                    break
+                kind, consumed, _, calls = result
+                if kind == 'call':
+                    self.calls.extend(calls)
+                    self.pending = self.pending[consumed:]
+                    self._legacy = False
+                    self._at_start = False
+                    continue
+                if consumed <= 0:
+                    consumed = len(self.pending)
+                out.append(self.pending[:consumed])
+                self.pending = self.pending[consumed:]
+                self._legacy = False
+                self._at_start = False
+                continue
+            if self._at_start:
+                kind = self._legacy_candidate()
+                if kind == 'wait':
+                    break
+                if kind == 'legacy':
+                    self._legacy = True
+                    continue
+                self._at_start = False
+            index = self.pending.find(TOOL_CALL_OPEN)
+            if index >= 0:
+                if index > 0:
+                    out.append(self.pending[:index])
+                self.pending = self.pending[index + len(TOOL_CALL_OPEN):]
+                self.in_tag = True
+                self._at_start = False
+                continue
+            keep = self._partial_prefix_len(self.pending)
+            emit_len = len(self.pending) - keep
+            if emit_len > 0:
+                piece = self.pending[:emit_len]
+                out.append(piece)
+                self.pending = self.pending[emit_len:]
+                if piece.strip():
+                    self._at_start = False
+            break
+        return ''.join(out)
+
+    def flush(self) -> str:
+        if self.in_tag:
+            parsed = self._parse_payload(self.pending)
+            if parsed:
+                self.calls.extend(parsed)
+                remaining = ''
+            else:
+                remaining = TOOL_CALL_OPEN + self.pending
+        elif self._legacy:
+            result = self._resolve_legacy(flush=True)
+            if result is not None and result[0] == 'call':
+                self.calls.extend(result[3])
+                remaining = ''
+            else:
+                remaining = self.pending
+        else:
+            remaining = self.pending
+        self.pending = ''
+        self.in_tag = False
+        self._legacy = False
+        self._at_start = False
+        return remaining
 
 
 def _apply_no_builtin_guard(text: str, *, first_turn: bool = True,
@@ -632,7 +1212,8 @@ def build_body(messages: object, model_key: str, entry: dict, *,
                account: dict, effort: object = None,
                max_history_chars: int | None = None,
                conversation_id: str = '',
-               tools: object = None) -> dict:
+               tools: object = None,
+               tool_choice: object = None) -> dict:
     """OpenAI 请求体 → 豆包 `/chat/completion` 请求体。
 
     与参考实现逐字段对齐（`internal/doubao/doubao.go:BuildBody`）。三个地方
@@ -645,14 +1226,17 @@ def build_body(messages: object, model_key: str, entry: dict, *,
     置 False。这是解决「客户端重发全文 + 上游已有历史导致上下文翻倍」的关键。
 
     `tools` 非空时豆包没有原生 function calling，把工具清单压成提示词协议写进
-    正文，收尾由 `StreamTranslator` 解析成 OpenAI `tool_calls`。
+    正文，由 `StreamTranslator` 流式拦截 / 收尾解析成 OpenAI `tool_calls`。
+    `tool_choice=none` 时不注入工具协议（模型按普通对话回答）。
     """
     tool_list = [tool for tool in tools if isinstance(tool, dict)] \
         if isinstance(tools, (list, tuple)) else []
+    choice = parse_tool_choice(tool_choice)
     instruction = ''
-    if tool_list and tool_names(tool_list):
+    if tool_list and tool_names(tool_list) and choice != 'none':
         instruction = TOOL_INSTRUCTION.replace('{tools}',
                                                tool_brief(tool_list))
+        instruction += _tool_choice_note(choice)
     reuse = bool(str(conversation_id or '').strip())
     if reuse:
         _, _, last_text = _last_user_text(messages)
@@ -894,6 +1478,36 @@ def _rate_limit_message(payload: dict, message: str) -> str:
     return '豆包限流：' + message
 
 
+def _max_chars_for_tokens(max_tokens: int) -> int:
+    """按估算口径（字符 ÷ CHARS_PER_TOKEN）换算输出预算字符数。"""
+    if max_tokens <= 0:
+        return 0
+    return max(1, int(math.floor(max_tokens * C.CHARS_PER_TOKEN)))
+
+
+def _tool_call_chars(call: dict) -> int:
+    fn = call.get('function') if isinstance(call, dict) else {}
+    fn = fn if isinstance(fn, dict) else {}
+    return len(str(fn.get('name') or '')) + len(str(fn.get('arguments') or ''))
+
+
+def _filter_tool_calls_by_budget(calls: list[dict], max_chars: int,
+                                 used_chars: int) -> tuple[list[dict], int, bool]:
+    """按剩余字符预算保留**完整**工具调用，超限即停止并标记截断。"""
+    if max_chars <= 0 or not calls:
+        total = used_chars + sum(_tool_call_chars(call) for call in calls)
+        return list(calls), total, False
+    kept: list[dict] = []
+    used = used_chars
+    for call in calls:
+        cost = _tool_call_chars(call)
+        if used + cost > max_chars:
+            return kept, used, True
+        used += cost
+        kept.append(call)
+    return kept, used, False
+
+
 class StreamTranslator:
     """豆包 SSE 事件 → OpenAI chunk / Chat Completion。
 
@@ -901,17 +1515,23 @@ class StreamTranslator:
       · 流式：`start()` 先发 role 帧，之后每个事件交给 `feed()`，流结束调
         `finish()`；
       · 非流式：照常 `feed()`，最后用 `completion()` 取聚合结果。
+
+    带 tools 时通过 `ToolStreamFilter` 流式拦截 `<doubao_tool_call>` / 旧
+    `{"tool_calls":[...]}` 协议，普通正文照常透传；`max_tokens` 按字符估算
+    截断输出并丢弃不完整的工具调用。
     """
 
     def __init__(self, model: str, usage: dict | None = None,
                  prompt_chars: int = 0, *,
                  tool_names: object = (),
-                 buffer_tools: bool = False) -> None:
+                 buffer_tools: bool = False,
+                 max_tokens: int = 0) -> None:
         self.model = model
         self.usage = usage if isinstance(usage, dict) else {}
         self.prompt_chars = max(0, int(prompt_chars or 0))
         self.id = f'chatcmpl-{uuid.uuid4().hex[:24]}'
         self.created = int(time.time())
+        self._raw_text: list[str] = []
         self._text: list[str] = []
         self._reasoning: list[str] = []
         self._brief = ''
@@ -922,15 +1542,26 @@ class StreamTranslator:
         # 上游会话 id（`SSE_ACK.ack_client_meta.conversation_id`），供适配器缓存复用。
         self.conversation_id = ''
         self.section_id = ''
-        # 客户端声明了 tools：正文先缓冲，收尾再判定是不是约定的工具 JSON。
+        # 客户端声明了 tools：流式过滤工具调用协议，普通正文照常透传。
         self.tool_names = [str(name).strip() for name in (tool_names or ())
                            if str(name).strip()]
         self.buffer_tools = bool(buffer_tools)
+        self.tools_enabled = bool(self.tool_names) or self.buffer_tools
+        self._tool_filter = ToolStreamFilter(self.tool_names) \
+            if self.tools_enabled else None
         self._tool_calls: list[dict] = []
         self._finalized = False
-        self._buffered_emitted = False
+        self._pending_final_text = ''
+        self.max_tokens = max(0, int(max_tokens or 0))
+        self._max_chars = _max_chars_for_tokens(self.max_tokens)
+        self._used_chars = 0
+        self._hit_max_tokens = False
 
     # ── 状态 ────────────────────────────────────────────
+    @property
+    def raw_text(self) -> str:
+        return ''.join(self._raw_text)
+
     @property
     def text(self) -> str:
         return ''.join(self._text)
@@ -948,26 +1579,81 @@ class StreamTranslator:
         return bool(self.text.strip() or self.reasoning or self._tool_calls)
 
     def finalize(self) -> None:
-        """收尾解析工具调用；可重复调用（流式与聚合路径共用）。"""
+        """收尾刷新过滤缓冲并确定 finish_reason；可重复调用。"""
         if self._finalized:
             return
         self._finalized = True
-        if self.buffer_tools:
-            calls = parse_tool_calls(self.text, self.tool_names)
-            if calls:
-                self._tool_calls = calls
-                self.finish_reason = 'tool_calls'
-            elif not self.finish_reason:
-                self.finish_reason = 'stop'
+        if self._tool_filter is not None:
+            remaining = self._tool_filter.flush()
+            raw_calls = list(self._tool_filter.calls)
+            if remaining:
+                part = self._consume_budget(remaining, self._text)
+                if part:
+                    self._pending_final_text += part
+            if self._hit_max_tokens:
+                self._tool_calls = []
+            else:
+                kept, used, cut = _filter_tool_calls_by_budget(
+                    raw_calls, self._max_chars, self._used_chars)
+                self._used_chars = used
+                self._tool_calls = kept
+                if cut:
+                    self._hit_max_tokens = True
+        if self._hit_max_tokens:
+            self.finish_reason = 'length'
+        elif self._tool_calls:
+            self.finish_reason = 'tool_calls'
         elif not self.finish_reason:
             self.finish_reason = 'stop'
+
+    def _consume_budget(self, text: str, sink: list[str]) -> str:
+        """按输出预算截取一段文本并追加到 sink，返回实际保留部分。"""
+        if not text:
+            return ''
+        if self._hit_max_tokens:
+            return ''
+        if self._max_chars <= 0:
+            self._used_chars += len(text)
+            sink.append(text)
+            return text
+        remaining = self._max_chars - self._used_chars
+        if remaining <= 0:
+            self._hit_max_tokens = True
+            return ''
+        if len(text) <= remaining:
+            self._used_chars += len(text)
+            sink.append(text)
+            return text
+        part = text[:remaining]
+        self._used_chars += len(part)
+        if part:
+            sink.append(part)
+        self._hit_max_tokens = True
+        return part
+
+    def _ingest_filtered(self, delta: str, chunks: list[dict]) -> None:
+        if not delta:
+            return
+        visible = self._tool_filter.feed(delta) \
+            if self._tool_filter is not None else delta
+        if not visible:
+            return
+        part = self._consume_budget(visible, self._text)
+        if part:
+            chunks.append(self._chunk({'content': part}))
+
+    def _ingest_raw(self, delta: str, chunks: list[dict]) -> None:
+        if not delta:
+            return
+        self._raw_text.append(delta)
+        self._ingest_filtered(delta, chunks)
 
     def _append_snapshot(self, value: str) -> str:
         """`STREAM_CHUNK` 的正文去重：同一段文本的增量与累计快照都要兼容。
 
         上游会在同一条流里混用两种形状：`CHUNK_DELTA` 给增量片段，
         `STREAM_CHUNK` 的 `text_block.text` **也可能**是增量（实测多数模型），
-        偶尔是「到目前为止的完整正文」。这里拿它和**已累计的正文**比对：
+        偶尔是「到目前为止的完整正文」。这里拿它和**已累计的原始正文**比对：
 
           · 以已累计正文开头 → 只取多出来的尾巴（累计快照）；
           · 与已累计正文相同、或与上一帧相同 → 丢弃（重复帧）；
@@ -982,7 +1668,7 @@ class StreamTranslator:
         if value == self._last_snapshot:
             return ''
         self._last_snapshot = value
-        current = self.text
+        current = self.raw_text
         if not current:
             delta = value
         elif value == current:
@@ -993,7 +1679,7 @@ class StreamTranslator:
             delta = value
         if not delta:
             return ''
-        self._text.append(delta)
+        self._raw_text.append(delta)
         return delta
 
     def _reasoning_delta(self, title: str) -> str:
@@ -1003,8 +1689,7 @@ class StreamTranslator:
             return ''
         delta = ('\n' if self._last_title else '') + title
         self._last_title = title
-        self._reasoning.append(delta)
-        return delta
+        return self._consume_budget(delta, self._reasoning)
 
     # ── chunk ───────────────────────────────────────────
     def _chunk(self, delta: dict, finish: str | None = None,
@@ -1036,7 +1721,12 @@ class StreamTranslator:
 
     def usage_dict(self) -> dict:
         prompt = _estimate_tokens(self.prompt_chars)
-        completion = _estimate_tokens(len(self.text))
+        payload_chars = (len(self.text) + len(self.reasoning)
+                         + sum(_tool_call_chars(call)
+                               for call in self._tool_calls))
+        completion = _estimate_tokens(payload_chars)
+        if self._hit_max_tokens and self.max_tokens > 0:
+            completion = min(completion, self.max_tokens)
         data = {
             'prompt_tokens': prompt,
             'completion_tokens': completion,
@@ -1072,10 +1762,9 @@ class StreamTranslator:
         if event == 'CHUNK_DELTA':
             text = payload.get('text')
             if isinstance(text, str) and text:
-                self._text.append(text)
-                if self.buffer_tools:
-                    return []
-                return [self._chunk({'content': text})]
+                chunks: list[dict] = []
+                self._ingest_raw(text, chunks)
+                return chunks
             return []
 
         if event == 'STREAM_CHUNK':
@@ -1097,8 +1786,8 @@ class StreamTranslator:
                         if isinstance(text_block, dict):
                             delta = self._append_snapshot(
                                 str(text_block.get('text') or ''))
-                            if delta and not self.buffer_tools:
-                                chunks.append(self._chunk({'content': delta}))
+                            if delta:
+                                self._ingest_filtered(delta, chunks)
                     elif kind == _BLOCK_THINKING:
                         thinking = content.get('thinking_block')
                         if isinstance(thinking, dict):
@@ -1133,17 +1822,16 @@ class StreamTranslator:
             attr = attr if isinstance(attr, dict) else {}
             self._brief = str(attr.get('brief') or '')
             self.finish_reason = 'stop'
-            # 只有没拿到正文时才用 brief 兜底：它是上游的**截断预览**
-            # （约 100 字），不是完整答案；正常路径上正文已经发过，再发一遍
-            # 会重复。因此有正文时绝不把它拼进来。
-            if not self._text and self._brief:
-                self._text.append(self._brief)
-                if self.buffer_tools:
-                    return []
-                return [self._chunk({'content': self._brief})]
+            # 只有上游一个字都没给时才用 brief 兜底：它是截断预览，不是完整
+            # 答案；工具调用轮虽然过滤后正文为空，但原始正文非空，绝不能用
+            # brief 泄漏出半截调用 JSON。
+            if not self._raw_text and not self._text and self._brief:
+                chunks = []
+                self._ingest_raw(self._brief, chunks)
+                return chunks
             # end_type=3 = 上游异常结束（限流 / 风控最常见）。此时既没有正文
             # 也没有 brief，继续当正常流结束会让客户端拿到一条空回复。
-            if not self._text and end_type == 3:
+            if not self._raw_text and not self._text and end_type == 3:
                 raise StreamError('豆包没有返回内容（上游异常结束）',
                                   code='empty_response')
             return []
@@ -1166,14 +1854,13 @@ class StreamTranslator:
         if not self._role_sent:
             out.extend(self.start())
         self.finalize()
-        if self.buffer_tools and not self._buffered_emitted:
-            self._buffered_emitted = True
-            if self._tool_calls:
-                out.append(self._chunk({'tool_calls': [
-                    {'index': index, **call}
-                    for index, call in enumerate(self._tool_calls)]}))
-            elif self.text:
-                out.append(self._chunk({'content': self.text}))
+        if self._pending_final_text:
+            out.append(self._chunk({'content': self._pending_final_text}))
+            self._pending_final_text = ''
+        if self._tool_calls:
+            out.append(self._chunk({'tool_calls': [
+                {'index': index, **call}
+                for index, call in enumerate(self._tool_calls)]}))
         out.append(self._chunk({}, self.finish_reason or 'stop'))
         out.append(self._chunk({}, usage=self.usage_dict()))
         return out
@@ -1181,6 +1868,22 @@ class StreamTranslator:
     def completion(self) -> dict:
         """非流式聚合结果（OpenAI Chat Completion）。"""
         self.finalize()
+        # 非流式没有「已发出的正文」包袱：模型把旧 JSON 写在说明文字或代码围栏里
+        # 时，仍允许用 parse_tool_calls 兜底提取（流式路径只嗅探回复开头，避免
+        # 普通正文被整段缓冲）。
+        if (self.tools_enabled and not self._tool_calls
+                and not self._hit_max_tokens and self.raw_text):
+            calls = parse_tool_calls(self.raw_text, self.tool_names)
+            if calls:
+                kept, used, cut = _filter_tool_calls_by_budget(
+                    calls, self._max_chars, self._used_chars)
+                self._used_chars = used
+                self._tool_calls = kept
+                if cut:
+                    self._hit_max_tokens = True
+                    self.finish_reason = 'length'
+                elif kept:
+                    self.finish_reason = 'tool_calls'
         message: dict[str, Any] = {
             'role': 'assistant',
             'content': '' if self._tool_calls else self.text,

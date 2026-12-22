@@ -112,7 +112,7 @@ def _prompt_chars(body: dict) -> int:
 
 
 def _request_tools(body: dict) -> list[dict]:
-    """客户端声明的 tools（兼容旧式 functions）。"""
+    """客户端声明的 tools（兼容旧式 functions / Responses / Anthropic 平铺形态）。"""
     if not isinstance(body, dict):
         return []
     raw = body.get('tools')
@@ -120,6 +120,17 @@ def _request_tools(body: dict) -> list[dict]:
         raw = body.get('functions')
     return [item for item in raw if isinstance(item, dict)] \
         if isinstance(raw, list) else []
+
+
+def _request_max_tokens(body: dict) -> int:
+    """取客户端声明的输出预算（OpenAI 新旧字段 / Responses 字段）。"""
+    if not isinstance(body, dict):
+        return 0
+    for key in ('max_tokens', 'max_completion_tokens', 'max_output_tokens'):
+        value = _num(body.get(key))
+        if value is not None and value > 0:
+            return int(value)
+    return 0
 
 
 class DoubaoAdapter(PlatformAdapter):
@@ -935,14 +946,18 @@ class DoubaoAdapter(PlatformAdapter):
         model_key = self.upstream_model(model)
         tools = _request_tools(body)
         names = chatproto.tool_names(tools)
-        has_tools = bool(names)
+        tool_choice = chatproto.parse_tool_choice(
+            body.get('tool_choice') if isinstance(body, dict) else None)
+        has_tools = bool(names) and tool_choice != 'none'
+        max_tokens = _request_max_tokens(body if isinstance(body, dict) else {})
 
         def build(conv_id: str, max_history: int | None = None) -> dict:
             try:
                 return chatproto.build_body(
                     messages, model_key, entry, account=account,
                     effort=effort, conversation_id=conv_id,
-                    max_history_chars=max_history, tools=tools)
+                    max_history_chars=max_history, tools=tools,
+                    tool_choice=tool_choice)
             except ValueError as exc:
                 raise PlatformError(str(exc), status=400,
                                     code='bad_request') from exc
@@ -978,7 +993,8 @@ class DoubaoAdapter(PlatformAdapter):
 
         translator = chatproto.StreamTranslator(
             wrapper_model, {}, prompt_chars=_prompt_chars(payload),
-            tool_names=names, buffer_tools=has_tools)
+            tool_names=names if has_tools else (), buffer_tools=has_tools,
+            max_tokens=max_tokens)
 
         closed = False
 
