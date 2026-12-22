@@ -365,6 +365,75 @@ class MinimaxAdapter(PlatformAdapter):
         self._drop_token(uid)
         return store.delete_account(account_id)
 
+    # ── 从本机客户端导入 ──────────────────────────────────
+    def import_from_desktop(self, *, realm: str | None = None) -> dict:
+        """一键导入本机 MiniMax Code 已登录的 OAuth 凭据（只读）。
+
+        `realm` 只为符合路由的统一签名（区域由凭据所在目录决定）。
+        """
+        from . import desktop  # noqa: PLC0415 —— desktop 只被这条路径使用
+
+        imported: list[dict] = []
+        failed: list[dict] = []
+        for entry in desktop.read_accounts():
+            try:
+                imported.append(self.import_account(entry))
+            except PlatformError as exc:
+                failed.append({'error': exc.message, 'code': exc.code})
+            except ValueError as exc:
+                failed.append({'error': str(exc), 'code': 'invalid_account'})
+        return {
+            'platform': self.name,
+            'sources': [str(item['path']) for item in desktop.storage_paths()],
+            'imported': imported,
+            'failed': failed,
+        }
+
+    def import_local_bundle(self, files: object) -> dict:
+        """登录器「从本机导入」：解用户电脑上传的 `auth.json`。
+
+        与 `import_from_desktop` 的区别只在**文件从哪来**：那条路径读的是
+        token-farm 所在机器，这里读的是用户电脑（经登录器上传）。凭据是明文
+        JSON，客户端只负责按路径读成 base64，解析与字段提取在
+        `desktop.read_bundle`。
+        """
+        from . import desktop  # noqa: PLC0415
+
+        imported: list[dict] = []
+        failed: list[dict] = []
+        for entry in desktop.read_bundle(files):
+            try:
+                imported.append(self.import_account(entry))
+            except PlatformError as exc:
+                failed.append({'error': exc.message, 'code': exc.code})
+            except ValueError as exc:
+                failed.append({'error': str(exc), 'code': 'invalid_account'})
+        return {'platform': self.name, 'imported': imported, 'failed': failed}
+
+    @staticmethod
+    def local_import_spec() -> list[dict]:
+        """manifest 里「从本机读哪些文件」的清单（客户端读、服务端解）。
+
+        MiniMax Code 1.3.x 的登录态在 OAuth 核心文件库：
+        `~/.minimax/auth/<env>/<region>/<clientId>/auth.json`（明文 JSON）。
+        三段目录名都随环境 / 区域 / 客户端 id 变化，所以用 `*` 通配符让客户端
+        把所有账号的文件都读上来，服务端按 `records` 逐个展开、按 token 去重。
+        应用商店 JSON（`%APPDATA%\\MiniMax\\minimax-agent-cn-config.json`）只用来
+        补昵称 / realUserID，不当作凭据来源。
+        `MINIMAX_AUTH_DIR` 是官方的凭据目录覆盖。
+        """
+        from . import desktop  # noqa: PLC0415
+
+        return [
+            {'name': desktop.AUTH_FILE,
+             'path': f'~/{desktop.AUTH_DIR_NAME}/{desktop.AUTH_SUBDIR}/'
+                     f'*/*/*/{desktop.AUTH_FILE}',
+             'env': 'MINIMAX_AUTH_DIR',
+             'subdir': '*/*/*'},
+            {'name': desktop.CONFIG_FILE,
+             'path': f'%APPDATA%/{desktop.APP_DIR_NAME}/{desktop.CONFIG_FILE}'},
+        ]
+
     async def refresh_account(self, account_id: str, *,
                               force: bool = False) -> dict:
         """刷新 token 并读取用户信息（顺带探活）。"""
