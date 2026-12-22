@@ -1647,6 +1647,76 @@ class DoubaoAdapterTest(unittest.TestCase):
         self.assertEqual(len(out['failed']), 1)
         self.assertEqual(out['failed'][0]['code'], 'invalid_account')
 
+    def test_local_import_spec_declares_dpapi_master_key(self) -> None:
+        """manifest 清单：Cookie 库 + `Local State`（不上传）+ dpapi 段。"""
+        spec = self.adapter.local_import_spec()
+        names = {item['name'] for item in spec['files']}
+        # `Cookies` 有多处候选（Default / Profile * × 新旧布局），`Local State`
+        # 只用来解 DPAPI 主密钥，`send: False` 不上传。
+        self.assertIn('Cookies', names)
+        self.assertIn('Local State', names)
+        state = next(i for i in spec['files'] if i['name'] == 'Local State')
+        self.assertFalse(state['send'])
+        # 客户端从 Local State 里解出 32 字节主密钥，以 master-key 发上来。
+        self.assertTrue(spec['dpapi'])
+        self.assertEqual(spec['dpapi'][0]['file'], 'Local State')
+        self.assertEqual(spec['dpapi'][0]['key_path'], 'os_crypt.encrypted_key')
+        self.assertEqual(spec['dpapi'][0]['out'], 'master-key')
+
+    def test_read_bundle_decrypts_with_uploaded_master_key(self) -> None:
+        """登录器上传 Cookie 库 + DPAPI 解出的主密钥，服务端解出登录态。"""
+        import base64
+        import hashlib
+        from server.platforms import chromium
+        from server.platforms.doubao import desktop
+
+        host = '.doubao.com'
+        plain = hashlib.sha256(host.encode()).digest() + b'sid-bundle'
+        rows = [(host, 'sessionid', b'v10' + b'\x00' * 28, '')]
+        files = [
+            {'name': 'Cookies', 'data': base64.b64encode(b'cookie-db').decode()},
+            {'name': 'master-key',
+             'data': base64.b64encode(b'k' * 32).decode()},
+        ]
+        with mock.patch.object(desktop, '_rows_from_bytes',
+                               return_value=rows), \
+                mock.patch.object(chromium, 'value_of',
+                                  return_value='sid-bundle'):
+            entries = desktop.read_bundle(files)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]['source'], 'desktop')
+        self.assertEqual(entries[0]['localAppId'], C.DEFAULT_LOCAL_APP_ID)
+        self.assertEqual(store.parse_cookie(entries[0]['cookie'])['sessionid'],
+                         'sid-bundle')
+
+    def test_read_bundle_rejects_missing_cookie_db_or_master_key(self) -> None:
+        """缺 Cookie 库或缺主密钥时给出可执行的中文提示，而不是静默空列表。"""
+        import base64
+        from server.platforms.doubao import desktop
+
+        with self.assertRaises(ValueError) as ctx:
+            desktop.read_bundle([{'name': 'master-key',
+                                  'data': base64.b64encode(b'k' * 32).decode()}])
+        self.assertIn('Cookie 库', str(ctx.exception))
+
+        with self.assertRaises(ValueError) as ctx:
+            desktop.read_bundle([{'name': 'Cookies',
+                                  'data': base64.b64encode(b'db').decode()}])
+        self.assertIn('解密密钥', str(ctx.exception))
+
+    def test_import_local_bundle_routes_through_read_bundle(self) -> None:
+        """适配器 `import_local_bundle` 把 `read_bundle` 结果交给 import_account。"""
+        from server.platforms.doubao import desktop
+
+        entry = {'cookie': _COOKIE, 'source': 'desktop',
+                 'localAppId': C.DEFAULT_LOCAL_APP_ID}
+        with mock.patch.object(desktop, 'read_bundle', return_value=[entry]):
+            out = self.adapter.import_local_bundle([{'name': 'Cookies'}])
+        self.assertEqual(out['platform'], 'doubao')
+        self.assertEqual(len(out['imported']), 1)
+        self.assertEqual(out['imported'][0]['source'], 'desktop')
+        self.assertEqual(out['failed'], [])
+
     # ── 选号 / 冷却 ───────────────────────────────────────
     def test_candidates_skip_disabled_checkin_only_and_cooling(self) -> None:
         self._seed(uid='db_1')
