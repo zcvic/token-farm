@@ -527,5 +527,50 @@ class QuWorkAdapter(GatewayAdapter):
             'failed': failed,
         }
 
+    def import_local_bundle(self, files: object) -> dict:
+        """登录器「从本机导入」：解用户电脑上传的 sqlite + yaml 凭据。
+
+        与 `import_from_desktop` 的区别只在**文件从哪来**：那条路径读的是
+        token-farm 所在机器，这里读的是用户电脑（经登录器上传）。两个来源都是
+        明文，客户端只负责按路径读成 base64，解析与字段提取在
+        `desktop.read_bundle`。
+        """
+        from . import desktop  # noqa: PLC0415
+
+        imported: list[dict] = []
+        failed: list[dict] = []
+        for account in desktop.read_bundle(files):
+            try:
+                imported.append(self.import_account(account))
+            except (PlatformError, ValueError) as exc:
+                failed.append({
+                    'uid': str(account.get('phone')
+                               or account.get('llmToken') or '')[:16],
+                    'error': getattr(exc, 'message', str(exc)),
+                })
+        return {'platform': self.name, 'imported': imported, 'failed': failed}
+
+    @staticmethod
+    def local_import_spec() -> list[dict]:
+        """manifest 里「从本机读哪些文件」的清单（客户端读、服务端解）。
+
+        QuWork 桌面端的会话在明文 sqlite（`auth_session.session_json`），
+        模型密钥还可能单独写在 DSH 运行时的 `.credentials.yaml`。两份都是明文，
+        客户端只负责按路径读成 base64；`QUWORK_USER_DATA_DIR` /
+        `QUWORK_DSH_HOME` 是官方的覆盖变量。
+        """
+        from . import desktop  # noqa: PLC0415
+
+        base = f'%APPDATA%/{desktop.APP_DIR_NAME}'
+        cred_rel = desktop.CREDENTIALS_REL.as_posix()
+        return [
+            {'name': desktop.DB_NAME, 'path': f'{base}/{desktop.DB_NAME}',
+             'env': 'QUWORK_USER_DATA_DIR'},
+            {'name': desktop.CREDENTIALS_REL.name,
+             'path': f'~/{desktop.DSH_DIR_NAME}/{cred_rel}',
+             'env': 'QUWORK_DSH_HOME',
+             'subdir': desktop.CREDENTIALS_REL.parent.as_posix()},
+        ]
+
 
 adapter = QuWorkAdapter()

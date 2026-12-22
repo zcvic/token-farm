@@ -79,18 +79,21 @@ def _clean(value: object) -> str:
     return text
 
 
+def _yaml_key_from(text: str) -> str:
+    match = _LLM_KEY_RE.search(text or '')
+    return _clean(match.group(1)) if match else ''
+
+
 def _read_yaml_key() -> str:
     try:
         text = credentials_path().read_text(encoding='utf-8', errors='replace')
     except OSError:
         return ''
-    match = _LLM_KEY_RE.search(text)
-    return _clean(match.group(1)) if match else ''
+    return _yaml_key_from(text)
 
 
-def _read_session() -> dict:
+def _read_session_from(path: Path) -> dict:
     """`auth_session` 的 `session_json` → 会话字典（读不到返回空）。"""
-    path = db_path()
     if not path.is_file():
         return {}
     uri = 'file:' + quote(str(path).replace('\\', '/'), safe='/:') + '?mode=ro'
@@ -121,6 +124,10 @@ def _read_session() -> dict:
     return {}
 
 
+def _read_session() -> dict:
+    return _read_session_from(db_path())
+
+
 def _expire_of(session: dict) -> float:
     for key in ('expiresAt', 'expires_at', 'expireAt', 'expire'):
         value = session.get(key)
@@ -144,9 +151,8 @@ def _phone_of(session: dict) -> str:
     return ''
 
 
-def read_accounts() -> list[dict]:
-    """产出 `import_account` 认识的对象列表（可能为空）。"""
-    session = _read_session()
+def _accounts_from(session: dict, yaml_key: str) -> list[dict]:
+    """把会话字典 + yaml 模型密钥组合成 `import_account` 认识的对象列表。"""
     llm_from_db = ''
     for key in ('llmToken', 'llm_token', 'llmApiKey', 'llm_api_key'):
         llm_from_db = _clean(session.get(key))
@@ -157,7 +163,6 @@ def read_accounts() -> list[dict]:
         platform_token = _clean(session.get(key))
         if platform_token:
             break
-    yaml_key = _read_yaml_key()
     expire_at = _expire_of(session)
     phone = _phone_of(session)
 
@@ -182,3 +187,46 @@ def read_accounts() -> list[dict]:
             'source': 'desktop',
         })
     return out
+
+
+def read_accounts() -> list[dict]:
+    """产出 `import_account` 认识的对象列表（可能为空）。"""
+    return _accounts_from(_read_session(), _read_yaml_key())
+
+
+def _session_from_bytes(raw: bytes) -> dict:
+    """把登录器上传的 sqlite 字节写成临时文件，复用公共的只读查询。"""
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix='quwork-db-') as tmp:
+        path = Path(tmp) / DB_NAME
+        try:
+            path.write_bytes(raw)
+        except OSError:
+            return {}
+        return _read_session_from(path)
+
+
+def read_bundle(files: object) -> list[dict]:
+    """登录器「从本机导入」：解客户端上传的 sqlite + yaml 凭据。
+
+    与 `read_accounts` 的区别只在**文件从哪来**：那条路径读的是 token-farm
+    所在机器，这里读的是用户电脑（经登录器上传）。两个来源都是明文
+    （sqlite 的 `session_json` / yaml 的 `QURIVS_LLM_API_KEY`），客户端只负责
+    按路径读成 base64，解析与字段提取都在服务端。
+    """
+    from .. import bundle as bundle_mod
+
+    blobs = bundle_mod.read(files)
+    db_blobs = blobs.get(DB_NAME) or []
+    yaml_blobs = blobs.get(CREDENTIALS_REL.name) or []
+    session: dict = {}
+    for raw in db_blobs:
+        session = _session_from_bytes(raw)
+        if session:
+            break
+    yaml_key = ''
+    for raw in yaml_blobs:
+        yaml_key = _yaml_key_from(raw.decode('utf-8', errors='replace'))
+        if yaml_key:
+            break
+    return _accounts_from(session, yaml_key)
