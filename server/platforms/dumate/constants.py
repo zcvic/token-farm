@@ -54,6 +54,9 @@ ACTIVITY_VERSION = 2
 TASKS_QUERY = '?device=web'
 # 抽奖 / 领取接口的来源标记（与网页客户端一致）。
 ACTIVITY_SOURCE = 'web'
+# 任务完成 / 抽奖写接口的来源标记。2026-12-17 社区实锤：这两个写接口要发
+# `source: "pc"` 才按桌面端口径记账（读接口 draw/status 与邀请码仍用 web）。
+ACTIVITY_SOURCE_PC = 'pc'
 
 # 邀请码（「邀请有礼」）：网页端 5090 bundle 的 `/api/dumate/invitation_code/*`。
 #   · GET  /get?activityId=        → {invitationCode, type, createdAt, inviteMessage}

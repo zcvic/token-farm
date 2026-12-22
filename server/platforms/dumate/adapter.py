@@ -34,7 +34,7 @@ from .. import settings as runtime_settings
 from ..base import ChatContext, PlatformAdapter, PlatformChat, PlatformError
 from ..limiter import AccountLimiter
 from ..pacing import RequestPacer
-from . import catalog, client, constants as C, reasoning, store
+from . import bodyfix, catalog, client, constants as C, reasoning, store
 
 logger = logging.getLogger('workbuddy.platforms.dumate')
 
@@ -1029,6 +1029,19 @@ class DumateAdapter(PlatformAdapter):
         return code == C.TASK_ALREADY_GRANTED_CODE or '已发放' in exc.message
 
     @staticmethod
+    def _task_not_in_window(exc: PlatformError) -> bool:
+        """业务码 1000 + `GrowthPlanTask/NotInCurrentWindow`：任务不在时间窗。
+
+        按跳过处理：不重试、不计失败（上游不会因为重试放进时间窗）。
+        参考实现按消息里的 `NotInCurrentWindow`（大小写不敏感）判定。
+        """
+        payload = exc.payload if isinstance(exc.payload, dict) else {}
+        texts = [str(exc.message or ''), str(payload.get('message') or ''),
+                 str(payload.get('msg') or '')]
+        return any('notincurrentwindow' in text.lower()
+                   for text in texts if text)
+
+    @staticmethod
     def _task_retryable(exc: PlatformError) -> bool:
         """只有限流 / 上游 5xx 值得重试；401、业务拒绝重试也不会变。"""
         # 业务失败也被协议层包成 502（code=web_biz_failed），它带上游业务码，
@@ -1115,6 +1128,13 @@ class DumateAdapter(PlatformAdapter):
             except PlatformError as exc:
                 if self._task_already_granted(exc):
                     results.append({**base, 'ok': True, 'already': True})
+                elif self._task_not_in_window(exc):
+                    results.append({
+                        **base, 'ok': False, 'skipped': True,
+                        'not_in_window': True,
+                        'error': exc.message or '任务不在当前时间窗',
+                        'code': exc.code,
+                    })
                 else:
                     results.append({**base, 'ok': False,
                                     'error': exc.message, 'code': exc.code})
@@ -1133,14 +1153,22 @@ class DumateAdapter(PlatformAdapter):
         new_count = sum(1 for item in results
                         if item.get('ok') and not item.get('already'))
         skipped_count = sum(1 for item in results if item.get('skipped'))
+        window_skipped = sum(1 for item in results
+                             if item.get('not_in_window'))
+        manual_skipped = skipped_count - window_skipped
         fail_count = sum(1 for item in results
                          if not item.get('ok') and not item.get('skipped'))
         if not targets:
             message = '没有可自动完成的任务'
         elif fail_count:
             message = f'本次完成 {new_count} 项，{fail_count} 项失败'
-        elif skipped_count:
-            message = f'本次完成 {new_count} 项，{skipped_count} 项需手动完成'
+        elif manual_skipped and window_skipped:
+            message = (f'本次完成 {new_count} 项，{manual_skipped} 项需手动完成，'
+                       f'{window_skipped} 项不在时间窗')
+        elif manual_skipped:
+            message = f'本次完成 {new_count} 项，{manual_skipped} 项需手动完成'
+        elif window_skipped:
+            message = f'本次完成 {new_count} 项，{window_skipped} 项不在时间窗'
         else:
             message = f'本次完成 {new_count} 项'
         return {
@@ -2040,6 +2068,10 @@ class DumateAdapter(PlatformAdapter):
         session_id = _session_id_for(body, session_key)
 
         payload = self.chat_body(model, body)
+        # 搭子网关比 OpenAI 严格：tools schema / tool_calls.arguments / 消息
+        # name 超长都会整轮 400（kimi-k31、deepseek-v41-flash、qwen4-max 实测）。
+        # 只做等价合法化，不改模型语义；调用方共享的嵌套对象不会被原地改。
+        bodyfix.apply(payload)
         title = _session_title(payload)
         # 上游只认 `max_tokens` 一个键：
         #   · 两个都发 → 直接 400（`setting 'max_tokens' and

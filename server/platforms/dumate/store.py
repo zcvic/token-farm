@@ -56,26 +56,96 @@ def account_path(account_id: object) -> Path:
 
 
 # ── cookie ─────────────────────────────────────────────────
-def parse_cookie(raw: object) -> dict[str, str]:
-    """把 `a=1; b=2` 解析成字典；同名键先出现者胜出。"""
-    out: dict[str, str] = {}
-    for part in str(raw or '').split(';'):
-        part = part.strip()
-        if not part or '=' not in part:
+# 引号感知的 `;` 切分（对齐参考实现 `src/cookie.js`）：只有「值的首字符」处
+# 才算开引号，引号内的 `;` / `=` 不当分隔符。`O'Brien` 这类值中间的撇号、
+# `say "hi"` 这种值中间引号都不触发引用，避免把普通值误吞。
+def _unquote_value(raw: object) -> str:
+    """只剥成对且长度 >= 2 的外层引号；孤立 / 不配对引号原样保留。"""
+    text = str(raw if raw is not None else '')
+    if len(text) >= 2 and text[0] in ('"', "'") and text[-1] == text[0]:
+        return text[1:-1]
+    return text
+
+
+def _split_cookie_header(header: object) -> list[str]:
+    text = str(header if header is not None else '')
+    parts: list[str] = []
+    cur = ''
+    quote = ''
+    seen_eq = False
+    at_value_start = False
+    for ch in text:
+        if quote:
+            cur += ch
+            if ch == quote:
+                quote = ''
             continue
-        key, _, value = part.partition('=')
-        key = key.strip()
-        if key and key not in out:
-            out[key] = value.strip()
+        if not seen_eq:
+            if ch == '=':
+                seen_eq = True
+                at_value_start = True
+                cur += ch
+                continue
+            if ch == ';':
+                parts.append(cur)
+                cur = ''
+                continue
+            cur += ch
+            continue
+        if at_value_start:
+            if ch in (' ', '\t'):
+                cur += ch
+                continue
+            at_value_start = False
+            if ch in ('"', "'"):
+                quote = ch
+                cur += ch
+                continue
+        if ch == ';':
+            parts.append(cur)
+            cur = ''
+            seen_eq = False
+            at_value_start = False
+            continue
+        cur += ch
+    parts.append(cur)
+    return parts
+
+
+def parse_cookie(raw: object) -> dict[str, str]:
+    """把 `a=1; b=2` 解析成字典（引号感知，value 去外层引号，同名首份胜出）。"""
+    out: dict[str, str] = {}
+    for part in _split_cookie_header(raw):
+        eq = part.find('=')
+        if eq <= 0:
+            continue
+        key = part[:eq].strip()
+        if not key or key in out:
+            continue
+        out[key] = _unquote_value(part[eq + 1:].strip())
     return out
 
 
 def normalize_cookie(raw: object) -> str:
-    """清洗用户粘贴的整段 Cookie（前缀、换行、重复分号、多余空白）。"""
+    """清洗用户粘贴的整段 Cookie（前缀、换行、重复分号、多余空白）。
+
+    引号感知切分：`bce-user-info="x;y"` 里的分号不会被撕开；片段原样保留
+    （含外层引号）再按标准 `; ` 拼回，不重排/不重加引号，避免改变既有
+    `BDUSS` 等值的原样传输口径。
+    """
     text = str(raw or '').strip()
     text = re.sub(r'^cookie:\s*', '', text, flags=re.I)
-    # 换行与连续分号都当分隔符；逐段 trim 后再用标准 `; ` 拼回去。
-    parts = [part.strip() for part in re.split(r'[;\r\n]+', text) if part.strip()]
+    # 换行当分隔符（与旧行为一致）；引号内的换行保留在片段里（极少见）。
+    text = re.sub(r'[\r\n]+', '; ', text)
+    parts = []
+    for part in _split_cookie_header(text):
+        trimmed = part.strip()
+        if not trimmed:
+            continue
+        eq = trimmed.find('=')
+        if eq <= 0 or not trimmed[:eq].strip():
+            continue
+        parts.append(trimmed)
     return '; '.join(parts)
 
 

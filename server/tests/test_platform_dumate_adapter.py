@@ -20,7 +20,8 @@ import httpx
 from server import config, db
 from server.platforms.base import PlatformChat, PlatformError
 from server.platforms import settings as runtime_settings
-from server.platforms.dumate import catalog, client, constants as C, desktop, login, store
+from server.platforms.dumate import (bodyfix, catalog, client, constants as C,
+                                     desktop, login, store)
 from server.platforms.dumate.adapter import DumateAdapter, _scan_sse
 
 _COOKIE = 'BDUSS=abc123efg; BAIDUID=deadbeef; STOKEN=xyz'
@@ -45,6 +46,26 @@ class DumateStoreTest(unittest.TestCase):
     def test_normalize_cookie_strips_prefix_and_newlines(self) -> None:
         raw = 'Cookie: BDUSS=a;\r\n BAIDUID=b\n;; STOKEN=c;'
         self.assertEqual(store.normalize_cookie(raw), 'BDUSS=a; BAIDUID=b; STOKEN=c')
+
+    def test_cookie_quote_aware_parse_and_normalize(self) -> None:
+        raw = ('BDUSS=abc; bce-user-info="x;y=z"; empty=; '
+               "nick=O'Brien; raw=say \"hi\"")
+        self.assertEqual(store.parse_cookie(raw), {
+            'BDUSS': 'abc', 'bce-user-info': 'x;y=z', 'empty': '',
+            'nick': "O'Brien", 'raw': 'say "hi"',
+        })
+        # 值中间的引号不算开引号：非值首引号不吞后面的分号。
+        self.assertEqual(store.parse_cookie('a=say "hi;there"; b=2'),
+                         {'a': 'say "hi', 'b': '2'})
+        # 同名首份胜出。
+        self.assertEqual(store.parse_cookie('BDUSS=first; BDUSS=second')['BDUSS'],
+                         'first')
+        # 归一化保留引号内分号，幂等，且不重排既有值的引号（BDUSS 原样）。
+        normalized = store.normalize_cookie(
+            'Cookie: BDUSS=abc==;\n bce-user-info="x;y" ; ; c=2; ')
+        self.assertEqual(normalized,
+                         'BDUSS=abc==; bce-user-info="x;y"; c=2')
+        self.assertEqual(store.normalize_cookie(normalized), normalized)
 
     def test_public_account_hides_cookie(self) -> None:
         saved = store.save_account({
@@ -1578,7 +1599,7 @@ class DumateAdapterTest(unittest.TestCase):
         body = captured['body']
         self.assertEqual(body['task_id'], 10204)
         self.assertIsInstance(body['task_id'], int)
-        self.assertEqual(body['source'], 'web')
+        self.assertEqual(body['source'], 'pc')
         self.assertEqual(out['result'], {'reward_count': 1})
 
     def test_client_complete_task_keeps_non_numeric_task_id(self) -> None:
@@ -1903,6 +1924,87 @@ class DumateAdapterTest(unittest.TestCase):
         self.assertTrue(by_id['t2']['already'])
         self.assertNotIn('t3', by_id, '需要客户端的任务不发起完成请求')
 
+    def test_complete_task_not_in_window_is_skipped_not_failed(self) -> None:
+        """业务码 1000 + NotInCurrentWindow：跳过、不重试、不计失败。"""
+        self._seed()
+
+        async def fake_tasks(cookie, **kwargs):
+            return {'tasks': [
+                {'task_id': 't1', 'task_type': 'QUERY_INPUT', 'title': '提问',
+                 'auto': True, 'done': False, 'repeat_count': 1,
+                 'completed_count': 0},
+            ], 'groups': []}
+
+        attempts: list[int] = []
+
+        async def fake_complete(cookie, task_id, **kwargs):
+            attempts.append(1)
+            raise PlatformError('GrowthPlanTask/NotInCurrentWindow', status=502,
+                                code='web_biz_failed',
+                                payload={'code': 1000,
+                                         'message': 'GrowthPlanTask/NotInCurrentWindow'})
+
+        async def fake_query(account, task, **kwargs):
+            return None
+
+        with mock.patch.object(client, 'tasks', new=fake_tasks), \
+                mock.patch.object(client, 'complete_task', new=fake_complete), \
+                mock.patch.object(self.adapter, '_send_task_query', new=fake_query):
+            out = asyncio.run(self.adapter.run_task('dm_1', 'complete_task'))
+
+        self.assertEqual(len(attempts), 1, '业务拒绝不重试')
+        self.assertEqual(out['fail_count'], 0)
+        self.assertEqual(out['skipped_count'], 1)
+        self.assertEqual(out['done_count'], 0)
+        item = out['results'][0]
+        self.assertTrue(item['skipped'])
+        self.assertTrue(item['not_in_window'])
+        self.assertFalse(item['ok'])
+        self.assertIn('时间窗', out['message'])
+        self.assertNotIn('需手动', out['message'])
+
+    def test_chat_applies_strict_body_fix_before_sending(self) -> None:
+        """tools schema / tool_calls.arguments / 消息 name 的严格修形在出网前生效。"""
+        self._seed()
+        captured: dict = {}
+
+        async def fake_token(cookie, **kwargs):
+            return {'token': 't', 'expired_at': '2099-01-01T00:00:00Z'}
+
+        async def fake_chat(token, body, **kwargs):
+            captured.update(body)
+            return {'choices': []}
+
+        long_name = 'x' * 200
+        with mock.patch.object(client, 'fetch_token', new=fake_token), \
+                mock.patch.object(client, 'chat', new=fake_chat):
+            asyncio.run(self.adapter.chat('kimi-k31', {
+                'messages': [
+                    {'role': 'user', 'name': long_name, 'content': 'hi'},
+                    {'role': 'assistant', 'content': '',
+                     'tool_calls': [{'id': 'c1', 'type': 'function',
+                                     'function': {'name': 'f',
+                                                  'arguments': {'a': 1}}}]},
+                ],
+                'tools': [{'type': 'function', 'function': {
+                    'name': 'f', 'description': 'd',
+                    'parameters': {'properties': {'q': {'type': 'string'}}},
+                }}],
+                'tool_choice': 'required',
+                'parallel_tool_calls': True,
+            }))
+
+        self.assertEqual(captured['tools'][0]['function']['parameters']['type'],
+                         'object')
+        self.assertNotIn('parallel_tool_calls', captured)
+        self.assertEqual(captured['tool_choice'], 'required')
+        self.assertTrue(captured['messages'][0]['name'].startswith('x'))
+        self.assertEqual(len(captured['messages'][0]['name']), 128)
+        self.assertEqual(
+            captured['messages'][1]['tool_calls'][0]['function']['arguments'],
+            '{"a":1}')
+        self.assertIsNone(captured['messages'][1]['content'])
+
     def test_sync_action_is_read_only(self) -> None:
         """「刷新」不能顺手签到：sync 只读面板，不产生写请求。"""
         self._seed()
@@ -2207,8 +2309,9 @@ class DumateAdapterTest(unittest.TestCase):
         seen: dict = {}
 
         async def fake_web(method, path, cookie, *, proxy=None, timeout=20,
-                           body=None):
-            seen.update({'method': method, 'path': path, 'body': body})
+                           body=None, headers=None):
+            seen.update({'method': method, 'path': path, 'body': body,
+                         'headers': headers})
             return {'code': 0, 'result': {
                 'draw_record_id': 'dr-1', 'remaining_draws': 2,
                 'prize_name': '会员 3 天', 'prize_type': 'VIRTUAL'}}
@@ -2220,7 +2323,9 @@ class DumateAdapterTest(unittest.TestCase):
         self.assertEqual(seen['path'], C.DRAW_PATH)
         self.assertEqual(seen['body']['x-bce-request-id'], 'uuid-1')
         self.assertEqual(seen['body']['request_id'], 'uuid-1')
-        self.assertEqual(seen['body']['source'], 'web')
+        self.assertEqual(seen['body']['source'], 'pc')
+        self.assertEqual(seen['headers'], {'X-Bce-Request-Id': 'uuid-1'},
+                         '请求头也要带同一个幂等键（2026-12-17 实锤形状）')
         self.assertEqual(out['prize_name'], '会员 3 天')
         self.assertEqual(out['prize_type'], 'VIRTUAL')
 
@@ -2502,6 +2607,205 @@ class _QrHttp:
         if self._fail:
             raise httpx.ConnectError('no route')
         return _QrImageResponse(self._image)
+
+
+class DumateBodyFixTest(unittest.TestCase):
+    """严格请求体修形（对齐参考实现 dumate-body-fix.js 的规则与边界）。"""
+
+    @staticmethod
+    def _tool(name, parameters):
+        return {'type': 'function', 'function': {
+            'name': name, 'description': 'd', 'parameters': parameters}}
+
+    def test_parameters_gets_object_type_and_bool_schema_degrades(self) -> None:
+        body = {
+            'tools': [
+                self._tool('a', {'properties': {'q': {'type': 'string'}}}),
+                self._tool('b', True),
+                self._tool('c', None),
+            ],
+            'messages': [{'role': 'user', 'content': 'hi'}],
+        }
+        bodyfix.apply(body)
+        for tool in body['tools']:
+            self.assertEqual(tool['function']['parameters']['type'], 'object')
+            self.assertIsInstance(tool['function']['parameters']['properties'],
+                                  dict)
+        self.assertEqual(
+            body['tools'][0]['function']['parameters']['properties'],
+            {'q': {'type': 'string'}})
+        self.assertEqual(body['tools'][1]['function']['parameters'],
+                         {'type': 'object', 'properties': {}})
+
+    def test_nested_type_array_collapses_and_keeps_null_semantics(self) -> None:
+        body = {'tools': [self._tool('a', {
+            'type': 'object',
+            'properties': {
+                'x': {'type': ['string', 'null']},
+                'y': {'type': ['null']},
+                'z': {'anyOf': [{'type': 'string'}, {'type': 'null'}]},
+            },
+        })]}
+        bodyfix.apply(body)
+        props = body['tools'][0]['function']['parameters']['properties']
+        self.assertEqual(props['x']['type'], 'string')
+        self.assertEqual(props['y']['type'], 'null')
+        self.assertNotIn('type', props['z'], '组合键不硬塞 type')
+        self.assertEqual(len(props['z']['anyOf']), 2)
+
+    def test_required_and_local_refs_inlined_before_defs_removed(self) -> None:
+        body = {'tools': [self._tool('a', {
+            'type': 'object',
+            '$schema': 'http://json-schema.org/draft-07/schema#',
+            'additionalProperties': False,
+            '$defs': {
+                'Box': {'type': 'object',
+                        'properties': {'count': {'type': 'number'}}},
+            },
+            'properties': {
+                'primary': {'$ref': '#/$defs/Box'},
+                'sub': {'$ref': '#/$defs/Box/properties/count'},
+                'keep': {'type': 'string'},
+            },
+            'required': ['keep', 'ghost', 123],
+        })]}
+        bodyfix.apply(body)
+        params = body['tools'][0]['function']['parameters']
+        self.assertNotIn('$defs', params)
+        self.assertNotIn('$schema', params)
+        self.assertEqual(params['properties']['primary']['properties'],
+                         {'count': {'type': 'number'}})
+        self.assertEqual(params['properties']['sub']['type'], 'number')
+        self.assertEqual(params['required'], ['keep'])
+
+    def test_empty_tools_and_dangling_tool_choice_are_removed(self) -> None:
+        first = {'tools': [], 'tool_choice': 'required', 'messages': []}
+        bodyfix.apply(first)
+        self.assertNotIn('tools', first)
+        self.assertNotIn('tool_choice', first)
+
+        none = {'tools': [], 'tool_choice': 'none', 'messages': []}
+        bodyfix.apply(none)
+        self.assertEqual(none['tool_choice'], 'none')
+
+        auto = {'tools': [], 'tool_choice': 'auto', 'messages': []}
+        bodyfix.apply(auto)
+        self.assertEqual(auto['tool_choice'], 'auto')
+
+        dangling = {'tool_choice': {'type': 'function',
+                                    'function': {'name': 'missing'}},
+                    'messages': []}
+        bodyfix.apply(dangling)
+        self.assertNotIn('tool_choice', dangling)
+
+        with_tools = {
+            'tools': [self._tool('ok', {'type': 'object', 'properties': {}})],
+            'tool_choice': {'type': 'function',
+                            'function': {'name': 'missing'}},
+            'messages': [],
+        }
+        bodyfix.apply(with_tools)
+        self.assertNotIn('tool_choice', with_tools)
+
+    def test_flat_tool_shape_normalized_and_unnamed_dropped(self) -> None:
+        body = {'tools': [
+            {'type': 'function', 'name': 'flat', 'description': 'x',
+             'parameters': {'type': 'object',
+                            'properties': {'a': {'type': 'string'}}}},
+            {'type': 'function', 'function': {'description': 'no-name'}},
+        ], 'messages': []}
+        bodyfix.apply(body)
+        self.assertEqual(len(body['tools']), 1)
+        self.assertEqual(body['tools'][0]['function']['name'], 'flat')
+        self.assertEqual(
+            body['tools'][0]['function']['parameters']['properties'],
+            {'a': {'type': 'string'}})
+
+    def test_tool_call_arguments_become_strings_and_content_null(self) -> None:
+        body = {'messages': [
+            {'role': 'assistant', 'content': '',
+             'tool_calls': [{'id': 'c1', 'type': 'function',
+                             'function': {'name': 'f',
+                                          'arguments': {'a': 1}}}]},
+            {'role': 'assistant', 'content': '',
+             'tool_calls': [{'id': 'c2', 'type': 'function',
+                             'function': {'name': 'f', 'arguments': ''}}]},
+            {'role': 'assistant', 'content': '你好',
+             'tool_calls': [{'id': 'c3', 'type': 'function',
+                             'function': {'name': 'f',
+                                          'arguments': '{"x":1}'}}]},
+        ]}
+        bodyfix.apply(body)
+        self.assertEqual(
+            body['messages'][0]['tool_calls'][0]['function']['arguments'],
+            '{"a":1}')
+        self.assertIsNone(body['messages'][0]['content'])
+        self.assertEqual(
+            body['messages'][1]['tool_calls'][0]['function']['arguments'], '{}')
+        self.assertEqual(body['messages'][2]['content'], '你好',
+                         '有正文的 assistant 轮不动')
+
+    def test_message_name_clamped_with_stable_hash_tool_name_untouched(self) -> None:
+        long1 = 'x' * 200
+        long2 = 'x' * 199 + 'y'
+        body = {
+            'tools': [self._tool('x' * 180,
+                                 {'type': 'object', 'properties': {}})],
+            'messages': [
+                {'role': 'user', 'name': long1, 'content': 'hi'},
+                {'role': 'assistant', 'content': None,
+                 'tool_calls': [{'id': 'c', 'type': 'function',
+                                 'function': {'name': long1,
+                                              'arguments': '{}'}}]},
+                {'role': 'user', 'name': long2, 'content': 'yo'},
+            ],
+        }
+        bodyfix.apply(body)
+        self.assertEqual(body['tools'][0]['function']['name'], 'x' * 180,
+                         '工具声明名不截断（改名会让客户端不认）')
+        first = body['messages'][0]['name']
+        self.assertEqual(len(first), 128)
+        self.assertRegex(first, r'^x+_[0-9a-f]{8}$')
+        self.assertEqual(
+            body['messages'][1]['tool_calls'][0]['function']['name'], first)
+        self.assertNotEqual(body['messages'][2]['name'], first,
+                            '尾字符不同 → 哈希后缀不同')
+        self.assertIsNone(bodyfix.clamp_name(first), '幂等')
+
+    def test_valid_body_unchanged_and_malformed_inputs_do_not_raise(self) -> None:
+        valid = {
+            'model': 'model-text',
+            'messages': [{'role': 'user', 'content': 'hi'}],
+            'tools': [self._tool('read_file', {
+                'type': 'object',
+                'properties': {'path': {'type': 'string'}},
+                'required': ['path'],
+            })],
+        }
+        snapshot = json.dumps(valid, ensure_ascii=False, sort_keys=True)
+        result = bodyfix.apply(valid)
+        self.assertFalse(result['changed'])
+        self.assertEqual(json.dumps(valid, ensure_ascii=False, sort_keys=True),
+                         snapshot)
+        for bad in (None, 'x', []):
+            self.assertEqual(bodyfix.apply(bad),
+                             {'changed': False, 'dropped': []})
+
+    def test_apply_does_not_mutate_shared_nested_objects(self) -> None:
+        original_msg = {'role': 'user', 'name': 'y' * 200, 'content': 'hi'}
+        original_params = {'properties': {'q': {'type': ['string', 'null']}}}
+        original_tool = {'type': 'function', 'function': {
+            'name': 'f', 'description': 'd', 'parameters': original_params}}
+        body = {'messages': [original_msg], 'tools': [original_tool]}
+        result = bodyfix.apply(body)
+        self.assertTrue(result['changed'])
+        self.assertEqual(original_msg['name'], 'y' * 200)
+        self.assertEqual(original_params['properties']['q']['type'],
+                         ['string', 'null'])
+        self.assertEqual(len(body['messages'][0]['name']), 128)
+        self.assertEqual(
+            body['tools'][0]['function']['parameters']['properties']['q']['type'],
+            'string')
 
 
 if __name__ == '__main__':

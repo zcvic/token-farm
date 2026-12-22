@@ -143,11 +143,12 @@ def _selected_proxy(proxy: str | None) -> str:
     return str(proxy).strip()
 
 
-def _web_headers(cookie: str, base: str = C.WEB_BASE) -> dict[str, str]:
+def _web_headers(cookie: str, base: str = C.WEB_BASE, *,
+                 headers: dict[str, str] | None = None) -> dict[str, str]:
     # 官方桌面端 `bceConsoleRequest` 在网页请求上带 XHR / 版本 / 渠道 / 客户端
     # 类型指纹（`console-client.js`）。签到接口要求 `desktop` + `dumate-version`，
     # 只发 `web` 会被拒为「当前版本无法参加此活动」（业务码 410105）。
-    return {
+    merged = {
         'Cookie': cookie,
         'Accept': 'application/json, text/plain, */*',
         'Accept-Language': 'zh-CN,zh;q=0.9',
@@ -159,6 +160,9 @@ def _web_headers(cookie: str, base: str = C.WEB_BASE) -> dict[str, str]:
         'Origin': base,
         'User-Agent': C.UA,
     }
+    if headers:
+        merged.update({str(key): str(value) for key, value in headers.items()})
+    return merged
 
 
 def _traceparent() -> str:
@@ -389,12 +393,13 @@ def _bare_forbidden(payload: object, status: int) -> bool:
 async def _web_json(method: str, path: str, cookie: str, *,
                     proxy: str | None = None,
                     timeout: float = C.API_TIMEOUT,
-                    body: dict | None = None) -> dict:
+                    body: dict | None = None,
+                    headers: dict[str, str] | None = None) -> dict:
     """网页接口的一次 JSON 调用。
 
     生产主域遇网关层裸 403（growth-plan 的 tasks / draw/status 实测）时换
     dumate.baidu.com 重试一次；业务 403 / 401 / 5xx / 网络错误都不换域。换域后
-    Referer / Origin 跟随实际候选域，POST 保留 body。
+    Referer / Origin 跟随实际候选域，POST 保留 body 与额外请求头。
     """
     bases = _web_bases()
     for index, base in enumerate(bases):
@@ -402,7 +407,8 @@ async def _web_json(method: str, path: str, cookie: str, *,
                 httpx.Timeout(timeout, connect=10),
                 proxy=_selected_proxy(proxy), lane='dumate') as client:
             response = await client.request(
-                method, base + path, headers=_web_headers(cookie, base),
+                method, base + path,
+                headers=_web_headers(cookie, base, headers=headers),
                 json=body if body is not None else None)
         text = response.text
         try:
@@ -800,14 +806,15 @@ async def complete_task(cookie: str, task_id: str, *, proxy: str | None = None,
 
     业务失败（例如 410121「该任务次数已发放」）由 `_web_json` 抛
     `PlatformError`，调用方从 `exc.payload` 里取业务码决定是否按「已完成」处理。
-    网页客户端还会带 `source: web`，上游据此记活动来源。
+    2026-12-17 社区实测：桌面端口径要带 `source: pc`（旧 `web` 已改）。
 
     `task_id` 必须按**数字**发送：上游按数字绑定，字符串会报
     「参数错误:TaskID」（2026-12 实测），所以这里统一过 `_id_payload`。
     """
     payload = await _web_json(
         'POST', C.TASK_COMPLETE_PATH, cookie, proxy=proxy, timeout=timeout,
-        body={'task_id': _id_payload(task_id), 'source': C.ACTIVITY_SOURCE})
+        body={'task_id': _id_payload(task_id),
+              'source': C.ACTIVITY_SOURCE_PC})
     return {'result': unwrap_result(payload), 'raw': payload}
 
 
@@ -838,15 +845,16 @@ async def draw(cookie: str, request_id: str, *, proxy: str | None = None,
     """抽一次奖：`POST /activity/growth-plan/draw`。
 
     幂等键（客户端用 `crypto.randomUUID()` 生成），必须每次新生成；复用同一个
-    值会让第二次被上游当成重复请求。网页 bundle 把键放在 body 的
-    `x-bce-request-id`（并带 `source`）；参考实现实测 `request_id` 也认，这里
-    两个都带上，兼容两套网关。
+    值会让第二次被上游当成重复请求。2026-12-17 社区实锤的请求形状：body 带
+    `x-bce-request-id` / `request_id`（同值）与 `source: pc`，**请求头**也带
+    `X-Bce-Request-Id`（旧形状缺头/用 web 会被风控拒）。
     """
     key = str(request_id or '')
     payload = await _web_json(
         'POST', C.DRAW_PATH, cookie, proxy=proxy, timeout=timeout,
         body={'x-bce-request-id': key, 'request_id': key,
-              'source': C.ACTIVITY_SOURCE})
+              'source': C.ACTIVITY_SOURCE_PC},
+        headers={'X-Bce-Request-Id': key})
     data = unwrap_result(payload)
     # 网页端把奖品字段直接放在抽奖结果顶层（`prize_name` / `prize_type` /
     # `prize_value`），不是嵌套的 `prize` 对象。
