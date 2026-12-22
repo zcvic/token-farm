@@ -55,6 +55,7 @@ class MoBookAdapter(GatewayAdapter):
     supports_web_login = False
     supports_cookie_import = True
     supports_key_import = True
+    supports_desktop_import = True
     import_fields = ('key', 'cookie')
     realm_aware = False
     homepage = 'https://mobook.me/login'
@@ -198,6 +199,89 @@ class MoBookAdapter(GatewayAdapter):
             if cookie and str(account.get('cookie') or '') == cookie:
                 return existing
         return store.derive_uid(api_key or cookie)
+
+    # ── 从本机客户端导入 ──────────────────────────────────
+    def import_from_desktop(self, *, realm: str | None = None) -> dict:
+        """一键导入本机 MoBook 桌面端已登录的 Cookie 与 API Key（只读）。
+
+        接口返回结构与手工导入一致。客户端没装 / 没登录 / 解密失败都只是返回
+        空列表，由前端提示用户先在客户端里登录，而不是把整次导入报红。
+        `realm` 只为符合路由的统一签名（MoBook 是单区域平台，忽略）。
+        """
+        from . import desktop  # noqa: PLC0415 —— desktop 只被这条路径使用
+
+        imported: list[dict] = []
+        failed: list[dict] = []
+        for entry in desktop.read_accounts():
+            try:
+                imported.append(self.import_account(entry))
+            except PlatformError as exc:
+                failed.append({'error': exc.message, 'code': exc.code})
+            except ValueError as exc:
+                failed.append({'error': str(exc), 'code': 'invalid_account'})
+        return {
+            'platform': self.name,
+            'sources': desktop.storage_paths(),
+            'imported': imported,
+            'failed': failed,
+        }
+
+    def import_local_bundle(self, files: object) -> dict:
+        """登录器「从本机导入」：解用户电脑上传的 Cookie 库 + DPAPI 主密钥 + YAML。
+
+        与 `import_from_desktop` 的区别只在**文件从哪来**：那条路径读的是
+        token-farm 所在机器，这里读的是用户电脑（经登录器上传）。登录器只做
+        机器绑定的 DPAPI 解包，AES-GCM 与 Cookie / YAML 语义都在
+        `desktop.read_bundle`。
+        """
+        from . import desktop  # noqa: PLC0415
+
+        imported: list[dict] = []
+        failed: list[dict] = []
+        for entry in desktop.read_bundle(files):
+            try:
+                imported.append(self.import_account(entry))
+            except PlatformError as exc:
+                failed.append({'error': exc.message, 'code': exc.code})
+            except ValueError as exc:
+                failed.append({'error': str(exc), 'code': 'invalid_account'})
+        return {'platform': self.name, 'imported': imported, 'failed': failed}
+
+    @staticmethod
+    def local_import_spec() -> dict:
+        """manifest 里「从本机读哪些文件」的清单（客户端读、服务端解）。
+
+        MoBook 桌面端有两份凭据：Cookie 库在 `Partitions\\ai\\Network\\Cookies`
+        （Chromium DPAPI + AES-256-GCM，需 `Local State` 解主密钥），API Key 在
+        明文 `.mobook-harness\\.credentials.yaml`。两份都可能有，所以清单里都列：
+        Cookie 库走 `dpapi` 段（主密钥在用户机器解，AES-GCM 仍在服务端），
+        YAML 原样上传。`MOBOOK_USER_DATA_DIR` 可覆盖 `%APPDATA%\\mobook`。
+        """
+        from . import desktop  # noqa: PLC0415
+
+        base = '%APPDATA%/mobook'
+        cookie_rel = desktop.COOKIE_REL.as_posix()
+        return {
+            'files': [
+                {'name': 'Cookies', 'path': f'{base}/{cookie_rel}',
+                 'env': 'MOBOOK_USER_DATA_DIR',
+                 'subdir': 'Partitions/ai/Network'},
+                {'name': 'Cookies',
+                 'path': f'{base}/{desktop.LEGACY_COOKIE_REL.as_posix()}',
+                 'env': 'MOBOOK_USER_DATA_DIR'},
+                # 只用来解 DPAPI 主密钥，不上传。
+                {'name': desktop.LOCAL_STATE_NAME,
+                 'path': f'{base}/{desktop.LOCAL_STATE_NAME}',
+                 'env': 'MOBOOK_USER_DATA_DIR', 'send': False},
+                # 明文 YAML 里的账号 API Key（dcg-sk-…），直接上传。
+                {'name': desktop.CREDENTIALS_FILE,
+                 'path': f'~/{desktop.HARNESS_DIR}/{desktop.CREDENTIALS_FILE}'},
+            ],
+            'dpapi': [
+                {'file': desktop.LOCAL_STATE_NAME,
+                 'key_path': 'os_crypt.encrypted_key', 'out': 'master-key'},
+            ],
+        }
 
     # ── 刷新 / 探活 ───────────────────────────────────────
     async def refresh_account(self, account_id: str, *,
