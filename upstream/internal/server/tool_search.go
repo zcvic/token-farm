@@ -44,8 +44,16 @@ const toolSearchQuotaCooldown = 10 * time.Minute
 //   - global realm：上游无公开 agenttool 域，选到 global 号即跳过（不试错）。
 func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
+	// 入站体护栏：此前这里直接 `json.NewDecoder(r.Body).Decode`，没有上限——
+	// 该端点在鉴权后可达，一次几百 MB 的 body 就能把进程读成 OOM。走与
+	// chatCompletions 同一条 readBody，超限统一 413 payload_too_large。
+	raw, berr := h.readBody(w, r)
+	if berr != nil {
+		h.writeBodyError(w, berr)
+		return
+	}
 	var req toolSearchRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.Unmarshal(raw, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{
 			"error": "invalid request body: " + err.Error(),
 		})

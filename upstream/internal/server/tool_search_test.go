@@ -106,6 +106,21 @@ func TestToolSearchBadFreshness(t *testing.T) {
 	}
 }
 
+// TestToolSearchBodyTooLarge 入站体超过 server.max_payload_bytes 时回 413
+// payload_too_large（此前这里用 json.NewDecoder(r.Body) 直读，没有上限）。
+func TestToolSearchBodyTooLarge(t *testing.T) {
+	h := newSearchHandler(&upstream.Client{})
+	h.cfg.MaxPayloadBytes = 32
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, searchReq(`{"query":"`+strings.Repeat("x", 64)+`"}`))
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("want 413, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "payload_too_large") {
+		t.Fatalf("body 缺少 payload_too_large: %s", rec.Body.String())
+	}
+}
+
 func TestToolSearchBlockedDomainsAppended(t *testing.T) {
 	rec := &searchRecorder{}
 	up := newSearchUpstream(t, rec, searchOK)
