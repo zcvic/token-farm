@@ -15,6 +15,7 @@ Cookie 是 `v10` + AES-256-GCM，master key 由 DPAPI 保护；Chromium >= 130 �
 """
 from __future__ import annotations
 
+import tempfile
 from pathlib import Path
 
 from .. import chromium
@@ -23,6 +24,7 @@ from . import constants as C
 APP_DIR_NAME = 'Tabbit Browser'
 USER_DATA_DIR_NAME = 'User Data'
 COOKIE_REL = chromium.COOKIE_REL
+LEGACY_COOKIE_REL = chromium.LEGACY_COOKIE_REL
 LOCAL_STATE_NAME = chromium.LOCAL_STATE_NAME
 
 # 只有 web.* 两个主域的 Cookie 是 API 用的；skills.* 是子产品的，忽略。
@@ -35,7 +37,8 @@ SESSION_COOKIE_NAMES = ('next-auth.session-token',
                         '__Secure-next-auth.session-token')
 UID_COOKIE_NAMES = ('user_id', 'userId', 'uid')
 
-__all__ = ['user_data_dir', 'profile_dirs', 'storage_paths', 'read_accounts']
+__all__ = ['user_data_dir', 'profile_dirs', 'storage_paths', 'read_accounts',
+           'read_bundle']
 
 
 def user_data_dir() -> Path:
@@ -95,4 +98,70 @@ def read_accounts() -> list[dict]:
                 'source': 'desktop',
                 'name': f'Tabbit 桌面端 ({host})',
             })
+    return out
+
+
+def _rows_from_bytes(raw: bytes) -> list[tuple]:
+    """把登录器上传的 `Cookies` 库字节写成临时文件，复用公共的查询 / 解密。"""
+    with tempfile.TemporaryDirectory(prefix='tabbit-cookies-') as tmp:
+        path = Path(tmp) / 'Cookies'
+        try:
+            path.write_bytes(raw)
+        except OSError:
+            return []
+        return chromium.cookie_rows(path)
+
+
+def read_bundle(files: object) -> list[dict]:
+    """登录器「从本机导入」：解客户端上传的 Cookie 库 + DPAPI 解出的主密钥。
+
+    与 `read_accounts` 的区别只在**文件从哪来**：那条路径读的是 token-farm
+    所在机器，这里读的是用户电脑（经登录器上传）。
+
+    Tabbit 浏览器的 Cookie 库是 Chromium DPAPI + AES-256-GCM，DPAPI 只能在用户
+    那台机器上解——所以**登录器负责把 `Local State` 里的
+    `os_crypt.encrypted_key` 用 DPAPI 解开**，把 32 字节主密钥以 `master-key`
+    发上来；AES-GCM 解密与「哪些 Cookie 算登录态」仍在服务端（`SITE_HOSTS` /
+    `TOKEN_COOKIE_NAMES`）。
+    """
+    from .. import bundle as bundle_mod
+
+    blobs = bundle_mod.read(files)
+    cookie_dbs = blobs.get('Cookies') or []
+    keys = [key for key in (blobs.get('master-key') or ()) if len(key) == 32]
+    if not cookie_dbs:
+        raise ValueError(
+            '没有读到 Tabbit 浏览器的 Cookie 库：请先完全退出 Tabbit 浏览器'
+            '（含托盘图标）再点「从本机导入」')
+    if not keys:
+        raise ValueError(
+            '没有拿到 Tabbit 浏览器的解密密钥：请确认本机已在 Tabbit 浏览器'
+            '登录，并用登录器在同一台电脑上导入')
+    key = keys[0]
+    grouped: dict[str, dict[str, str]] = {}
+    for raw in cookie_dbs:
+        for host, name, encrypted, plain in _rows_from_bytes(raw):
+            if host not in SITE_HOSTS:
+                continue
+            value = chromium.value_of(host, name, encrypted, plain, key)
+            if not value:
+                continue
+            grouped.setdefault(host, {}).setdefault(name, value)
+    out: list[dict] = []
+    for host, pairs in grouped.items():
+        token = next((pairs[n] for n in TOKEN_COOKIE_NAMES
+                      if pairs.get(n)), '')
+        session = next((pairs[n] for n in SESSION_COOKIE_NAMES
+                        if pairs.get(n)), '')
+        if not token and not session:
+            continue
+        uid = next((pairs[n] for n in UID_COOKIE_NAMES
+                    if pairs.get(n)), '')
+        out.append({
+            'token': token or session,
+            'userId': uid,
+            'site': SITE_HOSTS[host],
+            'source': 'desktop',
+            'name': f'Tabbit 桌面端 ({host})',
+        })
     return out
