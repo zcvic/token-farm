@@ -69,3 +69,9 @@
 #   · 已取 `94131efa50`（tabbit 0.1.7）：签到失败时说明是两次调用中的哪一次
 #     失败。落点 server/platforms/tabbit 的签到错误前缀。
 
+# 未同步评估（tabbit，2026-12-23，checked 042b7edcdb）
+#   · `3b7ec6c483`（opencode2：Request 在 init.body 覆盖 body 时保留 method 与
+#     signal，#2865）：参考仓插件共用 Node 侧车请求构造修复，本仓 tabbit 适配层
+#     是 Python 直连协议实现，无 Node 插件运行时，0 取；其余 16 条为其他插件 /
+#     文档变化，自动跳过。
+

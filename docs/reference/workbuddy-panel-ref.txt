@@ -1165,3 +1165,57 @@
 #     既有中间件已覆盖，均不移植。
 #   · `33505d9b16`、`942bfe10ea`：参考仓面板前端文案 / 吐字速率折线空档样式，
 #     本仓没有对应页面，不移植。
+
+# 已落地（upstream，checked c66b0f6d8c）
+#   · 静态 HTML 的 ETag 改由内容 MD5 生成，并去掉发布包不可信的 Last-Modified；
+#     条件请求仍复用 StaticFiles 判断（含 `If-None-Match: *` 语义），避免发布包
+#     mtime 归一化 + 等长 chunk 哈希替换导致升级后命中旧 HTML 的 304。落点
+#     server/main.py `_html_etag` / `_html_response`，回归
+#     server/tests/test_html_conditional_cache.py。
+#   · 流式客户端断开的收尾与日志：生成器捕获 CancelledError / GeneratorExit，
+#     `error` 记 `client disconnected` 并写 warning 日志，finally 在
+#     `anyio.CancelScope(shield=True)` 内关闭上游、落 `request_logs`（取消仍向上
+#     传播）。共享实现放 server/streamguard.py，覆盖 gateway / anthropic /
+#     responses / playground 与 platforms/sse.py、services/wbforward.py。回归
+#     server/tests/test_issue481_client_disconnect.py、test_platform_sse.py。
+#   · 「需重登」口径：本地令牌已过期时的 401 是预期结果，不再记为被上游作废
+#     （列表仍显示「已过期」）；刷新 Token / 一键刷新 / 自动续期 / 连通性测试
+#     成功后立即清除需重登标记并使账号列表缓存失效；五语言徽章提示说明这不是
+#     面板登录过期。落点 server/routers/accounts.py、
+#     server/services/{credits,renew,wb2api}.py、web/lib/i18n/locales/*.json，
+#     回归 test_session_dead.py / test_refresh_all_tokens.py /
+#     test_refresh_plan.py / test_token_renew.py。
+#   · 账号批量操作接口 `POST /accounts/batch-disabled`（停用/启用）与
+#     `POST /accounts/batch-delete`（批量删除），含审计、前端勾选与批量操作栏、
+#     五语言文案。落点 server/routers/accounts.py、web/lib/api.ts、
+#     web/app/(main)/accounts/page.tsx、locales，回归
+#     server/tests/test_account_batch.py、test_api_tokens.py。
+#   · 添加账号遇到授权页时复用浏览器已登录状态并提示做法。落点
+#     web/components/common/accounts/AddAccountDialog.tsx 与五语言 locales，回归
+#     server/tests/test_add_account_session_reuse.py。
+#   · 整页文档滚动条改用仓库已有的 scroll-slim 细滚动条，不对 html/body 使用
+#     hide-scrollbar（hide-scrollbar 仅留给局部滚动区）。落点
+#     web/app/layout.tsx，回归 web/lib/page-scrollbar.test.mjs。
+#   · 更新器重建成功后（容器 build 完成且上游标识已变）才写 `.upstream-id`；
+#     构建前预检补磁盘 iowait 检查，内存 / 磁盘偏低或 IO 等待偏高只告警不自动
+#     中止；重建失败保持旧标识，处理原因后重试会重建容器。落点
+#     deploy/update.py、deploy/README.md，回归
+#     server/tests/test_issue526_update_lowmem.py、test_update_robustness.py。
+#   · 容器入口在 root 降权前读取 `/var/run/docker.sock` 属组，在 /etc/group 建组
+#     （或复用同 GID 组）并把 app 加入后再 `setpriv --init-groups` 降权，挂载
+#     socket 即可用、不必手填 DOCKER_GID；账号回填提示区分容器内与宿主机场景。
+#     落点 deploy/docker-entrypoint.sh、server/services/accountlog.py、
+#     .env.example、deploy/README.md，回归 server/tests/test_docker_deploy.py、
+#     test_account_backfill_status.py。参考仓同提交的 `docker-compose.full.yml`
+#     socket 模板本仓无该文件，未新增。
+
+# 未同步评估（upstream，2026-12-23，checked c66b0f6d8c）
+#   · `a311421dc3`（docs #484 补充 Claude Code 200k 上下文与反向模型映射说明）：
+#     纯文档，不改协议；`c66b0f6d8c`（release v2.12.9）：版本线独立，不跟。
+
+# 未同步评估（misakano，2026-12-23，checked 22afd9d86e）
+#   · `06c4751404`（根路径 302 到 /panel/）、`313b539ce8`（模型/档位页每行模型 ID
+#     后复制按钮）、`977f39f1ee`（复制按钮命中区/失败提示修复）、`22afd9d86e`
+#     （面板访问路径 panel.path 可配置、根路径不再跳转）：全部是参考仓内嵌 Go
+#     面板 `internal/panel` / `internal/server` 的路由与前端；本仓面板是 Python，
+#     没有 `internal/panel`，0 取。

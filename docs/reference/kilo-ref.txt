@@ -163,3 +163,15 @@
 #     发布 changeset，未触及 watch 的 `packages/kilo-gateway/**`；不改变
 #     `api.kilo.ai` / `ai-gateway` 协议形状，本仓适配层 0 取，只推进 checked。
 
+# 未同步评估（kilo，2026-12-23，checked 162fb5f87d）
+#   · `30808d654b`（feat(permission): separate approval provenance from managed
+#     revalidation #17536）：受管权限审批来源 / 能力字段 schema 与 VS Code 审批
+#     UI；本仓只用 device-auth 换 API key 直连 `api.kilo.ai` / `ai-gateway`，
+#     不实现受管权限策略，无落点。
+#   · `caad55b6c2`（fix(cli): use managed account for remote cloud session clone
+#     and bind ingest owner #17527）：Cloud Sessions 克隆与 ingest owner 绑定的
+#     CLI / `packages/opencode` 逻辑，本仓无 Cloud Sessions / CLI 运行时，不适用。
+#   · `162fb5f87d`（release v7.11.2）：版本号 / changeset / 依赖锁，本仓版本线
+#     独立，不跟。其余 21 条落在 JetBrains / VS Code / 文档 / 发布 changeset，
+#     自动跳过；不改变 `api.kilo.ai` / `ai-gateway` 协议形状，0 取。
+

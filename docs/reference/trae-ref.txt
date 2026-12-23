@@ -259,3 +259,27 @@
 #     只落地 SOLO 侧，IDE `build_chat_body` 保持原样；`8d2bb0bd09` 是测试提交，
 #     不移植；`df27aba540` 的 agent-v3 前缀稳定改动同样不适用。
 
+# 已落地（trae，checked b62a9f3e0d）
+#   · `publicKeyPEM` 缺失时由 EC P-256 私钥推导 SPKI 公钥 PEM 并保留，不因协议
+#     对象未带公钥而丢弃已绑定的设备私钥或重新生成密钥对；已有公钥优先，非法 /
+#     缺失私钥返回空串不抛错。设备材料同时认嵌套 `deviceInfo.DevicePublicKey`。
+#     落点 server/platforms/trae/deviceproof.py `public_pem_from_private` /
+#     `public_pem_for`，client.py `_resolve_device`，adapter.py 导入，
+#     login.py `_login_device`，desktop.py `_attach_device` / `_devices_from_storage`；
+#     回归 test_platform_trae_deviceproof.py、test_platform_trae_adapter.py。
+
+# 未同步评估（trae，2026-12-23，checked b62a9f3e0d）
+#   · `b62a9f3e0d` 的 agent-v3 卡死时 4011 轮换 conversation_id：本仓没有
+#     agent-v3 / `create_agent_task` 通道，不适用。
+#   · `8cc0f5eb98`（v1.14.0，#20 #28 #34 #37 #38 + live credit refresh +
+#     context estimate）：#38 4008 配额耗尽同请求换号与余额隔离，与本仓既有
+#     有意偏离（上游 4008 不冷却、不换号）冲突；#37/#34 CN 设备绑定改用
+#     `POST /trae/api/v3/oauth/ExchangeToken` + DeviceProof 并统一
+#     `cn_chat_device` 归一化（15 位 device_id / 64 位 hex machine_id）与桌面
+#     导入耦合，属于整套设备绑定体系重写，本仓已有独立 deviceproof / 设备身份
+#     实现，不整块移植；#20 新增 `trae_v5.py` / v5 harness 通道与 10 个 v5 模型，
+#     本仓无该通道；#28 积分明细 / 余额变更历史及 dashboard 弹窗、面板实时余额
+#     刷新与 5s 轮询、上下文估算修复（base64 图片按 1200 tokens、非 CJK 系数
+#     0.25、预留夹紧）均依赖参考仓面板契约或 agent-v3/v5 预检，本仓无对应实现，
+#     不取。
+
