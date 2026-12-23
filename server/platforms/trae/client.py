@@ -21,7 +21,10 @@ import datetime
 import hashlib
 import json
 import logging
+import os
+import socket
 import time
+import urllib.parse
 import uuid
 from typing import Any, AsyncIterator
 
@@ -36,6 +39,7 @@ from .constants import (
     CLIENT_ID,
     CLIENT_SECRET,
     IDE_VERSION,
+    IDE_VERSION_CODE,
     INTL_CHAT_HEADERS,
     INTL_CHAT_UA,
     INTL_IDE_VERSION,
@@ -51,6 +55,7 @@ from .constants import (
     PATH_INTL_EXCHANGE_TOKEN,
     PATH_MODEL_LIST,
     PATH_PAY_STATUS,
+    PATH_PAY_STATUS_V2,
     PATH_SESSION_USAGE,
     PATH_USAGE_GROUP,
     PLUGIN_CHANNEL,
@@ -68,6 +73,17 @@ CHAT_READ_TIMEOUT = 300
 IDLE_TIMEOUT = 60
 
 logger = logging.getLogger('workbuddy.platforms.trae')
+
+# CN 设备绑定刷新候选客户端（client_id 与本机 product.json 的
+# iCubeApp.authConfig SOLO/TRAE stable 一致）。SOLO 先试，IDE 兜底。
+CN_BOUND_CLIENTS = (
+    {'client_id': 'en1oxy7wnw8j9n', 'platform': 'SOLO_PC',
+     'version': '0.1.64'},
+    {'client_id': 'ono9krqynydwx5', 'platform': 'IDE_PC',
+     'version': IDE_VERSION},
+)
+# CN 新版设备绑定刷新总开关；TRAE_CN_DEVICE_BIND=0/false/off/no 退回旧路径。
+_CN_BIND_OFF = frozenset({'0', 'false', 'off', 'no'})
 
 
 class _NetworkError(Exception):
@@ -143,12 +159,22 @@ def auth_headers(account: dict, realm: str | None = None) -> dict[str, str]:
     # 随账号一起落盘，后续请求必须继续用它。默认的按 uid 派生值只适用于没有
     # 登录设备记录的账号（手工粘贴 / 旧版导入）；用它覆盖会把浏览器令牌伪装成
     # 另一台设备，上游按设备画像不一致处理。
-    device_id = str(account.get('deviceId') or '').strip()
-    machine_id = str(account.get('machineId') or '').strip()
-    if device_id:
+    uid = str(account.get('uid') or '')
+    device_id = str(account.get('deviceId') or account.get('device_id')
+                    or '').strip()
+    machine_id = str(account.get('machineId') or account.get('machine_id')
+                     or '').strip()
+    if realm == 'cn':
+        # 新版 CN 聊天端点要求 15 位十进制设备号 + 64 位十六进制机器号。
+        device_id, machine_id = fingerprint.cn_chat_device(
+            uid, device_id, machine_id)
         headers['X-Device-Id'] = device_id
-    if machine_id:
         headers['X-Machine-Id'] = machine_id
+    else:
+        if device_id:
+            headers['X-Device-Id'] = device_id
+        if machine_id:
+            headers['X-Machine-Id'] = machine_id
     headers['X-Request-Id'] = fingerprint.request_id()
     return headers
 
@@ -224,6 +250,12 @@ def _http_error(status: int, text: str) -> PlatformError:
                 code = raw_code
     except (ValueError, TypeError):
         parsed = None
+    # 4011（端点级限流）可能是 HTTP 4xx/5xx + 业务码：先改判成 503 +
+    # endpoint_rate_limited，与流内 error 帧保持同一口径（适配器直接终止
+    # 本次请求、不冷却账号也不换号）。
+    if chatmod.is_endpoint_error({'code': code, 'message': message}):
+        return chatmod.error_from_event({'code': code, 'message': message},
+                                        payload=payload)
     # 4008（免费额度用尽）在上游可能是 400/403，也可能藏在 body 里；统一改判
     # 成 429 + Retry-After，别让客户端把它当成鉴权/风控错误去换 token。
     if chatmod.is_quota_error({'code': code, 'message': message}):
@@ -299,14 +331,16 @@ async def request_json(account: dict, path: str, body: Any = None, *,
 
 
 # ── 令牌刷新 ────────────────────────────────────────────────
-def _resolve_device(account: dict) -> dict | None:
-    """国际版刷新用的设备私钥：账号自带优先，其次本机客户端（同区）。
+def _resolve_device(account: dict, realm: str | None = None) -> dict | None:
+    """刷新 / 授权码兑换用的设备私钥：账号自带优先，其次本机客户端（同区）。
 
     返回整条设备记录而不是只有 PEM：DeviceInfo 里的 `DeviceID` 必须用
     私钥的 holderId、`MachineID` 必须用 `telemetry.machineId`，从 uid 派生
     会被上游判成设备不匹配（20405）。
     """
-    pem = str(account.get('deviceKeyPEM') or account.get('privateKeyPEM') or '')
+    realm = normalize_realm(realm or account.get('realm'))
+    pem = str(account.get('deviceKeyPEM') or account.get('privateKeyPEM')
+              or account.get('devicePrivateKeyPEM') or '')
     if pem.strip():
         info = account.get('deviceInfo')
         nested = info.get('DevicePublicKey', '') if isinstance(info, dict) else ''
@@ -316,16 +350,25 @@ def _resolve_device(account: dict) -> dict | None:
             'privateKeyPEM': pem.strip(),
             'publicKeyPEM': deviceproof.public_pem_for(pem.strip(), public),
             'holderId': str(account.get('deviceId')
+                            or account.get('device_id')
                             or account.get('holderId') or ''),
-            'machineId': str(account.get('machineId') or ''),
+            'machineId': str(account.get('machineId')
+                             or account.get('machine_id') or ''),
+            'uid': str(account.get('uid') or ''),
         }
-    devices = [d for d in desktop.read_devices() if d.get('realm') == 'intl']
+    devices = [d for d in desktop.read_devices() if d.get('realm') == realm]
     if not devices:
         return None
-    wanted = str(account.get('deviceId') or account.get('holderId') or '')
+    wanted = str(account.get('deviceId') or account.get('device_id')
+                 or account.get('holderId') or '')
+    uid = str(account.get('uid') or '')
     if wanted:
         for item in devices:
             if str(item.get('holderId') or '') == wanted:
+                return _with_public_key(item)
+    if realm == 'cn' and uid:
+        for item in devices:
+            if str(item.get('uid') or '') == uid:
                 return _with_public_key(item)
     # 账号里的 uid 与 holderId 是两套编号；客户端换过账号、uid 对不上是常见
     # 情况，直接用同区第一把（一台机器通常只有一个 icube-dc）。
@@ -340,9 +383,11 @@ def _with_public_key(item: dict) -> dict:
     return out
 
 
-def _device_proof(account: dict, refresh: str) -> dict[str, Any] | None:
+def _device_proof(account: dict, refresh: str,
+                  realm: str | None = None) -> dict[str, Any] | None:
     """国际版 ExchangeToken 的 DeviceInfo / DeviceProof；拿不到私钥返回 None。"""
-    device = _resolve_device(account)
+    realm = normalize_realm(realm or account.get('realm'))
+    device = _resolve_device(account, realm)
     if not device:
         return None
     pem = str(device.get('privateKeyPEM') or '')
@@ -362,8 +407,92 @@ def _device_proof(account: dict, refresh: str) -> dict[str, Any] | None:
         return None
 
 
-def _token_result(parsed: Any, realm: str, fallback_refresh: str = '') -> dict:
-    """把 ExchangeToken 的响应归一化成待落盘的凭据。"""
+def _cn_device_material(account: dict) -> dict[str, str]:
+    """CN 设备绑定刷新使用的设备材料（设备号 / 机器号 / P-256 密钥）。
+
+    本机导入的账号优先复用客户端自己的 CN 设备（同一台设备的 refreshToken
+    绑定关系最自然）；网页登录 / 已绑定账号保留账号自带的持久密钥。
+    缺设备号或机器号时用 `fingerprint.cn_chat_device` 补齐（只补空值）。
+    """
+    uid = str(account.get('uid') or '').strip()
+    extra = account.get('extra') if isinstance(account.get('extra'), dict) else {}
+    raw_dev = str(account.get('deviceId') or account.get('device_id')
+                  or extra.get('deviceId') or extra.get('device_id')
+                  or '').strip()
+    raw_mid = str(account.get('machineId') or account.get('machine_id')
+                  or extra.get('machineId') or extra.get('machine_id')
+                  or '').strip()
+    private_pem = str(
+        account.get('deviceKeyPEM') or account.get('privateKeyPEM')
+        or account.get('devicePrivateKeyPEM')
+        or extra.get('deviceKeyPEM') or extra.get('privateKeyPEM')
+        or extra.get('devicePrivateKeyPEM') or '').strip()
+    public_pem = str(
+        account.get('devicePublicKeyPEM') or account.get('publicKeyPEM')
+        or extra.get('devicePublicKeyPEM') or extra.get('publicKeyPEM')
+        or extra.get('devicePublicKey') or '').strip()
+    source = str(account.get('source') or '').strip().lower()
+    bound_info = account.get('deviceInfo')
+    if not isinstance(bound_info, dict):
+        bound_info = extra.get('deviceInfo') if isinstance(extra.get('deviceInfo'), dict) else {}
+    is_oauth_owned = (
+        source in ('oauth', 'web')
+        or bool(account.get('deviceBound') or extra.get('deviceBound'))
+        or bool(bound_info.get('DevicePublicKey'))
+    )
+    local: dict | None = None
+    if not is_oauth_owned:
+        try:
+            candidates = [d for d in desktop.read_devices()
+                          if d.get('realm') == 'cn']
+            if uid:
+                local = next((d for d in candidates
+                              if str(d.get('uid') or '') == uid), None)
+            if local is None and raw_dev:
+                local = next((d for d in candidates
+                              if str(d.get('holderId') or '') == raw_dev), None)
+        except Exception:  # noqa: BLE001 —— 读本机客户端失败只是少了本地设备
+            local = None
+    if local is not None:
+        raw_dev = str(local.get('holderId') or raw_dev or '').strip()
+        raw_mid = str(local.get('machineId') or raw_mid or '').strip()
+        private_pem = str(local.get('privateKeyPEM') or private_pem or '').strip()
+        public_pem = str(local.get('publicKeyPEM') or public_pem or '').strip()
+    if not (raw_dev and raw_mid):
+        normalized_dev, normalized_mid = fingerprint.cn_chat_device(
+            uid, raw_dev, raw_mid)
+        raw_dev = raw_dev or normalized_dev
+        raw_mid = raw_mid or normalized_mid
+    # 设备号 / 机器号必须始终是 CN 客户端要求的 15 位 / 64 hex 形状；
+    # 旧账号带来的 19 位 / 短机器号也在这里统一归一（已合法值保持不变）。
+    raw_dev, raw_mid = fingerprint.cn_chat_device(uid, raw_dev, raw_mid)
+    if not private_pem:
+        keys = deviceproof.generate_keypair()
+        private_pem = keys['privateKeyPEM']
+        public_pem = public_pem or keys['publicKeyPEM']
+    if not public_pem:
+        public_pem = deviceproof.public_pem_for(private_pem, '')
+    if not (private_pem and public_pem):
+        keys = deviceproof.generate_keypair()
+        private_pem = keys['privateKeyPEM']
+        public_pem = keys['publicKeyPEM']
+    return {
+        'deviceId': raw_dev,
+        'machineId': raw_mid,
+        'deviceKeyPEM': private_pem,
+        'devicePublicKeyPEM': public_pem,
+        'source': 'local-desktop' if local is not None else 'account',
+    }
+
+
+def _token_result(parsed: Any, realm: str, fallback_refresh: str = '', *,
+                  refresh_host: str = '',
+                  proof_used: bool = False) -> dict:
+    """把 ExchangeToken 的响应归一化成待落盘的凭据。
+
+    可选字段（过期时间 / userJwt / duration）为空时不写入：适配器保存时做
+    `{**旧账号, **fresh}` 合并，写空串会把账号上已有的值覆盖掉。
+    """
     # 刷新响应若带企业租户元数据，必须在写回账号文件之前停手：把企业凭据
     # 塞进个人版刷新链会持续得到 401/20405（来源 trae2api-hub c724a65）。
     enterprise.ensure_personal_account(parsed)
@@ -372,19 +501,145 @@ def _token_result(parsed: Any, realm: str, fallback_refresh: str = '') -> dict:
         result = parsed if isinstance(parsed, dict) else {}
     token = result.get('Token') or result.get('token')
     if not token:
-        found, _ = _error_fields(parsed) if isinstance(parsed, dict) else ('', '')
+        found, raw_code = _error_fields(parsed) if isinstance(parsed, dict) else ('', '')
         raise PlatformError(found or 'ExchangeToken 未返回 Token', status=401,
-                            code='refresh_failed', payload=parsed)
-    return {
+                            code=raw_code or 'refresh_failed', payload=parsed)
+    out: dict[str, Any] = {
         'token': str(token),
         'refreshToken': str(result.get('RefreshToken')
                             or result.get('refresh_token') or fallback_refresh),
-        'expiredAt': iso_from_ms(result.get('TokenExpireAt')),
-        'refreshExpiredAt': iso_from_ms(result.get('RefreshExpireAt')),
-        'userJwt': str(result.get('UserJwt') or ''),
         'realm': realm,
         'refreshedAt': now_iso(),
+        'refreshHost': str(refresh_host or ''),
+        'deviceProofUsed': bool(proof_used),
     }
+    expired = iso_from_ms(result.get('TokenExpireAt'))
+    if expired:
+        out['expiredAt'] = expired
+    refresh_expired = iso_from_ms(result.get('RefreshExpireAt'))
+    if refresh_expired:
+        out['refreshExpiredAt'] = refresh_expired
+    duration = result.get('TokenExpireDuration')
+    if duration is not None:
+        out['tokenExpireDuration'] = duration
+    user_jwt = result.get('UserJwt') or result.get('userJwt')
+    if user_jwt:
+        out['userJwt'] = str(user_jwt)
+    return out
+
+
+async def _try_cn_bound_exchange(account: dict, refresh: str,
+                                 timeout: float = 30, *,
+                                 material: dict[str, str] | None = None
+                                 ) -> tuple[dict | None, list[str]]:
+    """尝试 CN 设备绑定的 v3 ExchangeToken；返回 `(fresh|None, errors)`。
+
+    依次尝试 `CN_BOUND_CLIENTS`（SOLO 再 IDE）与账户区主机。每个组合独立
+    捕获错误并记进 `errors`，全部失败时交给旧 `/cloudide` 路径兼容回退。
+    """
+    if material is None:
+        material = _cn_device_material(account)
+    uid = str(account.get('uid') or '')
+    token = str(account.get('token') or '').strip()
+    base_info = {
+        'DeviceID': material['deviceId'],
+        'MachineID': material['machineId'],
+        'DeviceType': 'PC',
+        'DeviceName': socket.gethostname() or '',
+        'DeviceModel': fingerprint.device_model(),
+        'DevicePublicKey': material['devicePublicKeyPEM'],
+        'DeviceBrand': fingerprint.device_manufacturer(),
+        'DeviceCPU': fingerprint.cpu_brand(),
+        'OSInfo': fingerprint.os_name(),
+        'OSVersion': fingerprint.os_version(),
+    }
+    errors: list[str] = []
+    for host in realm_hosts('cn', 'account'):
+        url = host + PATH_INTL_EXCHANGE_TOKEN
+        for spec in CN_BOUND_CLIENTS:
+            client_id = str(spec['client_id'])
+            version = str(spec['version'])
+            platform = str(spec['platform'])
+            info = dict(base_info, PlatformCode=platform,
+                        ClientVersion=version)
+            try:
+                proof = deviceproof.build_cn_bound_proof(
+                    PATH_INTL_EXCHANGE_TOKEN, client_id, refresh,
+                    material['deviceKeyPEM'])
+            except Exception as exc:  # noqa: BLE001 —— 签名失败只记入回退原因
+                errors.append('proof: %s' % str(exc)[:100])
+                continue
+            payload: dict[str, Any] = {
+                'ClientID': client_id,
+                'ClientSecret': '',
+                'RefreshToken': refresh,
+                'DeviceInfo': info,
+                'DeviceProof': proof,
+                'IDEVersion': version,
+            }
+            headers = {
+                'Content-Type': 'application/json',
+                'Accept': 'application/json',
+                'User-Agent': REALMS['cn']['ua'],
+                'x-cloudide-token': '',
+            }
+            if token:
+                headers['Authorization'] = f'Cloud-IDE-JWT {token}'
+            try:
+                status, text = await _send(
+                    account, 'cn', 'POST', url, payload, timeout, headers,
+                    auth=False)
+            except _NetworkError as exc:
+                errors.append('bound %s: %s' % (client_id, str(exc)[:120]))
+                continue
+            except Exception as exc:  # noqa: BLE001
+                errors.append('bound %s: %s' % (client_id, str(exc)[:120]))
+                continue
+            if status >= 400:
+                try:
+                    detail = _http_error(status, text).message
+                except Exception:  # noqa: BLE001
+                    detail = (text or '')[:140]
+                errors.append('bound %s HTTP %s: %s' % (
+                    client_id, status, str(detail)[:140]))
+                continue
+            text = (text or '').strip()
+            try:
+                parsed = json.loads(text) if text else {}
+            except ValueError as exc:
+                errors.append('bound %s parse: %s' % (
+                    client_id, str(exc)[:100]))
+                continue
+            result = parsed.get('Result') if isinstance(parsed, dict) else None
+            has_token = (
+                (isinstance(result, dict) and (result.get('Token') or result.get('token')))
+                or (isinstance(parsed, dict)
+                    and (parsed.get('Token') or parsed.get('token')))
+            )
+            if not isinstance(parsed, dict) or not has_token:
+                code = parsed.get('Code') or parsed.get('code') if isinstance(parsed, dict) else ''
+                msg = parsed.get('Message') or parsed.get('message') if isinstance(parsed, dict) else ''
+                errors.append('bound %s rejected: %s %s' % (
+                    client_id, code or '', str(msg or '')[:100]))
+                continue
+            try:
+                fresh = _token_result(
+                    parsed, 'cn', refresh, refresh_host=url, proof_used=True)
+            except PlatformError as exc:
+                errors.append('bound %s parse: %s' % (
+                    client_id, str(exc)[:100]))
+                continue
+            fresh.update({
+                'deviceId': material['deviceId'],
+                'machineId': material['machineId'],
+                'deviceKeyPEM': material['deviceKeyPEM'],
+                'devicePublicKeyPEM': material['devicePublicKeyPEM'],
+                'deviceInfo': info,
+                'deviceProofClient': client_id,
+                'deviceBound': True,
+            })
+            return fresh, errors
+    return None, errors
 
 
 async def exchange_token(account: dict, timeout: float = 30) -> dict:
@@ -394,8 +649,11 @@ async def exchange_token(account: dict, timeout: float = 30) -> dict:
     原子落盘（见 `store.save_account`），否则下次刷新必然失败。
 
     两个区的请求形状不同（2026-11-01 用真实 intl 账号验过）：
-      · 国内版：旧路径 `/cloudide/api/v3/trae/oauth/ExchangeToken`，
-        `ClientSecret: "-"`，不需要设备证明；
+      · 国内版：新版优先走 v3 `/trae/api/v3/oauth/ExchangeToken` 设备绑定
+        刷新（DeviceInfo + DeviceProof，按 `CN_BOUND_CLIENTS` 逐个尝试），
+        失败再回退旧 `/cloudide/api/v3/trae/oauth/ExchangeToken`
+        （`ClientSecret: "-"`，不需要设备证明；同时把设备材料写回账号，
+        下次刷新可升级为绑定刷新）；
       · 国际版：新路径 `/trae/api/v3/oauth/ExchangeToken`，
         `ClientSecret: ""`，必须带 `DeviceInfo` / `DeviceProof` /
         `IDEVersion`；签名原文用秒级时间戳 + `\\n` 连接。
@@ -413,55 +671,126 @@ async def exchange_token(account: dict, timeout: float = 30) -> dict:
             'RefreshToken': refresh,
             'IDEVersion': INTL_IDE_VERSION,
         }
-        proof = _device_proof(account, refresh)
+        proof = _device_proof(account, refresh, 'intl')
         if proof:
             payload.update(proof)
         headers = {'x-cloudide-token': token} if token else {}
-        parsed = await _request_hosts(account, realm, realm_hosts(realm, 'account'),
+        hosts = realm_hosts(realm, 'account')
+        parsed = await _request_hosts(account, realm, hosts,
                                       PATH_INTL_EXCHANGE_TOKEN, payload, timeout,
                                       headers, auth=False)
-    else:
-        payload = {
-            'ClientID': CLIENT_ID,
-            'RefreshToken': refresh,
-            'ClientSecret': CLIENT_SECRET,
-            'UserID': str(account.get('uid') or ''),
-        }
-        proof = None
-        parsed = await _request_hosts(account, realm, realm_hosts(realm, 'account'),
-                                      PATH_EXCHANGE_TOKEN, payload, timeout, {},
-                                      auth=False)
-    return {**_token_result(parsed, realm, refresh), 'deviceProofUsed': bool(proof)}
+        used = (hosts[0] + PATH_INTL_EXCHANGE_TOKEN) if hosts else ''
+        return _token_result(parsed, realm, refresh, refresh_host=used,
+                             proof_used=bool(proof))
+    bound_errors: list[str] = []
+    bind_enabled = (os.environ.get('TRAE_CN_DEVICE_BIND', '1').strip().lower()
+                    not in _CN_BIND_OFF)
+    # 设备材料（密钥 / 设备号 / 机器号）在绑定尝试之前就生成一次：绑定失败
+    # 回退旧路径时落盘的是**同一套**材料，下次刷新才能按同一设备升级绑定。
+    material = _cn_device_material(account)
+    if bind_enabled:
+        try:
+            bound, bound_errors = await _try_cn_bound_exchange(
+                account, refresh, timeout=timeout, material=material)
+        except Exception as exc:  # noqa: BLE001 —— 绑定失败继续走旧路径
+            bound, bound_errors = None, [
+                'bound exception: %s' % str(exc)[:140]]
+        if bound is not None:
+            return bound
+    payload = {
+        'ClientID': CLIENT_ID,
+        'RefreshToken': refresh,
+        'ClientSecret': CLIENT_SECRET,
+        'UserID': str(account.get('uid') or ''),
+    }
+    hosts = realm_hosts(realm, 'account')
+    parsed = await _request_hosts(account, realm, hosts, PATH_EXCHANGE_TOKEN,
+                                  payload, timeout, {}, auth=False)
+    used = (hosts[0] + PATH_EXCHANGE_TOKEN) if hosts else ''
+    fresh = _token_result(parsed, realm, refresh, refresh_host=used,
+                          proof_used=False)
+    fresh.update({
+        'deviceId': material['deviceId'],
+        'machineId': material['machineId'],
+        'deviceKeyPEM': material['deviceKeyPEM'],
+        'devicePublicKeyPEM': material['devicePublicKeyPEM'],
+        'deviceBound': False,
+    })
+    if bound_errors:
+        fresh['deviceBindError'] = '; '.join(bound_errors)[-400:]
+    return fresh
 
 
 async def exchange_token_by_auth_code(account: dict, auth_code: str,
                                       code_verifier: str,
                                       timeout: float = 30) -> dict:
-    """用授权页回调里的 `AuthCode` + 本机 PKCE verifier 换令牌（国际版）。
+    """用授权页回调里的 `AuthCode` + 本机 PKCE verifier 换令牌（双区）。
 
-    这就是国际版客户端自己的登录兑换：请求体只有
+    这就是客户端自己的登录兑换：请求体只有
     `ClientID / AuthCode / CodeVerifier / DeviceInfo / IDEVersion`，
     **不带 `DeviceProof`**（客户端本身也不签），但 `DeviceInfo` 仍要带设备公钥，
     上游据此把这次登录绑到同一台设备上。
 
+    CN 与 INTL 都走 `/trae/api/v3/oauth/ExchangeToken`；CN 的 `DeviceInfo`
+    按本机 3.4.42 客户端填充（15 位设备号 / 64 hex 机器号 / PKCS#8 密钥），
+    `IDEVersion` 用 `IDE_VERSION`；INTL 保持现有 19 位 / 3.6.4 契约。
     `AuthCode` 一次性且很快过期，兑换必须紧接着回调完成。
     """
     realm = normalize_realm(account.get('realm'))
-    if realm != 'intl':
-        raise PlatformError('只有国际版支持授权码兑换', status=400,
-                            code='auth_code_unsupported')
     code = str(auth_code or '').strip()
     verifier = str(code_verifier or '').strip()
     if not code or not verifier:
         raise PlatformError('授权码或 PKCE verifier 缺失，无法兑换', status=400,
                             code='no_auth_code')
+    if realm == 'cn':
+        material = _cn_device_material(account)
+        info = {
+            'DeviceID': material['deviceId'],
+            'MachineID': material['machineId'],
+            'PlatformCode': 'IDE_PC',
+            'DeviceType': 'PC',
+            'DeviceName': socket.gethostname() or '',
+            'DeviceModel': fingerprint.device_model(),
+            'ClientVersion': IDE_VERSION,
+            'DevicePublicKey': material['devicePublicKeyPEM'],
+            'DeviceBrand': fingerprint.device_manufacturer(),
+            'DeviceCPU': fingerprint.cpu_brand(),
+            'OSInfo': fingerprint.os_name(),
+            'OSVersion': fingerprint.os_version(),
+        }
+        payload: dict[str, Any] = {
+            'ClientID': CLIENT_ID,
+            'AuthCode': code,
+            'CodeVerifier': verifier,
+            'DeviceInfo': info,
+            'IDEVersion': IDE_VERSION,
+        }
+        hosts = realm_hosts(realm, 'account')
+        parsed = await _request_hosts(account, realm, hosts,
+                                      PATH_INTL_EXCHANGE_TOKEN, payload, timeout,
+                                      {'x-cloudide-token': ''}, auth=False)
+        used = (hosts[0] + PATH_INTL_EXCHANGE_TOKEN) if hosts else ''
+        fresh = _token_result(parsed, realm, refresh_host=used)
+        if not fresh.get('refreshToken'):
+            raise PlatformError('ExchangeToken 未返回 RefreshToken，无法保存账号',
+                                status=502, code='no_refresh_token',
+                                payload=parsed)
+        return {**fresh,
+                'deviceId': material['deviceId'],
+                'machineId': material['machineId'],
+                'deviceKeyPEM': material['deviceKeyPEM'],
+                'devicePublicKeyPEM': material['devicePublicKeyPEM'],
+                'deviceInfo': info,
+                'deviceBound': True,
+                'deviceProofUsed': False,
+                'authCodeUsed': True}
     device = _resolve_device(account)
     if not device:
         raise PlatformError(
             '账号缺少国际版设备密钥（deviceKeyPEM），无法完成授权码兑换。'
             '请重新走一次网页登录，或导入带设备密钥的账号。',
             status=400, code='login_device_key_missing')
-    payload: dict[str, Any] = {
+    payload = {
         'ClientID': CLIENT_ID,
         'AuthCode': code,
         'CodeVerifier': verifier,
@@ -529,7 +858,8 @@ async def fetch_user_info(account: dict, token: str, *, realm: str | None = None
     }
     # 国际版客户端上报的是当前版本（3.6.x）；国内版保持历史值。
     ide_version = INTL_IDE_VERSION if realm == 'intl' else IDE_VERSION
-    body = {'ReqSource': 'IDE', 'IDEVersion': ide_version}
+    body = {'ReqSource': 'IDE', 'IDEVersion': ide_version,
+            'GetUIDFusionInfo': True}
     parsed = await _request_hosts(account, realm, realm_hosts(realm, 'ug'),
                                   PATH_GET_USER_INFO, body, timeout, headers,
                                   auth=False)
@@ -1327,8 +1657,9 @@ def solo_headers(account: dict) -> dict[str, str]:
 
     与 IDE 数据面是两套画像：这条通道不认 `x-plugin-channel`，但要求
     `X-App-Version / X-Ide-Version-Code` 显式上报成 Agent 客户端，且
-    `X-Uid` 必填。照抄客户端的版本号是安全的（它本来就是公开常量），
-    设备号仍然按 uid 派生——随机设备号才是风控靶子。
+    `X-Uid` 必填。版本号 / 版本码取本机 CN 安装包（`IDE_VERSION` /
+    `IDE_VERSION_CODE`），设备头取本机真实硬件画像；设备号仍然按 uid
+    派生——随机设备号才是风控靶子。
 
     `X-Device-Id` 必须是合法十进制且 <= 2^52-2，否则上游稳定 4011
     （raccoon/coding2api `cdd3543568`）；按 uid 派生的值越界时在
@@ -1342,26 +1673,28 @@ def solo_headers(account: dict) -> dict[str, str]:
     device_headers = fingerprint.device_headers(uid)
     device_id = fingerprint.normalize_device_id(
         device_headers['X-Device-Id'], uid=uid, token=token)
+    brand = _strip_header_control(fingerprint.device_model())
     headers = {
         'Accept': 'text/event-stream',
         'Content-Type': 'application/json',
-        'User-Agent': 'Trae/0.1.61 antigravity-cockpit-tools',
+        'User-Agent': REALMS['cn']['ua'],
         'Authorization': f'Cloud-IDE-JWT {token}',
         'X-Cloudide-Token': token,
         'X-Ide-Token': token,
         'X-Uid': uid,
         'X-Machine-Id': device_headers['X-Machine-Id'],
         'X-App-Id': APP_ID,
-        'X-App-Version': 'default',
-        'X-Ide-Version': '0.1.61',
-        'X-Ide-Version-Code': '20260820',
-        'X-App-Version-Code': '20260820',
+        'X-App-Version': IDE_VERSION,
+        'X-Ide-Version': IDE_VERSION,
+        'X-Ide-Version-Code': IDE_VERSION_CODE,
+        'X-App-Version-Code': IDE_VERSION_CODE,
         'X-Ide-Version-Type': 'stable',
-        'X-Device-Type': 'windows',
+        'X-Device-Type': fingerprint.os_name(),
         # Agent 通道的设备头是**原样**上报（实测不 URL 编码也能通），
         # 与 IDE 数据面那套 encoded 画像不同。
         'X-OS-Version': fingerprint.os_version(),
-        'X-Device-Brand': '83DG',
+        'X-Device-Brand': brand,
+        'X-Device-Cpu': fingerprint.cpu_brand(),
         'Request-Traffic-Type': 'prod',
     }
     if device_id:
@@ -1630,9 +1963,35 @@ async def iter_solo_events(response: httpx.Response,
 
 
 # ── 任务 ────────────────────────────────────────────────────
+# 客户端 `hj()`：去掉设备头里会破坏 HTTP 头的控制字符，保留 \t（0x09）。
+_HEADER_CONTROL = {i: None for i in range(0x00, 0x09)}
+_HEADER_CONTROL.update({i: None for i in range(0x0A, 0x20)})
+_HEADER_CONTROL[0x7F] = None
+
+
+def _strip_header_control(value: object) -> str:
+    """按客户端同款规则清理设备头取值（去掉控制字符，保留普通字符）。"""
+    return str(value or '').translate(_HEADER_CONTROL)
+
+
 def _checkin_req_source(realm: str) -> int:
-    """客户端：国内版 1、国际版 2。"""
+    """客户端 `req_source`：IDE 1、SOLO 2；国际版历史约定 2。"""
     return 2 if normalize_realm(realm) == 'intl' else 1
+
+
+def _checkin_device_headers() -> dict[str, str]:
+    """签到端点的设备头，对齐客户端 `_applyUgDeviceHeaders`。
+
+    `X-Device-Id` 每次是新的签到号（由调用方覆盖）；其余四项来自
+    本机真实设备画像：品牌去控制字符、类型短名、系统营销名、当前版本。
+    """
+    return {
+        'X-Device-Id': fingerprint.checkin_device_id(),
+        'X-Device-Brand': _strip_header_control(fingerprint.device_model()),
+        'X-Device-Type': fingerprint.os_name(),
+        'X-Os-Version': fingerprint.os_version(),
+        'X-App-Version': IDE_VERSION,
+    }
 
 
 async def checkin_status(account: dict, *, realm: str | None = None,
@@ -1643,8 +2002,7 @@ async def checkin_status(account: dict, *, realm: str | None = None,
     data = await request_json(account, PATH_CHECKIN_STATUS,
                               {'req_source': _checkin_req_source(realm)},
                               realm=realm, base='ug', timeout=timeout,
-                              headers={'X-Device-Id':
-                                       fingerprint.checkin_device_id()})
+                              headers=_checkin_device_headers())
     return data if isinstance(data, dict) else {}
 
 
@@ -1718,8 +2076,17 @@ async def checkin_credited(account: dict, *, realm: str | None = None,
     if not REALMS[realm]['supports_checkin']:
         return None
     path = PATH_ENT_USAGE_V2 if realm == 'cn' else PATH_ENT_USAGE_V1
+    if realm == 'cn':
+        body: dict[str, Any] = {
+            'require_usage': True,
+            'req_source': _checkin_req_source(realm),
+        }
+        base = 'ug'
+    else:
+        body = {}
+        base = 'pay'
     try:
-        data = await request_json(account, path, {}, realm=realm, base='pay',
+        data = await request_json(account, path, body, realm=realm, base=base,
                                   timeout=timeout)
     except PlatformError:
         return None
@@ -1765,8 +2132,7 @@ async def claim_checkin(account: dict, *, realm: str | None = None,
         raw = await request_json(account, PATH_CHECKIN_CLAIM,
                                  {'req_source': _checkin_req_source(realm)},
                                  realm=realm, base='ug', timeout=timeout,
-                                 headers={'X-Device-Id':
-                                          fingerprint.checkin_device_id()})
+                                 headers=_checkin_device_headers())
         after = await checkin_status(account, realm=realm, timeout=timeout)
         if after.get('checked_in') is True:
             break
@@ -1808,17 +2174,47 @@ async def fetch_usage(account: dict, *, realm: str | None = None,
     return data if isinstance(data, dict) else {}
 
 
+def _cn_device_id(account: dict) -> str:
+    """账号在 CN 数据面的设备号（与 `auth_headers` 同口径，15 位十进制）。"""
+    realm = 'cn'
+    uid = str(account.get('uid') or '')
+    device_id = str(account.get('deviceId') or account.get('device_id')
+                    or '').strip()
+    machine_id = str(account.get('machineId') or account.get('machine_id')
+                     or '').strip()
+    normalized, _ = fingerprint.cn_chat_device(uid, device_id, machine_id)
+    return normalized
+
+
 async def fetch_entitlement(account: dict, *, realm: str | None = None,
                             timeout: float = 45, strict: bool = False) -> dict:
-    """权益包 / 付费状态；任一失败只记进 errors，不打断主链路。"""
+    """权益包 / 付费状态；任一失败只记进 errors，不打断主链路。
+
+    CN 新版客户端（3.4.42）两个端点都走 `ug` 主机（`api.trae.cn`）：
+    `ide_user_ent_usage` 的请求体带 `require_usage/req_source`，
+    `ide_user_pay_status` 走 v2 并带 `trae_client/device_id`。
+    INTL 保持 v1 + `pay` 主机 + 空请求体。
+    """
     realm = normalize_realm(realm or account.get('realm'))
     out: dict[str, Any] = {'realm': realm, 'ent_usage': None,
                            'pay_status': None, 'errors': []}
-    ent_path = PATH_ENT_USAGE_V2 if realm == 'cn' else PATH_ENT_USAGE_V1
-    for key, path in (('ent_usage', ent_path), ('pay_status', PATH_PAY_STATUS)):
+    if realm == 'cn':
+        specs = (
+            ('ent_usage', PATH_ENT_USAGE_V2,
+             {'require_usage': True,
+              'req_source': _checkin_req_source(realm)}, 'ug'),
+            ('pay_status', PATH_PAY_STATUS_V2,
+             {'trae_client': 'IDE', 'device_id': _cn_device_id(account)}, 'ug'),
+        )
+    else:
+        specs = (
+            ('ent_usage', PATH_ENT_USAGE_V1, {}, 'pay'),
+            ('pay_status', PATH_PAY_STATUS, {}, 'pay'),
+        )
+    for key, path, body, base in specs:
         try:
-            out[key] = await request_json(account, path, {}, realm=realm,
-                                          base='pay', timeout=timeout)
+            out[key] = await request_json(account, path, body, realm=realm,
+                                          base=base, timeout=timeout)
         except PlatformError as exc:
             if strict:
                 raise
@@ -1889,7 +2285,17 @@ async def fetch_consumed(account: dict, *, realm: str | None = None,
     """
     realm = normalize_realm(realm or account.get('realm'))
     path = PATH_ENT_USAGE_V2 if realm == 'cn' else PATH_ENT_USAGE_V1
-    data = await request_json(account, path, {}, realm=realm, base='pay',
+    if realm == 'cn':
+        # 本机 `_postApi` 走 `ug` 主机（api.trae.cn），请求体带 usage/req_source。
+        body: dict[str, Any] = {
+            'require_usage': True,
+            'req_source': _checkin_req_source(realm),
+        }
+        base = 'ug'
+    else:
+        body = {}
+        base = 'pay'
+    data = await request_json(account, path, body, realm=realm, base=base,
                               timeout=timeout)
     if not isinstance(data, dict):
         return None

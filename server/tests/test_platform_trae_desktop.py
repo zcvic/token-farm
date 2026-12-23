@@ -111,6 +111,28 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(account['email'], 'a@example.com')
         self.assertEqual(account['desktopPath'], str(self.storage))
 
+    def test_read_devices_include_storage_uid(self) -> None:
+        self._write_storage({
+            'iCubeAuthInfo://icube.cloudide': icube.encode(_body(
+                userId='362158766174009')),
+            'iCubeAuthInfo://icube-dc:520526416612811': icube.encode({
+                'privateKeyPEM': '-----BEGIN PRIVATE KEY-----\ncn\n'
+                                 '-----END PRIVATE KEY-----',
+                'publicKeyPEM': '-----BEGIN PUBLIC KEY-----\npub\n'
+                                '-----END PUBLIC KEY-----',
+            }),
+            'telemetry.machineId': 'b' * 64,
+        })
+        devices = desktop.read_devices()
+        self.assertEqual(len(devices), 1)
+        device = devices[0]
+        self.assertEqual(device['realm'], 'cn')
+        self.assertEqual(device['holderId'], '520526416612811')
+        self.assertEqual(device['uid'], '362158766174009')
+        self.assertEqual(device['machineId'], 'b' * 64)
+        self.assertIn('BEGIN PRIVATE KEY', device['privateKeyPEM'])
+        self.assertIn('BEGIN PUBLIC KEY', device['publicKeyPEM'])
+
     def test_read_accounts_skips_broken_blob(self) -> None:
         self._write_storage({'iCubeAuthInfo://icube.cloudide': 'broken',
                              'other.setting': 1})
@@ -440,6 +462,19 @@ class BundleImportTest(unittest.TestCase):
         self.assertEqual(account['deviceKeyPEM'], 'PEM-X')
         self.assertEqual(account['deviceId'], 'holder-9')
         self.assertEqual(account['machineId'], 'machine-9')
+
+    def test_decode_bundle_attaches_cn_device_key(self) -> None:
+        files = [self._file('storage.json', {
+            'iCubeAuthInfo://icube.cloudide': icube.encode(_body()),
+            'iCubeAuthInfo://icube-dc:520526416612811': icube.encode({
+                'privateKeyPEM': 'PEM-CN', 'publicKeyPEM': 'PUB-CN'}),
+            'telemetry.machineId': 'b' * 64,
+        })]
+        account = desktop.decode_bundle(files)[0]
+        self.assertEqual(account['realm'], 'cn')
+        self.assertEqual(account['deviceKeyPEM'], 'PEM-CN')
+        self.assertEqual(account['deviceId'], '520526416612811')
+        self.assertEqual(account['machineId'], 'b' * 64)
 
     def test_decode_bundle_reads_realm_named_temp_token(self) -> None:
         accounts = desktop.decode_bundle([

@@ -283,3 +283,56 @@
 #     0.25、预留夹紧）均依赖参考仓面板契约或 agent-v3/v5 预检，本仓无对应实现，
 #     不取。
 
+# 已落地（trae，2026-12-23，8cc0f5eb98 设备绑定协议对齐本机 Trae CN 3.4.42）
+#   · 事实来源：本机 `Trae CN/resources/app/out/main.js` 与 `product.json`
+#     （appVersion 3.4.42 / tronBuildVersion 2.3.122315 / quality stable /
+#     packageType TRAE_CN）；不以「整齐」为由改既有主机/路径约定。
+#   · 刷新链路：CN 先尝试 v3 `/trae/api/v3/oauth/ExchangeToken` 设备绑定刷新
+#     （`CN_BOUND_CLIENTS`：SOLO 0.1.64 `en1oxy7wnw8j9n` + IDE 3.4.42
+#     `ono9krqynydwx5`，DeviceInfo + DeviceProof；P-256 默认 PKCS#8），每个
+#     host×client 独立捕获错误；失败回退旧
+#     `/cloudide/api/v3/trae/oauth/ExchangeToken`，并把同一套设备材料与
+#     `deviceBindError` 落回账号。`_cn_device_material` / `_try_cn_bound_exchange`
+#     在 client.py；国际版保持 v3 + DeviceProof + 19 位设备号 / 3.6.4 契约。
+#   · 设备头：CN `auth_headers` 恒归一 15 位十进制设备号 + 64 hex 机器号
+#     （`fingerprint.cn_chat_device`）；`solo_headers` 对齐 `Trae CN/3.4.42`、
+#     `IDE_VERSION=3.4.42` / `IDE_VERSION_CODE=20260212` 与本机 os/cpu/device
+#     画像，保留 `normalize_device_id`（ASCII 十进制且 <= 2^52-2）、
+#     `X-Machine-Id` / `X-Uid` 约定。
+#   · 登录：双区 PKCE（S256，48 字节 verifier）；CN URL 取本机字段
+#     `auth_from=trae`（solo 产品为 `solo` 并追加 `hide_saas_login=true`）、
+#     省略 `x_env`（仅 BOE 传）、`x_device_brand=device_model()`、
+#     `x_device_type=os_name()`、`x_os_version=os_version()`（对齐 Node
+#     `os.version()`，不再追加 EditionID）、`x_app_type=stable`；尾部
+#     `doubao_passport=1&loginScope=toc`（非 `Ci.TRAE` 产品为 `loginScope=tob`）。
+#     CN 面板身份存 `device-cn.json`（15 位设备号 + PKCS#8 密钥），INTL 保持
+#     `device.json` 与 19 位契约。`exchange_token_by_auth_code` 双区支持：CN
+#     用 `PlatformCode=IDE_PC` / `IDE_VERSION` / CN DeviceInfo，不带 DeviceProof；
+#     `_finish` 落盘 `deviceBound/deviceInfo/deviceProofClient/deviceProofUsed/
+#     deviceBindError/refreshHost/tokenExpireDuration/userJwt` 等。
+#   · 协议体/主机：`fetch_user_info` body 带 `GetUIDFusionInfo: true`；
+#     `fetch_entitlement` CN 走 `PATH_ENT_USAGE_V2` + `{require_usage, req_source}`
+#     与 `PATH_PAY_STATUS_V2` + `{trae_client: 'IDE', device_id}`、base `ug`；
+#     `fetch_consumed` / `checkin_credited` CN 同样带 `{require_usage, req_source}`、
+#     base `ug`；INTL 保持 v1 / `{}` / base `pay`（`Path`/`base` 为测试契约）。
+#     签到 status/claim 追加 `X-Device-Brand`（去控制字符）/`X-Device-Type`/
+#     `X-Os-Version`/`X-App-Version`，保留每次新 `X-Device-Id` 与确认延迟重试；
+#     `fetch_usage_group` 仍 base `pay`。
+#   · 存储/导入：`store.device_identity_path/read_device_identity/
+#     save_device_identity` 按 realm 隔离并兼容旧 `device.json`（默认 intl）；
+#     `desktop._devices_from_storage` 补 `uid`（同一 storage 的 cloudide
+#     `userId`，`holderId == uid` 时优先），`decode_bundle` 双区附加设备私钥；
+#     `adapter.import_account` 保留设备绑定字段，`_ensure_token` 刷新合并过滤
+#     空值避免覆盖绑定材料。
+#   · 4011：`_http_error` 与流内 error 统一判为 503 `endpoint_rate_limited`，
+#     适配器直接终止请求（不冷却账号、不换号）；签到静默丢弃确认重试、4008/
+#     4015/4019 风控处理、SOLO `function`/`config_name`、缓存用量统计、企业账号
+#     保护与 refreshToken 原子轮换保持不变。
+#   · 回归：test_platform_trae_client.py（AuthHeadersTest 改 CN 口径，新增
+#     ClientProtocolAlignTest）、test_platform_trae_deviceproof.py（CN 授权码
+#     兑换）、test_platform_trae_login.py（CN PKCE/URL/面板身份/授权码）、
+#     test_platform_trae_store.py / test_platform_trae_desktop.py /
+#     test_platform_trae_adapter.py（设备身份按区隔离、CN 设备附加、绑定字段）；
+#     全套 test_platform_trae_*.py 485 tests OK。未同步 #20 v5 通道 / #28 面板
+#     积分明细与上下文估算 / `4f7e9836e1` agent-v3 传输（本仓无对应通道）。
+

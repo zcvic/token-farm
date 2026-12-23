@@ -258,20 +258,18 @@ def _public_point_bytes(point: tuple[int, int]) -> bytes:
             + point[1].to_bytes(32, 'big'))
 
 
-def generate_keypair() -> dict[str, str]:
-    """生成一把随机 P-256 设备密钥，返回 PKCS#8 / SPKI 两份 PEM。
+def generate_keypair(*, sec1: bool = False) -> dict[str, str]:
+    """生成一把随机 P-256 设备密钥，返回私钥 / SPKI 两份 PEM。
 
-    为什么需要它：客户端启动时自己生成密钥对（`Oxe()`），并没有要求先登录。
-    面板在没装客户端的机器上也要能完成国际版网页登录与后续刷新，所以这里
-    按同一形状生成一套**面板级**设备身份，登录时上报公钥、之后用私钥签
-    `DeviceProof`。私钥只会被调用方写进 `data/`（gitignore）与账号文件，
-    不会出现在任何接口响应或日志里。
+    默认私钥为 PKCS#8（`BEGIN PRIVATE KEY`，与国际版客户端 `icube-dc`
+    同形）；`sec1=True` 输出 `BEGIN EC PRIVATE KEY`（CN 新版客户端签发
+    设备绑定时同形）。两者都能被 `ec_private_key_from_pem` 解析。
     """
     scalar = secrets.randbelow(P256_N - 1) + 1
     point = p256_public_point(scalar)
     algorithm = _der_encode_tlv(0x30, _OID_EC_PUBLIC_KEY + _OID_PRIME256V1)
     # SEC1 ECPrivateKey：version / privateKey / [0] parameters / [1] publicKey
-    sec1 = _der_encode_tlv(0x30, b''.join((
+    sec1_der = _der_encode_tlv(0x30, b''.join((
         b'\x02\x01\x01',
         _der_encode_tlv(0x04, scalar.to_bytes(32, 'big')),
         _der_encode_tlv(0xA0, _OID_PRIME256V1),
@@ -282,13 +280,16 @@ def generate_keypair() -> dict[str, str]:
     private_der = _der_encode_tlv(0x30, b''.join((
         b'\x02\x01\x00',
         algorithm,
-        _der_encode_tlv(0x04, sec1),
+        _der_encode_tlv(0x04, sec1_der),
     )))
     # SubjectPublicKeyInfo：AlgorithmIdentifier / BIT STRING
     public_der = _der_encode_tlv(0x30, algorithm + _der_encode_tlv(
         0x03, b'\x00' + _public_point_bytes(point)))
+    private_pem = _pem_encode('PRIVATE KEY', private_der)
+    if sec1:
+        private_pem = _pem_encode('EC PRIVATE KEY', sec1_der)
     return {
-        'privateKeyPEM': _pem_encode('PRIVATE KEY', private_der),
+        'privateKeyPEM': private_pem,
         'publicKeyPEM': _pem_encode('PUBLIC KEY', public_der),
     }
 
@@ -326,7 +327,15 @@ def _os_name() -> str:
 
 def device_info(uid: str, *, device_id: str | None = None,
                 machine_id: str | None = None, public_key_pem: str | None = None,
-                ide_version: str | None = None) -> dict[str, str]:
+                ide_version: str | None = None,
+                platform_code: str = 'IDE_PC',
+                client_version: str | None = None,
+                device_name: str | None = None,
+                device_model: str | None = None,
+                device_brand: str | None = None,
+                device_cpu: str | None = None,
+                os_info: str | None = None,
+                os_version: str | None = None) -> dict[str, str]:
     """与客户端同形的设备信息。
 
     设备号优先取客户端 storage.json：
@@ -334,21 +343,27 @@ def device_info(uid: str, *, device_id: str | None = None,
       · MachineID = `telemetry.machineId`。
     没有客户端时用面板自己生成的稳定设备身份（见 `generate_keypair` 与
     `store.read_device_identity`）；按 uid 派生只是最后的兜底（服务端会回 20405）。
+    CN 设备绑定按客户端实测字段填充：DeviceName/DeviceModel/DeviceBrand/
+    DeviceCPU/OSInfo/OSVersion 都取本机真实值，旧调用保持原默认值。
     """
     uid = str(uid or '')
     return {
         'DeviceID': str(device_id or fingerprint.device_id(uid)),
         'MachineID': str(machine_id or fingerprint.machine_id(uid)),
-        'PlatformCode': 'IDE_PC',
+        'PlatformCode': str(platform_code or 'IDE_PC'),
         'DeviceType': 'PC',
-        'DeviceName': socket.gethostname() or 'Windows',
-        'DeviceModel': fingerprint._hardware_brand(),
-        'ClientVersion': str(ide_version or INTL_IDE_VERSION),
+        'DeviceName': str(device_name if device_name is not None
+                          else (socket.gethostname() or 'Windows')),
+        'DeviceModel': str(device_model if device_model is not None
+                           else fingerprint._hardware_brand()),
+        'ClientVersion': str(client_version or ide_version or INTL_IDE_VERSION),
         'DevicePublicKey': str(public_key_pem or ''),
-        'DeviceBrand': fingerprint._hardware_brand(),
-        'DeviceCPU': 'Intel',
-        'OSInfo': _os_name(),
-        'OSVersion': fingerprint._os_version(),
+        'DeviceBrand': str(device_brand if device_brand is not None
+                           else fingerprint._hardware_brand()),
+        'DeviceCPU': str(device_cpu if device_cpu is not None else 'Intel'),
+        'OSInfo': str(os_info if os_info is not None else _os_name()),
+        'OSVersion': str(os_version if os_version is not None
+                         else fingerprint._os_version()),
     }
 
 
@@ -391,6 +406,33 @@ def build_device_proof(account: dict[str, Any], *, method: str = 'POST',
             ide_version=ide_version),
         'DeviceProof': {'Signature': signature, 'Timestamp': stamp,
                         'Nonce': random_part},
+    }
+
+
+def build_cn_bound_proof(path: str, client_id: str, refresh_token: str,
+                         private_key_pem: str, timestamp: int | None = None,
+                         nonce: str | None = None, *,
+                         method: str = 'POST') -> dict[str, Any]:
+    """CN 新版 `/trae/api/v3/oauth/ExchangeToken` 的 `DeviceProof`。
+
+    签名原文与客户端一致：
+    `POST\\n<path>\\n<ClientID>\\n<RefreshToken>\\n<ts 秒>\\n<nonce>`
+    返回 `{Signature, Timestamp, Nonce}`，可直接放进请求体。
+    """
+    pem = str(private_key_pem or '').strip()
+    if not pem:
+        raise ValueError('缺少设备私钥，无法签名 CN DeviceProof')
+    scalar = ec_private_key_from_pem(pem)
+    stamp = int(timestamp) if timestamp is not None else int(time.time())
+    random_part = str(nonce if nonce is not None
+                      else secrets.token_hex(16))
+    message = proof_message(method, path, client_id, refresh_token, stamp,
+                            random_part)
+    r, s = p256_sign(scalar, message)
+    return {
+        'Signature': base64.b64encode(der_encode_signature(r, s)).decode('ascii'),
+        'Timestamp': stamp,
+        'Nonce': random_part,
     }
 
 

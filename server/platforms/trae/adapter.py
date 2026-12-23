@@ -433,7 +433,11 @@ class TraeAdapter(PlatformAdapter):
                 raise PlatformError(f'刷新令牌失败：{exc}', status=502,
                                     code='refresh_failed') from exc
             self._clear_failure(uid)
-            saved = store.save_account({**fresh_read, **fresh})
+            # 刷新结果里的空串 / None 不能覆盖账号上已有的设备绑定材料：
+            # 绑定失败回退旧路径时 `deviceBindError` 等字段并非每次都有。
+            fresh_clean = {k: v for k, v in fresh.items()
+                           if v is not None and v != ''}
+            saved = store.save_account({**fresh_read, **fresh_clean})
             if saved.get('desktopPath') and runtime_settings.desktop_sync(self.name):
                 desktop.sync(saved)
             return saved
@@ -519,6 +523,17 @@ class TraeAdapter(PlatformAdapter):
             'machineId': _pick(raw, 'machineId') or old.get('machineId', ''),
             'devicePublicKeyPEM': deviceproof.public_pem_for(device_key, device_public),
         }
+        # 设备绑定刷新信息：v3 绑定结果需要随账号落盘，重新导入只有令牌的
+        # 账号时保留旧值；空值不覆盖已有材料。
+        for key in ('deviceBound', 'deviceInfo', 'deviceProofClient',
+                    'deviceProofUsed', 'deviceBindError', 'refreshHost',
+                    'tokenExpireDuration', 'userJwt', 'authCodeUsed'):
+            value = raw.get(key)
+            if value is None or value == '' or value == {}:
+                value = old.get(key)
+            if value is None or value == '' or value == {}:
+                continue
+            account[key] = value
         self._credits.pop(uid, None)
         return store.public_account(store.save_account(account))
 

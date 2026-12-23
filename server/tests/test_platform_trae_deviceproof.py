@@ -378,12 +378,47 @@ class AuthCodeExchangeTest(unittest.TestCase):
         self.assertEqual(getattr(ctx.exception, 'code', ''),
                          'login_device_key_missing')
 
-    def test_cn_is_rejected(self) -> None:
-        with self.assertRaises(Exception) as ctx:
-            _run(client.exchange_token_by_auth_code(
-                {'uid': 'u1', 'realm': 'cn'}, 'code-1', 'verifier-1'))
-        self.assertEqual(getattr(ctx.exception, 'code', ''),
-                         'auth_code_unsupported')
+    def test_cn_exchanges_auth_code(self) -> None:
+        """国内版同样走 v3 兑换：DeviceInfo 用 15 位设备号 / CN 版本。"""
+        seen = self._exchange(
+            {'uid': 'u1', 'realm': 'cn'}, [])
+        body = seen['body']
+        self.assertEqual(seen['realm'], 'cn')
+        self.assertEqual(seen['path'], client.PATH_INTL_EXCHANGE_TOKEN)
+        self.assertEqual(body['ClientID'], client.CLIENT_ID)
+        self.assertEqual(body['AuthCode'], 'code-1')
+        self.assertEqual(body['CodeVerifier'], 'verifier-1')
+        self.assertEqual(body['IDEVersion'], client.IDE_VERSION)
+        self.assertNotIn('DeviceProof', body)
+        info = body['DeviceInfo']
+        device, machine = client.fingerprint.cn_chat_device('u1', '', '')
+        self.assertEqual(info['DeviceID'], device)
+        self.assertTrue(device.isdigit() and len(device) == 15)
+        self.assertEqual(info['MachineID'], machine)
+        self.assertEqual(info['ClientVersion'], client.IDE_VERSION)
+        self.assertEqual(info['PlatformCode'], 'IDE_PC')
+        self.assertIn('BEGIN PUBLIC KEY', info['DevicePublicKey'])
+        self.assertEqual(seen['headers'], {'x-cloudide-token': ''})
+        fresh = seen['fresh']
+        self.assertEqual(fresh['token'], 'new-token')
+        self.assertEqual(fresh['refreshToken'], 'new-refresh')
+        self.assertTrue(fresh['authCodeUsed'])
+        self.assertFalse(fresh['deviceProofUsed'])
+        self.assertTrue(fresh['deviceBound'])
+        self.assertEqual(fresh['deviceId'], device)
+        self.assertEqual(fresh['machineId'], machine)
+        self.assertIn('BEGIN PRIVATE KEY', fresh['deviceKeyPEM'])
+        self.assertEqual(fresh['deviceInfo'], info)
+
+    def test_cn_reuses_account_device(self) -> None:
+        seen = self._exchange(
+            {'uid': 'u1', 'realm': 'cn', 'deviceId': '520526416612811',
+             'machineId': 'b' * 64,
+             'deviceKeyPEM': pkcs8_pem(TEST_SCALAR)}, [])
+        info = seen['body']['DeviceInfo']
+        self.assertEqual(info['DeviceID'], '520526416612811')
+        self.assertEqual(info['MachineID'], 'b' * 64)
+        self.assertEqual(seen['fresh']['deviceId'], '520526416612811')
 
 
 if __name__ == '__main__':

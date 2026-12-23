@@ -119,13 +119,18 @@ class EndpointRateLimitTest(unittest.TestCase):
 
 
 class AuthHeadersTest(unittest.TestCase):
-    """设备头必须跟着账号走：网页登录绑定的设备不能被 uid 派生值替换。"""
+    """设备头必须跟着账号走：网页登录绑定的设备不能被 uid 派生值替换。
+
+    国内版数据面的设备号是 15 位十进制 + 64 hex 机器号（见
+    `fingerprint.cn_chat_device`），国际版沿用 19 位客户端契约。
+    """
 
     def test_default_device_headers_are_uid_derived(self) -> None:
         headers = client.auth_headers({'uid': '1839902393428953', 'token': 't'})
-        self.assertEqual(headers['X-Device-Id'], '1839902393428953')
-        self.assertEqual(headers['X-Machine-Id'],
-                         client.fingerprint.machine_id('1839902393428953'))
+        device, machine = client.fingerprint.cn_chat_device(
+            '1839902393428953', '', '')
+        self.assertEqual(headers['X-Device-Id'], device)
+        self.assertEqual(headers['X-Machine-Id'], machine)
 
     def test_login_device_overrides_derived_identity(self) -> None:
         headers = client.auth_headers({
@@ -139,7 +144,9 @@ class AuthHeadersTest(unittest.TestCase):
     def test_blank_login_device_falls_back(self) -> None:
         headers = client.auth_headers({'uid': '42', 'token': 't',
                                        'deviceId': '  ', 'machineId': ''})
-        self.assertEqual(headers['X-Device-Id'], '42')
+        device, _ = client.fingerprint.cn_chat_device('42', '', '')
+        self.assertEqual(headers['X-Device-Id'], device)
+        self.assertTrue(device.isdigit() and len(device) == 15)
 
 
 class SoloDeviceIdTest(unittest.TestCase):
@@ -248,6 +255,126 @@ class CheckinDeviceIdTest(unittest.TestCase):
     def _assert_legal_fresh(self, value: str) -> None:
         self.assertTrue(value.isascii() and value.isdigit())
         self.assertTrue(self.MIN <= int(value) <= self.MAX)
+
+
+class ClientProtocolAlignTest(unittest.TestCase):
+    """对齐本机 Trae CN 3.4.42 的请求头 / 请求体 / 主机。"""
+
+    def test_checkin_carries_client_device_headers(self) -> None:
+        headers = client._checkin_device_headers()
+        fp = client.fingerprint
+        self.assertEqual(headers['X-Device-Brand'], fp.device_model())
+        self.assertEqual(headers['X-Device-Type'], fp.os_name())
+        self.assertEqual(headers['X-Os-Version'], fp.os_version())
+        self.assertEqual(headers['X-App-Version'], client.IDE_VERSION)
+        self.assertTrue(headers['X-Device-Id'].isdigit())
+
+    def test_checkin_control_chars_are_stripped(self) -> None:
+        with mock.patch.object(client.fingerprint, 'device_model',
+                               return_value='ab\x00\x07\ncd\t'):
+            headers = client._checkin_device_headers()
+        self.assertEqual(headers['X-Device-Brand'], 'abcd\t')
+
+    def test_checkin_req_source_and_body(self) -> None:
+        seen: list[dict] = []
+
+        async def fake(account, path, body=None, **kw):  # noqa: ANN001, ANN202
+            seen.append({'path': path, 'body': body, 'base': kw.get('base'),
+                         'headers': kw.get('headers') or {}})
+            return {'checked_in': False}
+
+        with mock.patch.object(client, 'request_json', new=fake):
+            _run(client.checkin_status({'realm': 'cn'}))
+            _run(client.checkin_status({'realm': 'intl'}))
+        self.assertEqual(seen[0]['body'], {'req_source': 1})
+        self.assertEqual(seen[0]['base'], 'ug')
+        self.assertEqual(seen[1]['body'], {'req_source': 2})
+        self.assertIn('X-Device-Id', seen[0]['headers'])
+
+    def test_cn_entitlement_uses_v2_and_ug_host(self) -> None:
+        seen: list[dict] = []
+
+        async def fake(account, path, body=None, **kw):  # noqa: ANN001, ANN202
+            seen.append({'path': path, 'body': body, 'base': kw.get('base')})
+            return {'ok': True}
+
+        account = {'realm': 'cn', 'uid': '42',
+                   'deviceId': '520526416612811', 'machineId': 'a' * 64}
+        with mock.patch.object(client, 'request_json', new=fake):
+            _run(client.fetch_entitlement(account))
+        self.assertEqual([item['path'] for item in seen],
+                         [client.PATH_ENT_USAGE_V2, client.PATH_PAY_STATUS_V2])
+        self.assertEqual(seen[0]['body'],
+                         {'require_usage': True, 'req_source': 1})
+        self.assertEqual(seen[0]['base'], 'ug')
+        self.assertEqual(seen[1]['body'],
+                         {'trae_client': 'IDE', 'device_id': '520526416612811'})
+        self.assertEqual(seen[1]['base'], 'ug')
+
+    def test_intl_entitlement_keeps_v1_pay_host(self) -> None:
+        seen: list[dict] = []
+
+        async def fake(account, path, body=None, **kw):  # noqa: ANN001, ANN202
+            seen.append({'path': path, 'body': body, 'base': kw.get('base')})
+            return {}
+
+        with mock.patch.object(client, 'request_json', new=fake):
+            _run(client.fetch_entitlement({'realm': 'intl', 'uid': '42'}))
+        self.assertEqual([item['path'] for item in seen],
+                         [client.PATH_ENT_USAGE_V1, client.PATH_PAY_STATUS])
+        self.assertEqual([item['body'] for item in seen], [{}, {}])
+        self.assertEqual([item['base'] for item in seen], ['pay', 'pay'])
+
+    def test_cn_consumed_and_credited_bodies(self) -> None:
+        seen: list[dict] = []
+
+        async def fake(account, path, body=None, **kw):  # noqa: ANN001, ANN202
+            seen.append({'path': path, 'body': body, 'base': kw.get('base')})
+            return {'usage_summary': {'consumed_amount': 0},
+                    'user_entitlement_pack_list': []}
+
+        with mock.patch.object(client, 'request_json', new=fake):
+            _run(client.fetch_consumed({'realm': 'cn'}))
+            _run(client.checkin_credited({'realm': 'cn'}))
+        expected_body = {'require_usage': True, 'req_source': 1}
+        for item in seen:
+            self.assertEqual(item['path'], client.PATH_ENT_USAGE_V2)
+            self.assertEqual(item['body'], expected_body)
+            self.assertEqual(item['base'], 'ug')
+
+    def test_fetch_user_info_asks_for_uid_fusion(self) -> None:
+        seen: list[dict] = []
+
+        async def fake(account, realm, hosts, path, body, timeout, headers,
+                       *, method='POST', auth=True):  # noqa: ANN001, ANN202
+            seen.append({'realm': realm, 'hosts': hosts, 'path': path,
+                         'body': body, 'headers': headers})
+            return {'Result': {'UserID': '42'}}
+
+        with mock.patch.object(client, '_request_hosts', new=fake):
+            _run(client.fetch_user_info({'realm': 'cn'}, 'tok'))
+            _run(client.fetch_user_info({'realm': 'intl'}, 'tok'))
+        self.assertEqual(seen[0]['body'],
+                         {'ReqSource': 'IDE', 'IDEVersion': client.IDE_VERSION,
+                          'GetUIDFusionInfo': True})
+        self.assertEqual(seen[1]['body']['IDEVersion'],
+                         client.INTL_IDE_VERSION)
+        self.assertTrue(seen[1]['body']['GetUIDFusionInfo'])
+        self.assertEqual(seen[0]['path'], client.PATH_GET_USER_INFO)
+
+    def test_solo_headers_use_cn_client_version_and_device(self) -> None:
+        headers = client.solo_headers({'uid': '1839902393428953', 'token': 't'})
+        self.assertEqual(headers['User-Agent'], 'Trae CN/3.4.42')
+        self.assertEqual(headers['X-App-Version'], client.IDE_VERSION)
+        self.assertEqual(headers['X-Ide-Version'], client.IDE_VERSION)
+        self.assertEqual(headers['X-Ide-Version-Code'], client.IDE_VERSION_CODE)
+        self.assertEqual(headers['X-App-Version-Code'], client.IDE_VERSION_CODE)
+        self.assertEqual(headers['X-Device-Type'], client.fingerprint.os_name())
+        self.assertEqual(headers['X-OS-Version'], client.fingerprint.os_version())
+        self.assertEqual(headers['X-Device-Brand'],
+                         client._strip_header_control(
+                             client.fingerprint.device_model()))
+        self.assertEqual(headers['X-Device-Cpu'], client.fingerprint.cpu_brand())
 
 
 class BodyTest(unittest.TestCase):

@@ -1,16 +1,21 @@
 """Trae 网页登录：本机回环回调 + 浏览器授权。
 
-两个区的授权流程不一样（2026-11-01 从真实客户端逆向确认）：
+两个区都走 PKCE（2026-12 按本机 Trae CN 3.4.42 / 国际版客户端逆向确认）：
 
-  · **国内版**：不带 `code_challenge`，授权页走 refreshToken 分支，回调直接
-    给 `refreshToken`，复用 `client.exchange_token` 轮换即可，不需要设备证明。
-  · **国际版**：客户端**始终**带 PKCE（S256）。授权页回调给的是
-    `authCodeInfo`（内含一次性 `AuthCode`），本机用自己保存的 `code_verifier`
-    调 `client.exchange_token_by_auth_code` 兑换；请求体带 `DeviceInfo`，
-    **不带** `DeviceProof`。设备身份优先复用本机国际版客户端（`icube-dc`
-    密钥 + `telemetry.machineId`）；本机没有客户端时，面板自己生成一套
-    稳定的 P-256 密钥对 / 19 位设备号 / 64 位机器号并保存在
-    `data/platforms/trae/device.json`，因此远程部署或全新机器也能直接登录。
+  · 授权 URL 始终带 `code_challenge` / `code_challenge_method=S256`；授权页
+    回调给 `authCodeInfo`（内含一次性 `AuthCode`）时，用本机保存的
+    `code_verifier` 调 `client.exchange_token_by_auth_code` 兑换。若授权页
+    直接给了 `refreshToken`（老版本 / 某些渠道），退回 `client.exchange_token`
+    轮换即可。
+  · **国内版**：`auth_from=trae`、`x_device_id` 是 15 位设备号、
+    `x_machine_id` 是 64 位 hex、`x_device_brand/x_device_type/x_os_version`
+    取本机真实设备画像（`deviceModel / osName / osVersion`），`x_env` 只在
+    BOE 传、CN 省略；`x_app_type` 是 `productService.quality`（`stable`）。
+    设备身份优先复用本机 CN 客户端（`iCubeAuthInfo://icube-dc:<deviceId>`
+    里的 PKCS#8 密钥 + `telemetry.machineId`），没有客户端时面板自生成一套
+    并保存到 `data/platforms/trae/device-cn.json`。
+  · **国际版**：沿用 19 位设备号 / 64 位机器号 / `device.json` 契约，
+    版本 3.6.4 / 插件 2.3.93439。
     私钥只在本地读写，不落日志、不回传接口。
 
 设计约束：
@@ -18,8 +23,8 @@
     `^http://127\\.0\\.0\\.1:(\\d+)/authorize$`，所以只能由**本机**起临时
     HTTP 服务收回调——面板后端与浏览器同机时可用，远程部署时让用户粘贴
     地址栏里的完整链接（`authCodeInfo` 同样在链接里）。
-  · 一次性凭据：国内版的 `refreshToken`、国际版的 `AuthCode` 都只能用一次，
-    兑换后必须立刻用返回的新 refreshToken 落盘。
+  · 一次性凭据：`refreshToken`、`AuthCode` 都只能用一次，兑换后必须立刻
+    用返回的新 refreshToken 落盘。
   · 每个登录会话独占一个随机端口，回调靠端口 + `loginTraceID` 双重要素
     归属到会话，避免别的页面误投；PKCE verifier 只存在内存会话里。
 """
@@ -114,13 +119,23 @@ def _pkce_pair() -> tuple[str, str]:
 
 
 def _build_url(port: int, trace: str, machine: str, device: str,
-               realm: str, challenge: str = '') -> str:
-    from .fingerprint import hardware_brand, os_version
+               realm: str, challenge: str = '',
+               *, solo: bool = False) -> str:
+    """按本机客户端 `buildLoginUrl` 拼授权 URL（双区）。
+
+    国内版字段取本机实测：`auth_from` 由产品线决定（普通 CN = `trae`），
+    `x_env` 只在 BOE 环境传（CN 省略），`x_app_type` 是 `quality`（`stable`，
+    **不是** `MR()` 拼出来的 `stable_cn`），`x_device_*` 取本机设备画像。
+    尾部按 `loginScope` 分支：`Ci.TRAE` 写 `doubao_passport=1&loginScope=toc`，
+    否则写 `loginScope=tob`；solo 产品额外加 `hide_saas_login=true`。
+    """
+    from .fingerprint import device_model, os_name, os_version
 
     client_conf = _LOGIN_CLIENT[realm]
-    query = {
+    single = 'solo' if solo else 'trae'
+    query: dict[str, str] = {
         'login_version': '1',
-        'auth_from': 'trae',
+        'auth_from': single,
         'login_channel': 'native_ide',
         'plugin_version': client_conf['plugin_version'],
         'auth_type': 'local',
@@ -132,20 +147,27 @@ def _build_url(port: int, trace: str, machine: str, device: str,
         'device_id': device,
         'x_device_id': device,
         'x_machine_id': machine,
-        'x_device_brand': hardware_brand(),
-        'x_device_type': 'windows',
+        'x_device_brand': device_model(),
+        'x_device_type': os_name(),
         'x_os_version': os_version(),
-        'x_env': '',
         'x_app_version': client_conf['app_version'],
         'x_app_type': 'stable',
     }
     if challenge:
-        # 国际版客户端始终走 PKCE：回调给 `authCodeInfo`，由本机 verifier 兑换。
+        # 客户端始终走 PKCE：回调给 `authCodeInfo`，由本机 verifier 兑换。
         query['code_challenge'] = challenge
         query['code_challenge_method'] = 'S256'
-    query['channel_name'] = 'common'
-    return _LOGIN_BASE[realm] + '?' + urllib.parse.urlencode(
-        query, quote_via=urllib.parse.quote)
+    # `Rct(y)` 会把 undefined 一起丢掉，客户端在 CN 默认环境里不带 x_env。
+    if realm != 'cn':
+        query['x_env'] = ''
+    parts = [urllib.parse.urlencode(query, quote_via=urllib.parse.quote)]
+    if solo:
+        parts.append('hide_saas_login=true')
+    # 本机普通 CN / INTL 都是 `Ci.TRAE`，走豆包 passport 的 toc 分支。
+    parts.append('doubao_passport=1')
+    parts.append('loginScope=toc')
+    parts.append('channel_name=common')
+    return _LOGIN_BASE[realm] + '?' + '&'.join(parts)
 
 
 _PAGE = ('<!doctype html><meta charset="utf-8"><title>{title}</title>'
@@ -438,6 +460,21 @@ def _finish(login_id: str, realm: str, refresh: str, auth_code: str,
                 'deviceKeyPEM': str(device.get('deviceKeyPEM') or ''),
                 'devicePublicKeyPEM': str(device.get('devicePublicKeyPEM') or ''),
             })
+        # 兑换返回的设备绑定 / 刷新主机信息要随账号落盘：后续刷新据此选
+        # v3 绑定路径（`refreshHost` / `deviceInfo` / `deviceBound`），
+        # 旧字段值为空时不覆盖 `device` 已填的设备材料。
+        for key in ('deviceId', 'machineId', 'deviceKeyPEM',
+                    'devicePublicKeyPEM'):
+            value = str(fresh.get(key) or '')
+            if value:
+                payload[key] = value
+        if isinstance(fresh.get('deviceInfo'), dict):
+            payload['deviceInfo'] = fresh['deviceInfo']
+        for key in ('deviceBound', 'deviceProofClient', 'deviceProofUsed',
+                    'deviceBindError', 'refreshHost', 'tokenExpireDuration',
+                    'userJwt', 'authCodeUsed'):
+            if key in fresh and fresh.get(key) not in (None, ''):
+                payload[key] = fresh[key]
         # 延迟导入：adapter 反向依赖 client/store，模块级导入会成环。
         from .. import registry  # noqa: PLC0415
         adapter = registry.get('trae')
@@ -471,26 +508,34 @@ def _finish(login_id: str, realm: str, refresh: str, auth_code: str,
         _close_server(session)
 
 
-def _panel_device_identity() -> dict[str, Any]:
-    """面板级设备身份：读缓存，没有就生成一套并落盘。
+def _panel_device_identity(realm: str = 'intl') -> dict[str, Any]:
+    """面板级设备身份：读缓存，没有就生成一套并落盘（按区隔离）。
 
     客户端启动时也是自己生成密钥对的，不依赖先登录；面板在服务器 / 新机器
     上同样需要一套稳定身份，否则每次登录都换设备会被上游判成异常。
+
+    国内版与国外版设备号形状不同：CN 是 15 位十进制 + PKCS#8 密钥，
+    INTL 保持 19 位十进制 + `device.json` 的历史契约。
     """
-    cached = store.read_device_identity()
+    realm = 'cn' if str(realm or '').lower() == 'cn' else 'intl'
+    cached = store.read_device_identity(realm)
     if cached:
         return cached
     keys = deviceproof.generate_keypair()
-    identity = {
+    if realm == 'cn':
+        device_id = str(10 ** 14 + secrets.randbelow(9 * 10 ** 14))
+    else:
         # 与客户端同形：19 位数字设备号 + 64 位十六进制机器号。
-        'deviceId': str(10 ** 18 + secrets.randbelow(9 * 10 ** 18)),
+        device_id = str(10 ** 18 + secrets.randbelow(9 * 10 ** 18))
+    identity: dict[str, Any] = {
+        'deviceId': device_id,
         'machineId': secrets.token_hex(32),
         'deviceKeyPEM': keys['privateKeyPEM'],
         'devicePublicKeyPEM': keys['publicKeyPEM'],
         'createdAt': int(_now()),
     }
     try:
-        store.save_device_identity(identity)
+        store.save_device_identity(identity, realm)
     except (OSError, ValueError):
         # 落盘失败不该阻断登录：本次仍能兑换，只是下次会换一套身份。
         logger.warning('面板设备身份保存失败', exc_info=True)
@@ -498,15 +543,15 @@ def _panel_device_identity() -> dict[str, Any]:
 
 
 def _login_device(realm: str) -> dict[str, Any] | None:
-    """登录用的设备身份（只有国际版需要）。
+    """登录用的设备身份（双区）。
 
-    优先本机客户端：与用户自己打开 IDE 时是同一台设备，绑定关系最自然。
-    没有客户端时退回面板自己生成的身份，不再要求先安装 Trae 国际版。
+    优先本机客户端同区设备：与用户自己打开 IDE 时是同一台设备，绑定关系
+    最自然。没有客户端时退回面板自己生成的身份，不再要求先安装客户端。
+    CN 设备按客户端契约归一成 15 位设备号 / 64 位 hex 机器号。
     """
-    if realm != 'intl':
-        return None
+    realm = 'cn' if str(realm or '').lower() == 'cn' else 'intl'
     for item in desktop.read_devices():
-        if item.get('realm') != 'intl':
+        if item.get('realm') != realm:
             continue
         pem = str(item.get('privateKeyPEM') or '').strip()
         holder = str(item.get('holderId') or '').strip()
@@ -514,6 +559,8 @@ def _login_device(realm: str) -> dict[str, Any] | None:
             continue
         machine = str(item.get('machineId') or '').strip() \
             or fingerprint.host_fingerprint()[0]
+        if realm == 'cn':
+            holder, machine = fingerprint.cn_chat_device('', holder, machine)
         return {
             'deviceId': holder,
             'machineId': machine,
@@ -521,7 +568,7 @@ def _login_device(realm: str) -> dict[str, Any] | None:
             'devicePublicKeyPEM': deviceproof.public_pem_for(
                 pem, str(item.get('publicKeyPEM') or '')),
         }
-    return _panel_device_identity()
+    return _panel_device_identity(realm)
 
 
 def start(realm: str = 'cn') -> dict[str, Any]:
@@ -538,10 +585,8 @@ def start(realm: str = 'cn') -> dict[str, Any]:
         machine, device_id = fingerprint.host_fingerprint()
     login_id = uuid.uuid4().hex
     trace = str(uuid.uuid4())
-    # 国际版客户端始终走 PKCE；verifier 只留在内存会话里，兑换时用。
-    code_verifier, code_challenge = '', ''
-    if realm == 'intl':
-        code_verifier, code_challenge = _pkce_pair()
+    # 双区都走 PKCE：verifier 只留在内存会话里，兑换时用。
+    code_verifier, code_challenge = _pkce_pair()
 
     server = ThreadingHTTPServer(('127.0.0.1', 0),
                                  _handler_factory(login_id))

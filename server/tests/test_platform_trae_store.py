@@ -174,6 +174,25 @@ class TraeStoreTest(unittest.TestCase):
         self.assertEqual(loaded['devicePublicKeyPEM'],
                          saved['devicePublicKeyPEM'])
 
+    def test_cn_device_identity_is_isolated_from_intl(self) -> None:
+        store.save_device_identity({
+            'deviceId': '7703084028531181063', 'machineId': 'a' * 64,
+            'deviceKeyPEM': 'intl-key', 'devicePublicKeyPEM': 'intl-pub',
+        })
+        cn = store.save_device_identity({
+            'deviceId': '520526416612811', 'machineId': 'b' * 64,
+            'deviceKeyPEM': 'cn-key', 'devicePublicKeyPEM': 'cn-pub',
+        }, 'cn')
+        self.assertEqual(cn['realm'], 'cn')
+        self.assertNotEqual(store.device_identity_path('cn'),
+                            store.device_identity_path('intl'))
+        self.assertEqual(store.read_device_identity('cn')['deviceId'],
+                         '520526416612811')
+        self.assertEqual(store.read_device_identity('intl')['deviceId'],
+                         '7703084028531181063')
+        self.assertEqual(store.read_device_identity('cn')['deviceKeyPEM'],
+                         'cn-key')
+
     def test_device_identity_requires_key_and_ids(self) -> None:
         for bad in ({}, {'deviceId': '1'}, {'deviceKeyPEM': 'pem'},
                     {'deviceId': '1', 'machineId': 'm'}):

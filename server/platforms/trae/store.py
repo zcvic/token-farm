@@ -203,9 +203,13 @@ def save_account(account: dict) -> dict:
     return merged
 
 
-# ── 面板设备身份（国际版）────────────────────────────────────
-def device_identity_path() -> Path:
-    """`data/platforms/trae/device.json`：面板自己生成的设备身份。"""
+# ── 面板设备身份（国际版 / 国内版各一份）────────────────────────
+def device_identity_path(realm: str = 'intl') -> Path:
+    """面板自己生成的设备身份文件。
+
+    两个区的设备形状不同（国际版 19 位 / 国内版 15 位），不能共用一份：
+    `device.json` 保持给国际版（历史文件），国内版用 `device-cn.json`。
+    """
     folder = config.DATA_DIR / 'platforms' / 'trae'
     folder.mkdir(parents=True, exist_ok=True)
     if os.name != 'nt':
@@ -213,16 +217,17 @@ def device_identity_path() -> Path:
             os.chmod(folder, 0o700)
         except OSError:
             pass
-    return folder / 'device.json'
+    name = 'device-cn.json' if str(realm or '').lower() == 'cn' else 'device.json'
+    return folder / name
 
 
-def read_device_identity() -> dict:
+def read_device_identity(realm: str = 'intl') -> dict:
     """读面板设备身份；不存在或不完整返回 `{}`。
 
     文件里是 P-256 私钥，与账号文件同级敏感：只允许登录 / 刷新路径内部
     使用，不进入任何接口响应，也不打日志。
     """
-    path = device_identity_path()
+    path = device_identity_path(realm)
     try:
         raw = json.loads(path.read_text(encoding='utf-8'))
     except (OSError, ValueError):
@@ -244,7 +249,7 @@ def read_device_identity() -> dict:
     }
 
 
-def save_device_identity(identity: dict) -> dict:
+def save_device_identity(identity: dict, realm: str = 'intl') -> dict:
     """原子落盘面板设备身份；返回归一化后的结构。"""
     if not isinstance(identity, dict):
         raise ValueError('设备身份必须是对象')
@@ -255,7 +260,7 @@ def save_device_identity(identity: dict) -> dict:
     if not pem or not device_id or not machine_id:
         raise ValueError('设备身份缺少私钥 / 设备号 / 机器号')
     payload = {
-        'realm': 'intl',
+        'realm': 'cn' if str(realm or '').lower() == 'cn' else 'intl',
         'deviceId': device_id,
         'machineId': machine_id,
         'deviceKeyPEM': pem,
@@ -263,7 +268,7 @@ def save_device_identity(identity: dict) -> dict:
                                   or identity.get('publicKeyPEM') or ''),
         'createdAt': int(identity.get('createdAt') or time.time()),
     }
-    path = device_identity_path()
+    path = device_identity_path(realm)
     with file_lock(path):
         _atomic_write(path, payload)
     return payload

@@ -16,6 +16,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import os
+import re
 import secrets
 import urllib.parse
 import uuid
@@ -47,6 +48,31 @@ def device_id(uid: str) -> str:
     digest = int(hashlib.sha256(('trae-device:%s' % (raw or 'anonymous'))
                                .encode('utf-8')).hexdigest()[:16], 16)
     return str(10 ** 18 + digest % (9 * 10 ** 18))
+
+
+def cn_chat_device(uid: str, device_id: str = '',
+                   machine_id: str = '') -> tuple[str, str]:
+    """Trae CN 数据面设备头形状：15 位十进制设备号 + 64 位小写十六进制机器号。
+
+    新版 CN 客户端（issue #37）对聊天设备头有严格形状要求；旧账号里的
+    19 位设备号 / 非 64 hex 机器号会被原样哈希成稳定合法值。同一账号
+    恒等，不同输入互异。返回 `(device_id, machine_id)`。
+    """
+    uid_s = str(uid or '').strip()
+    raw_dev = str(device_id or '').strip()
+    if not re.fullmatch(r'\d{15}', raw_dev):
+        digest = hashlib.sha256(
+            ('trae-cn-device\0%s\0%s' % (raw_dev, uid_s)).encode('utf-8')
+        ).hexdigest()
+        raw_dev = str(100000000000000 + int(digest[:30], 16) % 900000000000000)
+    raw_mid = str(machine_id or '').strip()
+    if not re.fullmatch(r'[0-9a-fA-F]{64}', raw_mid):
+        raw_mid = hashlib.sha256(
+            ('trae-cn-machine\0%s\0%s' % (raw_mid, uid_s)).encode('utf-8')
+        ).hexdigest()
+    else:
+        raw_mid = raw_mid.lower()
+    return raw_dev, raw_mid
 
 
 def _is_legal_device_id(raw: str) -> bool:
@@ -131,21 +157,92 @@ def _hardware_brand() -> str:
         return 'Default string'
 
 
+def _win_registry_value(path: str, name: str) -> str:
+    """读取 Windows 注册表字符串值；读不到 / 非 Windows 返回空串。"""
+    if os.name != 'nt':
+        return ''
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as key:
+            return str(winreg.QueryValueEx(key, name)[0] or '').strip()
+    except Exception:  # noqa: BLE001 —— 读不到只是少了点设备信息
+        return ''
+
+
+@functools.lru_cache(maxsize=1)
+def device_model() -> str:
+    """机型（登录页 `x_device_brand` / DeviceModel 用，来自系统 BIOS 型号）。"""
+    value = _win_registry_value(r'HARDWARE\DESCRIPTION\System\BIOS',
+                                'SystemProductName')
+    return value or _hardware_brand()
+
+
+@functools.lru_cache(maxsize=1)
+def device_manufacturer() -> str:
+    """厂商名（DeviceBrand 用，来自系统 BIOS 厂商）。"""
+    value = _win_registry_value(r'HARDWARE\DESCRIPTION\System\BIOS',
+                                'SystemManufacturer')
+    return value or _hardware_brand()
+
+
+@functools.lru_cache(maxsize=1)
+def cpu_brand() -> str:
+    """CPU 品牌串（DeviceCPU 用；去掉 `@ 2.40GHz` 频率后缀）。"""
+    raw = _win_registry_value(
+        r'HARDWARE\DESCRIPTION\System\CentralProcessor\0',
+        'ProcessorNameString')
+    if not raw:
+        import platform
+        raw = platform.processor() or 'Intel'
+    raw = raw.strip()
+    if '@' in raw:
+        raw = raw.split('@', 1)[0].strip()
+    return raw or 'Intel'
+
+
+@functools.lru_cache(maxsize=1)
+def os_name() -> str:
+    """系统短名（登录页 `x_device_type` / OSInfo 用；与客户端一致：windows）。"""
+    if os.name == 'nt':
+        return 'windows'
+    import platform
+    value = (platform.system() or 'linux').strip().lower()
+    return value or 'linux'
+
+
+@functools.lru_cache(maxsize=1)
+def os_version_number() -> str:
+    """Windows 数字系统版本（如 `10.0.22631`，与客户端 osVersion 一致）。"""
+    if os.name != 'nt':
+        import platform
+        return platform.release() or 'Linux'
+    path = r'SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+    major = _win_registry_value(path, 'CurrentMajorVersionNumber') or '10'
+    minor = _win_registry_value(path, 'CurrentMinorVersionNumber') or '0'
+    build = _win_registry_value(path, 'CurrentBuild') or '0'
+    ubr = _win_registry_value(path, 'UBR')
+    version = f'{major}.{minor}.{build}'
+    if ubr:
+        version += f'.{ubr}'
+    return version
+
+
 @functools.lru_cache(maxsize=1)
 def _os_version() -> str:
-    """Windows 营销名 + 版本（官方样例 'Windows 11 Pro'）。"""
+    """Windows 营销名（与 Node `os.version()` 一致，如 `Windows 10 Pro`）。
+
+    客户端的 `osVersion` 直接取 `os.version()`：Windows 上它返回注册表
+    `ProductName`（本身已带 Pro / Home 等版本名），**不要**再追加
+    `EditionID`（`Windows 10 Pro Professional` 对不上客户端画像）。
+    """
     if os.name != 'nt':
         return 'Linux'
-    product, edition = 'Windows', ''
+    product = 'Windows'
     try:
         import winreg
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
                             r'SOFTWARE\Microsoft\Windows NT\CurrentVersion') as key:
             product = str(winreg.QueryValueEx(key, 'ProductName')[0] or 'Windows').strip()
-            try:
-                edition = str(winreg.QueryValueEx(key, 'EditionID')[0] or '').strip()
-            except OSError:
-                edition = ''
             try:
                 build = int(str(winreg.QueryValueEx(key, 'CurrentBuild')[0]))
             except (OSError, ValueError):
@@ -154,8 +251,6 @@ def _os_version() -> str:
         # build ≥ 22000 才是 11。不修正的话设备画像会与真实系统对不上。
         if build >= 22000 and product.startswith('Windows 10'):
             product = product.replace('Windows 10', 'Windows 11', 1)
-        if edition and edition.lower() not in product.lower():
-            product = f'{product} {edition}'
     except Exception:  # noqa: BLE001
         pass
     return product or 'Windows'

@@ -52,6 +52,8 @@ PATH_ENT_USAGE_V2 = '/trae/api/v2/pay/ide_user_ent_usage'
 # （`ide_user_ent_usage`）不是一个接口，字段也不同（见 `_dollar_usage`）。
 PATH_INTL_ENTITLEMENT = '/trae/api/v1/pay/user_current_entitlement_list'
 PATH_PAY_STATUS = '/trae/api/v1/pay/ide_user_pay_status'
+# CN 新版客户端的付费状态端点走 v2（body 带 trae_client / device_id）。
+PATH_PAY_STATUS_V2 = '/trae/api/v2/pay/ide_user_pay_status'
 PATH_CHECKIN_STATUS = '/trae/api/v2/ug/checkin_credits/status'
 PATH_CHECKIN_CLAIM = '/trae/api/v2/ug/checkin_credits/claim'
 PATH_EXCHANGE_TOKEN = '/cloudide/api/v3/trae/oauth/ExchangeToken'
@@ -61,9 +63,10 @@ PATH_EXCHANGE_TOKEN = '/cloudide/api/v3/trae/oauth/ExchangeToken'
 PATH_INTL_EXCHANGE_TOKEN = '/trae/api/v3/oauth/ExchangeToken'
 PATH_GET_USER_INFO = '/cloudide/api/v3/trae/GetUserInfo'
 
-# 网页登录 / GetUserInfo 里上报的客户端版本（与本机 Trae CN 一致）。
-IDE_VERSION = '3.4.11'
-LOGIN_PLUGIN_VERSION = '2.3.98528'
+# 网页登录 / GetUserInfo 里上报的客户端版本（与本机 Trae CN 安装包一致：
+# product.json appVersion 3.4.42 / tronBuildVersion 2.3.122315）。
+IDE_VERSION = '3.4.42'
+LOGIN_PLUGIN_VERSION = '2.3.122315'
 # 国际版客户端版本（取自真实客户端授权 URL / storage.json）。
 INTL_IDE_VERSION = '3.6.4'
 INTL_LOGIN_PLUGIN_VERSION = '2.3.93439'
@@ -91,7 +94,7 @@ REALMS: dict[str, dict] = {
         # 签到 / 活动只在 api.trae.cn 注册
         'ug': 'https://api.trae.cn',
         'ug_fallbacks': (),
-        'ua': 'Trae CN/3.4.3',
+        'ua': 'Trae CN/3.4.42',
         'version_code': IDE_VERSION_CODE,
         'region': 'CN',
         'model_list_supported': True,

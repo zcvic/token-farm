@@ -170,6 +170,46 @@ class ImportAccountTest(_Base):
                          keys['publicKeyPEM'].strip())
 
 
+    def test_device_binding_fields_survive_reimport(self) -> None:
+        uid = '7703072224128320524'
+        self.adapter.import_account({
+            'uid': uid, 'token': 't', 'refreshToken': 'r', 'realm': 'cn',
+            'deviceId': '520526416612811', 'machineId': 'b' * 64,
+            'deviceBound': True,
+            'deviceProofClient': 'en1oxy7wnw8j9n',
+            'deviceProofUsed': True,
+            'refreshHost': 'https://api.trae.cn/trae/api/v3/oauth/ExchangeToken',
+            'deviceInfo': {'DeviceID': '520526416612811'},
+            'tokenExpireDuration': 86400,
+            'userJwt': 'jwt-1',
+        })
+        self.adapter.import_account({
+            'uid': uid, 'token': 't2', 'refreshToken': 'r2', 'realm': 'cn'})
+        saved = store.read_account(uid)
+        self.assertEqual(saved['token'], 't2')
+        self.assertTrue(saved['deviceBound'])
+        self.assertEqual(saved['deviceProofClient'], 'en1oxy7wnw8j9n')
+        self.assertTrue(saved['deviceProofUsed'])
+        self.assertEqual(saved['refreshHost'],
+                         'https://api.trae.cn/trae/api/v3/oauth/ExchangeToken')
+        self.assertEqual(saved['deviceInfo'],
+                         {'DeviceID': '520526416612811'})
+        self.assertEqual(saved['tokenExpireDuration'], 86400)
+        self.assertEqual(saved['userJwt'], 'jwt-1')
+        self.assertEqual(saved['deviceId'], '520526416612811')
+
+    def test_device_bind_error_is_preserved(self) -> None:
+        uid = '7703072224128320525'
+        self.adapter.import_account({
+            'uid': uid, 'token': 't', 'refreshToken': 'r', 'realm': 'cn',
+            'deviceBindError': 'bound rejected: 20405',
+        })
+        self.adapter.import_account({
+            'uid': uid, 'token': 't2', 'refreshToken': 'r2', 'realm': 'cn'})
+        saved = store.read_account(uid)
+        self.assertEqual(saved['deviceBindError'], 'bound rejected: 20405')
+
+
 class TokenOnlyImportTest(_Base):
     """只带 token 的导入：uid 取 JWT 载荷里的真实账号 ID（上游 b9db6f2779）。"""
 

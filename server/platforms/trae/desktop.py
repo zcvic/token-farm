@@ -301,9 +301,10 @@ def decode_bundle(files: object, *, realm: str | None = None) -> list[dict]:
 
       · 不写 `desktopPath`——那是**用户电脑**上的路径，服务端回写不了，
         刷新时也不该去动它；
-      · 文件里的设备私钥（`iCubeAuthInfo://icube-dc:*`）一并解出来挂到国际版
-        账号上，否则服务器部署没有本机客户端时，国际版刷新会因缺 DeviceProof
-        被上游判成设备不匹配（20405）。
+      · 文件里的设备私钥（`iCubeAuthInfo://icube-dc:*`）一并解出来挂到
+        双区账号上（同一 storage 只有一个云账号时把它的 `userId` 归给设备
+        私钥），否则服务器部署没有本机客户端时，刷新会因缺设备材料 / 设备
+        证明被上游判成设备不匹配（国际版 20405、国内版绑定刷新失败）。
     """
     blobs = bundle.read(files, limit=32)
     wanted = str(realm or '').strip().lower() or None
@@ -343,10 +344,13 @@ def decode_bundle(files: object, *, realm: str | None = None) -> list[dict]:
             ready.append(account)
         if not ready:
             continue
-        devices = _devices_from_storage(storage, ready[0]['realm'])
+        devices_by_realm: dict[str, list[dict]] = {}
         for account in ready:
-            if account['realm'] == 'intl':
-                _attach_device(account, devices)
+            realm_tag = account['realm']
+            if realm_tag not in devices_by_realm:
+                devices_by_realm[realm_tag] = _devices_from_storage(
+                    storage, realm_tag)
+            _attach_device(account, devices_by_realm[realm_tag])
             accounts.append(account)
 
     # 兜底：桌面客户端没登录、但 CLI 留了 7 天临时 token。同一区域已经有
@@ -392,12 +396,22 @@ def _token_from_bytes(raw: bytes) -> str:
 
 
 def _attach_device(account: dict, devices: list[dict]) -> bool:
-    """把设备私钥挂到国际版账号上；没有私钥返回 False（照常导入，仅不能续期）。"""
+    """把设备私钥挂到账号上；没有私钥返回 False（照常导入，仅不能续期）。
+
+    优先按账号里的 `deviceId` 精确匹配 holderId；CN 账号没有设备号时按
+    同一 storage 里解出的 `uid` 匹配（多账号共用一台机器时不能只取第一把）。
+    """
     wanted = str(account.get('deviceId') or '')
+    uid = str(account.get('uid') or '').strip()
     chosen: dict | None = None
     if wanted:
         for device in devices:
             if str(device.get('holderId') or '') == wanted:
+                chosen = device
+                break
+    if chosen is None and uid:
+        for device in devices:
+            if str(device.get('uid') or '') == uid:
                 chosen = device
                 break
     if chosen is None and devices:
@@ -414,8 +428,27 @@ def _attach_device(account: dict, devices: list[dict]) -> bool:
     return True
 
 
+def _storage_uids(storage: dict) -> list[str]:
+    """同一 storage.json 里解出的账号 uid（用于把设备私钥归到账号上）。"""
+    out: list[str] = []
+    for key, value in storage.items():
+        if not isinstance(key, str) or not key.startswith(AUTH_KEY):
+            continue
+        try:
+            body, _ = icube.decode(value)
+        except ValueError:
+            continue
+        if not isinstance(body, dict):
+            continue
+        uid = str(body.get('userId') or body.get('uid') or '').strip()
+        if uid and uid not in out:
+            out.append(uid)
+    return out
+
+
 def _devices_from_storage(storage: dict, realm_hint: str) -> list[dict]:
     """从一个已解析的 `storage.json` 里取设备证明私钥（按 holder 去重）。"""
+    uids = _storage_uids(storage)
     devices: list[dict] = []
     seen: set[tuple[str, str]] = set()
     for key, value in storage.items():
@@ -433,9 +466,16 @@ def _devices_from_storage(storage: dict, realm_hint: str) -> list[dict]:
         if dedupe in seen:
             continue
         seen.add(dedupe)
+        if holder in uids:
+            uid = holder
+        elif len(uids) == 1:
+            uid = uids[0]
+        else:
+            uid = ''
         devices.append({
             'realm': realm_hint,
             'holderId': holder,
+            'uid': uid,
             # 客户端 DeviceInfo.MachineID 用的是 telemetry.machineId，
             # 不是按 uid 派生的；与私钥放在一起返回，调用方不用再读盘。
             'machineId': str(storage.get('telemetry.machineId') or ''),
