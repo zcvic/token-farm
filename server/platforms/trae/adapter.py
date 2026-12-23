@@ -24,7 +24,7 @@ from ...services.session_affinity import SessionAffinity, affinity_key
 from .. import settings as runtime_settings
 from ..base import ChatContext, PlatformAdapter, PlatformChat, PlatformError
 from ..limiter import AccountLimiter
-from . import catalog, chat as chatmod, client, desktop, enterprise, rates, store
+from . import catalog, chat as chatmod, client, desktop, deviceproof, enterprise, rates, store
 from .constants import DEFAULT_REALM, REALMS, normalize_realm
 
 logger = logging.getLogger(__name__)
@@ -475,6 +475,12 @@ class TraeAdapter(PlatformAdapter):
         expired_at = client.iso_from_ms(expired_raw) if isinstance(expired_raw, (int, float)) \
             else (str(expired_raw) if expired_raw not in (None, '') else old.get('expiredAt', ''))
 
+        device_info = raw.get('deviceInfo') if isinstance(raw.get('deviceInfo'), dict) else {}
+        device_key = _pick(raw, 'deviceKeyPEM', 'devicePrivateKeyPEM',
+                           'privateKeyPEM') or old.get('deviceKeyPEM', '')
+        device_public = (_pick(raw, 'devicePublicKeyPEM', 'publicKeyPEM')
+                         or device_info.get('DevicePublicKey')
+                         or old.get('devicePublicKeyPEM', ''))
         account = {
             'uid': uid,
             'realm': _normalize_realm_value(raw.get('realm') or old.get('realm')),
@@ -503,17 +509,15 @@ class TraeAdapter(PlatformAdapter):
             # 国际版刷新令牌要用的设备私钥（`icube-dc`）。默认从本机客户端现读；
             # 服务器部署没有客户端时才需要随账号导入。与 refreshToken 同级敏感，
             # 管理端接口永不返回明文（`public_account` 只给 has_device_key）。
-            'deviceKeyPEM': _pick(raw, 'deviceKeyPEM', 'devicePrivateKeyPEM',
-                                  'privateKeyPEM') or old.get('deviceKeyPEM', ''),
+            'deviceKeyPEM': device_key,
             # 私钥必须与**同一台设备**的设备号配对：ExchangeToken 的 DeviceInfo
             # 里 DeviceID / MachineID / DevicePublicKey 对不上时上游回 20405。
             # 本机导入不用填（刷新时现读 storage.json）；服务器部署没有客户端，
-            # 才需要随账号一起给这三项。
+            # 才需要随账号一起给这三项。只带私钥时由私钥推导公钥（issue #39）。
             'deviceId': _pick(raw, 'deviceId', 'device_id', 'holderId')
             or old.get('deviceId', ''),
             'machineId': _pick(raw, 'machineId') or old.get('machineId', ''),
-            'devicePublicKeyPEM': _pick(raw, 'devicePublicKeyPEM', 'publicKeyPEM')
-            or old.get('devicePublicKeyPEM', ''),
+            'devicePublicKeyPEM': deviceproof.public_pem_for(device_key, device_public),
         }
         self._credits.pop(uid, None)
         return store.public_account(store.save_account(account))

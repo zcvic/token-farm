@@ -308,9 +308,13 @@ def _resolve_device(account: dict) -> dict | None:
     """
     pem = str(account.get('deviceKeyPEM') or account.get('privateKeyPEM') or '')
     if pem.strip():
+        info = account.get('deviceInfo')
+        nested = info.get('DevicePublicKey', '') if isinstance(info, dict) else ''
+        public = (account.get('devicePublicKeyPEM') or account.get('publicKeyPEM')
+                  or nested or '')
         return {
             'privateKeyPEM': pem.strip(),
-            'publicKeyPEM': str(account.get('devicePublicKeyPEM') or ''),
+            'publicKeyPEM': deviceproof.public_pem_for(pem.strip(), public),
             'holderId': str(account.get('deviceId')
                             or account.get('holderId') or ''),
             'machineId': str(account.get('machineId') or ''),
@@ -322,10 +326,18 @@ def _resolve_device(account: dict) -> dict | None:
     if wanted:
         for item in devices:
             if str(item.get('holderId') or '') == wanted:
-                return item
+                return _with_public_key(item)
     # 账号里的 uid 与 holderId 是两套编号；客户端换过账号、uid 对不上是常见
     # 情况，直接用同区第一把（一台机器通常只有一个 icube-dc）。
-    return devices[0]
+    return _with_public_key(devices[0])
+
+
+def _with_public_key(item: dict) -> dict:
+    """设备记录补齐公钥：部分客户端/导入只带私钥（issue #39）。"""
+    out = dict(item)
+    out['publicKeyPEM'] = deviceproof.public_pem_for(
+        str(item.get('privateKeyPEM') or ''), str(item.get('publicKeyPEM') or ''))
+    return out
 
 
 def _device_proof(account: dict, refresh: str) -> dict[str, Any] | None:

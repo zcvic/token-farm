@@ -15,7 +15,7 @@ from unittest import mock
 
 from server import config, db
 from server.platforms.base import ChatContext, PlatformChat, PlatformError
-from server.platforms.trae import catalog, client, store
+from server.platforms.trae import catalog, client, deviceproof, store
 from server.platforms.trae import chat as chatmod
 from server.platforms.trae.adapter import TraeAdapter, _credit_expiries
 
@@ -141,6 +141,33 @@ class ImportAccountTest(_Base):
         self.assertEqual(saved['deviceKeyPEM'], 'PEM')
         self.assertEqual(saved['deviceId'], 'holder')
         self.assertEqual(saved['machineId'], 'mid')
+
+    def test_import_only_private_key_derives_public_key(self) -> None:
+        """只给私钥（无 publicKeyPEM）时不能丢设备身份，要能推导出公钥。"""
+        uid = '7703072224128320522'
+        keys = deviceproof.generate_keypair()
+        self.adapter.import_account({
+            'uid': uid, 'token': 't', 'refreshToken': 'r', 'realm': 'intl',
+            'deviceKeyPEM': keys['privateKeyPEM'], 'deviceId': 'holder',
+            'machineId': 'mid',
+        })
+        saved = store.read_account(uid)
+        self.assertEqual(saved['devicePublicKeyPEM'].strip(),
+                         keys['publicKeyPEM'].strip())
+
+    def test_import_reads_public_key_from_device_info(self) -> None:
+        """粘贴的导出里公钥可能在 deviceInfo.DevicePublicKey（issue #39）。"""
+        uid = '7703072224128320523'
+        keys = deviceproof.generate_keypair()
+        self.adapter.import_account({
+            'uid': uid, 'token': 't', 'refreshToken': 'r', 'realm': 'intl',
+            'deviceKeyPEM': keys['privateKeyPEM'], 'deviceId': 'holder',
+            'machineId': 'mid',
+            'deviceInfo': {'DevicePublicKey': keys['publicKeyPEM']},
+        })
+        saved = store.read_account(uid)
+        self.assertEqual(saved['devicePublicKeyPEM'].strip(),
+                         keys['publicKeyPEM'].strip())
 
 
 class TokenOnlyImportTest(_Base):

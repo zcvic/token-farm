@@ -293,6 +293,30 @@ def generate_keypair() -> dict[str, str]:
     }
 
 
+def public_pem_from_private(private_key_pem: str) -> str:
+    """由 EC P-256 私钥 PEM 推导 SPKI 公钥 PEM（国际版设备证明）。"""
+    scalar = ec_private_key_from_pem(private_key_pem)
+    point = p256_public_point(scalar)
+    algorithm = _der_encode_tlv(0x30, _OID_EC_PUBLIC_KEY + _OID_PRIME256V1)
+    public_der = _der_encode_tlv(0x30, algorithm + _der_encode_tlv(
+        0x03, b'\x00' + _public_point_bytes(point)))
+    return _pem_encode('PUBLIC KEY', public_der)
+
+
+def public_pem_for(private_key_pem: str, public_key_pem: str | None = None) -> str:
+    """已有公钥直接用；缺失时由私钥推导，非法/缺私钥返回空串（不抛错）。"""
+    public = str(public_key_pem or '').strip()
+    if public:
+        return public
+    pem = str(private_key_pem or '').strip()
+    if not pem:
+        return ''
+    try:
+        return public_pem_from_private(pem)
+    except (ValueError, TypeError, IndexError):
+        return ''
+
+
 # ── DeviceInfo / DeviceProof ────────────────────────────────
 def _os_name() -> str:
     if os.name == 'nt':

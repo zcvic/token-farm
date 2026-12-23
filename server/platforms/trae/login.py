@@ -518,7 +518,8 @@ def _login_device(realm: str) -> dict[str, Any] | None:
             'deviceId': holder,
             'machineId': machine,
             'deviceKeyPEM': pem,
-            'devicePublicKeyPEM': str(item.get('publicKeyPEM') or ''),
+            'devicePublicKeyPEM': deviceproof.public_pem_for(
+                pem, str(item.get('publicKeyPEM') or '')),
         }
     return _panel_device_identity()
 

@@ -126,6 +126,36 @@ class GenerateKeypairTest(unittest.TestCase):
         self.assertNotEqual(first['privateKeyPEM'], second['privateKeyPEM'])
         self.assertNotEqual(first['publicKeyPEM'], second['publicKeyPEM'])
 
+    def test_public_pem_from_private_matches_generated_public_key(self) -> None:
+        """只带私钥时推导出的公钥必须与生成时那把相同（issue #39）。"""
+        keys = deviceproof.generate_keypair()
+        self.assertEqual(
+            deviceproof.public_pem_from_private(keys['privateKeyPEM']).strip(),
+            keys['publicKeyPEM'].strip())
+
+    def test_public_pem_for_keeps_existing_and_handles_garbage(self) -> None:
+        keys = deviceproof.generate_keypair()
+        self.assertEqual(deviceproof.public_pem_for('not-a-key', 'PUB'), 'PUB')
+        self.assertEqual(
+            deviceproof.public_pem_for(keys['privateKeyPEM'], ''),
+            keys['publicKeyPEM'])
+        self.assertEqual(deviceproof.public_pem_for('not-a-key', ''), '')
+        self.assertEqual(deviceproof.public_pem_for('', ''), '')
+
+    def test_resolve_device_derives_public_key_and_reads_nested_info(self) -> None:
+        keys = deviceproof.generate_keypair()
+        base = {'uid': '42', 'realm': 'intl', 'token': 't',
+                'deviceKeyPEM': keys['privateKeyPEM'], 'deviceId': 'holder',
+                'machineId': 'm'}
+        derived = client._resolve_device(base)
+        self.assertEqual(derived['publicKeyPEM'].strip(),
+                         keys['publicKeyPEM'].strip())
+        explicit = client._resolve_device({**base, 'devicePublicKeyPEM': 'PUB'})
+        self.assertEqual(explicit['publicKeyPEM'], 'PUB')
+        nested = client._resolve_device({
+            **base, 'deviceInfo': {'DevicePublicKey': 'NESTED'}})
+        self.assertEqual(nested['publicKeyPEM'], 'NESTED')
+
 
 class SelfCheckTest(unittest.TestCase):
     def test_rfc6979_vector(self) -> None:

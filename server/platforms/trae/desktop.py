@@ -33,7 +33,7 @@ from pathlib import Path
 
 from ..base import PlatformError
 from .. import bundle
-from . import enterprise
+from . import deviceproof, enterprise
 from . import icube
 
 logger = logging.getLogger('workbuddy.platforms.trae.desktop')
@@ -406,7 +406,8 @@ def _attach_device(account: dict, devices: list[dict]) -> bool:
         return False
     account.update({
         'deviceKeyPEM': chosen['privateKeyPEM'],
-        'devicePublicKeyPEM': chosen.get('publicKeyPEM', ''),
+        'devicePublicKeyPEM': deviceproof.public_pem_for(
+            chosen['privateKeyPEM'], chosen.get('publicKeyPEM', '')),
         'deviceId': chosen.get('holderId', ''),
         'machineId': chosen.get('machineId', ''),
     })
@@ -439,7 +440,8 @@ def _devices_from_storage(storage: dict, realm_hint: str) -> list[dict]:
             # 不是按 uid 派生的；与私钥放在一起返回，调用方不用再读盘。
             'machineId': str(storage.get('telemetry.machineId') or ''),
             'privateKeyPEM': pem,
-            'publicKeyPEM': str((body or {}).get('publicKeyPEM') or ''),
+            'publicKeyPEM': deviceproof.public_pem_for(
+                pem, str((body or {}).get('publicKeyPEM') or '')),
             'source': '',
         })
     return devices
