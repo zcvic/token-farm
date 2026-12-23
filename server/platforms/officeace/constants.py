@@ -198,3 +198,48 @@ DESKTOP_ROOTS: tuple[str, ...] = (
     '~/.jiuwenclaw/config/routing_state/users',
 )
 DESKTOP_MODELS_FILE = 'models.json'
+
+# ── 永久 AK/SK（华为云 IAM）直连 ────────────────────────────
+# 参考实现 magpie-officeace-aksk 的协议事实：
+#   · 控制面 agentarts.<region>（可用 OFFICEACE_CLOUD_BASE 覆盖）做 CPV，
+#     SDK-HMAC-SHA256 签 host / x-sdk-date / x-subscription-type: v2；
+#   · 推理 / 订阅面走账号网关 host（baseUrl 去掉 /v2），V11-HMAC-SHA256
+#     用永久 AK/SK，不带 security-token；GET /v1/subscription 与
+#     POST /v1/subscription/bonus/claim（body 空串）；
+#   · 推理域 `baseUrl`（默认 DEFAULT_GATEWAY + `/v2`）+ `/models`、
+#     `/chat/completions`，Basic base64(appKey:appSecret)，UA = OfficeAce/1.0。
+DEFAULT_GATEWAY = (
+    'https://modelgw-0004.officeace.cn-southwest-2.huaweicloud-agentarts.com')
+AKSK_UA = 'OfficeAce/1.0'
+# [id, name, context, efforts]
+AKSK_MODELS: list[tuple[str, str, int, tuple[str, ...]]] = [
+    ('deepseek-v4.1-flash', 'DeepSeek-V4.1-Flash', 1_000_000, ('high',)),
+    ('deepseek-v4-flash', 'DeepSeek-V4-Flash', 1_000_000, ()),
+    ('deepseek-v4-pro', 'DeepSeek-V4-Pro', 1_000_000, ('high',)),
+    ('deepseek-v4-flash-0731', 'DeepSeek-V4-Flash-0731', 1_000_000, ()),
+    ('deepseek-v3.2', 'DeepSeek-V3.2', 128_000, ('high',)),
+    ('deepseek-r1-250528', 'DeepSeek-R1-250528', 128_000, ('high',)),
+    ('glm-5.3', 'GLM-5.3', 198_000, ()),
+    ('glm-5.2', 'GLM-5.2', 198_000, ('high',)),
+    ('glm-5.1', 'GLM-5.1', 198_000, ('high',)),
+    ('kimi-k2.6', 'Kimi-K2.6', 256_000, ()),
+    ('qwen3-32b', 'Qwen3-32B', 128_000, ()),
+    ('qwen3-30b-a3b', 'Qwen3-30B-A3B', 128_000, ()),
+    ('openpangu-2.0-pro', 'openPangu-2.0-Pro', 128_000, ()),
+    ('openpangu-2.0-flash', 'openPangu-2.0-Flash', 128_000, ()),
+]
+AKSK_MODELS_PATH = '/models'
+AKSK_CHAT_PATH = '/chat/completions'
+AKSK_MAX_OUTPUT_TOKENS = 131072
+AKSK_THINKING_ALLOWANCE = 1024
+AKSK_TINY_MAX_TOKENS = 16
+AKSK_EXHAUSTED_HINT = (
+    "this OfficeAce account's credits are spent; check the account's packages")
+
+
+def aksk_cloud_base() -> str:
+    """控制面基址：`OFFICEACE_CLOUD_BASE` 优先，动态读取便于测试注入。"""
+    import os
+    raw = os.environ.get('OFFICEACE_CLOUD_BASE')
+    text = raw.strip() if isinstance(raw, str) else ''
+    return (text or CLAW_BASE).rstrip('/')

@@ -27,7 +27,8 @@ from typing import Mapping
 from ..codearts.signer import (canonical_uri, sha256_hex, sdk_date,
                                sign as sdk_sign)
 
-__all__ = ['sdk_sign', 'v11_sign', 'sdk_date']
+__all__ = ['sdk_sign', 'sdk_sign_aksk', 'v11_sign', 'v11_sign_aksk',
+           'sdk_date']
 
 
 def _escape(value: str) -> str:
@@ -123,4 +124,112 @@ def v11_sign(method: str, url: str, body: bytes = b'', *,
         out['Content-Type'] = 'application/json;charset=utf8'
     if project_id:
         out['X-Project-ID'] = str(project_id)
+    return out
+
+
+# ── 永久 AK/SK 直连签名 ─────────────────────────────────────
+# 参考实现（magpie-officeace-aksk）的 signSdk / signV11 口径：
+#   · 控制面 CPV：SDK-HMAC-SHA256，签 host / x-sdk-date /
+#     x-subscription-type: v2，**不签也不发 x-sdk-content-sha256**；
+#   · 订阅面 V11：无 security-token / project-id / subscription-type，
+#     GET 不带 content-type，POST 才带 `application/json;charset=utf8`。
+def _aksk_canonical_request(method: str, url: str, headers: Mapping[str, str],
+                            body: bytes) -> tuple[str, str, dict[str, str]]:
+    parsed = urllib.parse.urlsplit(str(url or ''))
+    host = parsed.netloc or ''
+    norm: dict[str, str] = {}
+    for key, value in headers.items():
+        norm[str(key).lower()] = _collapse(value)
+    names = sorted(norm)
+    head = ''.join(f'{name}:{norm[name]}\n' for name in names)
+    canonical_path = canonical_uri(urllib.parse.unquote(parsed.path or '/'))
+    query = '&'.join(
+        f'{_escape(key)}={_escape(value)}'
+        for key, value in sorted(
+            urllib.parse.parse_qsl(parsed.query, keep_blank_values=True),
+            key=lambda item: (item[0], item[1])))
+    payload_hash = sha256_hex(body or b'')
+    canonical_request = '\n'.join((
+        str(method or 'GET').upper(),
+        canonical_path,
+        query,
+        head,
+        ';'.join(names),
+        payload_hash,
+    ))
+    return host, canonical_request, norm
+
+
+def sdk_sign_aksk(method: str, url: str, body: bytes = b'', *,
+                  access_key: str, secret_key: str,
+                  headers: Mapping[str, str] | None = None,
+                  now: float | None = None) -> dict[str, str]:
+    """永久 AK/SK 的控制面 SDK-HMAC-SHA256 签名（CPV 用）。"""
+    xdate = sdk_date(now)
+    out: dict[str, str] = {str(k): str(v) for k, v in (headers or {}).items()}
+    parsed = urllib.parse.urlsplit(str(url or ''))
+    out['Host'] = parsed.netloc or ''
+    out['X-Sdk-Date'] = xdate
+    for_signing = {key.lower(): value for key, value in out.items()}
+    host, canonical_request, norm = _aksk_canonical_request(
+        method, url, for_signing, body)
+    string_to_sign = '\n'.join((
+        'SDK-HMAC-SHA256',
+        norm['x-sdk-date'],
+        sha256_hex(canonical_request.encode('utf-8')),
+    ))
+    signature = hmac.new(str(secret_key or '').encode('utf-8'),
+                         string_to_sign.encode('utf-8'),
+                         hashlib.sha256).hexdigest()
+    out['Authorization'] = (
+        f'SDK-HMAC-SHA256 Access={access_key}, '
+        f'SignedHeaders={";".join(sorted(norm))}, Signature={signature}')
+    return out
+
+
+def v11_sign_aksk(method: str, url: str, body: bytes = b'', *,
+                  access_key: str, secret_key: str,
+                  region: str, service: str, content_type: str = '',
+                  headers: Mapping[str, str] | None = None,
+                  now: float | None = None) -> dict[str, str]:
+    """永久 AK/SK 的订阅面 V11-HMAC-SHA256 签名。
+
+    没有 security token / project id / x-subscription-type；`content_type`
+    只在 POST 等有正文的调用上传入（GET 传空串，不能发 content-type）。
+    """
+    xdate = sdk_date(now)
+    parsed = urllib.parse.urlsplit(str(url or ''))
+    host = parsed.netloc or ''
+    scope = f'{xdate[:8]}/{region}/{service}'
+    hv: dict[str, str] = {'host': host, 'x-sdk-date': xdate}
+    if content_type:
+        hv['content-type'] = content_type
+    for key, value in (headers or {}).items():
+        hv[str(key).lower()] = str(value)
+    _, canonical_request, norm = _aksk_canonical_request(
+        method, url, hv, body)
+    names = sorted(norm)
+    string_to_sign = '\n'.join((
+        'V11-HMAC-SHA256',
+        norm['x-sdk-date'],
+        scope,
+        sha256_hex(canonical_request.encode('utf-8')),
+    ))
+    first = hmac.new(str(access_key or '').encode('utf-8'),
+                     str(secret_key or '').encode('utf-8'),
+                     hashlib.sha256).digest()
+    derived = hmac.new(first, scope.encode('utf-8') + b'\x01',
+                       hashlib.sha256).digest()[:32].hex()
+    signature = hmac.new(derived.encode('utf-8'),
+                         string_to_sign.encode('utf-8'),
+                         hashlib.sha256).hexdigest()
+    out: dict[str, str] = {
+        'Host': host,
+        'X-Sdk-Date': xdate,
+        'Authorization': (f'V11-HMAC-SHA256 Credential={access_key}/{scope}, '
+                          f'SignedHeaders={";".join(names)}, '
+                          f'Signature={signature}'),
+    }
+    if content_type:
+        out['Content-Type'] = content_type
     return out
