@@ -28,12 +28,16 @@ from ...services import credits as creditsvc
 from ...services.session_affinity import SessionAffinity, affinity_key
 from .. import settings as runtime_settings
 from ..base import ChatContext, PlatformAdapter, PlatformChat, PlatformError
+from ..creditcooling import is_quota_failure, quota_cooling_reason
 from ..limiter import AccountLimiter
 from . import client, constants as C, desktop, store
 
 # 模型目录缓存：与 Trae 同构，存 `{fetched_at, models}`。
 SETTING_MODELS = 'platforms.loomy.models'
 SETTING_MODELS_ATTEMPT = 'platforms.loomy.models_attempt'
+
+#: 积分耗尽（402 / 额度类错误）的默认冷却时长。签到到账后会主动清除，不等到期。
+QUOTA_COOLDOWN_SECONDS = 60 * 60
 
 #: 新手任务（`onboarding/tasks`）的 key 与奖励积分，与官方客户端
 #: `native-points-client.js` 的 `rewards` 表一致。顺序即界面展示顺序。
@@ -1567,7 +1571,10 @@ class LoomyAdapter(PlatformAdapter):
 
     def _cool_down(self, uid: str, exc: PlatformError) -> bool:
         """按设置把出错的账号冻结一段时间；返回 True = 应换下一个账号。"""
-        if exc.status == 429:
+        quota = is_quota_failure(exc)
+        if quota:
+            seconds = QUOTA_COOLDOWN_SECONDS
+        elif exc.status == 429:
             seconds = runtime_settings.cooldown_429(self.name)
         elif exc.status >= 500:
             seconds = runtime_settings.cooldown_5xx(self.name)
@@ -1575,8 +1582,10 @@ class LoomyAdapter(PlatformAdapter):
             return False
         if seconds <= 0 or not uid:
             return False
+        reason = quota_cooling_reason(f'chat {exc.status}') if quota \
+            else f'chat {exc.status}'
         try:
-            store.set_cooling(uid, time.time() + seconds, f'chat {exc.status}')
+            store.set_cooling(uid, time.time() + seconds, reason)
         except (FileNotFoundError, ValueError, OSError):
             return False
         return True

@@ -40,6 +40,7 @@ from ...services import requestctx
 from ...services.session_affinity import SessionAffinity, affinity_key
 from .. import settings as runtime_settings
 from ..base import ChatContext, PlatformAdapter, PlatformChat, PlatformError
+from ..creditcooling import is_quota_failure, quota_cooling_reason
 from ..limiter import AccountLimiter
 from . import catalog, chat as chatproto, client, constants as C, settle, store
 
@@ -944,6 +945,7 @@ class LingxiAdapter(PlatformAdapter):
     def _cool_down(self, uid: str, exc: PlatformError) -> bool:
         """按设置把出错的账号冻结一段时间；返回 True = 应换下一个账号。"""
         reason = f'chat {exc.status}'
+        quota = False
         if exc.code == 'permission_denied':
             if not uid:
                 return False
@@ -954,7 +956,8 @@ class LingxiAdapter(PlatformAdapter):
                 PERMISSION_DENIED_COOLDOWN_MAX_SECONDS)
             reason = ('chat 403 PermissionDenied（上游拒绝该账号的对话通路，'
                       '换号 / 重贴 Cookie 无效）')
-        elif exc.status == 402:
+        elif is_quota_failure(exc):
+            quota = True
             seconds = QUOTA_COOLDOWN_SECONDS
         elif exc.status == 429:
             seconds = runtime_settings.cooldown_429(self.name) or 60
@@ -964,6 +967,8 @@ class LingxiAdapter(PlatformAdapter):
             return False
         if seconds <= 0 or not uid:
             return False
+        if quota:
+            reason = quota_cooling_reason(reason)
         try:
             store.set_cooling(uid, time.time() + seconds, reason)
         except (FileNotFoundError, ValueError, OSError):

@@ -46,6 +46,7 @@ from ... import db
 from ...services.session_affinity import SessionAffinity, affinity_key
 from .. import settings as runtime_settings
 from ..base import ChatContext, PlatformAdapter, PlatformChat, PlatformError
+from ..creditcooling import is_quota_failure, quota_cooling_reason
 from ..limiter import AccountLimiter
 from . import catalog, client, constants as C, protocol as P, store
 
@@ -747,6 +748,7 @@ class AutoclawAdapter(PlatformAdapter):
             'already': already,
             'credits': total if total is not None else 0,
             'earned_credit': 0 if already else reward,
+            'claimed_amount': 0.0 if already else reward,
             'message': message,
             'uid': uid,
             'realm': realm,
@@ -1368,7 +1370,8 @@ class AutoclawAdapter(PlatformAdapter):
             # 810000：只摘掉这个账号的这个模型，账号本身还能用别的模型。
             self._cool_model(uid, model)
             return True
-        if exc.status == 402:
+        quota = is_quota_failure(exc)
+        if quota:
             seconds = CREDITS_COOLDOWN_SECONDS
         elif exc.status == 429:
             seconds = (exc.retry_after
@@ -1383,9 +1386,10 @@ class AutoclawAdapter(PlatformAdapter):
             return False
         if seconds <= 0 or not uid:
             return False
+        reason = quota_cooling_reason(f'chat {exc.status}') if quota \
+            else f'chat {exc.status}'
         try:
-            store.set_cooling(uid, time.time() + seconds,
-                              f'chat {exc.status}')
+            store.set_cooling(uid, time.time() + seconds, reason)
         except (FileNotFoundError, ValueError, OSError):
             return False
         return True

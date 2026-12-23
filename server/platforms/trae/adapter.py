@@ -23,6 +23,7 @@ from ... import config, db
 from ...services.session_affinity import SessionAffinity, affinity_key
 from .. import settings as runtime_settings
 from ..base import ChatContext, PlatformAdapter, PlatformChat, PlatformError
+from ..creditcooling import quota_cooling_reason
 from ..limiter import AccountLimiter
 from . import catalog, chat as chatmod, client, desktop, deviceproof, enterprise, rates, store
 from .constants import DEFAULT_REALM, REALMS, normalize_realm
@@ -140,6 +141,8 @@ def _is_model_unknown(exc: PlatformError) -> bool:
 # 风控命中（4015/4019）是设备 / 出口维度，不是账号故障。只冻结命中的那个号，
 # 并终止本次请求：继续换号会让下一个号得到同样的答案，还会把整池逐个冷却。
 RISK_COOLDOWN_SECONDS = 30 * 60
+# 积分耗尽（4008）只冻命中账号、不换号；签到到账或到期后可立即恢复。
+QUOTA_COOLDOWN_SECONDS = 60 * 60
 
 
 def _is_risk_control(exc: PlatformError) -> bool:
@@ -150,7 +153,7 @@ def _is_risk_control(exc: PlatformError) -> bool:
 
 
 def _is_quota_terminal(exc: PlatformError) -> bool:
-    """4008 额度用尽是终止错误：不冷却、不换号（额度恢复后可立即继续用）。"""
+    """4008 额度用尽是终止错误：标记账号积分冷却，不换号。"""
     if str(exc.code or '').strip() == 'quota_exceeded':
         return True
     return chatmod.is_quota_error({'code': exc.code, 'message': exc.message})
@@ -1301,9 +1304,20 @@ class TraeAdapter(PlatformAdapter):
                             except (FileNotFoundError, ValueError, OSError):
                                 pass
                         raise
-                    # 4008 额度用尽：额度会随套餐重置恢复，账号本身没坏 —— 不冷却、
-                    # 不换号，直接把 429 交给客户端按限流退避。
+                    # 4008 额度用尽：标记该账号积分冷却，但不换号（额度是账号级
+                    # 事实，换号只会把同一份拒绝扩散到更多号），把 429 交给客户端
+                    # 按限流退避；签到到账后清除冷却。
                     if _is_quota_terminal(exc):
+                        if uid:
+                            try:
+                                store.set_cooling(
+                                    uid,
+                                    time.time() + QUOTA_COOLDOWN_SECONDS,
+                                    quota_cooling_reason(
+                                        f'{channel} {exc.status}'),
+                                )
+                            except (FileNotFoundError, ValueError, OSError):
+                                pass
                         raise
                     # 4011 端点级限流：整条通路被限流，换号 / 换模型 / 重登都无效；
                     # 不写任何冷却或累计，直接终止本次请求（503 语义，等上游放量）。

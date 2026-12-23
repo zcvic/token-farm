@@ -22,6 +22,7 @@ from typing import AsyncIterator, Callable
 from ...services.session_affinity import SessionAffinity, affinity_key
 from .. import settings as runtime_settings
 from ..base import ChatContext, PlatformAdapter, PlatformChat, PlatformError
+from ..creditcooling import is_quota_failure, quota_cooling_reason
 from ..limiter import AccountLimiter
 from . import catalog, chat as chatmod, client, constants as C, store
 
@@ -416,18 +417,23 @@ class RunableAdapter(PlatformAdapter):
 
     def _cool_down(self, uid: str, exc: PlatformError) -> bool:
         """按状态码冻结账号；返回 True = 已写冷却（调用方继续换号）。"""
+        quota = is_quota_failure(exc)
         seconds = {
             401: C.SESSION_COOLDOWN_SECONDS,
             402: C.QUOTA_COOLDOWN_SECONDS,
             403: C.DENIED_COOLDOWN_SECONDS,
             429: C.RATE_COOLDOWN_SECONDS,
         }.get(exc.status)
+        if quota:
+            seconds = C.QUOTA_COOLDOWN_SECONDS
         # 链路失败与 5xx 不是账号的健康信号：换号仍可能走另一条代理 / 换到
         # 另一个后端，冻号只会让好号在冷却里白等。
         if not seconds or not uid:
             return False
+        reason = quota_cooling_reason(f'chat {exc.status}') if quota \
+            else f'chat {exc.status}'
         try:
-            store.set_cooling(uid, time.time() + seconds, f'chat {exc.status}')
+            store.set_cooling(uid, time.time() + seconds, reason)
         except (FileNotFoundError, ValueError, OSError):
             return False
         return True

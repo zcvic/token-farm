@@ -47,6 +47,7 @@ from ...services import credits as creditsvc
 from ...services.session_affinity import SessionAffinity, affinity_key
 from .. import settings as runtime_settings
 from ..base import ChatContext, PlatformAdapter, PlatformChat, PlatformError
+from ..creditcooling import is_quota_failure, quota_cooling_reason
 from ..limiter import AccountLimiter
 from . import catalog, chat as chatproto, client, constants as C, store
 from .conversations import ConversationCache
@@ -922,7 +923,8 @@ class DoubaoAdapter(PlatformAdapter):
 
     def _cool_down(self, uid: str, exc: PlatformError) -> bool:
         """按设置把出错的账号冻结一段时间；返回 True = 应换下一个账号。"""
-        if exc.status == 402:
+        quota = is_quota_failure(exc)
+        if quota:
             seconds = QUOTA_COOLDOWN_SECONDS
         elif exc.status == 429:
             seconds = runtime_settings.cooldown_429(self.name) or 60
@@ -932,8 +934,10 @@ class DoubaoAdapter(PlatformAdapter):
             return False
         if seconds <= 0 or not uid:
             return False
+        reason = quota_cooling_reason(f'chat {exc.status}') if quota \
+            else f'chat {exc.status}'
         try:
-            store.set_cooling(uid, time.time() + seconds, f'chat {exc.status}')
+            store.set_cooling(uid, time.time() + seconds, reason)
         except (FileNotFoundError, ValueError, OSError):
             return False
         return True

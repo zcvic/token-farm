@@ -30,6 +30,7 @@ from fastapi.responses import Response
 from .. import config, db, security
 from ..platforms import PlatformAdapter, PlatformError, all_adapters, get as get_platform
 from ..platforms import checkinpacing, limiter, settings as runtime_settings
+from ..platforms.creditcooling import maybe_clear_credit_cooling
 from ..services import credits as creditsvc, renew
 
 logger = logging.getLogger('workbuddy.platforms')
@@ -1097,6 +1098,9 @@ async def checkin(name: str, account_id: str,
             else:
                 result = await adapter.checkin(account_id)
             _log_platform_checkin(name, account, result, 'platform-manual')
+            # 签到确实到账后，只清除该账号的积分耗尽冷却；手动冻结 / 风控等
+            # 其它冷却不动。
+            maybe_clear_credit_cooling(adapter, account_id, result)
     except PlatformError as exc:
         _log_platform_checkin(name, account, {'ok': False, 'message': exc.message},
                               'platform-manual')
@@ -1141,6 +1145,7 @@ async def checkin_all(name: str,
                 try:
                     result = await adapter.checkin(account_id)
                     _log_platform_checkin(name, account, result, 'platform-batch')
+                    maybe_clear_credit_cooling(adapter, account_id, result)
                     return {'uid': account_id, 'ok': bool(result.get('ok')),
                             'message': result.get('message') or '', 'result': result}
                 except PlatformError as exc:
@@ -1200,10 +1205,16 @@ async def run_task(name: str, account_id: str, action: str,
     """
     adapter = _tasks_adapter(name)
     body = body or {}
+    action_key = str(action).strip().lower()
     try:
-        if str(action).strip().lower() in ('checkin', 'sync'):
+        if action_key in ('checkin', 'sync'):
             async with _checkin_lock(name, account_id):
                 result = await adapter.run_task(account_id, action, **body)
+            if isinstance(result, dict) and (
+                    action_key == 'checkin'
+                    or str(result.get('action') or '').strip().lower()
+                    != 'sync'):
+                maybe_clear_credit_cooling(adapter, account_id, result)
         else:
             result = await adapter.run_task(account_id, action, **body)
     except PlatformError as exc:

@@ -49,6 +49,7 @@ import httpx
 from ... import config
 from .. import openai_gateway as gw
 from ..base import PlatformError
+from ..creditcooling import quota_cooling_reason
 from . import catalog, constants as C, store
 
 __all__ = [
@@ -598,7 +599,7 @@ class _LobsterStream:
             try:
                 store.set_cooling(
                     self._uid, time.time() + C.QUOTA_COOLDOWN_SECONDS,
-                    '流中额度用完')
+                    quota_cooling_reason('流中额度用完'))
             except (ValueError, FileNotFoundError, OSError):
                 pass
         try:

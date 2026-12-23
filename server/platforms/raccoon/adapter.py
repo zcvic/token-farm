@@ -39,6 +39,7 @@ from ... import db
 from ...services.session_affinity import SessionAffinity, affinity_key
 from .. import settings as runtime_settings
 from ..base import ChatContext, PlatformAdapter, PlatformChat, PlatformError
+from ..creditcooling import is_quota_failure, quota_cooling_reason
 from ..limiter import AccountLimiter
 from ..pacing import RequestPacer
 from . import catalog, client, constants as C, store
@@ -1322,7 +1323,8 @@ class RaccoonAdapter(PlatformAdapter):
 
     def _cool_down(self, uid: str, exc: PlatformError) -> bool:
         """按设置把出错的账号冻结一段时间；返回 True = 应换下一个账号。"""
-        if exc.status == 402:
+        quota = is_quota_failure(exc)
+        if quota:
             seconds = CREDITS_COOLDOWN_SECONDS
         elif exc.status == 429:
             # 账号级风控（200108 / 200109）已在 client.classify 里按实测时长
@@ -1343,6 +1345,8 @@ class RaccoonAdapter(PlatformAdapter):
         reason = ('chat model_rate_limited'
                   if exc.code == 'model_rate_limited'
                   else f'chat {exc.status}')
+        if quota:
+            reason = quota_cooling_reason(reason)
         try:
             store.set_cooling(uid, time.time() + seconds, reason)
         except (FileNotFoundError, ValueError, OSError):

@@ -499,6 +499,8 @@ def _gateway_error(response: httpx.Response, text: str,
     status = response.status_code
     if status in (401, 403):
         code = 'session_invalid'
+    elif status == 402:
+        code = 'credits_exhausted'
     elif status == 429:
         code = 'rate_limited'
     elif status in (400, 404, 422):

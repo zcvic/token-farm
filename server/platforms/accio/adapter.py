@@ -48,6 +48,7 @@ from ... import db
 from ...services.session_affinity import SessionAffinity, affinity_key
 from .. import settings as runtime_settings
 from ..base import ChatContext, PlatformAdapter, PlatformChat, PlatformError
+from ..creditcooling import quota_cooling_reason
 from ..limiter import AccountLimiter
 from . import catalog, chat as chatmod, client, constants as C, protocol as P, store
 
@@ -1113,14 +1114,16 @@ class AccioAdapter(PlatformAdapter):
         if not P.records_cooldown(kind):
             # 401 / 403：只换号，绝不写冷却（写冷却会误伤一池健康账号）。
             return True
+        reason = f'chat {exc.status}'
         if kind == P.KIND_QUOTA:
             seconds = _seconds_until_utc8_midnight()
+            reason = quota_cooling_reason(reason)
         else:  # KIND_RATE
             seconds = float(exc.retry_after or C.RATE_LIMIT_COOLDOWN)
         if seconds <= 0 or not uid:
             return True
         try:
-            store.set_cooling(uid, time.time() + seconds, f'chat {exc.status}')
+            store.set_cooling(uid, time.time() + seconds, reason)
         except (FileNotFoundError, ValueError, OSError):
             return True
         return True

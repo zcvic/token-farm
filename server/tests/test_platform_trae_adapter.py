@@ -636,7 +636,7 @@ class ChatRotationStopTest(_Base):
         self.assertGreater(remaining, 29 * 60)
         self.assertLessEqual(remaining, 30 * 60)
 
-    def test_quota_exhausted_stops_rotation_without_cooling(self) -> None:
+    def test_quota_exhausted_stops_rotation_and_cools_account(self) -> None:
         err, tried = self._chat(PlatformError(
             'Trae 免费额度用尽（4008 quota exceeded），请稍后重试',
             status=429, code='quota_exceeded',
@@ -645,8 +645,14 @@ class ChatRotationStopTest(_Base):
         self.assertEqual(err.retry_after, chatmod.QUOTA_RETRY_AFTER)
         self.assertEqual(len(tried), 1, f'额度用尽不该换号，实际打了 {tried}')
         account = store.read_account(tried[0])
-        self.assertFalse(store.is_cooling(account),
-                         '额度用尽是暂时的，账号本身没坏，不该冻结')
+        self.assertIsNotNone(account)
+        self.assertTrue(store.is_cooling(account), '额度耗尽应标记账号积分冷却')
+        reason = account.get('coolingReason') or ''
+        self.assertIn('429', reason)
+        self.assertIn('[credit_exhausted]', reason)
+        remaining = store.cooling_until(account) - time.time()
+        self.assertGreater(remaining, 59 * 60)
+        self.assertLessEqual(remaining, 3600 + 5)
 
     def test_endpoint_rate_limit_stops_rotation_without_cooling(self) -> None:
         """4011 是整条通路限流：换号 / 换模型都无效，也不能罚号。"""

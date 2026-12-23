@@ -28,6 +28,7 @@ from .. import config, db
 from ..services.session_affinity import SessionAffinity, affinity_key
 from . import settings as runtime_settings
 from .base import ChatContext, PlatformAdapter, PlatformChat, PlatformError
+from .creditcooling import is_quota_failure, quota_cooling_reason
 from .limiter import AccountLimiter
 
 SETTING_MODELS = 'platforms.{name}.models'
@@ -419,7 +420,8 @@ class GatewayAdapter(PlatformAdapter):
     def _cool_down(self, uid: str, exc: PlatformError) -> bool:
         if exc.code in ('network_error',):
             return False
-        if exc.status == 402:
+        quota = is_quota_failure(exc)
+        if quota:
             seconds = self.quota_cooldown
         elif exc.status == 429:
             seconds = runtime_settings.cooldown_429(self.name) or 60
@@ -429,9 +431,11 @@ class GatewayAdapter(PlatformAdapter):
             return False
         if seconds <= 0 or not uid:
             return False
+        reason = f'chat {exc.status}'
+        if quota:
+            reason = quota_cooling_reason(reason)
         try:
-            self.store.set_cooling(uid, time.time() + seconds,
-                                   f'chat {exc.status}')
+            self.store.set_cooling(uid, time.time() + seconds, reason)
         except (FileNotFoundError, ValueError, OSError):
             return False
         return True
