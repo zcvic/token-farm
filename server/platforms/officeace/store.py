@@ -27,6 +27,9 @@ def _extra_public(account: dict) -> dict:
     access = str(account.get('access') or '')
     token = str(account.get('securityToken') or '')
     refresh = str(account.get('refreshToken') or '')
+    ak = str(account.get('ak') or '')
+    sk = str(account.get('sk') or '')
+    aksk = bool(ak and sk)
     enterprise = account.get('enterpriseSession')
     credential_v3 = account.get('credentialV3')
     login_context = str(account.get('loginContext') or '').strip().lower()
@@ -39,7 +42,8 @@ def _extra_public(account: dict) -> dict:
         # 能不能查额度 / 签到 / 续期：STS 三元组或可续期的 refresh token。
         'has_sts': bool(access and token),
         'has_refresh_token': bool(refresh),
-        'can_subscribe': bool((access and token) or refresh),
+        'has_aksk': aksk,
+        'can_subscribe': bool((access and token) or refresh or aksk),
         'account_id': str(account.get('accountId') or ''),
         'user_name': str(account.get('userName') or ''),
         'login_context': login_context,

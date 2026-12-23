@@ -211,6 +211,14 @@ const IMPORT_FIELD_I18N: Record<string, {label: string; placeholder: string}> = 
     label: 'platforms.importFieldPlatformToken',
     placeholder: 'platforms.importFieldPlatformTokenPlaceholder',
   },
+  ak: {
+    label: 'platforms.importFieldAk',
+    placeholder: 'platforms.importFieldAkPlaceholder',
+  },
+  sk: {
+    label: 'platforms.importFieldSk',
+    placeholder: 'platforms.importFieldSkPlaceholder',
+  },
 };
 
 /**

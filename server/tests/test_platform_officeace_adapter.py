@@ -2419,7 +2419,7 @@ class RegistrationTest(unittest.TestCase):
         self.assertTrue(adapter.supports_checkin)
         self.assertTrue(adapter.supports_web_login)
         self.assertTrue(adapter.supports_key_import)
-        self.assertEqual(adapter.import_fields, ('key', 'token'))
+        self.assertEqual(adapter.import_fields, ('key', 'token', 'ak', 'sk'))
         self.assertFalse(adapter.realm_aware)
         self.assertFalse(adapter.supports_cookie_import)
         self.assertEqual(adapter.homepage, C.HOMEPAGE)

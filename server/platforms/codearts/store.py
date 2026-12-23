@@ -159,11 +159,29 @@ def is_checkin_only(account: dict) -> bool:
     return bool(account.get('checkinOnly'))
 
 
+def is_aksk_account(account: dict) -> bool:
+    """是否是永久 AK/SK 账号（无 STS / refresh_token，不轮换）。"""
+    if not isinstance(account, dict):
+        return False
+    if str(account.get('authMode') or '').strip().lower() == 'aksk':
+        return bool(str(account.get('accessKeyId')
+                            or account.get('ak') or '').strip()
+                    and str(account.get('secretAccessKey')
+                            or account.get('sk') or '').strip())
+    return bool(
+        str(account.get('ak') or '').strip()
+        and str(account.get('sk') or '').strip()
+        and not str(account.get('securityToken') or '').strip()
+        and not str(account.get('refreshToken') or '').strip())
+
+
 def has_credentials(account: dict) -> bool:
-    """能否发起一次对话：STS 凭证齐全，或者有 refresh_token 可以换。"""
+    """能否发起一次对话：STS 凭证齐全、有 refresh_token，或永久 AK/SK。"""
     access = str(account.get('securityToken') or '').strip()
     ak = str(account.get('accessKeyId') or '').strip()
     refresh = str(account.get('refreshToken') or '').strip()
+    if is_aksk_account(account):
+        return True
     return bool(refresh or (access and ak))
 
 
@@ -377,6 +395,7 @@ def public_account(account: dict) -> dict:
     cool_remaining = max(0, int(cool_until - now)) if cool_until else 0
     access = str(account.get('securityToken') or '')
     refresh = str(account.get('refreshToken') or '')
+    aksk = is_aksk_account(account)
     source = str(account.get('source') or '')
     if source not in ('manual', 'web', 'desktop'):
         source = 'manual'
@@ -405,14 +424,17 @@ def public_account(account: dict) -> dict:
         if cool_until else '',
         'expiredAt': str(account.get('expiredAt') or ''),
         'refreshExpiredAt': str(account.get('refreshExpiredAt') or ''),
-        'has_token': bool(access or refresh),
+        'has_token': bool(access or refresh or aksk),
         'has_refresh_token': bool(refresh),
+        'has_aksk': aksk,
+        'auth_mode': 'aksk' if aksk else 'oauth',
         # STS 临时凭证是**轮换**的：文件里有 refresh_token 就能自己续，
         # 界面据此决定「是否提示需要重新登录」。
         'token_auto_refresh': bool(refresh and account.get('dpopJwk')),
         'has_dpop_key': bool(account.get('dpopJwk')),
         'token_preview': mask_token(access or refresh),
-        'ak_preview': mask_token(account.get('accessKeyId')),
+        'ak_preview': mask_token(account.get('ak')
+                                 or account.get('accessKeyId')),
         'source': source,
         'createdAt': int(account.get('createdAt') or 0),
         'updatedAt': int(account.get('updatedAt') or 0),
@@ -446,29 +468,49 @@ def normalize_credentials(raw: dict) -> dict:
     body = raw.get('account') if isinstance(raw.get('account'), dict) else raw
     credentials = body.get('credentials') \
         if isinstance(body.get('credentials'), dict) else {}
+    meta = body.get('metadata') if isinstance(body.get('metadata'), dict) else {}
     dpop = body.get('dpopJwk') or body.get('dpop_private_key') \
         or body.get('dpopPrivateKey')
+
+    def _text(value: object) -> str:
+        return str(value or '').strip()
+
+    access_key = _text(body.get('accessKeyId')
+                       or body.get('access_key_id')
+                       or credentials.get('access_key_id'))
+    secret_key = _text(body.get('secretAccessKey')
+                       or body.get('secret_access_key')
+                       or credentials.get('secret_access_key'))
+    security = _text(body.get('securityToken')
+                     or body.get('security_token')
+                     or body.get('cloud_dragon_token')
+                     or credentials.get('security_token'))
+    refresh = _text(body.get('refreshToken') or body.get('refresh_token'))
+    ak = _text(body.get('ak') or body.get('AK'))
+    sk = _text(body.get('sk') or body.get('SK'))
+    if not ak and not sk and meta.get('sk') and body.get('key'):
+        # 参考实现 auth 形状：{type: "api", key: ak, metadata: {sk}}
+        ak = _text(body.get('key'))
+        sk = _text(meta.get('sk'))
+    permanent = bool(ak and sk)
+    if permanent:
+        access_key = access_key or ak
+        secret_key = secret_key or sk
     return {
         'uid': str(body.get('uid') or body.get('user_id') or '').strip(),
         'userName': str(body.get('userName') or body.get('user_name')
                         or body.get('nickname') or '').strip(),
         'domainId': str(body.get('domainId') or body.get('domain_id')
                         or '').strip(),
-        'accessKeyId': str(body.get('accessKeyId')
-                           or body.get('access_key_id')
-                           or credentials.get('access_key_id') or '').strip(),
-        'secretAccessKey': str(body.get('secretAccessKey')
-                               or body.get('secret_access_key')
-                               or credentials.get('secret_access_key')
-                               or '').strip(),
-        'securityToken': str(body.get('securityToken')
-                             or body.get('security_token')
-                             or body.get('cloud_dragon_token')
-                             or credentials.get('security_token') or '').strip(),
+        'accessKeyId': access_key,
+        'secretAccessKey': secret_key,
+        'ak': ak,
+        'sk': sk,
+        'authMode': 'aksk' if permanent else '',
+        'securityToken': security,
         'expiredAt': str(body.get('expiredAt') or body.get('expiration')
                          or credentials.get('expiration') or '').strip(),
-        'refreshToken': str(body.get('refreshToken')
-                            or body.get('refresh_token') or '').strip(),
+        'refreshToken': refresh,
         'refreshExpiredAt': str(body.get('refreshExpiredAt')
                                 or body.get('refresh_expires_at') or '').strip(),
         'codeVerifier': str(body.get('codeVerifier')

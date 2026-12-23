@@ -18,9 +18,13 @@
 """
 from __future__ import annotations
 
+import os
+
 # ── 上游 ────────────────────────────────────────────────────
 # 商业版 cn-north-4：product.json 里 chatDomain = codeGenDomain = snapEngineDomain。
-SNAP_HOST = 'https://snap-access.cn-north-4.myhuaweicloud.com'
+# 允许 `CODEARTS_SNAP_HOST` 覆盖（调试 / 本地测试）。
+SNAP_HOST = (os.environ.get('CODEARTS_SNAP_HOST')
+             or 'https://snap-access.cn-north-4.myhuaweicloud.com').rstrip('/')
 SNAP_MANAGER = f'{SNAP_HOST}/snap-manager'
 PORTAL_HOST = 'https://codearts.huaweicloud.com/portal'
 BENEFIT_HOST = 'https://opengw.developer.huaweicloud.com'
@@ -100,6 +104,63 @@ CREDITS_TIMEOUT = 20.0
 CATALOG_TTL_SECONDS = 3600
 # 某一路来源连续失败后的退避窗口。
 CATALOG_SOURCE_BACKOFF = 5 * 60
+
+# ── 永久 AK/SK 直连（参考 magpie-officeace-aksk） ────────────
+AKSK_CHAT_API_BASE = SNAP_HOST + '/api/v2'
+AKSK_STATISTICS_URL = SNAP_HOST + '/snap-manager/v1/statistics/plugin'
+AKSK_MODELS_URL = SNAP_HOST + '/v1/model/builtin'
+AKSK_PACKAGE_CREDIT_PAGE_URL = SNAP_HOST + '/snap-manager/v1/package/credit/page'
+AKSK_CREDIT_OVERVIEW_URL = SNAP_HOST + '/v1/ops/credit/overview'
+AKSK_CREDIT_CAMPAIGN_URL = (SNAP_HOST
+                            + '/v1/ops/credit/campaign/{campaign_id}'
+                            + '?pageNum=1&pageSize=100')
+AKSK_PACKAGE_CREDIT_QUERIES = (
+    {'pageNum': 1, 'pageSize': 100, 'sortField': 'created_time',
+     'sortOrder': 'desc', 'packageTypes': ['basic', 'ondemand']},
+    {'pageNum': 1, 'pageSize': 100, 'packageTypes': ['bonus']},
+)
+# snap-access 路由用的非签名头（签进签名里反而被拒）。
+AKSK_SNAP_HEADERS = {'Agent-Type': 'PromptCenter', 'X-Language': 'zh-cn'}
+AKSK_SESSION_LIMIT_ERROR = 'TM.00001041'
+AKSK_SESSION_RETRY_DELAYS_MS = (2000, 4000, 6000, 8000, 10000)
+AKSK_SESSION_RETRY_BUDGET_MS = 150000
+AKSK_MAX_OUTPUT_TOKENS = 65536
+AKSK_SSE_PEEK_LIMIT = 16 * 1024
+AKSK_ENABLE_THINKING = {'type': 'enabled'}
+AKSK_CREDIT_METRIC_LABELS = {
+    'usageTotalPackageCredit': '总积分',
+    'usageBasicPackageCredit': '基础积分包',
+    'usageOnDemandPackageCredit': '按需积分包',
+    'usageBonusPackageCredit': '赠送积分包',
+}
+AKSK_TOTAL_CREDIT_METRIC = 'usageTotalPackageCredit'
+AKSK_MONTHLY_CREDIT_METRICS = (
+    'usageTotalPackageCredit', 'usageBasicPackageCredit')
+AKSK_PACKAGE_TYPE_METRICS = {
+    'basic': 'usageBasicPackageCredit',
+    'ondemand': 'usageOnDemandPackageCredit',
+    'bonus': 'usageBonusPackageCredit',
+}
+AKSK_CREDIT_BATCHES_TTL_SECONDS = 10 * 60
+AKSK_TOOL_NAME_LIMIT = 64
+AKSK_TOOL_NAME_KEEP = 55
+AKSK_CATALOG = (
+    ('GLM-5.2', 'GLM-5.2'),
+    ('GLM-5.1', 'GLM-5.1'),
+    ('glm-5.3-flash', 'GLM-5.3 Flash'),
+    ('openpangu-2.0-flash', 'openPangu 2.0 Flash'),
+    ('openpangu-2.0-pro', 'openPangu 2.0 Pro'),
+    ('deepseek-v4-flash-0731', 'DeepSeek V4 Flash'),
+    ('deepseek-v4-pro-0813', 'DeepSeek V4 Pro'),
+    ('deepseek-v4.1-flash', 'DeepSeek V4.1 Flash'),
+)
+AKSK_CONTEXT_WINDOWS = {
+    'GLM-5.2': 202752,
+    'glm-5.3-flash': 1048576,
+    'deepseek-v4-flash': 1048576,
+    'deepseek-v4-pro': 1048576,
+    'deepseek-v4.1-flash': 1000000,
+}
 
 # 冷启动种子：首次发现前也要能给出模型列表。名单取自 26.11.302 安装版
 # `/v1/model/builtin` 的实测结果（9 个 admin 模型，channel_source=codearts）。

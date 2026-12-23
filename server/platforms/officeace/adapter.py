@@ -68,7 +68,7 @@ class OfficeAceAdapter(GatewayAdapter):
     # 旧后端不认识 `model_secret` 之类的字段，所以这里只用通用别名
     # （`key` = 模型凭据，`token` = 订阅面续期用的 refresh token）。
     supports_key_import = True
-    import_fields = ('key', 'token')
+    import_fields = ('key', 'token', 'ak', 'sk')
     supports_web_login = True
     realm_aware = False
     homepage = C.HOMEPAGE
@@ -91,6 +91,9 @@ class OfficeAceAdapter(GatewayAdapter):
                 pass
 
         return {
+            'authMode': str(account.get('authMode') or ''),
+            'ak': str(account.get('ak') or ''),
+            'sk': str(account.get('sk') or ''),
             'modelAppKey': str(account.get('modelAppKey') or '').strip(),
             'modelAppSecret': str(account.get('modelAppSecret') or '').strip(),
             'maasBaseUrl': str(account.get('maasBaseUrl') or '').strip(),
@@ -123,15 +126,29 @@ class OfficeAceAdapter(GatewayAdapter):
 
     def _credential(self, account: dict) -> str:
         # 能不能对话只看模型网关凭据：STS 换不来模型调用。
-        return str(account.get('modelAppKey') or '').strip()
+        return (str(account.get('modelAppKey') or '').strip()
+                or str(account.get('ak') or '').strip())
 
     @staticmethod
     def _can_subscribe(account: dict) -> bool:
-        """能不能查额度 / 签到：STS 三元组齐了，或有 refresh token 能现续。"""
+        """能不能查额度 / 签到：STS 三元组齐了，或有 refresh token / 永久 AK/SK。"""
+        if (str(account.get('ak') or '').strip()
+                and str(account.get('sk') or '').strip()):
+            return True
         item = _sts_of(account)
         if item['access'] and item['secret'] and item['securityToken']:
             return True
         return bool(str(account.get('refreshToken') or '').strip())
+
+    def _mark_expired(self, uid: str, message: str = '') -> None:
+        """永久 AK/SK 账号的对话 401 不代表登录失效（参考实现 kept 语义）。"""
+        try:
+            account = store.read_account(uid)
+        except Exception:  # noqa: BLE001
+            account = None
+        if isinstance(account, dict) and client.is_aksk_auth(account):
+            return
+        super()._mark_expired(uid, message)
 
     def checkin_eligible(self, account: dict) -> bool:
         # 批量签到传进来的是 `public_account`（没有明文凭据），所以还要认
@@ -151,17 +168,25 @@ class OfficeAceAdapter(GatewayAdapter):
         raw = payload.get('account') if isinstance(payload.get('account'),
                                                    dict) else payload
         account_id = _pick(raw, 'accountId', 'account_id', 'user_id', 'userId')
+        meta = raw.get('metadata') if isinstance(raw.get('metadata'), dict) else {}
+        ak = store.normalize_key(_pick(raw, 'ak', 'AK'))
+        sk = store.normalize_key(_pick(raw, 'sk', 'SK'))
+        if not sk:
+            sk = store.normalize_key(_pick(meta, 'sk'))
+        if not ak and sk:
+            ak = store.normalize_key(_pick(raw, 'key'))
         app_key = store.normalize_key(_pick(
             raw, 'modelAppKey', 'model_app_key', 'appKey', 'key', 'apiKey'))
         refresh = store.normalize_key(_pick(
             raw, 'refreshToken', 'refresh_token', 'token'))
         access = store.normalize_key(_pick(
             raw, 'access', 'accessKey', 'access_key', 'access_key_id'))
-        if not (account_id or app_key or refresh or access):
+        if not (account_id or app_key or refresh or access or ak):
             return None
         try:
             uid = store.safe_id(account_id
-                                or self._resolve_uid(app_key, refresh, access))
+                                or self._resolve_uid(app_key, refresh, access,
+                                                     ak))
         except ValueError:
             return None
         existing = store.read_account(uid)
@@ -171,6 +196,8 @@ class OfficeAceAdapter(GatewayAdapter):
         # 命中同样算「同身份已存在」，避免换个 uid 就多出一条重复账号。
         for account in store.list_accounts():
             if account_id and str(account.get('accountId') or '') == account_id:
+                return store.public_account(account)
+            if ak and str(account.get('ak') or '') == ak:
                 return store.public_account(account)
             if app_key and str(account.get('modelAppKey') or '') == app_key:
                 return store.public_account(account)
@@ -187,6 +214,34 @@ class OfficeAceAdapter(GatewayAdapter):
                                 code='invalid_account')
         raw = payload.get('account') if isinstance(payload.get('account'), dict) \
             else payload
+
+        # ── 永久 AK/SK（华为云 IAM）──
+        meta = raw.get('metadata') if isinstance(raw.get('metadata'), dict) else {}
+        aksk_ak = _pick(raw, 'ak', 'AK')
+        aksk_sk = _pick(raw, 'sk', 'SK')
+        if not aksk_sk:
+            aksk_sk = _pick(meta, 'sk')
+        if not aksk_ak and aksk_sk:
+            aksk_ak = _pick(raw, 'key')
+        aksk_info: dict | None = None
+        if aksk_ak or aksk_sk:
+            if not aksk_ak or not aksk_sk:
+                raise PlatformError('AK 和 SK 都不能为空', status=400,
+                                    code='invalid_account')
+            try:
+                info = client.fetch_permission_aksk_sync(
+                    aksk_ak, aksk_sk,
+                    proxy=_pick(raw, 'proxy', 'egress') or None)
+            except PlatformError as exc:
+                raise PlatformError(
+                    client._aksk_redacted({'ak': aksk_ak, 'sk': aksk_sk},
+                                          exc.message),
+                    status=exc.status, code=exc.code) from exc
+            if not info.get('appKey') or not info.get('baseUrl'):
+                raise PlatformError(
+                    '该账号没有可用的模型网关；请确认 OfficeAce 套餐已开通',
+                    status=400, code='invalid_account')
+            aksk_info = info
 
         # ── 模型网关凭据 ──
         app_key = store.normalize_key(_pick(
@@ -206,6 +261,9 @@ class OfficeAceAdapter(GatewayAdapter):
             app_key = app_key or str(nested.get('model_app_key') or '').strip()
             app_secret = (app_secret
                           or str(nested.get('model_app_secret') or '').strip())
+        if aksk_info:
+            app_key = aksk_info['appKey']
+            app_secret = aksk_info['appSecret']
 
         # ── 订阅面凭据 ──
         access = store.normalize_key(_pick(
@@ -234,6 +292,9 @@ class OfficeAceAdapter(GatewayAdapter):
 
         maas_base = _pick(raw, 'maasBaseUrl', 'maas_base_url',
                           'model_api_url_base', 'api_base', 'apiBase')
+        if aksk_info:
+            maas_base = aksk_info['baseUrl']
+            account_id = account_id or aksk_info.get('accountId') or ''
         jwk = raw.get('dpopJwk') or raw.get('dpop_jwk')
         expires_raw = _pick(raw, 'expiresAt', 'expires_at', 'expiration')
         issued_raw = _pick(raw, 'stsIssuedAt', 'sts_issued_at')
@@ -247,7 +308,8 @@ class OfficeAceAdapter(GatewayAdapter):
 
         try:
             uid = store.safe_id(
-                account_id or self._resolve_uid(app_key, refresh, access))
+                account_id or self._resolve_uid(app_key, refresh, access,
+                                                aksk_ak if aksk_info else ''))
         except ValueError as exc:
             raise PlatformError(str(exc), status=400,
                                 code='invalid_account') from exc
@@ -280,9 +342,22 @@ class OfficeAceAdapter(GatewayAdapter):
             clock_offset = parsed_offset if parsed_offset is not None else 0
         principal_id = _pick(raw, 'principalId', 'principal_id',
                              'user_id', 'userId')
+        oauth_creds = bool(refresh or (access and security))
+        if aksk_info:
+            auth_mode, stored_ak, stored_sk = (
+                'aksk', aksk_ak, aksk_sk)
+        elif oauth_creds:
+            auth_mode, stored_ak, stored_sk = '', '', ''
+        else:
+            auth_mode = str(old.get('authMode') or '')
+            stored_ak = str(old.get('ak') or '')
+            stored_sk = str(old.get('sk') or '')
         account = {
             **old,
             'uid': uid,
+            'authMode': auth_mode,
+            'ak': stored_ak,
+            'sk': stored_sk,
             'modelAppKey': app_key or str(old.get('modelAppKey') or ''),
             'modelAppSecret': app_secret or str(old.get('modelAppSecret') or ''),
             'maasBaseUrl': maas_base or str(old.get('maasBaseUrl') or ''),
@@ -332,23 +407,28 @@ class OfficeAceAdapter(GatewayAdapter):
         self._credits.pop(uid, None)
         return store.public_account(store.save_account(account))
 
-    def _resolve_uid(self, app_key: str, refresh: str, access: str = '') -> str:
+    def _resolve_uid(self, app_key: str, refresh: str, access: str = '',
+                     ak: str = '') -> str:
         for account in store.list_accounts():
             existing = str(account.get('uid') or '')
             if not existing:
                 continue
+            if ak and str(account.get('ak') or '') == ak:
+                return existing
             if app_key and str(account.get('modelAppKey') or '') == app_key:
                 return existing
             if refresh and str(account.get('refreshToken') or '') == refresh:
                 return existing
             if access and str(account.get('access') or '') == access:
                 return existing
-        return store.derive_uid(app_key or refresh or access)
+        return store.derive_uid(ak or app_key or refresh or access)
 
     # ── 订阅面续期 ────────────────────────────────────────
     async def _platform_auth(self, account: dict, *, force: bool = False) -> dict:
         """取一份可用的订阅面凭据；STS 到期就用 refresh token 续。"""
         auth = self._auth(account)
+        if client.is_aksk_auth(account):
+            return auth
         missing = [k for k in ('access', 'secret', 'securityToken')
                    if not str(auth.get(k) or '').strip()]
         refresh = str(auth.get('refreshToken') or '').strip()
@@ -469,7 +549,8 @@ class OfficeAceAdapter(GatewayAdapter):
         try:
             return await call(auth)
         except PlatformError as exc:
-            if exc.status != 401 or force_refresh:
+            if (exc.status != 401 or force_refresh
+                    or client.is_aksk_auth(account)):
                 raise
             auth = await self._platform_auth(account, force=True)
             return await call(auth)
@@ -505,37 +586,83 @@ class OfficeAceAdapter(GatewayAdapter):
                 patch['lastRefreshError'] = ''
 
         if self._can_subscribe(account) and not invalid:
-            async def _sub(auth: dict) -> dict:
-                return await client.fetch_subscription(auth, proxy=proxy,
-                                                       timeout=timeout)
-
-            try:
-                raw = await self._call_platform(account, _sub,
-                                                force_refresh=force)
-            except PlatformError as exc:
-                patch['platformState'] = ('expired' if exc.status == 401
-                                          else 'error')
-                patch['platformError'] = exc.message[:200]
+            if client.is_aksk_auth(account):
+                try:
+                    result = await client.aksk_subscription(
+                        self._auth(account), proxy=proxy, timeout=timeout)
+                except PlatformError as exc:
+                    patch['platformState'] = ('expired' if exc.status == 401
+                                              else 'error')
+                    patch['platformError'] = exc.message[:200]
+                else:
+                    status = int(result.get('status') or 0)
+                    payload = result.get('json')
+                    if status in (401, 403):
+                        patch['platformState'] = 'expired'
+                        patch['platformError'] = (
+                            '订阅被拒绝；AK/SK 可能已失效或被吊销')
+                    elif status == 429:
+                        patch['platformState'] = 'error'
+                        patch['platformError'] = '订阅查询被限流；请稍后重试'
+                    elif not result.get('ok'):
+                        patch['platformState'] = 'error'
+                        patch['platformError'] = (
+                            f'订阅查询失败：HTTP {status}')
+                    else:
+                        why = client.aksk_vendor_error(payload)
+                        if why:
+                            patch['platformState'] = 'error'
+                            patch['platformError'] = (
+                                f'OfficeAce 订阅：{why}')[:200]
+                        else:
+                            usage = client.aksk_usage_of(payload)
+                            windows = usage.get('windows') or []
+                            remaining = 0.0
+                            if windows:
+                                main = windows[0]
+                                remaining = max(
+                                    0.0,
+                                    float(main.get('limit') or 0)
+                                    - float(main.get('amount') or 0))
+                            patch['platformState'] = 'ok'
+                            patch['platformError'] = ''
+                            patch['points'] = remaining
+                            patch['pointsAt'] = int(time.time())
+                            if (usage.get('plan')
+                                    and not str(account.get('plan') or '')):
+                                patch['plan'] = usage['plan']
             else:
-                windows = client.subscription_windows(raw)
-                patch['platformState'] = 'ok'
-                patch['platformError'] = ''
-                patch['points'] = float(windows['remaining'])
-                patch['pointsAt'] = int(time.time())
-                if windows.get('plan') and not str(account.get('plan') or ''):
-                    patch['plan'] = windows['plan']
-                # 续期成功的新 STS / refresh token 已由 `_platform_auth`
-                # 落盘，这里不再重复写（否则会把刚续到的值覆盖成旧值）。
-                who = raw.get('user') if isinstance(raw.get('user'), dict) else {}
-                if who:
-                    if not str(account.get('phone') or ''):
-                        phone = str(who.get('phone') or who.get('mobile') or '')
-                        if phone:
-                            patch['phone'] = phone
-                    if not str(account.get('nickname') or ''):
-                        nick = str(who.get('nickname') or who.get('name') or '')
-                        if nick:
-                            patch['nickname'] = nick
+                async def _sub(auth: dict) -> dict:
+                    return await client.fetch_subscription(auth, proxy=proxy,
+                                                           timeout=timeout)
+
+                try:
+                    raw = await self._call_platform(account, _sub,
+                                                    force_refresh=force)
+                except PlatformError as exc:
+                    patch['platformState'] = ('expired' if exc.status == 401
+                                              else 'error')
+                    patch['platformError'] = exc.message[:200]
+                else:
+                    windows = client.subscription_windows(raw)
+                    patch['platformState'] = 'ok'
+                    patch['platformError'] = ''
+                    patch['points'] = float(windows['remaining'])
+                    patch['pointsAt'] = int(time.time())
+                    if windows.get('plan') and not str(account.get('plan') or ''):
+                        patch['plan'] = windows['plan']
+                    # 续期成功的新 STS / refresh token 已由 `_platform_auth`
+                    # 落盘，这里不再重复写（否则会把刚续到的值覆盖成旧值）。
+                    who = raw.get('user') if isinstance(raw.get('user'), dict) else {}
+                    if who:
+                        if not str(account.get('phone') or ''):
+                            phone = str(who.get('phone') or who.get('mobile') or '')
+                            if phone:
+                                patch['phone'] = phone
+                        if not str(account.get('nickname') or ''):
+                            nick = str(who.get('nickname') or who.get('name') or '')
+                            if nick:
+                                patch['nickname'] = nick
 
         saved = store.patch_account(uid, patch)
         if invalid:
@@ -553,6 +680,27 @@ class OfficeAceAdapter(GatewayAdapter):
                 '无法签到。请走网页登录', status=400, code='no_sts')
         timeout = runtime_settings.credits_timeout(self.name)
         proxy = self._proxy_for(account)
+        if client.is_aksk_auth(account):
+            outcome = await client.aksk_checkin(
+                self._auth(account), proxy=proxy, timeout=timeout)
+            kind = str(outcome.get('outcome') or 'failed')
+            credit = int(outcome.get('credit') or 0)
+            message = str(outcome.get('message') or '')
+            ok = kind in ('claimed', 'done')
+            self._write_checkin(uid, ok=ok, reward=credit, message=message)
+            if kind == 'failed':
+                raise PlatformError(message or '签到领取失败', status=502,
+                                    code='upstream_error')
+            return {
+                'ok': ok,
+                'checked_in': kind == 'claimed',
+                'already': kind == 'done',
+                'earned_credit': credit,
+                'reward': credit,
+                'message': message,
+                'uid': uid,
+                'realm': store.STORE.realm,
+            }
 
         async def _sub(auth: dict) -> dict:
             return await client.fetch_subscription(auth, proxy=proxy,
@@ -645,6 +793,73 @@ class OfficeAceAdapter(GatewayAdapter):
             return cached[1]
         timeout = runtime_settings.credits_timeout(self.name)
         proxy = self._proxy_for(account)
+
+        if client.is_aksk_auth(account):
+            usage = await client.aksk_usage(
+                self._auth(account), proxy=proxy, timeout=timeout)
+            if usage.get('error'):
+                message = str(usage.get('error') or '积分查询失败')
+                status = 401 if ('拒绝' in message or '失效' in message) else 502
+                raise PlatformError(
+                    message, status=status,
+                    code='login_expired' if status == 401 else 'upstream_error')
+            windows = usage.get('windows') if isinstance(
+                usage.get('windows'), list) else []
+            main = windows[0] if windows and isinstance(windows[0], dict) else {}
+            limit = float(main.get('limit') or 0)
+            used = float(main.get('amount') or 0)
+            remain = max(0.0, limit - used)
+            cstate = account.get('checkin')
+            checked_in = (isinstance(cstate, dict)
+                          and str(cstate.get('checked_day') or '') == _today())
+            expires: list[dict] = []
+
+            def _add_expire(amount: float, iso: str, label: str) -> None:
+                epoch = client.sts_expiry(iso)
+                if amount > 0 and epoch:
+                    expires.append({'amount': float(amount),
+                                    'expire_at': int(epoch),
+                                    'label': label})
+
+            if main.get('runsOutAt'):
+                _add_expire(float(main.get('runsOut') or 0),
+                            str(main.get('runsOutAt')), '积分')
+            for window in windows:
+                if not isinstance(window, dict):
+                    continue
+                if not window.get('resetsAt'):
+                    continue
+                if window is main and not window.get('aside'):
+                    continue
+                w_limit = float(window.get('limit') or 0)
+                w_amount = float(window.get('amount') or 0)
+                if w_limit > 0:
+                    _add_expire(max(0.0, w_limit - w_amount),
+                                str(window.get('resetsAt')),
+                                str(window.get('name') or '积分'))
+            expires.sort(key=lambda item: item['expire_at'])
+            out = {
+                'uid': uid,
+                'realm': store.STORE.realm,
+                'credits': int(round(remain)),
+                'remain': remain,
+                'limit': limit,
+                'used': used,
+                'unit': 'credits',
+                'expires': expires,
+                'next_expire_at': expires[0]['expire_at'] if expires else None,
+                'checkin_credits': None,
+                'checked_in': checked_in,
+                'checkin_included': True,
+                'source': 'officeace/subscription',
+            }
+            if usage.get('plan'):
+                out['plan_name'] = usage['plan']
+            if usage.get('until'):
+                out['until'] = usage['until']
+            self._credits[uid] = (
+                time.time() + runtime_settings.credits_ttl(self.name), out)
+            return out
 
         async def _sub(auth: dict) -> dict:
             return await client.fetch_subscription(auth, proxy=proxy,

@@ -17,6 +17,7 @@ CodeArts 与其它平台最大的三处不同：
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import time
 from typing import Any, AsyncIterator, Callable
@@ -117,6 +118,9 @@ class CodeArtsAdapter(PlatformAdapter):
     supports_web_login = True
     # 凭证是 AK/SK + security_token 一组 JSON，不是整段 Cookie。
     supports_cookie_import = False
+    supports_key_import = True
+    # 参考实现永久 AK/SK：auth methods 收 AK / SK 两个字段。
+    import_fields = ('ak', 'sk')
     # 单区域（华为云商业版 cn-north-4）。
     realm_aware = False
     homepage = 'https://codearts.huaweicloud.com'
@@ -170,8 +174,14 @@ class CodeArtsAdapter(PlatformAdapter):
     def _refresh_of(account: dict) -> str:
         return str(account.get('refreshToken') or '').strip()
 
-    @staticmethod
-    def _mark_expired(uid: str, message: str = '') -> None:
+    def _mark_expired(self, uid: str, message: str = '') -> None:
+        # 永久 AK/SK 没有「登录失效」语义：401 不把账号标成失效。
+        try:
+            account = store.read_account(uid)
+        except (FileNotFoundError, ValueError, OSError):
+            account = None
+        if isinstance(account, dict) and store.is_aksk_account(account):
+            return
         try:
             store.patch_account(uid, {
                 'loginState': '登录已失效',
@@ -197,6 +207,16 @@ class CodeArtsAdapter(PlatformAdapter):
         必须先把新 token 落盘，再返回给调用方；并发刷新由账号级锁串行。
         """
         uid = str(account.get('uid') or '')
+        if store.is_aksk_account(account):
+            fresh = store.read_account(uid) or account
+            permanent = client.Credential(
+                fresh.get('ak') or fresh.get('accessKeyId'),
+                fresh.get('sk') or fresh.get('secretAccessKey'),
+                '', permanent=True)
+            if not permanent:
+                raise PlatformError('CodeArts 账号缺少永久 AK/SK', status=401,
+                                    code='login_expired')
+            return permanent
         now = time.time()
         cached = self._creds.get(uid)
         if cached and not force and cached[0] - C.TOKEN_SKEW_SECONDS > now:
@@ -333,12 +353,18 @@ class CodeArtsAdapter(PlatformAdapter):
                       or body.get('uid') or '').strip()
         user_name = str(normalized.get('userName') or '').strip()
         refresh = str(normalized.get('refreshToken') or '').strip()
+        aksk_ak = str(normalized.get('ak') or '').strip()
         for account in store.list_accounts():
             if user_id and str(account.get('userId') or '') == user_id:
                 return store.public_account(account)
             if user_name and str(account.get('userName') or '') == user_name:
                 return store.public_account(account)
             if refresh and str(account.get('refreshToken') or '') == refresh:
+                return store.public_account(account)
+            if aksk_ak and (str(account.get('ak') or '') == aksk_ak
+                            or (store.is_aksk_account(account)
+                                and str(account.get('accessKeyId') or '')
+                                == aksk_ak)):
                 return store.public_account(account)
         return None
 
@@ -358,6 +384,71 @@ class CodeArtsAdapter(PlatformAdapter):
         except ValueError as exc:
             raise PlatformError(str(exc), status=400,
                                 code='invalid_account') from exc
+
+        aksk_ak = str(normalized.get('ak') or '').strip()
+        aksk_sk = str(normalized.get('sk') or '').strip()
+        if aksk_ak or aksk_sk:
+            if not aksk_ak or not aksk_sk:
+                raise PlatformError('AK 和 SK 都不能为空', status=400,
+                                    code='invalid_account')
+            try:
+                client.verify_ca_aksk_sync(
+                    aksk_ak, aksk_sk,
+                    proxy=normalized.get('proxy') or None)
+            except PlatformError as exc:
+                raise PlatformError(
+                    client.ca_redacted(aksk_ak, aksk_sk, exc.message),
+                    status=exc.status, code=exc.code) from exc
+            uid = str(normalized.get('uid') or '').strip()
+            if not uid:
+                for account in store.list_accounts():
+                    if str(account.get('ak') or '') == aksk_ak or (
+                            store.is_aksk_account(account)
+                            and str(account.get('accessKeyId') or '')
+                            == aksk_ak):
+                        uid = str(account.get('uid') or '')
+                        break
+            try:
+                if uid:
+                    uid = store.safe_id(uid)
+                else:
+                    derived = 'ca_ak_' + hashlib.sha256(
+                        f'aksk:{aksk_ak}'.encode('utf-8')).hexdigest()[:24]
+                    uid = store.derive_uid(explicit=derived)
+            except ValueError as exc:
+                raise PlatformError(str(exc), status=400,
+                                    code='invalid_account') from exc
+            old = store.read_account(uid) or {}
+            account = {
+                **old,
+                'uid': uid,
+                'authMode': 'aksk',
+                'ak': aksk_ak,
+                'sk': aksk_sk,
+                'accessKeyId': aksk_ak,
+                'secretAccessKey': aksk_sk,
+                'securityToken': '',
+                'expiredAt': '',
+                'refreshToken': '',
+                'refreshExpiredAt': '',
+                'codeVerifier': '',
+                'dpopJwk': None,
+                'userId': normalized['uid'] or str(old.get('userId') or ''),
+                'userName': normalized['userName']
+                or str(old.get('userName') or ''),
+                'domainId': normalized['domainId']
+                or str(old.get('domainId') or ''),
+                'proxy': normalized['proxy'] or str(old.get('proxy') or ''),
+                'source': normalized['source']
+                or str(old.get('source') or 'manual'),
+                'lastRefreshError': '',
+                'loginState': '正常',
+                'refreshedAt': store.iso_from_epoch(time.time()),
+            }
+            self._drop_token(uid)
+            self._probes.pop(uid, None)
+            self._credits.pop(uid, None)
+            return store.public_account(store.save_account(account))
 
         refresh = normalized['refreshToken']
         access = normalized['securityToken']
@@ -396,6 +487,9 @@ class CodeArtsAdapter(PlatformAdapter):
         account = {
             **old,
             'uid': uid,
+            'authMode': '',
+            'ak': '',
+            'sk': '',
             'userId': normalized['uid'] or str(old.get('userId') or ''),
             'userName': normalized['userName'] or str(old.get('userName') or ''),
             'domainId': normalized['domainId'] or str(old.get('domainId') or ''),
@@ -535,6 +629,27 @@ class CodeArtsAdapter(PlatformAdapter):
         account = self._require(account_id)
         uid = str(account.get('uid') or '')
         proxy = self._proxy_for(account)
+        if store.is_aksk_account(account):
+            ak = str(account.get('ak') or account.get('accessKeyId') or '')
+            sk = str(account.get('sk') or account.get('secretAccessKey') or '')
+            try:
+                await client.verify_ca_aksk(
+                    ak, sk, proxy=proxy,
+                    timeout=self._timeout('catalog_timeout',
+                                          C.CATALOG_TIMEOUT))
+            except PlatformError as exc:
+                try:
+                    store.patch_account(uid, {
+                        'lastRefreshError': exc.message[:200]})
+                except (FileNotFoundError, ValueError, OSError):
+                    pass
+                raise
+            saved = store.patch_account(uid, {
+                'refreshedAt': store.iso_from_epoch(time.time()),
+                'lastRefreshError': '',
+                'loginState': '正常',
+            })
+            return store.public_account(saved)
         if self._refresh_of(account):
             await self._token_for(account, proxy=proxy, force=True)
             return store.public_account(store.patch_account(uid, {
@@ -589,6 +704,20 @@ class CodeArtsAdapter(PlatformAdapter):
         uid = str(account.get('uid') or '')
         proxy = self._proxy_for(account)
         timeout = self._timeout('credits_timeout', C.CREDITS_TIMEOUT)
+        if store.is_aksk_account(account):
+            # 参考实现永久 AK/SK 没有 ops 签到活动；不误打未验证的接口。
+            return {
+                'ok': False,
+                'checked_in': False,
+                'already': False,
+                'credits': _credit_number(account.get('creditsAwarded') or 0),
+                'earned_credit': 0,
+                'message': '永久 AK/SK 账号不参与签到活动',
+                'uid': uid,
+                'realm': store.REALM,
+                'reward': [],
+                'continuous_days': None,
+            }
         async with self._checkin_lock(uid):
             cred = await self._token_for(account, proxy=proxy)
             result = await client.checkin(cred, proxy=proxy, timeout=timeout)
@@ -656,6 +785,48 @@ class CodeArtsAdapter(PlatformAdapter):
             'checked_in': checked_in,
             'errors': [],
         }
+        if store.is_aksk_account(account):
+            usage = await client.ca_usage(
+                str(account.get('ak') or account.get('accessKeyId') or ''),
+                str(account.get('sk') or account.get('secretAccessKey') or ''),
+                proxy=proxy, timeout=timeout)
+            if usage.get('error'):
+                out['errors'].append({
+                    'endpoint': 'statistics/plugin',
+                    'code': 'aksk_error',
+                    'message': str(usage.get('error') or '')})
+                out['entitlement'] = {'quota_known': False, 'remaining': None}
+                return out
+            windows = usage.get('windows') if isinstance(
+                usage.get('windows'), list) else []
+            if windows:
+                main = next((w for w in windows
+                             if isinstance(w, dict) and not w.get('aside')),
+                            windows[0])
+                limit = float(main.get('limit') or 0)
+                used = float(main.get('amount') or 0)
+                remaining = max(0.0, limit - used)
+                out['session_usage'] = {
+                    'total': _credit_number(limit),
+                    'used': _credit_number(used),
+                    'remaining': _credit_number(remaining),
+                    'at': int(time.time()),
+                }
+                reset_value = main.get('resetsAt') or usage.get('until')
+                out['entitlement'] = {
+                    'quota_known': True,
+                    'remaining': _credit_number(remaining),
+                    'limit': _credit_number(limit),
+                    'used': _credit_number(used),
+                    'reset_at': (store.epoch_from_iso(reset_value)
+                                 or None) if reset_value else None,
+                    'status': '',
+                    'package_name': str(usage.get('plan') or ''),
+                }
+            else:
+                out['entitlement'] = {'quota_known': False, 'remaining': None}
+            out['checked_in'] = checked_in
+            return out
         cred = None
         try:
             cred = await self._token_for(account, proxy=proxy)
@@ -746,6 +917,101 @@ class CodeArtsAdapter(PlatformAdapter):
         proxy = self._proxy_for(account)
         timeout = self._timeout('credits_timeout', C.CREDITS_TIMEOUT)
         checked_in, today_reward = _checkin_today(account)
+
+        if store.is_aksk_account(account):
+            usage = await client.ca_usage(
+                str(account.get('ak') or account.get('accessKeyId') or ''),
+                str(account.get('sk') or account.get('secretAccessKey') or ''),
+                proxy=proxy, timeout=timeout)
+            if usage.get('error'):
+                message = str(usage.get('error') or '积分查询失败')
+                status = 401 if ('拒绝' in message or '失效' in message) else 502
+                raise PlatformError(
+                    message, status=status,
+                    code='login_expired' if status == 401 else 'upstream_error')
+            windows = usage.get('windows') if isinstance(
+                usage.get('windows'), list) else []
+            if windows:
+                main = next((w for w in windows
+                             if isinstance(w, dict) and not w.get('aside')),
+                            windows[0])
+                limit = float(main.get('limit') or 0)
+                used = float(main.get('amount') or 0)
+                remain = max(0.0, limit - used)
+                expires: list[dict] = []
+
+                def _add_expire(amount: float, iso: object, label: str) -> None:
+                    epoch = store.epoch_from_iso(iso)
+                    if amount > 0 and epoch:
+                        expires.append({'amount': _credit_number(amount),
+                                        'expire_at': int(epoch),
+                                        'label': label})
+
+                if main.get('runsOutAt'):
+                    _add_expire(float(main.get('runsOut') or 0),
+                                main.get('runsOutAt'), '积分')
+                for window in windows:
+                    if not isinstance(window, dict) or not window.get(
+                            'resetsAt'):
+                        continue
+                    if window is main and not window.get('aside'):
+                        continue
+                    w_limit = float(window.get('limit') or 0)
+                    w_amount = float(window.get('amount') or 0)
+                    if w_limit > 0:
+                        _add_expire(max(0.0, w_limit - w_amount),
+                                    window.get('resetsAt'),
+                                    str(window.get('name') or '积分'))
+                expires.sort(key=lambda item: item['expire_at'])
+                out = {
+                    'uid': uid,
+                    'realm': store.REALM,
+                    'credits': _credit_number(remain),
+                    'remain': _credit_number(remain),
+                    'limit': _credit_number(limit),
+                    'used': _credit_number(used),
+                    'unit': 'credits',
+                    'checkin_credits': None,
+                    'checked_in': checked_in,
+                    'checkin_included': True,
+                    'expires': expires,
+                    'next_expire_at': expires[0]['expire_at'] if expires
+                    else None,
+                    'source': 'entitlement',
+                    'package': str(usage.get('plan') or ''),
+                    'package_status': '',
+                    'reset_at': (store.epoch_from_iso(main.get('resetsAt'))
+                                 or None) if main.get('resetsAt') else None,
+                }
+                if usage.get('plan'):
+                    out['plan_name'] = str(usage['plan'])
+                if usage.get('until'):
+                    out['until'] = usage['until']
+                self._credits[uid] = (
+                    time.time() + runtime_settings.credits_ttl(self.name), out)
+                return out
+            out = {
+                'uid': uid,
+                'realm': store.REALM,
+                'credits': 0,
+                'remain': None,
+                'limit': None,
+                'used': None,
+                'unit': 'credits',
+                'checkin_credits': None,
+                'checked_in': checked_in,
+                'checkin_included': True,
+                'expires': [],
+                'next_expire_at': None,
+                'source': 'entitlement',
+                'package': str(usage.get('plan') or ''),
+                'note': '套餐未返回用量指标（token 制或接口无指标）',
+            }
+            if usage.get('plan'):
+                out['plan_name'] = str(usage['plan'])
+            self._credits[uid] = (
+                time.time() + runtime_settings.credits_ttl(self.name), out)
+            return out
 
         cred = await self._token_for(account, proxy=proxy)
         if checked_in:
@@ -1203,6 +1469,8 @@ class CodeArtsAdapter(PlatformAdapter):
                     except PlatformError as exc:
                         if exc.status != 401:
                             raise
+                        if store.is_aksk_account(account):
+                            raise
                         # STS 凭据失效：换一份再试一次（同一账号，不消耗选号次数）。
                         self._drop_token(uid)
                         result = await self._chat_once(
@@ -1220,7 +1488,8 @@ class CodeArtsAdapter(PlatformAdapter):
                         # 再被拦一次。直接返回上游失败，不轮转、不处罚账号。
                         raise
                     if exc.status == 401:
-                        self._mark_expired(uid, exc.message)
+                        if not store.is_aksk_account(account):
+                            self._mark_expired(uid, exc.message)
                         continue
                     if C.is_gateway_transient(exc.message):
                         # APIG / WAF 平台抖动与账号无关；换号重试，但不冷却账号。
@@ -1272,7 +1541,8 @@ class CodeArtsAdapter(PlatformAdapter):
         return await client.open_chat(
             cred, payload, chat_id=chat_id,
             session_id=client.session_id_for(chat_id), benefit=benefit,
-            proxy=proxy, idle_timeout=idle_timeout)
+            proxy=proxy, idle_timeout=idle_timeout,
+            inject_thinking=('thinking' in payload))
 
     async def _chat_once(self, account: dict, model: str, body: dict,
                          wrapper_model: str, *, proxy: str | None,
@@ -1290,6 +1560,11 @@ class CodeArtsAdapter(PlatformAdapter):
         payload = client.build_chat_body(
             list(body.get('messages') or []), upstream, chat_id,
             options=body)
+        if store.is_aksk_account(account):
+            # 永久 AK/SK 走参考实现的直连协议：不向 /api/v2 发 CodeArts
+            # 会话体字段（会话由头 x-ot-session-id 表达）。
+            for extra_key in ('prompt_cache_key', 'tool_stream', 'chat_id'):
+                payload.pop(extra_key, None)
 
         # 上游会把「拼写不匹配」报成权限错误（`tm.000010051`）。换一种拼写
         # 重试一次，成功就记住——同一账号后续请求直接命中。

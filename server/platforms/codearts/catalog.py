@@ -220,11 +220,14 @@ async def discover(cred: Any, uid: str, *, proxy: str | None = None,
     而不是把目录清空。
     """
     previous = cache_get(uid, ttl=None) or []
-    fetchers = (
-        ('agent', client.fetch_agent_models),
-        ('builtin', client.fetch_builtin_models),
-        ('benefit', client.fetch_benefit_models),
-    )
+    if getattr(cred, 'permanent', False):
+        fetchers = (('builtin', client.fetch_builtin_models),)
+    else:
+        fetchers = (
+            ('agent', client.fetch_agent_models),
+            ('builtin', client.fetch_builtin_models),
+            ('benefit', client.fetch_benefit_models),
+        )
     groups: list[list[dict]] = []
     failed = 0
     benefit_ok = True

@@ -222,6 +222,9 @@ class GatewayPassthroughTest(unittest.TestCase):
         #     由客户端读完 SSE 后在本地聚合成 `chat.completion`，必须把按
         #     `index` 分片的 `delta.tool_calls` 拼接成 `message.tool_calls`，否则
         #     工具调用会静默丢失。流式路径仍逐字节透传上游。只作用于 `quwork/`。
+        #   · platforms/officeace/client.py：永久 AK/SK 分支的非流式回退同样
+        #     把 SSE 聚合成 `chat.completion`（参考实现 aggregated），需要拼接
+        #     `delta.tool_calls`；OAuth/STS 与流式透传路径不改。
         #   · routers/codex_models.py：Codex 原生模型目录投影，不处理工具调用；
         #     文件里的 `tool_calls` 只是 ModelInfo 必填能力字段
         #     `supports_parallel_tool_calls: False` 的名称，不解析也不重写工具帧。
@@ -237,7 +240,7 @@ class GatewayPassthroughTest(unittest.TestCase):
                  'platforms/runable/chat.py', 'platforms/astudio/client.py',
                  'platforms/coze/client.py', 'platforms/deveco/client.py',
                  'platforms/meoo/client.py', 'platforms/lobsterai/client.py',
-                 'platforms/quwork/client.py',
+                 'platforms/quwork/client.py', 'platforms/officeace/client.py',
                  'platforms/doubao/chat.py', 'platforms/doubao/adapter.py',
                  'platforms/dumate/adapter.py', 'platforms/dumate/bodyfix.py'}
         root = Path(__file__).resolve().parents[2] / 'server'

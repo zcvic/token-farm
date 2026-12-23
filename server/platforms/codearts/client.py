@@ -16,11 +16,16 @@
 """
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
+import math
 import os
 import re
 import time
+import urllib.parse
 import uuid
+from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Iterable
 
 import httpx
@@ -266,20 +271,24 @@ async def _read_error(response: httpx.Response) -> tuple[str, object]:
 
 # ── 凭据 ────────────────────────────────────────────────────
 class Credential:
-    """一次请求要用的 STS 临时凭证（AK/SK + security_token）。"""
+    """一次请求要用的凭据：STS 临时凭证（AK/SK + security_token），或永久 AK/SK。"""
 
-    __slots__ = ('access_key', 'secret_key', 'security_token')
+    __slots__ = ('access_key', 'secret_key', 'security_token', 'permanent')
 
     def __init__(self, access_key: str = '', secret_key: str = '',
-                 security_token: str = '') -> None:
+                 security_token: str = '', permanent: bool = False) -> None:
         self.access_key = str(access_key or '').strip()
         self.secret_key = str(secret_key or '').strip()
         self.security_token = str(security_token or '').strip()
+        self.permanent = bool(permanent)
 
     @classmethod
     def of(cls, account: dict) -> 'Credential':
-        return cls(account.get('accessKeyId'), account.get('secretAccessKey'),
-                   account.get('securityToken'))
+        permanent = store.is_aksk_account(account)
+        return cls(account.get('ak') or account.get('accessKeyId'),
+                   account.get('sk') or account.get('secretAccessKey'),
+                   '' if permanent else account.get('securityToken'),
+                   permanent=permanent)
 
     def __bool__(self) -> bool:
         return bool(self.access_key and self.secret_key)
@@ -621,6 +630,17 @@ async def fetch_agent_models(cred: Credential, *, proxy: str | None = None,
 async def fetch_builtin_models(cred: Credential, *, proxy: str | None = None,
                                timeout: float = C.CATALOG_TIMEOUT) -> list[dict]:
     """`GET {snap}/v1/model/builtin`（`Agent-Type: PromptCenter`）。"""
+    if cred.permanent:
+        result = await fetch_ca_builtin_models(
+            cred.access_key, cred.secret_key, proxy=proxy, timeout=timeout)
+        if result.get('ok'):
+            payload = result.get('json')
+            models = payload.get('builtinModels') if isinstance(payload, dict) \
+                else None
+            parsed = ca_parse_builtin(models)
+            if parsed:
+                return parsed
+        return ca_static_models()
     url = C.SNAP_HOST + C.EP_MODEL_BUILTIN
     headers = {'Content-Type': 'application/json',
                'X-Language': C.LANGUAGE,
@@ -1094,8 +1114,13 @@ def embedded_error(payload: object) -> PlatformError | None:
 async def open_chat(cred: Credential, payload: dict, *, chat_id: str = '',
                     session_id: str = '', benefit: bool = False,
                     proxy: str | None = None,
-                    idle_timeout: float = C.CHAT_IDLE_TIMEOUT) -> ChatStream:
+                    idle_timeout: float = C.CHAT_IDLE_TIMEOUT,
+                    inject_thinking: bool = True) -> ChatStream:
     """发起流式对话，并在返回前完成首帧业务错误校验。"""
+    if cred.permanent:
+        return await _open_chat_permanent(
+            cred, payload, proxy=proxy, idle_timeout=idle_timeout,
+            inject_thinking=inject_thinking)
     body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
     # 只在 WB_CODEARTS_DUMP_DIR 打开时落盘，且不含请求头。
     _dump_json('chat-request', payload)
@@ -2001,3 +2026,915 @@ async def checkin(cred: Credential, *, proxy: str | None = None,
             # 活动列表里已经到账的合计（含本轮的 claim）。本地从来没有记录过
             # 领取量时，适配器用它在不伪造余额的前提下给出一个可核对的数字。
             'claimed_total': claimed_credits(campaigns)}
+
+
+# ── 永久 AK/SK 直连（参考 magpie-officeace-aksk） ──────────────
+_CA_UNSET = object()
+_CA_BATCHES_STATE: dict[str, tuple[float, list | None]] = {}
+_ca_sleep = asyncio.sleep
+
+
+def ca_redacted(ak: object, sk: object, text: object) -> str:
+    out = str(text if text is not None else '')
+    for secret in (ak, sk):
+        value = str(secret or '')
+        if value:
+            out = out.replace(value, '[redacted]')
+    return out[:197] + '...' if len(out) > 200 else out
+
+
+def _ca_norm_num(value: float | int) -> float | int:
+    if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        return int(value)
+    return value
+
+
+def ca_num(value: object) -> float | int:
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, (int, float)):
+        number = float(value)
+        return _ca_norm_num(number) if math.isfinite(number) else 0
+    if isinstance(value, str) and value.strip():
+        try:
+            number = float(value.strip())
+        except ValueError:
+            return 0
+        return _ca_norm_num(number) if math.isfinite(number) else 0
+    return 0
+
+
+def ca_clamp(value: float | int) -> float | int:
+    return min(100, max(0, value))
+
+
+def ca_first_of(*values: object) -> str:
+    for value in values:
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ''
+
+
+def ca_safe_json(text: object) -> dict | list | None:
+    if not isinstance(text, str) or not text:
+        return None
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return None
+    return value if isinstance(value, (dict, list)) else None
+
+
+def ca_format(value: object) -> str:
+    number = float(value) if isinstance(value, (int, float)) and not isinstance(
+        value, bool) else 0.0
+    v = max(0.0, number if math.isfinite(number) else 0.0)
+    if v >= 1e8:
+        return f'{v / 1e8:.1f}亿'
+    if v >= 1e4:
+        return f'{v / 1e4:.1f}万'
+    return str(int(math.floor(v + 0.5)))
+
+
+def ca_vendor_date(value: object) -> int | float:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        number = float(value)
+        if math.isfinite(number) and number > 0:
+            return _ca_norm_num(number * 1000 if number < 1e11 else number)
+        return 0
+    if not isinstance(value, str) or not value.strip():
+        return 0
+    text = value.strip()
+    if re.fullmatch(r'\d+', text):
+        return ca_vendor_date(int(text))
+    local = re.fullmatch(
+        r'(\d{4}-\d{2}-\d{2})(?:[ T](\d{2}:\d{2}(?::\d{2})?))?', text)
+    if local:
+        parsed_text = f"{local.group(1)}T{local.group(2) or '00:00:00'}+08:00"
+    else:
+        parsed_text = text.replace('Z', '+00:00')
+    try:
+        parsed = datetime.fromisoformat(parsed_text)
+    except ValueError:
+        return 0
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    ms = parsed.timestamp() * 1000.0
+    return _ca_norm_num(round(ms))
+
+
+def _ca_iso(ms: float | int) -> str:
+    stamp = datetime.fromtimestamp(float(ms) / 1000.0, tz=timezone.utc)
+    return (stamp.strftime('%Y-%m-%dT%H:%M:%S.')
+            + f'{int(round(float(ms))) % 1000:03d}Z')
+
+
+ca_iso = _ca_iso
+
+
+def ca_normalize_model_id(model_id: object) -> object:
+    if isinstance(model_id, str) and len(model_id) > 5:
+        suffix = model_id[-5:]
+        if suffix.startswith('-') and re.fullmatch(r'\d{4}', suffix[1:]):
+            return model_id[:-5]
+    return model_id
+
+
+def ca_prettify(model_id: object) -> str:
+    words = [word for word in re.split(r'[-_]', str(model_id or '')) if word]
+    return ' '.join(word[:1].upper() + word[1:] for word in words)
+
+
+def ca_session_id_of(auth: object) -> str:
+    if isinstance(auth, dict):
+        ak = str(auth.get('key') or auth.get('ak') or '')
+    else:
+        ak = str(auth or '')
+    return hashlib.sha256(f'ca-session:{ak}'.encode('utf-8')).hexdigest()[:32]
+
+
+def ca_tool_name_slots(body: dict) -> list[tuple[object, str]]:
+    slots: list[tuple[object, str]] = []
+
+    def slot(obj: object, key: str) -> None:
+        if isinstance(obj, dict) and isinstance(obj.get(key), str):
+            slots.append((obj, key))
+
+    for tool in (body.get('tools') if isinstance(body.get('tools'), list)
+                 else []):
+        slot(tool.get('function') if isinstance(tool, dict) else None, 'name')
+    for fn in (body.get('functions') if isinstance(body.get('functions'), list)
+               else []):
+        slot(fn, 'name')
+    choice = body.get('tool_choice')
+    if isinstance(choice, dict):
+        slot(choice.get('function'), 'name')
+    if isinstance(body.get('function_call'), dict):
+        slot(body.get('function_call'), 'name')
+    for message in (body.get('messages')
+                    if isinstance(body.get('messages'), list) else []):
+        if not isinstance(message, dict):
+            continue
+        for call in (message.get('tool_calls')
+                     if isinstance(message.get('tool_calls'), list) else []):
+            slot(call.get('function') if isinstance(call, dict) else None,
+                 'name')
+        slot(message.get('function_call'), 'name')
+        if message.get('role') in ('tool', 'function'):
+            slot(message, 'name')
+    return slots
+
+
+def ca_cut_tool_name(name: str, salt: int = 0) -> str:
+    head = str(name)[:C.AKSK_TOOL_NAME_KEEP]
+    if head and '\ud800' <= head[-1] <= '\udbff':
+        head = head[:-1]
+    seed = f'{name}\u0000{salt}' if salt else str(name)
+    hex_digest = hashlib.sha256(seed.encode('utf-8')).hexdigest()
+    return f'{head}_{hex_digest[:8]}'
+
+
+def ca_shorten_tool_names(body: dict) -> dict[str, str] | None:
+    slots = ca_tool_name_slots(body)
+    if not any(len(obj[key]) > C.AKSK_TOOL_NAME_LIMIT
+               for obj, key in slots):
+        return None
+    taken = {obj[key] for obj, key in slots
+             if len(obj[key]) <= C.AKSK_TOOL_NAME_LIMIT}
+    names: dict[str, str] = {}
+    long_names = sorted({obj[key] for obj, key in slots
+                         if len(obj[key]) > C.AKSK_TOOL_NAME_LIMIT})
+    for name in long_names:
+        cut = ca_cut_tool_name(name, 0)
+        salt = 1
+        while cut in taken or cut in names:
+            cut = ca_cut_tool_name(name, salt)
+            salt += 1
+        names[cut] = name
+    short = {name: cut for cut, name in names.items()}
+    for obj, key in slots:
+        cut = short.get(obj[key])
+        if cut:
+            obj[key] = cut
+    return names
+
+
+def ca_restore_tool_names(completion: dict, names: dict[str, str] | None) -> dict:
+    if not names or not isinstance(completion, dict):
+        return completion
+    for choice in (completion.get('choices')
+                   if isinstance(completion.get('choices'), list) else []):
+        message = choice.get('message') if isinstance(choice, dict) else None
+        if not isinstance(message, dict):
+            continue
+        for call in (message.get('tool_calls')
+                     if isinstance(message.get('tool_calls'), list) else []):
+            function = call.get('function') if isinstance(call, dict) else None
+            if isinstance(function, dict) and function.get('name') in names:
+                function['name'] = names[function['name']]
+        fc = message.get('function_call')
+        if isinstance(fc, dict) and fc.get('name') in names:
+            fc['name'] = names[fc['name']]
+    return completion
+
+
+def ca_model_entry(model_id: str, name: str, *, context: object = 0) -> dict:
+    context_value = int(ca_num(context) or 0) or 128000
+    return _model_entry(model_id, name=name or model_id,
+                        context=context_value,
+                        max_tokens=C.AKSK_MAX_OUTPUT_TOKENS)
+
+
+def ca_static_models() -> list[dict]:
+    out: list[dict] = []
+    for model_id, name in C.AKSK_CATALOG:
+        context = C.AKSK_CONTEXT_WINDOWS.get(ca_normalize_model_id(model_id))
+        out.append(ca_model_entry(model_id, name, context=context or 0))
+    return out
+
+
+def ca_parse_builtin(raw_list: object) -> list[dict]:
+    out: list[dict] = []
+    seen: set[str] = set()
+    items = raw_list if isinstance(raw_list, list) else []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        model_id = item.get('model_id') if isinstance(item.get('model_id'),
+                                                        str) else ''
+        if not model_id or model_id in seen or item.get('enable') is False:
+            continue
+        base = ca_normalize_model_id(model_id)
+        if re.search(r'-vl(-|$)', str(base), re.I):
+            continue
+        seen.add(model_id)
+        raw_name = (ca_normalize_model_id(item.get('model_name'))
+                    if isinstance(item.get('model_name'), str)
+                    and item.get('model_name') else '')
+        context = (ca_num(item.get('context_window'))
+                   or C.AKSK_CONTEXT_WINDOWS.get(str(base)))
+        out.append(ca_model_entry(
+            model_id, str(raw_name or ca_prettify(base)), context=context))
+    return out
+
+
+def ca_error_code_of(text: object) -> str:
+    match = re.search(
+        r'"(?:error_code|code)"\s*:\s*"((?:[A-Za-z]+\.)*[A-Za-z]*[0-9][0-9A-Za-z.]*)"',
+        str(text or ''))
+    return match.group(1) if match else ''
+
+
+def ca_error_message_of(text: object) -> str:
+    match = re.search(r'"(?:error_msg|message)"\s*:\s*"((?:[^"\\]|\\.)*)"',
+                      str(text or ''))
+    if not match:
+        return ''
+    try:
+        value = json.loads(f'"{match.group(1)}"')
+    except ValueError:
+        return match.group(1)
+    return value if isinstance(value, str) else match.group(1)
+
+
+def ca_embedded_error_status(code: object) -> int:
+    text = str(code or '')
+    if re.search(r'4291|8111\d|(^|\.)429(\.|$)', text):
+        return 429
+    if re.search(r'(^|\.)40[0-4](\.|$)|InferHub\.400[0-9]\.', text):
+        return 400
+    if re.search(r'InferHub\.001001020\.406|not multimodal', text, re.I):
+        return 400
+    return 502
+
+
+def ca_sse_has_content(text: object) -> bool:
+    for match in re.finditer(r'^data:\s*(.+)$', str(text or ''),
+                             re.MULTILINE):
+        payload = match.group(1).strip()
+        if not payload or payload == '[DONE]':
+            continue
+        event = ca_safe_json(payload)
+        if not isinstance(event, dict):
+            continue
+        choices = event.get('choices')
+        first = (choices[0] if isinstance(choices, list) and choices
+                 and isinstance(choices[0], dict) else None)
+        if not first:
+            continue
+        delta = first.get('delta')
+        if not isinstance(delta, dict):
+            delta = first.get('message')
+        if isinstance(delta, dict) and (
+                delta.get('role') or delta.get('content')
+                or delta.get('reasoning_content')
+                or (isinstance(delta.get('tool_calls'), list)
+                    and delta.get('tool_calls'))):
+            return True
+    return False
+
+
+def ca_classify_head(text: object, done: bool) -> str | None:
+    raw = str(text or '')
+    if ca_sse_has_content(raw):
+        return 'answer'
+    if done:
+        parsed = ca_safe_json(raw)
+        if isinstance(parsed, dict) and isinstance(parsed.get('choices'),
+                                                   list):
+            return 'answer'
+    code = ca_error_code_of(raw)
+    if code:
+        if done:
+            return code
+        tail = raw[raw.find(code):] if code in raw else ''
+        return code if '\n' in tail else None
+    if done or re.search(r'^data:\s*\[DONE\]\s*$', raw, re.MULTILINE):
+        return 'answer'
+    return None
+
+
+def ca_fit_body(parsed: object, *, shorten: bool = True,
+                inject_thinking: bool = True) -> dict | None:
+    if (not isinstance(parsed, dict)
+            or not isinstance(parsed.get('model'), str)
+            or not isinstance(parsed.get('messages'), list)):
+        return None
+    body = dict(parsed)
+    names = ca_shorten_tool_names(body) if shorten else None
+    injected = inject_thinking and 'thinking' not in body
+    if injected:
+        body['thinking'] = dict(C.AKSK_ENABLE_THINKING)
+    for key in ('max_tokens', 'max_completion_tokens'):
+        value = body.get(key)
+        if (isinstance(value, (int, float)) and not isinstance(value, bool)
+                and value > C.AKSK_MAX_OUTPUT_TOKENS):
+            body[key] = C.AKSK_MAX_OUTPUT_TOKENS
+    fold = body.get('stream') is not True
+    body['stream'] = True
+    return {
+        'body': json.dumps(body, ensure_ascii=False, separators=(',', ':')),
+        'fold': fold,
+        'injected': injected,
+        'names': names,
+    }
+
+
+def ca_usage_of(raw: object, batches: object = None,
+                now: float | None = None) -> dict:
+    now_ms = (time.time() * 1000.0 if now is None else float(now))
+    data = raw
+    if isinstance(raw, dict) and isinstance(raw.get('code'), (int, float)) \
+            and not isinstance(raw.get('code'), bool):
+        code = raw.get('code')
+        if code != 0:
+            message = ca_first_of(raw.get('message'), raw.get('msg'))
+            code_text = _ca_norm_num(code)
+            return {'error': f'CodeArts code {code_text}'
+                             + (f': {message}' if message else ''),
+                    'windows': [], 'signIn': 'kept'}
+        data = raw.get('data')
+    if not isinstance(data, dict):
+        return {'error': '订阅查询没有内容', 'windows': [], 'signIn': 'kept'}
+    package = data.get('package') if isinstance(data.get('package'),
+                                                dict) else {}
+    plan = ca_first_of(package.get('package_name_cn'),
+                       package.get('package_name_en'),
+                       package.get('spec_code'))
+    metrics = data.get('metrics') if isinstance(data.get('metrics'), list) \
+        else []
+    known = batches if isinstance(batches, list) else []
+    windows: list[dict] = []
+    credit_metrics = [
+        item for item in metrics
+        if isinstance(item, dict)
+        and C.AKSK_CREDIT_METRIC_LABELS.get(str(item.get('name') or ''))]
+    if credit_metrics or package.get('is_credit_package'):
+        plan_ends = [ca_vendor_date(b.get('expiresAt')) for b in known
+                     if isinstance(b, dict)
+                     and b.get('metric') == C.AKSK_PACKAGE_TYPE_METRICS['basic']
+                     and ca_vendor_date(b.get('expiresAt')) > now_ms]
+        reset = min(plan_ends) if plan_ends else ca_vendor_date(
+            data.get('end_date'))
+        metric_of: list[tuple[dict, str]] = []
+        total_label = C.AKSK_CREDIT_METRIC_LABELS[C.AKSK_TOTAL_CREDIT_METRIC]
+        for item in credit_metrics:
+            name = C.AKSK_CREDIT_METRIC_LABELS.get(str(item.get('name') or ''))
+            if not name:
+                continue
+            limit = float(ca_num(item.get('package_credit_amount')))
+            remain = float(ca_num(item.get('package_credit_remain')))
+            if limit <= 0 and remain <= 0:
+                continue
+            used = float(max(0, limit - remain))
+            expiring = float(ca_num(item.get('package_credit_expiring_amount')))
+            window: dict[str, Any] = {
+                'name': name,
+                'used': ca_clamp((used / limit) * 100 if limit > 0 else 0),
+                'display': f'{ca_format(used)} / {ca_format(limit)}'
+                           + (f' · {ca_format(expiring)} 即将过期'
+                              if expiring > 0 else ''),
+                'amount': _ca_norm_num(used),
+                'limit': _ca_norm_num(limit),
+                'unit': 'credits',
+            }
+            if item.get('name') in C.AKSK_MONTHLY_CREDIT_METRICS and reset:
+                window['resetsAt'] = _ca_iso(reset)
+            if name != total_label:
+                window['aside'] = True
+            metric_of.append((window, str(item.get('name') or '')))
+            windows.append(window)
+        basic_metric = C.AKSK_PACKAGE_TYPE_METRICS['basic']
+        for window, metric in metric_of:
+            if metric == basic_metric:
+                continue
+            own = [
+                b for b in known if isinstance(b, dict)
+                and (b.get('metric') != basic_metric
+                     if metric == C.AKSK_TOTAL_CREDIT_METRIC
+                     else b.get('metric') == metric)]
+            live = [b for b in own
+                    if float(ca_num(b.get('left'))) > 0
+                    and ca_vendor_date(b.get('expiresAt')) > now_ms]
+            left = max(0.0, float(window['limit']) - float(window['amount']))
+            if live and left > 0:
+                at = min(ca_vendor_date(b.get('expiresAt')) for b in live)
+                window['runsOutAt'] = _ca_iso(at)
+                same = [float(ca_num(b.get('left'))) for b in live
+                        if ca_vendor_date(b.get('expiresAt')) == at]
+                window['runsOut'] = _ca_norm_num(min(max(same), left))
+        windows.sort(key=lambda w: 0 if w.get('name') == total_label else 1)
+    else:
+        ends_at = ca_vendor_date(data.get('end_date'))
+        for metric in metrics:
+            if not isinstance(metric, dict):
+                continue
+            if metric.get('name') != 'usageTokenChatMessages':
+                continue
+            if metric.get('show') is False:
+                continue
+            used = float(ca_num(metric.get('usage_token_num')))
+            limit = float(ca_num(metric.get('package_token_amount')))
+            if limit <= 0 and used <= 0:
+                continue
+            window = {
+                'name': 'Token 用量（软限）',
+                'used': ca_clamp((used / limit) * 100 if limit > 0 else 0),
+                'display': f'{ca_format(used)} / {ca_format(limit)} tokens'
+                           ' · 超过后降低排队优先级，无硬上限',
+                'amount': _ca_norm_num(used),
+                'limit': _ca_norm_num(limit),
+                'unit': 'tokens',
+                'aside': True,
+            }
+            if ends_at:
+                window['resetsAt'] = _ca_iso(ends_at)
+            windows.append(window)
+    out: dict[str, Any] = {'windows': windows, 'signIn': 'kept'}
+    if plan:
+        out['plan'] = plan
+    return out
+
+
+def _ca_sync_client(proxy: str | None, timeout: float) -> httpx.Client:
+    selected = _selected_proxy(proxy)
+    kwargs: dict[str, Any] = {
+        'timeout': httpx.Timeout(timeout, connect=10),
+        'trust_env': False,
+    }
+    if selected:
+        kwargs['proxy'] = selected
+    return httpx.Client(**kwargs)
+
+
+def _ca_sync_snap_request(method: str, url: str, ak: str, sk: str,
+                          payload: object = _CA_UNSET, *,
+                          proxy: str | None = None,
+                          timeout: float = C.CREDITS_TIMEOUT) -> dict:
+    has_body = payload is not _CA_UNSET
+    body_text = (json.dumps(payload, ensure_ascii=False,
+                            separators=(',', ':')) if has_body else '')
+    headers = signer.ca_sign(method, url, ak, sk, body_text)
+    headers.update(C.AKSK_SNAP_HEADERS)
+    try:
+        with _ca_sync_client(proxy, timeout) as client:
+            response = client.request(
+                str(method or 'GET').upper(), url, headers=headers,
+                content=body_text.encode('utf-8') if has_body else None)
+    except httpx.HTTPError as exc:
+        return {'status': 0, 'ok': False, 'json': None, 'text': str(exc)}
+    text = response.text
+    return {'status': response.status_code,
+            'ok': 200 <= response.status_code < 300,
+            'json': ca_safe_json(text), 'text': text}
+
+
+async def ca_snap_request(method: str, url: str, ak: str, sk: str,
+                          payload: object = _CA_UNSET, *,
+                          proxy: str | None = None,
+                          timeout: float = C.CREDITS_TIMEOUT) -> dict:
+    has_body = payload is not _CA_UNSET
+    body_text = (json.dumps(payload, ensure_ascii=False,
+                            separators=(',', ':')) if has_body else '')
+    headers = signer.ca_sign(method, url, ak, sk, body_text)
+    headers.update(C.AKSK_SNAP_HEADERS)
+    try:
+        response = await _request(
+            str(method or 'GET').upper(), url, headers=headers,
+            body=body_text.encode('utf-8') if has_body else None,
+            proxy=proxy, timeout=timeout)
+    except httpx.HTTPError as exc:
+        return {'status': 0, 'ok': False, 'json': None, 'text': str(exc)}
+    text = response.text
+    return {'status': response.status_code,
+            'ok': 200 <= response.status_code < 300,
+            'json': ca_safe_json(text), 'text': text}
+
+
+async def fetch_ca_statistics(ak: str, sk: str, *, proxy: str | None = None,
+                              timeout: float = C.CREDITS_TIMEOUT) -> dict:
+    return await ca_snap_request('GET', C.AKSK_STATISTICS_URL, ak, sk,
+                                 proxy=proxy, timeout=timeout)
+
+
+async def fetch_ca_builtin_models(ak: str, sk: str, *,
+                                  proxy: str | None = None,
+                                  timeout: float = C.CATALOG_TIMEOUT) -> dict:
+    return await ca_snap_request('GET', C.AKSK_MODELS_URL, ak, sk,
+                                 proxy=proxy, timeout=timeout)
+
+
+def _check_ca_aksk_response(result: dict, ak: str, sk: str) -> None:
+    status = int(result.get('status') or 0)
+    text = str(result.get('text') or '')
+    if status in (401, 403):
+        raise PlatformError(f'AK/SK 校验失败：HTTP {status}', status=401,
+                            code='login_expired')
+    if status == 404:
+        raise PlatformError(
+            '码道接口不存在；请确认该账号所在区域已开通 CodeArts（码道）',
+            status=400, code='invalid_account')
+    if not (200 <= status < 300):
+        suffix = f'：{text[:120]}' if text else ''
+        raise PlatformError(
+            ca_redacted(ak, sk, f'AK/SK 校验失败：HTTP {status}{suffix}'),
+            status=502, code='upstream_error')
+    sub = result.get('json')
+    if isinstance(sub, dict) and isinstance(sub.get('code'), (int, float)) \
+            and not isinstance(sub.get('code'), bool) and sub['code'] != 0:
+        message = ca_first_of(sub.get('message'), sub.get('msg')) \
+            or f"code {_ca_norm_num(sub['code'])}"
+        raise PlatformError(
+            ca_redacted(ak, sk, f'AK/SK 校验失败：{message}'),
+            status=401, code='login_expired')
+
+
+async def verify_ca_aksk(ak: str, sk: str, *, proxy: str | None = None,
+                         timeout: float = C.CREDITS_TIMEOUT) -> None:
+    result = await fetch_ca_statistics(ak, sk, proxy=proxy, timeout=timeout)
+    _check_ca_aksk_response(result, ak, sk)
+
+
+def verify_ca_aksk_sync(ak: str, sk: str, *, proxy: str | None = None,
+                        timeout: float = C.CREDITS_TIMEOUT) -> None:
+    result = _ca_sync_snap_request('GET', C.AKSK_STATISTICS_URL, ak, sk,
+                                   proxy=proxy, timeout=timeout)
+    _check_ca_aksk_response(result, ak, sk)
+
+
+async def fetch_ca_credit_batches(ak: str, sk: str, *,
+                                  proxy: str | None = None,
+                                  timeout: float = C.CREDITS_TIMEOUT) -> list | None:
+    batches: list[dict] = []
+    reached = False
+    for query in C.AKSK_PACKAGE_CREDIT_QUERIES:
+        result = await ca_snap_request(
+            'POST', C.AKSK_PACKAGE_CREDIT_PAGE_URL, ak, sk, query,
+            proxy=proxy, timeout=timeout)
+        payload = result.get('json')
+        data = payload.get('data') if isinstance(payload, dict) else None
+        items = data.get('list') if isinstance(data, dict) else None
+        if not result.get('ok') or not isinstance(items, list):
+            continue
+        reached = True
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            metric = C.AKSK_PACKAGE_TYPE_METRICS.get(
+                str(item.get('packageType') or ''))
+            if not metric:
+                continue
+            amount = ca_num(item.get('creditAmount'))
+            left = max(0, float(amount) - float(ca_num(item.get('creditUsed'))))
+            batches.append({
+                'metric': metric,
+                'amount': amount,
+                'left': _ca_norm_num(left),
+                'expiresAt': ca_vendor_date(item.get('expiredTime')),
+            })
+    overview = await ca_snap_request(
+        'GET', C.AKSK_CREDIT_OVERVIEW_URL, ak, sk, proxy=proxy,
+        timeout=timeout)
+    ov_payload = overview.get('json')
+    ov_data = ov_payload.get('data') if isinstance(ov_payload, dict) else None
+    campaigns = ov_data.get('items') if isinstance(ov_data, dict) else None
+    if overview.get('ok') and isinstance(campaigns, list):
+        reached = True
+        for campaign in campaigns:
+            if not isinstance(campaign, dict):
+                continue
+            left = (float(ca_num(campaign.get('totalClaimed')))
+                    - float(ca_num(campaign.get('totalConsumed')))
+                    - float(ca_num(campaign.get('totalExpired'))))
+            cid = campaign.get('campaignId')
+            if left <= 0 or cid is None:
+                continue
+            url = C.AKSK_CREDIT_CAMPAIGN_URL.format(
+                campaign_id=urllib.parse.quote(str(cid), safe=''))
+            page = await ca_snap_request('GET', url, ak, sk, proxy=proxy,
+                                         timeout=timeout)
+            page_payload = page.get('json')
+            page_data = (page_payload.get('data')
+                         if isinstance(page_payload, dict) else None)
+            benefits = (page_data.get('benefits')
+                        if isinstance(page_data, dict) else None)
+            for benefit in (benefits if isinstance(benefits, list) else []):
+                if not isinstance(benefit, dict):
+                    continue
+                amount = ca_num(benefit.get('claimedAmount'))
+                left_b = max(
+                    0.0,
+                    float(amount)
+                    - float(ca_num(benefit.get('consumedAmount')))
+                    - float(ca_num(benefit.get('expiredAmount'))))
+                batches.append({
+                    'metric': C.AKSK_PACKAGE_TYPE_METRICS['bonus'],
+                    'amount': amount,
+                    'left': _ca_norm_num(left_b),
+                    'expiresAt': ca_vendor_date(benefit.get('expireAt')),
+                })
+    return batches if reached else None
+
+
+def reset_ca_batches_cache() -> None:
+    """测试用：清掉积分批次缓存。"""
+    _CA_BATCHES_STATE.clear()
+
+
+async def ca_batches_of(ak: str, sk: str, *, proxy: str | None = None,
+                        timeout: float = C.CREDITS_TIMEOUT) -> list | None:
+    state = _CA_BATCHES_STATE.get(ak) or (0.0, None)
+    if (not state[0]
+            or (time.time() * 1000.0 - state[0])
+            > C.AKSK_CREDIT_BATCHES_TTL_SECONDS * 1000.0):
+        try:
+            batches = await fetch_ca_credit_batches(
+                ak, sk, proxy=proxy, timeout=timeout)
+        except Exception:  # noqa: BLE001
+            batches = None
+        _CA_BATCHES_STATE[ak] = (
+            time.time() * 1000.0,
+            batches if batches is not None else state[1])
+        return batches if batches is not None else state[1]
+    return state[1]
+
+
+async def ca_usage(ak: str, sk: str, *, proxy: str | None = None,
+                   timeout: float = C.CREDITS_TIMEOUT) -> dict:
+    """永久 AK/SK 的套餐与用量（参考实现 usage hook 同口径）。"""
+    try:
+        result = await fetch_ca_statistics(ak, sk, proxy=proxy,
+                                           timeout=timeout)
+        status = int(result.get('status') or 0)
+        if status in (401, 403):
+            return {'error': f'订阅被拒绝：HTTP {status}（AK/SK 可能已失效）',
+                    'windows': [], 'signIn': 'kept'}
+        if not result.get('ok'):
+            return {'error': f'订阅查询失败：HTTP {status}', 'windows': [],
+                    'signIn': 'kept'}
+        sub = result.get('json')
+        if not isinstance(sub, dict):
+            return {'error': '订阅查询没有内容', 'windows': [],
+                    'signIn': 'kept'}
+        package = sub.get('package') if isinstance(sub.get('package'),
+                                                    dict) else {}
+        metrics = sub.get('metrics') if isinstance(sub.get('metrics'),
+                                                    list) else []
+        need_batches = bool(package.get('is_credit_package')) or any(
+            isinstance(m, dict)
+            and C.AKSK_CREDIT_METRIC_LABELS.get(str(m.get('name') or ''))
+            for m in metrics)
+        batches = (await ca_batches_of(ak, sk, proxy=proxy, timeout=timeout)
+                   if need_batches else None)
+        return ca_usage_of(sub, batches)
+    except Exception as exc:  # noqa: BLE001
+        return {'error': ca_redacted(ak, sk, str(exc)), 'windows': [],
+                'signIn': 'kept'}
+
+
+def ca_mask_auth(auth: object, text: object) -> str:
+    if isinstance(auth, dict):
+        ak = auth.get('key') or auth.get('ak') or ''
+        meta = auth.get('metadata') if isinstance(auth.get('metadata'),
+                                                 dict) else {}
+        sk = meta.get('sk') or auth.get('sk') or ''
+        return ca_redacted(ak, sk, text)
+    return ca_redacted('', '', text)
+
+
+def _ca_session_headers(session_id: str) -> dict[str, str]:
+    return {
+        'Chat-Id': session_id,
+        'Session-Id': session_id,
+        'x-ot-session-id': session_id,
+        'user-session-id': session_id,
+        'x-ot-parent-session-id': '',
+        'x-ot-trace-id': uuid.uuid4().hex,
+        'x-ot-span-id': uuid.uuid4().hex[:16],
+        'x-snap-traceid': uuid.uuid4().hex,
+        'lang': 'en',
+    }
+
+
+def _ca_chat_headers(ak: str, sk: str, body_text: str) -> dict[str, str]:
+    url = C.AKSK_CHAT_API_BASE + '/chat/completions'
+    headers = signer.ca_sign('POST', url, ak, sk, body_text)
+    headers = {str(k): str(v) for k, v in headers.items()}
+    headers['Accept'] = 'text/event-stream'
+    headers.update(_ca_session_headers(ca_session_id_of(ak)))
+    return headers
+
+
+def _ca_chat_error(status: int, text: str, data: object,
+                   model: str) -> PlatformError:
+    code = ca_error_code_of(text)
+    if status == 401:
+        msg = ca_first_of(ca_error_message_of(text), _message_of(data),
+                          text.strip()) or 'CodeArts AK/SK 无效'
+        return PlatformError(msg, status=401, code='auth_expired',
+                             payload=data if data is not None
+                             else text[:400])
+    if status == 403:
+        message_text = _message_of(data) or text
+        match = re.search(r'可选择如下模型[:：]\s*(\[[^\]]*\])',
+                          message_text) or re.search(
+                              r'可选择如下模型[:：]\s*(\[[^\]]*\])', text)
+        available = match.group(1) if match else ''
+        message = (f'模型未开通：{model or "该模型"} 不在此账号的可用模型清单'
+                   + (f'（可用：{available}）' if available else ''))
+        return PlatformError(message, status=403, code=code or 'forbidden',
+                             payload=text[:400])
+    message = ca_first_of(ca_error_message_of(text), _message_of(data),
+                          text.strip()) or f'CodeArts 对话失败（HTTP {status}）'
+    mapped = 502 if status >= 500 else (status if status >= 400 else 502)
+    return PlatformError(message, status=mapped, code='upstream_error',
+                         payload=data if data is not None else text[:400])
+
+
+def _ca_embedded_error(status_text: str, payload: object) -> PlatformError:
+    data = status_text
+    code = ca_error_code_of(data)
+    message = ca_first_of(ca_error_message_of(data),
+                          _message_of(payload)) or '上游返回了错误'
+    status = ca_embedded_error_status(code)
+    return PlatformError(message, status=status, code=code,
+                         payload=payload if isinstance(payload, (dict, list))
+                         else data[:400])
+
+
+async def _open_chat_permanent(cred: Credential, payload: dict, *,
+                               proxy: str | None,
+                               idle_timeout: float,
+                               inject_thinking: bool = True) -> ChatStream:
+    parsed = payload if isinstance(payload, dict) else {}
+    fallback_model = str(parsed.get('model') or '')
+    chat = ca_fit_body(parsed, shorten=False,
+                       inject_thinking=inject_thinking)
+    body_text = (str(chat['body']) if chat else json.dumps(
+        payload, ensure_ascii=False, separators=(',', ':')))
+    url = C.AKSK_CHAT_API_BASE + '/chat/completions'
+    started = time.monotonic() * 1000.0
+    attempt = 0
+    while True:
+        headers = _ca_chat_headers(cred.access_key, cred.secret_key, body_text)
+        try:
+            response = await _request(
+                'POST', url, headers=headers, body=body_text.encode('utf-8'),
+                proxy=proxy, timeout=idle_timeout, stream=True)
+        except httpx.HTTPError as exc:
+            raise PlatformError(f'CodeArts 网络错误：{exc}', status=502,
+                                code='network_error') from exc
+        status = response.status_code
+        if status == 429:
+            text, data = await _read_error(response)
+            msg = ca_first_of(ca_error_message_of(text), _message_of(data),
+                              text.strip()) or 'CodeArts 请求被限流'
+            raise PlatformError(msg, status=429, code='rate_limited',
+                                payload=data if data is not None
+                                else text[:400])
+        if status >= 400:
+            text, data = await _read_error(response)
+            code = ca_error_code_of(text)
+            if not code and isinstance(data, dict):
+                code = str(data.get('error_code') or data.get('code') or '')
+            if status == 403:
+                probe = _message_of(data) or text
+                match = re.search(r'可选择如下模型[:：]\s*(\[[^\]]*\])',
+                                  probe) or re.search(
+                                      r'可选择如下模型[:：]\s*(\[[^\]]*\])',
+                                      text)
+                available = match.group(1) if match else ''
+                message = (f'模型未开通：{fallback_model or "该模型"}'
+                           ' 不在此账号的可用模型清单'
+                           + (f'（可用：{available}）' if available else ''))
+                raise PlatformError(message, status=403,
+                                    code=code or 'forbidden',
+                                    payload=text[:400])
+            if status == 400 and chat and chat.get('injected') \
+                    and 'thinking' in text.lower():
+                chat['injected'] = False
+                try:
+                    without = json.loads(chat['body']) \
+                        if isinstance(chat['body'], str) else {}
+                except ValueError:
+                    without = {}
+                if isinstance(without, dict):
+                    without.pop('thinking', None)
+                body_text = json.dumps(without, ensure_ascii=False,
+                                       separators=(',', ':'))
+                continue
+            if code == C.AKSK_SESSION_LIMIT_ERROR \
+                    or C.AKSK_SESSION_LIMIT_ERROR in text:
+                delays = C.AKSK_SESSION_RETRY_DELAYS_MS
+                wait = delays[min(attempt, len(delays) - 1)]
+                if (time.monotonic() * 1000.0 - started + wait
+                        <= C.AKSK_SESSION_RETRY_BUDGET_MS):
+                    attempt += 1
+                    await _ca_sleep(wait / 1000.0)
+                    continue
+                msg = ca_first_of(ca_error_message_of(text),
+                                  '并发会话数已达上限，请稍后再试')
+                raise PlatformError(msg, status=429,
+                                    code=C.AKSK_SESSION_LIMIT_ERROR,
+                                    payload=text[:400])
+            raise _ca_chat_error(status, text, data, fallback_model)
+
+        lines = response.aiter_lines()
+        prefetched: list[str] = []
+        pending_event = ''
+        saw_role = False
+        retry = False
+        try:
+            while len(prefetched) < 4096:
+                try:
+                    line = await lines.__anext__()
+                except StopAsyncIteration:
+                    break
+                except httpx.HTTPError as exc:
+                    raise _network_error(exc) from exc
+                prefetched.append(line)
+                event, data = _scan_line(line, pending_event)
+                if event is not None:
+                    pending_event = event
+                    continue
+                if data is None:
+                    continue
+                pending_event = ''
+                if data.strip() == '[DONE]':
+                    break
+                try:
+                    obj = json.loads(data)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict):
+                    err_code = _code_of(obj)
+                    if err_code and not _is_success_code(err_code):
+                        if err_code == C.AKSK_SESSION_LIMIT_ERROR \
+                                or C.AKSK_SESSION_LIMIT_ERROR in data:
+                            delays = C.AKSK_SESSION_RETRY_DELAYS_MS
+                            wait = delays[min(attempt, len(delays) - 1)]
+                            if (time.monotonic() * 1000.0 - started + wait
+                                    <= C.AKSK_SESSION_RETRY_BUDGET_MS):
+                                attempt += 1
+                                await _close_quietly(response)
+                                await _ca_sleep(wait / 1000.0)
+                                retry = True
+                                break
+                            msg = ca_first_of(
+                                ca_error_message_of(data),
+                                _message_of(obj),
+                                '并发会话数已达上限，请稍后再试')
+                            raise PlatformError(
+                                msg, status=429,
+                                code=C.AKSK_SESSION_LIMIT_ERROR, payload=obj)
+                        raise _ca_embedded_error(data, obj)
+                if not saw_role and _role_only(obj):
+                    saw_role = True
+                    continue
+                break
+        except BaseException:
+            await _close_quietly(response)
+            raise
+        if retry:
+            continue
+        return ChatStream(response, lines, prefetched)

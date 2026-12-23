@@ -23,7 +23,8 @@ import time
 import urllib.parse
 from typing import Mapping
 
-__all__ = ['sign', 'sdk_date', 'sha256_hex', 'canonical_uri', 'canonical_query']
+__all__ = ['sign', 'ca_sign', 'sdk_date', 'sha256_hex', 'canonical_uri',
+           'canonical_query']
 
 ALGORITHM = 'SDK-HMAC-SHA256'
 
@@ -116,6 +117,55 @@ def sign(method: str, url: str, headers: Mapping[str, str],
     signature = hmac.new(str(secret_key or '').encode('utf-8'),
                          string_to_sign.encode('utf-8'),
                          hashlib.sha256).hexdigest()
+    out['Authorization'] = (
+        f'{ALGORITHM} Access={access_key}, '
+        f'SignedHeaders={signed_headers}, Signature={signature}')
+    return out
+
+
+def ca_sign(method: str, url: str, access_key: str, secret_key: str,
+            body_text: str = '', *, now: float | None = None) -> dict[str, str]:
+    """snap-access 的 `SDK-HMAC-SHA256`（永久 AK/SK，无 security-token）。
+
+    与旧 `sign` 的两处差异（参考实现 `caSign` / `oSdkSign` oracle）：
+      · 必签 `x-sdk-content-sha256`（正文哈希），非 GET 还签 `content-type`；
+      · canonical headers 每行**不带**尾 `\\n`，整块作为一行，且其后还有一个
+        空行：`[method, uri, "", headerLines, "", signedHeaders, hash]`。
+    返回的字典含小写 `x-sdk-content-sha256` / `content-type`（POST），以及
+    `Host` / `X-Sdk-Date` / `Authorization`。
+    """
+    method_up = str(method or 'GET').upper()
+    payload_hash = sha256_hex(str(body_text or '').encode('utf-8'))
+    extra = {'x-sdk-content-sha256': payload_hash}
+    if method_up != 'GET':
+        extra['content-type'] = 'application/json'
+    host, path, query = _split_url(url)
+    dt = sdk_date(now)
+    hv: dict[str, str] = {'host': host, 'x-sdk-date': dt, **extra}
+    keys = sorted(hv)
+    canonical_headers = '\n'.join(
+        f'{key}:{str(hv[key]).strip()}' for key in keys)
+    signed_headers = ';'.join(keys)
+    canonical_request = '\n'.join((
+        method_up,
+        canonical_uri(path),
+        canonical_query(query),
+        canonical_headers,
+        '',
+        signed_headers,
+        payload_hash,
+    ))
+    string_to_sign = '\n'.join((
+        ALGORITHM,
+        dt,
+        sha256_hex(canonical_request.encode('utf-8')),
+    ))
+    signature = hmac.new(str(secret_key or '').encode('utf-8'),
+                         string_to_sign.encode('utf-8'),
+                         hashlib.sha256).hexdigest()
+    out = dict(extra)
+    out['Host'] = host
+    out['X-Sdk-Date'] = dt
     out['Authorization'] = (
         f'{ALGORITHM} Access={access_key}, '
         f'SignedHeaders={signed_headers}, Signature={signature}')

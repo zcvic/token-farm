@@ -322,6 +322,8 @@ async def fetch_models(auth: object, *, proxy: str | None = None,
     倍率拿不到（没有 STS / 上游故障）就退回内置的 7 条实测表 —— 把 37 条里
     选不了的模型列出来比少给更糟。
     """
+    if is_aksk_auth(auth):
+        return await _aksk_fetch_models(auth, proxy=proxy, timeout=timeout)
     payload = await gw.get_json(maas_base(auth) + C.MODELS_PATH,
                                 headers=_model_headers(auth), proxy=proxy,
                                 timeout=timeout, lane=_LANE, label=_LABEL)
@@ -342,6 +344,9 @@ async def fetch_models(auth: object, *, proxy: str | None = None,
 
 async def open_chat(auth: object, payload: dict, *, proxy: str | None = None,
                     idle_timeout: float = C.CHAT_IDLE_TIMEOUT) -> httpx.Response:
+    if is_aksk_auth(auth):
+        return await _aksk_open_chat(auth, payload, proxy=proxy,
+                                     timeout=idle_timeout)
     body = shape_body(dict(payload or {}))
     headers = {**_model_headers(auth), 'Accept': 'text/event-stream'}
     url = maas_base(auth) + C.CHAT_PATH
@@ -365,6 +370,8 @@ async def open_chat(auth: object, payload: dict, *, proxy: str | None = None,
 
 async def chat(auth: object, payload: dict, *, proxy: str | None = None,
                timeout: float = C.CHAT_TIMEOUT) -> dict:
+    if is_aksk_auth(auth):
+        return await _aksk_chat(auth, payload, proxy=proxy, timeout=timeout)
     body = shape_body(dict(payload or {}))
     headers = _model_headers(auth)
     url = maas_base(auth) + C.CHAT_PATH
@@ -2133,3 +2140,974 @@ async def refresh_derived(auth: object, *, proxy: str | None = None,
                 if info.get(key):
                     patch[key] = info[key]
     return patch
+
+
+# ── 永久 AK/SK（华为云 IAM）直连 ────────────────────────────
+# 参考实现 magpie-officeace-aksk 的协议事实：控制面 CPV 用 SDK-HMAC-SHA256，
+# 订阅面 V11-HMAC-SHA256（永久 AK/SK，无 STS），推理走账号网关 Basic +
+# UA `OfficeAce/1.0`。与上面 OAuth/STS 路径并存，靠 `authMode == 'aksk'`
+# 或同时给出 ak/sk 分流，不改动原有 OAuth 路径的行为。
+AKSK_TIER_NAMES = {
+    'trial': '试用版', 'starter': '入门版', 'standard': '标准版',
+    'advanced': '高级版', 'premium': '尊享版', 'ultimate': '旗舰版',
+}
+
+
+def is_aksk_auth(auth: object) -> bool:
+    if not isinstance(auth, dict):
+        return False
+    if str(auth.get('authMode') or '').strip().lower() == 'aksk':
+        return True
+    return bool(_aksk_ak(auth) and _aksk_sk(auth))
+
+
+def _aksk_ak(auth: object) -> str:
+    item = auth if isinstance(auth, dict) else {}
+    return str(item.get('ak') or item.get('key') or '').strip()
+
+
+def _aksk_sk(auth: object) -> str:
+    item = auth if isinstance(auth, dict) else {}
+    meta = item.get('metadata') if isinstance(item.get('metadata'), dict) else {}
+    return str(item.get('sk') or meta.get('sk') or '').strip()
+
+
+def _aksk_app_key(auth: object) -> str:
+    item = auth if isinstance(auth, dict) else {}
+    meta = item.get('metadata') if isinstance(item.get('metadata'), dict) else {}
+    return str(item.get('modelAppKey') or meta.get('appKey') or '').strip()
+
+
+def _aksk_app_secret(auth: object) -> str:
+    item = auth if isinstance(auth, dict) else {}
+    meta = item.get('metadata') if isinstance(item.get('metadata'), dict) else {}
+    return str(item.get('modelAppSecret') or meta.get('appSecret') or '').strip()
+
+
+def aksk_base_url(auth: object) -> str:
+    item = auth if isinstance(auth, dict) else {}
+    meta = item.get('metadata') if isinstance(item.get('metadata'), dict) else {}
+    raw = (str(item.get('baseUrl') or meta.get('baseUrl')
+               or item.get('maasBaseUrl') or '').strip())
+    base = raw.rstrip('/')
+    return base or (C.DEFAULT_GATEWAY + '/v2')
+
+
+def aksk_host(auth: object) -> str:
+    return re.sub(r'/v\d+/?$', '', aksk_base_url(auth))
+
+
+def _aksk_basic_header(auth: object) -> str:
+    key = _aksk_app_key(auth)
+    secret = _aksk_app_secret(auth)
+    if not key or not secret:
+        raise PlatformError(
+            '该账号缺少模型网关凭据（appKey / appSecret），无法对话。'
+            '请重新导入 AK/SK 或补全网关凭据', status=401,
+            code='login_expired')
+    return 'Basic ' + base64.b64encode(
+        f'{key}:{secret}'.encode('utf-8')).decode('ascii')
+
+
+def _aksk_credentials(auth: object) -> tuple[str, str]:
+    ak, sk = _aksk_ak(auth), _aksk_sk(auth)
+    if not ak or not sk:
+        raise PlatformError(
+            '该账号缺少永久 AK/SK 凭据', status=400, code='invalid_account')
+    return ak, sk
+
+
+def _aksk_redacted(auth: object, text: object) -> str:
+    out = str(text if text is not None else '')
+    item = auth if isinstance(auth, dict) else {}
+    meta = item.get('metadata') if isinstance(item.get('metadata'), dict) else {}
+    for secret in (item.get('ak'), item.get('key'), item.get('sk'),
+                   meta.get('sk'), item.get('modelAppSecret'),
+                   meta.get('appSecret')):
+        if isinstance(secret, str) and secret:
+            out = out.replace(secret, '[redacted]')
+    return out[:197] + '...' if len(out) > 200 else out
+
+
+def aksk_vendor_error(payload: object) -> str:
+    if not isinstance(payload, dict):
+        return ''
+    if payload.get('error_code'):
+        msg = payload.get('error_msg') or payload.get('message') or ''
+        return f"{payload['error_code']}" + (f': {msg}' if msg else '')
+    raw_code = payload.get('code')
+    if isinstance(raw_code, bool):
+        code = None
+    else:
+        try:
+            code = int(str(raw_code).strip(), 10)
+        except (TypeError, ValueError):
+            code = None
+    if code is not None and code != 0:
+        msg = payload.get('message') or payload.get('error_msg') or ''
+        return f'{code}' + (f': {msg}' if msg else '')
+    return ''
+
+
+def aksk_baseline_of(result: object) -> dict | None:
+    if not isinstance(result, dict):
+        return None
+    payload = result.get('json')
+    if (result.get('ok') and isinstance(payload, dict)
+            and not isinstance(payload, list)
+            and not aksk_vendor_error(payload)
+            and isinstance(payload.get('bonus_skus'), list)):
+        return payload
+    return None
+
+
+def aksk_bonus_list(sub: object) -> list[dict]:
+    rows = sub.get('bonus_skus') if isinstance(sub, dict) else None
+    out: list[dict] = []
+    for item in rows if isinstance(rows, list) else []:
+        if not isinstance(item, dict):
+            continue
+        raw_key = item.get('activity_id')
+        if raw_key is None:
+            raw_key = item.get('cbc_resource_id')
+        if raw_key is None:
+            raw_key = item.get('activity_name')
+        key = str('' if raw_key is None else raw_key).strip()
+        if not key:
+            continue
+        out.append({
+            'key': key,
+            'total': _js_float(item.get('points'), default=0.0),
+            'used': _js_float(item.get('current_value'), default=0.0),
+        })
+    return out
+
+
+def aksk_gained_between(before: object, after: object) -> float:
+    previous: dict[str, float] = {}
+    for b in aksk_bonus_list(before):
+        previous[b['key']] = max(0.0, b['total'] - b['used'])
+    gained = 0.0
+    for b in aksk_bonus_list(after):
+        left = max(0.0, b['total'] - b['used'])
+        gained += max(0.0, left - previous.get(b['key'], 0.0))
+    return gained
+
+
+def _js_float(value: object, *, default: float = math.nan) -> float:
+    """JS `Number(value)` 的近似（空串 / null → 0，非法 → NaN）。"""
+    if value is None:
+        return 0.0
+    if isinstance(value, bool):
+        return 1.0 if value else 0.0
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return 0.0
+        try:
+            return float(text)
+        except ValueError:
+            return default
+    return default
+
+
+def _js_num(value: object) -> float:
+    number = _js_float(value, default=math.nan)
+    return number if math.isfinite(number) else 0.0
+
+
+def _js_round(number: float) -> float:
+    return math.floor(number * 100.0 + 0.5) / 100.0
+
+
+def _js_str(number: float) -> str:
+    """JS 数字的字符串表现：整数不带 `.0`。"""
+    value = _js_round(float(number))
+    if not math.isfinite(value):
+        return 'NaN' if math.isnan(value) else ('Infinity' if value > 0 else '-Infinity')
+    if value == int(value):
+        return str(int(value))
+    return f'{value:.2f}'.rstrip('0').rstrip('.')
+
+
+def _js_iso(ms: float) -> str:
+    stamp = datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc)
+    return stamp.strftime('%Y-%m-%dT%H:%M:%S.') + f'{int(ms) % 1000:03d}Z'
+
+
+def _js_date_ms(value: object) -> float:
+    """JS `Date.parse` 的近似（毫秒）；认不出返回 NaN。"""
+    if not isinstance(value, str) or not value.strip():
+        return math.nan
+    text = value.strip()
+    try:
+        parsed = datetime.fromisoformat(text.replace('Z', '+00:00'))
+    except ValueError:
+        return math.nan
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp() * 1000.0
+
+
+def _aksk_end_ms(value: object, never: bool) -> float:
+    if never:
+        return 0.0
+    if isinstance(value, str) and value:
+        parsed = _js_date_ms(value)
+        if math.isfinite(parsed):
+            return parsed
+    return 0.0
+
+
+def aksk_is_daily_bonus(item: object) -> bool:
+    if not isinstance(item, dict):
+        return False
+    if re.search(r'daily[-_]?check[-_]?in', str(item.get('activity_id') or ''),
+                 re.I):
+        return True
+    return bool(re.search(r':daily$', str(item.get('cbc_resource_id') or ''),
+                          re.I))
+
+
+def aksk_usage_of(sub: object, now: float | None = None) -> dict[str, Any]:
+    """订阅响应 → 用量卡片（与参考实现 usageOf 同口径）。"""
+    raw = sub if isinstance(sub, dict) else {}
+    now_ms = time.time() * 1000.0 if now is None else float(now)
+    skus = raw.get('skus') if isinstance(raw.get('skus'), list) else []
+    bonus = raw.get('bonus_skus') if isinstance(raw.get('bonus_skus'), list) else []
+    total = 0.0
+    used = 0.0
+    dying: list[dict[str, float]] = []
+    details: list[dict[str, Any]] = []
+    plan = ''
+
+    for sku in skus:
+        if not isinstance(sku, dict):
+            continue
+        is_trial = str(sku.get('sku_code') or '').endswith('.trial')
+        for quota in (sku.get('quotas')
+                      if isinstance(sku.get('quotas'), list) else []):
+            if not isinstance(quota, dict):
+                continue
+            if quota.get('sku_attr_code') != C.POINTS_ATTR_CODE:
+                continue
+            grant = _js_float(quota.get('sku_value'))
+            if not math.isfinite(grant) or grant <= 0:
+                continue
+            used_b = _js_num(quota.get('current_value'))
+            if not plan and isinstance(sku.get('sku_name'), str):
+                plan = sku['sku_name']
+            exp = _aksk_end_ms(quota.get('expired_time'), is_trial)
+            expired = exp != 0 and exp <= now_ms
+            remaining = max(0.0, grant - used_b)
+            if not expired:
+                total += grant
+                used += used_b
+                dying.append({'left': remaining, 'exp': exp})
+            sku_name = sku.get('sku_name')
+            details.append({
+                'name': f"{'套餐' if sku_name is None else sku_name} · 剩 {_js_str(remaining)}",
+                'remaining': remaining, 'grant': grant, 'usedB': used_b,
+                'expired': expired,
+                'resetsAt': _js_iso(exp) if exp else '',
+            })
+    for item in bonus:
+        if not isinstance(item, dict):
+            continue
+        grant = _js_float(item.get('points'))
+        if not math.isfinite(grant) or grant <= 0:
+            continue
+        used_b = _js_num(item.get('current_value'))
+        exp = _aksk_end_ms(item.get('expired_time'), False)
+        expired = exp != 0 and exp <= now_ms
+        remaining = max(0.0, grant - used_b)
+        if not expired:
+            total += grant
+            used += used_b
+            dying.append({'left': remaining, 'exp': exp})
+        activity = item.get('activity_name')
+        details.append({
+            'name': f"{'活动奖励' if activity is None else activity} · 剩 {_js_str(remaining)}",
+            'remaining': remaining, 'grant': grant, 'usedB': used_b,
+            'expired': expired,
+            'resetsAt': _js_iso(exp) if exp else '',
+        })
+
+    def runs_out_of() -> dict[str, Any] | None:
+        at = 0.0
+        amount = 0.0
+        for bucket in dying:
+            if not (bucket['left'] > 0) or bucket['exp'] <= now_ms:
+                continue
+            if not at or bucket['exp'] < at:
+                at = bucket['exp']
+                amount = bucket['left']
+            elif bucket['exp'] == at:
+                amount += bucket['left']
+        if not at:
+            return None
+        return {'runsOutAt': _js_iso(at), 'runsOut': amount}
+
+    daily_limit = 0.0
+    daily_reset = 0.0
+    for item in bonus:
+        if not isinstance(item, dict) or not aksk_is_daily_bonus(item):
+            continue
+        grant = _js_float(item.get('points'))
+        exp = _aksk_end_ms(item.get('expired_time'), False)
+        if not math.isfinite(grant) or grant <= 0:
+            continue
+        if exp != 0 and exp <= now_ms:
+            continue
+        daily_limit += grant
+        if exp > daily_reset:
+            daily_reset = exp
+
+    windows: list[dict[str, Any]] = []
+    if daily_limit > 0:
+        balance = sum(d['left'] for d in dying)
+        spent = min(daily_limit, max(0.0, daily_limit - balance))
+        window: dict[str, Any] = {
+            'name': '每日积分',
+            'used': (100.0 * spent) / daily_limit,
+            'display': f'剩 {_js_str(balance)}（日限 {_js_str(daily_limit)}）',
+            'amount': spent,
+            'limit': daily_limit,
+            'unit': 'credits',
+        }
+        if daily_reset:
+            window['resetsAt'] = _js_iso(daily_reset)
+        runs_out = runs_out_of()
+        if runs_out:
+            window.update(runs_out)
+        windows.append(window)
+    elif total > 0:
+        window = {
+            'name': '积分总额',
+            'used': (100.0 * used) / total,
+            'display': f'剩 {_js_str(total - used)} / {_js_str(total)}',
+            'amount': used,
+            'limit': total,
+            'unit': 'credits',
+        }
+        runs_out = runs_out_of()
+        if runs_out:
+            window.update(runs_out)
+        windows.append(window)
+
+    for detail in details:
+        window = {'name': detail['name'], 'unit': 'credits', 'aside': True}
+        if detail['resetsAt']:
+            window['resetsAt'] = detail['resetsAt']
+        if detail['expired']:
+            window['display'] = f"剩 0 / {_js_str(detail['grant'])}（已过期）"
+        else:
+            window['used'] = min(
+                100, math.floor((detail['usedB'] / detail['grant']) * 100 + 0.5))
+            window['amount'] = detail['usedB']
+            window['limit'] = detail['grant']
+            window['span'] = 0
+        windows.append(window)
+
+    main = skus[0] if skus and isinstance(skus[0], dict) else None
+    tier = str((main or {}).get('sku_code') or '').split('.')[-1]
+    until_raw = _js_date_ms((main or {}).get('expired_time') or '')
+    until = until_raw if math.isfinite(until_raw) else 0.0
+    main_name = (main or {}).get('sku_name')
+    out: dict[str, Any] = {
+        'plan': (plan or (main_name if main_name else '')
+                 or AKSK_TIER_NAMES.get(tier, '')
+                 or ('OfficeAce' if total > 0 else '')),
+        'windows': windows,
+    }
+    if until:
+        out['until'] = _js_iso(until)
+    return out
+
+
+async def fetch_permission_aksk(ak: str, sk: str, *,
+                                proxy: str | None = None,
+                                timeout: float = C.SUBSCRIPTION_TIMEOUT) -> dict:
+    """永久 AK/SK 的 CPV（控制面 SDK-HMAC-SHA256，`x-subscription-type: v2`）。"""
+    url = C.aksk_cloud_base() + C.PERMISSION_PATH
+    headers = signer.sdk_sign_aksk(
+        'GET', url, b'', access_key=ak, secret_key=sk,
+        headers={'x-subscription-type': 'v2'})
+    try:
+        async with config.http_client(
+                httpx.Timeout(timeout, connect=10),
+                proxy=gw.selected_proxy(proxy), lane=_LANE) as client:
+            response = await client.get(url, headers=headers)
+    except httpx.HTTPError as exc:
+        raise gw.network_error(_LABEL, exc) from exc
+    text = response.text
+    try:
+        payload = json.loads(text) if text else None
+    except ValueError:
+        payload = None
+    if response.status_code < 200 or response.status_code >= 300:
+        detail = ''
+        if isinstance(payload, dict):
+            detail = str(payload.get('error_msg') or payload.get('error_code')
+                         or '')
+        raise PlatformError(
+            f'OfficeAce 权限校验失败：{detail or f"HTTP {response.status_code}"}',
+            status=401 if response.status_code in (401, 403) else 502,
+            code='login_expired' if response.status_code in (401, 403)
+            else 'upstream_error', payload=text[:400])
+    if isinstance(payload, dict) and payload.get('error_code'):
+        msg = str(payload.get('error_msg') or '')
+        raise PlatformError(
+            f"OfficeAce 权限校验失败：{payload['error_code']}"
+            + (f': {msg}' if msg else ''),
+            status=401, code='login_expired', payload=text[:400])
+    body = payload if isinstance(payload, dict) else {}
+    mi = body.get('model_info')
+    if not isinstance(mi, dict):
+        sub = body.get('subscription')
+        mi = sub.get('model_info') if isinstance(sub, dict) else None
+    if not isinstance(mi, dict):
+        mi = body.get('modelInfo')
+    if not isinstance(mi, dict):
+        mi = {}
+    raw_base = str(mi.get('model_api_url_base') or '')
+    host = re.sub(r'^https?://', '', raw_base, flags=re.I).rstrip('/')
+    auth_info = mi.get('model_auth_info') if isinstance(
+        mi.get('model_auth_info'), dict) else {}
+    return {
+        'accountId': str(body.get('account_id') or ''),
+        'appKey': str(auth_info.get('model_app_key') or ''),
+        'appSecret': str(auth_info.get('model_app_secret') or ''),
+        'baseUrl': f'https://{host}/v2' if host else '',
+    }
+
+
+def fetch_permission_aksk_sync(ak: str, sk: str, *,
+                               proxy: str | None = None,
+                               timeout: float = C.SUBSCRIPTION_TIMEOUT) -> dict:
+    """`fetch_permission_aksk` 的同步版本（导入账号时用）。"""
+    url = C.aksk_cloud_base() + C.PERMISSION_PATH
+    headers = signer.sdk_sign_aksk(
+        'GET', url, b'', access_key=ak, secret_key=sk,
+        headers={'x-subscription-type': 'v2'})
+    try:
+        with _sync_client(proxy, timeout) as client:
+            response = client.get(url, headers=headers)
+    except httpx.HTTPError as exc:
+        raise gw.network_error(_LABEL, exc) from exc
+    text = response.text
+    try:
+        payload = json.loads(text) if text else None
+    except ValueError:
+        payload = None
+    if response.status_code < 200 or response.status_code >= 300:
+        detail = ''
+        if isinstance(payload, dict):
+            detail = str(payload.get('error_msg') or payload.get('error_code')
+                         or '')
+        raise PlatformError(
+            f'OfficeAce 权限校验失败：{detail or f"HTTP {response.status_code}"}',
+            status=401 if response.status_code in (401, 403) else 502,
+            code='login_expired' if response.status_code in (401, 403)
+            else 'upstream_error', payload=text[:400])
+    if isinstance(payload, dict) and payload.get('error_code'):
+        msg = str(payload.get('error_msg') or '')
+        raise PlatformError(
+            f"OfficeAce 权限校验失败：{payload['error_code']}"
+            + (f': {msg}' if msg else ''),
+            status=401, code='login_expired', payload=text[:400])
+    body = payload if isinstance(payload, dict) else {}
+    mi = body.get('model_info')
+    if not isinstance(mi, dict):
+        sub = body.get('subscription')
+        mi = sub.get('model_info') if isinstance(sub, dict) else None
+    if not isinstance(mi, dict):
+        mi = body.get('modelInfo')
+    if not isinstance(mi, dict):
+        mi = {}
+    raw_base = str(mi.get('model_api_url_base') or '')
+    host = re.sub(r'^https?://', '', raw_base, flags=re.I).rstrip('/')
+    auth_info = mi.get('model_auth_info') if isinstance(
+        mi.get('model_auth_info'), dict) else {}
+    return {
+        'accountId': str(body.get('account_id') or ''),
+        'appKey': str(auth_info.get('model_app_key') or ''),
+        'appSecret': str(auth_info.get('model_app_secret') or ''),
+        'baseUrl': f'https://{host}/v2' if host else '',
+    }
+
+
+async def aksk_control_call(auth: object, method: str, path: str,
+                            body_text: str | None = None, *,
+                            proxy: str | None = None,
+                            timeout: float = C.SUBSCRIPTION_TIMEOUT) -> dict:
+    ak, sk = _aksk_credentials(auth)
+    url = aksk_host(auth) + path
+    has_body = body_text is not None
+    body_bytes = body_text.encode('utf-8') if has_body else b''
+    headers = signer.v11_sign_aksk(
+        method, url, body_bytes, access_key=ak, secret_key=sk,
+        region=C.REGION, service=C.SERVICE,
+        content_type='application/json;charset=utf8' if has_body else '')
+    try:
+        async with config.http_client(
+                httpx.Timeout(timeout, connect=10),
+                proxy=gw.selected_proxy(proxy), lane=_LANE) as client:
+            response = await client.request(
+                str(method or 'GET').upper(), url, headers=headers,
+                content=body_bytes if has_body else None)
+    except httpx.HTTPError as exc:
+        raise gw.network_error(_LABEL, exc) from exc
+    text = response.text
+    try:
+        payload = json.loads(text) if text else None
+    except ValueError:
+        payload = None
+    return {
+        'status': response.status_code,
+        'ok': 200 <= response.status_code < 300,
+        'json': payload,
+        'text': text,
+    }
+
+
+async def aksk_subscription(auth: object, *, proxy: str | None = None,
+                            timeout: float = C.SUBSCRIPTION_TIMEOUT) -> dict:
+    return await aksk_control_call(auth, 'GET', C.SUBSCRIPTION_PATH,
+                                   proxy=proxy, timeout=timeout)
+
+
+async def aksk_bonus_claim(auth: object, *, proxy: str | None = None,
+                           timeout: float = C.SUBSCRIPTION_TIMEOUT) -> dict:
+    return await aksk_control_call(auth, 'POST', C.BONUS_CLAIM_PATH, '',
+                                   proxy=proxy, timeout=timeout)
+
+
+async def aksk_usage(auth: object, *, proxy: str | None = None,
+                     timeout: float = C.SUBSCRIPTION_TIMEOUT) -> dict[str, Any]:
+    """永久 AK/SK 的订阅用量卡片（参考实现 usage 同口径）。"""
+    if not (_aksk_ak(auth) and _aksk_sk(auth)):
+        return {'error': 'not signed in with an AK/SK', 'signIn': 'kept'}
+    try:
+        result = await aksk_subscription(auth, proxy=proxy, timeout=timeout)
+        if not result.get('ok'):
+            return {
+                'error': f"OfficeAce 的订阅查询失败：HTTP {result.get('status')}",
+                'signIn': 'kept'}
+        payload = result.get('json')
+        if not payload:
+            return {'error': 'OfficeAce 的订阅查询没有返回内容',
+                    'signIn': 'kept'}
+        why = aksk_vendor_error(payload)
+        if why:
+            return {'error': f'OfficeAce 订阅：{why}', 'signIn': 'kept'}
+        out = aksk_usage_of(payload)
+        out['signIn'] = 'kept'
+        return out
+    except Exception as exc:  # noqa: BLE001
+        return {'error': _aksk_redacted(auth, str(exc)), 'signIn': 'kept'}
+
+
+async def aksk_checkin(auth: object, *, proxy: str | None = None,
+                       timeout: float = C.SUBSCRIPTION_TIMEOUT) -> dict[str, Any]:
+    """永久 AK/SK 签到：一次幂等 claim + 前后余额对比。"""
+    if not (_aksk_ak(auth) and _aksk_sk(auth)):
+        return {'outcome': 'failed', 'message': 'OfficeAce 未用 AK/SK 登录'}
+    try:
+        read = await aksk_subscription(auth, proxy=proxy, timeout=timeout)
+        status = int(read.get('status') or 0)
+        if status in (401, 403):
+            return {'outcome': 'failed',
+                    'message': '订阅被拒绝；AK/SK 可能已失效或被吊销'}
+        if status == 429:
+            return {'outcome': 'failed',
+                    'message': '订阅查询被限流；请稍后重试'}
+        before = aksk_baseline_of(read)
+        claim = await aksk_bonus_claim(auth, proxy=proxy, timeout=timeout)
+        status = int(claim.get('status') or 0)
+        if status in (401, 403):
+            return {'outcome': 'failed',
+                    'message': '领取被拒绝；AK/SK 可能已失效或被吊销'}
+        if status == 429:
+            return {'outcome': 'failed',
+                    'message': '领取被限流；请稍后重试'}
+        if not claim.get('ok'):
+            why = _aksk_redacted(
+                auth, aksk_vendor_error(claim.get('json'))
+                or claim.get('text') or '')
+            return {'outcome': 'failed',
+                    'message': f"领取失败：HTTP {status}"
+                               + (f': {why}' if why else '')}
+        why = aksk_vendor_error(claim.get('json'))
+        if why:
+            return {'outcome': 'failed', 'message': f'领取被拒绝：{why}'}
+        updated = None
+        try:
+            updated = await aksk_subscription(auth, proxy=proxy,
+                                              timeout=timeout)
+        except Exception:  # noqa: BLE001
+            updated = None
+        after = aksk_baseline_of(updated)
+        if not before or not after:
+            return {'outcome': 'done', 'message': '已领取（余额暂不可读）'}
+        gained = math.floor(aksk_gained_between(before, after))
+        if gained > 0:
+            return {'outcome': 'claimed', 'credit': gained,
+                    'message': f'领取了 {gained} 积分'}
+        return {'outcome': 'done', 'message': '今天没有可领的奖励了'}
+    except Exception as exc:  # noqa: BLE001
+        return {'outcome': 'failed', 'message': _aksk_redacted(auth, str(exc))}
+
+
+# ── 永久 AK/SK：模型目录与对话 ──────────────────────────────
+def _aksk_static_rows() -> list[dict]:
+    rows: list[dict] = []
+    for model_id, name, context, efforts in C.AKSK_MODELS:
+        rows.append({
+            'id': model_id, 'name': name, 'context_length': context,
+            'max_tokens': 0, 'reasoning': bool(efforts),
+            'modalities': ['text'], 'tool_call': True,
+        })
+    return rows
+
+
+async def _aksk_fetch_models(auth: object, *, proxy: str | None = None,
+                             timeout: float = C.MODELS_TIMEOUT) -> list[dict]:
+    url = aksk_base_url(auth) + C.AKSK_MODELS_PATH
+    headers = {
+        'Accept': 'application/json',
+        'Authorization': _aksk_basic_header(auth),
+        'User-Agent': C.AKSK_UA,
+    }
+    try:
+        payload = await gw.get_json(url, headers=headers, proxy=proxy,
+                                    timeout=timeout, lane=_LANE, label=_LABEL)
+    except PlatformError:
+        payload = None
+    rows: list[object] = []
+    if isinstance(payload, dict) and isinstance(payload.get('data'), list):
+        rows = payload['data']
+    elif isinstance(payload, list):
+        rows = payload
+    known = {item[0].lower(): item for item in C.AKSK_MODELS}
+    merged: list[dict] = []
+    for raw in rows:
+        if isinstance(raw, str):
+            raw = {'id': raw}
+        if not isinstance(raw, dict) or not raw.get('id'):
+            continue
+        item = dict(raw)
+        info = known.get(str(item.get('id') or '').lower())
+        if info:
+            item.setdefault('name', info[1])
+            item.setdefault('context_length', info[2])
+            if 'reasoning' not in item:
+                item['reasoning'] = bool(info[3])
+        merged.append(item)
+    models = catalog.normalize(merged)
+    if models:
+        return models
+    return catalog.normalize(_aksk_static_rows())
+
+
+def aksk_fit_body(payload: object) -> dict[str, Any]:
+    """参考实现 fitBody：思考参数修补 + 预算钳位 + 强制 stream。"""
+    if isinstance(payload, str):
+        try:
+            body = json.loads(payload)
+        except ValueError:
+            return {'body': payload, 'wanted': True, 'model': ''}
+    elif isinstance(payload, dict):
+        body = dict(payload)
+    else:
+        return {'body': payload, 'wanted': True, 'model': ''}
+    if not isinstance(body, dict) or not isinstance(body.get('messages'), list):
+        raw = payload if isinstance(payload, str) else (
+            json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
+            if isinstance(payload, dict) else payload)
+        return {'body': raw, 'wanted': True, 'model': ''}
+    wanted = body.get('stream') is True
+    model = str(body.get('model') or '')
+    if model in NO_THINKING_MODELS:
+        for key in STRIP_WHEN_NO_THINKING:
+            body.pop(key, None)
+    if model.lower() in ALWAYS_THINKING_MODELS:
+        if body.get('enable_thinking') is False:
+            body.pop('enable_thinking', None)
+        thinking = body.get('thinking')
+        if (isinstance(thinking, dict)
+                and thinking.get('type') == 'disabled'):
+            body.pop('thinking', None)
+        if body.get('reasoning_effort') == 'none':
+            body.pop('reasoning_effort', None)
+    given = _js_float(body.get('max_tokens'))
+    if math.isfinite(given) and given >= TINY_MAX_TOKENS:
+        body['max_tokens'] = int(min(given + THINKING_ALLOWANCE,
+                                     OA_MAX_OUTPUT_TOKENS))
+    temperature = body.get('temperature')
+    if isinstance(temperature, (int, float)) and not isinstance(
+            temperature, bool):
+        body['temperature'] = min(2, max(0, temperature))
+    top_p = body.get('top_p')
+    if isinstance(top_p, (int, float)) and not isinstance(top_p, bool):
+        body['top_p'] = min(1, max(0, top_p))
+    if 'stream_options' not in body:
+        body['stream_options'] = {'include_usage': True}
+    body['stream'] = True
+    return {
+        'body': json.dumps(body, ensure_ascii=False, separators=(',', ':')),
+        'wanted': wanted,
+        'model': model,
+    }
+
+
+def _aksk_strip_thinking(body_text: object) -> str | None:
+    if not isinstance(body_text, str) or not body_text:
+        return None
+    try:
+        body = json.loads(body_text)
+    except ValueError:
+        return None
+    if not isinstance(body, dict):
+        return None
+    stripped = False
+    for key in ('thinking', 'enable_thinking', 'reasoning_effort'):
+        if key in body:
+            body.pop(key, None)
+            stripped = True
+    if not stripped:
+        return None
+    return json.dumps(body, ensure_ascii=False, separators=(',', ':'))
+
+
+def _aksk_with_max_tokens(body_text: object, cap: float) -> str | None:
+    if (not isinstance(body_text, str) or not body_text
+            or not math.isfinite(cap) or cap <= 0):
+        return None
+    try:
+        body = json.loads(body_text)
+    except ValueError:
+        return None
+    if not isinstance(body, dict):
+        return None
+    given = _js_float(body.get('max_tokens'))
+    if not math.isfinite(given) or given <= cap:
+        return None
+    body['max_tokens'] = int(cap)
+    return json.dumps(body, ensure_ascii=False, separators=(',', ':'))
+
+
+def _aksk_aggregate_sse(text: str, fallback_model: str) -> dict[str, Any]:
+    acc: dict[str, Any] = {
+        'id': '', 'created': 0, 'model': fallback_model,
+        'content': '', 'reasoning': '', 'finish': None, 'usage': None,
+        'toolCalls': {},
+    }
+    for raw_line in text.split('\n'):
+        line = raw_line.strip()
+        if not line.startswith('data:'):
+            continue
+        data = line[5:].strip()
+        if not data or data == '[DONE]':
+            continue
+        try:
+            value = json.loads(data)
+        except ValueError:
+            continue
+        if not isinstance(value, dict):
+            continue
+        if value.get('id') and not acc['id']:
+            acc['id'] = value['id']
+        if value.get('created') and not acc['created']:
+            acc['created'] = value['created']
+        if value.get('model'):
+            acc['model'] = value['model']
+        if value.get('usage'):
+            acc['usage'] = value['usage']
+        choices = value.get('choices')
+        at = choices[0] if isinstance(choices, list) and choices and isinstance(
+            choices[0], dict) else {}
+        delta = at.get('delta')
+        if not isinstance(delta, dict):
+            delta = at.get('message') if isinstance(at.get('message'), dict) else {}
+        if isinstance(delta.get('content'), str):
+            acc['content'] += delta['content']
+        if isinstance(delta.get('reasoning_content'), str):
+            acc['reasoning'] += delta['reasoning_content']
+        for tc in (delta.get('tool_calls')
+                   if isinstance(delta.get('tool_calls'), list) else []):
+            if not isinstance(tc, dict):
+                continue
+            index = tc.get('index')
+            index = 0 if index is None else index
+            call = acc['toolCalls'].get(index)
+            if call is None:
+                call = {'id': '', 'type': 'function',
+                        'function': {'name': '', 'arguments': ''}}
+            if tc.get('id'):
+                call['id'] = tc['id']
+            if tc.get('type'):
+                call['type'] = tc['type']
+            fn = tc.get('function') if isinstance(tc.get('function'), dict) else {}
+            if fn.get('name') and not call['function']['name']:
+                call['function']['name'] = fn['name']
+            if fn.get('arguments'):
+                call['function']['arguments'] += str(fn['arguments'])
+            acc['toolCalls'][index] = call
+        if at.get('finish_reason'):
+            acc['finish'] = at['finish_reason']
+    message: dict[str, Any] = {'role': 'assistant', 'content': acc['content']}
+    if acc['reasoning']:
+        message['reasoning_content'] = acc['reasoning']
+    if acc['toolCalls']:
+        message['tool_calls'] = [
+            call for _, call in sorted(acc['toolCalls'].items(),
+                                       key=lambda pair: pair[0])]
+    import uuid
+    return {
+        'id': acc['id'] or f'chatcmpl-{uuid.uuid4()}',
+        'object': 'chat.completion',
+        'created': acc['created'] or int(time.time()),
+        'model': acc['model'] or fallback_model,
+        'choices': [{
+            'index': 0, 'message': message,
+            'finish_reason': acc['finish'] or 'stop', 'logprobs': None,
+        }],
+        'usage': acc['usage'] or {
+            'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0},
+    }
+
+
+def _aksk_http_error(status: int, text: str) -> PlatformError:
+    """参考实现 explained + HTTP 状态映射。"""
+    if EXHAUSTED_PATTERN.search(text or ''):
+        payload: object = None
+        try:
+            payload = json.loads(text) if text else None
+        except ValueError:
+            payload = None
+        msg = (text or '').strip()
+        if isinstance(payload, dict):
+            err = payload.get('error')
+            at = err if isinstance(err, dict) else payload
+            if isinstance(at.get('message'), str):
+                msg = at['message']
+            elif isinstance(payload.get('error_msg'), str) and payload['error_msg']:
+                msg = payload['error_msg']
+            elif isinstance(payload.get('msg'), str) and payload['msg']:
+                msg = payload['msg']
+        return PlatformError(
+            f'{msg} — {C.AKSK_EXHAUSTED_HINT}', status=402,
+            code='credits_exhausted', payload=text[:400])
+    detail = gw.body_said(text)
+    parsed: object = None
+    try:
+        parsed = json.loads(text) if text else None
+    except ValueError:
+        parsed = None
+    message = gw.error_text(parsed, detail) or f'上游 HTTP {status}'
+    message = gw.body_said(message) or detail
+    if status in (401, 403):
+        return PlatformError(message, status=401, code='login_expired',
+                             payload=parsed)
+    if status == 402:
+        return PlatformError(message, status=402, code='credits_exhausted',
+                             payload=parsed)
+    if status == 429:
+        return PlatformError(message, status=429, code='rate_limited',
+                             payload=parsed)
+    if status >= 500:
+        return PlatformError(message, status=502, code='upstream_error',
+                             payload=parsed)
+    return PlatformError(message, status=status, code='bad_request',
+                         payload=parsed)
+
+
+async def _aksk_request(url: str, headers: dict[str, str], body_text: str | None,
+                        *, proxy: str | None, timeout: float,
+                        stream: bool) -> httpx.Response:
+    try:
+        async with config.http_client(
+                httpx.Timeout(timeout, connect=10),
+                proxy=gw.selected_proxy(proxy), lane=_LANE) as client:
+            content = (body_text.encode('utf-8')
+                       if body_text is not None else None)
+            if stream:
+                request = client.build_request('POST', url, headers=headers,
+                                               content=content)
+                return await client.send(request, stream=True)
+            return await client.post(url, headers=headers, content=content)
+    except httpx.HTTPError as exc:
+        raise gw.network_error(_LABEL, exc) from exc
+
+
+def _aksk_chat_headers(auth: object) -> dict[str, str]:
+    return {
+        'Authorization': _aksk_basic_header(auth),
+        'User-Agent': C.AKSK_UA,
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+    }
+
+
+async def _aksk_send_with_retry(auth: object, fit: dict[str, Any], *,
+                                proxy: str | None, timeout: float,
+                                stream: bool) -> httpx.Response:
+    url = aksk_base_url(auth) + C.AKSK_CHAT_PATH
+    headers = _aksk_chat_headers(auth)
+    response = await _aksk_request(url, headers, fit.get('body'), proxy=proxy,
+                                   timeout=timeout, stream=stream)
+    if response.status_code == 400:
+        text = response.text if not stream else (
+            await response.aread()).decode('utf-8', errors='replace')
+        if stream:
+            await response.aclose()
+        retry_body: str | None = None
+        if 'modelarts.81001' in text.lower():
+            if 'max_tokens' in text.lower():
+                match = re.search(r'\[1,(\d+)\]', text)
+                cap = float(match.group(1)) if match else math.nan
+                retry_body = _aksk_with_max_tokens(fit.get('body'), cap)
+            else:
+                retry_body = _aksk_strip_thinking(fit.get('body'))
+        if retry_body is not None:
+            response = await _aksk_request(
+                url, headers, retry_body, proxy=proxy, timeout=timeout,
+                stream=stream)
+        else:
+            raise _aksk_http_error(response.status_code, text)
+    if response.status_code >= 400:
+        text = response.text if not stream else (
+            await response.aread()).decode('utf-8', errors='replace')
+        if stream:
+            await response.aclose()
+        raise _aksk_http_error(response.status_code, text)
+    return response
+
+
+async def _aksk_open_chat(auth: object, payload: dict, *, proxy: str | None,
+                          timeout: float) -> httpx.Response:
+    fit = aksk_fit_body(dict(payload or {}))
+    return await _aksk_send_with_retry(auth, fit, proxy=proxy,
+                                       timeout=timeout, stream=True)
+
+
+async def _aksk_chat(auth: object, payload: dict, *, proxy: str | None,
+                     timeout: float) -> dict:
+    fit = aksk_fit_body(dict(payload or {}))
+    response = await _aksk_send_with_retry(auth, fit, proxy=proxy,
+                                           timeout=timeout, stream=False)
+    text = response.text
+    if 'data:' in text:
+        return _aksk_aggregate_sse(text, str(fit.get('model') or ''))
+    try:
+        parsed = json.loads(text) if text else None
+    except ValueError as exc:
+        raise PlatformError('OfficeAce 对话响应不是 JSON', status=502,
+                            code='bad_upstream', payload=text[:400]) from exc
+    if not isinstance(parsed, dict):
+        raise PlatformError('OfficeAce 对话响应形状异常', status=502,
+                            code='bad_upstream', payload=parsed)
+    return parsed
