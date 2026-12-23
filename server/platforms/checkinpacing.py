@@ -11,9 +11,9 @@ Qoder 的活动平台还会按「人 / 设备」去重（见 `qoder_tasks.run_ch
 
 按平台分开存（`platforms.<name>.checkin_*`）：
 
-  · `checkin_concurrency` —— 同时进行签到的账号数（1–8，默认 2）
+  · `checkin_concurrency` —— 同时进行签到的账号数（1–8，默认 1）
   · `checkin_delay_min/max` —— 相邻两个账号**开始**签到之间的随机间隔
-    （0–60 秒，默认 2–5 秒；Trae 默认 25–30 秒，见 `DEFAULT_DELAYS`）
+    （0–60 秒，默认 8–25 秒；Trae 默认 25–30 秒，见 `DEFAULT_DELAYS`）
 
 间隔为 0 表示「不间隔」，只受并发上限约束，与旧行为一致。
 
@@ -32,13 +32,13 @@ from .. import db
 
 logger = logging.getLogger('workbuddy.platforms.checkinpacing')
 
-DEFAULT_CONCURRENCY = 2
-DEFAULT_DELAY_MIN = 2
-DEFAULT_DELAY_MAX = 5
+DEFAULT_CONCURRENCY = 1
+DEFAULT_DELAY_MIN = 8
+DEFAULT_DELAY_MAX = 25
 
 #: Trae 对**同一出口**的连续领取会在回 `code:0` 的同时静默丢弃，状态翻转还
 #: 滞后约 20 秒（参考仓 trae2api-hub issue #31，最小安全间隔 25 秒）。批量
-#: 签到的默认值因此按平台分开：其余平台仍是 2–5 秒，用户可自行调大 / 调小。
+#: 签到的默认值因此按平台分开：其余平台仍是 8–25 秒，用户可自行调大 / 调小。
 DEFAULT_DELAYS = {'trae': (25, 30)}
 
 CONCURRENCY_MIN = 1

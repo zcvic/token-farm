@@ -2737,9 +2737,9 @@ export interface PlatformSettings {
   /** 每个账号的在途请求上限（默认 1，0 = 不限）；总量 = 该值 × 可用账号数 */
   max_in_flight: number;
   limits: {min: number; max: number};
-  /** 同时进行签到的账号数（默认 2） */
+  /** 同时进行签到的账号数（默认 1） */
   checkin_concurrency: number;
-  /** 相邻两个账号开始签到之间的随机间隔下限 / 上限（秒，默认 2–5） */
+  /** 相邻两个账号开始签到之间的随机间隔下限 / 上限（秒，默认 8–25） */
   checkin_delay_min: number;
   checkin_delay_max: number;
   /** 签到节奏的可填范围（界面据此校验） */

@@ -204,7 +204,7 @@ async def _run_platform_checkin() -> tuple[bool, str]:
     """对所有支持签到的平台执行一次「全部签到」。
 
     复用 `/api/platforms/{name}/checkin-all` 的实现（并发与账号间隔按平台
-    设置，默认并发 2、间隔 2–5 秒，Trae 为 25–30 秒；单个账号失败不拖垮整批），
+    设置，默认并发 1、间隔 8–25 秒，Trae 为 25–30 秒；单个账号失败不拖垮整批），
     避免在调度器里再抄一份并发与错误处理。与 WorkBuddy 的 `checkin` 任务相互
     独立：两边对象不同（上游账号目录 vs 平台账号目录）。
     """

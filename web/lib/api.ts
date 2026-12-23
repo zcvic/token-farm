@@ -670,7 +670,7 @@ export const platformApi = {
     post<{platform: string; result: PlatformCheckinResult}>(
       `${platformPath(name)}/accounts/${encodeURIComponent(uid)}/checkin`),
   /**
-   * 全部账号签到。账号之间按平台设置的间隔（默认 2–5 秒）依次开始，
+   * 全部账号签到。账号之间按平台设置的间隔（默认 8–25 秒）依次开始，
    * 账号一多就会超过全局 60s：这里放宽到 5 分钟。超时只影响这次等待，
    * 后端仍会跑完并落库。
    */

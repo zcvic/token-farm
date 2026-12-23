@@ -2947,7 +2947,7 @@
     "poolInvalid": "Concurrency must be between {min} and {max} (0 = unlimited)",
     "poolSaved": "Concurrency limit saved",
     "checkinPace": "Check-in pacing",
-    "checkinPaceHint": "Bulk check-in pacing: how many accounts run at once, and the random gap between starting consecutive accounts (0 = no gap). Defaults: concurrency 2, gap 2–5s.",
+    "checkinPaceHint": "Bulk check-in pacing: how many accounts run at once, and the random gap between starting consecutive accounts (0 = no gap). Defaults: concurrency 1, gap 8–25s.",
     "checkinConcurrency": "concurrency",
     "checkinDelayMin": "gap min",
     "checkinDelayMax": "gap max",

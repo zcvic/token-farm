@@ -9,7 +9,7 @@ Trae / Qoder 的「全部签到」曾经是 `asyncio.gather` + 一个硬编码�
 
 ## 默认值
 
-没有任何设置时：并发 2、相邻账号开始签到之间 2–5 秒随机间隔（Trae 为 25–30
+没有任何设置时：并发 1、相邻账号开始签到之间 8–25 秒随机间隔（Trae 为 25–30
 秒：同一出口连发会被上游静默丢弃）。间隔为 0 时应退化为「只受并发上限约束」
 的旧行为。
 """
@@ -52,16 +52,16 @@ class _DbCase(unittest.TestCase):
 class SettingsTest(_DbCase):
     def test_defaults_are_conservative(self) -> None:
         pace = checkinpacing.load('trae')
-        self.assertEqual(pace['checkin_concurrency'], 2)
+        self.assertEqual(pace['checkin_concurrency'], 1)
         # Trae 同一出口的连续领取会被上游静默丢弃：默认间隔按参考仓的 25 秒
-        # 安全下限起步，其余平台仍是 2–5 秒。
+        # 安全下限起步，其余平台仍是 8–25 秒。
         self.assertEqual(pace['checkin_delay_min'], 25)
         self.assertEqual(pace['checkin_delay_max'], 30)
         self.assertEqual(pace['checkin_limits']['concurrency_max'], 8)
         self.assertEqual(pace['checkin_limits']['delay_max'], 60)
         qoder = checkinpacing.load('qoder')
         self.assertEqual((qoder['checkin_delay_min'],
-                          qoder['checkin_delay_max']), (2, 5))
+                          qoder['checkin_delay_max']), (8, 25))
 
     def test_partial_update_keeps_other_fields(self) -> None:
         checkinpacing.save('trae', {'checkin_concurrency': 4,
@@ -73,7 +73,7 @@ class SettingsTest(_DbCase):
         self.assertEqual((pace['checkin_delay_min'],
                           pace['checkin_delay_max']), (1, 3))
         # 按平台分开：改 Trae 不能影响 Qoder。
-        self.assertEqual(checkinpacing.load('qoder')['checkin_concurrency'], 2)
+        self.assertEqual(checkinpacing.load('qoder')['checkin_concurrency'], 1)
 
     def test_rejects_invalid_values(self) -> None:
         bad_payloads = (
@@ -94,7 +94,7 @@ class SettingsTest(_DbCase):
         db.set_setting('platforms.trae.checkin_delay_max', 999)
         self.assertEqual(checkinpacing.load('trae')['checkin_delay_max'], 30)
         db.set_setting('platforms.trae.checkin_concurrency', 'two')
-        self.assertEqual(checkinpacing.load('trae')['checkin_concurrency'], 2)
+        self.assertEqual(checkinpacing.load('trae')['checkin_concurrency'], 1)
 
 
 class _FakeAdapter:

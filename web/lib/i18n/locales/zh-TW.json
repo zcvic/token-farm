@@ -2920,7 +2920,7 @@
     "poolInvalid": "併發上限需在 {min} 與 {max} 之間（0 = 不限）",
     "poolSaved": "併發上限已儲存",
     "checkinPace": "簽到節奏",
-    "checkinPaceHint": "批次簽到時帳號之間的節奏：同時簽到的帳號數，以及相鄰兩個帳號開始簽到之間的隨機間隔（0 = 不間隔）。預設併發 2、間隔 2–5 秒。",
+    "checkinPaceHint": "批次簽到時帳號之間的節奏：同時簽到的帳號數，以及相鄰兩個帳號開始簽到之間的隨機間隔（0 = 不間隔）。預設併發 1、間隔 8–25 秒。",
     "checkinConcurrency": "併發",
     "checkinDelayMin": "間隔下限",
     "checkinDelayMax": "間隔上限",

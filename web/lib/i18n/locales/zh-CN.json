@@ -2666,7 +2666,7 @@
     "poolInvalid": "并发上限需在 {min} 与 {max} 之间（0 = 不限）",
     "poolSaved": "并发上限已保存",
     "checkinPace": "签到节奏",
-    "checkinPaceHint": "批量签到时账号之间的节奏：同时签到的账号数，以及相邻两个账号开始签到之间的随机间隔（0 = 不间隔）。默认并发 2、间隔 2–5 秒。",
+    "checkinPaceHint": "批量签到时账号之间的节奏：同时签到的账号数，以及相邻两个账号开始签到之间的随机间隔（0 = 不间隔）。默认并发 1、间隔 8–25 秒。",
     "checkinConcurrency": "并发",
     "checkinDelayMin": "间隔下限",
     "checkinDelayMax": "间隔上限",

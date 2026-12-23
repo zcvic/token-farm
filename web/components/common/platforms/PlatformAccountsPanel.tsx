@@ -483,7 +483,7 @@ export function PlatformAccountsPanel({
    * 批量签到的节奏（并发 + 账号间隔）。
    *
    * 与上面的单账号并发是两个口径：那个限制推理请求的在途数，这个决定「全部
-   * 签到」时几个账号同时跑、相邻两个账号隔多久开始。默认并发 2、间隔 2–5
+   * 签到」时几个账号同时跑、相邻两个账号隔多久开始。默认并发 1、间隔 8–25
    * 秒；间隔填 0 = 不间隔。
    */
   const [paceDraft, setPaceDraft] = useState({
@@ -1402,7 +1402,7 @@ export function PlatformAccountsPanel({
         </label>
       )}
       {/* 批量签到节奏：几个账号同时跑 + 相邻两个账号隔多久开始。
-          默认并发 2、间隔 2–5 秒；间隔 0 = 不间隔。非管理员只读展示。 */}
+          默认并发 1、间隔 8–25 秒；间隔 0 = 不间隔。非管理员只读展示。 */}
       {pool?.checkin_limits && (
         <div
           className="flex items-center gap-1.5 rounded-full border border-border/60 px-2.5 py-1 text-[11px] text-muted-foreground"

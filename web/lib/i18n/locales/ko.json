@@ -2920,7 +2920,7 @@
     "poolInvalid": "동시 실행 한도는 {min}~{max} 사이여야 합니다(0 = 무제한)",
     "poolSaved": "동시 실행 한도를 저장했습니다",
     "checkinPace": "체크인 간격",
-    "checkinPaceHint": "일괄 체크인 시 계정 사이의 간격입니다. 동시에 실행할 계정 수와 연속 계정 시작 사이의 무작위 간격(0 = 간격 없음). 기본값: 동시 실행 2, 간격 2~5초.",
+    "checkinPaceHint": "일괄 체크인 시 계정 사이의 간격입니다. 동시에 실행할 계정 수와 연속 계정 시작 사이의 무작위 간격(0 = 간격 없음). 기본값: 동시 실행 1, 간격 8~25초.",
     "checkinConcurrency": "동시 실행",
     "checkinDelayMin": "간격 최소",
     "checkinDelayMax": "간격 최대",
