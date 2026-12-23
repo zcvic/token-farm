@@ -23,6 +23,7 @@ WorkBuddy 的请求原本只能在网关里发（`_chat` 的直连分支）。�
 """
 from __future__ import annotations
 
+import asyncio
 import datetime as _dt
 import json
 import re
@@ -32,6 +33,7 @@ from typing import AsyncIterator
 from urllib.parse import urlsplit
 
 from .. import config, upstreamsvc
+from ..streamguard import CLIENT_DISCONNECTED, shielded_cleanup
 from . import proxyroutes, requestctx, upstreamtimeout
 
 # ── 上游响应里那些「必须翻译」的细节 ──────────────────────
@@ -384,9 +386,14 @@ async def forward(*, upstream: dict, upstream_path: str, body: dict, stream: boo
                 if saw_content and outcome.first_token_ms is None:
                     outcome.first_token_ms = int((time.time() - started) * 1000)
                 yield chunk
+        except (asyncio.CancelledError, GeneratorExit):
+            if outcome.error_text is None:
+                outcome.error_text = CLIENT_DISCONNECTED
+            raise
         finally:
-            await resp.aclose()
-            await client.aclose()
+            with shielded_cleanup():
+                await resp.aclose()
+                await client.aclose()
 
     outcome.stream = gen()
     return outcome

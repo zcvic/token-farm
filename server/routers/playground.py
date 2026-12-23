@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 
@@ -159,8 +160,8 @@ async def chat(body: ChatIn, request: Request, user: dict = Depends(security.req
         # 整份 usage 交过去（而不是只取 credit）：扣费与提示词缓存三段都在这一份里
         gateway._record(
             None, ip, model_sent, '', resp.status_code,
-            int(usage.get('prompt_tokens') or 0),
-            int(usage.get('completion_tokens') or 0),
+            gateway._usage_int(usage, 'prompt_tokens'),
+            gateway._usage_int(usage, 'completion_tokens'),
             int((time.time() - started) * 1000),
             request.headers.get('user-agent'), None, False,
             usage=usage,
@@ -193,18 +194,23 @@ async def chat(body: ChatIn, request: Request, user: dict = Depends(security.req
                 if saw_content and first_token_ms is None:
                     first_token_ms = int((time.time() - started) * 1000)
                 yield chunk
+        except (asyncio.CancelledError, GeneratorExit):
+            if error_text is None:
+                error_text = gateway.CLIENT_DISCONNECTED
+            raise
         finally:
-            await resp.aclose()
-            await client.aclose()
-            gateway._record(
-                None, ip, model_sent, '', resp.status_code,
-                int(usage.get('prompt_tokens') or 0),
-                int(usage.get('completion_tokens') or 0),
-                int((time.time() - started) * 1000),
-                request.headers.get('user-agent'), error_text, True,
-                usage=usage,
-                first_token=first_token_ms,
-            )
+            with gateway._shielded_cleanup():
+                await resp.aclose()
+                await client.aclose()
+                gateway._record(
+                    None, ip, model_sent, '', resp.status_code,
+                    gateway._usage_int(usage, 'prompt_tokens'),
+                    gateway._usage_int(usage, 'completion_tokens'),
+                    int((time.time() - started) * 1000),
+                    request.headers.get('user-agent'), error_text, True,
+                    usage=usage,
+                    first_token=first_token_ms,
+                )
 
     return StreamingResponse(gen(), status_code=resp.status_code,
                              media_type=resp.headers.get('content-type', 'text/event-stream'))

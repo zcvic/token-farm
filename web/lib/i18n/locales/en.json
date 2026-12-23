@@ -447,6 +447,24 @@
     "creditsShort": "Credits",
     "checkinAll": "Check in all",
     "addAccount": "Add account",
+    "selectAccountAria": "Select this account",
+    "selectPageAria": "Select all accounts on this page",
+    "batchSelected": "{n} selected",
+    "batchSelectAll": "Select all filtered ({n})",
+    "batchClear": "Clear selection",
+    "batchDisable": "Pause selected",
+    "batchEnable": "Resume selected",
+    "batchDelete": "Delete selected",
+    "batchDisableTitle": "Pause selected accounts (never selected upstream; reversible)",
+    "batchEnableTitle": "Resume selected accounts (available for upstream selection again)",
+    "batchDeleteTitle": "Delete selected accounts?",
+    "batchDeleteDesc": "Delete the {n} selected accounts? Their local authorization files will be removed and upstream reloaded so it takes effect. This cannot be undone.",
+    "batchDeleteConfirm": "Delete {n} accounts",
+    "batchDisabledDone": "{n} accounts paused",
+    "batchEnabledDone": "{n} accounts resumed",
+    "batchDeletedDone": "{n} accounts deleted",
+    "batchPartial": "Some accounts failed",
+    "batchPartialDetail": "{ok} succeeded, {failed} failed; e.g. {file}: {message}",
     "importExport": "Import/export accounts",
     "importExportDesc": "Import account JSON files or export a group as a ZIP archive.",
     "importAccount": "Import accounts",
@@ -720,7 +738,7 @@
     "reloginQueueWaitingCount": "Queue ({count})",
     "reloginQueueListHint": "Click a row to switch · Re-login jumps straight in",
     "badgeNeedsRelogin": "● Re-login",
-    "badgeNeedsReloginTitle": "This account's session was invalidated upstream (billing kept returning 401). Use Re-login to scan again; the flag clears automatically after a successful login."
+    "badgeNeedsReloginTitle": "This account's session was rejected upstream by Tencent (billing queries kept returning 401); it is not your panel login expiring. Try Refresh token on this account first: if the refresh token is still valid it will recover and clear this flag automatically; if refreshing fails (e.g. 12153 revoked), use Re-login to scan again."
   },
   "whatsNew": {
     "title": "What's new in v{version}",
@@ -1459,7 +1477,9 @@
     "accountMismatch": "You scanned “{got}”, not “{want}”. Nothing was written — please scan again with the target account.",
     "reviveStillDisabled": "Credentials updated, but the upstream still marks this account as disabled: {reason}",
     "revivePending": "Credentials updated. The upstream has not confirmed the account is back in the pool yet; clearing the disabled flag continues in the background and the list refreshes shortly.",
-    "realmMismatch": "This QR code belongs to the other edition (CN / Global). Please request a new one"
+    "realmMismatch": "This QR code belongs to the other edition (CN / Global). Please request a new one",
+    "sessionReuseHint": "The authorization page reuses the session your browser already has: to authorize a different provider (X / GitHub / Google / WeChat / QQ) or another account, open this link in a private window or clear the auth site data first. Do not click \"Switch account\" on a page that already says authorized — that usually ends in a login timeout",
+    "sessionReuseNotice": "The account that just came back is one you already have — the authorization page reused the previous login session in your browser. To authorize a different account, click “Get a new code” for a fresh link and open it in a private (InPrivate) window"
   },
   "region": {
     "HK": "Hong Kong SAR China",

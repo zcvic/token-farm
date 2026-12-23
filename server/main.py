@@ -12,6 +12,7 @@ from starlette.exceptions import HTTPException as _StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.staticfiles import NotModifiedResponse
 
+import hashlib
 import json
 import logging
 
@@ -824,10 +825,36 @@ if config.STATIC_DIR.is_dir():
 
     html_files = StaticFiles(directory=str(config.STATIC_DIR))
 
+    def _html_etag(path: Path) -> str:
+        """HTML 页面的 ETag 必须由内容决定，不能沿用 Starlette 的 mtime + size。
+
+        FileResponse 默认按 md5("<st_mtime>-<st_size>") 生成 ETag。但发布包里的文件
+        mtime 会被归一化（常见为 1970-01-01），而每次升级 HTML 只是换了等长的 chunk
+        哈希、字节数也不变 —— 于是新旧版本的 ETag 完全相同。浏览器升级后带着旧 ETag
+        来校验，服务端照样回 304，浏览器继续使用旧 HTML；旧 HTML 引用的 chunk 已被新
+        版本删掉，前端随即报 chunk 加载失败 / client-side exception（白屏）。
+        改用内容哈希后，只要页面内容变了 ETag 一定跟着变。
+        """
+        return f'"{hashlib.md5(path.read_bytes(), usedforsecurity=False).hexdigest()}"'
+
     def _html_response(path: Path, request: Request):
-        # FileResponse 会算 ETag 但不评估条件请求；复用 StaticFiles 让内容未变的
-        # HTML 返回 304，省掉整页重传。
-        response = html_files.file_response(path, path.stat(), request.scope)
+        # FileResponse emits validators but does not evaluate conditional requests.
+        # Reuse StaticFiles so unchanged HTML returns 304 without a response body.
+        stat = path.stat()
+        etag = _html_etag(path)
+        # 先按无条件请求拿到完整的 200 响应，再把校验器换成内容 ETag、去掉不可信的
+        # Last-Modified（发布包里是 1970），最后按新校验器重新判断 304。
+        unconditional = dict(request.scope)
+        unconditional['headers'] = [
+            (key, value) for key, value in request.scope.get('headers', ())
+            if key.lower() not in (b'if-none-match', b'if-modified-since')
+        ]
+        response = html_files.file_response(path, stat, unconditional)
+        response.headers['etag'] = etag
+        if 'last-modified' in response.headers:
+            del response.headers['last-modified']
+        if response.status_code == 200 and html_files.is_not_modified(response.headers, request.headers):
+            return NotModifiedResponse(response.headers)
         # Starlette 会处理强/弱 ETag 与列表形式，但**不认通配 `*`**：`If-None-Match: *`
         # 的语义是「只要这份表示存在就别重传」，而这里的 HTML 文件显然存在。客户端
         # 和反代都会发这一种（重新验证整页缓存），不补这一条就会整页回 200。

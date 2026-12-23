@@ -18,6 +18,8 @@ import json
 import time
 from typing import Any, AsyncIterator, Awaitable, Callable
 
+from ..streamguard import CLIENT_DISCONNECTED, shielded_cleanup
+
 from .base import PlatformChat
 
 
@@ -60,11 +62,13 @@ async def openai_sse(outcome: PlatformChat, *, started: float,
     first_token_ms: int | None = None
     first_frame_ms: int | None = None
     error_text: str | None = None
+    client_gone = False
     last_content_at = time.monotonic()
     try:
         async for chunk in outcome.stream or ():
             if disconnected is not None and await disconnected():
-                error_text = 'client disconnected'
+                error_text = CLIENT_DISCONNECTED
+                client_gone = True
                 break
             if first_frame_ms is None and isinstance(chunk, dict) and 'choices' in chunk:
                 first_frame_ms = int((time.time() - started) * 1000)
@@ -87,22 +91,30 @@ async def openai_sse(outcome: PlatformChat, *, started: float,
                 error_text = 'upstream idle for %ds without content' % idle_timeout
                 break
             yield frame(chunk)
+        if client_gone:
+            # 客户端已经走了：不要再往死连接里写错误帧，但收尾照样记账。
+            return
         if error_text:
             # 头已经发出去了，状态码改不了：补一帧错误再结束，客户端才不会把
             # 截断当成「成功但空回答」（与下面异常分支同一口径）。
             yield error_frame(error_text)
         else:
             yield DONE
-    except asyncio.CancelledError:
+    except (asyncio.CancelledError, GeneratorExit):
+        # 客户端断开：Starlette 取消响应任务（CancelledError），或流被提前
+        # aclose（GeneratorExit）。都不是上游故障，而是客户端先走了。
+        if error_text is None:
+            error_text = CLIENT_DISCONNECTED
         raise
     except Exception as exc:  # noqa: BLE001 —— 头已发出，只能补错误帧
         error_text = str(exc)
         yield error_frame(error_text)
     finally:
-        await outcome.aclose()
-        if on_finish is not None:
-            try:
-                on_finish(200 if error_text is None else 502, first_token_ms,
-                          error_text, first_frame_ms)
-            except Exception:  # noqa: BLE001 —— 记账失败不能影响响应收尾
-                pass
+        with shielded_cleanup():
+            await outcome.aclose()
+            if on_finish is not None:
+                try:
+                    on_finish(200 if error_text in (None, CLIENT_DISCONNECTED) else 502,
+                              first_token_ms, error_text, first_frame_ms)
+                except Exception:  # noqa: BLE001 —— 记账失败不能影响响应收尾
+                    pass

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import logging
 import threading
@@ -15,6 +16,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import config, db, iputil, keysvc, platforms, upstreamsvc
 from ..platforms import settings as platform_settings
+from ..streamguard import CLIENT_DISCONNECTED, shielded_cleanup as _shielded_cleanup
 from ..services import (capacity, metrics, modelcatalog, modelmap, modelpolicy,
                         requestctx, upstreamtimeout, wbforward, wb2api)
 from ..services import combo as combo_service
@@ -442,7 +444,26 @@ def _usage_credit(usage: dict | None) -> float | None:
         val = float(raw)
     except (TypeError, ValueError):
         return None
-    return val if val >= 0 else None
+    return val if math.isfinite(val) and val >= 0 else None
+
+
+def _usage_int(usage: object, key: str) -> int:
+    """从 usage 取非负整数 token；缺失 / 负数 / 非有限值按 0（COD-318）。"""
+    if not isinstance(usage, dict):
+        return 0
+    raw = usage.get(key)
+    if raw is None or isinstance(raw, bool):
+        return 0
+    try:
+        val = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if not math.isfinite(val) or val < 0:
+        return 0
+    try:
+        return int(val)
+    except (ValueError, OverflowError):
+        return 0
 
 
 def _usage_cache(usage: dict | None) -> tuple[int | None, int | None, int | None]:
@@ -1955,8 +1976,8 @@ async def _platform_chat(*, adapter, bare_model: str, body: dict, key: dict,
         latency = int((time.time() - started) * 1000)
         payload = outcome.payload or {}
         usage = outcome.usage or payload.get('usage') or {}
-        pt = int(usage.get('prompt_tokens') or 0)
-        ct = int(usage.get('completion_tokens') or 0)
+        pt = _usage_int(usage, 'prompt_tokens')
+        ct = _usage_int(usage, 'completion_tokens')
         _record(key, ip, requested_model, actual, outcome.status, pt, ct,
                 latency, ua, outcome.error, False, usage=usage or None,
                 effort=effort, account=outcome.account_hint, realm=outcome.realm,
@@ -1991,7 +2012,7 @@ async def _platform_chat(*, adapter, bare_model: str, body: dict, key: dict,
             try:
                 async for chunk in outcome.raw_stream:
                     if request is not None and await request.is_disconnected():
-                        outcome.error = 'client disconnected'
+                        outcome.error = CLIENT_DISCONNECTED
                         break
                     piece = chunk.decode('utf-8', errors='ignore')
                     if first_frame_ms is None:
@@ -2011,24 +2032,35 @@ async def _platform_chat(*, adapter, bare_model: str, body: dict, key: dict,
                     # 是否续命已由上面的 `has_data_frame` 判定。
                     pending, _ = wbforward.scan_sse(pending, scratch_usage)
                     yield chunk
+            except (asyncio.CancelledError, GeneratorExit):
+                # 客户端断开：Starlette 取消响应任务（CancelledError），或流被
+                # 提前 aclose（GeneratorExit）。都不是上游故障，而是客户端先走了。
+                if outcome.error is None:
+                    outcome.error = CLIENT_DISCONNECTED
+                raise
             finally:
-                # 客户端提前断开（或正常走完）都要释放上游连接。适配器已经保证
-                # 重复 aclose 是幂等的。
-                try:
-                    await outcome.aclose()
-                except Exception:  # noqa: BLE001
-                    pass
-                used = int((time.time() - started) * 1000)
-                usage = outcome.usage or {}
-                pt = int(usage.get('prompt_tokens') or 0)
-                ct = int(usage.get('completion_tokens') or 0)
-                _record(key, ip, requested_model, actual, outcome.status, pt, ct,
-                        used, ua, outcome.error, True, usage=usage or None,
-                        first_token=outcome.first_token_ms,
-                        first_frame=first_frame_ms, effort=effort,
-                        account=outcome.account_hint, realm=outcome.realm,
-                        count_requests=True,
-                        combo_route=outcome.combo_route)
+                with _shielded_cleanup():
+                    # 客户端提前断开（或正常走完）都要释放上游连接。适配器已经保证
+                    # 重复 aclose 是幂等的。
+                    try:
+                        await outcome.aclose()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    used = int((time.time() - started) * 1000)
+                    if outcome.error == CLIENT_DISCONNECTED:
+                        logger.warning(
+                            '客户端断开连接，已中止转发并关闭上游连接（model=%s，耗时 %dms）',
+                            actual, used)
+                    usage = outcome.usage or {}
+                    pt = _usage_int(usage, 'prompt_tokens')
+                    ct = _usage_int(usage, 'completion_tokens')
+                    _record(key, ip, requested_model, actual, outcome.status, pt, ct,
+                            used, ua, outcome.error, True, usage=usage or None,
+                            first_token=outcome.first_token_ms,
+                            first_frame=first_frame_ms, effort=effort,
+                            account=outcome.account_hint, realm=outcome.realm,
+                            count_requests=True,
+                            combo_route=outcome.combo_route)
 
         return StreamingResponse(
             raw_generator(), status_code=outcome.status,
@@ -2048,9 +2080,15 @@ async def _platform_chat(*, adapter, bare_model: str, body: dict, key: dict,
         已解析的 chunk，保活注释帧早被适配器丢掉，所以「第一个 chunk」就是首帧。
         """
         used = int((time.time() - started) * 1000)
+        if error_text == CLIENT_DISCONNECTED:
+            # 写进服务端日志，让 `docker logs` 也能直接区分是谁断的；
+            # 不是服务端崩溃，别让它看起来像上游故障。
+            logger.warning(
+                '客户端断开连接，已中止转发并关闭上游连接（model=%s，耗时 %dms）',
+                actual, used)
         usage = outcome.usage or {}
-        pt = int(usage.get('prompt_tokens') or 0)
-        ct = int(usage.get('completion_tokens') or 0)
+        pt = _usage_int(usage, 'prompt_tokens')
+        ct = _usage_int(usage, 'completion_tokens')
         _record(key, ip, requested_model, actual, status, pt, ct, used, ua,
                 error_text, True, usage=usage or None,
                 first_token=first_token_ms, first_frame=first_frame_ms,
@@ -2169,8 +2207,8 @@ async def _chat(request: Request, upstream_path: str):
     if not outcome.streaming:
         latency = int((time.time() - started) * 1000)
         usage = outcome.usage
-        pt = int(usage.get('prompt_tokens') or 0)
-        ct = int(usage.get('completion_tokens') or 0)
+        pt = _usage_int(usage, 'prompt_tokens')
+        ct = _usage_int(usage, 'completion_tokens')
         _record(
             key, ip, requested_model or '', mapped or '', outcome.status, pt, ct,
             latency, ua, outcome.error_text, False, usage=usage, effort=effort,
@@ -2204,7 +2242,7 @@ async def _chat(request: Request, upstream_path: str):
         try:
             async for chunk in outcome.stream:
                 if await request.is_disconnected():
-                    outcome.error_text = 'client disconnected'
+                    outcome.error_text = CLIENT_DISCONNECTED
                     break
                 piece = chunk.decode('utf-8', errors='ignore')
                 if first_frame_ms is None:
@@ -2223,25 +2261,36 @@ async def _chat(request: Request, upstream_path: str):
                 # 只借 scan_sse 消费完整行、限制残留缓冲增长；续命判定在上面。
                 pending, _ = wbforward.scan_sse(pending, scratch_usage)
                 yield chunk
+        except (asyncio.CancelledError, GeneratorExit):
+            # 客户端断开：Starlette 取消响应任务（CancelledError），或流被提前
+            # aclose（GeneratorExit）。都不是上游故障，而是客户端先走了。
+            if outcome.error_text is None:
+                outcome.error_text = CLIENT_DISCONNECTED
+            raise
         finally:
-            # 客户端提前断开时不会走到内层的收尾，这里补一次 aclose，
-            # 否则上游连接要等 GC 才释放（大响应会一直占着连接池）。
-            aclose = getattr(outcome.stream, 'aclose', None)
-            if aclose is not None:
-                try:
-                    await aclose()
-                except Exception:  # noqa: BLE001
-                    pass
-            latency = int((time.time() - started) * 1000)
-            usage = outcome.usage
-            pt = int(usage.get('prompt_tokens') or 0)
-            ct = int(usage.get('completion_tokens') or 0)
-            _record(
-                key, ip, requested_model or '', mapped or '', outcome.status, pt, ct,
-                latency, ua, outcome.error_text, True, usage=usage,
-                first_token=outcome.first_token_ms, first_frame=first_frame_ms,
-                effort=effort, count_requests=True,
-            )
+            with _shielded_cleanup():
+                # 客户端提前断开时不会走到内层的收尾，这里补一次 aclose，
+                # 否则上游连接要等 GC 才释放（大响应会一直占着连接池）。
+                aclose = getattr(outcome.stream, 'aclose', None)
+                if aclose is not None:
+                    try:
+                        await aclose()
+                    except Exception:  # noqa: BLE001
+                        pass
+                latency = int((time.time() - started) * 1000)
+                if outcome.error_text == CLIENT_DISCONNECTED:
+                    logger.warning(
+                        '客户端断开连接，已中止转发并关闭上游连接（model=%s，耗时 %dms）',
+                        requested_model or mapped or '', latency)
+                usage = outcome.usage
+                pt = _usage_int(usage, 'prompt_tokens')
+                ct = _usage_int(usage, 'completion_tokens')
+                _record(
+                    key, ip, requested_model or '', mapped or '', outcome.status, pt, ct,
+                    latency, ua, outcome.error_text, True, usage=usage,
+                    first_token=outcome.first_token_ms, first_frame=first_frame_ms,
+                    effort=effort, count_requests=True,
+                )
 
     return StreamingResponse(generator(), status_code=outcome.status,
                              media_type=outcome.content_type)

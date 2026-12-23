@@ -82,6 +82,10 @@ def account_auth_dict(raw: dict, directory: Path | None = None) -> dict:
     """
     acct = raw.get('account') or {}
     auth = raw.get('auth') or {}
+    try:
+        expires_at = int(auth.get('expiresAt') or 0)
+    except (TypeError, ValueError):
+        expires_at = 0
     return {
         '_risk_auth_dir': str(directory or config.AUTH_DIR),
         'access_token': auth.get('accessToken', ''),
@@ -93,6 +97,9 @@ def account_auth_dict(raw: dict, directory: Path | None = None) -> dict:
         'device_token': str(raw.get('device_token') or ''),
         'proxy': str(raw.get('proxy') or ''),
         'proxy_session': str(raw.get('proxy_session') or ''),
+        # 本地过期时刻：积分查询据此区分「令牌过期后的预期 401」与「被上游作废」
+        # （issue #546）。与列表的 is_expired 同口径。
+        'expires_at': expires_at,
     }
 
 
@@ -349,6 +356,15 @@ def _session_dead_cached() -> set[str]:
             _SESSION_DEAD_CACHE['set'] = set()
         _SESSION_DEAD_CACHE['at'] = now
     return _SESSION_DEAD_CACHE['set']  # type: ignore[return-value]
+
+
+def invalidate_session_dead_cache() -> None:
+    """让「登录态失效」短缓存立刻失效。
+
+    置位 / 清除标记后调用：否则列表页在 30 秒内仍会拿旧集合，用户刚重登或
+    刷新 Token 成功却还看到「需重登」（issue #546）。
+    """
+    _SESSION_DEAD_CACHE.update({'at': 0.0, 'set': set()})
 
 
 def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:

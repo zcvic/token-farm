@@ -235,8 +235,31 @@ class UsageCreditParsing(unittest.TestCase):
             self.assertIsNone(gateway._usage_credit(u), repr(u))
 
     def test_invalid_values_are_none(self) -> None:
-        for u in ({'credit': 'abc'}, {'credit': True}, {'credit': -1}, {'credit': {}}):
+        for u in ({'credit': 'abc'}, {'credit': True}, {'credit': -1}, {'credit': {}},
+                  {'credit': float('nan')}, {'credit': float('inf')},
+                  {'credit': float('-inf')}):
             self.assertIsNone(gateway._usage_credit(u), repr(u))
+
+    def test_usage_int_rejects_negative_and_non_finite(self) -> None:
+        """usage/credit 拒绝负数与非有限值（COD-318）。"""
+        for bad in (-1, -100.0, float('nan'), float('inf'),
+                    float('-inf'), True, None, 'x', {}):
+            self.assertEqual(gateway._usage_int(
+                {'prompt_tokens': bad}, 'prompt_tokens'), 0, repr(bad))
+        self.assertEqual(gateway._usage_int(
+            {'prompt_tokens': 0}, 'prompt_tokens'), 0)
+        self.assertEqual(gateway._usage_int(
+            {'prompt_tokens': 5}, 'prompt_tokens'), 5)
+        self.assertEqual(gateway._usage_int(None, 'prompt_tokens'), 0)
+
+    def test_anthropic_and_responses_usage_helpers_reject_bad_values(self) -> None:
+        from server.routers import anthropic, responses
+        for bad in (-3, -1.5, float('nan'), float('inf'),
+                    float('-inf'), True, None, 'x'):
+            self.assertEqual(anthropic._as_int(bad), 0, repr(bad))
+            self.assertEqual(responses._usage_int(bad), 0, repr(bad))
+        self.assertEqual(anthropic._as_int(5), 5)
+        self.assertEqual(responses._usage_int(5), 5)
 
 
 class CreditSchema(unittest.TestCase):

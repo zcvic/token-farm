@@ -212,8 +212,43 @@ class SseTest(unittest.TestCase):
         self.assertNotIn(DONE, frames)
         bodies = [f for f in frames if b'"content"' in f]
         self.assertEqual(len(bodies), 1, '断开后不应继续转发 chunk')
-        self.assertEqual(calls[0][0], 502)
+        # 客户端断开属于客户端先走，不是上游故障：日志记 200 + 明确原因。
+        self.assertEqual(calls[0][0], 200)
         self.assertIn('disconnected', calls[0][2])
+        self.assertNotIn(b'"error"', b''.join(frames))
+
+    def test_cancelled_cleanup_runs_under_shield(self) -> None:
+        """取消期间收尾仍须关闭上游并记账（issue #481 的 shield 语义）。"""
+        calls: list[tuple] = []
+        closed: list[bool] = []
+
+        async def closer() -> None:
+            # 故意在取消后仍留一个 await checkpoint：没有 shield 时这里会再次
+            # 抛 CancelledError，closed / on_finish 都走不到。
+            await asyncio.sleep(0)
+            closed.append(True)
+
+        outcome = _outcome([_chunk(delta={'content': 'x'}),
+                            asyncio.CancelledError()], closer=closer)
+
+        async def run() -> list[bytes]:
+            frames: list[bytes] = []
+            generator = openai_sse(outcome, started=0.0,
+                                  on_finish=lambda *a: calls.append(a))
+            try:
+                while True:
+                    frames.append(await generator.__anext__())
+            except (StopAsyncIteration, asyncio.CancelledError):
+                pass
+            return frames
+
+        frames = asyncio.run(run())
+        self.assertEqual(closed, [True])
+        self.assertEqual(len(calls), 1)
+        status, _first, error, _first_frame = calls[0]
+        self.assertEqual(status, 200)
+        self.assertIn('disconnected', error)
+        self.assertNotIn(b'"error"', b''.join(frames))
 
     def test_on_finish_failure_is_swallowed(self) -> None:
         def broken(*_a) -> None:

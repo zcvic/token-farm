@@ -413,6 +413,11 @@ location /token-farm/ {
 
 > 上游更新会自动把端口绑定重新收敛为 `127.0.0.1`，避免上游仓库里的
 > `7863:7863` 覆盖本项目的安全基线。
+>
+> 内存/磁盘偏低、或当前磁盘 IO 等待偏高时，更新器会打印警告，但不会替你
+> 自动中止；若重建中途失败（被打断、磁盘写满、整机失去响应），上游标识会
+> 保持旧值，界面会继续提示「随包上游与本机不一致」——按日志里的原因处理完
+> 重试更新即可，重试时会重新构建容器。
 
 ### 方式二：命令行
 
@@ -488,23 +493,29 @@ docker compose up -d --build token-farm
 所以这一步既能救砖、也能把镜像升到最新。`./data` 与 `../workbuddy2api` 都是挂载卷，
 不会被覆盖。
 
-#### 容器内操作 docker（更新上游 / 重载配置）
+#### 容器内操作 docker（账号回填 / 更新上游 / 重载配置）
 
 **默认不挂 docker.sock**：挂上它等于把宿主 root 权限交给管理端容器（`docker run -v /:/host`
-即可拿到宿主文件系统），这不该是默认状态。需要「保存设置后自动重载上游容器 / 一键更新上游」
-这些界面功能时，再按下面两步显式开启：
+即可拿到宿主文件系统），这不该是默认状态。需要「请求日志的账号回填（读上游日志）/
+保存设置后自动重载上游容器 / 一键更新上游」这些界面功能时，再显式开启：
 
-1. 把 `docker-compose.yml` 里 `docker.sock` 挂载与 `group_add` 两段的注释解开；
-2. 把宿主 socket 的真实 GID 填进 `.env`（容器以 uid 10001 运行，宿主的
-   `/var/run/docker.sock` 通常归 `root:docker`，不在那个组里就是 `permission denied`）：
+1. 把 `docker-compose.yml` 里 `docker.sock` 挂载那一行的注释解开；
+2. 重建管理端容器：
 
 ```bash
-echo "DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)" >> .env
 docker compose up -d token-farm
 ```
 
-不配也不会静默失败：更新上游时会提示你去取真实 GID。不挂 socket 时，相关功能
-会如实降级为「请到宿主机执行 docker compose ...」。
+容器入口脚本在降权前会自动读取 `/var/run/docker.sock` 的属组并授予业务进程，
+**不必手工填 `DOCKER_GID`**。如果你想显式使用 `group_add`，把宿主 socket 的真实
+GID 写进 `.env` 并取消 compose 里对应的注释：
+
+```bash
+echo "DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)" >> .env
+```
+
+不挂 socket 时相关功能会如实降级：更新上游会提示到宿主机执行
+`docker compose ...`，账号回填的诊断会给出上述开启步骤，不会静默失败。
 
 ---
 

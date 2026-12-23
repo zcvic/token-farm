@@ -30,8 +30,10 @@ OpenAI 形状，翻译层（`to_anthropic_response` / `_translate_stream`）原�
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import math
 import time
 import uuid
 
@@ -87,13 +89,20 @@ def _as_int(value: object) -> int:
     上游是**外部进程**，`usage` 可能畸形（字符串、null、嵌套对象）。直接
     `int(...)` 会抛 ValueError，而它在**流式生成器内部**抛出会直接掐断流——
     客户端看到 terminated、连 `message_stop` 都收不到（gateway.py 里记录过
-    这类事故）。转不动就按 0 计，不影响主流程。
+    这类事故）。转不动就按 0 计，不影响主流程。负数与非有限值（NaN / Infinity）
+    同样按不可信丢弃（COD-318），避免污染成本与统计。
     """
     if isinstance(value, bool):
         return 0
     try:
-        return int(value)  # type: ignore[arg-type]
+        num = float(value)  # type: ignore[arg-type]
     except (TypeError, ValueError, OverflowError):
+        return 0
+    if not math.isfinite(num) or num < 0:
+        return 0
+    try:
+        return int(num)
+    except (ValueError, OverflowError):
         return 0
 
 
@@ -1326,7 +1335,7 @@ async def _translate_stream(*, chunks, model: str, thinking: bool,
     try:
         async for chunk in chunks:
             if request is not None and await request.is_disconnected():
-                error_text = 'client disconnected'
+                error_text = gateway.CLIENT_DISCONNECTED
                 abort = True
                 break
             piece = chunk.decode('utf-8', errors='ignore')
@@ -1433,6 +1442,12 @@ async def _translate_stream(*, chunks, model: str, thinking: bool,
         # 不会再被吞掉。
         for event in translator.finish(None, force=True):
             yield event
+    except (asyncio.CancelledError, GeneratorExit):
+        # 客户端断开：Starlette 取消响应任务（CancelledError），或流被提前
+        # aclose（GeneratorExit）。都不是上游故障，而是客户端先走了。
+        if error_text is None:
+            error_text = gateway.CLIENT_DISCONNECTED
+        raise
     finally:
         state['usage'] = usage
         state['error'] = error_text
@@ -1509,19 +1524,28 @@ async def _platform_messages(*, body: dict, stream: bool, key: dict, ip: str,
         try:
             async for event in events:
                 yield event
+        except (asyncio.CancelledError, GeneratorExit):
+            if state.get('error') is None:
+                state['error'] = gateway.CLIENT_DISCONNECTED
+            raise
         finally:
-            # 断开时也要先把内层收尾，state（usage / error / 首字）才是终值。
-            await events.aclose()
-            await call.aclose()
-            latency = int((time.time() - started) * 1000)
-            usage = state.get('usage') or {}
-            gateway._record(
-                key, ip, model, call.model, call.status,
-                _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
-                latency, ua, state.get('error'), True,
-                usage=usage, first_token=state.get('first_token'),
-                first_frame=state.get('first_frame'), effort=effort,
-                account=call.account, realm=call.realm, count_requests=True)
+            with gateway._shielded_cleanup():
+                # 断开时也要先把内层收尾，state（usage / error / 首字）才是终值。
+                await events.aclose()
+                await call.aclose()
+                latency = int((time.time() - started) * 1000)
+                if state.get('error') == gateway.CLIENT_DISCONNECTED:
+                    logger.warning(
+                        '客户端断开连接，已中止转发并关闭上游连接（model=%s，耗时 %dms）',
+                        model, latency)
+                usage = state.get('usage') or {}
+                gateway._record(
+                    key, ip, model, call.model, call.status,
+                    _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
+                    latency, ua, state.get('error'), True,
+                    usage=usage, first_token=state.get('first_token'),
+                    first_frame=state.get('first_frame'), effort=effort,
+                    account=call.account, realm=call.realm, count_requests=True)
 
     return StreamingResponse(gen(), status_code=call.status,
                              media_type='text/event-stream')
@@ -1678,21 +1702,30 @@ async def messages(request: Request):
         try:
             async for event in events:
                 yield event
+        except (asyncio.CancelledError, GeneratorExit):
+            if state.get('error') is None:
+                state['error'] = gateway.CLIENT_DISCONNECTED
+            raise
         finally:
-            # 断开时也要先把内层收尾，state 才是终值（见 `_translate_stream`）。
-            await events.aclose()
-            await resp.aclose()
-            await client.aclose()
-            latency = int((time.time() - started) * 1000)
-            usage = state.get('usage') or {}
-            gateway._record(
-                key, ip, model, mapped or '', status_code,
-                _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
-                latency, ua, state.get('error'), True,
-                usage=usage, first_token=state.get('first_token'),
-                first_frame=state.get('first_frame'), effort=effort,
-                count_requests=True,
-            )
+            with gateway._shielded_cleanup():
+                # 断开时也要先把内层收尾，state 才是终值（见 `_translate_stream`）。
+                await events.aclose()
+                await resp.aclose()
+                await client.aclose()
+                latency = int((time.time() - started) * 1000)
+                if state.get('error') == gateway.CLIENT_DISCONNECTED:
+                    logger.warning(
+                        '客户端断开连接，已中止转发并关闭上游连接（model=%s，耗时 %dms）',
+                        model, latency)
+                usage = state.get('usage') or {}
+                gateway._record(
+                    key, ip, model, mapped or '', status_code,
+                    _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
+                    latency, ua, state.get('error'), True,
+                    usage=usage, first_token=state.get('first_token'),
+                    first_frame=state.get('first_frame'), effort=effort,
+                    count_requests=True,
+                )
 
     return StreamingResponse(gen(), status_code=200, media_type='text/event-stream')
 

@@ -912,6 +912,19 @@ class EntrypointPermissionsTest(unittest.TestCase):
         self.assertIn('PUID=10001', self.body, 'PUID=0 时没有回落到 10001')
         self.assertIn('setpriv', self.body, '没有降权执行')
 
+    def test_docker_socket_group_survives_privilege_drop(self) -> None:
+        """挂载 docker.sock 时，降权后的业务进程必须保留 socket 组权限。
+
+        回归：setpriv --init-groups 按 /etc/group 重新初始化附加组，compose
+        group_add 带来的附加组会被丢掉，容器内 docker CLI 访问
+        /var/run/docker.sock 报 permission denied，账号回填 / 重载上游 /
+        一键更新全失败。入口脚本应把 socket 的真实 GID 加入 /etc/group、把 app
+        加进该组，再以 --init-groups 降权。
+        """
+        self.assertIn('stat -c %g /var/run/docker.sock', self.body)
+        self.assertIn('usermod -aG "$DGNAME" app', self.body)
+        self.assertRegex(self.body, r'(?m)^\s*exec setpriv .*--init-groups "\$@"\s*$')
+
     def test_fix_ownership_switch_only_skips_chown(self) -> None:
         """WB_FIX_OWNERSHIP=0 只跳过属主修正，不能把整个脚本 early-exit。
 
