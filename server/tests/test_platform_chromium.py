@@ -196,6 +196,14 @@ class ChromiumDecryptTest(unittest.TestCase):
                 chromium.decrypt_value(b'v10' + b'\x00' * 28, '.doubao.com',
                                        b'k' * 32), '')
 
+    def test_non_utf8_payload_is_skipped(self) -> None:
+        """解密成功但不是合法 UTF-8 的值（实测 locale 字段是二进制）返回空串。"""
+        with mock.patch.object(_os_crypt, 'aes_gcm_decrypt',
+                               return_value=b'bad\xff\xfe'):
+            self.assertEqual(
+                chromium.decrypt_value(b'v10' + b'\x00' * 28, '.doubao.com',
+                                       b'k' * 32), '')
+
     def test_value_of_prefers_plain_column(self) -> None:
         self.assertEqual(
             chromium.value_of('.doubao.com', 'sid', b'v10' + b'\x00' * 28,

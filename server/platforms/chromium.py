@@ -266,7 +266,14 @@ def decrypt_value(blob: bytes, host: str, key: bytes | None) -> str:
     if len(plain) > 32 and plain[:32] == hashlib.sha256(
             host.encode('utf-8')).digest():
         plain = plain[32:]
-    return plain.decode('utf-8', 'replace')
+    # Cookie 值要原样放进 `Cookie:` 请求头：解出来不是合法 UTF-8 就跳过这条
+    # （实测 `aha/users/.../profile_explorer` 里有一条 locale 是二进制，用
+    # `errors='replace'` 会混进 U+FFFD，后续 httpx 构造请求头直接抛
+    # UnicodeEncodeError，整条账号都不可用）。
+    try:
+        return plain.decode('utf-8')
+    except UnicodeDecodeError:
+        return ''
 
 
 def value_of(host: str, name: str, encrypted: bytes, plain: str,

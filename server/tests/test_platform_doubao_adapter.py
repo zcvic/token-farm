@@ -1937,10 +1937,14 @@ class DoubaoAdapterTest(unittest.TestCase):
         """manifest 清单：Cookie 库 + `Local State`（不上传）+ dpapi 段。"""
         spec = self.adapter.local_import_spec()
         names = {item['name'] for item in spec['files']}
-        # `Cookies` 有多处候选（Default / Profile * × 新旧布局），`Local State`
-        # 只用来解 DPAPI 主密钥，`send: False` 不上传。
+        # `Cookies` 有多处候选（Default / Profile * / aha 内嵌 profile ×
+        # 新旧布局），`Local State` 只用来解 DPAPI 主密钥，`send: False` 不上传。
         self.assertIn('Cookies', names)
         self.assertIn('Local State', names)
+        paths = [item['path'] for item in spec['files']
+                 if item['name'] == 'Cookies']
+        self.assertTrue(any('aha/users/*/profile_*' in p for p in paths),
+                        paths)
         state = next(i for i in spec['files'] if i['name'] == 'Local State')
         self.assertFalse(state['send'])
         # 客户端从 Local State 里解出 32 字节主密钥，以 master-key 发上来。
@@ -1948,6 +1952,82 @@ class DoubaoAdapterTest(unittest.TestCase):
         self.assertEqual(spec['dpapi'][0]['file'], 'Local State')
         self.assertEqual(spec['dpapi'][0]['key_path'], 'os_crypt.encrypted_key')
         self.assertEqual(spec['dpapi'][0]['out'], 'master-key')
+
+    def test_desktop_profile_dirs_include_aha_profiles(self) -> None:
+        """新版客户端把内嵌 WebView profile 放在 `aha/users/<hash>/profile_*`。"""
+        from server.platforms.doubao import desktop
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            for rel in ('Default/Network/Cookies',
+                        'Profile 2/Network/Cookies',
+                        'aha/users/588b77/profile_explorer/Network/Cookies',
+                        'aha/users/588b77/profile_ai_explorer/Network/Cookies'):
+                path = base / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b'db')
+            names = {p.relative_to(base).as_posix()
+                     for p in desktop.profile_dirs(base)}
+        self.assertEqual(names, {
+            'Default', 'Profile 2',
+            'aha/users/588b77/profile_explorer',
+            'aha/users/588b77/profile_ai_explorer',
+        })
+
+    def test_desktop_import_collects_all_profiles(self) -> None:
+        """不能读到第一份带 sessionid 的库就停：旧 `Default` 可能是过期会话。"""
+        from server.platforms import chromium
+        from server.platforms.doubao import desktop
+
+        by_profile = {
+            Path('old'): [('.doubao.com', 'sessionid', b'', 'sid-old')],
+            Path('active'): [('.doubao.com', 'sessionid', b'', 'sid-new')],
+            # 与 old 相同的登录态要按指纹去重。
+            Path('dup'): [('.doubao.com', 'sessionid', b'', 'sid-old')],
+        }
+
+        def rows_for(db: Path, *_args, **_kwargs):
+            return by_profile.get(db.parent, [])
+
+        with mock.patch.object(desktop, 'profile_dirs',
+                               return_value=list(by_profile)), \
+                mock.patch.object(chromium, 'cookie_db',
+                                  side_effect=lambda p: p / 'Cookies'), \
+                mock.patch.object(chromium, 'read_error', return_value=''), \
+                mock.patch.object(chromium, 'master_key', return_value=None), \
+                mock.patch.object(chromium, 'cookie_rows',
+                                  side_effect=rows_for):
+            entries, error = desktop.read_accounts()
+        self.assertEqual(error, '')
+        self.assertEqual(len(entries), 2)
+        sessions = {store.parse_cookie(e['cookie'])['sessionid']
+                    for e in entries}
+        self.assertEqual(sessions, {'sid-old', 'sid-new'})
+
+    def test_read_bundle_returns_all_candidates(self) -> None:
+        """上传多份 Cookie 库时收齐候选（去重），不再取到第一份就停。"""
+        import base64
+        from server.platforms.doubao import desktop
+
+        rows = [
+            [('.doubao.com', 'sessionid', b'', 'sid-old')],
+            [('.doubao.com', 'sessionid', b'', 'sid-new')],
+            [('.doubao.com', 'sessionid', b'', 'sid-old')],
+        ]
+        files = [
+            {'name': 'Cookies', 'data': base64.b64encode(b'db-1').decode()},
+            {'name': 'Cookies', 'data': base64.b64encode(b'db-2').decode()},
+            {'name': 'Cookies', 'data': base64.b64encode(b'db-3').decode()},
+            {'name': 'master-key',
+             'data': base64.b64encode(b'k' * 32).decode()},
+        ]
+        with mock.patch.object(desktop, '_rows_from_bytes',
+                               side_effect=rows):
+            entries = desktop.read_bundle(files)
+        self.assertEqual(len(entries), 2)
+        sessions = {store.parse_cookie(e['cookie'])['sessionid']
+                    for e in entries}
+        self.assertEqual(sessions, {'sid-old', 'sid-new'})
 
     def test_read_bundle_decrypts_with_uploaded_master_key(self) -> None:
         """登录器上传 Cookie 库 + DPAPI 解出的主密钥，服务端解出登录态。"""
@@ -1991,17 +2071,53 @@ class DoubaoAdapterTest(unittest.TestCase):
         self.assertIn('解密密钥', str(ctx.exception))
 
     def test_import_local_bundle_routes_through_read_bundle(self) -> None:
-        """适配器 `import_local_bundle` 把 `read_bundle` 结果交给 import_account。"""
+        """适配器 `import_local_bundle` 把 `read_bundle` 结果校验后交给 import_account。"""
         from server.platforms.doubao import desktop
 
         entry = {'cookie': _COOKIE, 'source': 'desktop',
                  'localAppId': C.DEFAULT_LOCAL_APP_ID}
-        with mock.patch.object(desktop, 'read_bundle', return_value=[entry]):
+
+        async def fake_info(account, **kwargs):
+            return {'state': 'ok', 'app_id': C.DEFAULT_LOCAL_APP_ID,
+                    'name': '测试用户', 'email': '', 'uid': 'user-1'}
+
+        with mock.patch.object(desktop, 'read_bundle', return_value=[entry]), \
+                mock.patch.object(client, 'account_info', new=fake_info):
             out = self.adapter.import_local_bundle([{'name': 'Cookies'}])
         self.assertEqual(out['platform'], 'doubao')
         self.assertEqual(len(out['imported']), 1)
         self.assertEqual(out['imported'][0]['source'], 'desktop')
+        self.assertEqual(out['imported'][0]['nickname'], '测试用户')
         self.assertEqual(out['failed'], [])
+
+    def test_import_local_bundle_drops_stale_and_dedups_user(self) -> None:
+        """过期 profile 不进号池；同一 Passport 用户只留字段更全的一份。"""
+        from server.platforms.doubao import desktop
+
+        stale = {'cookie': 'sessionid=stale; sid_tt=stale',
+                 'source': 'desktop', 'localAppId': C.DEFAULT_LOCAL_APP_ID}
+        thin = {'cookie': 'sessionid=new; sid_tt=new',
+                'source': 'desktop', 'localAppId': C.DEFAULT_LOCAL_APP_ID}
+        rich = {'cookie': 'sessionid=new; sid_tt=new; ttwid=tt-1',
+                'source': 'desktop', 'localAppId': C.DEFAULT_LOCAL_APP_ID}
+
+        async def fake_info(account, **kwargs):
+            cookie = str(account.get('cookie') or '')
+            if cookie.startswith('sessionid=stale'):
+                return {'state': 'invalid', 'message': '会话过期'}
+            return {'state': 'ok', 'app_id': C.DEFAULT_LOCAL_APP_ID,
+                    'name': '同一用户', 'email': '', 'uid': 'user-9'}
+
+        with mock.patch.object(desktop, 'read_bundle',
+                               return_value=[stale, thin, rich]), \
+                mock.patch.object(client, 'account_info', new=fake_info):
+            out = self.adapter.import_local_bundle([{'name': 'Cookies'}])
+        self.assertEqual(len(out['imported']), 1)
+        self.assertEqual(len(out['failed']), 1)
+        self.assertEqual(out['failed'][0]['code'], 'login_expired')
+        saved = store.list_accounts()
+        self.assertEqual(len(saved), 1)
+        self.assertIn('ttwid=tt-1', saved[0]['cookie'])
 
     # ── 选号 / 冷却 ───────────────────────────────────────
     def test_candidates_skip_disabled_checkin_only_and_cooling(self) -> None:

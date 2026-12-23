@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
 from typing import Any, AsyncIterator, Callable
 
@@ -66,6 +67,73 @@ def _pick(raw: dict, *keys: str) -> str:
         if value not in (None, ''):
             return str(value).strip()
     return ''
+
+
+def _run_sync(coro):
+    """在同步函数里跑一个协程（本机导入由路由放进工作线程调用）。"""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    box: dict[str, Any] = {}
+
+    def runner() -> None:
+        try:
+            box['value'] = asyncio.run(coro)
+        except BaseException as exc:  # noqa: BLE001 —— 原样带回调用方
+            box['error'] = exc
+
+    thread = threading.Thread(target=runner, name='doubao-import', daemon=True)
+    thread.start()
+    thread.join()
+    if 'error' in box:
+        raise box['error']
+    return box.get('value')
+
+
+def _verify_local_entry(entry: dict) -> tuple[dict | None, str]:
+    """联网确认一份本机 Cookie 候选，并回填资料 / 真实会话归属。
+
+    新版客户端会在多个 profile 里留下不同时期的登录态（`Default` 的旧会话
+    可能早已失效，有效的是 `aha/users/.../profile_explorer`）。离线只能按
+    「有没有 sessionid」筛选，挑不出哪份还能用；这里用 Passport 资料接口
+    确认，失效候选直接丢弃，有效候选顺手带上 `app_id` / 昵称 / 邮箱。
+
+    上游暂时不可达（`unknown`）时保留候选，避免断网时把本机凭据误杀。
+    """
+    cookie = str(entry.get('cookie') or '')
+    if not cookie:
+        return None, '缺少 Cookie'
+    account = {'cookie': cookie,
+               'localAppId': entry.get('localAppId') or C.DEFAULT_LOCAL_APP_ID}
+    try:
+        info = _run_sync(client.account_info(account, timeout=C.QUOTA_TIMEOUT))
+    except Exception:  # noqa: BLE001 —— 校验失败退回探活 / 保留
+        info = {'state': 'unknown', 'message': ''}
+    state = str(info.get('state') or '')
+    if state == 'ok':
+        out = dict(entry)
+        detected = str(info.get('app_id') or '').strip()
+        if detected:
+            out['localAppId'] = detected
+        nickname = str(info.get('name') or '').strip()
+        if nickname:
+            out['nickname'] = nickname
+        email = str(info.get('email') or '').strip()
+        if email:
+            out['email'] = email
+        out['_passport_uid'] = str(info.get('uid') or '').strip()
+        return out, ''
+    if state == 'invalid':
+        return None, str(info.get('message') or 'Cookie 已失效')
+    try:
+        probe = _run_sync(client.probe(account, timeout=C.QUOTA_TIMEOUT))
+    except Exception:  # noqa: BLE001
+        probe = {'state': 'unknown', 'message': ''}
+    probe_state = str(probe.get('state') or '')
+    if probe_state == 'invalid':
+        return None, str(probe.get('message') or 'Cookie 已失效')
+    return dict(entry), ''
 
 
 def _num(value: object) -> float | None:
@@ -306,14 +374,35 @@ class DoubaoAdapter(PlatformAdapter):
         与 `import_from_desktop` 的区别只在**文件从哪来**：那条路径读的是
         token-farm 所在机器，这里读的是用户电脑（经登录器上传）。登录器只做
         机器绑定的 DPAPI 解包，AES-GCM 与 Cookie 语义都在 `desktop.read_bundle`。
+
+        上传的 `Cookies` 可能来自多个 profile（`Default` / `Profile *` /
+        `aha/users/.../profile_*`），其中混有早已失效的旧会话。这里逐个联网
+        确认，只导入有效候选；同一 Passport 用户出现在多个 profile 时保留
+        Cookie 字段更全的一份。
         """
         from . import desktop  # noqa: PLC0415 —— 只在此处加载 Windows 相关依赖
 
         imported: list[dict] = []
         failed: list[dict] = []
+        verified: dict[str, dict] = {}
+        order: list[str] = []
         for entry in desktop.read_bundle(files):
+            checked, error = _verify_local_entry(entry)
+            if checked is None:
+                failed.append({'error': error, 'code': 'login_expired'})
+                continue
+            passport_uid = str(checked.pop('_passport_uid', '') or '')
+            key = passport_uid or str(checked.get('cookie') or '')
+            previous = verified.get(key)
+            if previous is None:
+                verified[key] = checked
+                order.append(key)
+            elif len(str(checked.get('cookie') or '')) \
+                    > len(str(previous.get('cookie') or '')):
+                verified[key] = checked
+        for key in order:
             try:
-                imported.append(self.import_account(entry))
+                imported.append(self.import_account(verified[key]))
             except PlatformError as exc:
                 failed.append({'error': exc.message, 'code': exc.code})
             except ValueError as exc:
@@ -343,11 +432,21 @@ class DoubaoAdapter(PlatformAdapter):
                  'env': 'DOUBAO_USER_DATA_DIR', 'subdir': 'Default/Network'},
                 {'name': 'Cookies', 'path': f'{base}/Profile */{cookie_rel}',
                  'env': 'DOUBAO_USER_DATA_DIR', 'subdir': 'Profile */Network'},
+                # 2.42.x 内嵌浏览器（AI Explorer / 侧边栏）的 profile：
+                # `aha/users/<hash>/profile_*`，当前真实登录态常只在这里。
+                {'name': 'Cookies',
+                 'path': f'{base}/aha/users/*/profile_*/{cookie_rel}',
+                 'env': 'DOUBAO_USER_DATA_DIR',
+                 'subdir': 'aha/users/*/profile_*/Network'},
                 # Chrome 96 之前的旧布局，仍在少数客户端里出现。
                 {'name': 'Cookies', 'path': f'{base}/Default/{legacy_rel}',
                  'env': 'DOUBAO_USER_DATA_DIR', 'subdir': 'Default'},
                 {'name': 'Cookies', 'path': f'{base}/Profile */{legacy_rel}',
                  'env': 'DOUBAO_USER_DATA_DIR', 'subdir': 'Profile *'},
+                {'name': 'Cookies',
+                 'path': f'{base}/aha/users/*/profile_*/{legacy_rel}',
+                 'env': 'DOUBAO_USER_DATA_DIR',
+                 'subdir': 'aha/users/*/profile_*'},
                 # 只用来解 DPAPI 主密钥，不上传。
                 {'name': desktop.LOCAL_STATE_NAME,
                  'path': f'{base}/{desktop.LOCAL_STATE_NAME}',

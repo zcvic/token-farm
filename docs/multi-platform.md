@@ -2052,18 +2052,22 @@ Qoder 的协议包含 COSY 签名、设备指纹、OAuth 设备授权、模型�
 - uid 由 `sessionid` 派生（缺失时退到 `sid_tt`，再退到整串 Cookie 的哈希），
   前缀 `db_`；同一份登录态重复导入覆盖同一条账号。
 - **从本机客户端导入**：账号页点「从本机导入」，`desktop.py` 只读扫描
-  `%LOCALAPPDATA%\DoubaoWork\User Data`。Cookie 全在 `.doubao.com` 下（29 条，
-  含 `sessionid` / `sid_tt` / `ttwid` / `s_v_web_id` / `odin_tt` /
-  `passport_csrf_token` 等），是 `v10` + AES-256-GCM，master key 由 DPAPI 保护；
-  解密与共享读走公共层 `platforms/chromium.py`（见 6.1 末尾）。**导入前要完全
-  退出豆包客户端**（含托盘图标）：客户端运行期间独占 `Cookies` 库，2026-12-21
-  实测 `CreateFileW` 返回 `ERROR_SHARING_VIOLATION`；这时接口的 `message` 会提示
-  「先完全退出客户端」，与「没有登录态」区分开，面板优先展示这条说明。
-  `.doubao.com` 与 `www.doubao.com` 的 Cookie
-  合并成一条账号，只认 `sessionid` / `sid_tt` / `session_tt` 为登录态——
-  `ttwid` / `s_v_web_id` 是设备指纹，打开过客户端但没登录也会有值，不能当成已登录。
-  桌面会话按 `localAppId=1044603` 落库，可自动签到。`DOUBAO_USER_DATA_DIR` 可
-  覆盖目录。
+  `%LOCALAPPDATA%\DoubaoWork\User Data`。2.42.x 起客户端把当前主账号放在
+  `Profile *`，内嵌 WebView（侧边栏 / AI Explorer）另存在
+  `aha\users\<hash>\profile_explorer`、`profile_ai_explorer` 下；`Default` 往往
+  只是旧版的过期会话，所以会收齐所有 profile 的候选登录态（按 Cookie 库修改
+  时间排序、按登录态字段去重），再由适配器联网校验后只导入仍有效的账号。
+  Cookie 全在 `.doubao.com` 下（含 `sessionid` / `sid_tt` / `ttwid` /
+  `s_v_web_id` / `odin_tt` / `passport_csrf_token` 等），是 `v10` +
+  AES-256-GCM，master key 由 DPAPI 保护；解密与共享读走公共层
+  `platforms/chromium.py`（见 6.1 末尾）。当前主 profile 的 `Cookies` 库在
+  客户端运行期间可能被独占锁住（`ERROR_SHARING_VIOLATION`），登录器读不到会
+  跳过它继续读其它可读 profile；全部读不到时接口的 `message` 会提示「先完全
+  退出客户端」，与「没有登录态」区分开。`.doubao.com` 与 `www.doubao.com` 的
+  Cookie 合并成一条账号，只认 `sessionid` / `sid_tt` / `session_tt` 为登录态——
+  `ttwid` / `s_v_web_id` 是设备指纹，打开过客户端但没登录也会有值，不能当成
+  已登录。桌面会话按 `localAppId=1044603` 落库，可自动签到。
+  `DOUBAO_USER_DATA_DIR` 可覆盖目录。
 - 面板的「手工导入」支持直接粘贴整段 Cookie（后端认 `{cookie: ...}`），也能粘
   JSON。
 - **网页登录**（面板「网页登录」/ 登录客户端）：打开 `https://www.doubao.com/chat/`，
