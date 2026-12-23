@@ -2324,6 +2324,7 @@
     "creditsHintMeoo": "余额来自秒悟积分接口（`availableBalance`，只读）；每日登录积分需要网页 Cookie，没有就明确提示不可用。",
     "creditsHintRunable": "Runable 没有公开的额度 / 用量接口（`/api/credits` 等均 404，SSE 里也不带积分）；剩余积分请查看 runable.com 网页右上角，这里不伪造数字。",
     "loginSameMachineCodearts": "授权回调固定发往 http://127.0.0.1:<端口>/oauth/callback；面板与浏览器不在同一台机器时，这个地址指向你自己的电脑，回调页会打不开——把地址栏里的完整链接粘贴到下方即可。",
+    "dualLoginHint": "需要在本机打开 token-farm 登录器，选中本平台后点击同名按钮「一次验证码登录两个平台」。两次授权会在同一隔离浏览器窗口中串行完成，第一个平台成功后保持窗口，第二个平台复用同一临时配置，结束时自动关闭并清理。",
     "loginCallbackHintCodearts": "等浏览器跳到 127.0.0.1 那个回调页（打不开也正常），从地址栏复制完整链接；后端会取出其中的 code 完成兑换。只复制到 `code=` 就够，不必等页面加载完。",
     "loginCallbackPlaceholderCodearts": "粘贴 http://127.0.0.1:<端口>/oauth/callback?code=... 完整链接",
     "noAccountsDescAutoclaw": "点「网页登录」用手机号收短信验证码（国内版），或在浏览器里完成 OAuth 授权（国际版）；也可以点「手工导入」粘贴 access token / refresh token。账号加入后，任何 OpenAI 兼容客户端都能用 autoclawcn/<模型名>（国内）或 autoclawcom/<模型名>（国际）调用。refresh token 每次刷新都会换新，请导入最新的一份。",

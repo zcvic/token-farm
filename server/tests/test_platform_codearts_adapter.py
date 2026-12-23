@@ -1959,6 +1959,42 @@ class LoginTest(_DbCase):
         self.assertEqual(status['status'], 'pending')
         self.assertEqual(status['realm'], 'cn')
 
+    def test_skip_existing_second_platform_keeps_old_credentials(self) -> None:
+        from server.platforms import registry
+        adapter = CodeArtsAdapter()
+        seeded = adapter.import_account({
+            'userName': 'alice', 'refreshToken': 'old-refresh',
+            'userId': 'u-1', 'securityToken': 'ST-old',
+            'accessKeyId': 'AK-old', 'secretAccessKey': 'SK-old'})
+        out = login.start(skip_existing=True)
+        self.addCleanup(login.cancel, out['login_id'])
+
+        async def fake_exchange(code, verifier, jwk, port):
+            return {
+                'user_id': 'u-1', 'user_name': 'alice',
+                'domain_id': 'dom-1',
+                'access_key_id': 'AK-new',
+                'secret_access_key': 'SK-new',
+                'security_token': 'ST-new',
+                'expires_at': time.time() + 3600,
+                'refresh_token': 'new-refresh',
+                'expiration': '2030-01-01T00:00:00Z',
+            }
+
+        secret = login._sessions[out['login_id']]['secret']
+        with mock.patch.object(client, 'exchange_code', new=fake_exchange), \
+                mock.patch.object(registry, 'get', return_value=adapter):
+            result = login._accept_code('the-code', secret=secret)
+        self.assertEqual(result['status'], 'success')
+        self.assertTrue(result['existing'])
+        self.assertIn('未覆盖已存在账号', result['message'])
+        self.assertEqual(result['account']['uid'], seeded['uid'])
+        raw = store.read_account(seeded['uid'])
+        self.assertEqual(raw['refreshToken'], 'old-refresh')
+        self.assertEqual(len(store.list_accounts()), 1)
+        final = login.poll(out['login_id'])
+        self.assertTrue(final['existing'])
+
     def test_submit_callback_without_code_explains_first_hop(self) -> None:
         out = login.start()
         self.addCleanup(login.cancel, out['login_id'])

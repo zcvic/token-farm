@@ -2396,6 +2396,16 @@ export interface PlatformInfo {
    */
   supports_login_code?: boolean;
   /**
+   * 「一次验证码登录两个平台」入口（果办 OfficeAce / 码道 CodeArts）：
+   * 必须经由本机登录器在同一隔离浏览器 profile 里串行完成两次 OAuth，
+   * 不能由浏览器默认窗口完成。`order` 是入口决定的先后顺序。
+   */
+  dual_login?: {
+    label: string;
+    order: string[];
+    endpoint: string;
+  } | null;
+  /**
    * 是否有「平台任务」面板（Loomy：签到 / 绑定邀请码 / 兑换兑换码）。
    * 这是任务页里的**平台专属动作**；任务页本身对所有平台都出现。
    */

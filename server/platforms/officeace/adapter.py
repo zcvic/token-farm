@@ -140,6 +140,46 @@ class OfficeAceAdapter(GatewayAdapter):
             return True
         return account.get('can_subscribe') is True
 
+    def find_existing_account(self, payload: dict) -> dict | None:
+        """按 payload 推导账号 uid，已有同身份记录时返回脱敏账号。
+
+        只给双平台串行登录判断「第二个平台是否已有同身份账号」用：已有就
+        不覆盖并告知用户。单平台重新登录仍然正常更新凭据。
+        """
+        if not isinstance(payload, dict):
+            return None
+        raw = payload.get('account') if isinstance(payload.get('account'),
+                                                   dict) else payload
+        account_id = _pick(raw, 'accountId', 'account_id', 'user_id', 'userId')
+        app_key = store.normalize_key(_pick(
+            raw, 'modelAppKey', 'model_app_key', 'appKey', 'key', 'apiKey'))
+        refresh = store.normalize_key(_pick(
+            raw, 'refreshToken', 'refresh_token', 'token'))
+        access = store.normalize_key(_pick(
+            raw, 'access', 'accessKey', 'access_key', 'access_key_id'))
+        if not (account_id or app_key or refresh or access):
+            return None
+        try:
+            uid = store.safe_id(account_id
+                                or self._resolve_uid(app_key, refresh, access))
+        except ValueError:
+            return None
+        existing = store.read_account(uid)
+        if existing:
+            return store.public_account(existing)
+        # 老记录可能没存 accountId、uid 又是按 appKey 派生的：按身份字段再扫一遍，
+        # 命中同样算「同身份已存在」，避免换个 uid 就多出一条重复账号。
+        for account in store.list_accounts():
+            if account_id and str(account.get('accountId') or '') == account_id:
+                return store.public_account(account)
+            if app_key and str(account.get('modelAppKey') or '') == app_key:
+                return store.public_account(account)
+            if refresh and str(account.get('refreshToken') or '') == refresh:
+                return store.public_account(account)
+            if access and str(account.get('access') or '') == access:
+                return store.public_account(account)
+        return None
+
     # ── 导入 ──────────────────────────────────────────────
     def import_account(self, payload: dict) -> dict:
         if not isinstance(payload, dict):
@@ -682,10 +722,11 @@ class OfficeAceAdapter(GatewayAdapter):
 
     # ── 网页登录（华为云账号 OAuth）────────────────────────
     def login_start(self, *, realm: str | None = None,
-                    mode: str | None = None) -> dict:
+                    mode: str | None = None,
+                    skip_existing: bool = False) -> dict:
         """发起登录。果办只有一种登录方式，`mode` 只为符合路由的统一签名。"""
         from . import login as loginmod  # noqa: PLC0415 —— login 反向依赖 adapter
-        return loginmod.start(realm, mode)
+        return loginmod.start(realm, mode, skip_existing=skip_existing)
 
     def login_poll(self, login_id: str) -> dict:
         from . import login as loginmod  # noqa: PLC0415

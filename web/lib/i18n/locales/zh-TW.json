@@ -2578,6 +2578,7 @@
     "creditsHintMeoo": "餘額來自秒悟積分介面（`availableBalance`，唯讀）；每日登入積分需要網頁 Cookie，沒有就明確提示不可用。",
     "creditsHintRunable": "Runable 沒有公開的額度 / 用量介面（`/api/credits` 等均 404，SSE 也不帶積分）；剩餘積分請看 runable.com 網頁右上角，這裡不偽造數字。",
     "loginSameMachineCodearts": "授權回呼固定發往 http://127.0.0.1:<連接埠>/oauth/callback；面板與瀏覽器不在同一台機器時，這個位址指向你自己的電腦，回呼頁會打不開——把網址列裡的完整連結貼到下方即可。",
+    "dualLoginHint": "需要在本機開啟 token-farm 登入器，選中本平台後點擊同名按鈕「一次驗證碼登入兩個平台」。兩次授權會在同一隔離瀏覽器視窗中依序完成，第一個平台成功後保留視窗，第二個平台重用同一臨時設定，結束時自動關閉並清理。",
     "loginCallbackHintCodearts": "等瀏覽器跳到 127.0.0.1 那個回呼頁（打不開也正常），從網址列複製完整連結；後端會取出其中的 code 完成兌換。只複製到 `code=` 就夠，不必等頁面載入完。",
     "loginCallbackPlaceholderCodearts": "貼上 http://127.0.0.1:<連接埠>/oauth/callback?code=... 完整連結",
     "noAccountsDescAutoclaw": "點「網頁登入」用手機號接收簡訊驗證碼（國內版），或在瀏覽器裡完成 OAuth 授權（國際版）；也可以點「手動匯入」貼上 access token / refresh token。帳號加入後，任何 OpenAI 相容用戶端都能用 autoclawcn/<模型名稱>（國內）或 autoclawcom/<模型名稱>（國際）呼叫。refresh token 每次重新整理都會換新，請匯入最新的一份。",

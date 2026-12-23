@@ -544,6 +544,24 @@ def _browser(adapter: Any) -> dict[str, Any] | None:
             'names': list(spec['names'])}
 
 
+def _dual_login(adapter: Any) -> dict[str, Any] | None:
+    """「一次验证码登录两个平台」入口清单（仅 OfficeAce / 码道）。
+
+    入口决定 OAuth 先后顺序：果办入口先果办后码道，码道入口先码道后果办。
+    客户端只依据这份清单显示按钮并调用双登录接口，不需要知道平台协议。
+    """
+    name = str(getattr(adapter, 'name', '') or '')
+    if name not in ('officeace', 'codearts'):
+        return None
+    order = ['officeace', 'codearts'] if name == 'officeace' \
+        else ['codearts', 'officeace']
+    return {
+        'label': '一次验证码登录两个平台',
+        'order': order,
+        'endpoint': '/api/login-client/dual-login',
+    }
+
+
 def manifest() -> dict[str, Any]:
     platforms: list[dict[str, Any]] = []
     for adapter in registry.all_adapters():
@@ -567,6 +585,7 @@ def manifest() -> dict[str, Any]:
             'import_fields': list(getattr(adapter, 'import_fields', ()) or ()),
             'local_import': _local_import(adapter),
             'browser': _browser(adapter),
+            'dual_login': _dual_login(adapter),
         })
     return {
         'manifest_version': MANIFEST_VERSION,

@@ -56,6 +56,7 @@ def _view(session: dict) -> dict:
         'qr': '',
         'url': str(session.get('url') or ''),
         'user_code': '',
+        'existing': bool(session.get('existing')),
         'expires_in': max(0, int(float(session.get('deadline') or 0) - _now())),
     }
 
@@ -87,10 +88,13 @@ def _prune(now: float) -> None:
             _sessions.pop(key, None)
 
 
-def start(realm: str | None = None, mode: str | None = None) -> dict:
+def start(realm: str | None = None, mode: str | None = None, *,
+          skip_existing: bool = False) -> dict:
     """发起一次华为云账号授权，返回 `{login_id, url, expires_in}`。
 
     `mode='enterprise'` 走企业版端点与两步鉴权；其余（含默认 'qr'）为个人版。
+    `skip_existing=True` 用于双平台登录的第二个平台：已有同身份账号记录时
+    不覆盖旧凭据，会话以 success + `existing=True` 结束并提示未覆盖。
     """
     login_context = client.normalize_login_context(mode)
     with _lock:
@@ -112,6 +116,8 @@ def start(realm: str | None = None, mode: str | None = None) -> dict:
             'clockOffsetMs': None,
             'loginContext': login_context,
             'deadline': _now() + LOGIN_TTL,
+            'skip_existing': bool(skip_existing),
+            'existing': False,
             'stop': threading.Event(),
         }
 
@@ -227,6 +233,20 @@ def _finish(login_id: str, credential: dict) -> None:
         _set(login_id, 'error', 'OfficeAce 平台未注册')
         return
     payload = {**credential, 'source': 'web'}
+    with _lock:
+        session = _sessions.get(login_id) or {}
+        skip_existing = bool(session.get('skip_existing'))
+    if skip_existing:
+        finder = getattr(adapter, 'find_existing_account', None)
+        existing = finder(payload) if callable(finder) else None
+        if existing is not None:
+            with _lock:
+                current = _sessions.get(login_id)
+                if current is not None:
+                    current['existing'] = True
+            _set(login_id, 'success',
+                 '已有同身份账号记录，未覆盖已存在账号', existing)
+            return
     try:
         account = adapter.import_account(payload)
     except PlatformError as exc:

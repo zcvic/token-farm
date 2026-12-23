@@ -307,6 +307,41 @@ class CodeArtsAdapter(PlatformAdapter):
         """导出含明文凭据的账号，仅供管理员导出接口调用。"""
         return store.list_accounts()
 
+    def find_existing_account(self, payload: dict) -> dict | None:
+        """按身份推导 uid，已有同身份记录时返回脱敏账号（双登录判断用）。"""
+        if not isinstance(payload, dict):
+            return None
+        try:
+            normalized = store.normalize_credentials(payload)
+        except ValueError:
+            return None
+        body = payload.get('account') if isinstance(payload.get('account'),
+                                                     dict) else payload
+        try:
+            uid = normalized['uid']
+            uid = store.safe_id(uid) if uid else store.derive_uid(
+                normalized['uid'], normalized['userName'])
+        except ValueError:
+            uid = ''
+        if uid:
+            existing = store.read_account(uid)
+            if existing:
+                return store.public_account(existing)
+        # 老记录可能是按 user_id / userName / refresh token 存的，uid 推导
+        # 规则不完全一致：按身份字段再扫一遍，避免同一个人多出一条账号。
+        user_id = str(body.get('userId') or body.get('user_id')
+                      or body.get('uid') or '').strip()
+        user_name = str(normalized.get('userName') or '').strip()
+        refresh = str(normalized.get('refreshToken') or '').strip()
+        for account in store.list_accounts():
+            if user_id and str(account.get('userId') or '') == user_id:
+                return store.public_account(account)
+            if user_name and str(account.get('userName') or '') == user_name:
+                return store.public_account(account)
+            if refresh and str(account.get('refreshToken') or '') == refresh:
+                return store.public_account(account)
+        return None
+
     def import_account(self, payload: dict) -> dict:
         """导入账号：STS 临时凭据 +（推荐）refresh token + DPoP 私钥。
 
@@ -472,13 +507,14 @@ class CodeArtsAdapter(PlatformAdapter):
         return store.delete_account(account_id)
 
     # ── 网页登录 ──────────────────────────────────────────
-    def login_start(self, *, realm: str | None = None) -> dict:
+    def login_start(self, *, realm: str | None = None,
+                    skip_existing: bool = False) -> dict:
         """发起一次网页登录：本机回环回调 + ticket 轮询双通道。
 
         `realm` 只为路由统一签名：CodeArts 只有 `cn-north-4` 一个区域。
         """
         from . import login as loginmod  # noqa: PLC0415 —— 避免循环导入
-        return loginmod.start(realm)
+        return loginmod.start(realm, skip_existing=skip_existing)
 
     def login_poll(self, login_id: str) -> dict:
         from . import login as loginmod  # noqa: PLC0415

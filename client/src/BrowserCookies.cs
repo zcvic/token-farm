@@ -46,8 +46,12 @@ namespace TokenFarmLogin
         private Process _process;
         private string _profileDir;
         private CdpClient _cdp;
+        private string _exe;
+        private readonly List<Process> _auxProcesses = new List<Process>();
 
         public string BrowserName = "";
+        /// <summary>Dispose 时是否保留临时 profile（双平台串行登录结束前共用同一份）。</summary>
+        public bool KeepProfile;
 
         /// <summary>找本机浏览器：优先 Chrome，其次 Edge（Windows 自带）。</summary>
         public static string Locate()
@@ -160,6 +164,153 @@ namespace TokenFarmLogin
                 CleanupDirectory(dir);
                 throw;
             }
+        }
+
+        /// <summary>
+        /// 开一个**隔离登录窗口**（独立临时 profile），不连 CDP、不读 Cookie。
+        ///
+        /// 双平台串行登录靠「同一个临时 profile」共享华为云 IAM 登录态：
+        ///   · 每次登录新建独立临时目录，绝不使用用户日常 profile；
+        ///   · `anchorTab` 为 true 时同时开一个 `about:blank` 锚点标签；
+        ///   · `keepProfile` 为 true 时 Dispose 只关浏览器不删目录，供第二个平台复用。
+        /// </summary>
+        public static BrowserSession LaunchIsolated(string url, bool anchorTab,
+                                                    bool keepProfile,
+                                                    Func<bool> cancelled)
+        {
+            string exe = Locate();
+            if (exe.Length == 0)
+            {
+                throw new InvalidOperationException(
+                    "没找到 Chrome / Edge / Brave。请安装它们之一后再试");
+            }
+            if (cancelled != null && cancelled())
+            {
+                throw new OperationCanceledException();
+            }
+            string dir = Path.Combine(Path.GetTempPath(),
+                                      "token-farm-browser-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            string args = BuildIsolatedArgs(dir, false);
+            if (!string.IsNullOrEmpty(url))
+            {
+                args += " \"" + url + "\"";
+            }
+            if (anchorTab)
+            {
+                args += " about:blank";
+            }
+            ProcessStartInfo info = new ProcessStartInfo(exe, args);
+            info.UseShellExecute = false;
+            Process process = Process.Start(info);
+            if (process == null)
+            {
+                CleanupDirectory(dir);
+                throw new InvalidOperationException("浏览器没有启动起来");
+            }
+            BrowserSession session = new BrowserSession();
+            session._process = process;
+            session._profileDir = dir;
+            session._exe = exe;
+            session.KeepProfile = keepProfile;
+            session.BrowserName = NameOf(exe);
+            return session;
+        }
+
+        private static string BuildIsolatedArgs(string dir, bool newWindow)
+        {
+            string args =
+                "--user-data-dir=\"" + dir + "\""
+                + " --no-first-run --no-default-browser-check"
+                + " --disable-extensions --disable-sync --disable-default-apps"
+                + " --disable-popup-blocking --window-size=1100,820";
+            if (newWindow)
+            {
+                args += " --new-window";
+            }
+            return args;
+        }
+
+        /// <summary>
+        /// 在同一个隔离 profile 里再开一个窗口（复用已有登录态），并保留
+        /// 第一个窗口继续运行。只用于双平台串行登录的第二个授权页。
+        /// </summary>
+        public void OpenWindow(string url, bool anchorTab)
+        {
+            if (string.IsNullOrEmpty(_exe) || string.IsNullOrEmpty(_profileDir))
+            {
+                throw new InvalidOperationException("当前窗口不是隔离登录窗口");
+            }
+            string args = BuildIsolatedArgs(_profileDir, true);
+            if (!string.IsNullOrEmpty(url))
+            {
+                args += " \"" + url + "\"";
+            }
+            if (anchorTab)
+            {
+                args += " about:blank";
+            }
+            ProcessStartInfo info = new ProcessStartInfo(_exe, args);
+            info.UseShellExecute = false;
+            Process helper = Process.Start(info);
+            if (helper != null)
+            {
+                _auxProcesses.Add(helper);
+            }
+        }
+
+        /// <summary>关掉登录器自己启动的浏览器进程（不删 profile）。</summary>
+        public void Close()
+        {
+            foreach (Process aux in _auxProcesses)
+            {
+                try
+                {
+                    if (!aux.HasExited)
+                    {
+                        aux.WaitForExit(1500);
+                    }
+                }
+                catch (Exception)
+                {
+                    // 已退出 / 已转交给主进程。
+                }
+            }
+            _auxProcesses.Clear();
+            Kill(_process);
+            _process = null;
+        }
+
+        /// <summary>
+        /// 删除隔离 profile。只允许删本类创建的临时目录（拒绝日常 profile 路径），
+        /// 重复调用安全。
+        /// </summary>
+        public void RemoveProfile()
+        {
+            string dir = _profileDir;
+            _profileDir = null;
+            if (string.IsNullOrEmpty(dir))
+            {
+                return;
+            }
+            try
+            {
+                string tempRoot = Path.GetFullPath(Path.GetTempPath());
+                string full = Path.GetFullPath(dir);
+                string name = Path.GetFileName(full.TrimEnd(
+                    Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                if (!full.StartsWith(tempRoot, StringComparison.OrdinalIgnoreCase)
+                    || !name.StartsWith("token-farm-browser-",
+                                         StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+            }
+            catch (Exception)
+            {
+                return;
+            }
+            CleanupDirectory(dir);
         }
 
         private static string NameOf(string exe)
@@ -505,10 +656,11 @@ namespace TokenFarmLogin
                 }
                 _cdp = null;
             }
-            Kill(_process);
-            _process = null;
-            CleanupDirectory(_profileDir);
-            _profileDir = null;
+            Close();
+            if (!KeepProfile)
+            {
+                RemoveProfile();
+            }
         }
 
         private static void Kill(Process process)

@@ -466,6 +466,7 @@ export function PlatformAccountsPanel({
    * 只显示授权页链接 + 轮询状态。
    */
   const officeaceLogin = platform === 'officeace';
+  const dualLogin = info?.dual_login ?? null;
   const smsOnlyLogin = autoclawLogin || quworkLogin;
   const defaultLoginMode: 'qr' | 'sms' =
     (autoclawLogin && realmScope === 'cn') || quworkLogin ? 'sms' : 'qr';
@@ -2566,6 +2567,15 @@ export function PlatformAccountsPanel({
                         : t('platforms.loginModeSms')}
                     </button>
                   ))}
+                </div>
+              )}
+              {dualLogin && (
+                <div className="flex items-start gap-2 rounded-[12px] border border-border/60 p-3 text-[11px] leading-5">
+                  <MonitorDown className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                  <div className="space-y-0.5">
+                    <div className="font-medium text-foreground">{dualLogin.label}</div>
+                    <p className="text-muted-foreground">{t('platforms.dualLoginHint')}</p>
+                  </div>
                 </div>
               )}
               {loginNeedsLoopback && (

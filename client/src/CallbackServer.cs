@@ -46,6 +46,14 @@ namespace TokenFarmLogin
 
         public event Action<CallbackHit> Hit;
 
+        /// <summary>
+        /// 可选同步应答器：返回 http/https 地址时服务器回 302 并**继续监听**
+        /// （CodeArts 的第一次回调只带 secret + redirect，浏览器还要继续跳到
+        /// 登录页）；返回空串则按普通回调回 200 并停止监听。
+        /// 与 <see cref="Hit"/> 互斥：设了它就由它接管一次回调。
+        /// </summary>
+        public Func<CallbackHit, string> Responder;
+
         public CallbackServer(int port, string path, string pathPrefix)
         {
             _port = port;
@@ -213,9 +221,9 @@ namespace TokenFarmLogin
                     // favicon，端口扫描器也会乱连，而 `_hit` 只有一次机会——
                     // 让杂音吃掉它，真正的回调就进不来了。
                     bool ignored = !MethodMatches(method) || !PathMatches(target, method, body);
-                    WriteResponse(stream, ignored ? 404 : 200);
                     if (ignored)
                     {
+                        WriteResponse(stream, 404);
                         return;
                     }
                     if (Interlocked.Exchange(ref _hit, 1) == 0)
@@ -225,11 +233,46 @@ namespace TokenFarmLogin
                         // 保留它们的端口与路径；服务端只做解析，不重新拼地址。
                         hit.Url = "http://127.0.0.1:" + _port + target;
                         hit.Body = body;
-                        Action<CallbackHit> handler = Hit;
-                        if (handler != null)
+                        string redirect = "";
+                        Func<CallbackHit, string> responder = Responder;
+                        if (responder != null)
                         {
-                            handler(hit);
+                            try
+                            {
+                                redirect = responder(hit) ?? "";
+                            }
+                            catch (Exception)
+                            {
+                                redirect = "";
+                            }
                         }
+                        else
+                        {
+                            Action<CallbackHit> handler = Hit;
+                            if (handler != null)
+                            {
+                                try
+                                {
+                                    handler(hit);
+                                }
+                                catch (Exception)
+                                {
+                                    // 事件处理器失败不应该卡住浏览器。
+                                }
+                            }
+                        }
+                        if (IsSafeRedirect(redirect))
+                        {
+                            // 中间跳转：回 302 后继续监听等最终带 code 的回调。
+                            WriteRedirect(stream, redirect);
+                            Interlocked.Exchange(ref _hit, 0);
+                            return;
+                        }
+                        WriteResponse(stream, 200);
+                    }
+                    else
+                    {
+                        WriteResponse(stream, 200);
                     }
                     // 收到一个回调就收摊：浏览器可能还会发 favicon，多停一会儿
                     // 没意义，反而可能把下一个登录会话的端口占住。
@@ -335,6 +378,37 @@ namespace TokenFarmLogin
                 read += n;
             }
             return Encoding.UTF8.GetString(buffer, 0, read);
+        }
+
+        private static bool IsSafeRedirect(string url)
+        {
+            if (string.IsNullOrEmpty(url) || url.Length > 4096)
+            {
+                return false;
+            }
+            if (url.IndexOf('\r') >= 0 || url.IndexOf('\n') >= 0)
+            {
+                return false;
+            }
+            Uri parsed;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out parsed))
+            {
+                return false;
+            }
+            return parsed.Scheme == Uri.UriSchemeHttp
+                || parsed.Scheme == Uri.UriSchemeHttps;
+        }
+
+        private static void WriteRedirect(NetworkStream stream, string location)
+        {
+            string head = "HTTP/1.1 302 Found"
+                + "\r\nLocation: " + location
+                + "\r\nContent-Length: 0"
+                + "\r\nCache-Control: no-store"
+                + "\r\nConnection: close\r\n\r\n";
+            byte[] headBytes = Encoding.ASCII.GetBytes(head);
+            stream.Write(headBytes, 0, headBytes.Length);
+            stream.Flush();
         }
 
         private static void WriteResponse(NetworkStream stream, int status)

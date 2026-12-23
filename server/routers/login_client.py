@@ -22,6 +22,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from .. import loginclient, security
 from ..iputil import client_ip
 from ..platforms import PlatformError, get as get_platform
+from ..platforms import dual_login
 
 logger = logging.getLogger('workbuddy.loginclient')
 
@@ -294,6 +295,62 @@ def login_cancel(login_id: str, platform: str = Query(...),
     cancelled = bool(canceller(login_id))
     security.audit(device, 'login_client_cancel', platform, login_id)
     return {'platform': platform, 'cancelled': cancelled}
+
+
+# ── 双平台串行登录（一次验证码登录两个平台）──────────────────
+@router.post('/dual-login/start')
+async def dual_login_start(body: dict = Body(...),
+                           device: dict = Depends(require_client)) -> dict:
+    """发起双平台串行登录：入口决定先后顺序（果办→码道 / 码道→果办）。"""
+    payload = _body(body)
+    entry = str(payload.get('platform') or payload.get('entry') or '').strip().lower()
+    realm = str(payload.get('realm') or 'cn').strip().lower()
+    mode = str(payload.get('mode') or 'qr').strip().lower()
+    try:
+        out = await asyncio.to_thread(dual_login.start, entry, realm, mode)
+    except PlatformError as exc:
+        raise _fail(exc) from exc
+    security.audit(device, 'login_client_dual_start', entry,
+                   str(out.get('dual_id') or ''))
+    return out
+
+
+@router.get('/dual-login/poll')
+async def dual_login_poll(dual_id: str = Query(...),
+                          device: dict = Depends(require_client)) -> dict:
+    try:
+        return await asyncio.to_thread(dual_login.poll, dual_id)
+    except PlatformError as exc:
+        raise _fail(exc) from exc
+
+
+@router.post('/dual-login/{dual_id}/callback')
+async def dual_login_callback(dual_id: str, body: dict = Body(...),
+                              device: dict = Depends(require_client)) -> dict:
+    payload = _body(body)
+    platform = str(payload.get('platform') or '').strip().lower()
+    login_id = str(payload.get('login_id') or '').strip()
+    callback = str(payload.get('url') or '').strip()
+    form = str(payload.get('body') or '').strip()
+    try:
+        out = await asyncio.to_thread(
+            dual_login.submit_callback, dual_id, platform, login_id,
+            callback, form)
+    except PlatformError as exc:
+        raise _fail(exc) from exc
+    security.audit(device, 'login_client_dual_callback', platform, dual_id)
+    return out
+
+
+@router.delete('/dual-login/{dual_id}')
+async def dual_login_cancel(dual_id: str,
+                            device: dict = Depends(require_client)) -> dict:
+    try:
+        out = await asyncio.to_thread(dual_login.cancel, dual_id)
+    except PlatformError as exc:
+        raise _fail(exc) from exc
+    security.audit(device, 'login_client_dual_cancel', '', dual_id)
+    return out
 
 
 # ── 导入账号 ────────────────────────────────────────────────

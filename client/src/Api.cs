@@ -142,6 +142,57 @@ namespace TokenFarmLogin
                  + "?platform=" + Uri.EscapeDataString(platform), null);
         }
 
+        // ── 双平台串行登录（一次验证码登录两个平台）──────────
+        public Dictionary<string, object> DualLoginStart(string endpoint, string platform,
+                                                         string realm, string mode)
+        {
+            string basePath = DualBase(endpoint);
+            Dictionary<string, object> body = new Dictionary<string, object>();
+            body["platform"] = platform;
+            body["realm"] = realm;
+            body["mode"] = mode;
+            return Post(basePath + "/start", body);
+        }
+
+        public Dictionary<string, object> DualLoginPoll(string endpoint, string dualId)
+        {
+            return Get(DualBase(endpoint) + "/poll?dual_id="
+                       + Uri.EscapeDataString(dualId));
+        }
+
+        public Dictionary<string, object> DualLoginCallback(string endpoint, string dualId,
+                                                            string platform, string loginId,
+                                                            string url, string formBody)
+        {
+            Dictionary<string, object> body = new Dictionary<string, object>();
+            body["platform"] = platform;
+            body["login_id"] = loginId;
+            body["url"] = url ?? "";
+            body["body"] = formBody ?? "";
+            return Post(DualBase(endpoint) + "/"
+                        + Uri.EscapeDataString(dualId) + "/callback", body);
+        }
+
+        public void DualLoginCancel(string endpoint, string dualId)
+        {
+            Send("DELETE", DualBase(endpoint) + "/"
+                 + Uri.EscapeDataString(dualId), null);
+        }
+
+        private static string DualBase(string endpoint)
+        {
+            string path = (endpoint ?? "").Trim();
+            if (path.Length == 0)
+            {
+                path = "/api/login-client/dual-login";
+            }
+            if (!path.StartsWith("/", StringComparison.Ordinal))
+            {
+                path = "/" + path;
+            }
+            return path.TrimEnd('/');
+        }
+
         // ── 导入 ──────────────────────────────────────────────
         public Dictionary<string, object> Import(string platform, Dictionary<string, object> account)
         {

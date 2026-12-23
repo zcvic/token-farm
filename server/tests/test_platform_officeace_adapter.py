@@ -1409,6 +1409,56 @@ class AdapterLoginTest(_AdapterCase):
         self.assertTrue(final['account']['has_maas'])
         self.assertEqual(len(self.adapter.list_accounts()), 1)
 
+    def test_skip_existing_second_platform_keeps_old_credentials(self) -> None:
+        # 双平台登录第二个平台（skip_existing=True）：已有同身份账号时
+        # 成功结束并告知未覆盖，旧 refresh token 不被新登录覆盖。
+        seeded = self.adapter.import_account({
+            'accountId': 'acct-same', 'modelAppKey': _APP_KEY,
+            'modelAppSecret': _APP_SECRET, 'refreshToken': 'old-refresh',
+            'stsExpiresAt': time.time() + 3600})
+        begin = {'state': 'st-e', 'verifier': 'v-e',
+                 'jwk': dict(_JWK), 'url': 'https://auth.example/e'}
+        credential = {
+            'access': _ACCESS, 'secret': _SECRET,
+            'securityToken': _STS_TOKEN, 'projectId': '',
+            'expiresAt': '', 'stsExpiresAt': time.time() + 3600,
+            'stsIssuedAt': time.time(), 'refreshToken': 'new-refresh',
+            'codeVerifier': 'v-e', 'dpopJwk': dict(_JWK),
+            'oauthClient': C.CLIENT_ID,
+            'modelAppKey': _APP_KEY, 'modelAppSecret': _APP_SECRET,
+            'maasBaseUrl': '', 'accountId': 'acct-same'}
+        with mock.patch.object(client, 'start_login_sync',
+                               new=lambda **kw: begin), \
+                mock.patch.object(client, 'poll_login_sync',
+                                  new=lambda state, **kw: 'code-e'), \
+                mock.patch.object(client, 'finish_login_sync',
+                                  new=lambda code, v, jwk, **kw: credential):
+            started = self.adapter.login_start(skip_existing=True)
+            login._run(started['login_id'], begin)
+            final = self.adapter.login_poll(started['login_id'])
+        self.assertEqual(final['status'], 'success')
+        self.assertTrue(final['existing'])
+        self.assertIn('未覆盖已存在账号', final['message'])
+        self.assertEqual(final['account']['uid'], seeded['uid'])
+        raw = store.read_account(seeded['uid'])
+        self.assertEqual(raw['refreshToken'], 'old-refresh')
+        self.assertEqual(len(self.adapter.list_accounts()), 1)
+
+        # 单平台重新登录（skip_existing=False）仍按原行为更新凭据。
+        with mock.patch.object(client, 'start_login_sync',
+                               new=lambda **kw: begin), \
+                mock.patch.object(client, 'poll_login_sync',
+                                  new=lambda state, **kw: 'code-e'), \
+                mock.patch.object(client, 'finish_login_sync',
+                                  new=lambda code, v, jwk, **kw: credential):
+            started = self.adapter.login_start()
+            login._run(started['login_id'], begin)
+            final = self.adapter.login_poll(started['login_id'])
+        self.assertEqual(final['status'], 'success')
+        self.assertFalse(final['existing'])
+        raw = store.read_account(seeded['uid'])
+        self.assertEqual(raw['refreshToken'], 'new-refresh')
+
     def test_poll_unknown_session(self) -> None:
         with self.assertRaises(PlatformError) as caught:
             self.adapter.login_poll('nope')

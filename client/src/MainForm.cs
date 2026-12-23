@@ -59,6 +59,17 @@ namespace TokenFarmLogin
             get { return BrowserDomains.Count > 0; }
         }
 
+        // 「一次验证码登录两个平台」（manifest 的 `dual_login`）：入口决定先后
+        // 顺序，客户端只按服务端给的 current 阶段开隔离窗口与回调监听。
+        public string DualLoginLabel = "";
+        public string DualLoginEndpoint = "";
+        public readonly List<string> DualLoginOrder = new List<string>();
+
+        public bool HasDualLogin
+        {
+            get { return DualLoginLabel.Length > 0 && DualLoginEndpoint.Length > 0; }
+        }
+
         public string FlowFor(string realm)
         {
             string flow;
@@ -128,6 +139,7 @@ namespace TokenFarmLogin
         private Button _importButton;
         private Button _localButton;
         private Button _browserButton;
+        private Button _dualButton;
         private Label _statusLabel;
         private TextBox _logBox;
         private Label _modeLabel;
@@ -158,6 +170,17 @@ namespace TokenFarmLogin
         private bool _bindPrompted;
         private string _shownQr = "";
         private string _shownUserCode = "";
+
+        // 双平台串行登录（一次验证码登录两个平台）：同一隔离浏览器 profile
+        // 串行完成两次 OAuth，结束时关窗并删临时 profile。
+        private string _dualId = "";
+        private string _dualEndpoint = "";
+        private string _dualShownPlatform = "";
+        private string _dualShownLoginId = "";
+        private BrowserSession _dualBrowser;
+        private bool _dualPolling;
+        private int _dualErrors;
+        private readonly List<CallbackServer> _dualListeners = new List<CallbackServer>();
 
         public MainForm()
         {
@@ -221,7 +244,7 @@ namespace TokenFarmLogin
 
             GroupBox platform = new GroupBox();
             platform.Text = "平台";
-            platform.SetBounds(12, 138, 720, 280);
+            platform.SetBounds(12, 138, 720, 310);
             platform.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             Controls.Add(platform);
 
@@ -272,10 +295,15 @@ namespace TokenFarmLogin
             AddButton(platform, "刷新", 346, 232, 56, RefreshManifest);
             _startButton = AddButton(platform, "开始登录", 410, 232, 140, StartLogin);
             _startButton.Enabled = false;
+            // 「一次验证码登录两个平台」：只在 manifest 给了 `dual_login` 的
+            // 平台（果办 / 码道）出现；入口决定先登哪个、后登哪个。
+            _dualButton = AddButton(platform, "一次验证码登录两个平台", 12, 266, 220,
+                                    StartDualLogin);
+            _dualButton.Visible = false;
 
             GroupBox logGroup = new GroupBox();
             logGroup.Text = "日志";
-            logGroup.SetBounds(12, 426, 720, 196);
+            logGroup.SetBounds(12, 456, 720, 166);
             logGroup.Anchor = AnchorStyles.Top | AnchorStyles.Bottom
                 | AnchorStyles.Left | AnchorStyles.Right;
             Controls.Add(logGroup);
@@ -284,7 +312,7 @@ namespace TokenFarmLogin
             _logBox.Multiline = true;
             _logBox.ReadOnly = true;
             _logBox.ScrollBars = ScrollBars.Vertical;
-            _logBox.SetBounds(12, 22, 696, 140);
+            _logBox.SetBounds(12, 22, 696, 110);
             _logBox.Anchor = AnchorStyles.Top | AnchorStyles.Bottom
                 | AnchorStyles.Left | AnchorStyles.Right;
             _logBox.BackColor = Color.White;
@@ -375,6 +403,33 @@ namespace TokenFarmLogin
                 return;
             }
             action();
+        }
+
+        /// <summary>在 UI 线程同步执行（回调线程要等结果才能回浏览器）；窗口关了返回 false。</summary>
+        private bool UiSync(Action action)
+        {
+            if (IsDisposed)
+            {
+                return false;
+            }
+            if (!InvokeRequired)
+            {
+                action();
+                return true;
+            }
+            try
+            {
+                Invoke(action);
+                return true;
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
+            catch (InvalidOperationException)
+            {
+                return false;
+            }
         }
 
         private void Run(string label, Action work)
@@ -468,6 +523,7 @@ namespace TokenFarmLogin
             _bindPrompted = false;
             _shownQr = "";
             _shownUserCode = "";
+            ResetDualLocal();
             StopListeners();
             Ui(delegate
             {
@@ -483,6 +539,7 @@ namespace TokenFarmLogin
                 _importButton.Visible = false;
                 _localButton.Visible = false;
                 _browserButton.Visible = false;
+                _dualButton.Visible = false;
                 _sessionSeconds = 0;
                 QrForm.CloseCurrent();
                 _connLabel.Text = "凭据已失效，请重新配对";
@@ -779,6 +836,7 @@ namespace TokenFarmLogin
                 _importButton.Visible = false;
                 _localButton.Visible = false;
                 _browserButton.Visible = false;
+                _dualButton.Visible = false;
                 QrForm.CloseCurrent();
                 _connLabel.Text = "登录器版本过旧";
                 _connLabel.ForeColor = Color.Firebrick;
@@ -949,6 +1007,17 @@ namespace TokenFarmLogin
                         info.BrowserNames.Add(cookieName);
                     }
                 }
+                Dictionary<string, object> dual = ApiClient.Dict(item, "dual_login");
+                info.DualLoginLabel = ApiClient.Str(dual, "label");
+                info.DualLoginEndpoint = ApiClient.Str(dual, "endpoint");
+                foreach (object orderRaw in ApiClient.Arr(dual, "order"))
+                {
+                    string step = Convert.ToString(orderRaw).Trim();
+                    if (step.Length > 0)
+                    {
+                        info.DualLoginOrder.Add(step);
+                    }
+                }
                 parsed.Add(info);
             }
             Ui(delegate
@@ -1077,6 +1146,7 @@ namespace TokenFarmLogin
                 _importButton.Visible = false;
                 _localButton.Visible = false;
                 _browserButton.Visible = false;
+                _dualButton.Visible = false;
                 return;
             }
             string realmValue = SelectedRealm(info);
@@ -1099,6 +1169,10 @@ namespace TokenFarmLogin
             // 「从浏览器登录」只在 manifest 给了 `browser` 时出现（域名 / 登录页
             // / 登录态 Cookie 名都由服务端下发）。
             _browserButton.Visible = info.HasBrowser;
+            // 「一次验证码登录两个平台」只在 manifest 给了 `dual_login` 时出现。
+            _dualButton.Visible = info.HasDualLogin;
+            _dualButton.Text = info.HasDualLogin
+                ? info.DualLoginLabel : "一次验证码登录两个平台";
             // 换平台时把上一次登录留下的「粘贴回调」收起来：它是按
             // `client_loopback` / `web_paste` 才需要的按钮，留着会让用户以为
             // 当前这次登录也能粘（粘进去只会得到「会话不存在」）。
@@ -1138,6 +1212,7 @@ namespace TokenFarmLogin
             string previousPlatform = _loginPlatform;
             string previousLoginId = _loginId;
             StopListeners();
+            CancelDualForRestart();
             _pollTimer.Stop();
             QrForm.CloseCurrent();
             _loginId = "";
@@ -1206,6 +1281,506 @@ namespace TokenFarmLogin
                 }
                 ApplyStarted(info, realm, flow, started);
             });
+        }
+
+        // ── 双平台串行登录（一次验证码登录两个平台）────────────
+        private void StartDualLogin(object sender, EventArgs e)
+        {
+            PlatformInfo info = SelectedPlatform();
+            if (info == null || !info.HasDualLogin)
+            {
+                return;
+            }
+            if (_token.Length == 0)
+            {
+                MessageBox.Show(this, "先配对再登录", AppTitle);
+                return;
+            }
+            string realm = SelectedRealm(info);
+            // 先把单平台登录与上一次双平台登录收干净。
+            string previousPlatform = _loginPlatform;
+            string previousLoginId = _loginId;
+            StopListeners();
+            CancelServerSession(previousPlatform, previousLoginId);
+            CancelDualForRestart();
+            QrForm.CloseCurrent();
+            _pollTimer.Stop();
+            _loginPlatform = "";
+            _loginId = "";
+            _loginFlow = "";
+            _shownQr = "";
+            _shownUserCode = "";
+            _bindPrompted = false;
+            _sessionSeconds = 0;
+            _pollErrors = 0;
+            _modeBase = info.DualLoginLabel;
+            Ui(delegate
+            {
+                _modeLabel.Text = _modeBase;
+                _pasteButton.Visible = false;
+                _statusLabel.Text = "正在发起双平台登录…";
+            });
+            Log("开始双平台登录：" + info.DualLoginLabel + "（" + info.Label + " 入口）");
+            string endpoint = info.DualLoginEndpoint;
+            string entry = info.Name;
+            Run("双平台登录", delegate
+            {
+                Dictionary<string, object> started =
+                    _api.DualLoginStart(endpoint, entry, realm, "qr");
+                ApplyDualStarted(info, endpoint, started);
+            });
+        }
+
+        private void ApplyDualStarted(PlatformInfo info, string endpoint,
+                                      Dictionary<string, object> started)
+        {
+            string dualId = ApiClient.Str(started, "dual_id");
+            if (dualId.Length == 0)
+            {
+                throw new ApiException("面板没有返回双平台登录会话", 0);
+            }
+            _dualId = dualId;
+            _dualEndpoint = endpoint;
+            _dualErrors = 0;
+            _dualPolling = false;
+            _dualShownPlatform = "";
+            _dualShownLoginId = "";
+            _pollTicks = 0;
+            _sessionSeconds = ApiClient.Int(started, "expires_in", 1800);
+            if (_sessionSeconds <= 0)
+            {
+                _sessionSeconds = 1800;
+            }
+            _sessionStarted = DateTime.UtcNow;
+            _modeBase = info.DualLoginLabel;
+            Ui(delegate
+            {
+                _modeLabel.Text = _modeBase;
+                UpdateCountdown();
+                _pollTimer.Start();
+            });
+            HandleDualPayload(started);
+        }
+
+        private void HandleDualPayload(Dictionary<string, object> payload)
+        {
+            string dualId = ApiClient.Str(payload, "dual_id");
+            if (dualId.Length == 0 || dualId != _dualId)
+            {
+                return;
+            }
+            string status = ApiClient.Str(payload, "status");
+            string message = ApiClient.Str(payload, "message");
+            if (status == "pending")
+            {
+                Dictionary<string, object> current = ApiClient.Dict(payload, "current");
+                string platform = ApiClient.Str(current, "platform");
+                string label = ApiClient.Str(current, "label");
+                string loginId = ApiClient.Str(current, "login_id");
+                string url = ApiClient.Str(current, "url");
+                string callbackUrl = ApiClient.Str(current, "callback_url");
+                if (platform.Length > 0 && url.Length > 0
+                    && (platform != _dualShownPlatform || loginId != _dualShownLoginId))
+                {
+                    if (url.StartsWith("/", StringComparison.Ordinal))
+                    {
+                        url = _serverUrl + url;
+                    }
+                    try
+                    {
+                        if (_dualBrowser == null)
+                        {
+                            // 第一个平台：新建隔离 profile，保留窗口与 profile 到
+                            // 第二个平台完成；同时开 about:blank 锚点标签。
+                            _dualBrowser = BrowserSession.LaunchIsolated(
+                                url, true, true, delegate { return _dualId != dualId; });
+                        }
+                        else
+                        {
+                            // 第二个平台：复用同一 profile，在保留第一个窗口的
+                            // 前提下再开一个隔离窗口（同样带 about:blank 锚点）。
+                            _dualBrowser.OpenWindow(url, true);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Log("打开隔离授权窗口失败：" + ex.Message);
+                        EndDual("打开隔离登录窗口失败：" + ex.Message, true);
+                        return;
+                    }
+                    _dualShownPlatform = platform;
+                    _dualShownLoginId = loginId;
+                    Log("已打开隔离授权窗口：" + (label.Length > 0 ? label : platform));
+                }
+                if (callbackUrl.Length > 0 && loginId.Length > 0)
+                {
+                    EnsureDualListener(dualId, platform, loginId, callbackUrl);
+                }
+                if (message.Length > 0)
+                {
+                    SetStatus(message);
+                }
+                else if (label.Length > 0)
+                {
+                    SetStatus("请在隔离窗口中完成授权：" + label);
+                }
+                return;
+            }
+            FinishDual(payload);
+        }
+
+        private void EnsureDualListener(string dualId, string platform, string loginId,
+                                        string callbackUrl)
+        {
+            Uri parsed;
+            if (!Uri.TryCreate(callbackUrl, UriKind.Absolute, out parsed) || parsed.Port <= 0)
+            {
+                return;
+            }
+            // 已经在监听同一个端口时不要重复起（poll 每 2 秒回来一次）。
+            foreach (CallbackServer existing in _dualListeners)
+            {
+                if (existing.Port == parsed.Port)
+                {
+                    return;
+                }
+            }
+            string path = parsed.AbsolutePath;
+            if (path.Length == 0 || path == "/")
+            {
+                foreach (PlatformInfo info in _platforms)
+                {
+                    if (info.Name == platform && info.CallbackPath.Length > 0)
+                    {
+                        path = info.CallbackPath;
+                        break;
+                    }
+                }
+            }
+            try
+            {
+                CallbackServer server = new CallbackServer(parsed.Port, path, "");
+                server.Responder = delegate(CallbackHit hit)
+                {
+                    return OnDualCallback(dualId, platform, loginId, hit);
+                };
+                server.Start();
+                _dualListeners.Add(server);
+                Log("本机监听回调端口 " + server.Port);
+            }
+            catch (Exception ex)
+            {
+                Log("本机回调端口不可用：" + ex.Message);
+                SetStatus("本机回调端口不可用：" + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// 同步处理一次本机回调：把地址交给面板，返回需要让浏览器继续跳转的
+        /// 目标（空串表示回 200 并结束监听）。日志只写状态，不写完整回调 URL
+        /// （里面带授权码 / secret）。
+        /// </summary>
+        private string OnDualCallback(string dualId, string platform, string loginId,
+                                      CallbackHit hit)
+        {
+            if (dualId != _dualId)
+            {
+                return "";
+            }
+            Log("收到本机回调：" + platform);
+            SetStatus("正在把回调交给面板…");
+            string endpoint = _dualEndpoint;
+            ApiClient api = _api;
+            if (api == null)
+            {
+                return "";
+            }
+            Dictionary<string, object> outObj;
+            try
+            {
+                outObj = api.DualLoginCallback(
+                    endpoint, dualId, platform, loginId, hit.Url, hit.Body);
+            }
+            catch (ApiException ex)
+            {
+                if (ex.Status == 401)
+                {
+                    Log("提交双平台回调 失败：" + ex.Message);
+                    Ui(delegate { HandleAuthFailure(); });
+                    return "";
+                }
+                if (ex.Status == 404 || ex.Status == 410)
+                {
+                    Ui(delegate { EndDual("双平台登录会话已失效：" + ex.Message, false); });
+                    return "";
+                }
+                Log("提交双平台回调 失败：" + ex.Message);
+                SetStatus("提交双平台回调 失败：" + ex.Message);
+                return "";
+            }
+            catch (Exception ex)
+            {
+                Log("提交双平台回调 出错：" + ex.Message);
+                return "";
+            }
+            if (dualId != _dualId)
+            {
+                return "";
+            }
+            string redirect = ApiClient.Str(outObj, "browser_redirect");
+            UiSync(delegate
+            {
+                if (dualId == _dualId)
+                {
+                    HandleDualPayload(outObj);
+                }
+            });
+            return redirect;
+        }
+
+        private void FinishDual(Dictionary<string, object> payload)
+        {
+            string status = ApiClient.Str(payload, "status");
+            string message = ApiClient.Str(payload, "message");
+            foreach (object raw in ApiClient.Arr(payload, "platforms"))
+            {
+                Dictionary<string, object> item = raw as Dictionary<string, object>;
+                if (item == null)
+                {
+                    continue;
+                }
+                string label = ApiClient.Str(item, "label");
+                string pstatus = ApiClient.Str(item, "status");
+                string pmsg = ApiClient.Str(item, "message");
+                if (pstatus == "success")
+                {
+                    Log("双平台登录：" + label + " 登录成功");
+                }
+                else if (pstatus == "exists")
+                {
+                    Log("双平台登录：" + label + " "
+                        + (pmsg.Length > 0 ? pmsg : "已有同身份账号记录，未覆盖已存在账号"));
+                }
+                else if (pstatus == "failed" || pstatus == "timeout"
+                         || pstatus == "cancelled")
+                {
+                    Log("双平台登录：" + label + " 未完成（" + pstatus + "）"
+                        + (pmsg.Length > 0 ? "：" + pmsg : ""));
+                }
+            }
+            string finalText = message;
+            if (finalText.Length == 0)
+            {
+                finalText = status == "success" ? "两个平台均已登录" : "双平台登录已结束";
+            }
+            EndDual(finalText, false);
+        }
+
+        private void PollDual()
+        {
+            if (_dualId.Length == 0 || _dualPolling)
+            {
+                return;
+            }
+            if (_sessionSeconds > 0 && RemainingSeconds() <= 0)
+            {
+                string message = "双平台登录会话已超时，请重新开始";
+                Log(message);
+                EndDual(message, true);
+                return;
+            }
+            UpdateCountdown();
+            string dualId = _dualId;
+            string endpoint = _dualEndpoint;
+            _dualPolling = true;
+            Run("查询双平台登录状态", delegate
+            {
+                try
+                {
+                    Dictionary<string, object> outObj =
+                        _api.DualLoginPoll(endpoint, dualId);
+                    if (dualId != _dualId)
+                    {
+                        return;
+                    }
+                    _dualErrors = 0;
+                    HandleDualPayload(outObj);
+                }
+                catch (ApiException ex)
+                {
+                    if (dualId != _dualId)
+                    {
+                        return;
+                    }
+                    if (ex.Status == 401)
+                    {
+                        Log("查询双平台登录状态 失败：" + ex.Message);
+                        HandleAuthFailure();
+                        return;
+                    }
+                    if (ex.Status == 404 || ex.Status == 410)
+                    {
+                        Log("查询双平台登录状态 失败：" + ex.Message);
+                        EndDual("双平台登录会话已失效：" + ex.Message, false);
+                        return;
+                    }
+                    HandleDualPollFailure(ex.Message, dualId);
+                }
+                catch (Exception ex)
+                {
+                    if (dualId == _dualId)
+                    {
+                        HandleDualPollFailure(ex.Message, dualId);
+                    }
+                }
+                finally
+                {
+                    _dualPolling = false;
+                }
+            });
+        }
+
+        private void HandleDualPollFailure(string message, string dualId)
+        {
+            if (dualId != _dualId)
+            {
+                return;
+            }
+            _dualErrors += 1;
+            if (_dualErrors <= 2 || _dualErrors % 10 == 0)
+            {
+                Log("查询双平台登录状态 失败：" + message
+                    + "（连续第 " + _dualErrors + " 次）");
+                SetStatus("查询双平台登录状态 失败：" + message);
+            }
+            if (_dualErrors >= 15)
+            {
+                string text = "与面板的连接中断，请检查网络后重新开始登录";
+                Log(text);
+                EndDual(text, true);
+            }
+        }
+
+        private void EndDual(string message, bool cancelServer)
+        {
+            string dualId = _dualId;
+            string endpoint = _dualEndpoint;
+            ResetDualLocal();
+            _sessionSeconds = 0;
+            _pollErrors = 0;
+            if (cancelServer && dualId.Length > 0)
+            {
+                CancelDualServer(endpoint, dualId);
+            }
+            if (message.Length > 0)
+            {
+                Log(message);
+                SetStatus(message);
+            }
+            Ui(delegate
+            {
+                if (_loginId.Length == 0)
+                {
+                    _pollTimer.Stop();
+                }
+                _modeLabel.Text = _modeBase;
+                _sessionSeconds = 0;
+            });
+        }
+
+        private void ResetDualLocal()
+        {
+            StopDualListeners();
+            CleanupDualBrowser();
+            _dualId = "";
+            _dualEndpoint = "";
+            _dualShownPlatform = "";
+            _dualShownLoginId = "";
+            _dualErrors = 0;
+        }
+
+        private void CancelDualForRestart()
+        {
+            string dualId = _dualId;
+            string endpoint = _dualEndpoint;
+            ResetDualLocal();
+            if (dualId.Length > 0)
+            {
+                CancelDualServer(endpoint, dualId);
+            }
+        }
+
+        private void CancelDualServer(string endpoint, string dualId)
+        {
+            if (dualId.Length == 0)
+            {
+                return;
+            }
+            ApiClient api = _api;
+            if (api == null)
+            {
+                return;
+            }
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    api.DualLoginCancel(endpoint, dualId);
+                }
+                catch (ApiException ex)
+                {
+                    if (ex.Status != 404 && ex.Status != 410 && ex.Status != 401)
+                    {
+                        Log("取消双平台登录 失败：" + ex.Message);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log("取消双平台登录 出错：" + ex.Message);
+                }
+            });
+        }
+
+        private void StopDualListeners()
+        {
+            foreach (CallbackServer server in _dualListeners)
+            {
+                try
+                {
+                    server.Dispose();
+                }
+                catch (Exception)
+                {
+                    // 忽略。
+                }
+            }
+            _dualListeners.Clear();
+        }
+
+        private void CleanupDualBrowser()
+        {
+            BrowserSession browser = _dualBrowser;
+            _dualBrowser = null;
+            if (browser == null)
+            {
+                return;
+            }
+            try
+            {
+                browser.Close();
+            }
+            catch (Exception)
+            {
+                // 忽略。
+            }
+            try
+            {
+                browser.RemoveProfile();
+            }
+            catch (Exception)
+            {
+                // 忽略。
+            }
         }
 
         /// <summary>
@@ -1818,6 +2393,11 @@ namespace TokenFarmLogin
 
         private void Poll()
         {
+            if (_dualId.Length > 0)
+            {
+                PollDual();
+                return;
+            }
             if (_loginId.Length == 0 || _polling)
             {
                 return;
@@ -2600,6 +3180,13 @@ namespace TokenFarmLogin
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
             _pollTimer.Stop();
+            string dualId = _dualId;
+            string endpoint = _dualEndpoint;
+            ResetDualLocal();
+            if (dualId.Length > 0)
+            {
+                CancelDualServer(endpoint, dualId);
+            }
             StopListeners();
             QrForm.CloseCurrent();
             base.OnFormClosing(e);

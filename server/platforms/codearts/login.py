@@ -252,7 +252,12 @@ def _exchange_code(session: dict[str, Any], code: str) -> dict:
         if adapter is None:
             raise PlatformError('CodeArts 平台未注册', status=500,
                                 code='platform_missing')
-        return adapter.import_account(payload)
+        if session.get('skipExisting'):
+            finder = getattr(adapter, 'find_existing_account', None)
+            existing = finder(payload) if callable(finder) else None
+            if existing is not None:
+                return {'existing': True, 'account': existing}
+        return {'existing': False, 'account': adapter.import_account(payload)}
 
     return asyncio.run(run())
 
@@ -282,7 +287,14 @@ def _accept_code(code: str, *, secret: str = '',
             current['state'] = 'exchanging'
             current['updated'] = _now()
         try:
-            account = _exchange_code(session, code)
+            exchanged = _exchange_code(session, code)
+            if isinstance(exchanged, dict) and 'account' in exchanged:
+                account = exchanged.get('account')
+                existing = bool(exchanged.get('existing'))
+            else:
+                # 兼容旧调用 / 测试桩直接返回账号对象。
+                account = exchanged
+                existing = False
         except PlatformError as exc:
             last_error = exc
             with _lock:
@@ -306,10 +318,14 @@ def _accept_code(code: str, *, secret: str = '',
             if current is not None:
                 current['state'] = 'success'
                 current['account'] = account
+                current['existing'] = existing
                 current['error'] = ''
                 current['updated'] = _now()
         _close_server(session)
-        return {'status': 'success', 'account': account, 'message': '登录成功'}
+        return {'status': 'success', 'account': account,
+                'existing': existing,
+                'message': ('已有同身份账号记录，未覆盖已存在账号'
+                            if existing else '登录成功')}
 
     raise last_error or PlatformError('登录失败：授权码无法兑换', status=400,
                                       code='login_failed')
@@ -413,8 +429,12 @@ def _handler_factory(login_id: str):
 
 
 # ── 对外接口 ────────────────────────────────────────────────
-def start(realm: str | None = None) -> dict[str, Any]:
-    """发起一次网页登录，返回 `{login_id, url, expires_in}`。"""
+def start(realm: str | None = None, *, skip_existing: bool = False) -> dict[str, Any]:
+    """发起一次网页登录，返回 `{login_id, url, expires_in}`。
+
+    `skip_existing=True` 用于双平台登录的第二个平台：已有同身份账号记录时
+    不覆盖旧凭据，会话以 success + `existing=True` 结束并提示未覆盖。
+    """
     login_id = uuid.uuid4().hex
     ticket_id = secrets.token_hex(16)
     secret = secrets.token_hex(16)
@@ -447,6 +467,8 @@ def start(realm: str | None = None) -> dict[str, Any]:
                 'state': 'pending',
                 'error': '',
                 'account': None,
+                'existing': False,
+                'skipExisting': bool(skip_existing),
                 'server': server,
                 'created': now,
                 'updated': now,
@@ -504,7 +526,12 @@ def _poll_ticket(session: dict[str, Any]) -> dict | None:
         if adapter is None:
             raise PlatformError('CodeArts 平台未注册', status=500,
                                 code='platform_missing')
-        return adapter.import_account(payload)
+        if session.get('skipExisting'):
+            finder = getattr(adapter, 'find_existing_account', None)
+            existing = finder(payload) if callable(finder) else None
+            if existing is not None:
+                return {'existing': True, 'account': existing}
+        return {'existing': False, 'account': adapter.import_account(payload)}
 
     try:
         return asyncio.run(run())
@@ -523,13 +550,20 @@ def poll(login_id: str) -> dict[str, Any]:
         snapshot = dict(session)
 
     if state == 'pending':
-        account = _poll_ticket(snapshot)
-        if account is not None:
+        polled = _poll_ticket(snapshot)
+        if polled is not None:
+            if isinstance(polled, dict) and 'account' in polled:
+                account = polled.get('account')
+                existing = bool(polled.get('existing'))
+            else:
+                account = polled
+                existing = False
             with _lock:
                 current = _sessions.get(str(login_id))
                 if current is not None and current.get('state') == 'pending':
                     current['state'] = 'success'
                     current['account'] = account
+                    current['existing'] = existing
                     current['error'] = ''
                     current['updated'] = _now()
             _close_server(snapshot)
@@ -545,6 +579,7 @@ def poll(login_id: str) -> dict[str, Any]:
             'status': str(session.get('state') or 'pending'),
             'realm': store.REALM,
             'account': session.get('account'),
+            'existing': bool(session.get('existing')),
             'message': str(session.get('error') or ''),
         }
 

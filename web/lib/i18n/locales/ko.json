@@ -2578,6 +2578,7 @@
     "creditsHintMeoo": "잔액은 Meoo 포인트 API에서 가져옵니다(`availableBalance`, 읽기 전용). 매일 로그인 보너스에는 웹 쿠키가 필요하며, 없으면 사용할 수 없다고 명확히 안내합니다.",
     "creditsHintRunable": "Runable에는 공개된 크레딧/사용량 API가 없습니다(`/api/credits` 등은 모두 404이고 SSE에도 크레딧이 없습니다). 남은 크레딧은 runable.com 오른쪽 위에서 확인하세요. 여기서 숫자를 만들어내지 않습니다.",
     "loginSameMachineCodearts": "인증 콜백은 항상 http://127.0.0.1:<포트>/oauth/callback 로 전송됩니다. 패널과 브라우저가 다른 PC에 있으면 이 주소는 내 컴퓨터를 가리키므로 콜백 페이지가 열리지 않습니다. 주소창의 전체 링크를 아래에 붙여넣으세요.",
+    "dualLoginHint": "이 PC에서 token-farm 로그인 클라이언트를 열고 이 플랫폼을 선택한 뒤 같은 이름의 버튼 \"一次验证码登录两个平台\"를 클릭하세요. 두 번의 인증은 같은 격리 브라우저 프로필에서 순서대로 진행되며, 첫 번째 플랫폼 성공 후에도 창을 유지하고 두 번째는 같은 임시 프로필을 재사용하며, 종료 시 자동으로 창을 닫고 프로필을 정리합니다.",
     "loginCallbackHintCodearts": "브라우저가 127.0.0.1 콜백 페이지로 이동할 때까지 기다린 뒤(열리지 않아도 정상입니다) 주소창의 전체 링크를 복사하세요. 백엔드가 그 안의 code를 꺼내 교환합니다. `code=`까지만 복사해도 충분합니다.",
     "loginCallbackPlaceholderCodearts": "http://127.0.0.1:<포트>/oauth/callback?code=... 전체 링크를 붙여넣으세요",
     "noAccountsDescAutoclaw": "\"웹 로그인\"으로 휴대폰 번호 + SMS 코드(중국판) 또는 브라우저에서 OAuth 인증(국제판)을 진행하세요. \"수동 가져오기\"로 access token / refresh token을 붙여넣을 수도 있습니다. 추가 후에는 모든 OpenAI 호환 클라이언트에서 autoclawcn/<모델명>(중국) 또는 autoclawcom/<모델명>(국제)으로 호출할 수 있습니다. refresh token은 갱신할 때마다 새로 발급되므로 가장 최신 것 하나를 가져오세요.",
