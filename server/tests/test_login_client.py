@@ -60,9 +60,15 @@ class ManifestTest(_DbCase):
         self.assertIsNotNone(row)
 
     def test_manifest_covers_every_visible_adapter(self) -> None:
+        """可见 = 面板可见（`ui_visible`）**或**登录器可见（`login_client_visible`）。
+
+        WorkBuddy 是后者的唯一例子：面板里没有账号页（账号在上游池里），但
+        登录器要能替它扫码 / 粘贴导入。
+        """
         names = {p['name'] for p in loginclient.manifest()['platforms']}
         expected = {a.name for a in registry.all_adapters()
-                    if getattr(a, 'ui_visible', True)}
+                    if (getattr(a, 'ui_visible', True)
+                        or getattr(a, 'login_client_visible', False))}
         self.assertEqual(names, expected)
 
     def test_known_flows_are_explicit(self) -> None:

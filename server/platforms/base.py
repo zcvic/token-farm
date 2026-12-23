@@ -221,6 +221,11 @@ class PlatformAdapter(ABC):
     # 路由前缀（`combo/...`），没有自己的账号与凭据，露在界面上只会让人
     # 以为「这里要导入账号」。
     ui_visible: bool = True
+    # 是否出现在**本地登录器**（`GET /api/login-client/manifest` 与登录 / 导入
+    # 转发）里。与 `ui_visible` 解耦：WorkBuddy 没有自己的面板账号页（账号在
+    # 上游 workbuddy2api 池里），但登录器需要能替它发起扫码登录、粘贴导入。
+    # 两者任一为真即视为「登录器可见」；都为假 = 面板与登录器都不露出。
+    login_client_visible: bool = False
     # 能否作为「模型组合」的成员出现在组合编辑页。WorkBuddy 的适配器就是
     # 只为这件事存在的：它不出现在平台下拉（没有自己的账号页），但组合要能把
     # 请求分一份给整池。

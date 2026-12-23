@@ -85,6 +85,10 @@ _FLOWS: dict[str, str] = {
     'kilo': DEVICE_CODE,
     'cline': DEVICE_CODE,
     'minimax': DEVICE_CODE,
+    # WorkBuddy 是腾讯 CodeBuddy 的扫码登录：`tencent.start_login` 返回一个
+    # 授权页（页面自己带二维码 / 手机号登录），客户端打开它并轮询 `state`。
+    # 没有本机回调端口，也不需要客户端渲染二维码图片，所以归到 `qr`。
+    'workbuddy': QR,
     'loomy': QR,
     # DuMate 的 `start` 返回空 `url`，二维码由后台线程取到后经 `poll` 下发；
     # 标成 `qr` 而不是让它落到兜底的 `server_relay`——两者客户端行为相同，
@@ -114,6 +118,11 @@ _REALMS: dict[str, tuple[tuple[str, str], ...]] = {
     'accio': (('cn', '国内版'), ('global', '国际版')),
     'autoclaw': (('cn', '国内版'), ('global', '国际版')),
     'modelscope': (('cn', '国内版'), ('global', '国际版')),
+    # WorkBuddy 分国内版（codebuddy.cn）/ 国际版（workbuddy.ai），两套端点、
+    # Origin/UA 与账号体系都不同，登录时按这个值选端点。它的适配器
+    # `realm_aware=False`（不进模型名前缀路由），所以这里显式登记，登录器照样
+    # 能给出区域选择——`_realms` 对「已登记」的平台不看 `realm_aware`。
+    'workbuddy': (('cn', '国内版'), ('global', '国际版')),
 }
 
 # 回环回调的端口来源：
@@ -467,7 +476,9 @@ def _flows(adapter: Any) -> dict[str, str]:
 
 def _realms(adapter: Any) -> list[dict[str, str]]:
     name = str(getattr(adapter, 'name', '') or '')
-    if not getattr(adapter, 'realm_aware', False):
+    # 是否给区域选择有两票：适配器声明 `realm_aware`（分版本平台），或这里
+    # 显式登记过（WorkBuddy：分版本但要登录器选端点，却不参与模型前缀路由）。
+    if not getattr(adapter, 'realm_aware', False) and name not in _REALMS:
         return []
     return [{'value': value, 'label': label}
             for value, label in _REALMS.get(name, ())]
@@ -536,7 +547,8 @@ def _browser(adapter: Any) -> dict[str, Any] | None:
 def manifest() -> dict[str, Any]:
     platforms: list[dict[str, Any]] = []
     for adapter in registry.all_adapters():
-        if not getattr(adapter, 'ui_visible', True):
+        if not (getattr(adapter, 'ui_visible', True)
+                or getattr(adapter, 'login_client_visible', False)):
             continue
         flows = _flows(adapter)
         name = str(adapter.name)

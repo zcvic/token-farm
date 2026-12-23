@@ -137,7 +137,7 @@ DELETE /api/login-client/devices/{id}         # 删除
 | `server_relay` | 只打开授权页；服务端已经能把回调中继回来（没装登录器时的兜底） |
 | `web_paste` | 打开登录页；用户登录后把**整段 Cookie / 会话 JSON** 粘回来（Tabbit / Discovery / 豆包） |
 | `device_code` | 打开授权页；若轮询结果里带 `user_code` 就显示出来，等用户授权（Qoder / Kilo / Cline / MiniMax） |
-| `qr` / `sms` | 展示二维码 / 收短信验证码，再轮询 |
+| `qr` / `sms` | 展示二维码 / 收短信验证码，再轮询（WorkBuddy 的二维码在**授权页里**，`start` 给的是空 `qr` + 非空 `url`，客户端只打开浏览器） |
 | `cookie` / `key` | 粘贴整段 Cookie 或裸凭据，走 `POST /accounts/import` |
 | `unsupported` | 界面上禁用，提示回面板操作 |
 
@@ -326,6 +326,43 @@ Qoder 甚至没有这个字段（它的授权页就是设备页本身）。客�
 `cookie`）。兜底刻意保守：猜错端口只会让用户白等，不如回面板。反过来说，凡是
 「收整段 Cookie」的平台都必须显式登记成 `web_paste`：兜底成 `server_relay`
 会让客户端去等服务端读用户电脑上的 Cookie，而那是永远等不到的。
+
+### `login_client_visible`：面板看不见、登录器要能用
+
+manifest 的可见性**不再等于**面板平台列表的可见性。两个能力位：
+
+| 位 | 作用 |
+|---|---|
+| `ui_visible` | 出现在 `GET /api/platforms` 与面板账号页（默认 `True`） |
+| `login_client_visible` | 出现在登录器 manifest 与 `/login/*`、`/accounts/import` 转发（默认 `False`） |
+
+任一为真即「登录器可见」。唯一的例子是 **WorkBuddy**：它的账号活在上游
+`workbuddy2api` 的池里，面板里没有账号页（`ui_visible = False`，也不参与
+`workbuddy/<model>` 前缀路由），但用户仍然需要「加号」——登录器因此替它实现了
+最小闭环：
+
+1. **扫码登录**（`flows = qr`，分区 `cn` / `global`）。`login/start` 调
+   `services/tencent.start_login(realm)` 拿授权页 `authUrl`，`qr` 留空——授权页
+   自己带二维码 / 手机号登录，客户端见到空 `qr` + 非空 `url` 就打开默认浏览器，
+   然后轮询 `login/poll`。轮询打通 `waiting`（等授权）、`ready`（拿到 token）、
+   `expired` / `invalid`（会话过期）、`realm_mismatch`（发码与轮询的版本不一致）。
+2. **落盘 + 热加载**。`ready` 后写 `auths/workbuddy-<uid>.json`（嵌套结构，复用
+   `tencent.write_auth_file`：原子写、毫秒归一秒、保留旧 `device_token` /
+   `proxy` / `weight` / `skip_tasks`），只在**新文件**时 `db.record_account_added`，
+   再清「登录态失效」标记并 `reload.request_reload_or_restart`。**落盘失败不丢
+   state**（与面板 `_save_and_finish` 同一条：目录权限修好后同一张码还能重试）。
+3. **粘贴导入**（`key_import = True`）。整份账号 JSON 粘进「导入凭据」，嵌套
+   `{"account": {…}, "auth": {…}}` 与扁平形状都认：必填 `uid` + `accessToken`，
+   `expiresAt` 按毫秒归一、`expiresIn` 当**时长**（秒）、非法 / 负值直接报错。
+   归一化口径与面板 `routers/accounts._uploaded_account` 一致。
+
+**没有** `local_import` 与 `browser`：WorkBuddy 桌面端 / 扩展把 accessToken 存成
+`$wbEncrypted` 信封，保护密钥不在本机可读范围内，读文件那条路走不通——只能扫码
+或粘贴。签到 / trial 归上游定时任务，登录器不重复做。
+
+`login/start` 路由对同步 `login_start` 的调用发生在 uvicorn 的循环里，所以
+WorkBuddy 适配器内部用 `_run_sync`（有循环就换工作线程）跑 `tencent` 的协程；
+热加载再回投到 start 时记下的循环。这些都封装在适配器里，路由不需要知道。
 
 ## 客户端
 

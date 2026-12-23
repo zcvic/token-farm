@@ -24,13 +24,178 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import threading
+import time
+from pathlib import Path
 
-from ... import upstreamsvc
-from ...services import modelcatalog, wbforward
+from ... import db, upstreamsvc
+from ...services import credits as creditsvc
+from ...services import modelcatalog, reload, tencent, wbforward
+from ...services.realm import resolve_realm
 from ..base import (ChatContext, PlatformAdapter, PlatformChat, PlatformError)
+
+logger = logging.getLogger('workbuddy.platform.workbuddy')
 
 # 兼容上游的两条对话路径（v1 / v2）：成员请求沿用客户端打的那一条。
 _DEFAULT_PATH = '/v1/chat/completions'
+
+
+# ── 登录会话的事件循环 ──────────────────────────────────────
+#
+# 登录器的 `login/start` 是 async 路由（适配器被同步调用时就在 uvicorn 的
+# 循环里），而 `login/poll` / `accounts/import` 是同步路由（FastAPI 丢线程池，
+# 没有运行中的循环）。轮询 / 导入成功后要「让上游收录新账号」，那一步
+# （`reload.request_reload_or_restart`）必须在有循环的线程里调度——所以把
+# start 时看到的循环按 state 记下来，poll 成功时回投过去。
+_state_loops: dict[str, object] = {}
+_main_loop: object | None = None
+
+
+def _capture_loop() -> object | None:
+    """记下当前线程的运行中循环（没有就返回 None）。"""
+    global _main_loop
+    try:
+        _main_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    return _main_loop
+
+
+def _run_sync(coro):
+    """在同步调用里跑协程（当前线程可能已有事件循环）。
+
+    与 accio / doubao 的同名辅助同口径：`login/start` 由 async 路由**直接**
+    调用（当前线程里有正在跑的事件循环），`asyncio.run` 会报错；回环 / 线程池
+    里则没有循环。两种都要能用，所以有循环时换到工作线程。
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+
+    box: dict[str, object] = {}
+
+    def runner() -> None:
+        try:
+            box['value'] = asyncio.run(coro)
+        except BaseException as exc:  # noqa: BLE001 —— 原样回抛给调用方
+            box['error'] = exc
+
+    thread = threading.Thread(target=runner, name='workbuddy-login', daemon=True)
+    thread.start()
+    thread.join()
+    if 'error' in box:
+        raise box['error']
+    return box.get('value')
+
+
+def _request_reload(uid: str, loop: object | None = None) -> None:
+    """让上游加载新落盘的账号（best effort）。
+
+    回投到 `login/start` 记下的循环；拿不到循环时直接调用
+    （`request_reload_or_restart` 会返回 False）——新版上游会在约 5 秒内自己
+    热加载 auths 目录，账号不会因此丢失，只是收录慢一点。
+    """
+    uid = str(uid or '').strip()
+    if not uid:
+        return
+    candidates = (loop, _main_loop)
+    for candidate in candidates:
+        if candidate is None:
+            continue
+        if getattr(candidate, 'is_closed', lambda: True)():
+            continue
+        try:
+            candidate.call_soon_threadsafe(reload.request_reload_or_restart, uid)
+            return
+        except RuntimeError:
+            continue
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    reload.request_reload_or_restart(uid)
+
+
+def _session_view(login_id: str, status: str, message: str,
+                  account: dict | None = None) -> dict:
+    """登录会话视图（客户端只认 `status` / `message` / `account` / `qr`）。"""
+    return {
+        'login_id': str(login_id or ''),
+        'status': status,
+        'message': message,
+        # 授权页自己带二维码：客户端见到空 qr + 非空 url 会直接打开浏览器。
+        'qr': '',
+        'url': '',
+        'account': account,
+    }
+
+
+def _uploaded_account(raw: object) -> dict:
+    """把粘贴进来的账号 JSON 归一成 `write_auth_file` 的入参。
+
+    与面板 `routers/accounts._uploaded_account` 同口径（那一份服务面板的导入 /
+    导出包）。登录器「贴账号 JSON」的嵌套（`{account:{...}, auth:{...}}`）与
+    扁平形状都走这里，避免两处口径分叉。`auth` / `account` / 顶层按该顺序取
+    值，空串视为缺失。
+    """
+    if not isinstance(raw, dict):
+        raise ValueError('账号条目必须是对象')
+    account = raw.get('account') if isinstance(raw.get('account'), dict) else raw
+    auth = raw.get('auth') if isinstance(raw.get('auth'), dict) else raw
+
+    def value(*keys: str) -> object:
+        for source in (auth, account, raw):
+            for key in keys:
+                if source.get(key) not in (None, ''):
+                    return source[key]
+        return ''
+
+    uid = str(value('uid', 'user_id')).strip()
+    access_token = str(value('accessToken', 'access_token')).strip()
+    if not uid:
+        raise ValueError('缺少 uid')
+    if not access_token:
+        raise ValueError('缺少 accessToken')
+
+    absolute_expiry = value('expiresAt', 'expires_at')
+    duration_expiry = value('expiresIn', 'expires_in')
+    try:
+        if absolute_expiry not in (None, ''):
+            absolute_seconds = int(absolute_expiry)
+        else:
+            absolute_seconds = None
+        if absolute_seconds is None and duration_expiry in (None, ''):
+            # 没有到期时间不等于已过期：0 = 未知，交给续期 / 探活去判。
+            expires_at = 0
+        elif absolute_seconds is None:
+            # expiresIn 是**时长**（秒），expiresAt 是 epoch。
+            expires_at = int(time.time()) + int(duration_expiry)
+        else:
+            # 官方 CLI / 桌面端的凭据是毫秒；导入是它们进系统的入口，先归一。
+            expires_at = tencent._normalise_expires_at(absolute_seconds)
+    except (TypeError, ValueError) as exc:
+        raise ValueError('expiresAt 必须是数字') from exc
+    if (absolute_seconds is not None and absolute_seconds < 0) or expires_at < 0:
+        raise ValueError('expiresAt 必须是非负数字')
+
+    result = {
+        'uid': uid,
+        'access_token': access_token,
+        'refresh_token': str(value('refreshToken', 'refresh_token') or ''),
+        'expires_at': expires_at,
+        'domain': str(value('domain') or ''),
+        'realm': str(value('realm') or ''),
+        'enterprise_id': str(value('enterpriseId', 'enterprise_id') or ''),
+        'nickname': str(value('nickname', 'name') or ''),
+        'device_token': str(raw.get('device_token') or ''),
+        'proxy': str(value('proxy') or ''),
+    }
+    # 账号级「不参与定时任务」：有键才透传；缺省交给 write_auth_file 沿用旧值。
+    if 'skip_tasks' in raw:
+        result['skip_tasks'] = raw.get('skip_tasks') is True
+    return result
 
 
 def _retry_after(headers: dict[str, str]) -> int | None:
@@ -58,6 +223,16 @@ class WorkBuddyMemberAdapter(PlatformAdapter):
     # 账号权重由上游池按 `auth.weight` 调度：成员权重只决定组合内选到它的概率。
     pool_weight = True
 
+    # ── 本地登录器能力 ─────────────────────────────────────
+    # 面板里没有账号页（`ui_visible=False`），但本地登录器要能发起扫码登录 /
+    # 粘贴导入账号（账号仍落在上游 workbuddy2api 的 auths 目录里）。
+    login_client_visible = True
+    supports_web_login = True
+    # 登录器据此显示「导入凭据」：粘一整份账号 JSON（uid + accessToken + …）。
+    supports_key_import = True
+    homepage = 'https://www.codebuddy.cn'
+    homepage_intl = 'https://www.workbuddy.ai'
+
     def record_name(self, bare_model: str) -> str:
         """记账用**裸模型名**（`glm-5.2` / `global:gpt-5.6-sol`）。
 
@@ -78,8 +253,183 @@ class WorkBuddyMemberAdapter(PlatformAdapter):
     def list_accounts(self) -> list[dict]:
         return []
 
+    # ── 本地登录器：扫码登录 / 粘贴导入 ────────────────────
+    #
+    # 面板侧的 WorkBuddy 登录走 `routers/accounts.py` 的 `/auth/start`（直连
+    # `tencent`，带签到 / trial / 地区注册等副作用）。登录器只做**最小闭环**：
+    # 打开授权页 → 轮询 state → 把拿到的 token 落进上游 auths 目录 → 触发热
+    # 加载。签到 / trial 由上游自己的定时任务负责，登录器不重复做。
+
+    def login_start(self, *, realm: str | None = None,
+                    mode: str | None = None) -> dict:
+        """发起扫码登录，返回 `{login_id, url, qr, expires_in, realm}`。
+
+        `mode` 只是路由统一签名的一部分：WorkBuddy 只有「打开授权页扫码 / 手机
+        号」这一种，传什么都按它处理。`qr` 留空——授权页自己带二维码，客户端
+        见到空 `qr` + 非空 `url` 会直接打开默认浏览器（`ApplyStarted`）。
+        """
+        region = 'global' if str(realm or '').strip().lower() == 'global' else 'cn'
+        loop = _capture_loop()
+        try:
+            started = _run_sync(tencent.start_login(region))
+        except RuntimeError as exc:
+            # tencent 把网络层失败翻成了可执行的中文提示；统一成 PlatformError，
+            # 路由才会回 502（而不是 500 的英文 Internal Server Error）。
+            raise PlatformError(str(exc), status=502, code='login_network') from exc
+        state = str(started.get('state') or '')
+        if not state:
+            raise PlatformError('没有拿到 WorkBuddy 授权会话，请重试',
+                                status=502, code='login_failed')
+        if loop is not None:
+            # 惰性清理：被放弃的会话（用户关掉客户端，再没人来 poll）不会自己
+            # 出队。tencent 那边同样按 state 留到被 poll / 超时，所以这里用它的
+            # 登记表当权威——它不认识的 state 我们也不必再记循环。
+            for stale in [s for s in _state_loops if not tencent.is_pending(s)]:
+                _state_loops.pop(stale, None)
+            _state_loops[state] = loop
+        return {
+            'login_id': state,
+            'status': 'pending',
+            'message': '请用 WorkBuddy 手机客户端扫码，或在授权页完成登录',
+            'qr': '',
+            'url': str(started.get('authUrl') or ''),
+            'realm': str(started.get('realm') or region),
+            'expires_in': int(tencent.STATE_TTL),
+            'account': None,
+        }
+
+    def login_poll(self, login_id: str) -> dict:
+        state = str(login_id or '').strip()
+        if not state:
+            return _session_view('', 'expired', '二维码已失效，请重新开始')
+        try:
+            result = _run_sync(tencent.poll_login(state))
+        except RuntimeError as exc:
+            raise PlatformError(str(exc), status=502, code='login_network') from exc
+        status = str(result.get('status') or '')
+        if status == 'ready':
+            return self._finish_login(state, result)
+        if status == 'waiting':
+            return _session_view(state, 'pending', '等待扫码授权…')
+        if status == 'realm_mismatch':
+            return _session_view(
+                state, 'error', '登录版本与发起时不一致，请重新开始')
+        # expired / invalid / 其它：state 不存在（进程重启 / 已用过 / 超时）。
+        _state_loops.pop(state, None)
+        if status == 'expired':
+            return _session_view(state, 'expired', '二维码已失效，请重新开始')
+        return _session_view(state, 'expired', '登录会话不存在或已过期，请重新开始')
+
+    def login_cancel(self, login_id: str) -> bool:
+        state = str(login_id or '').strip()
+        if not state:
+            return False
+        _state_loops.pop(state, None)
+        existed = tencent.is_pending(state)
+        tencent.drop_state(state)
+        return existed
+
+    def _finish_login(self, state: str, result: dict) -> dict:
+        """把 ready 的 token 落盘、记账、触发热加载。写盘失败**不丢** state。
+
+        不丢 state 的理由与面板 `_save_and_finish` 一致（issue #26）：落盘失败
+        多半是目录权限，用户修好后重试同一张码应当能成功，而不是被引导去重新
+        扫码——腾讯侧其实已经授权成功了。
+        """
+        uid = str(result.get('uid') or '').strip()
+        if not uid:
+            raise PlatformError('登录成功但没有拿到账号标识，请重试',
+                                status=502, code='login_no_uid')
+        account = {
+            'uid': uid,
+            'access_token': str(result.get('access_token') or ''),
+            'refresh_token': str(result.get('refresh_token') or ''),
+            'expires_at': int(result.get('expires_at') or 0),
+            'domain': str(result.get('domain') or ''),
+            'realm': str(result.get('realm') or 'cn'),
+            'enterprise_id': str(result.get('enterprise_id') or ''),
+            'nickname': str(result.get('nickname') or ''),
+            'proxy': str(result.get('proxy') or ''),
+        }
+        auth_dir = Path(upstreamsvc.default_upstream()['auth_dir'])
+        try:
+            filename, existed = tencent.write_auth_file(account, auth_dir)
+        except OSError as exc:
+            raise PlatformError(
+                f'账号已授权成功，但写入账号文件失败：{exc}',
+                status=500, code='login_write_failed') from exc
+        except ValueError as exc:
+            raise PlatformError(
+                f'账号已授权成功，但返回的账号标识形态异常，已拒绝写入：{exc}',
+                status=500, code='login_write_failed') from exc
+
+        if not existed:
+            try:
+                db.record_account_added(uid, auth_dir)
+            except Exception:  # noqa: BLE001 —— 记账失败不影响登录成功
+                logger.debug('record_account_added failed for %s', uid, exc_info=True)
+        try:
+            creditsvc.clear_session_dead(uid)
+        except Exception:  # noqa: BLE001
+            logger.debug('clear_session_dead failed for %s', uid, exc_info=True)
+
+        loop = _state_loops.pop(state, None)
+        tencent.drop_state(state)
+        _request_reload(uid, loop)
+        return _session_view(
+            state, 'success', '登录成功',
+            account={
+                'platform': self.name,
+                'uid': uid,
+                'label': account['nickname'] or uid,
+                'nickname': account['nickname'],
+                'realm': resolve_realm(account['realm'], account['domain']),
+                'enterprise_id': account['enterprise_id'],
+                'file': filename,
+                'updated': existed,
+            })
+
     def import_account(self, payload: dict) -> dict:
-        raise self._pool_only()
+        """粘贴账号 JSON 导入（嵌套 `{account, auth}` 或扁平形状都认）。
+
+        落盘格式与扫码登录完全一致（`tencent.write_auth_file`），导入的号能被
+        上游池直接加载。字段归一化沿用面板 `accounts._uploaded_account` 的口径
+        （毫秒 expiresAt、expiresIn 时长、缺 uid / accessToken 报错）。返回脱敏
+        账号（只含 uid / label 等，不含明文 token）。
+        """
+        account = _uploaded_account(payload)
+        auth_dir = Path(upstreamsvc.default_upstream()['auth_dir'])
+        try:
+            filename, existed = tencent.write_auth_file(account, auth_dir)
+        except OSError as exc:
+            raise PlatformError(f'写入账号文件失败：{exc}', status=500,
+                                code='login_write_failed') from exc
+        except ValueError as exc:
+            raise PlatformError(f'账号标识或凭据形态异常：{exc}', status=400,
+                                code='invalid_account') from exc
+
+        if not existed:
+            try:
+                db.record_account_added(account['uid'], auth_dir)
+            except Exception:  # noqa: BLE001
+                logger.debug('record_account_added failed for %s',
+                             account['uid'], exc_info=True)
+        try:
+            creditsvc.clear_session_dead(account['uid'])
+        except Exception:  # noqa: BLE001
+            logger.debug('clear_session_dead failed for %s',
+                         account['uid'], exc_info=True)
+        _request_reload(account['uid'])
+        return {
+            'platform': self.name,
+            'uid': account['uid'],
+            'label': account['nickname'] or account['uid'],
+            'nickname': account['nickname'],
+            'realm': resolve_realm(account['realm'], account['domain']),
+            'enterprise_id': account['enterprise_id'],
+            'file': filename,
+            'updated': existed,
+        }
 
     def delete_account(self, account_id: str) -> bool:
         raise self._pool_only()

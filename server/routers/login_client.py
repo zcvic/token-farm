@@ -57,7 +57,8 @@ def _adapter(name: str):
     adapter = get_platform(name)
     if adapter is None:
         raise HTTPException(status_code=404, detail=f'未知平台 {name!r}')
-    if not getattr(adapter, 'ui_visible', True):
+    if not (getattr(adapter, 'ui_visible', True)
+            or getattr(adapter, 'login_client_visible', False)):
         raise HTTPException(status_code=400, detail=f'{adapter.label} 不是可登录平台')
     return adapter
 
