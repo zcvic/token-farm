@@ -235,17 +235,18 @@ SESSION_DEAD_CODES = {200009}
 # 都是 IAM 侧的业务/服务错误，**不是**登录失效，不能把账号标成 401。
 IAM_CONFIRM_REQUIRED_CODE = 200901
 IAM_BUSINESS_CODES = {200901, 200902, 200903, 200904, 200905}
-# 身份校验失败文案（仅在 401/403 时与状态码共同判定；2026-12 补充中文登录态文案）。
+# 身份校验失败文案：英文强标记语义明确，直接判 DEAD；中文文案（登录态已失效 /
+# 凭证已失效 / 请重新登录）过宽，仅在 HTTP 401/403 鉴权上下文才判 DEAD，
+# 其余一律降级为临时错误（不硬禁用健康凭证，见 COD-312）。
 IDENTITY_MARKERS = (
     'identity could not be verified', 'invalid token',
     'unauthorized', 'token authentication failed',
-    '登录态已失效', '凭证已失效', '请重新登录',
 )
+IDENTITY_PHRASES = ('登录态已失效', '凭证已失效', '请重新登录')
 # 额度/积分耗尽的业务码：`1000007` 归 402 积分不足（等次日积分恢复，不硬禁用）。
 CREDIT_CODES = {1000007}
 # Kimi-K3 采样约束：仅当请求体显式带该键且数值不等于期望值时才改写；
-# 未提供不新增，bool / 非数值不处理。
-KIMI_K3_MODEL_MARKERS = ('kimi-k3', 'kimi_k3')
+# 未提供不新增，bool / 非数值不处理。模型名按规范化分段匹配（COD-313）。
 KIMI_K3_SAMPLING_CONSTRAINTS = {
     'top_p': 0.95,
     'presence_penalty': 0,

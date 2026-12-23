@@ -574,28 +574,77 @@ class RaccoonProtocolTest(unittest.TestCase):
         self.assertEqual(body['top_p'], 0.95)
         self.assertIs(body['presence_penalty'], True)
         self.assertEqual(body['frequency_penalty'], '0.3')
-        # 其他模型不动。
-        other = client.chat_body({'model': 'sn-glm-5-3', 'messages': [],
-                                  'top_p': 0.7})
-        self.assertEqual(other['top_p'], 0.7)
+        # 其他模型不动（仅含子串、非独立分段的模型名也不能误伤，COD-313）。
+        for model in ('sn-glm-5-3', 'kimi-k30', 'not-kimi-k3', 'kimi-k3x',
+                      'my-kimi-k3-old', 'kimi-k2.7'):
+            with self.subTest(model=model):
+                other = client.chat_body({'model': model, 'messages': [],
+                                          'top_p': 0.7,
+                                          'presence_penalty': 0.5,
+                                          'frequency_penalty': 0.3})
+                self.assertEqual(other['top_p'], 0.7)
+                self.assertEqual(other['presence_penalty'], 0.5)
+                self.assertEqual(other['frequency_penalty'], 0.3)
+        # 规范化分段匹配：大小写 / 下划线 / 点 / 渠道与厂商前缀。
+        for model in ('kimi-k3', 'Kimi_K3', 'kimi-k3-preview',
+                      'provider:kimi-k3', 'moonshotai/kimi-k3',
+                      'Kimi-K3.1-Pro', 'sn-kimi_k3', 'KIMI_K3_TEST'):
+            with self.subTest(model=model):
+                hit = client.chat_body({
+                    'model': model, 'messages': [],
+                    'top_p': 0.7, 'presence_penalty': 0.5,
+                    'frequency_penalty': 0.3,
+                })
+                self.assertEqual(hit['top_p'], 0.95)
+                self.assertEqual(hit['presence_penalty'], 0)
+                self.assertEqual(hit['frequency_penalty'], 0)
 
     def test_classify_session_dead_code_and_markers_are_login_expired(self) -> None:
         for payload in (
                 {'code': 200009, 'message': 'session invalid'},
                 {'error': {'code': 200009, 'message': '请重新登录'}},
-                {'code': 'soft_rate', 'message': '登录态已失效，请重新登录'},
                 {'error': {'code': 'invalid_token',
-                           'message': '凭证已失效'}}):
+                           'message': 'identity could not be verified'}}):
             with self.subTest(payload=payload):
                 error = client.classify(200, payload)
                 assert error is not None
                 self.assertEqual(error.status, 401)
                 self.assertEqual(error.code, 'login_expired')
+        # 401/403 鉴权上下文 + 中文文案才算 DEAD。
+        auth = client.classify(403, {'message': '凭证已失效'})
+        assert auth is not None
+        self.assertEqual(auth.status, 401)
+        self.assertEqual(auth.code, 'login_expired')
         # 只在 401/403 才据身份文案判失效；429 带同样文案仍走限流。
         rate = client.classify(429, {'message': 'unauthorized too many'})
         assert rate is not None
         self.assertEqual(rate.status, 429)
         self.assertNotEqual(rate.code, 'login_expired')
+
+    def test_classify_chinese_identity_phrases_need_auth_context(self) -> None:
+        """中文身份失效文案过宽：仅 401/403 鉴权上下文才算 DEAD（COD-312）。
+
+        普通业务错误 / 用户回显命中同一句话不能硬禁用健康凭证。
+        """
+        for phrase in ('登录态已失效', '凭证已失效', '请重新登录'):
+            with self.subTest(phrase=phrase):
+                # 流内信封（HTTP 200 / 非鉴权上下文）不判 DEAD。
+                envelope = client.classify(200, {'error': {'message': phrase}})
+                assert envelope is not None
+                self.assertNotEqual(envelope.code, 'login_expired')
+                # 非 401/403 的 HTTP 状态一律不判 DEAD。
+                for status in (400, 429):
+                    other = client.classify(status, {'message': phrase})
+                    assert other is not None
+                    self.assertNotEqual(other.code, 'login_expired')
+        self.assertNotEqual(
+            client.classify(400, {'message': '参数错误：请重新登录后再试'}).code,
+            'login_expired')
+        # 英文强语义标记在信封里仍判 DEAD。
+        wrong = client.classify(200, {'error': {'message': 'Invalid token'}})
+        assert wrong is not None
+        self.assertEqual(wrong.status, 401)
+        self.assertEqual(wrong.code, 'login_expired')
 
     def test_classify_credit_code_1000007_is_insufficient_credits(self) -> None:
         error = client.classify(

@@ -303,6 +303,19 @@ def _rate_limit_kind(payload: object) -> str:
     return ''
 
 
+def _is_identity_failure(text: str, status: int | None = None) -> bool:
+    """身份/凭证失效判定（COD-312）。
+
+    英文强标记语义明确，直接命中；中文文案（登录态已失效 / 凭证已失效 /
+    请重新登录）过宽，只有叠加鉴权失败上下文（HTTP 401/403）才算 DEAD。
+    流内信封（HTTP 200 / status=None）无法证明来自鉴权路径，中文文案一律
+    不判 DEAD，交给常规失败统计与冷却。
+    """
+    if any(marker.lower() in text for marker in C.IDENTITY_MARKERS):
+        return True
+    return status in (401, 403) and any(p in text for p in C.IDENTITY_PHRASES)
+
+
 def classify(status: int, payload: object,
              fallback: str = '小浣熊上游返回错误') -> PlatformError | None:
     """上游失败 → 带 HTTP 语义的 `PlatformError`；成功返回 None。
@@ -341,8 +354,8 @@ def classify(status: int, payload: object,
         return PlatformError(message, status=429, code='rate_limited',
                              retry_after=seconds, payload=payload)
     error_envelope = status < 400 and _choices_of(payload) is None
-    if (status in (401, 403) or error_envelope) and any(
-            marker.lower() in text for marker in C.IDENTITY_MARKERS):
+    if (status in (401, 403) or error_envelope) \
+            and _is_identity_failure(text, status):
         return PlatformError(message, status=401, code='login_expired',
                              payload=payload)
     # 额度/积分耗尽的业务码：与 402 同归积分不足（等次日恢复，不硬禁用）。
@@ -1176,14 +1189,34 @@ def _payload_snippet(payload: object, limit: int = 200) -> str:
     return ' '.join(text.split())[:limit]
 
 
+#: 模型名分段归一分隔符：下划线 / 点 / 空白统一成连字符（小写在前）。
+_MODEL_SEP = re.compile(r'[_.\s]+')
+
+
+def _is_kimi_k3(model: str) -> bool:
+    """`model` 是否 Kimi-K3：按规范化后的独立分段判定（COD-313）。
+
+    先规范化模型名：小写、去掉渠道/厂商前缀（路径 `vendor/model` 与冒号
+    `vendor:model` 取末段，小浣熊的 `sn-` 厂商前缀），再把 `_` / `.` / 空白
+    统一成连字符。只有规范化后等于 `kimi-k3` 或以 `kimi-k3-` 开头（版本 /
+    变体后缀）才算命中——`kimi-k30`、`not-kimi-k3`、`my-kimi-k3-old` 等只含
+    子串的名字不会被误判改写采样参数。
+    """
+    name = str(model or '').strip().lower()
+    name = name.rsplit('/', 1)[-1].rsplit(':', 1)[-1]
+    if name.startswith('sn-'):
+        name = name[len('sn-'):]
+    name = _MODEL_SEP.sub('-', name)
+    return name == 'kimi-k3' or name.startswith('kimi-k3-')
+
+
 def _apply_sampling_constraints(payload: dict, model: str) -> None:
     """按模型名改写已知采样参数约束（Kimi-K3 只认 `top_p=0.95`、惩罚项 0）。
 
     仅当请求体**显式包含**该键且数值不等于期望值时才改写；未提供不新增，
     bool / 非数值不处理，其他模型不动。
     """
-    lowered = str(model or '').strip().lower()
-    if not any(token in lowered for token in C.KIMI_K3_MODEL_MARKERS):
+    if not _is_kimi_k3(model):
         return
     for key, want in C.KIMI_K3_SAMPLING_CONSTRAINTS.items():
         if key not in payload:
