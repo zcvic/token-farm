@@ -44,7 +44,8 @@ from ..base import PlatformError
 from . import catalog, constants as C, dpop, signer
 
 __all__ = [
-    'maas_base', 'shape_body', 'chat', 'open_chat', 'fetch_models',
+    'maas_base', 'shape_body', 'retry_after_81001', 'chat', 'open_chat',
+    'fetch_models',
     'fetch_token_rates', 'fetch_subscription', 'bonus_claim',
     'refresh_sts', 'fetch_permission', 'subscribe_client_model_info',
     'fetch_iam_v3', 'refresh_derived', 'has_complete_model_info',
@@ -183,22 +184,124 @@ def should_refresh(expires_at: float, issued_at: float = 0.0,
 
 
 # ── 请求体 ──────────────────────────────────────────────────
-def shape_body(payload: dict) -> dict:
-    """补成上游客户端形态（只动 `stream_options`，其余原样）。
+# 实测（officeace2api / magpie）：glm-5.3 族拒绝思考参数，带了整条请求 400。
+NO_THINKING_MODELS = frozenset(
+    {'glm-5.3', 'glm-5.3-test', 'glm-5.3-zx', 'glm-5-test'})
+STRIP_WHEN_NO_THINKING = ('thinking', 'enable_thinking', 'reasoning_effort',
+                          'stream_options')
+# 相反：始终思考的模型不支持关闭（ModelArts.81001），只能去掉关闭参数。
+ALWAYS_THINKING_MODELS = frozenset({'glm-5.3-flash'})
+# 网关把 max_tokens 同时算作思考与回答的预算：给推理留出余量，但极小值
+# （agent 明确只要 1 个 token）保持原样。
+TINY_MAX_TOKENS = 16
+THINKING_ALLOWANCE = 1024
+# 网关按模型限制输出上限（ModelArts.81001「限制数值范围[1,131072]」）。
+OA_MAX_OUTPUT_TOKENS = 131072
+# 额度 / 积分耗尽：上游可能包成 403/400，这里按响应正文识别。
+EXHAUSTED_PATTERN = re.compile(
+    r'insufficient (?:points?|quota|balance)|points? (?:exhausted|ran out)|'
+    r'积分(?:不足|已用尽)', re.I)
 
-    上游是原生 OpenAI 兼容：`reasoning_content` / 工具调用帧 / usage 都走
-    标准字段，不做协议转换。流式下补 `stream_options.include_usage`，末尾才有
-    usage 帧（记账要用）。
+
+def shape_body(payload: dict) -> dict:
+    """修整成上游网关能稳定接受的形状。
+
+    上游是原生 OpenAI 兼容协议，这里**不转换**任何字段，只做几处实测
+    必须的修补（口径与 magpie / officeace2api 一致）：
+
+      · glm-5.3 族剥掉思考参数（thinking / enable_thinking / reasoning_effort
+        / stream_options），因为它们拒绝；
+      · glm-5.3-flash 等始终思考的模型剥掉「关闭思考」的取值，让模型走默认；
+      · max_tokens 给推理留 1024 余量并钳在 131072 内（tiny 值原样保留）；
+      · temperature 钳到 [0, 2]，top_p 钳到 [0, 1]；
+      · 流式补 `stream_options.include_usage`（记账用），非流式去掉它。
     """
     if not isinstance(payload, dict):
         return payload
     out = {**payload}
+    model = str(out.get('model') or '').strip()
+    if model in NO_THINKING_MODELS:
+        for key in STRIP_WHEN_NO_THINKING:
+            out.pop(key, None)
+    if model.lower() in ALWAYS_THINKING_MODELS:
+        if out.get('enable_thinking') is False:
+            out.pop('enable_thinking', None)
+        thinking = out.get('thinking')
+        if isinstance(thinking, dict) and str(
+                thinking.get('type') or '').strip().lower() == 'disabled':
+            out.pop('thinking', None)
+        if str(out.get('reasoning_effort') or '').strip().lower() == 'none':
+            out.pop('reasoning_effort', None)
+    given = out.get('max_tokens')
+    if (isinstance(given, (int, float)) and not isinstance(given, bool)
+            and given >= TINY_MAX_TOKENS):
+        out['max_tokens'] = int(min(given + THINKING_ALLOWANCE,
+                                    OA_MAX_OUTPUT_TOKENS))
+    temperature = out.get('temperature')
+    if isinstance(temperature, (int, float)) and not isinstance(
+            temperature, bool):
+        out['temperature'] = max(0, min(2, temperature))
+    top_p = out.get('top_p')
+    if isinstance(top_p, (int, float)) and not isinstance(top_p, bool):
+        out['top_p'] = max(0, min(1, top_p))
     if out.get('stream'):
         if out.get('stream_options') is None:
             out['stream_options'] = {'include_usage': True}
     else:
         out.pop('stream_options', None)
     return out
+
+
+def _error_text(error: PlatformError) -> str:
+    parts = [str(getattr(error, 'message', '') or '')]
+    payload = getattr(error, 'payload', None)
+    if payload is not None:
+        try:
+            parts.append(payload if isinstance(payload, str)
+                         else json.dumps(payload, ensure_ascii=False))
+        except (TypeError, ValueError):
+            pass
+    return ' '.join(parts)
+
+
+def retry_after_81001(body: dict, error: PlatformError) -> dict | None:
+    """`ModelArts.81001` 的自适应重试体；没有可修的就返回 None。
+
+      · 报文点名 max_tokens 超限且给了 `[1,N]`：按 N 再发一次；
+      · 否则是始终思考的模型拒绝关闭思考：去掉思考参数按模型默认重发一次。
+    """
+    if getattr(error, 'status', 0) != 400:
+        return None
+    text = _error_text(error)
+    if 'modelarts.81001' not in text.lower():
+        return None
+    if 'max_tokens' in text.lower():
+        match = re.search(r'\[1,(\d+)\]', text)
+        cap = int(match.group(1)) if match else 0
+        given = body.get('max_tokens')
+        if (cap > 0 and isinstance(given, (int, float))
+                and not isinstance(given, bool) and given > cap):
+            return {**body, 'max_tokens': cap}
+        return None
+    stripped = {key: value for key, value in body.items()
+                if key not in ('thinking', 'enable_thinking',
+                               'reasoning_effort')}
+    return stripped if len(stripped) != len(body) else None
+
+
+def explain_error(error: PlatformError) -> PlatformError:
+    """积分耗尽的上游拒绝统一成 402 / `credits_exhausted`，避免被当成登录失效。"""
+    if getattr(error, 'code', '') == 'credits_exhausted':
+        return error
+    if getattr(error, 'status', 0) == 402:
+        return PlatformError(
+            f'{error.message}：该账号积分不足或已用尽，请查看套餐余额或切换账号',
+            status=402, code='credits_exhausted', payload=error.payload)
+    if EXHAUSTED_PATTERN.search(_error_text(error)):
+        return PlatformError(
+            f'{error.message}：该账号积分不足或已用尽，请查看套餐余额或切换账号',
+            status=402, code='credits_exhausted', payload=error.payload)
+    return error
 
 
 def _model_headers(auth: object) -> dict[str, str]:
@@ -241,19 +344,46 @@ async def open_chat(auth: object, payload: dict, *, proxy: str | None = None,
                     idle_timeout: float = C.CHAT_IDLE_TIMEOUT) -> httpx.Response:
     body = shape_body(dict(payload or {}))
     headers = {**_model_headers(auth), 'Accept': 'text/event-stream'}
-    return await gw.open_stream(maas_base(auth) + C.CHAT_PATH, headers=headers,
-                                body=body, proxy=proxy,
-                                idle_timeout=idle_timeout, lane=_LANE,
-                                label=_LABEL)
+    url = maas_base(auth) + C.CHAT_PATH
+
+    async def send(send_body: dict) -> httpx.Response:
+        return await gw.open_stream(url, headers=headers, body=send_body,
+                                    proxy=proxy, idle_timeout=idle_timeout,
+                                    lane=_LANE, label=_LABEL)
+
+    try:
+        return await send(body)
+    except PlatformError as first:
+        retry = retry_after_81001(body, first)
+        if retry is None:
+            raise explain_error(first) from first
+        try:
+            return await send(retry)
+        except PlatformError as second:
+            raise explain_error(second) from second
 
 
 async def chat(auth: object, payload: dict, *, proxy: str | None = None,
                timeout: float = C.CHAT_TIMEOUT) -> dict:
     body = shape_body(dict(payload or {}))
-    return await gw.chat_json(maas_base(auth) + C.CHAT_PATH,
-                              headers=_model_headers(auth), body=body,
-                              proxy=proxy, timeout=timeout, lane=_LANE,
-                              label=_LABEL)
+    headers = _model_headers(auth)
+    url = maas_base(auth) + C.CHAT_PATH
+
+    async def send(send_body: dict) -> dict:
+        return await gw.chat_json(url, headers=headers, body=send_body,
+                                  proxy=proxy, timeout=timeout, lane=_LANE,
+                                  label=_LABEL)
+
+    try:
+        return await send(body)
+    except PlatformError as first:
+        retry = retry_after_81001(body, first)
+        if retry is None:
+            raise explain_error(first) from first
+        try:
+            return await send(retry)
+        except PlatformError as second:
+            raise explain_error(second) from second
 
 
 # ── 订阅面（V11 签名）──────────────────────────────────────

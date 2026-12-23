@@ -309,6 +309,111 @@ class ClientShapeTest(unittest.TestCase):
         # 原生 OpenAI 协议：不做任何形状转换。
         self.assertEqual(plain['model'], 'glm-5.3')
 
+    def test_shape_body_mends_magpie_quirks(self) -> None:
+        # glm-5.3 族剥思考参数；流式仍补默认 stream_options。
+        glm = client.shape_body({
+            'model': 'glm-5.3', 'stream': True,
+            'thinking': {'type': 'enabled'}, 'enable_thinking': True,
+            'reasoning_effort': 'high', 'stream_options': {'x': 1}})
+        for key in ('thinking', 'enable_thinking', 'reasoning_effort'):
+            self.assertNotIn(key, glm)
+        self.assertEqual(glm['stream_options'], {'include_usage': True})
+        # 其他模型保留思考参数。
+        other = client.shape_body({
+            'model': 'deepseek-v4.1-flash', 'stream': True,
+            'thinking': {'type': 'enabled'}})
+        self.assertEqual(other['thinking'], {'type': 'enabled'})
+        # 始终思考的模型：关闭类取值去掉，其余保留。
+        flash = client.shape_body({
+            'model': 'glm-5.3-flash', 'enable_thinking': False,
+            'thinking': {'type': 'disabled'}, 'reasoning_effort': 'none',
+            'stream': True})
+        for key in ('enable_thinking', 'thinking', 'reasoning_effort'):
+            self.assertNotIn(key, flash)
+        kept = client.shape_body({
+            'model': 'glm-5.3-flash', 'thinking': {'type': 'enabled'},
+            'reasoning_effort': 'low'})
+        self.assertEqual(kept['thinking'], {'type': 'enabled'})
+        self.assertEqual(kept['reasoning_effort'], 'low')
+
+    def test_shape_body_bumps_and_clamps_budget(self) -> None:
+        self.assertEqual(
+            client.shape_body({'model': 'x', 'max_tokens': 64})['max_tokens'],
+            64 + client.THINKING_ALLOWANCE)
+        self.assertEqual(
+            client.shape_body({'model': 'x', 'max_tokens': 1})['max_tokens'],
+            1)
+        self.assertEqual(
+            client.shape_body({'model': 'x', 'max_tokens': 131072})[
+                'max_tokens'],
+            client.OA_MAX_OUTPUT_TOKENS)
+        self.assertNotIn('max_tokens',
+                         client.shape_body({'model': 'x'}))
+        clamped = client.shape_body({
+            'model': 'x', 'temperature': 9, 'top_p': -1})
+        self.assertEqual(clamped['temperature'], 2)
+        self.assertEqual(clamped['top_p'], 0)
+        self.assertEqual(
+            client.shape_body({'model': 'x', 'temperature': -3})[
+                'temperature'], 0)
+
+    def test_retry_after_81001_adapts_budget_or_thinking(self) -> None:
+        err = PlatformError(
+            'ModelArts.81001 max_tokens参数非法：限制数值范围[1,8192]',
+            status=400, code='bad_request')
+        out = client.retry_after_81001({'max_tokens': 32000}, err)
+        self.assertEqual(out['max_tokens'], 8192)
+        # 已在限内 / 不是 81001 / 非 400 都不重发。
+        self.assertIsNone(client.retry_after_81001({'max_tokens': 4096}, err))
+        self.assertIsNone(client.retry_after_81001(
+            {'max_tokens': 32000},
+            PlatformError('other', status=400, code='bad_request')))
+        self.assertIsNone(client.retry_after_81001(
+            {'max_tokens': 32000},
+            PlatformError('ModelArts.81001', status=403, code='login_expired')))
+        always = PlatformError(
+            'ModelArts.81001 该模型始终思考，不支持关闭思考',
+            status=400, code='bad_request')
+        stripped = client.retry_after_81001(
+            {'thinking': {'type': 'disabled'}, 'enable_thinking': False,
+             'reasoning_effort': 'none', 'model': 'glm-5.3-flash'}, always)
+        self.assertEqual(stripped, {'model': 'glm-5.3-flash'})
+        self.assertIsNone(client.retry_after_81001(
+            {'model': 'glm-5.3-flash'}, always))
+
+    def test_explain_error_maps_exhausted_credits_to_402(self) -> None:
+        err = client.explain_error(PlatformError(
+            'Insufficient points', status=401, code='login_expired'))
+        self.assertEqual(err.status, 402)
+        self.assertEqual(err.code, 'credits_exhausted')
+        self.assertIn('积分不足', err.message)
+        # 普通 403 保持原样，不误判成积分耗尽。
+        plain = client.explain_error(PlatformError(
+            'forbidden', status=401, code='login_expired'))
+        self.assertEqual(plain.code, 'login_expired')
+
+    def test_open_chat_retries_once_on_81001(self) -> None:
+        bodies: list[dict] = []
+
+        async def fake_open_stream(url, *, headers, body, **kwargs):
+            bodies.append(body)
+            if len(bodies) == 1:
+                raise PlatformError(
+                    'ModelArts.81001 max_tokens invalid [1,4096]',
+                    status=400, code='bad_request')
+            return object()
+
+        auth = {'modelAppKey': _APP_KEY, 'modelAppSecret': _APP_SECRET}
+        with mock.patch.object(client.gw, 'open_stream',
+                               new=fake_open_stream):
+            out = _async_run(client.open_chat(
+                auth, {'model': 'glm-5.3', 'max_tokens': 8000,
+                       'stream': True}))
+        self.assertIsNotNone(out)
+        self.assertEqual(len(bodies), 2)
+        self.assertEqual(bodies[0]['max_tokens'], 8000 + 1024)
+        self.assertEqual(bodies[1]['max_tokens'], 4096)
+
     def test_should_refresh_uses_half_life(self) -> None:
         now = 1000.0
         self.assertFalse(client.should_refresh(now + 400, now - 100, now=now))
