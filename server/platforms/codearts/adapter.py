@@ -1257,23 +1257,35 @@ class CodeArtsAdapter(PlatformAdapter):
 
         # 上游会把「拼写不匹配」报成权限错误（`tm.000010051`）。换一种拼写
         # 重试一次，成功就记住——同一账号后续请求直接命中。
+        # `thinking` 是本端形状修补加的：个别模型不认它时，去掉再发一次
+        # （与 magpie 的 injected 回退同口径），不把请求失败甩给客户端。
         key = (upstream.lower(), benefit)
         first = self._model_ids.get(key) or upstream
         alternate = upstream if first != upstream else _other_spelling(upstream)
 
-        try:
-            stream = await self._open(
-                cred, {**payload, 'model': first}, chat_id=chat_id,
+        async def send(send_model: str,
+                       send_body: dict) -> client.ChatStream:
+            return await self._open(
+                cred, {**send_body, 'model': send_model}, chat_id=chat_id,
                 benefit=benefit, proxy=proxy,
                 idle_timeout=float(runtime['idle_timeout']))
-            self._model_ids[key] = first
+
+        try:
+            try:
+                stream = await send(first, payload)
+                self._model_ids[key] = first
+            except PlatformError as exc:
+                if (exc.status != 400
+                        or 'thinking' not in str(exc.message).lower()
+                        or 'thinking' not in payload):
+                    raise
+                payload = {k: v for k, v in payload.items() if k != 'thinking'}
+                stream = await send(first, payload)
+                self._model_ids[key] = first
         except PlatformError as exc:
             if alternate == first or not C.is_model_error(exc.message):
                 raise
-            stream = await self._open(
-                cred, {**payload, 'model': alternate}, chat_id=chat_id,
-                benefit=benefit, proxy=proxy,
-                idle_timeout=float(runtime['idle_timeout']))
+            stream = await send(alternate, payload)
             self._model_ids[key] = alternate
 
         if not want_stream:

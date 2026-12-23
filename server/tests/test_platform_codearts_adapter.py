@@ -595,6 +595,76 @@ class ChatProtocolTest(unittest.TestCase):
         self.assertTrue(body['tool_stream'])
         self.assertEqual(body['max_tokens'], 10)
 
+    def test_build_chat_body_merges_consecutive_turns(self) -> None:
+        messages = [
+            {'role': 'user', 'content': 'hi'},
+            {'role': 'user', 'content': 'hello'},
+            {'role': 'assistant', 'content': 'ok'},
+            {'role': 'tool', 'tool_call_id': 't1', 'content': 'r'},
+            {'role': 'user', 'content': [
+                {'type': 'text', 'text': 'a'}, {'type': 'text', 'text': 'b'}]},
+            {'role': 'user', 'content': 'c'},
+        ]
+        body = client.build_chat_body(messages, 'GLM-5.2', 'a' * 32)
+        merged = body['messages']
+        self.assertEqual(merged[0]['content'], 'hi\n\nhello')
+        self.assertEqual(merged[1]['role'], 'assistant')
+        self.assertEqual(merged[2]['role'], 'tool')
+        self.assertEqual(merged[3]['content'], [
+            {'type': 'text', 'text': 'a'},
+            {'type': 'text', 'text': 'b'},
+            {'type': 'text', 'text': 'c'}])
+        # 入参不被修改。
+        self.assertEqual(messages[0]['content'], 'hi')
+        # 带 tool_calls 的 assistant 不参与合并。
+        with_calls = [
+            {'role': 'assistant', 'content': None,
+             'tool_calls': [{'id': 'c1', 'type': 'function',
+                             'function': {'name': 'f', 'arguments': '{}'}}]},
+            {'role': 'assistant', 'content': 'x'},
+        ]
+        out = client.build_chat_body(with_calls, 'GLM-5.2', 'a' * 32)
+        self.assertEqual(len(out['messages']), 2)
+
+    def test_build_chat_body_sanitizes_seed_and_stop(self) -> None:
+        messages = [{'role': 'user', 'content': 'hi'}]
+        bad = client.build_chat_body(
+            messages, 'GLM-5.2', 'a' * 32,
+            options={'seed': 42, 'stop': ['a', 'b']})
+        self.assertNotIn('seed', bad)
+        self.assertNotIn('stop', bad)
+        good = client.build_chat_body(
+            messages, 'GLM-5.2', 'a' * 32,
+            options={'seed': 1, 'stop': ['END']})
+        self.assertEqual(good['seed'], 1)
+        self.assertEqual(good['stop'], 'END')
+        # max_completion_tokens 透传（本地校验也认这个字段）。
+        long = client.build_chat_body(
+            messages, 'GLM-5.2', 'a' * 32,
+            options={'max_completion_tokens': 1024})
+        self.assertEqual(long['max_completion_tokens'], 1024)
+
+    def test_build_chat_body_thinking_defaults(self) -> None:
+        messages = [{'role': 'user', 'content': 'hi'}]
+        plain = client.build_chat_body(messages, 'GLM-5.2', 'a' * 32)
+        self.assertEqual(plain['thinking'], {'type': 'enabled'})
+        glm = client.build_chat_body(messages, 'glm-5.3', 'a' * 32)
+        self.assertEqual(glm['thinking'], {'type': 'disabled'})
+        tools = [{'type': 'function',
+                  'function': {'name': 'f', 'parameters': {}}}]
+        deepseek = client.build_chat_body(
+            messages, 'deepseek-v4.1-flash', 'a' * 32,
+            options={'tools': tools})
+        self.assertEqual(deepseek['thinking'], {'type': 'disabled'})
+        off = client.build_chat_body(
+            messages, 'GLM-5.2', 'a' * 32,
+            options={'reasoning_effort': 'none'})
+        self.assertEqual(off['thinking'], {'type': 'disabled'})
+        explicit = client.build_chat_body(
+            messages, 'GLM-5.2', 'a' * 32,
+            options={'thinking': {'type': 'disabled'}})
+        self.assertEqual(explicit['thinking'], {'type': 'disabled'})
+
     def test_chat_id_is_32_hex(self) -> None:
         chat_id = client.new_chat_id()
         self.assertEqual(len(chat_id), 32)
@@ -1325,6 +1395,37 @@ class CodeArtsAdapterTest(_DbCase):
         # 成功的拼写被记住：下一次直接用它。
         self.assertEqual(
             self.adapter._model_ids[('glm-5.2', False)], attempts[1])
+
+    def test_thinking_rejection_strips_param_and_retries_once(self) -> None:
+        self._seed()
+        seen: list[dict] = []
+        _, opener = self._fake_stream(['data: {"text": "ok"}',
+                                       'data: {"text": "[DONE]"}'])
+
+        async def fake_open(cred, payload, **kwargs):
+            seen.append(dict(payload))
+            if len(seen) == 1:
+                raise PlatformError('InferHub.001001005 thinking not supported',
+                                    status=400, code='upstream_error')
+            return await opener()
+
+        async def run() -> None:
+            with mock.patch.object(client, 'open_chat', new=fake_open), \
+                    mock.patch.object(self.adapter, '_token_for',
+                                      new=mock.AsyncMock(
+                                          return_value=client.Credential(
+                                              'AK', 'SK', 'ST'))):
+                chat = await self.adapter.chat(
+                    'glm-5.2',
+                    {'messages': [{'role': 'user', 'content': 'hi'}],
+                     'stream': True})
+                [chunk async for chunk in chat.stream]
+                await chat.aclose()
+
+        asyncio.run(run())
+        self.assertEqual(len(seen), 2)
+        self.assertIn('thinking', seen[0])
+        self.assertNotIn('thinking', seen[1])
 
     def test_gateway_transient_rotates_without_cooling_accounts(self) -> None:
         self._seed('ca_1')

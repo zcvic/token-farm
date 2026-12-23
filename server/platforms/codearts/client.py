@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 import uuid
 from typing import Any, AsyncIterator, Iterable
@@ -122,7 +123,8 @@ __all__ = [
     'claim_benefit', 'fetch_catalog', 'benefit_balance', 'claimed_credits',
     'checkin_state',
     'fetch_credit_package', 'parse_credit_package',
-    'build_chat_body', 'open_chat', 'iter_events', 'aggregate', 'checkin',
+    'build_chat_body', 'merge_consecutive_turns', 'sanitize_params',
+    'open_chat', 'iter_events', 'aggregate', 'checkin',
     'canonical_model', 'session_id_for', 'new_chat_id', 'chat_id_for',
 ]
 
@@ -872,9 +874,117 @@ def _image_body_bytes(messages: list[dict]) -> int:
     return total
 
 
+# 实测（magpie 2026-11-15/17，同网关）：CodeArts 拒绝不严格的轮次交替与
+# 部分参数，且拒绝理由都是泛化的 `InferHub.001001005.400`。
+_THINKING_ON = {'type': 'enabled'}
+_THINKING_OFF = {'type': 'disabled'}
+_NO_THINKING_MODELS = re.compile(r'^glm-5\.3', re.I)
+_DEEPSEEK_TOOLS_OFF = re.compile(r'^deepseek-v4\.1-flash$', re.I)
+_SEED_ALLOWED = (0, 1)
+
+
+def _has_tool_calls(message: dict) -> bool:
+    calls = message.get('tool_calls')
+    if calls is None:
+        calls = message.get('function_call')
+    if isinstance(calls, list):
+        return len(calls) > 0
+    return calls is not None
+
+
+def _joinable_content(content: object) -> bool:
+    if isinstance(content, str):
+        return True
+    return isinstance(content, list) and all(
+        isinstance(part, dict) for part in content)
+
+
+def _content_parts(content: object) -> list:
+    if isinstance(content, list):
+        return list(content)
+    if isinstance(content, str):
+        return [{'type': 'text', 'text': content}]
+    return []
+
+
+def _join_content(left: object, right: object) -> object:
+    if isinstance(left, str) and isinstance(right, str):
+        return f'{left}\n\n{right}'
+    return _content_parts(left) + _content_parts(right)
+
+
+def merge_consecutive_turns(messages: list) -> list | None:
+    """把相邻同 role 的消息并成一条（`tool` 与带 tool_calls 的不并）。
+
+    `/api/v1`（同一网关）拒绝不严格的 user/assistant 交替：连续两条 user
+    直接回泛化 400。合并不丢内容——字符串用空行连接，content parts 拼接。
+    没有可合并的返回 None，调用方保留原列表。不修改入参消息对象。
+    """
+    if not isinstance(messages, list) or len(messages) < 2:
+        return None
+    merged: list = []
+    touched = False
+    for message in messages:
+        last = merged[-1] if merged else None
+        if (isinstance(last, dict) and isinstance(message, dict)
+                and last.get('role') == message.get('role')
+                and last.get('role') != 'tool'
+                and not _has_tool_calls(last)
+                and not _has_tool_calls(message)
+                and _joinable_content(last.get('content'))
+                and _joinable_content(message.get('content'))):
+            merged[-1] = {**last, 'content': _join_content(
+                last.get('content'), message.get('content'))}
+            touched = True
+        else:
+            merged.append(message)
+    return merged if touched else None
+
+
+def _thinking_for(model: str, opts: dict) -> dict:
+    """决定下发的 `thinking` 取值（magpie `prepareChatBody` 同口径）。"""
+    explicit = opts.get('thinking')
+    if isinstance(explicit, dict) and explicit:
+        return dict(explicit)
+    if explicit is False or opts.get('enable_thinking') is False:
+        return dict(_THINKING_OFF)
+    effort = str(opts.get('reasoning_effort') or '').strip().lower()
+    if effort in ('none', 'off', 'disabled'):
+        return dict(_THINKING_OFF)
+    if _NO_THINKING_MODELS.match(str(model or '')):
+        # GLM-5.3 带 thinking 会把预算全花在思考上，content 为空。
+        return dict(_THINKING_OFF)
+    tools = opts.get('tools')
+    if (_DEEPSEEK_TOOLS_OFF.match(str(model or ''))
+            and isinstance(tools, list) and tools
+            and opts.get('tool_choice') != 'none'):
+        return dict(_THINKING_OFF)
+    # 默认显式开启：不写时网关把思考混进 content，客户端会当成正文。
+    return dict(_THINKING_ON)
+
+
+def sanitize_params(body: dict) -> None:
+    """去掉网关不认的 `seed` / `stop` 形状（原地修改）。
+
+    seed 只认 0/1；stop 只认单个字符串（单元素数组等价转换，空/多项丢弃）。
+    """
+    if 'seed' in body:
+        seed = body.get('seed')
+        if isinstance(seed, bool) or seed not in _SEED_ALLOWED:
+            body.pop('seed', None)
+    stop = body.get('stop')
+    if isinstance(stop, list):
+        if len(stop) == 1 and isinstance(stop[0], str):
+            body['stop'] = stop[0]
+        else:
+            body.pop('stop', None)
+    elif stop is not None and not isinstance(stop, str):
+        body.pop('stop', None)
+
+
 def build_chat_body(messages: list[dict], model: str, chat_id: str,
                     options: dict | None = None) -> dict:
-    """原生 OpenAI 请求体 + CodeArts 需要的亲和字段。"""
+    """原生 OpenAI 请求体 + CodeArts 需要的亲和与形状修补。"""
     # 图片 base64 总量超限时**出站前**本地 400：上游只回不可行动的 413，
     # 且错误信息看不出是图片问题（见 _image_body_bytes）。
     if _image_body_bytes(messages) > IMAGE_BODY_LIMIT_BYTES:
@@ -883,20 +993,24 @@ def build_chat_body(messages: list[dict], model: str, chat_id: str,
             f'{IMAGE_BODY_LIMIT_BYTES // (1024 * 1024)} MiB，'
             '请压缩或减少图片后重试', status=400, code='image_too_large')
     opts = options if isinstance(options, dict) else {}
+    turns = merge_consecutive_turns(messages)
     body: dict[str, Any] = {
         'model': model,
         'stream': True,
-        'messages': messages,
+        'messages': turns if turns is not None else messages,
         'prompt_cache_key': chat_id,
         'tool_stream': True,
         'chat_id': chat_id,
     }
-    for key in ('reasoning_effort', 'max_tokens', 'temperature', 'top_p',
-                'tools', 'tool_choice'):
+    for key in ('reasoning_effort', 'max_tokens', 'max_completion_tokens',
+                'temperature', 'top_p', 'tools', 'tool_choice', 'seed',
+                'stop'):
         if opts.get(key) not in (None, '', [], {}):
             body[key] = opts[key]
     if body.get('tools') and body.get('tool_choice') in (None, ''):
         body.pop('tool_choice', None)
+    sanitize_params(body)
+    body['thinking'] = _thinking_for(model, opts)
     # 一条坏 pattern 会让上游把整个 tools 数组判成 11133/11129（请求级失败），
     # 出站前把 NUL / RE2 编不过的 pattern 摘掉，见 platforms/toolschema.py。
     sanitize_tools(body)
