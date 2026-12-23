@@ -43,11 +43,14 @@ def v11_sign(method: str, url: str, body: bytes = b'', *,
              access_key: str, secret_key: str, security_token: str = '',
              project_id: str = '', region: str, service: str,
              extra_headers: Mapping[str, str] | None = None,
-             now: float | None = None) -> dict[str, str]:
+             now: float | None = None,
+             subscription_type: bool = True) -> dict[str, str]:
     """返回**完整的**请求头（含 `Authorization`），调用方原样发出即可。
 
     `body` 是真正要发的字节（GET 传 `b''`）：它的 sha256 同时进
     canonical request 的最后一行。`now` 只给测试钉住 `X-Sdk-Date`。
+    `subscription_type=False` 用于企业版两步鉴权（网关只认 V11 基础头，
+    不带 `x-subscription-type`）。
     """
     parsed = urllib.parse.urlsplit(str(url or ''))
     host = parsed.netloc or ''
@@ -55,11 +58,12 @@ def v11_sign(method: str, url: str, body: bytes = b'', *,
     scope = f'{xdate[:8]}/{region}/{service}'
 
     signed: dict[str, str] = {
-        'x-subscription-type': 'v2',
         'x-sdk-date': xdate,
         'x-security-token': str(security_token or '').strip(),
         'host': host,
     }
+    if subscription_type:
+        signed['x-subscription-type'] = 'v2'
     if str(method or '').upper() == 'POST':
         signed['content-type'] = 'application/json;charset=utf8'
     if project_id:
@@ -106,7 +110,6 @@ def v11_sign(method: str, url: str, body: bytes = b'', *,
                          hashlib.sha256).hexdigest()
 
     out = {
-        'x-subscription-type': 'v2',
         'X-Sdk-Date': xdate,
         'X-Security-Token': str(security_token or '').strip(),
         'Host': host,
@@ -114,6 +117,8 @@ def v11_sign(method: str, url: str, body: bytes = b'', *,
                           f'SignedHeaders={";".join(signed_headers)}, '
                           f'Signature={signature}'),
     }
+    if subscription_type:
+        out['x-subscription-type'] = 'v2'
     if str(method or '').upper() == 'POST':
         out['Content-Type'] = 'application/json;charset=utf8'
     if project_id:

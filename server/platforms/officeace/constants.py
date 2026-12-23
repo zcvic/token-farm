@@ -39,7 +39,16 @@ from __future__ import annotations
 # ── 三个域 ──────────────────────────────────────────────────
 CLAW_BASE = 'https://agentarts.cn-southwest-2.myhuaweicloud.com'
 SUBSCRIPTION_BASE = 'https://officeace.cn-southwest-2.huaweicloud-agentarts.com'
-TOKEN_URL = 'https://sts.cn-north-4.myhuaweicloud.com/v1/oauth2/tokens'
+IAM_BASE = 'https://sts.cn-north-4.myhuaweicloud.com'
+TOKEN_PATH = '/v1/oauth2/tokens'
+TOKEN_URL = f'{IAM_BASE}{TOKEN_PATH}'
+# 华为云 IAM keystone（补查 project_id）与 IAMv3 临时凭据交换。
+IAM_KEYSTONE_BASE = 'https://iam.myhuaweicloud.com'
+IAM_PROJECTS_PATH = '/v3/projects'
+IAM_SECURITY_TOKEN_URL = (
+    'https://iam.myhuaweicloud.com/v3.0/OS-CREDENTIAL/securitytokens')
+IAM_V3_CREDENTIAL_DURATION_SECONDS = 24 * 60 * 60
+VPC_PORTS_PATH = '/v1/ports'
 
 # 凭据里没给推理域名时的兜底（实测当前凭据常为空串）。
 OFFICIAL_MAAS_BASE = 'https://api.modelarts-maas.com'
@@ -48,6 +57,20 @@ OFFICIAL_MAAS_BASE = 'https://api.modelarts-maas.com'
 CLIENT_ID = 'pdp5_for_agentarts'
 REDIRECT_URI = f'{CLAW_BASE}/v1/claw/auth/callback'
 AUTH_ORIGIN = 'https://auth.huaweicloud.com'
+# 华为云登录页附带的两张 CDN 背景图（与果办客户端同口径，纯展示参数）。
+LOGIN_BG_IMAGE_URL = (
+    'https://res.hc-cdn.com/AgentArts-Console/26.4.7/hws/assets/login/bg2.png')
+LOGIN_PORTAL_IMAGE_URL = (
+    'https://res.hc-cdn.com/AgentArts-Console/26.4.7/hws/assets/login/ad2.png')
+
+# ── 企业版（OfficeAce 企业中心两步鉴权）──────────────────────
+ENTERPRISE_CENTER_BASE = 'https://officeace.chat.huaweicloud-agentarts.com'
+ENTERPRISE_AUTH_PATH = '/v1/appapi/auth/enterprise/validate-iam-user'
+ENTERPRISE_TOKEN_PATH = '/v1/appapi/session/token'
+ENTERPRISE_SUBSCRIPTION_PATH = '/v1/appapi/control/subscription'
+ENTERPRISE_SESSION_REFRESH_THRESHOLD_MS = 24 * 60 * 60 * 1000
+# 企业版 OfficeAceToken 有效期以天计：剩余不足 24h 才重跑两步鉴权。
+ENTERPRISE_SESSION_REFRESH_THRESHOLD = ENTERPRISE_SESSION_REFRESH_THRESHOLD_MS // 1000
 
 # ── 路径 ────────────────────────────────────────────────────
 STATE_PATH = '/v1/claw/auth/state'
@@ -83,9 +106,41 @@ CHAT_TIMEOUT = 600.0
 CHAT_IDLE_TIMEOUT = 120.0
 MODELS_TIMEOUT = 20.0
 SUBSCRIPTION_TIMEOUT = 20.0
+# 登录/刷新后补拉模型凭据的独立超时（避免权限服务拖慢刷新锁的释放）。
+MODEL_INFO_REFRESH_TIMEOUT_MS = 1500
+MODEL_INFO_REFRESH_TIMEOUT = MODEL_INFO_REFRESH_TIMEOUT_MS / 1000
+PERSONAL_MODEL_INFO_REFRESH_TIMEOUT_MS = MODEL_INFO_REFRESH_TIMEOUT_MS
+ENTERPRISE_TIMEOUT = 15.0
+
+# 邀请码 / 开通接口的错误码（与客户端同一套文案）。
+PROMOTION_CODE_ERROR_CODES = (
+    'AgentArts.00000104',
+    'AgentArts.11000008',
+    'AgentArts.11000009',
+    'common.01010003',
+    'common.01010004',
+)
+PROMOTION_CODE_ERROR_MESSAGES = {
+    'AgentArts.00000104': '您的权限不足，请配置对应的权限',
+    'AgentArts.11000008': '邀请码无效，请重新输入',
+    'AgentArts.11000009': '邀请码不存在或者今日邀请码配额已用完',
+    'common.01010003': '当前用户缺少admin权限，如需进行此操作，请联系主账号添加权限，或由主账号直接完成相关操作',
+    'common.01010004': (
+        '请确认账号状态，是否已<a href="https://support.huaweicloud.com/'
+        'usermanual-account/account_auth_00001.html" target="_blank" '
+        'rel="noreferrer">实名认证</a>或<a href="https://support.huaweicloud.com/'
+        'billing_faq/billing_faq_1000000.html" target="_blank" rel="noreferrer">'
+        '非欠费</a>状态。'),
+}
 
 # STS 有效期约 1 小时；`expiration` 缺失时按这个兜底。
 STS_TTL = 60 * 60
+# 华为 IAM 通常不返回 refresh_expires_at，按 30 天估算。
+REFRESH_TOKEN_TTL = 30 * 24 * 60 * 60
+# 响应 Date 头与本机时钟偏差达到 1 秒才持久化（Date 头秒级截断，噪声无意义）。
+CLOCK_OFFSET_THRESHOLD_MS = 1000
+# 偏差超过 1 分钟视为本机系统时间与服务器明显不一致。
+CLOCK_SKEW_THRESHOLD_MS = 60 * 1000
 # 剩余 ≤ 总有效期的 50% 才续（T-41 口径，与 magpie / QuWork 一致）。
 REFRESH_RATIO = 0.5
 # 订阅面查询失败后的冷却：60 秒内不重复打同一个失败的上游。

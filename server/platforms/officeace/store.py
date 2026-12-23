@@ -27,6 +27,11 @@ def _extra_public(account: dict) -> dict:
     access = str(account.get('access') or '')
     token = str(account.get('securityToken') or '')
     refresh = str(account.get('refreshToken') or '')
+    enterprise = account.get('enterpriseSession')
+    credential_v3 = account.get('credentialV3')
+    login_context = str(account.get('loginContext') or '').strip().lower()
+    if login_context not in ('personal', 'enterprise'):
+        login_context = 'enterprise' if isinstance(enterprise, dict) else 'personal'
     return {
         # 能不能对话：模型网关的 Basic 凭据齐了才行。
         'has_maas': bool(app_key and app_secret),
@@ -36,6 +41,12 @@ def _extra_public(account: dict) -> dict:
         'has_refresh_token': bool(refresh),
         'can_subscribe': bool((access and token) or refresh),
         'account_id': str(account.get('accountId') or ''),
+        'user_name': str(account.get('userName') or ''),
+        'login_context': login_context,
+        'has_enterprise_session': bool(
+            isinstance(enterprise, dict) and enterprise.get('credential')),
+        'has_credential_v3': bool(
+            isinstance(credential_v3, dict) and credential_v3.get('access')),
         'maas_base': str(account.get('maasBaseUrl') or ''),
         'phone': str(account.get('phone') or ''),
         'sts_expires_at': int(epoch_from_iso(account.get('expiresAt'))),

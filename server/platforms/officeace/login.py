@@ -90,8 +90,9 @@ def _prune(now: float) -> None:
 def start(realm: str | None = None, mode: str | None = None) -> dict:
     """发起一次华为云账号授权，返回 `{login_id, url, expires_in}`。
 
-    `realm` / `mode` 只为符合路由的统一签名：果办单区域、只有一种登录方式。
+    `mode='enterprise'` 走企业版端点与两步鉴权；其余（含默认 'qr'）为个人版。
     """
+    login_context = client.normalize_login_context(mode)
     with _lock:
         _prune(_now())
         pending = sum(1 for s in _sessions.values()
@@ -108,6 +109,8 @@ def start(realm: str | None = None, mode: str | None = None) -> dict:
             'created': _now(),
             'updated': _now(),
             'url': '',
+            'clockOffsetMs': None,
+            'loginContext': login_context,
             'deadline': _now() + LOGIN_TTL,
             'stop': threading.Event(),
         }
@@ -115,7 +118,7 @@ def start(realm: str | None = None, mode: str | None = None) -> dict:
     # state 登记同步做完再返回：前端拿到 `login_id` 后会立刻打开 `url`，若
     # 交给后台线程，返回的 `url` 还是空串，浏览器会先开一个空白页。
     try:
-        begin = client.start_login_sync()
+        begin = client.start_login_sync(login_context=login_context)
     except PlatformError as exc:
         _set(login_id, 'error', exc.message)
         return poll(login_id)
@@ -130,6 +133,9 @@ def start(realm: str | None = None, mode: str | None = None) -> dict:
             session['state'] = str(begin.get('state') or '')
             session['verifier'] = str(begin.get('verifier') or '')
             session['jwk'] = begin.get('jwk')
+            session['clockOffsetMs'] = begin.get('clockOffsetMs')
+            session['loginContext'] = client.normalize_login_context(
+                begin.get('loginContext') or login_context)
             session['message'] = '请在浏览器中完成华为云账号登录；完成后本页会自动加入账号'
             session['updated'] = _now()
 
@@ -196,8 +202,16 @@ def _run(login_id: str, begin: dict) -> None:
     if not isinstance(jwk, dict) or not verifier:
         _set(login_id, 'error', '登录会话缺少 PKCE / DPoP 材料，请重新发起')
         return
+    with _lock:
+        session = _sessions.get(login_id) or {}
+        clock_offset = begin.get('clockOffsetMs', session.get('clockOffsetMs'))
+        login_context = (begin.get('loginContext')
+                         or session.get('loginContext'))
     try:
-        credential = client.finish_login_sync(code, verifier, jwk)
+        credential = client.finish_login_sync(
+            code, verifier, jwk,
+            clock_offset_ms=clock_offset,
+            login_context=login_context)
     except PlatformError as exc:
         _set(login_id, 'error', exc.message)
         return

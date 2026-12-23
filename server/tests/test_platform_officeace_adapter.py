@@ -29,6 +29,8 @@ import tempfile
 import time
 import unittest
 import urllib.parse
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 from pathlib import Path
 from unittest import mock
 
@@ -47,12 +49,8 @@ _ACCESS = 'AKACCESSKEY0001'
 _SECRET = 'c' * 32
 _STS_TOKEN = 'sts-token-xyz'
 _REFRESH = 'refresh-token-abcdef'
-_JWK = {
-    'kty': 'EC', 'crv': 'P-256',
-    'x': 'iLDB6wl7xICOxF0d2ZQ1pnBTZV3sTXVXBCRzRnEJKX0',
-    'y': 'Z1sT8QKkZWnYKcd0jMDCwL8xNhz2y3CwCrx6w1TY0Z0',
-    'd': 'kPm3Ww7nHHkP8W2vN2v5n0Y6W1x3w6r9oP4y9d2s1a0',
-}
+# ????????? P-256 ??DPoP ????????????????
+_JWK = client.dpop.generate_jwk()
 
 
 # ── 参考实现：逐行照抄 `ref/magpie-officeace/src/crypto.mjs` ────
@@ -534,6 +532,50 @@ class LoginProtocolTest(unittest.TestCase):
         self.assertIn('code_challenge_method=SHA-256', urllib.parse.unquote(url))
         self.assertIn(C.CLIENT_ID, urllib.parse.unquote(url))
 
+    def test_start_login_includes_background_clock_and_enterprise_context(self) -> None:
+        seen: dict = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen['headers'] = {k.lower(): v for k, v in request.headers.items()}
+            return httpx.Response(200, json={'state': 'st-e'},
+                                  headers={'Date': _date_header(120)})
+
+        def factory(proxy, timeout):
+            return httpx.Client(transport=httpx.MockTransport(handler))
+
+        with mock.patch.object(client, '_sync_client', new=factory):
+            out = client.start_login_sync(login_context='enterprise')
+        self.assertEqual(seen['headers']['content-type'], 'application/json')
+        decoded = urllib.parse.unquote(out['url'])
+        self.assertIn(C.LOGIN_BG_IMAGE_URL, decoded)
+        self.assertIn(C.LOGIN_PORTAL_IMAGE_URL, decoded)
+        self.assertIn('background_img_url=', decoded)
+        self.assertIn('portal_img_url=', decoded)
+        self.assertEqual(out['loginContext'], 'enterprise')
+        self.assertGreater(out['clockOffsetMs'], 60000)
+
+    def test_endpoint_profile_enterprise_env_overrides(self) -> None:
+        env = {
+            'OAUTH_AUTH_BASE': 'https://auth-wrapper.example/',
+            'OAUTH_IAM_BASE_URL': 'https://iam-wrapper.example/',
+            'OAUTH_CLIENT_ID': 'personal-client',
+            'OAUTH_REDIRECT_URI': 'https://wrapper.example/cb',
+            'OAUTH_ENTERPRISE_IAM_BASE_URL': 'https://ent-iam.example/',
+            'OAUTH_ENTERPRISE_CLIENT_ID': 'ent-client',
+        }
+        with mock.patch.dict('os.environ', env, clear=False):
+            personal = client._endpoint_profile('personal')
+            ent = client._endpoint_profile('enterprise')
+        self.assertEqual(personal['context'], 'personal')
+        self.assertEqual(personal['token_url'],
+                         'https://iam-wrapper.example' + C.TOKEN_PATH)
+        self.assertEqual(ent['context'], 'enterprise')
+        self.assertEqual(ent['token_url'], 'https://ent-iam.example' + C.TOKEN_PATH)
+        self.assertEqual(ent['client_id'], 'ent-client')
+        self.assertEqual(ent['auth_base'], 'https://auth-wrapper.example')
+        self.assertEqual(ent['redirect_uri'], 'https://wrapper.example/cb')
+        self.assertEqual(client.normalize_login_context('qr'), 'personal')
+
     def test_poll_returns_empty_until_code_arrives(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
             return httpx.Response(404, text='pending')
@@ -651,9 +693,63 @@ class StoreTest(_StoreCase):
         self.assertTrue(uid.startswith('oa_'))
         self.assertEqual(uid, store.derive_uid(f'Bearer {_APP_KEY}'))
 
+    def test_public_account_exposes_enterprise_flags_without_secrets(self) -> None:
+        public = store.public_account({
+            'uid': 'oa_3', 'modelAppKey': _APP_KEY,
+            'modelAppSecret': _APP_SECRET, 'userName': 'alice',
+            'loginContext': 'enterprise',
+            'credentialV3': {'access': 'V3-ACCESS-SECRET',
+                             'secret': 'V3-SECRET-KEY',
+                             'securityToken': 'V3-STS-SECRET'},
+            'enterpriseSession': {'credential': 'ENT-CREDENTIAL-SECRET'},
+        })
+        self.assertEqual(public['user_name'], 'alice')
+        self.assertEqual(public['login_context'], 'enterprise')
+        self.assertTrue(public['has_enterprise_session'])
+        self.assertTrue(public['has_credential_v3'])
+        blob = json.dumps(public, ensure_ascii=False)
+        for secret in ('V3-ACCESS-SECRET', 'V3-SECRET-KEY', 'V3-STS-SECRET',
+                       'ENT-CREDENTIAL-SECRET'):
+            self.assertNotIn(secret, blob)
+
 
 # ── 导入 / 适配器 ───────────────────────────────────────────
 class AdapterImportTest(_AdapterCase):
+    def test_import_enterprise_fields_and_clock_offset_clear(self) -> None:
+        public = self.adapter.import_account({
+            'accountId': 'acct-x',
+            'modelAppKey': _APP_KEY, 'modelAppSecret': _APP_SECRET,
+            'refreshToken': _REFRESH,
+            'refreshExpiresAt': '2030-02-01T00:00:00Z',
+            'expiresAt': '2030-01-01T00:00:00Z',
+            'userName': 'alice', 'principalId': 'u-1',
+            'principalUrn': 'iam::acct-x:user:alice',
+            'loginContext': 'enterprise',
+            'clockOffsetMs': -65000,
+            'credentialV3': {'access': 'vision', 'secret': 'vsecret',
+                             'securityToken': 'vtoken'},
+            'enterpriseSession': {'credential': 'ent-secret'},
+        })
+        raw = store.read_account(public['uid'])
+        self.assertEqual(raw['userName'], 'alice')
+        self.assertEqual(raw['principalId'], 'u-1')
+        self.assertEqual(raw['loginContext'], 'enterprise')
+        self.assertEqual(raw['clockOffsetMs'], -65000)
+        self.assertEqual(raw['refreshExpiresAt'], '2030-02-01T00:00:00Z')
+        self.assertEqual(raw['credentialV3']['access'], 'vision')
+        self.assertEqual(raw['enterpriseSession']['credential'], 'ent-secret')
+        self.assertEqual(public['login_context'], 'enterprise')
+        self.assertEqual(public['user_name'], 'alice')
+        self.assertTrue(public['has_enterprise_session'])
+        self.assertTrue(public['has_credential_v3'])
+        blob = json.dumps(public, ensure_ascii=False)
+        for secret in ('vision', 'vsecret', 'vtoken', 'ent-secret'):
+            self.assertNotIn(secret, blob)
+
+        cleared = self.adapter.import_account({
+            'accountId': 'acct-x', 'modelAppKey': _APP_KEY,
+            'modelAppSecret': _APP_SECRET, 'clockOffsetMs': None})
+        self.assertEqual(store.read_account(cleared['uid'])['clockOffsetMs'], 0)
     def test_import_requires_a_credential(self) -> None:
         with self.assertRaises(PlatformError) as caught:
             self.adapter.import_account({'name': 'x'})
@@ -890,7 +986,11 @@ class AdapterRefreshTest(_AdapterCase):
                     'stsIssuedAt': time.time(),
                     'refreshToken': 'REFRESH-NEW'}
 
-        with mock.patch.object(client, 'refresh_sts', new=fake_refresh):
+        async def fake_derived(auth, *, proxy=None, timeout=None):
+            return {}
+
+        with mock.patch.object(client, 'refresh_sts', new=fake_refresh), \
+                mock.patch.object(client, 'refresh_derived', new=fake_derived):
             auth = _async_run(self.adapter._platform_auth(
                 store.read_account('oa_1')))
         self.assertEqual(auth['access'], 'AK-NEW')
@@ -898,6 +998,62 @@ class AdapterRefreshTest(_AdapterCase):
         self.assertEqual(raw['refreshToken'], 'REFRESH-NEW')
         self.assertEqual(raw['securityToken'], 'STS-NEW')
         self.assertEqual(raw['stsExpiresAt'], 1893456000.0)
+
+    def test_refresh_persists_clock_offset_and_best_effort_derived(self) -> None:
+        self._seed(stsExpiresAt=time.time() + 60,
+                   stsIssuedAt=time.time() - 3540)
+
+        async def fake_refresh(auth, *, proxy=None, timeout=None):
+            return {'access': 'AK-NEW', 'secret': 'SEC-NEW',
+                    'securityToken': 'STS-NEW', 'projectId': '',
+                    'expiresAt': '2030-01-01T00:00:00Z',
+                    'stsExpiresAt': 1893456000.0,
+                    'stsIssuedAt': time.time(),
+                    'refreshToken': 'REFRESH-NEW',
+                    'refreshExpiresAt': '2030-02-01T00:00:00Z',
+                    'clockOffsetMs': -65000}
+
+        async def fake_derived(auth, *, proxy=None, timeout=None):
+            self.assertEqual(auth['access'], 'AK-NEW')
+            self.assertEqual(auth['clockOffsetMs'], -65000)
+            return {'modelAppKey': 'new-key', 'modelAppSecret': 'new-secret',
+                    'maasBaseUrl': 'https://m.example',
+                    'credentialV3': {'access': 'v3a', 'secret': 'v3s',
+                                     'securityToken': 'v3t'},
+                    'enterpriseSession': {'credential': 'ENT-NEW'}}
+
+        with mock.patch.object(client, 'refresh_sts', new=fake_refresh), \
+                mock.patch.object(client, 'refresh_derived', new=fake_derived):
+            auth = _async_run(self.adapter._platform_auth(
+                store.read_account('oa_1')))
+        raw = store.read_account('oa_1')
+        self.assertEqual(raw['clockOffsetMs'], -65000)
+        self.assertEqual(raw['refreshExpiresAt'], '2030-02-01T00:00:00Z')
+        self.assertEqual(raw['modelAppKey'], 'new-key')
+        self.assertEqual(raw['credentialV3']['access'], 'v3a')
+        self.assertEqual(raw['enterpriseSession']['credential'], 'ENT-NEW')
+        self.assertEqual(auth['modelAppSecret'], 'new-secret')
+
+    def test_derived_refresh_failure_keeps_rotated_sts(self) -> None:
+        self._seed(stsExpiresAt=time.time() + 60,
+                   stsIssuedAt=time.time() - 3540)
+
+        async def fake_refresh(auth, *, proxy=None, timeout=None):
+            return {'access': 'AK-NEW', 'secret': 'SEC-NEW',
+                    'securityToken': 'STS-NEW', 'projectId': '',
+                    'expiresAt': '', 'stsExpiresAt': time.time() + 3600,
+                    'stsIssuedAt': time.time(), 'refreshToken': 'REFRESH-NEW'}
+
+        async def boom(auth, *, proxy=None, timeout=None):
+            raise RuntimeError('derived failed')
+
+        with mock.patch.object(client, 'refresh_sts', new=fake_refresh), \
+                mock.patch.object(client, 'refresh_derived', new=boom):
+            auth = _async_run(self.adapter._platform_auth(
+                store.read_account('oa_1')))
+        self.assertEqual(auth['access'], 'AK-NEW')
+        self.assertEqual(store.read_account('oa_1')['refreshToken'],
+                         'REFRESH-NEW')
 
     def test_fresh_sts_is_not_refreshed(self) -> None:
         self._seed()
@@ -1179,6 +1335,923 @@ class AdapterDesktopTest(_AdapterCase):
             out = self.adapter.import_from_desktop()
         self.assertEqual(len(out['imported']), 1)
         self.assertEqual(len(out['failed']), 1)
+
+
+class SyncClientTest(unittest.TestCase):
+    def test_empty_proxy_is_omitted_and_env_proxy_disabled(self) -> None:
+        seen: dict = {}
+
+        class FakeClient:
+            def __init__(self, **kwargs):
+                seen.update(kwargs)
+                self.closed = False
+
+        with mock.patch.object(client.gw, 'selected_proxy', return_value=''), \
+                mock.patch.object(client.httpx, 'Client', new=FakeClient):
+            client._sync_client(None, 5)
+        self.assertNotIn('proxy', seen)
+        self.assertIs(seen.get('trust_env'), False)
+        self.assertEqual(seen['timeout'].connect, 10)
+
+    def test_selected_proxy_is_passed_when_non_empty(self) -> None:
+        seen: dict = {}
+
+        class FakeClient:
+            def __init__(self, **kwargs):
+                seen.update(kwargs)
+
+        with mock.patch.object(client.gw, 'selected_proxy',
+                               return_value='http://127.0.0.1:7890'), \
+                mock.patch.object(client.httpx, 'Client', new=FakeClient):
+            client._sync_client(None, 5)
+        self.assertEqual(seen.get('proxy'), 'http://127.0.0.1:7890')
+        self.assertIs(seen.get('trust_env'), False)
+
+
+def _jwt(payload: dict) -> str:
+    raw = base64.urlsafe_b64encode(
+        json.dumps(payload).encode('utf-8')).decode('ascii').rstrip('=')
+    return f'x.{raw}.y'
+
+
+def _date_header(offset_seconds: float = 0.0) -> str:
+    stamp = datetime.now(timezone.utc) + timedelta(seconds=offset_seconds)
+    return format_datetime(stamp, usegmt=True)
+
+
+def _token_payload(**overrides) -> dict:
+    data = {
+        'credentials': {
+            'access_key_id': 'AK-NEW',
+            'secret_access_key': 'SEC-NEW',
+            'security_token': 'STS-NEW',
+            'project_id': 'proj-x',
+            'expiration': '2030-01-01T00:00:00Z',
+        },
+        'refresh_token': 'REFRESH-NEW',
+    }
+    data.update(overrides)
+    return data
+
+
+class ClockTest(unittest.TestCase):
+    def test_server_time_and_offset_threshold(self) -> None:
+        response = httpx.Response(200, headers={'Date': _date_header()})
+        skew = client.server_clock_skew_ms(response)
+        self.assertIsNotNone(skew)
+        self.assertLess(abs(skew), 2000)
+        self.assertIsNone(client.significant_clock_offset(999))
+        self.assertIsNone(client.significant_clock_offset(-999))
+        self.assertEqual(client.significant_clock_offset(1000), 1000)
+        self.assertEqual(client.significant_clock_offset(-1500), -1500)
+        self.assertIsNone(client.significant_clock_offset(float('nan')))
+        self.assertIsNone(client.parse_server_time_ms(
+            httpx.Response(200, headers={'Date': 'not-a-date'})))
+
+    def test_clock_skew_message_direction_and_rounding(self) -> None:
+        slow = client.format_clock_skew_message(150000)  # 本机比服务器慢 2.5 分钟
+        fast = client.format_clock_skew_message(-150000)
+        self.assertIn('偏慢约 3 分钟', slow)
+        self.assertIn('偏快约 3 分钟', fast)
+        self.assertIn('同步为北京时间', slow)
+        self.assertIsNone(client.resolve_clock_skew_failure(1000, 'ok'))
+        body = client.resolve_clock_skew_failure(None, 'client clock is ahead')
+        self.assertEqual(body['code'], 'oauth_clock_skew')
+        header = client.resolve_clock_skew_failure(120000, '')
+        self.assertIn('偏慢', header['message'])
+
+    def test_exchange_code_retries_once_with_server_clock(self) -> None:
+        seen: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            proof = request.headers.get('dpop') or ''
+            payload = json.loads(
+                base64.urlsafe_b64decode(proof.split('.')[1] + '=='))
+            seen.append(payload)
+            if len(seen) == 1:
+                return httpx.Response(
+                    400, json={'error_code': 'STS5.1804',
+                               'error_msg': 'DPoP proof issued in the future'},
+                    headers={'Date': _date_header(120)})
+            return httpx.Response(200, json=_token_payload(),
+                                  headers={'Date': _date_header(120)})
+
+        def factory(proxy, timeout):
+            return httpx.Client(transport=httpx.MockTransport(handler))
+
+        with mock.patch.object(client, '_sync_client', new=factory):
+            out = client._exchange_code_sync(
+                'code-1', 'ver', dict(_JWK), timeout=5, proxy=None,
+                clock_offset_ms=0)
+        self.assertEqual(len(seen), 2)
+        self.assertGreaterEqual(seen[1]['iat'] - seen[0]['iat'], 118)
+        self.assertEqual(out['access'], 'AK-NEW')
+        self.assertEqual(out['loginContext'], 'personal')
+        self.assertGreater(out['clockOffsetMs'], 60000)
+
+    def test_exchange_code_non_clock_failure_hides_upstream_body(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(400, json={
+                'error_code': 'STS5.1806',
+                'error_msg': 'raw refresh token has been used SECRET-MARK'})
+
+        def factory(proxy, timeout):
+            return httpx.Client(transport=httpx.MockTransport(handler))
+
+        with mock.patch.object(client, '_sync_client', new=factory):
+            with self.assertRaises(PlatformError) as caught:
+                client._exchange_code_sync(
+                    'code-1', 'ver', dict(_JWK), timeout=5, proxy=None)
+        self.assertEqual(caught.exception.code,
+                         'oauth_token_exchange_failed')
+        self.assertEqual(caught.exception.message,
+                         '授权码交换失败，请重新登录')
+        self.assertNotIn('SECRET-MARK', caught.exception.message)
+
+    def test_exchange_code_reports_clock_skew_after_failed_retry(self) -> None:
+        calls = {'n': 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls['n'] += 1
+            return httpx.Response(
+                400, json={'error_code': 'STS5.1804'},
+                headers={'Date': _date_header(180)})
+
+        def factory(proxy, timeout):
+            return httpx.Client(transport=httpx.MockTransport(handler))
+
+        with mock.patch.object(client, '_sync_client', new=factory):
+            with self.assertRaises(PlatformError) as caught:
+                client._exchange_code_sync(
+                    'code-1', 'ver', dict(_JWK), timeout=5, proxy=None)
+        self.assertEqual(calls['n'], 2)
+        self.assertEqual(caught.exception.code, 'oauth_clock_skew')
+        self.assertIn('偏慢', caught.exception.message)
+
+
+class RefreshErrorTest(unittest.TestCase):
+    def test_refresh_error_classification(self) -> None:
+        self.assertEqual(client.classify_refresh_error(
+            'STS5.1804', 'future'), 'transient')
+        self.assertEqual(client.classify_refresh_error(
+            'STS5.1806', 'refresh token has been used'), 'concurrent-consumed')
+        self.assertEqual(client.classify_refresh_error(
+            'STS5.1806', 'ExpiredRefreshToken'), 'fatal')
+        self.assertEqual(client.classify_refresh_error(
+            'APIG.0000', 'network'), 'transient')
+        self.assertEqual(client.classify_refresh_error(
+            'OAUTH_PROFILE_PERSIST_FAILED'), 'fatal')
+
+    def test_dead_refresh_keeps_old_patterns_but_not_1804(self) -> None:
+        self.assertFalse(client._dead_refresh(
+            '{"error_code":"STS5.1804"}'))
+        self.assertTrue(client._dead_refresh(
+            '{"error_code":"STS5.1806","error_msg":"has been used"}'))
+        self.assertTrue(client._dead_refresh('refresh token has been used'))
+        self.assertTrue(client._dead_refresh('ExpiredRefreshToken'))
+
+    def test_refresh_failure_error_maps_fatal_and_transient(self) -> None:
+        fatal = client._refresh_failure_error(
+            json.dumps({'error_code': 'STS5.1806',
+                        'error_msg': 'refresh token has been used'}), 400)
+        self.assertEqual(fatal.status, 401)
+        self.assertEqual(fatal.code, 'login_expired')
+        transient = client._refresh_failure_error(
+            json.dumps({'error_code': 'STS5.1804'}), 400)
+        self.assertEqual(transient.status, 502)
+        self.assertEqual(transient.code, 'upstream_error')
+
+    def test_sts_patch_reads_id_token_and_thresholds_offset(self) -> None:
+        token = _token_payload(
+            id_token=_jwt({'sub': 'sub-1',
+                           'preferred_username': 'alice'}),
+            refresh_expires_at='2031-01-01T00:00:00Z')
+        out = client._sts_patch(token, {'projectId': 'keep'},
+                                issued_at=100.0, clock_offset_ms=999)
+        self.assertEqual(out['accountId'], 'sub-1')
+        self.assertEqual(out['userName'], 'alice')
+        self.assertEqual(out['refreshExpiresAt'], '2031-01-01T00:00:00Z')
+        self.assertNotIn('clockOffsetMs', out)
+        big = client._sts_patch(token, {}, issued_at=100.0,
+                                clock_offset_ms=1500)
+        self.assertEqual(big['clockOffsetMs'], 1500)
+
+
+class AsyncRefreshClockTest(unittest.TestCase):
+    def _run(self, handler, auth):
+        def factory(timeout, *, proxy=None, lane=''):
+            return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+        with mock.patch.object(config, 'http_client', new=factory):
+            return _async_run(client.refresh_sts(auth, timeout=5))
+
+    def test_refresh_retries_1804_with_date_clock_and_persists_offset(self) -> None:
+        seen: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            proof = request.headers.get('dpop') or ''
+            seen.append(json.loads(
+                base64.urlsafe_b64decode(proof.split('.')[1] + '==')))
+            if len(seen) == 1:
+                return httpx.Response(
+                    400, json={'error_code': 'STS5.1804'},
+                    headers={'Date': _date_header(120)})
+            return httpx.Response(200, json=_token_payload(),
+                                  headers={'Date': _date_header(120)})
+
+        auth = {'refreshToken': _REFRESH, 'dpopJwk': dict(_JWK),
+                'clockOffsetMs': 0, 'projectId': 'old-proj'}
+        out = self._run(handler, auth)
+        self.assertEqual(len(seen), 2)
+        self.assertGreaterEqual(seen[1]['iat'] - seen[0]['iat'], 118)
+        self.assertEqual(out['projectId'], 'proj-x')
+        self.assertGreater(out['clockOffsetMs'], 60000)
+
+    def test_refresh_success_small_observed_skew_clears_old_offset(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json=_token_payload(),
+                                  headers={'Date': _date_header()})
+
+        out = self._run(handler, {'refreshToken': _REFRESH,
+                                  'dpopJwk': dict(_JWK),
+                                  'clockOffsetMs': 5000})
+        self.assertIn('clockOffsetMs', out)
+        self.assertIsNone(out['clockOffsetMs'])
+
+
+class PermissionParsingTest(unittest.TestCase):
+    def test_identity_requires_all_fields_and_parses_urn(self) -> None:
+        parsed = {'data': {
+            'account_id': 'acct-1',
+            'principal_id': 'pid-1',
+            'principal_urn': 'iam::acct-1:user:alice',
+        }}
+        ident = client.extract_permission_identity(parsed)
+        self.assertEqual(ident['userName'], 'alice')
+        self.assertEqual(ident['accountId'], 'acct-1')
+        self.assertIsNone(client.extract_permission_identity({
+            'account_id': 'acct-1', 'principal_id': 'pid-1'}))
+        self.assertEqual(client.parse_user_name_from_principal_urn(
+            'sts::x:assumed-agency:agency/bob'), 'bob')
+        self.assertEqual(client.parse_user_name_from_principal_urn(
+            'sts::x:external-user:ext/carol'), 'carol')
+        self.assertEqual(client.parse_user_name_from_principal_urn('bad'), '')
+
+    def test_model_info_extraction_and_camel_case(self) -> None:
+        payload = {'result': {'subscription': {'model_info': {
+            'modelApiUrlBase': 'https://m.example',
+            'modelAuthInfo': {'modelAppKey': 'k', 'modelAppSecret': 's'},
+        }}}}
+        info = client.extract_model_info(payload)
+        self.assertTrue(client.has_complete_model_info(info))
+        self.assertEqual(client._model_info_fields(info), {
+            'modelAppKey': 'k', 'modelAppSecret': 's',
+            'maasBaseUrl': 'https://m.example'})
+        self.assertFalse(client.has_complete_model_info({
+            'model_api_url_base': 'https://m.example',
+            'model_auth_info': {'model_app_key': 'k'}}))
+
+    def test_permission_headers_include_only_non_empty_values(self) -> None:
+        headers = client._permission_headers({
+            'securityToken': 'sts', 'projectId': 'p-1'})
+        self.assertEqual(headers['x-subscription-type'], 'v2')
+        self.assertEqual(headers['X-Security-Token'], 'sts')
+        self.assertEqual(headers['X-Project-ID'], 'p-1')
+        empty = client._permission_headers({'securityToken': '',
+                                            'projectId': ''})
+        self.assertNotIn('X-Security-Token', empty)
+        self.assertNotIn('X-Project-ID', empty)
+
+    def test_permission_fields_partial_identity_is_ignored(self) -> None:
+        fields = client._permission_fields({'data': {
+            'account_id': 'acct-1', 'principal_id': 'pid-1',
+            'principal_urn': 'bad-urn',
+            'model_info': {
+                'model_api_url_base': 'https://m.example',
+                'model_auth_info': {'model_app_key': 'k',
+                                    'model_app_secret': 's'}},
+        }})
+        self.assertEqual(fields['accountId'], '')
+        self.assertEqual(fields['principalId'], '')
+        self.assertEqual(fields['principalUrn'], '')
+        self.assertEqual(fields['userName'], '')
+        self.assertEqual(fields['modelAppKey'], 'k')
+
+    def test_permission_request_is_signed_get_with_identity_and_model(self) -> None:
+        seen: dict = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen['method'] = request.method
+            seen['headers'] = {k.lower(): v for k, v in request.headers.items()}
+            seen['path'] = request.url.path
+            return httpx.Response(200, json={'data': {
+                'account_id': 'acct-1',
+                'principal_id': 'pid-1',
+                'principal_urn': 'iam::acct-1:user:alice',
+                'model_info': {
+                    'model_api_url_base': 'https://m.example',
+                    'model_auth_info': {'model_app_key': 'k',
+                                        'model_app_secret': 's'},
+                },
+            }})
+
+        def factory(proxy, timeout):
+            return httpx.Client(transport=httpx.MockTransport(handler))
+
+        auth = {'access': _ACCESS, 'secret': _SECRET,
+                'securityToken': _STS_TOKEN, 'projectId': 'p-1'}
+        with mock.patch.object(client, '_sync_client', new=factory):
+            out = client._permission_sync(auth, timeout=5, proxy=None)
+        self.assertEqual(seen['method'], 'GET')
+        self.assertEqual(seen['path'], C.PERMISSION_PATH)
+        headers = seen['headers']
+        self.assertEqual(headers['x-subscription-type'], 'v2')
+        self.assertEqual(headers['x-security-token'], _STS_TOKEN)
+        self.assertEqual(headers['x-project-id'], 'p-1')
+        self.assertTrue(headers['authorization'].startswith('SDK-HMAC-SHA256'))
+        self.assertEqual(out['accountId'], 'acct-1')
+        self.assertEqual(out['principalId'], 'pid-1')
+        self.assertEqual(out['userName'], 'alice')
+        self.assertEqual(out['modelAppKey'], 'k')
+
+    def test_banned_and_promotion_error_messages(self) -> None:
+        banned = client._permission_http_error(
+            'x', 403, json.dumps({'error_code': 'AgentArts.11000006',
+                                  'error_msg': '账号已被封禁'}))
+        self.assertEqual(banned.code, 'oauth_user_banned')
+        self.assertEqual(banned.status, 403)
+        promo = client._subscribe_http_error(
+            400, json.dumps({'error_code': 'AgentArts.11000008'}))
+        self.assertEqual(promo.code, 'need_promotion_code')
+        self.assertEqual(promo.message, '邀请码无效，请重新输入')
+        other = client._subscribe_http_error(500, 'boom')
+        self.assertEqual(other.code, 'upstream_error')
+
+
+class IamV3Test(unittest.TestCase):
+    def test_parse_iam_v3_payload_inherits_project_and_expiry(self) -> None:
+        payload = {'data': {'credential': {
+            'access': 'v3a', 'secret': 'v3s',
+            'securitytoken': 'v3t',
+            'expires_at': '2030-01-01T00:00:00Z'}}}
+        out = client._parse_iam_v3_payload(
+            payload, {'projectId': 'p-old', 'expiresAt': '2029-01-01T00:00:00Z'})
+        self.assertEqual(out['access'], 'v3a')
+        self.assertEqual(out['securityToken'], 'v3t')
+        self.assertEqual(out['projectId'], 'p-old')
+        self.assertEqual(out['expiresAt'], '2030-01-01T00:00:00Z')
+        missing = client._parse_iam_v3_payload(
+            {'credential': {'access': 'a', 'secret': 's'}}, {})
+        self.assertIsNone(missing)
+
+    def test_iam_v3_request_body_and_headers(self) -> None:
+        url, body, signed = client._iam_v3_parts({
+            'access': _ACCESS, 'secret': _SECRET,
+            'securityToken': _STS_TOKEN})
+        self.assertEqual(url, C.IAM_SECURITY_TOKEN_URL)
+        parsed = json.loads(body)
+        self.assertEqual(
+            parsed['auth']['identity']['methods'], ['token'])
+        self.assertEqual(
+            parsed['auth']['identity']['token']['duration_seconds'],
+            C.IAM_V3_CREDENTIAL_DURATION_SECONDS)
+        headers = {k.lower(): v for k, v in signed.items()}
+        self.assertEqual(headers['x-security-token'], _STS_TOKEN)
+        self.assertIn('application/json;charset=utf8',
+                      headers['content-type'])
+        self.assertTrue(headers['authorization'].startswith('SDK-HMAC-SHA256'))
+
+    def test_fetch_iam_v3_sync_returns_none_on_error(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(403, json={'error_code': 'APIG.0301'})
+
+        def factory(proxy, timeout):
+            return httpx.Client(transport=httpx.MockTransport(handler))
+
+        auth = {'access': _ACCESS, 'secret': _SECRET,
+                'securityToken': _STS_TOKEN}
+        with mock.patch.object(client, '_sync_client', new=factory):
+            self.assertIsNone(client.fetch_iam_v3_sync(auth))
+
+    def test_resolve_project_id_uses_v3_for_vpc_probe_then_requeries(self) -> None:
+        calls: list[dict] = []
+        projects = [[], [{'id': 'proj-new', 'name': C.REGION,
+                          'enabled': True}]]
+
+        def fake_projects(region, access, secret, token, *, timeout, proxy):
+            calls.append({'kind': 'projects', 'access': access})
+            return projects.pop(0)
+
+        def fake_probe(region, access, secret, token, *, timeout, proxy):
+            calls.append({'kind': 'vpc', 'region': region, 'access': access,
+                          'token': token})
+
+        auth = {'access': 'v5a', 'secret': 'v5s',
+                'securityToken': 'v5t'}
+        v3 = {'access': 'v3a', 'secret': 'v3s',
+              'securityToken': 'v3t'}
+        with mock.patch.object(client, '_fetch_projects_sync',
+                               new=fake_projects), \
+                mock.patch.object(client, '_probe_vpc_auto_create_project_sync',
+                                  new=fake_probe), \
+                mock.patch.object(client, 'resolve_target_region',
+                                  return_value='cn-southwest-2'):
+            out = client.resolve_project_id_sync(auth, v3, timeout=5)
+        self.assertEqual(out, 'proj-new')
+        self.assertEqual([c['kind'] for c in calls],
+                         ['projects', 'vpc', 'projects'])
+        self.assertEqual(calls[1]['access'], 'v3a')
+        self.assertEqual(calls[1]['token'], 'v3t')
+        self.assertEqual(calls[2]['access'], 'v5a')
+
+
+class EnterpriseLoginTest(unittest.TestCase):
+    def test_normalize_cell_host(self) -> None:
+        self.assertEqual(client.normalize_cell_host('Cell.Example'),
+                         'cell.example')
+        self.assertEqual(client.normalize_cell_host(
+            'https://cell.example:8443/'), 'cell.example:8443')
+        self.assertEqual(client.normalize_cell_host('http://h:80'),
+                         'h:80')
+        for bad in ('', 'a/b', 'user@host', 'host/path', 'host?x=1',
+                    'host#frag', 'ftp://host', 'h' * 254, 'host:bad',
+                    None, 123):
+            self.assertIsNone(client.normalize_cell_host(bad), bad)
+
+    def test_parse_enterprise_model_infos_requires_complete_first_entry(self) -> None:
+        payload = {'data': {'model_infos': [{
+            'model_api_url_base': 'https://m.example',
+            'model_auth_info': {'model_app_key': 'k',
+                                'model_app_secret': 's'},
+        }]}}
+        self.assertEqual(client.parse_enterprise_model_infos(payload), {
+            'modelAppKey': 'k', 'modelAppSecret': 's',
+            'maasBaseUrl': 'https://m.example'})
+        self.assertEqual(client.parse_enterprise_model_infos(
+            payload['data']), {
+            'modelAppKey': 'k', 'modelAppSecret': 's',
+            'maasBaseUrl': 'https://m.example'})
+        self.assertEqual(client.parse_enterprise_model_infos({
+            'result': payload['data']}), {})
+        self.assertEqual(client.parse_enterprise_model_infos({'data': {
+            'model_infos': [{'model_api_url_base': 'https://m.example',
+                             'model_auth_info': {'model_app_key': 'k'}}]},
+        }), {})
+
+    def test_enterprise_two_step_uses_v11_without_subscription_type(self) -> None:
+        seen: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            headers = {k.lower(): v for k, v in request.headers.items()}
+            seen.append({'url': str(request.url), 'headers': headers,
+                         'body': request.content.decode('utf-8')})
+            if 'session/token' not in request.url.path:
+                return httpx.Response(200, json={
+                    'cell_host': 'cell.example:8443',
+                    'center_cell_auth_code': 'code-1',
+                    'center_cell_session_id': 'sess-1'})
+            return httpx.Response(200, json={
+                'credential': 'ENT-TOKEN', 'expires_in': 86400,
+                'user_id': 'u-1', 'application_id': 'app-1',
+                'domain_id': 'dom-1', 'user_name': 'alice',
+                'cell_host': 'other.example:9443'})
+
+        def factory(proxy, timeout):
+            return httpx.Client(transport=httpx.MockTransport(handler))
+
+        auth = {'access': _ACCESS, 'secret': _SECRET,
+                'securityToken': _STS_TOKEN}
+        with mock.patch.object(client, '_sync_client', new=factory):
+            session = client._enterprise_login_sync(auth, timeout=5, proxy=None)
+        self.assertEqual(len(seen), 2)
+        step1, step2 = seen
+        self.assertIn('/v1/appapi/auth/enterprise/validate-iam-user',
+                      step1['url'])
+        self.assertNotIn('x-subscription-type', step1['headers'])
+        self.assertTrue(step1['headers']['authorization'].startswith(
+            'V11-HMAC-SHA256'))
+        self.assertEqual(step1['body'], '{}')
+        self.assertTrue(step2['url'].startswith(
+            'https://cell.example:8443/v1/appapi/session/token'))
+        self.assertNotIn('authorization', step2['headers'])
+        self.assertNotIn('x-security-token', step2['headers'])
+        self.assertEqual(json.loads(step2['body']), {
+            'center_cell_auth_code': 'code-1',
+            'center_cell_session_id': 'sess-1'})
+        self.assertEqual(session['credential'], 'ENT-TOKEN')
+        self.assertEqual(session['cellHost'], 'other.example:9443')
+        self.assertEqual(session['domainId'], 'dom-1')
+        self.assertEqual(session['iamUserId'], 'u-1')
+        self.assertEqual(session['userName'], 'alice')
+
+    def test_enterprise_cell_override_must_be_valid_before_network(self) -> None:
+        called = {'n': 0}
+
+        def factory(proxy, timeout):
+            called['n'] += 1
+            raise AssertionError('不该发请求')
+
+        auth = {'access': _ACCESS, 'secret': _SECRET,
+                'securityToken': _STS_TOKEN}
+        with mock.patch.dict('os.environ',
+                             {'OFFICE_CLAW_ENTERPRISE_CELL_HOST': 'bad/path'}), \
+                mock.patch.object(client, '_sync_client', new=factory):
+            with self.assertRaises(client._EnterpriseLoginFailure):
+                client._enterprise_login_sync(auth, timeout=5, proxy=None)
+        self.assertEqual(called['n'], 0)
+
+    def test_enterprise_step1_retries_with_iam_v3_on_401(self) -> None:
+        auths: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if 'session/token' in request.url.path:
+                return httpx.Response(200, json={
+                    'credential': 'ENT', 'expires_in': 60,
+                    'user_id': 'u', 'application_id': 'a',
+                    'domain_id': 'd', 'user_name': 'n'})
+            auths.append(request.headers.get('authorization', ''))
+            if len(auths) == 1:
+                return httpx.Response(401, json={'error_code': 'APIG.0301'})
+            return httpx.Response(200, json={
+                'cell_host': 'cell.example',
+                'center_cell_auth_code': 'c',
+                'center_cell_session_id': 's'})
+
+        def factory(proxy, timeout):
+            return httpx.Client(transport=httpx.MockTransport(handler))
+
+        def fake_v3(auth, *, timeout=0, proxy=None):
+            return {'access': 'V3AK', 'secret': 'V3SK',
+                    'securityToken': 'V3ST'}
+
+        auth = {'access': _ACCESS, 'secret': _SECRET,
+                'securityToken': _STS_TOKEN}
+        with mock.patch.object(client, '_sync_client', new=factory), \
+                mock.patch.object(client, 'fetch_iam_v3_sync', new=fake_v3):
+            session = client._enterprise_login_sync(auth, timeout=5, proxy=None)
+        self.assertEqual(len(auths), 2)
+        self.assertIn('Credential=V3AK/', auths[1])
+        self.assertEqual(session['credential'], 'ENT')
+
+    def test_friendly_enterprise_messages(self) -> None:
+        cases = [
+            (client._EnterpriseLoginFailure('x', 'AgentArts.11000013', 400),
+             '企业版账号未开通，请联系企业管理员开通'),
+            (client._EnterpriseLoginFailure('x', '', 404),
+             '企业版账号未开通，请联系企业管理员开通'),
+            (client._EnterpriseLoginFailure('x', '', 502),
+             '企业版账号未开通，请联系企业管理员开通'),
+            (client._EnterpriseLoginFailure('x', '', 0),
+             '网络连接失败，请检查网络后重试'),
+            (client._EnterpriseLoginFailure('x', 'APIG.0602', 401),
+             '登录凭证已过期，请重新登录'),
+            (client._EnterpriseLoginFailure('x', '', 401,
+                                            'security token has expired'),
+             '登录凭证已过期，请重新登录'),
+            (client._EnterpriseLoginFailure('x', '', 403),
+             '登录凭证校验未通过，请重新登录'),
+            (client._EnterpriseLoginFailure('x', '', 400),
+             '企业版登录失败，请重新登录'),
+        ]
+        for exc, expected in cases:
+            self.assertEqual(client._friendly_enterprise_message(exc), expected)
+
+    def test_enterprise_missing_iam_credential_message(self) -> None:
+        with self.assertRaises(PlatformError) as caught:
+            client._enterprise_login_sync({}, timeout=5, proxy=None)
+        self.assertEqual(caught.exception.code,
+                         'oauth_enterprise_login_failed')
+        self.assertEqual(caught.exception.message,
+                         '企业版登录缺少 IAM 凭证，请重新登录')
+
+    def test_async_run_enterprise_login_success_and_network_error(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            if 'session/token' in request.url.path:
+                return httpx.Response(200, json={
+                    'credential': 'ENT', 'expires_in': 3600,
+                    'user_id': 'u', 'application_id': 'a',
+                    'domain_id': 'd', 'user_name': 'n'})
+            return httpx.Response(200, json={
+                'cell_host': 'cell.example',
+                'center_cell_auth_code': 'c',
+                'center_cell_session_id': 's'})
+
+        def factory(timeout, *, proxy=None, lane=''):
+            return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+        auth = {'access': _ACCESS, 'secret': _SECRET,
+                'securityToken': _STS_TOKEN}
+        with mock.patch.object(config, 'http_client', new=factory):
+            session = _async_run(client.run_enterprise_login(auth))
+        self.assertEqual(session['credential'], 'ENT')
+        self.assertEqual(session['cellHost'], 'cell.example')
+
+        def raise_handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError('offline')
+
+        def fail_factory(timeout, *, proxy=None, lane=''):
+            return httpx.AsyncClient(
+                transport=httpx.MockTransport(raise_handler))
+
+        with mock.patch.object(config, 'http_client', new=fail_factory):
+            with self.assertRaises(PlatformError) as caught:
+                _async_run(client.run_enterprise_login(auth))
+        self.assertEqual(caught.exception.message,
+                         '网络连接失败，请检查网络后重试')
+
+    def test_enterprise_subscription_headers_url_and_parse(self) -> None:
+        session = {'credential': 'ENT', 'applicationId': 'app-1',
+                   'iamUserId': 'u-1', 'cellHost': 'cell.example:8443'}
+        seen: dict = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen['url'] = str(request.url)
+            seen['headers'] = {k.lower(): v for k, v in request.headers.items()}
+            return httpx.Response(200, json={'result': {'model_infos': [{
+                'model_api_url_base': 'https://m.example',
+                'model_auth_info': {'model_app_key': 'k',
+                                    'model_app_secret': 's'}}]}})
+
+        def factory(proxy, timeout):
+            return httpx.Client(transport=httpx.MockTransport(handler))
+
+        with mock.patch.object(client, '_sync_client', new=factory):
+            out = client._fetch_enterprise_subscription_sync(
+                session, timeout=5, proxy=None)
+        self.assertTrue(seen['url'].startswith(
+            'https://cell.example:8443/v1/appapi/control/subscription'))
+        self.assertEqual(seen['headers']['authorization'],
+                         'OfficeAceToken ENT')
+        self.assertEqual(seen['headers']['x-application-id'], 'app-1')
+        self.assertEqual(seen['headers']['x-user-id'], 'u-1')
+        self.assertEqual(out['modelAppKey'], 'k')
+
+        with mock.patch.dict('os.environ',
+                             {'OFFICE_CLAW_RESOURCE_API_BASE_URL':
+                              'https://resource.example/'}):
+            self.assertEqual(
+                client._enterprise_subscription_url(session),
+                'https://resource.example/v1/appapi/control/subscription')
+
+
+class RefreshDerivedTest(unittest.TestCase):
+    def test_personal_refresh_derived_uses_bounded_permission_timeout(self) -> None:
+        seen: dict = {}
+
+        async def fake_v3(auth, *, proxy=None, timeout=None):
+            seen['v3_timeout'] = timeout
+            return {'access': 'v3a', 'secret': 'v3s', 'securityToken': 'v3t'}
+
+        async def fake_permission(auth, *, proxy=None, timeout=None):
+            seen['permission_timeout'] = timeout
+            return {'modelAppKey': 'k', 'modelAppSecret': 's',
+                    'maasBaseUrl': 'https://m.example', 'userName': 'alice'}
+
+        auth = {'access': _ACCESS, 'secret': _SECRET,
+                'securityToken': _STS_TOKEN, 'refreshToken': _REFRESH}
+        with mock.patch.object(client, 'fetch_iam_v3', new=fake_v3), \
+                mock.patch.object(client, 'fetch_permission',
+                                  new=fake_permission):
+            patch = _async_run(client.refresh_derived(auth, timeout=30))
+        self.assertEqual(seen['permission_timeout'],
+                         C.MODEL_INFO_REFRESH_TIMEOUT)
+        self.assertEqual(patch['credentialV3']['access'], 'v3a')
+        self.assertEqual(patch['modelAppKey'], 'k')
+        self.assertNotIn('userName', patch)
+
+    def test_personal_refresh_derived_keeps_old_model_on_incomplete_info(self) -> None:
+        async def fake_v3(auth, *, proxy=None, timeout=None):
+            return None
+
+        async def fake_permission(auth, *, proxy=None, timeout=None):
+            return {'modelAppKey': 'k', 'modelAppSecret': '',
+                    'maasBaseUrl': 'https://m.example'}
+
+        auth = {'access': _ACCESS, 'secret': _SECRET,
+                'securityToken': _STS_TOKEN}
+        with mock.patch.object(client, 'fetch_iam_v3', new=fake_v3), \
+                mock.patch.object(client, 'fetch_permission',
+                                  new=fake_permission):
+            patch = _async_run(client.refresh_derived(auth))
+        self.assertEqual(patch, {})
+
+    def test_enterprise_refresh_derived_skips_session_when_not_near_expiry(self) -> None:
+        future = datetime.now(timezone.utc) + timedelta(days=10)
+        session = {'credential': 'OLD', 'expiresAt':
+                   future.strftime('%Y-%m-%dT%H:%M:%SZ'),
+                   'cellHost': 'cell.example', 'domainId': 'dom-old',
+                   'iamUserId': 'u-old', 'userName': 'old'}
+
+        async def fake_v3(auth, *, proxy=None, timeout=None):
+            return {'access': 'v3a', 'secret': 'v3s', 'securityToken': 'v3t'}
+
+        async def boom(*args, **kwargs):
+            raise AssertionError('???????????')
+
+        auth = {'access': _ACCESS, 'secret': _SECRET,
+                'securityToken': _STS_TOKEN, 'enterpriseSession': session}
+        with mock.patch.object(client, 'fetch_iam_v3', new=fake_v3), \
+                mock.patch.object(client, 'run_enterprise_login', new=boom), \
+                mock.patch.object(client, 'fetch_enterprise_subscription',
+                                  new=boom), \
+                mock.patch.object(client, 'fetch_permission', new=boom):
+            patch = _async_run(client.refresh_derived(auth))
+        self.assertEqual(patch, {'credentialV3': {
+            'access': 'v3a', 'secret': 'v3s', 'securityToken': 'v3t'}})
+
+    def test_enterprise_refresh_derived_refreshes_near_expiry_session(self) -> None:
+        soon = datetime.now(timezone.utc) + timedelta(hours=1)
+        session = {'credential': 'OLD', 'expiresAt':
+                   soon.strftime('%Y-%m-%dT%H:%M:%SZ'),
+                   'cellHost': 'cell.example', 'domainId': 'dom-old'}
+        refreshed = {'credential': 'NEW', 'expiresAt':
+                     '2030-01-01T00:00:00Z', 'cellHost': 'cell2.example',
+                     'domainId': 'dom-new', 'iamUserId': 'u-new',
+                     'userName': 'alice'}
+
+        async def fake_v3(auth, *, proxy=None, timeout=None):
+            return None
+
+        async def fake_enterprise(auth, *, proxy=None, timeout=None):
+            return refreshed
+
+        async def fake_subscription(session, *, proxy=None, timeout=None):
+            return {'modelAppKey': 'k', 'modelAppSecret': 's',
+                    'maasBaseUrl': 'https://m.example'}
+
+        auth = {'access': _ACCESS, 'secret': _SECRET,
+                'securityToken': _STS_TOKEN, 'enterpriseSession': session}
+        with mock.patch.object(client, 'fetch_iam_v3', new=fake_v3), \
+                mock.patch.object(client, 'run_enterprise_login',
+                                  new=fake_enterprise), \
+                mock.patch.object(client, 'fetch_enterprise_subscription',
+                                  new=fake_subscription):
+            patch = _async_run(client.refresh_derived(auth))
+        self.assertNotIn('credentialV3', patch)
+        self.assertEqual(patch['enterpriseSession']['credential'], 'NEW')
+        self.assertEqual(patch['accountId'], 'dom-new')
+        self.assertEqual(patch['principalId'], 'u-new')
+        self.assertEqual(patch['userName'], 'alice')
+        self.assertEqual(patch['modelAppKey'], 'k')
+
+    def test_enterprise_refresh_derived_keeps_old_session_on_failure(self) -> None:
+        session = {'credential': 'OLD', 'expiresAt': '',
+                   'cellHost': 'cell.example'}
+
+        async def fake_v3(auth, *, proxy=None, timeout=None):
+            return None
+
+        async def fail_enterprise(auth, *, proxy=None, timeout=None):
+            raise PlatformError('nope', status=401,
+                                code='oauth_enterprise_login_failed')
+
+        async def boom(*args, **kwargs):
+            raise AssertionError('????????????')
+
+        auth = {'access': _ACCESS, 'secret': _SECRET,
+                'securityToken': _STS_TOKEN, 'enterpriseSession': session}
+        with mock.patch.object(client, 'fetch_iam_v3', new=fake_v3), \
+                mock.patch.object(client, 'run_enterprise_login',
+                                  new=fail_enterprise), \
+                mock.patch.object(client, 'fetch_enterprise_subscription',
+                                  new=boom):
+            patch = _async_run(client.refresh_derived(auth))
+        self.assertEqual(patch, {})
+
+
+class FinishLoginTest(unittest.TestCase):
+    def test_personal_login_subscribes_when_model_info_incomplete(self) -> None:
+        calls: list[str] = []
+
+        def fake_exchange(*args, **kwargs):
+            return {'access': 'a', 'secret': 's', 'securityToken': 't',
+                    'refreshToken': 'r', 'loginContext': 'personal',
+                    'clockOffsetMs': None}
+
+        def fake_permission(auth, *, timeout, proxy):
+            calls.append('permission')
+            return {'modelAppKey': '', 'modelAppSecret': '',
+                    'maasBaseUrl': '',
+                    'accountId': 'acct-1', 'principalId': 'pid-1',
+                    'principalUrn': 'iam::acct-1:user:alice',
+                    'userName': 'alice'}
+
+        def fake_subscribe(auth, *, timeout, proxy):
+            calls.append('subscribe')
+            return {'modelAppKey': 'k', 'modelAppSecret': 's',
+                    'maasBaseUrl': 'https://m.example'}
+
+        def fake_v3(auth, *, timeout, proxy):
+            calls.append('v3')
+            return {'access': 'v3a', 'secret': 'v3s',
+                    'securityToken': 'v3t'}
+
+        def fake_project(auth, v3, *, timeout, proxy):
+            calls.append('project')
+            return 'proj-1'
+
+        with mock.patch.object(client, '_exchange_code_sync',
+                               new=fake_exchange), \
+                mock.patch.object(client, '_permission_sync',
+                                  new=fake_permission), \
+                mock.patch.object(client, '_subscribe_sync',
+                                  new=fake_subscribe), \
+                mock.patch.object(client, 'fetch_iam_v3_sync',
+                                  new=fake_v3), \
+                mock.patch.object(client, 'resolve_project_id_sync',
+                                  new=fake_project):
+            out = client.finish_login_sync('code', 'v', dict(_JWK))
+        self.assertEqual(calls, ['permission', 'subscribe', 'v3', 'project'])
+        self.assertEqual(out['accountId'], 'acct-1')
+        self.assertEqual(out['userName'], 'alice')
+        self.assertEqual(out['modelAppKey'], 'k')
+        self.assertEqual(out['projectId'], 'proj-1')
+        self.assertEqual(out['credentialV3']['access'], 'v3a')
+        self.assertEqual(out['loginContext'], 'personal')
+
+    def test_enterprise_login_skips_personal_permission(self) -> None:
+        session = {'credential': 'ENT', 'domainId': 'dom-1',
+                   'iamUserId': 'u-1', 'userName': 'alice',
+                   'expiresAt': '2030-01-01T00:00:00Z',
+                   'cellHost': 'cell.example'}
+
+        with mock.patch.object(client, '_exchange_code_sync',
+                               new=lambda *a, **k: {
+                                   'access': 'a', 'secret': 's',
+                                   'securityToken': 't',
+                                   'loginContext': 'enterprise',
+                                   'clockOffsetMs': None}), \
+                mock.patch.object(client, '_enterprise_login_sync',
+                                  new=lambda auth, **k: session), \
+                mock.patch.object(client, '_fetch_enterprise_subscription_sync',
+                                  new=lambda s, **k: {
+                                      'modelAppKey': 'k',
+                                      'modelAppSecret': 's',
+                                      'maasBaseUrl': 'https://m.example'}), \
+                mock.patch.object(client, '_permission_sync',
+                                  new=lambda *a, **k: (_ for _ in ()).throw(
+                                      AssertionError('不该走个人权限'))), \
+                mock.patch.object(client, 'fetch_iam_v3_sync',
+                                  new=lambda *a, **k: None), \
+                mock.patch.object(client, 'resolve_project_id_sync',
+                                  new=lambda *a, **k: ''):
+            out = client.finish_login_sync(
+                'code', 'v', dict(_JWK), login_context='enterprise')
+        self.assertEqual(out['loginContext'], 'enterprise')
+        self.assertEqual(out['enterpriseSession']['credential'], 'ENT')
+        self.assertEqual(out['accountId'], 'dom-1')
+        self.assertEqual(out['principalId'], 'u-1')
+        self.assertEqual(out['userName'], 'alice')
+        self.assertEqual(out['modelAppKey'], 'k')
+
+
+class LoginModeTest(unittest.TestCase):
+    def setUp(self) -> None:
+        login._sessions.clear()
+        self.addCleanup(login._sessions.clear)
+
+    def test_start_enterprise_passes_login_context_and_keeps_for_run(self) -> None:
+        captured: dict = {}
+        started: list[tuple] = []
+
+        def fake_start(**kwargs):
+            captured.update(kwargs)
+            return {'state': 'st-e', 'verifier': 'v-e',
+                    'jwk': dict(_JWK), 'url': 'https://auth.example/e',
+                    'clockOffsetMs': 65000, 'loginContext': 'enterprise'}
+
+        class FakeThread:
+            def __init__(self, target=None, args=(), **kwargs):
+                started.append(args)
+
+            def start(self):
+                return None
+
+        with mock.patch.object(client, 'start_login_sync', new=fake_start), \
+                mock.patch.object(login.threading, 'Thread', new=FakeThread):
+            out = login.start(mode='enterprise')
+        self.assertEqual(captured.get('login_context'), 'enterprise')
+        self.assertEqual(out['status'], 'pending')
+        self.assertEqual(out['url'], 'https://auth.example/e')
+        self.assertEqual(len(started), 1)
+        session_id, begin = started[0]
+        seen: dict = {}
+
+        def fake_poll(state, **kw):
+            return 'code-1'
+
+        def fake_finish(code, verifier, jwk, **kwargs):
+            seen.update(kwargs)
+            return {'access': 'a', 'secret': 's',
+                    'securityToken': 't', 'refreshToken': 'r'}
+
+        with mock.patch.object(client, 'poll_login_sync', new=fake_poll), \
+                mock.patch.object(client, 'finish_login_sync',
+                                  new=fake_finish), \
+                mock.patch.object(login, '_finish', new=lambda *a: None):
+            login._run(session_id, begin)
+        self.assertEqual(seen.get('login_context'), 'enterprise')
+        self.assertEqual(seen.get('clock_offset_ms'), 65000)
 
 
 class RegistrationTest(unittest.TestCase):

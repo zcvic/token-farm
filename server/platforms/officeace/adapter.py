@@ -96,10 +96,25 @@ class OfficeAceAdapter(GatewayAdapter):
             'maasBaseUrl': str(account.get('maasBaseUrl') or '').strip(),
             **_sts_of(account),
             'refreshToken': str(account.get('refreshToken') or ''),
+            'refreshExpiresAt': str(account.get('refreshExpiresAt') or ''),
+            'expiresAt': str(account.get('expiresAt') or ''),
             'dpopJwk': account.get('dpopJwk'),
             'codeVerifier': str(account.get('codeVerifier') or ''),
             'oauthClient': str(account.get('oauthClient') or ''),
             'accountId': str(account.get('accountId') or ''),
+            'userName': str(account.get('userName') or ''),
+            'principalId': str(account.get('principalId') or ''),
+            'principalUrn': str(account.get('principalUrn') or ''),
+            'loginContext': client.normalize_login_context(
+                account.get('loginContext')
+                or ('enterprise' if account.get('enterpriseSession') else 'personal')),
+            'clockOffsetMs': account.get('clockOffsetMs'),
+            'credentialV3': (account.get('credentialV3')
+                             if isinstance(account.get('credentialV3'), dict)
+                             else None),
+            'enterpriseSession': (account.get('enterpriseSession')
+                                  if isinstance(account.get('enterpriseSession'), dict)
+                                  else None),
             'uid': uid,
             'stsExpiresAt': float(account.get('stsExpiresAt') or 0),
             'stsIssuedAt': float(account.get('stsIssuedAt') or 0),
@@ -198,6 +213,33 @@ class OfficeAceAdapter(GatewayAdapter):
                                 code='invalid_account') from exc
 
         old = store.read_account(uid) or {}
+        credential_v3 = (raw.get('credentialV3') or raw.get('credential_v3'))
+        if not isinstance(credential_v3, dict):
+            old_v3 = old.get('credentialV3')
+            credential_v3 = old_v3 if isinstance(old_v3, dict) else None
+        enterprise_session = (raw.get('enterpriseSession')
+                              or raw.get('enterprise_session'))
+        if not isinstance(enterprise_session, dict):
+            old_ent = old.get('enterpriseSession')
+            enterprise_session = old_ent if isinstance(old_ent, dict) else None
+        raw_login_context = _pick(raw, 'loginContext', 'login_context')
+        if raw_login_context:
+            login_context = client.normalize_login_context(raw_login_context)
+        elif enterprise_session:
+            login_context = 'enterprise'
+        else:
+            login_context = client.normalize_login_context(
+                old.get('loginContext') or 'personal')
+        has_clock_offset = ('clockOffsetMs' in raw
+                            or 'clock_offset_ms' in raw)
+        if not has_clock_offset:
+            clock_offset = int(old.get('clockOffsetMs') or 0)
+        else:
+            parsed_offset = client.significant_clock_offset(
+                raw.get('clockOffsetMs', raw.get('clock_offset_ms')))
+            clock_offset = parsed_offset if parsed_offset is not None else 0
+        principal_id = _pick(raw, 'principalId', 'principal_id',
+                             'user_id', 'userId')
         account = {
             **old,
             'uid': uid,
@@ -212,12 +254,24 @@ class OfficeAceAdapter(GatewayAdapter):
             # refresh token 是一次性轮换的：**只**在明确给了新值时才覆盖，
             # 否则补模型凭据 / 手工改备注会把还能用的续期密钥清掉。
             'refreshToken': refresh or str(old.get('refreshToken') or ''),
+            'refreshExpiresAt': _pick(raw, 'refreshExpiresAt',
+                                      'refresh_expires_at')
+            or str(old.get('refreshExpiresAt') or ''),
             'dpopJwk': (jwk if isinstance(jwk, dict) else old.get('dpopJwk')),
             'codeVerifier': _pick(raw, 'codeVerifier', 'code_verifier')
             or str(old.get('codeVerifier') or ''),
             'oauthClient': _pick(raw, 'oauthClient', 'oauth_client', 'clientId')
             or str(old.get('oauthClient') or C.CLIENT_ID),
             'accountId': account_id or str(old.get('accountId') or ''),
+            'userName': (_pick(raw, 'userName', 'user_name')
+                         or str(old.get('userName') or '')),
+            'principalId': principal_id or str(old.get('principalId') or ''),
+            'principalUrn': _pick(raw, 'principalUrn', 'principal_urn')
+            or str(old.get('principalUrn') or ''),
+            'loginContext': login_context,
+            'clockOffsetMs': clock_offset,
+            'credentialV3': credential_v3,
+            'enterpriseSession': enterprise_session,
             'stsExpiresAt': (expires_at if (access and security)
                              else float(old.get('stsExpiresAt') or 0)),
             'stsIssuedAt': (issued_at if (access and security)
@@ -300,17 +354,32 @@ class OfficeAceAdapter(GatewayAdapter):
 
         # ⚠ refresh token 一次性轮换：**先落盘再使用**。落盘失败就不能把新
         # 凭据交出去——下一次续期拿的还是旧 token，只会得到 401。
+        if 'clockOffsetMs' in renewed:
+            try:
+                raw_offset = renewed.get('clockOffsetMs')
+                clock_offset = (int(raw_offset)
+                                if raw_offset is not None else 0)
+            except (TypeError, ValueError):
+                clock_offset = 0
+        else:
+            clock_offset = int(auth.get('clockOffsetMs') or 0)
         patch: dict[str, Any] = {
             'access': renewed.get('access') or '',
             'secret': renewed.get('secret') or '',
             'securityToken': renewed.get('securityToken') or '',
             'projectId': renewed.get('projectId') or auth.get('projectId') or '',
             'refreshToken': renewed.get('refreshToken') or refresh,
+            'refreshExpiresAt': (str(renewed.get('refreshExpiresAt') or '')
+                                 or str(auth.get('refreshExpiresAt') or '')),
             'expiresAt': renewed.get('expiresAt') or '',
             'stsExpiresAt': renewed.get('stsExpiresAt') or 0,
             'stsIssuedAt': renewed.get('stsIssuedAt') or now,
+            'clockOffsetMs': clock_offset,
             'tokenRefreshAt': now,
         }
+        for key in ('userName', 'accountId'):
+            if renewed.get(key):
+                patch[key] = str(renewed[key])
         try:
             store.patch_account(str(account.get('uid') or ''), patch)
         except (FileNotFoundError, ValueError, OSError) as exc:
@@ -320,10 +389,34 @@ class OfficeAceAdapter(GatewayAdapter):
 
         auth.update({k: patch[k] for k in (
             'access', 'secret', 'securityToken', 'projectId',
-            'refreshToken')})
+            'refreshToken', 'refreshExpiresAt', 'clockOffsetMs')})
+        if patch.get('userName'):
+            auth['userName'] = patch['userName']
+        if patch.get('accountId'):
+            auth['accountId'] = patch['accountId']
         auth['stsExpiresAt'] = patch['stsExpiresAt']
         auth['stsIssuedAt'] = patch['stsIssuedAt']
         account.update(patch)
+
+        # STS 已落盘；下面全是 best-effort 派生刷新（IAMv3 / 模型凭据 /
+        # 企业会话），失败保留旧值，绝不影响刚换到的续期凭据。
+        try:
+            derived = await client.refresh_derived(
+                auth, proxy=proxy, timeout=timeout)
+        except Exception:  # noqa: BLE001
+            derived = {}
+        if isinstance(derived, dict) and derived:
+            try:
+                store.patch_account(str(account.get('uid') or ''), derived)
+            except (FileNotFoundError, ValueError, OSError):
+                pass
+            else:
+                account.update(derived)
+            for key in ('modelAppKey', 'modelAppSecret', 'maasBaseUrl',
+                        'credentialV3', 'enterpriseSession', 'accountId',
+                        'principalId', 'userName'):
+                if key in derived:
+                    auth[key] = derived[key]
         return auth
 
     async def _call_platform(
