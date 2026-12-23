@@ -172,6 +172,16 @@ def _install_combo(platform: str, model: str) -> None:
 class ComboWorkBuddyChatTest(_DbCase):
     """组合 → WorkBuddy 成员：上下文透传、记账一次、原始字节透传。"""
 
+    def setUp(self) -> None:
+        super().setUp()
+        # 选路游标、粘性绑定、成员冷却与账号池可用性都是进程内状态；相邻用例
+        # 不重置会带着上一用例的 429 成员冷却进入下一用例。
+        combo_instance = combo_module.adapter
+        combo_instance._currents.clear()
+        combo_instance._affinity.clear()
+        combo_instance._cooldowns.clear()
+        combo_instance._availability.clear()
+
     def _ctx(self, key: dict) -> ChatContext:
         return ChatContext(key=key, ip='10.0.0.7', ua='pytest',
                            upstream_path='/v1/chat/completions')

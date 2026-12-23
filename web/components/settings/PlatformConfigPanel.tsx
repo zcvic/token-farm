@@ -92,7 +92,6 @@ const NUMERIC_KEYS: readonly NumericKey[] = [
 
 const SWITCH_KEYS: readonly PlatformSwitchField[] = [
   'session_affinity', 'desktop_sync', 'web_tools', 'usage_ledger', 'auto_draw',
-  'capacity_aware',
   'native_tools', 'text_tool_rescue', 'text_tool_tags', 'tool_protocol_hint',
   'degenerate_call_error', 'rescue_tail_strict',
   'reasoning_effort', 'reasoning_as_content',

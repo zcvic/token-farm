@@ -57,9 +57,6 @@ DEFAULT_IDLE_TIMEOUT = 60
 DEFAULT_MAX_ACCOUNTS_TRY = 3
 DEFAULT_SESSION_AFFINITY = True
 DEFAULT_SESSION_AFFINITY_TTL = 30 * 60
-# 组合容量感知选路（默认关闭）：开启后选路前按账号池可用数跳过 0 容量成员。
-# 默认关 = 升级后行为不变；开启后不改变失败切换与粘性绑定语义。
-DEFAULT_CAPACITY_AWARE = False
 # 豆包：把同一段对话续写到同一个上游会话（SSE_ACK 的 conversation_id）。
 # 默认开启；关闭 = 每轮新建上游会话并压平完整历史重发。
 DEFAULT_CONVERSATION_REUSE = True
@@ -175,9 +172,6 @@ _BOOL_FIELDS: dict[str, tuple[bool, str]] = {
     # DuMate 自动抽奖：每天到点检查所有账号的抽奖次数，有就抽完。抽奖次数
     # 过期作废，所以默认开启；用户可在「设置 → 上游配置」关闭或改时刻。
     'auto_draw': (DEFAULT_AUTO_DRAW, '自动抽奖'),
-    # 组合专属：选路前按账号池可用数（services/capacity.py）跳过 0 容量成员；
-    # 默认关闭 = 维持旧行为。WorkBuddy 成员无法在热路径廉价判定，按未知放行。
-    'capacity_aware': (DEFAULT_CAPACITY_AWARE, '容量感知选路'),
 }
 
 # Trae 协议兼容开关：name -> (config 属性, 中文名)。
@@ -365,8 +359,7 @@ _OFFICEACE = _NATIVE_POOL
 # 组合是虚拟平台，没有自己的账号 / 目录，但**会话粘性**直接决定它会不会把
 # 同一段对话拆到多个成员平台（缓存作废，上下文被反复重读）。它与 Trae /
 # Loomy 用同一组开关，运维可以关掉或调整时长，而不必改代码 / 重启。
-_COMBO = frozenset({'session_affinity', 'session_affinity_ttl',
-                    'capacity_aware'})
+_COMBO = frozenset({'session_affinity', 'session_affinity_ttl'})
 _BY_PLATFORM: dict[str, frozenset[str]] = {
     'trae': _TRAE,
     'qoder': _QODER,
@@ -692,11 +685,6 @@ def session_affinity(platform: str) -> bool:
 
 def session_affinity_ttl(platform: str) -> int:
     return _read_int(platform, 'session_affinity_ttl')
-
-
-def capacity_aware(platform: str) -> bool:
-    """组合是否开启容量感知选路（默认关闭，仅 combo 支持）。"""
-    return _read_bool(platform, 'capacity_aware')
 
 
 def conversation_reuse(platform: str) -> bool:

@@ -1907,26 +1907,31 @@ Trae 事件 → OpenAI chunk：
   `tokenfarm_combo_route_total{combo,member,result}`（见 `docs/metrics.md`），
   回答的是「这个成员是不是被反复选中后一直失败」。日志侧用一行 debug 说清
   **这次为什么落到这里**：`reason=pinned`（命中会话粘性）/ `pinned-cooling`
-  （粘性成员在冷却，临时借道）/ `pinned-unavailable`（粘性成员被容量感知跳过，
+  （粘性成员在冷却，临时借道）/ `pinned-unavailable`（粘性成员账号池不可用，
   临时借道）/ `weighted`（新会话按权重），同时列出当前冷却中
   的成员。排障时最常见的两个问题——「流量为什么全在同一个成员」与「某个成员
   为什么一直没被选中」——分别靠 `reason` 和 `cooling` 列表回答。成员失败本身
   记 warning（带 status / code / 连续次数 / 冷却秒数），因为它是「上游坏了」而
   不是「请求有问题」；成员平台未注册同样记 warning，否则表现只是「这个成员从来
   没被用过」。
-- **容量感知选路（默认关闭）**：`platforms.combo.capacity_aware` 打开后，选路前
-  用 `services/capacity.py` 预判每个成员账号池是否有可用账号，明确 0 容量的成员
-  本轮跳过（不打到上游、不占尝试预算），其余成员的加权选路、失败切换与会话粘性
-  不变。粘性成员容量归零时本次临时借道（`reason=pinned-unavailable`）但**保留
-  绑定**，恢复后自动回去。WorkBuddy 成员（无法在热路径廉价拿到 `/status`）、
-  嵌套组合与读账号失败的成员按未知放行；全部成员都判成 0 时退回旧行为，不提前
-  判死。
+- **账号池可用性选路（无条件生效）**：选路前用 `services/capacity.py` 预判每个
+  成员账号池是否有可用账号，明确不可用的成员本轮跳过（不打到上游、不占尝试
+  预算）：无账号（`no_accounts`）、全部冷却（`all_cooling`）、无可用账号
+  （`unavailable`，如停用 / 仅签到 / 刷新风控）。其余成员的加权选路、失败切换
+  与会话粘性不变。粘性成员账号池不可用时本次临时借道
+  （`reason=pinned-unavailable`）但**保留绑定**，恢复后自动回去；账号池从不可用
+  恢复为可用时还会清掉该成员残留的进程内失败冷却。WorkBuddy 成员（无法在热路径
+  廉价拿到 `/status`）、嵌套组合与读账号失败的成员按未知放行；全部成员都被跳过
+  时不再强行回退请求，直接返回聚合失败并附各成员跳过原因，`Retry-After` 只汇总
+  全部冷却账号池的预计恢复时间。
 - **选路现场落到日志行**：上面那行 debug 只活在进程日志里，翻历史请求时看不到。
   所以每次组合请求（成功与失败都算）还会把现场写进 `request_logs.combo_route`
-  （JSON：`reason` / `chosen` / `switched` / `attempts` / `failures` / `cooling`；
-  列表截断 16 条、每条文本 200 字符）。组合日志弹窗在成员列标出 `reason`
-  （发生切换时追加 `↷`，悬停看尝试链），展开行给出实际尝试顺序与失败原因；
-  日志页的详情抽屉同样列出这几个字段。非组合请求该列为 NULL，历史行也是 NULL。
+  （JSON：`reason` / `chosen` / `switched` / `attempts` / `failures` / `cooling` /
+  `skipped`；列表截断 16 条、每条文本 200 字符）。`skipped` 列出选路阶段被跳过
+  的成员与原因（`member` / `reason` / `detail`）。组合日志弹窗在成员列标出
+  `reason`（发生切换时追加 `↷`，悬停看尝试链），展开行给出实际尝试顺序与失败
+  原因；日志页的详情抽屉同样列出这几个字段。非组合请求该列为 NULL，历史行也是
+  NULL。
 
 ### 12.1 WorkBuddy 作为成员（v2）
 

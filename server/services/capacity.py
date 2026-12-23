@@ -116,6 +116,11 @@ def _realm_matches(account: dict, realm: str | None) -> bool:
     return (normalize_db_realm(value) or value) == realm
 
 
+def account_matches_realm(account: dict, realm: str | None) -> bool:
+    """账号版本过滤（`capacity.platform_counts` 的同口径公开版）。"""
+    return _realm_matches(account, realm)
+
+
 def platform_counts(accounts: list, *, realm: str | None = None,
                     now: float | None = None) -> tuple[int, int]:
     """平台账号文件的可用数（平台没有模型维度，两个数相同）。"""

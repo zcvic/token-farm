@@ -216,7 +216,7 @@ class DefaultsTest(_DbCase):
         self.assertFalse(caps['max_accounts_try'])
 
     def test_combo_only_exposes_combo_fields(self) -> None:
-        """组合是虚拟平台：只应有粘性两个字段 + 容量感知开关。
+        """组合是虚拟平台：只应有粘性两个字段。
 
         组合页的「会话粘性」弹窗直接读写 `/api/platforms/combo/settings`；
         能力表多开或漏开一个字段，弹窗要么画不出来、要么保存时 400。
@@ -224,17 +224,13 @@ class DefaultsTest(_DbCase):
         caps = runtime_settings.capabilities('combo')
         self.assertTrue(caps['session_affinity'])
         self.assertTrue(caps['session_affinity_ttl'])
-        self.assertTrue(caps['capacity_aware'])
         self.assertFalse(caps['request_timeout'])
         self.assertFalse(caps['max_accounts_try'])
         values = runtime_settings.load('combo')
         self.assertTrue(values['session_affinity'], '粘性默认开启')
         self.assertEqual(values['session_affinity_ttl'], 30 * 60)
-        self.assertFalse(values['capacity_aware'], '容量感知默认关闭')
         self.assertEqual(values['runtime_limits']['session_affinity_ttl'],
                          {'min': 60, 'max': 12 * 3600})
-        # 其他平台不暴露这个组合专属开关（保存时会被拒绝）。
-        self.assertFalse(runtime_settings.capabilities('trae')['capacity_aware'])
 
 
 class SaveTest(_DbCase):
@@ -250,14 +246,16 @@ class SaveTest(_DbCase):
         self.assertEqual(values['max_accounts_try'], 5)
         self.assertFalse(values['session_affinity'])
 
-    def test_capacity_aware_default_off_and_round_trip(self) -> None:
-        self.assertFalse(runtime_settings.capacity_aware('combo'))
-        runtime_settings.save('combo', {'capacity_aware': True})
-        self.assertTrue(runtime_settings.capacity_aware('combo'))
-        # 只提交粘性字段时不能把容量感知顺手关回去。
-        runtime_settings.save('combo', {'session_affinity': False})
-        self.assertTrue(runtime_settings.capacity_aware('combo'))
-        self.assertFalse(runtime_settings.capacity_aware('trae'))
+    def test_combo_affinity_round_trip(self) -> None:
+        self.assertTrue(runtime_settings.session_affinity('combo'))
+        runtime_settings.save('combo', {
+            'session_affinity': False, 'session_affinity_ttl': 900})
+        self.assertFalse(runtime_settings.session_affinity('combo'))
+        self.assertEqual(runtime_settings.session_affinity_ttl('combo'), 900)
+        # 只提交时长时不能把开关顺手打开。
+        runtime_settings.save('combo', {'session_affinity_ttl': 600})
+        self.assertFalse(runtime_settings.session_affinity('combo'))
+        self.assertEqual(runtime_settings.session_affinity_ttl('combo'), 600)
 
     def test_platforms_are_isolated(self) -> None:
         runtime_settings.save('trae', {'request_timeout': 42})

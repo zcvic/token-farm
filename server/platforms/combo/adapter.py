@@ -139,11 +139,47 @@ _ROUTE_MAX_ITEMS = 16
 _ROUTE_MAX_TEXT = 200
 
 
-def _member_has_capacity(member: dict, accounts_cache: dict) -> bool | None:
-    """容量预判：`True` 有可用账号 / `False` 明确 0 个 / `None` 无法判定。
+# 账号池可用性状态：只有 `available` / `unknown` 会被选路放行。
+#   · no_accounts  —— 该成员账号池（按版本过滤后）一个账号都没有；
+#   · all_cooling  —— 有账号但全部处于冷却（签到到账 / 到期后恢复）；
+#   · unavailable  —— 有账号但全被停用 / 仅签到 / 熔断 / 并发占满等。
+_AVAIL_AVAILABLE = 'available'
+_AVAIL_UNKNOWN = 'unknown'
+_AVAIL_NO_ACCOUNTS = 'no_accounts'
+_AVAIL_ALL_COOLING = 'all_cooling'
+_AVAIL_UNAVAILABLE = 'unavailable'
+_UNAVAILABLE_STATES = frozenset({
+    _AVAIL_NO_ACCOUNTS, _AVAIL_ALL_COOLING, _AVAIL_UNAVAILABLE,
+})
+_AVAIL_DETAILS = {
+    _AVAIL_NO_ACCOUNTS: '账号池无账号',
+    _AVAIL_ALL_COOLING: '账号全部冷却',
+    _AVAIL_UNAVAILABLE: '账号池无可用账号',
+}
+
+
+def _account_cooling_until(account: dict, now_epoch: float) -> float | None:
+    """账号冷却截止时刻：未冷却返回 0；冷却中但不知道何时到期返回 None。"""
+    until = account.get('cooling_until')
+    if until is None:
+        until = account.get('coolingUntil')
+    try:
+        value = float(until)
+    except (TypeError, ValueError):
+        value = 0.0
+    if value > now_epoch:
+        return value
+    if account.get('cooling') is True:
+        return None
+    return 0.0
+
+
+def _member_availability(member: dict, accounts_cache: dict,
+                         now_epoch: float | None = None) -> tuple[str, str, float | None]:
+    """成员账号池可用性：`(状态, 说明, 预计恢复秒数)`。
 
     只对本地账号池型成员判定（复用 `services/capacity.py` 口径）。以下情况
-    一律返回 `None`，由选路原样放行，**不误杀**：
+    一律返回 `unknown` 放行，**不误杀**：
 
       · WorkBuddy 成员（`routable=False`）：账号在密钥绑定的上游池，热路径上
         拿不到 `/status` 快照；
@@ -153,15 +189,15 @@ def _member_has_capacity(member: dict, accounts_cache: dict) -> bool | None:
     platform_name = str(member.get('platform') or '').strip().lower()
     model = str(member.get('model') or '').strip()
     if not platform_name or not model:
-        return None
+        return _AVAIL_UNKNOWN, '', None
     adapter = get_platform(platform_name)
     if adapter is None or getattr(adapter, 'name', '') == 'combo':
-        return None
+        return _AVAIL_UNKNOWN, '', None
     if not getattr(adapter, 'routable', True):
-        return None
+        return _AVAIL_UNKNOWN, '', None
     list_accounts = getattr(adapter, 'list_accounts', None)
     if not callable(list_accounts):
-        return None
+        return _AVAIL_UNKNOWN, '', None
     if platform_name not in accounts_cache:
         try:
             accounts_cache[platform_name] = list_accounts()
@@ -171,7 +207,7 @@ def _member_has_capacity(member: dict, accounts_cache: dict) -> bool | None:
             accounts_cache[platform_name] = None
     accounts = accounts_cache[platform_name]
     if not isinstance(accounts, list):
-        return None
+        return _AVAIL_UNKNOWN, '', None
     realm = (str(member.get('realm') or '').strip()
              if getattr(adapter, 'realm_aware', False) else '') or None
     if not realm:
@@ -181,32 +217,71 @@ def _member_has_capacity(member: dict, accounts_cache: dict) -> bool | None:
             logger.debug('combo 容量预判：平台 %s 判定模型版本失败：%s',
                          platform_name, exc)
             realm = None
+    now_epoch = time.time() if now_epoch is None else now_epoch
+    matching = [a for a in accounts
+                if isinstance(a, dict)
+                and capacity.account_matches_realm(a, realm)]
+    if not matching:
+        return _AVAIL_NO_ACCOUNTS, _AVAIL_DETAILS[_AVAIL_NO_ACCOUNTS], None
     model_available, _pool_available = capacity.platform_counts(
-        accounts, realm=realm)
-    return model_available > 0
+        matching, now=now_epoch)
+    if model_available > 0:
+        return _AVAIL_AVAILABLE, '', None
+    # 没有任何可用账号：区分「全部冷却」与「全被停用 / 并发占满等」。
+    all_cooling = True
+    waits: list[float] = []
+    for account in matching:
+        until = _account_cooling_until(account, now_epoch)
+        if until == 0.0:
+            all_cooling = False
+            break
+        if until is not None and until > now_epoch:
+            waits.append(until - now_epoch)
+    if all_cooling:
+        wait = max(1.0, min(waits)) if waits else None
+        return _AVAIL_ALL_COOLING, _AVAIL_DETAILS[_AVAIL_ALL_COOLING], wait
+    return _AVAIL_UNAVAILABLE, _AVAIL_DETAILS[_AVAIL_UNAVAILABLE], None
+
+
+def _member_has_capacity(member: dict, accounts_cache: dict) -> bool | None:
+    """兼容旧口径的布尔包装：`True` 有可用账号 / `False` 明确不可用 / `None` 未知。"""
+    state, _detail, _wait = _member_availability(member, accounts_cache)
+    if state == _AVAIL_UNKNOWN:
+        return None
+    return state == _AVAIL_AVAILABLE
 
 
 def _route_snapshot(reason: str, chosen: dict | None,
                     attempts: list[dict], failures: list[str],
-                    cooling: list[str]) -> dict:
+                    cooling: list[str],
+                    skipped: list[dict] | None = None) -> dict:
     """把这次选路压成一小段可入日志的 JSON。
 
     字段口径（日志页原样展示，不做二次推断）：
       · `reason`    —— 初选依据：`pinned`（粘性命中）/ `pinned-cooling`
                        （粘性成员在冷却，本次临时切走）/ `pinned-unavailable`
-                       （粘性成员被容量预判跳过，本次临时切走）/
+                       （粘性成员被账号池可用性判定跳过，本次临时切走）/
                        `weighted`（新会话加权）；
       · `chosen`    —— 初选成员（不是最终去向：最终去向看 `attempts` 与日志
                        `mapped_model`）；为空表示一个候选都没有；
       · `attempts`  —— 实际尝试顺序（含初选）。末个不是 `chosen` 即发生了切换；
       · `failures`  —— 尝试失败的成员与原因，按发生顺序；
-      · `cooling`   —— 本次选路时被跳过的冷却成员。
+      · `cooling`   —— 本次选路时被跳过的冷却成员；
+      · `skipped`   —— 选路阶段被跳过的成员与原因（账号池无账号 / 全部冷却 /
+                       无可用账号 / 成员冷却）。
 
     `switched` 单独给一个布尔：日志页只读它就能标出「这次是故障切换」，
     不必两处比对。
     """
     chosen_key = combo_svc.member_key(chosen) if chosen else ''
     attempt_keys = [combo_svc.member_key(m) for m in attempts][:_ROUTE_MAX_ITEMS]
+    skipped_items = [
+        {'member': str(item.get('member') or '')[:_ROUTE_MAX_TEXT],
+         'reason': str(item.get('reason') or '')[:_ROUTE_MAX_TEXT],
+         'detail': str(item.get('detail') or '')[:_ROUTE_MAX_TEXT]}
+        for item in (skipped or [])[:_ROUTE_MAX_ITEMS]
+        if isinstance(item, dict)
+    ]
     return {
         'v': 1,
         'reason': reason,
@@ -215,6 +290,7 @@ def _route_snapshot(reason: str, chosen: dict | None,
         'attempts': attempt_keys,
         'failures': [str(x)[:_ROUTE_MAX_TEXT] for x in failures[:_ROUTE_MAX_ITEMS]],
         'cooling': cooling[:_ROUTE_MAX_ITEMS],
+        'skipped': skipped_items,
     }
 
 
@@ -315,6 +391,10 @@ class ComboAdapter(PlatformAdapter):
         # 成员级短冷却：(组合名, 成员键) → (恢复时间, 连续失败次数)。
         # 失败过的成员在一段时间内不参与选路，避免每次请求都先撞一次。
         self._cooldowns: dict[tuple[str, str], tuple[float, int]] = {}
+        # 成员账号池上一次观测到的可用性状态：(组合名, 成员键) → state。
+        # 账号池从不可用恢复为可用时清除该成员的进程内失败冷却（签到解锁、
+        # 账号冷却到期、新增账号都能让下一请求立刻恢复）。
+        self._availability: dict[tuple[str, str], str] = {}
 
     # ── 会话粘性 ────────────────────────────────────────────
     def _binding(self, combo_name: str, key: str) -> str:
@@ -478,33 +558,49 @@ class ComboAdapter(PlatformAdapter):
         had_pin = pinned is not None
 
         now = time.monotonic()
-        routing_members = list(members)
-        if runtime_settings.capacity_aware(self.name):
-            # 容量感知（默认关闭）：明确 0 容量的成员不参与本轮选路，避免每轮
-            # 先在没账号的成员上撞一次 no_account。无法判定（WorkBuddy /
-            # 读账号失败）的成员原样保留；全部判成 0 时退回旧行为，不提前判死。
-            accounts_cache: dict = {}
-            kept: list[dict] = []
-            skipped: list[str] = []
-            for member in members:
-                state = _member_has_capacity(member, accounts_cache)
-                if state is False:
-                    skipped.append(f'{member["platform"]}/{member["model"]}')
-                else:
-                    kept.append(member)
-            if skipped and kept:
-                routing_members = kept
-                logger.debug('combo %s: 容量感知跳过 0 容量成员 %s',
-                             combo_name, skipped)
+        now_epoch = time.time()
+        accounts_cache: dict = {}
+        routing_members: list[dict] = []
+        skipped_entries: list[dict] = []
+        # 账号池层面无可用账号 / 全部冷却的等待提示（秒），用于全部跳过时
+        # 给客户端一个早于自身退避策略的 Retry-After。
+        pool_waits: list[float] = []
+        for member in members:
+            member_key = combo_svc.member_key(member)
+            state, detail, wait = _member_availability(
+                member, accounts_cache, now_epoch)
+            state_key = (combo_name, member_key)
+            previous = self._availability.get(state_key)
+            if previous in _UNAVAILABLE_STATES and state not in _UNAVAILABLE_STATES:
+                # 账号池恢复（签到解锁 / 冷却到期 / 新导入账号）：清掉可能
+                # 残留的进程内成员冷却，本次请求立即重新参与选路。
+                self._recover(combo_name, member)
+            self._availability[state_key] = state
+            if state in _UNAVAILABLE_STATES:
+                skipped_entries.append({
+                    'member': member_key, 'reason': state, 'detail': detail})
+                if wait is not None:
+                    pool_waits.append(float(wait))
+                continue
+            routing_members.append(member)
+        if skipped_entries:
+            logger.debug(
+                'combo %s: 账号池预判跳过 %s',
+                combo_name,
+                [f'{item["member"]}({item["reason"]})'
+                 for item in skipped_entries])
         available = [m for m in routing_members
                      if not self._cooling(combo_name,
                                           combo_svc.member_key(m), now)]
-        if not available:
-            # 全部在冷却：冷却只是「优先跳过」，不该让组合彻底不可用。
-            available = list(routing_members)
-
         cooling_keys = [combo_svc.member_key(m) for m in members
                         if self._cooling(combo_name, combo_svc.member_key(m), now)]
+        for member in routing_members:
+            member_key = combo_svc.member_key(member)
+            if member_key in cooling_keys:
+                skipped_entries.append({
+                    'member': member_key, 'reason': 'cooling',
+                    'detail': '成员冷却中'})
+
         pinned_usable = bool(had_pin and pinned in available)
         if pinned_usable:
             # 粘住的成员仍可用：直接用，**不推进 SWRR 游标**——长会话会把
@@ -593,7 +689,8 @@ class ComboAdapter(PlatformAdapter):
                         code=getattr(reject, 'code', 'realm_mismatch'),
                         route=_route_snapshot(
                             reason, chosen, tried,
-                            [f'{key}: {message}'], cooling_keys))
+                            [f'{key}: {message}'], cooling_keys,
+                            skipped_entries))
             # 成员可以指定版本（`cn` / `global`）。组合入口 `combo/<name>` 自身
             # 不属于任何版本，网关传来的 `ctx.realm` 是 None；若不在这里补上，
             # 双区同名模型只能由平台自己猜（MiniMax 会在两版之间按账号分摊，
@@ -660,7 +757,8 @@ class ComboAdapter(PlatformAdapter):
                             self._bind(combo_name, hit_key, member)
                         # 已建立绑定 + 临时故障切换：保留原绑定。
                     outcome.combo_route = _route_snapshot(
-                        reason, chosen, tried, failures, cooling_keys)
+                        reason, chosen, tried, failures, cooling_keys,
+                        skipped_entries)
                     return outcome
 
             # ── 成员失败：可切换的记冷却并继续，请求级错误原样交出 ──
@@ -681,7 +779,8 @@ class ComboAdapter(PlatformAdapter):
                     if not outcome.model:
                         outcome.model = key
                     outcome.combo_route = _route_snapshot(
-                        reason, chosen, tried, failures, cooling_keys)
+                        reason, chosen, tried, failures, cooling_keys,
+                        skipped_entries)
                     return outcome
                 # 请求本身的问题：换平台也一样失败，把原始状态码与错误码
                 # 透给客户端，它才知道该改哪里。
@@ -717,7 +816,12 @@ class ComboAdapter(PlatformAdapter):
         # 503：成员全都没额度（402）时回 503 会让客户端以为「稍后重试就好」，
         # 实际要等额度恢复；全被限流（429）时不给 Retry-After，客户端会立刻
         # 重试并把冷却中的成员再撞一遍。详见 `_aggregate_failure`。
-        detail = '；'.join(failures) or '没有可尝试的成员'
+        skipped_parts = [
+            f'{item["member"]}: {item.get("detail") or item["reason"]}'
+            for item in skipped_entries
+        ]
+        detail = ('；'.join(failures + skipped_parts)
+                  or '没有可尝试的成员')
         status, code = _aggregate_failure(errors)
         retry_after = None
         if status in (402, 429, 503):
@@ -731,13 +835,15 @@ class ComboAdapter(PlatformAdapter):
                      in list(self._cooldowns.items())
                      if name == combo_name
                      and f'{name}\x00{member_key}' not in no_retry_failed]
+            waits.extend(int(w) for w in pool_waits if w > 0)
             waits = [w for w in waits if w > 0]
             if waits:
                 retry_after = min(waits)
         raise PlatformError(
             f'组合「{target["name"]}」全部失败：{detail}', status=status,
             code=code, retry_after=retry_after,
-            route=_route_snapshot(reason, chosen, tried, failures, cooling_keys))
+            route=_route_snapshot(reason, chosen, tried, failures,
+                                  cooling_keys, skipped_entries))
 
 
 adapter = ComboAdapter()
