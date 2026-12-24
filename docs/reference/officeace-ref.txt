@@ -52,8 +52,11 @@
 # → client.maas_base
 
 # ── 模型面 ────────────────────────────────────────────────
-#   · `/v1/models` + `/v1/chat/completions` 实测 200（dsh protocol.md §2.3）。
-#     magpie 用 `/v2`，两条都通；本项目取 `/v1`（与官方 OpenAI 兼容口径一致）。
+#   · 模型面：`/v2/models` + `/v2/chat/completions` 实测 200（magpie /
+#     officeace2api / 桌面端 `api_base` 都是 `/v2`）。本项目曾取 `/v1`，
+#     现在 `/v1/chat/completions` 会落到 `/inference/v1/chat/completions`，
+#     对 deepseek-v4.1-flash 等模型回 404 `ModelArts.81016`（模型不提供
+#     该 API URL）；MaaS 标准 API V1 已停止演进，统一走 V2。
 #   · 鉴权是 `Basic`，**不是 Bearer**：`Authorization: Basic
 #     base64(model_app_key:model_app_secret)`。写成 Bearer 一律 401。
 #   · 对话是原生 OpenAI：SSE 里 `reasoning_content` / `tool_calls` / usage
@@ -204,4 +207,5 @@
 #     属于用户自己的操作，适配层只读不写（唯一例外是登录时补发 model_info，
 #     因为不补就没法对话）。
 #   · 不 vendor 任何插件源码 / 不引 magpie 运行时。
-#   · `/v2` 路径不跟（magpie 用 `/v2`，本项目统一 `/v1`）。
+#   · `/v2` 路径统一跟桌面端 / magpie 一致（曾用 `/v1`，现对
+    deepseek-v4.1-flash 等模型回 81016；MaaS V1 已停止演进）。

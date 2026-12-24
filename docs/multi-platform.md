@@ -4340,7 +4340,7 @@ DevEco Code **没有签到、没有积分 / 余额接口**：`checkin` 明确返
     的额度 / 签到 / 倍率。
 - **两组凭据用途分离**：
   - 模型网关 Basic 凭据 `modelAppKey` / `modelAppSecret`：对话与
-    `/v1/models`，**不过期**，但不能查额度 / 签到，也是派生 uid 的主凭据；
+    `/v2/models`，**不过期**，但不能查额度 / 签到，也是派生 uid 的主凭据；
   - 订阅面 STS 三元组 `access` / `secret` / `securityToken` + `projectId`：
     额度 / 签到 / 倍率，约 1 小时过期，由 `refreshToken` 续（**一次性轮换**，
     与 `dpopJwk` 绑定）。
@@ -4361,7 +4361,9 @@ DevEco Code **没有签到、没有积分 / 余额接口**：`checkin` 明确返
   `/v2` 后缀剥掉、空串回退 `https://api.modelarts-maas.com`。漏掉第一条报
   `Failed to parse URL`。
 - 鉴权是 `Authorization: Basic base64(appKey:appSecret)`，**不是** Bearer。
-- 上游是**原生 OpenAI 协议**：`/v1/chat/completions`，SSE 里
+- 上游是**原生 OpenAI 协议**：`/v2/chat/completions`（`/v1` 会落到
+  `/inference/v1/chat/completions`，对 deepseek-v4.1-flash 等模型回 404
+  `ModelArts.81016`；MaaS V1 已停止演进，统一走 V2），SSE 里
   `reasoning_content` / `tool_calls` / usage 都是标准字段，所以对话不做任何
   形状翻译，只剥掉 `officeace/` 前缀并补 `stream_options.include_usage`。
 - 出站 UA 必须是**完整 Chrome UA**：网关按 `<产品名>/<版本>` 形态识别第三方
@@ -4369,7 +4371,7 @@ DevEco Code **没有签到、没有积分 / 余额接口**：`checkin` 明确返
 
 ### 31.3 模型目录（37 条里只有 7 条能调）
 
-- `/v1/models` 实测回 37 条，多数是图像 / 视频 / embedding / rerank 或该账号
+- `/v2/models` 实测回 37 条，多数是图像 / 视频 / embedding / rerank 或该账号
   没权限的占位。用订阅面的 `/v1/model-token-rates` 当白名单过滤——把选不了的
   模型列出来比少给更糟。
 - ⚠ 倍率表的 `model_name` 带**尾部换行**（`"kimi-k3\n"`），必须 trim，否则

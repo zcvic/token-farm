@@ -290,6 +290,28 @@ class ClientShapeTest(unittest.TestCase):
         self.assertEqual(client.maas_base({'maasBaseUrl': f'https://{bare}/v1/'}),
                          f'https://{bare}')
 
+    def test_model_gateway_uses_v2_paths(self) -> None:
+        # MaaS 标准 API V1 已停止演进：/v1/chat/completions 会落到
+        # /inference/v1/chat/completions，对 deepseek-v4.1-flash 等模型回
+        # 404 ModelArts.81016。桌面端 / magpie 都走 /v2。
+        self.assertEqual(C.CHAT_PATH, '/v2/chat/completions')
+        self.assertEqual(C.MODELS_PATH, '/v2/models')
+        seen: dict = {}
+
+        async def fake_open_stream(url, *, headers, body, **kwargs):
+            seen['url'] = url
+            return object()
+
+        auth = {
+            'modelAppKey': _APP_KEY, 'modelAppSecret': _APP_SECRET,
+            'maasBaseUrl': 'https://gw.example/v2',
+        }
+        with mock.patch.object(client.gw, 'open_stream', new=fake_open_stream):
+            _async_run(client.open_chat(auth, {
+                'model': 'deepseek-v4.1-flash', 'stream': True}))
+        self.assertEqual(seen['url'],
+                         'https://gw.example/v2/chat/completions')
+
     def test_split_key_secret(self) -> None:
         self.assertEqual(client.split_key_secret('k:s'), ('k', 's'))
         self.assertEqual(client.split_key_secret('k:s:extra'), ('k', 's:extra'))

@@ -12,8 +12,8 @@
       GET  /v1/claw/client-permission-validate  → MaaS 的 appKey/appSecret
       POST /v1/claw/client-subscription         「接入模型」（缺 model_info 时）
   · **模型网关**（推理域，HTTP Basic `base64(appKey:appSecret)`）
-      GET  /v1/models                          目录（混合了不可调模型）
-      POST /v1/chat/completions                 原生 OpenAI，SSE
+      GET  /v2/models                          目录（混合了不可调模型）
+      POST /v2/chat/completions                 原生 OpenAI，SSE
   · **订阅面**（推理域，`V11-HMAC-SHA256` + STS）
       GET  /v1/subscription                    额度分桶
       POST /v1/subscription/bonus/claim        每日签到（幂等）
@@ -318,7 +318,7 @@ async def fetch_models(auth: object, *, proxy: str | None = None,
                        timeout: float = C.MODELS_TIMEOUT) -> list[dict]:
     """拉可调模型清单。
 
-    目录（`/v1/models`）不保证该账号有权限，所以用订阅面的倍率表当白名单；
+    目录（`/v2/models`）不保证该账号有权限，所以用订阅面的倍率表当白名单；
     倍率拿不到（没有 STS / 上游故障）就退回内置的 7 条实测表 —— 把 37 条里
     选不了的模型列出来比少给更糟。
     """

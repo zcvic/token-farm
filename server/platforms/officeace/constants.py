@@ -24,8 +24,10 @@
 
 已确认的事实：
 
-  · 模型网关是**原生 OpenAI 兼容**（`/v1/models` + `/v1/chat/completions`
-    实测 200；SSE 里有 `reasoning_content`、工具调用帧、usage）；
+  · 模型网关是**原生 OpenAI 兼容**（`/v2/models` + `/v2/chat/completions`
+    实测 200；SSE 里有 `reasoning_content`、工具调用帧、usage）。`/v1`
+    路径会落到 `/inference/v1/chat/completions` 并对 deepseek-v4.1-flash
+    等模型回 404 `ModelArts.81016`，不要再用；
   · 目录返回 37 条，但多数是图像 / 视频 / embedding / rerank 或该账号没有
     权限的占位，**真能调的只有 7 条**（见 `SEED_MODELS`）；倍率来自订阅面的
     `/v1/model-token-rates`，与本表一致；
@@ -78,10 +80,13 @@ CODE_PATH = '/v1/claw/auth/code'
 PERMISSION_PATH = '/v1/claw/client-permission-validate'
 CLIENT_SUBSCRIPTION_PATH = '/v1/claw/client-subscription'
 
-# 推理域。上游同时支持 `/v2/...`（magpie 用的那套）；这里取**实测文档**
-# 逐条验证过的 `/v1/...`（dsh-connect-officeAce protocol.md §2.3）。
-MODELS_PATH = '/v1/models'
-CHAT_PATH = '/v1/chat/completions'
+# 推理域（模型网关）。上游现在只保证 `/v2/...` 可用：`/v1/chat/completions`
+# 会落到 ModelArts 的 `/inference/v1/chat/completions`，对 deepseek-v4.1-flash
+# 等模型直接回 404 `ModelArts.81016`（MaaS 标准 API V1 已停止演进，新模型只
+# 开 V2）。桌面端 `models.json` 的 `api_base` 也是 `…/v2`；社区实现全部走
+# `/v2/models` + `/v2/chat/completions`。
+MODELS_PATH = '/v2/models'
+CHAT_PATH = '/v2/chat/completions'
 
 # 订阅面（挂在推理域，不是 CLAW 域）
 SUBSCRIPTION_PATH = '/v1/subscription'
@@ -153,7 +158,7 @@ EXHAUSTED_REST = 30 * 60
 # 果办自己的 agent 配置里 defaultModel 是 deepseek-v4.1-flash（实测可调）。
 DEFAULT_MODEL = 'glm-5.3'
 
-# ── 内置目录（`/v1/models` 拉不到 / 倍率拿不到时兜底）─────────
+# ── 内置目录（`/v2/models` 拉不到 / 倍率拿不到时兜底）─────────
 # 只列**实测真能调**的 7 条：目录里那 37 条不保证该账号有权限，把选不了的
 # 模型列出来比少给更糟。`rate` 是订阅面 `cost_coefficient` 的实测值。
 SEED_MODELS: list[dict] = [

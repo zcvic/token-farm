@@ -5,7 +5,7 @@
   · 选号 / 并发 / 目录 / 流式透传由 `GatewayAdapter` 提供；
   · 两组凭据，**用途分离**（与 QuWork 的设计同一个理由）：
       - 模型网关 Basic 凭据（`modelAppKey` / `modelAppSecret`）—— 对话与
-        `/v1/models`，**不过期**，但不能查额度 / 签到；
+        `/v2/models`，**不过期**，但不能查额度 / 签到；
       - 订阅面 STS 三元组（`access` / `secret` / `securityToken` +
         `projectId`）—— 额度 / 签到 / 倍率，每个请求做 `V11-HMAC-SHA256`
         签名，约 1 小时过期，由 `refreshToken` 续（**一次性轮换**，与
@@ -18,7 +18,7 @@
 可续期的 refresh token；只有模型凭据的账号（比如从本机桌面端导入的）明确
 说「签到 / 额度不可用」，绝不伪造 0。
 
-上游是**原生 OpenAI 协议**（`/v1/chat/completions`，SSE 带 `reasoning_content`
+上游是**原生 OpenAI 协议**（`/v2/chat/completions`，SSE 带 `reasoning_content`
 / 工具调用帧 / usage），所以对话这里不做任何形状翻译——只把 `officeace/`
 前缀剥掉、补 `stream_options.include_usage`。
 """

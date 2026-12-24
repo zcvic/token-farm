@@ -1,6 +1,6 @@
 """OfficeAce（果办）模型目录。
 
-上游 `GET /v1/models` 是标准 OpenAI 形状（`{object:"list", data:[{id,…}]}`），
+上游 `GET /v2/models` 是标准 OpenAI 形状（`{object:"list", data:[{id,…}]}`），
 但字段只有 `id` / `object` / `created` / `owned_by`：**没有上下文长度、没有能力
 标记**，而且混着 chat / 图像 / 视频 / embedding / rerank 模型（实测 37 条）。
 
