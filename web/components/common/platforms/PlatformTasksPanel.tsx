@@ -38,6 +38,7 @@ import {notify} from '@/lib/toast';
 import {cn} from '@/lib/utils';
 import type {
   PlatformAccount,
+  PlatformActiveReward,
   PlatformInviteCode,
   PlatformTaskItem,
   PlatformTaskResult,
@@ -77,7 +78,9 @@ export function PlatformTasksPanel({
    * 入口，所以邀请分段单独画。
    */
   const isAutoclaw = platform === 'autoclaw';
-  const structured = isDumate || isLingxi || isAutoclaw;
+  /** MoBook：成长任务 + 活跃奖励兑换 + 补签（补登卡）。 */
+  const isMobook = platform === 'mobook';
+  const structured = isDumate || isLingxi || isAutoclaw || isMobook;
 
   /** 有凭据的账号才能跑任务；冻结账号也允许（用户可能就是想签完再解冻）。 */
   const candidates = useMemo(
@@ -99,6 +102,7 @@ export function PlatformTasksPanel({
   const [busy, setBusy] = useState('');
   const [invite, setInvite] = useState('');
   const [redeem, setRedeem] = useState('');
+  const [makeupDate, setMakeupDate] = useState('');
   const [copied, setCopied] = useState('');
   /** DuMate 抽奖：最近一次结果 + 实物奖收货信息。 */
   const [drawResult, setDrawResult] = useState<PlatformTaskResult | null>(null);
@@ -129,6 +133,7 @@ export function PlatformTasksPanel({
   useEffect(() => {
     setInvite('');
     setRedeem('');
+    setMakeupDate('');
     setDrawResult(null);
     setContact('');
     setLastRun(null);
@@ -145,13 +150,19 @@ export function PlatformTasksPanel({
       | 'redeem'
       | 'complete_task'
       | 'draw'
-      | 'claim_prize',
+      | 'claim_prize'
+      | 'redeem_reward'
+      | 'makeup',
     body?: {
       invite_code?: string;
       code?: string;
       task_id?: string;
       draw_record_id?: string;
       contact?: string;
+      reward_id?: number | string;
+      stat_id?: number | string;
+      date?: string;
+      makeup_time?: string;
     },
     /** 按钮粒度：同一动作可能按任务逐条触发，用 `key` 区分转圈的是哪一个。 */
     key?: string,
@@ -224,6 +235,15 @@ export function PlatformTasksPanel({
         notify.ok(t('platforms.tasks.drawClaimDone'));
         setDrawResult(null);
         setContact('');
+      } else if (action === 'redeem_reward') {
+        notify.ok(t('platforms.tasks.redeemRewardDone'), task.desc || undefined);
+      } else if (action === 'makeup') {
+        if (task.ok === false) {
+          notify.warn(t('platforms.tasks.makeupFail'), task.desc || undefined);
+        } else {
+          notify.ok(t('platforms.tasks.makeupDone'), task.desc || undefined);
+          setMakeupDate('');
+        }
       } else {
         // 「本次到账」优先（DuMate 重复点击时为 0，不会把上次的奖励再说一遍）；
         // Loomy 没有该字段，退回 earned_credit。
@@ -323,6 +343,13 @@ export function PlatformTasksPanel({
   /** AutoClaw：上游只给「打开我的邀请页」入口，没有可读的「我的邀请码」。 */
   const inviteEntry = status?.invite_entry;
   const draw = status?.draw;
+  const activeRewards: PlatformActiveReward[] =
+    status?.active_rewards ?? status?.active?.rewards ?? [];
+  const activeStat = status?.active_stat ?? status?.active?.stat ?? null;
+  const activeDays = activeStat?.active_days ?? status?.active?.active_days;
+  const makeupCards = status?.makeup_cards ?? status?.active?.makeup_cards
+    ?? activeStat?.makeup_cards ?? activeStat?.makeup_card_counts;
+  const activeStatId = activeStat?.stat_id ?? activeStat?.id ?? null;
   const endpointErrors = status?.errors ?? [];
 
   return (
@@ -785,7 +812,7 @@ export function PlatformTasksPanel({
             <div className="space-y-2 px-3.5 py-3">
               {checkin ? (
                 <>
-                  {isLingxi || isAutoclaw ? (
+                  {isLingxi || isAutoclaw || isMobook ? (
                     <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-[11px] sm:grid-cols-3">
                       <Metric
                         label={t('platforms.tasks.checkinStreak')}
@@ -861,6 +888,132 @@ export function PlatformTasksPanel({
               )}
             </div>
           </section>
+
+          {/* ── 活跃奖励兑换 / 补签（仅 MoBook）────────────────── */}
+          {isMobook ? (
+            <section className="overflow-hidden rounded-[20px] bg-muted">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 px-3.5 py-3">
+                <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
+                  <Trophy className="h-3.5 w-3.5" />
+                  <h3 className="text-xs font-medium text-foreground">
+                    {t('platforms.tasks.activeRewardsTitle')}
+                  </h3>
+                </div>
+                <div className="flex flex-wrap items-center gap-3 text-[10px] text-muted-foreground">
+                  <span className="tabular-nums">
+                    {t('platforms.tasks.activeDays', {n: activeDays ?? 0})}
+                  </span>
+                  <span className="tabular-nums">
+                    {t('platforms.tasks.makeupCards', {n: makeupCards ?? 0})}
+                  </span>
+                </div>
+              </div>
+              <div className="divide-y divide-border/40">
+                {activeRewards.length ? activeRewards.map((reward, index) => {
+                  const rewardId = Number(reward.reward_id
+                    ?? reward.user_active_reward_id ?? 0);
+                  const available = reward.available === true
+                    || reward.status === 'available';
+                  const redeemed = reward.status === 'redeemed'
+                    || reward.status === 'used';
+                  const key = `redeem_reward:${rewardId || index}`;
+                  return (
+                    <div
+                      key={key}
+                      className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="truncate text-xs font-medium">
+                            {reward.name || reward.reward_name || `#${rewardId}`}
+                          </span>
+                          <Badge
+                            variant="secondary"
+                            className={cn(
+                              'rounded-md px-1.5 text-[10px]',
+                              available && 'text-emerald-700 dark:text-emerald-400',
+                            )}
+                          >
+                            {available
+                              ? t('platforms.tasks.rewardAvailable')
+                              : redeemed
+                                ? t('platforms.tasks.rewardRedeemed')
+                                : t('platforms.tasks.rewardLocked')}
+                          </Badge>
+                        </div>
+                        <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[10px] text-muted-foreground">
+                          {Number(reward.ink_drops ?? 0) > 0 ? (
+                            <span className="tabular-nums text-emerald-700 dark:text-emerald-400">
+                              +{reward.ink_drops} {t('platforms.tasks.inkDrops')}
+                            </span>
+                          ) : null}
+                          {Number(reward.makeup_cards ?? 0) > 0 ? (
+                            <span className="tabular-nums">
+                              +{reward.makeup_cards} {t('platforms.tasks.makeupCardUnit')}
+                            </span>
+                          ) : null}
+                        </div>
+                      </div>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-7 rounded-full px-2.5 text-[10px]"
+                        disabled={!isAdmin || busy !== '' || !available || rewardId <= 0}
+                        onClick={() => void runAction(
+                          'redeem_reward',
+                          {
+                            reward_id: rewardId,
+                            ...(activeStatId != null
+                              ? {stat_id: activeStatId}
+                              : {}),
+                          },
+                          key,
+                        )}
+                      >
+                        {busy === key ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
+                        {t('platforms.tasks.redeemReward')}
+                      </Button>
+                    </div>
+                  );
+                }) : (
+                  <p className="px-3.5 py-4 text-center text-[11px] text-muted-foreground">
+                    {t('platforms.tasks.activeRewardsEmpty')}
+                  </p>
+                )}
+              </div>
+              <div className="border-t border-border/40 px-3.5 py-3">
+                <form
+                  className="flex flex-wrap items-center gap-1.5"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (!isAdmin || !makeupDate.trim()) return;
+                    void runAction('makeup', {date: makeupDate.trim()});
+                  }}
+                >
+                  <Input
+                    type="date"
+                    value={makeupDate}
+                    onChange={(e) => setMakeupDate(e.target.value)}
+                    className="h-8 min-w-[160px] flex-1 rounded-xl text-xs"
+                    disabled={!isAdmin || busy !== ''}
+                    aria-label={t('platforms.tasks.makeupPlaceholder')}
+                  />
+                  <Button
+                    type="submit"
+                    size="sm"
+                    className="h-8 shrink-0 rounded-full px-3 text-[11px]"
+                    disabled={!isAdmin || busy !== '' || !makeupDate.trim()}
+                  >
+                    {busy === 'makeup' ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
+                    {t('platforms.tasks.makeupRun')}
+                  </Button>
+                </form>
+                <p className="mt-1 text-[11px] leading-5 text-muted-foreground">
+                  {isAdmin ? t('platforms.tasks.makeupHint') : t('platforms.tasks.adminOnly')}
+                </p>
+              </div>
+            </section>
+          ) : null}
 
           {/* ── 成长任务（AutoClaw 没有成长任务体系）────────── */}
           {isAutoclaw ? null : (
@@ -1132,6 +1285,7 @@ export function PlatformTasksPanel({
           )}
 
           {/* ── 邀请码 ───────────────────────────────────── */}
+          {!isMobook ? (
           <section className="overflow-hidden rounded-[20px] bg-muted">
             <div className="flex items-center gap-2 border-b border-border/60 px-3.5 py-3 text-[11px] text-muted-foreground">
               <UserPlus className="h-3.5 w-3.5" />
@@ -1293,6 +1447,7 @@ export function PlatformTasksPanel({
               </p>
             </div>
           </section>
+          ) : null}
 
           {/* ── 兑换码（灵犀「兑换权益」/ AutoClaw `autoglm-codes/redeem`）── */}
           {isLingxi || isAutoclaw ? (

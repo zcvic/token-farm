@@ -857,13 +857,19 @@ export const platformApi = {
       | 'redeem'
       | 'complete_task'
       | 'draw'
-      | 'claim_prize',
+      | 'claim_prize'
+      | 'redeem_reward'
+      | 'makeup',
     body?: {
       invite_code?: string;
       code?: string;
       task_id?: string;
       draw_record_id?: string;
       contact?: string;
+      reward_id?: number | string;
+      stat_id?: number | string;
+      date?: string;
+      makeup_time?: string;
     },
   ) =>
     post<{platform: string; action: string; task: PlatformTaskResult}>(

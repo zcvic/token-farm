@@ -3180,6 +3180,14 @@ export interface PlatformTaskStatus {
   draw?: PlatformDrawStatus | null;
   /** DuMate：邀请码与邀请统计 */
   invite?: PlatformInviteStatus;
+  /** MoBook：活跃签到奖励与补签卡概览 */
+  active?: PlatformActiveOverview | null;
+  /** MoBook：活跃统计 */
+  active_stat?: PlatformActiveStat | null;
+  /** MoBook：活跃档位奖励清单 */
+  active_rewards?: PlatformActiveReward[];
+  /** MoBook：当前可用补登卡数 */
+  makeup_cards?: number | null;
   /** DuMate：单路读取失败的明细（面板照常显示其它分段） */
   errors?: PlatformTaskEndpointError[];
 }
@@ -3228,6 +3236,41 @@ export interface PlatformTaskEndpointError {
   endpoint: string;
   code?: string;
   message: string;
+}
+
+/** MoBook：活跃签到档位奖励（入门 / 进阶 / 巅峰）。 */
+export interface PlatformActiveReward {
+  id?: string;
+  reward_id?: number;
+  user_active_reward_id?: number;
+  type?: number | null;
+  name?: string;
+  reward_name?: string;
+  status?: string;
+  status_code?: number | null;
+  available?: boolean;
+  ink_drops?: number;
+  makeup_cards?: number;
+  ext?: Record<string, unknown>;
+}
+
+/** MoBook：活跃统计（活跃天数 / 补登卡 / 已兑换档位）。 */
+export interface PlatformActiveStat {
+  stat_id?: number | string | null;
+  id?: number | string | null;
+  active_days?: number;
+  makeup_cards?: number;
+  makeup_card_counts?: number;
+  redeem_counts?: number;
+  current_reward?: PlatformActiveReward | null;
+}
+
+export interface PlatformActiveOverview {
+  stat?: PlatformActiveStat;
+  rewards?: PlatformActiveReward[];
+  active_days?: number;
+  makeup_cards?: number;
+  redeem_counts?: number;
 }
 
 /** 抽奖状态（DuMate `/activity/growth-plan/draw/status`）。 */
@@ -3283,6 +3326,14 @@ export interface PlatformTaskResult extends Partial<PlatformTaskStatus> {
   already_completed?: boolean;
   /** Loomy：领取后余额 */
   balance?: number | null;
+  /** MoBook：兑换的活跃奖励 id */
+  reward_id?: number | string;
+  /** MoBook：本次兑换成功的奖励数 */
+  redeemed_count?: number;
+  /** MoBook：补签的日期 / 时间 */
+  makeup_time?: string;
+  makeup_date?: string;
+  result?: Record<string, unknown>;
 }
 
 /** 批量签到里每个账号的结局。 */
