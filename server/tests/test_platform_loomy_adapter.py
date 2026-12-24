@@ -2157,9 +2157,10 @@ class LoomyTaskRoutingTest(unittest.TestCase):
         self.assertTrue(items['dumate']['supports_tasks'])
         self.assertTrue(items['lingxi']['supports_tasks'])
         self.assertTrue(items['autoclaw']['supports_tasks'])
+        self.assertTrue(items['mobook']['supports_tasks'])
         # 其余平台没有这套概念：前端不该在它们身上渲染平台专属任务面板。
         for name, item in items.items():
-            if name in ('loomy', 'dumate', 'lingxi', 'autoclaw'):
+            if name in ('loomy', 'dumate', 'lingxi', 'autoclaw', 'mobook'):
                 continue
             self.assertFalse(item['supports_tasks'], name)
 
