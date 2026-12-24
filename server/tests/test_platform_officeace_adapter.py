@@ -244,10 +244,12 @@ class CatalogTest(unittest.TestCase):
     def test_seed_models_are_the_seven_callable_ones(self) -> None:
         ids = [m['id'] for m in C.SEED_MODELS]
         self.assertEqual(ids, [
-            'glm-5.3-flash', 'deepseek-v4.1-flash', 'deepseek-v4-flash-0731',
-            'glm-5.1', 'glm-5.2', 'glm-5.3', 'kimi-k3'])
+            'glm-5.3', 'glm-5.2', 'glm-5.3-flash', 'kimi-k3',
+            'kimi-k3.1-pro-highspeed', 'deepseek-v4.1-flash-1017',
+            'openpangu-2.1-pro'])
         asked = C.DEFAULT_MODEL
         self.assertIn(asked, ids)
+        self.assertEqual(asked, 'deepseek-v4.1-flash-1017')
 
     def test_names_carry_rate_and_are_idempotent(self) -> None:
         rows = catalog.normalize([{'id': 'glm-5.3', 'name': 'GLM-5.3'}])
@@ -330,6 +332,46 @@ class ClientShapeTest(unittest.TestCase):
         self.assertNotIn('stream_options', plain)
         # 原生 OpenAI 协议：不做任何形状转换。
         self.assertEqual(plain['model'], 'glm-5.3')
+
+    def test_shape_body_aliases_retired_deepseek_ids(self) -> None:
+        # 官方客户端 1.13.0 的 alias 表：旧 id 统一换到当前快照。
+        for old in ('deepseek-v4.1-flash', 'deepseek-v4-flash-0731',
+                    'deepseek-v4-flash'):
+            self.assertEqual(
+                client.shape_body({'model': old})['model'],
+                'deepseek-v4.1-flash-1017')
+
+    def test_usage_headers_match_official_billing_attribution(self) -> None:
+        headers = client._model_headers({
+            'modelAppKey': _APP_KEY, 'modelAppSecret': _APP_SECRET,
+        }, {'model': 'deepseek-v4.1-flash-1017', 'messages': [
+            {'role': 'user', 'content': '你好|世界'}]})
+        self.assertEqual(headers['x-officeace-client'], 'pc')
+        parts = headers['x-officeace-message-meta'].split('|')
+        self.assertEqual(len(parts), 4)
+        self.assertEqual(parts[0], 'chat')
+        self.assertTrue(parts[1] and parts[2])
+        self.assertNotIn('|', parts[3])
+        self.assertIn('%7C', parts[3])
+        self.assertEqual(len(headers['x-span-id']), 32)
+
+    def test_model_error_codes_are_not_login_expired(self) -> None:
+        no_access = client.explain_error(PlatformError(
+            'The model does not exist or you do not have access to it.',
+            status=401, code='login_expired',
+            payload='ModelArts.81003'))
+        self.assertEqual(no_access.status, 400)
+        self.assertEqual(no_access.code, 'model_unavailable')
+        self.assertIn('没有调用权限', no_access.message)
+        missing = client.explain_error(PlatformError(
+            'model not found', status=404, code='bad_request',
+            payload='ModelArts.81009'))
+        self.assertEqual(missing.status, 404)
+        self.assertEqual(missing.code, 'model_not_found')
+        # 普通 401 仍是登录失效。
+        plain = client.explain_error(PlatformError(
+            'unauthorized', status=401, code='login_expired'))
+        self.assertEqual(plain.code, 'login_expired')
 
     def test_shape_body_mends_magpie_quirks(self) -> None:
         # glm-5.3 族剥思考参数；流式仍补默认 stream_options。
@@ -1265,32 +1307,56 @@ class AdapterModelsTest(_AdapterCase):
         return mock.patch.object(client.gw, 'get_json', new=fake_get), \
             mock.patch.object(client, 'fetch_token_rates', new=fake_rates)
 
-    def test_live_catalog_is_filtered_by_rate_table(self) -> None:
+    def test_live_catalog_is_filtered_by_official_whitelist(self) -> None:
         self._seed()
         payload = {'object': 'list', 'data': [
             {'id': 'glm-5.3'}, {'id': 'glm-5.3-flash'},
-            {'id': 'deepseek-v4.1-flash'}, {'id': 'wan2.1-video'},
-            {'id': 'glm-4.6'}]}
+            {'id': 'deepseek-v4.1-flash-1017'},
+            # 已下线 / 占位：倍率表里可能仍有，不能进目录。
+            {'id': 'deepseek-v4.1-flash'}, {'id': 'glm-5.1'},
+            {'id': 'deepseek-v4-flash-0731'}, {'id': 'wan2.1-video'},
+            {'id': 'glm-4.6'},
+            {'id': 'glm-5.4'},
+        ]}
         getter, rates = self._patch(payload, {
             'glm-5.3': 0.79, 'glm-5.3-flash': 0.08,
+            'deepseek-v4.1-flash-1017': 0.18,
             'deepseek-v4.1-flash': 0.18})
         with getter, rates:
             rows = _async_run(client.fetch_models(self.adapter._auth(
                 store.read_account('oa_1'))))
         self.assertEqual([r['id'] for r in rows],
-                         ['glm-5.3', 'glm-5.3-flash', 'deepseek-v4.1-flash'])
+                         ['glm-5.3', 'glm-5.3-flash',
+                          'deepseek-v4.1-flash-1017'])
         self.assertEqual(rows[0]['rate'], 0.79)
         self.assertEqual(rows[0]['name'], 'GLM-5.3 · x0.79')
+        self.assertEqual(rows[2]['rate'], 0.18)
 
-    def test_missing_rate_table_falls_back_to_seed(self) -> None:
+    def test_missing_rate_table_still_lists_whitelisted_models(self) -> None:
         self._seed()
-        payload = {'data': [{'id': 'glm-5.3'}, {'id': 'wan2.1-video'}]}
+        payload = {'data': [
+            {'id': 'glm-5.3'},
+            {'id': 'deepseek-v4.1-flash-1017', 'context_length': 1_000_000},
+            {'id': 'wan2.1-video'}]}
         getter, rates = self._patch(
             payload, PlatformError('no sts', status=400, code='no_sts'))
         with getter, rates:
             rows = _async_run(client.fetch_models(self.adapter._auth(
                 store.read_account('oa_1'))))
-        self.assertEqual([r['id'] for r in rows], ['glm-5.3'])
+        self.assertEqual([r['id'] for r in rows],
+                         ['glm-5.3', 'deepseek-v4.1-flash-1017'])
+        # 倍率拿不到时退回内置快照的倍率，不影响目录展示。
+        self.assertEqual(rows[1]['rate'], 0.18)
+
+    def test_missing_rate_table_falls_back_to_seed(self) -> None:
+        self._seed()
+        payload = {'data': [{'id': 'wan2.1-video'}]}
+        getter, rates = self._patch(
+            payload, PlatformError('no sts', status=400, code='no_sts'))
+        with getter, rates:
+            rows = _async_run(client.fetch_models(self.adapter._auth(
+                store.read_account('oa_1'))))
+        self.assertEqual(len(rows), len(C.SEED_MODELS))
 
     def test_catalog_request_uses_basic_auth(self) -> None:
         self._seed()

@@ -61,25 +61,38 @@
 #     base64(model_app_key:model_app_secret)`。写成 Bearer 一律 401。
 #   · 对话是原生 OpenAI：SSE 里 `reasoning_content` / `tool_calls` / usage
 #     都是标准字段，**不做形状转换**（只补 `stream_options.include_usage`）。
-#   · 目录 `/v1/models` 实测回 37 条，其中多数是图像 / 视频 / embedding /
-#     rerank 或该账号没有权限的占位，**真能调的只有 7 条**（见下表）。
-#     把选不了的列出来比少给更糟 —— 用订阅面的 `/v1/model-token-rates`
-#     当白名单过滤；倍率表拿不到就退回内置的 7 条。
+#   · 计费归因头（2026-12-24 抓官方桌面端 1.13.0 真实调用）：
+#       x-officeace-client: pc
+#       x-officeace-message-meta: chat|<sessionId>|<invocationId>|<urlencode(消息)>
+#       x-span-id: <32 位 hex>
+#     官方 UA 是 AsyncOpenAI/Python 3.73.0、Accept: application/json（流式也是）；
+#     缺这些头不一定会立刻报错，但会影响积分明细归因（本项目补齐同形状头）。
+#   · 目录 `/v2/models` 实测回 28 条，混着 router / test / 图像 / 视频 /
+#     embedding / 占位；官方客户端 1.13.0 用**内置白名单**过滤，当前可见可调
+#     的是 7 条（见下表）。订阅面 `/v1/model-token-rates` 仍返回已下线的
+#     glm-5.1（实测 404 `81009`）与 deepseek-v4-flash-0731（实测 401
+#     `81003`），**不能**再当白名单用；倍率只用来回填显示。
+#   · 官方 alias 表会把旧 id 归一到当前快照：
+#       deepseek-v4-flash / deepseek-v4-flash-0731 / deepseek-v4.1-flash
+#         → deepseek-v4.1-flash-1017
+#   · 错误码语义：`ModelArts.81003` 虽然走 HTTP 401，但含义是「模型不存在或
+#     该账号没有权限」，**不能按登录失效处理**（否则正常账号被标坏）；`81009`
+#     / `81016` 同理是模型维度错误；`81001` 参数错误；`81101` 限流（429）。
 #   · ⚠ `model-token-rates` 里的 `model_name` 带**尾部换行**
-#     （`"kimi-k3\n"`），必须 trim，否则白名单一条都匹配不上。
+#     （`"kimi-k3\n"`），必须 trim，否则明细一条都匹配不上。
 #   · 倍率表返回空表 = **从未拿到过**（不是「没有模型有倍率」）：保留上一份
 #     缓存，不拿空表当权威清单。
-# → client.fetch_models / fetch_token_rates / catalog.from_gateway
+# → client.fetch_models / fetch_token_rates / shape_body / explain_error
 #
-# 实测可调 7 条（`cost_coefficient`，全部 1M 上下文 / 128K 输出 / 纯文本）：
-#   glm-5.3-flash         x0.08
-#   deepseek-v4.1-flash   x0.18
-#   deepseek-v4-flash-0731 x0.27
-#   glm-5.1               x0.67
-#   glm-5.2               x0.70
-#   glm-5.3               x0.79   ← 默认模型
-#   kimi-k3               x2.38
-# → constants.SEED_MODELS / DEFAULT_MODEL
+# 实测可调 7 条（`cost_coefficient`；2026-12-24 官方桌面端同口径）：
+#   glm-5.3                x0.79  1M 上下文
+#   glm-5.2                x0.70  196608 上下文
+#   glm-5.3-flash          x0.08  1M
+#   kimi-k3                x2.38  1M
+#   kimi-k3.1-pro-highspeed x3.25 1M
+#   deepseek-v4.1-flash-1017 x0.18 1M ← 默认模型
+#   openpangu-2.1-pro      x0.07  512K
+# → constants.SEED_MODELS / DEFAULT_MODEL / MODEL_ALIASES
 
 # ── V11-HMAC-SHA256（订阅面）──────────────────────────────
 # 与 SDK-HMAC-SHA256 的四处差异，任何一处抄错都是 401：

@@ -1,15 +1,18 @@
 """OfficeAce（果办）模型目录。
 
 上游 `GET /v2/models` 是标准 OpenAI 形状（`{object:"list", data:[{id,…}]}`），
-但字段只有 `id` / `object` / `created` / `owned_by`：**没有上下文长度、没有能力
-标记**，而且混着 chat / 图像 / 视频 / embedding / rerank 模型（实测 37 条）。
+但字段只有 `id` / `object` / `created` / `owned_by` / `status`：大多**没有
+上下文长度、没有能力标记**，而且混着 chat / 图像 / 视频 / embedding / rerank、
+router / test 占位（实测 28 条）。
 
 所以这里做两件事：
 
-  · **只列真能调的**：目录本身不代表该账号有权限（实测 19 条会回 404 /
-    81004 无权限 / 81016 当前 api url 不提供）。订阅面的 `/v1/model-token-rates`
-    是**可计费清单**，拿到就以它为白名单；拿不到就退回内置的 7 条实测表。
-  · 规格按 id 合并内置快照：7 条全是 1M 上下文 / 128K 输出 / 纯文本。
+  · **只列官方支持的**：官方桌面端 1.13.0 按内置白名单（`SEED_MODELS`）过滤，
+    不依赖订阅面倍率表——倍率表里仍挂着已下线的 `glm-5.1` /
+    `deepseek-v4-flash-0731`，实测分别回 404 `81009` / 401 `81003`，直接拿来
+    当白名单会把调不通的模型列给用户。
+  · 规格按 id 合并内置快照：上下文长度 / 输出上限 / 纯文本能力来自官方模型
+    配置与 `/v2/models` 实测；倍率仍由订阅面 `/v1/model-token-rates` 回填。
 
 `name` 上标倍率（`glm-5.3 · x0.79`）与 magpie 同口径：标的就是实际扣的，
 x1 不标。归一化是**幂等**的，缓存回读不会把倍率叠两遍。
@@ -66,6 +69,8 @@ def _row(raw: object, seed: dict[str, dict] | None = None) -> dict | None:
     model_id = _clean(raw.get('id') or raw.get('model_name')
                       or raw.get('model') or raw.get('name'))
     if not model_id:
+        return None
+    if str(raw.get('status') or '').strip().lower() == 'disabled':
         return None
     known = (seed or _seed_index()).get(model_id.lower(), {})
     rate = _rate_of(raw, known)

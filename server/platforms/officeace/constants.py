@@ -28,9 +28,14 @@
     实测 200；SSE 里有 `reasoning_content`、工具调用帧、usage）。`/v1`
     路径会落到 `/inference/v1/chat/completions` 并对 deepseek-v4.1-flash
     等模型回 404 `ModelArts.81016`，不要再用；
-  · 目录返回 37 条，但多数是图像 / 视频 / embedding / rerank 或该账号没有
-    权限的占位，**真能调的只有 7 条**（见 `SEED_MODELS`）；倍率来自订阅面的
-    `/v1/model-token-rates`，与本表一致；
+  · 目录返回 20+ 条，但混着 router / test / 图像 / 视频 / embedding 占位，
+    且订阅面倍率表也包含已下线的旧 id（实测 401 `81003` / 404 `81009`）；
+    官方客户端 1.13.0 用内置白名单过滤，**当前可见可调的是 7 条**
+    （见 `SEED_MODELS`），并会把 `deepseek-v4.1-flash` 等旧别名归一到
+    `deepseek-v4.1-flash-1017`（见 `MODEL_ALIASES`）；
+  · 模型调用还需带计费归因头 `x-officeace-client` /
+    `x-officeace-message-meta` / `x-span-id`（官方桌面端实测请求头），
+    缺了不一定立刻报错，但会影响积分明细归因；
   · 对话凭据（appKey/appSecret）**不过期**；订阅面要 STS 三元组（约 1 小时），
     由 `refresh_token`（**一次性轮换**、与 DPoP 私钥绑定）续；
   · 签到 `POST /v1/subscription/bonus/claim` 是**幂等**的：2xx 且
@@ -155,34 +160,45 @@ REFRESH_THROTTLE = 60
 EXHAUSTED_REST = 30 * 60
 
 # ── 默认模型 ────────────────────────────────────────────────
-# 果办自己的 agent 配置里 defaultModel 是 deepseek-v4.1-flash（实测可调）。
-DEFAULT_MODEL = 'glm-5.3'
+# 官方桌面端（1.13.0）默认模型是 deepseek-v4.1-flash-1017；旧别名
+# `deepseek-v4.1-flash` / `deepseek-v4-flash-0731` 在客户端里也统一映射到它。
+DEFAULT_MODEL = 'deepseek-v4.1-flash-1017'
 
-# ── 内置目录（`/v2/models` 拉不到 / 倍率拿不到时兜底）─────────
-# 只列**实测真能调**的 7 条：目录里那 37 条不保证该账号有权限，把选不了的
-# 模型列出来比少给更糟。`rate` 是订阅面 `cost_coefficient` 的实测值。
+# 官方客户端会把已下线的旧 id 静默改成新快照（与 1.13.0 的 model alias
+# 表同口径），避免老客户端 / 老缓存里保存的模型名直接 404 / 401。
+MODEL_ALIASES: dict[str, str] = {
+    'deepseek-v4-flash': 'deepseek-v4.1-flash-1017',
+    'deepseek-v4-flash-0731': 'deepseek-v4.1-flash-1017',
+    'deepseek-v4.1-flash': 'deepseek-v4.1-flash-1017',
+}
+
+# ── 内置目录（`/v2/models` 拉不到时兜底 / 官方支持白名单）─────
+# 按官方客户端 1.13.0 的可见模型白名单（`qt`）与 `/v2/models` 实际条目交集
+# 只留这 7 条：`/v2/models` 还会返回 20+ 条 router / test / 图像等占位，而
+# 订阅面的倍率表也包含已下线的 glm-5.1 / deepseek-v4-flash-0731（实测分别
+# 404 / 401 81003），都不能直接当可调清单。`rate` 是订阅面实测倍率。
 SEED_MODELS: list[dict] = [
-    {'id': 'glm-5.3-flash', 'name': 'GLM-5.3-Flash',
-     'context_length': 1_000_000, 'max_tokens': 128_000, 'rate': 0.08,
-     'modalities': ['text'], 'reasoning': True},
-    {'id': 'deepseek-v4.1-flash', 'name': 'DeepSeek-V4.1-Flash',
-     'context_length': 1_000_000, 'max_tokens': 128_000, 'rate': 0.18,
-     'modalities': ['text'], 'reasoning': True},
-    {'id': 'deepseek-v4-flash-0731', 'name': 'DeepSeek-V4-Flash-0731',
-     'context_length': 1_000_000, 'max_tokens': 128_000, 'rate': 0.27,
-     'modalities': ['text'], 'reasoning': True},
-    {'id': 'glm-5.1', 'name': 'GLM-5.1',
-     'context_length': 1_000_000, 'max_tokens': 128_000, 'rate': 0.67,
-     'modalities': ['text'], 'reasoning': True},
-    {'id': 'glm-5.2', 'name': 'GLM-5.2',
-     'context_length': 1_000_000, 'max_tokens': 128_000, 'rate': 0.70,
-     'modalities': ['text'], 'reasoning': True},
     {'id': 'glm-5.3', 'name': 'GLM-5.3',
      'context_length': 1_000_000, 'max_tokens': 128_000, 'rate': 0.79,
+     'modalities': ['text'], 'reasoning': True},
+    {'id': 'glm-5.2', 'name': 'GLM-5.2',
+     'context_length': 196_608, 'max_tokens': 128_000, 'rate': 0.70,
+     'modalities': ['text'], 'reasoning': True},
+    {'id': 'glm-5.3-flash', 'name': 'GLM-5.3-Flash',
+     'context_length': 1_000_000, 'max_tokens': 128_000, 'rate': 0.08,
      'modalities': ['text'], 'reasoning': True},
     {'id': 'kimi-k3', 'name': 'Kimi-K3',
      'context_length': 1_000_000, 'max_tokens': 128_000, 'rate': 2.38,
      'modalities': ['text'], 'reasoning': False},
+    {'id': 'kimi-k3.1-pro-highspeed', 'name': 'Kimi-K3.1-Pro-Highspeed',
+     'context_length': 1_000_000, 'max_tokens': 128_000, 'rate': 3.25,
+     'modalities': ['text'], 'reasoning': False},
+    {'id': 'deepseek-v4.1-flash-1017', 'name': 'DeepSeek-V4.1-Flash-1017',
+     'context_length': 1_000_000, 'max_tokens': 393_216, 'rate': 0.18,
+     'modalities': ['text'], 'reasoning': True},
+    {'id': 'openpangu-2.1-pro', 'name': 'openPangu-2.1-Pro',
+     'context_length': 524_288, 'max_tokens': 131_072, 'rate': 0.07,
+     'modalities': ['text'], 'reasoning': True},
 ]
 
 # 订阅面 `sku_attr_code`：套餐桶里唯一有意义的积分属性。

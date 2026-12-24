@@ -32,6 +32,7 @@ import os
 import re
 import time
 import urllib.parse
+import uuid
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -220,6 +221,10 @@ def shape_body(payload: dict) -> dict:
         return payload
     out = {**payload}
     model = str(out.get('model') or '').strip()
+    alias = C.MODEL_ALIASES.get(model.lower())
+    if alias:
+        out['model'] = alias
+        model = alias
     if model in NO_THINKING_MODELS:
         for key in STRIP_WHEN_NO_THINKING:
             out.pop(key, None)
@@ -290,9 +295,25 @@ def retry_after_81001(body: dict, error: PlatformError) -> dict | None:
 
 
 def explain_error(error: PlatformError) -> PlatformError:
-    """积分耗尽的上游拒绝统一成 402 / `credits_exhausted`，避免被当成登录失效。"""
-    if getattr(error, 'code', '') == 'credits_exhausted':
+    """把积分耗尽 / 模型不可用等上游拒绝归类，避免被当成登录失效。
+
+    实测（2026-12）：`ModelArts.81003` 走 HTTP 401，但语义是「模型不存在或
+    该账号没有权限」——若按普通 401 处理会把正常账号标成登录失效并尝试换号。
+    `81009` / `81016` 同理是模型维度错误；统一改成 4xx 业务错误。
+    """
+    code = str(getattr(error, 'code', '') or '')
+    if code in ('credits_exhausted', 'model_unavailable', 'model_not_found'):
         return error
+    text = _error_text(error)
+    lowered = text.lower()
+    if re.search(r'modelarts\.8100[34]\b', lowered):
+        return PlatformError(
+            f'{error.message}：该模型当前不可用或该账号没有调用权限，请更换模型',
+            status=400, code='model_unavailable', payload=error.payload)
+    if re.search(r'modelarts\.(?:81009|81016)\b', lowered):
+        return PlatformError(
+            f'{error.message}：模型不存在或当前接口不提供该模型',
+            status=404, code='model_not_found', payload=error.payload)
     if getattr(error, 'status', 0) == 402:
         return PlatformError(
             f'{error.message}：该账号积分不足或已用尽，请查看套餐余额或切换账号',
@@ -304,13 +325,68 @@ def explain_error(error: PlatformError) -> PlatformError:
     return error
 
 
-def _model_headers(auth: object) -> dict[str, str]:
+# ── 请求头 ──────────────────────────────────────────────────
+_USAGE_MESSAGE_MAX = 512
+
+
+def _message_text(payload: object) -> str:
+    if not isinstance(payload, dict):
+        return ''
+    messages = payload.get('messages')
+    if not isinstance(messages, list):
+        return ''
+    for message in reversed(messages):
+        if not isinstance(message, dict):
+            continue
+        if str(message.get('role') or '').lower() != 'user':
+            continue
+        content = message.get('content')
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts = []
+            for part in content:
+                if isinstance(part, dict) and part.get('type') == 'text':
+                    parts.append(str(part.get('text') or ''))
+                elif isinstance(part, dict) and part.get('text'):
+                    parts.append(str(part.get('text') or ''))
+            return ' '.join(parts)
+        if content:
+            return str(content)
+    return ''
+
+
+def _usage_headers(payload: object) -> dict[str, str]:
+    """官方桌面端核对积分用的归因头（x-officeace-* / x-span-id）。
+
+    `x-officeace-message-meta` 固定四段 `scen|sessionId|invocationId|message`，
+    message 必须 percent-encode（HTTP 头只允许 latin-1，中文不能裸放）。
+    这里没有真实会话上下文，生成每次请求独立的 uuid；不影响鉴权与对话。
+    """
+    text = _message_text(payload)
+    if len(text) > _USAGE_MESSAGE_MAX:
+        text = text[:_USAGE_MESSAGE_MAX - 1] + '…'
+    encoded = urllib.parse.quote(text, safe='')
+    session_id = uuid.uuid4().hex
+    invocation_id = uuid.uuid4().hex
     return {
+        'x-officeace-client': 'pc',
+        'x-officeace-message-meta': (
+            f'chat|{session_id}|{invocation_id}|{encoded}'),
+        'x-span-id': uuid.uuid4().hex,
+    }
+
+
+def _model_headers(auth: object, payload: object = None) -> dict[str, str]:
+    headers = {
         'Authorization': _basic_header(auth),
         'Accept': 'application/json',
         'Content-Type': 'application/json',
         'User-Agent': C.UA,
     }
+    if payload is not None:
+        headers.update(_usage_headers(payload))
+    return headers
 
 
 # ── 模型网关 ────────────────────────────────────────────────
@@ -318,9 +394,9 @@ async def fetch_models(auth: object, *, proxy: str | None = None,
                        timeout: float = C.MODELS_TIMEOUT) -> list[dict]:
     """拉可调模型清单。
 
-    目录（`/v2/models`）不保证该账号有权限，所以用订阅面的倍率表当白名单；
-    倍率拿不到（没有 STS / 上游故障）就退回内置的 7 条实测表 —— 把 37 条里
-    选不了的模型列出来比少给更糟。
+    目录（`/v2/models`）混着 router / test / 图像 / 视频等占位，订阅面的倍率
+    表也包含已下线的旧模型；按官方客户端 1.13.0 的内置白名单（`SEED_MODELS`）
+    过滤，倍率只用来回填显示。倍率拿不到（没有 STS / 上游故障）不影响清单。
     """
     if is_aksk_auth(auth):
         return await _aksk_fetch_models(auth, proxy=proxy, timeout=timeout)
@@ -333,7 +409,7 @@ async def fetch_models(auth: object, *, proxy: str | None = None,
         rates = await fetch_token_rates(auth, proxy=proxy, timeout=timeout)
     except PlatformError:
         rates = {}
-    allowed = set(rates) if rates else catalog.seed_ids()
+    allowed = catalog.seed_ids()
     merged = [{
         **row,
         'rate': rates.get(row['id'], row.get('rate')),
@@ -348,7 +424,7 @@ async def open_chat(auth: object, payload: dict, *, proxy: str | None = None,
         return await _aksk_open_chat(auth, payload, proxy=proxy,
                                      timeout=idle_timeout)
     body = shape_body(dict(payload or {}))
-    headers = {**_model_headers(auth), 'Accept': 'text/event-stream'}
+    headers = _model_headers(auth, body)
     url = maas_base(auth) + C.CHAT_PATH
 
     async def send(send_body: dict) -> httpx.Response:
@@ -373,7 +449,7 @@ async def chat(auth: object, payload: dict, *, proxy: str | None = None,
     if is_aksk_auth(auth):
         return await _aksk_chat(auth, payload, proxy=proxy, timeout=timeout)
     body = shape_body(dict(payload or {}))
-    headers = _model_headers(auth)
+    headers = _model_headers(auth, body)
     url = maas_base(auth) + C.CHAT_PATH
 
     async def send(send_body: dict) -> dict:
@@ -3077,13 +3153,13 @@ async def _aksk_send_with_retry(auth: object, fit: dict[str, Any], *,
                 url, headers, retry_body, proxy=proxy, timeout=timeout,
                 stream=stream)
         else:
-            raise _aksk_http_error(response.status_code, text)
+            raise explain_error(_aksk_http_error(response.status_code, text))
     if response.status_code >= 400:
         text = response.text if not stream else (
             await response.aread()).decode('utf-8', errors='replace')
         if stream:
             await response.aclose()
-        raise _aksk_http_error(response.status_code, text)
+        raise explain_error(_aksk_http_error(response.status_code, text))
     return response
 
 
