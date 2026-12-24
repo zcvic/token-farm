@@ -142,6 +142,10 @@ class GatewayPassthroughTest(unittest.TestCase):
         #     帧不带 event 名，只能按字段判断哪一帧是正文 / 用量 / 结束，因此
         #     必须认识 `tool_calls` 这个字段名。它同样只产事件、不改写内容，
         #     真正翻译成 OpenAI diff 的仍是 chat.py。
+        #   · platforms/trae/agent_v3.py：agent-v3 任务通道的**协议翻译层**——
+        #     请求侧把 OpenAI 历史里的 `tool_calls` 压进 MCP 工具桥，响应侧再把
+        #     任务事件还原成 `tool_calls` 内部事件交给 `trae/chat.py` 转成
+        #     OpenAI 分片。只在 4011 兜底通道生效，不碰网关转发热路径。
         #   · tools/text_tools.py：**跨平台共享的文本还原层**——模型把调用写进
         #     正文（`[tool_call] name(args)` / DSML，照着历史记录 / 协议提示念）
         #     时把它解析回结构化调用。Trae 与 AStudio 共用；只认已声明 tools 的
@@ -231,6 +235,7 @@ class GatewayPassthroughTest(unittest.TestCase):
         allow = {'routers/anthropic.py', 'routers/responses.py', 'services/tencent.py',
                  'routers/codex_models.py',
                  'platforms/trae/chat.py', 'platforms/trae/client.py',
+                 'platforms/trae/agent_v3.py',
                  'tools/text_tools.py',
                  'platforms/minimax/translate.py', 'platforms/minimax/adapter.py',
                  'platforms/cline/client.py',
