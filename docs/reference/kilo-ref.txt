@@ -175,3 +175,10 @@
 #     独立，不跟。其余 21 条落在 JetBrains / VS Code / 文档 / 发布 changeset，
 #     自动跳过；不改变 `api.kilo.ai` / `ai-gateway` 协议形状，0 取。
 
+# 未同步评估（kilo，2026-12-24，checked df6795e462）
+#   · `aa27ed15d3`（release v7.11.3）：版本号 / changeset / 依赖锁，本仓版本线
+#     独立，不跟。其余 31 条落在 `packages/opencode`、CLI、web UI、文档与发布
+#     changeset，未触及 watch 的 `packages/kilo-gateway/**`，不改变
+#     `api.kilo.ai` / `ai-gateway` 协议形状，0 取。
+
+

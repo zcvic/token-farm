@@ -1255,4 +1255,29 @@
 #     文档；`48979f7a0d`（dependabot web 依赖升级）/ `edc7658e89`（dependabot
 #     python 依赖升级）：参考仓自身依赖维护，本仓依赖独立升级，不跟。
 
+# 2026-12-24 同步（raccoon/coding2api aba8ba5f97..1f6e997afc；pi-provider d7fefc5006）
+#   · 已取 `fe4e5e21db`（COD-314）：Codex 目录版本解析兼容前导 v/V、四段版本，
+#     缺失段补 0 后按数值比较；脏段仍降级为最老版。落点
+#     server/routers/codex_models.py `_version_at_least`，回归 test_codex_models.py。
+#   · 已取 `9fb1a1bbd4` 的 date 半边：`/v1/tools/search` 结果条目统一带
+#     `date: string|null`（上游 string 原样保留，缺失 / 数字归一 null），DSH 校验
+#     不再把整个响应判无效。Go 落点 upstream/internal/upstream/agenttool_search.go
+#     (`AgentToolSearchResult.Date` + normalizeSearchDates)，回归
+#     agenttool_search_test.go。**未取**同提交的 `/v1/tools/fetch` 别名：本仓没有
+#     /v1/fetch 数据面。
+#   · **未取**其余 8 条：`1f6e997afc` COD-305 进程内写锁串行化（本仓 db.py 单连接 +
+#     全局 RLock 已有等价语义，只补注释引用 f36c033a3）；`b9e1a768f6` 上下文压缩
+#     估算 / usage 校准（本仓无 engine/compress、token_calibration）；`fadb122959`
+#     托管 web_search 续接轮去重（本仓搜索是直通 /v1/tools/search，无托管检索层）；
+#     `a2e1b960d3` / `77303a5ef9` COD-310 CodeBuddy paced 重试（本仓无 Python
+#     CodeBuddy provider / paced()）；`918e74f918` egress 分类抽取（本仓无 tasks
+#     模块）；`3875eba175` COD-309 usage 排除 bool（已由 COD-318 `_usage_int` 覆盖）；
+#     `4c124bc391` retry_at 可注入时钟（本仓无 UpstreamStreamError）；`fe87bc3fc9`
+#     告警 webhook 失败账本（本仓无 failure_ledger）；`bf7b964591` 截断只发 error
+#     帧（本仓有意两种终态都发，见 workbuddy-panel-ref 2026-12-21 的 `06eca65117`）。
+#   · pi-provider `d7fefc5006`（drop sn-qwen4-max）：本仓 raccoon 兜底目录钉的是
+#     官方桌面端 1.3.2/1.3.3 快照（11 条），不是 pi-provider 的 8 条 live 列表；
+#     两者口径不同，本轮不删条目，记档待官方桌面端下一版快照再核。
+
+
 

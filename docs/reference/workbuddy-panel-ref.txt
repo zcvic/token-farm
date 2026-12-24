@@ -1219,3 +1219,52 @@
 #     （面板访问路径 panel.path 可配置、根路径不再跳转）：全部是参考仓内嵌 Go
 #     面板 `internal/panel` / `internal/server` 的路由与前端；本仓面板是 Python，
 #     没有 `internal/panel`，0 取。
+
+# 2026-12-24 同步（upstream 14b1a023..651206df6b；misakano checked d8dcede81f）
+#   · 已取 `ad03b33fc5`（#571）：Responses 流式 message item 的 added 事件不再提前
+#     写 phase='commentary'，收尾时才按 finish_reason 写 final_answer / commentary。
+#     落点 server/routers/responses.py::_open_text，回归 test_responses_api.py。
+#   · 已取 `a9d982aad6` + `1d8a99add5` + `1ce2014687`（国际版每日签到与签到安全）：
+#     - 2026-12-16 官方 WorkBuddy AI 5.12.5 国际版桌面端抓包：POST
+#       https://www.workbuddy.ai/v2/billing/meter/daily-checkin，body {}，200 code=0；
+#       头组见 realm.checkin_headers（完整 Electron UA、X-Request-ID 32hex、
+#       X-Client-Version/Platform/Product；无 Origin/Referer/X-CodeBuddy-Request）。
+#       realm.supports_checkin 改为 CN+global 都支持；补偿另立 supports_compensation
+#       （仍仅 CN）。落点 server/services/{realm,tencent,wb2api}.py、accounts.py。
+#     - 批量签到改为串行随机间隔（WB_CHECKIN_DELAY_MIN/MAX_SECONDS 默认 5–15s、
+#       CHECKIN_CONCURRENCY 默认 1）；软拒绝 -3 不再自动重试；禁用 / 手动停用 /
+#       needs_relogin / invalid_reason / .disabled 文件一律跳过（inactive 单独计数）。
+#       落点 config.py、taskpacing.py、accounts.py；回归 test_global_checkin.py /
+#       test_checkin_all_scope.py / test_realm.py。
+#     - Go 侧取 `checkinMeterPaths` global 改 /v2 优先、`CheckinHeaders`（同抓包形态）、
+#       签到重试只认 5xx（10001 歧义软拒绝不追打）、账号间隔 3s→5s。落点
+#       upstream/internal/upstream/{client,headers,report,checkin_receipt}.go 与
+#       scheduler/scheduler.go。**有意偏离**：没有真实 X-Device-Token 时 Go 不注入
+#       X-Machine-ID / X-Session-ID（本仓「客户端从不发这两个头」的既有结论；
+#       Python 面板签到头仍按 1d8a99 回退稳定派生头）。
+#     - 未取 Go 侧 0081 里「去掉 global 门控、统一走 CN 签到链」：本仓 Go 已有
+#       2026-10-29 的 fail-closed checkin_global.go（先查活动状态、仅 active 才领），
+#       改成无条件领会把「活动未开」的 10001 变成每日噪音；保留本地状态机，只同步
+#       端点 / 头 / 重试事实。
+#   · 已取 `b79c9620b3` 的核心初始化半边：`detect_region`（POST
+#     /billing/area/get-user-area-info，body {"action":"getUserAreaInfo"}，取 IOS2，
+#     仅白名单）与 `init_global_account`（提交地区后必须再调 registration_status
+#     激活，再领 trial）；登录流 auth_poll 改走它，修「提交地区后仍 14017/19025」。
+#     落点 tencent.py / accounts.py；回归 test_login_server_poll.py、test_global_checkin.py。
+#     **未取** `/accounts/auto-init`、`/accounts/{file}/init` 与 globalinit.py 14017
+#     冷却自愈巡检（新管理面 + 后台任务，留作候选）。
+#   · 已覆盖 `84d2d708d7`（docker.sock 属组保留）：本仓 deploy/docker-entrypoint.sh
+#     早已用 setpriv --init-groups + usermod -aG 实现（Debian 口径），无需改。
+#   · **未取** desktop-switch 系列 `ead9064d8e` / `6252e572a3` / `9f7f0b0019` /
+#     `5d216c1b0a` / `6ed83d6155`：新增「切换 WorkBuddy 桌面端登录账号」服务、
+#     compose 挂载、安装器/启动器环境开关与五语言 UI，属新功能且要改宿主机桌面端
+#     凭据路径；与本仓「凭据只读、账号池自管」边界冲突，留作候选待单独立项。
+#   · **未取** `02359cafe0` / `05cdeeb6f7`（tools/turing-token 跨平台设备 token
+#     生成器、只同步 global 账号）：独立工具目录，本仓无对应工具链。
+#   · **未取** `921a1f0ea7`（参考仓 patch 重编号）与 `651206df6b`（v2.12.10 发版）。
+#
+# 未同步评估（misakano，2026-12-24，checked d8dcede81f）
+#   · 7 条全为参考仓 Go 内嵌面板 UI / internal/server 缓存统计 / internal/cachestat
+#     / internal/proxypool 地区分组，本仓没有这些模块，0 取。其中 `b0a90b9b61`
+#     的 internal/upstream 日志 body 512→1024 片段：本仓 Go 现为 200，记档不取
+#     （Error.Msg 仍是 200，透传口径不变）。

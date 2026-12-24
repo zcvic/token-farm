@@ -88,3 +88,12 @@
 #     本仓 BAILU 适配层是 Python 直连协议实现，无 Node 插件运行时 / 浏览器侧车
 #     （supports_web_login=False），0 取；其余 16 条为其他插件发版 / 文档，自动跳过。
 
+# 未同步评估（bailu，2026-12-24，checked 8d725ad489）
+#   · `2b07c85b6e`（browser sign-ins：刚退出的 Chrome 视为已关闭而不是关闭失败）
+#     与 `3309c0004b`（浏览器查找支持 Thorium / SenseNova 从 options 取浏览器）：
+#     都是参考仓插件共享的 `scripts/browser.mjs` / `packages/*/browser-runtime.mjs`
+#     浏览器生命周期修复；本仓 BAILU 不支持网页登录（supports_web_login=False），
+#     无 Node 运行时 / 浏览器侧车，0 取。其余 72 条为浏览器运行时与注册表 / 文档，
+#     自动跳过。
+
+

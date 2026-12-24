@@ -152,4 +152,17 @@
 - 同批其余 15 条（发版、文档、其他插件，以及 `3b7ec6c483` opencode2 公共请求
   构造修复）落在未 watch 的文件或自动跳过区，0 取。
 
+2026-12-24 同步（inkstone，042b7edcdb..8d725ad489）
+------------------------------------------------
+
+- 已取 `b36fc0e343`（inkstone 0.1.27）：控制台 free-grant 的 `has_received=false`
+  是「平台这次没给该账号发放」，不是错误；改为返回 `ineligible`，并把控制台前端
+  同名字段 `grant_check.reason`（≤200 字）带进提示，同一账号当天不再重复请求。
+  落点 `server/platforms/discovery/client.py` 的 `claim_free_grant` 与
+  `adapter.py` 的 `checkin` / `_cached_checkin`，回归
+  `server/tests/test_platform_discovery_adapter.py`。协议事实：free-grant 响应
+  可有 `grant_check.reason`。
+- 其余 73 条（浏览器运行时、其他插件、文档 / 发版）都在 watch 外或与本平台无关，
+  自动跳过。
+
 

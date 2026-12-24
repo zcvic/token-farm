@@ -138,3 +138,10 @@
 #     是 Python 直连协议实现，无 Node 插件运行时，0 取；其余 16 条为其他插件 /
 #     文档变化，自动跳过。
 
+# 未同步评估（meoo，2026-12-24，checked 8d725ad489）
+#   · `2b07c85b6e` / `3309c0004b`（浏览器登录运行时：刚退出的 Chrome 视为已关闭，
+#     查找支持 Thorium / SenseNova 从 options 取浏览器）：本仓 Meoo 不支持网页
+#     登录（supports_web_login=False），无 Node 浏览器侧车，0 取。其余 72 条为
+#     浏览器运行时与注册表 / 其他插件 / 文档，自动跳过。
+
+
