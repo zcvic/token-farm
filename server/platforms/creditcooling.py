@@ -17,6 +17,7 @@ AutoClaw 的 `processing / claimed_amount=0` 等未到账结果则不解锁。
 """
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from .base import PlatformAdapter
@@ -59,6 +60,30 @@ NON_QUOTA_ERROR_CODES = frozenset({
 
 def _text(value: object) -> str:
     return str(value or '').strip()
+
+
+#: 错误文案里的额度耗尽提示。MoBook 等平台会把额度错误包在 HTTP 200 的
+#: 业务信封 / 流内 error 帧里，单看状态码与 error.code 会漏掉。
+QUOTA_MESSAGE_HINTS = (
+    '额度不足', '余额不足', '积分不足', '墨滴不足', '额度用完', '额度用尽',
+    '积分用完', '积分耗尽', '请充值', 'insufficient quota',
+    'insufficient credit', 'insufficient balance', 'quota exceeded',
+    'quota exhausted', 'credit exhausted', 'out of credit',
+    'payment required', 'not enough credit',
+)
+
+_QUOTA_CODE_RE = re.compile(r'(?<!\d)1003(?!\d)')
+
+
+def is_quota_message(value: object) -> bool:
+    """错误文案是否代表额度 / 积分耗尽（兼容中文与英文提示）。"""
+    text = _text(value)
+    if not text:
+        return False
+    low = text.casefold()
+    if any(hint.casefold() in low for hint in QUOTA_MESSAGE_HINTS):
+        return True
+    return bool(_QUOTA_CODE_RE.search(text))
 
 
 def is_quota_failure(exc: object) -> bool:

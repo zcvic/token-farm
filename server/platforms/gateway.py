@@ -28,7 +28,8 @@ from .. import config, db
 from ..services.session_affinity import SessionAffinity, affinity_key
 from . import settings as runtime_settings
 from .base import ChatContext, PlatformAdapter, PlatformChat, PlatformError
-from .creditcooling import is_quota_failure, quota_cooling_reason
+from .creditcooling import (is_quota_failure, is_quota_message,
+                            quota_cooling_reason)
 from .limiter import AccountLimiter
 
 SETTING_MODELS = 'platforms.{name}.models'
@@ -574,6 +575,13 @@ class GatewayAdapter(PlatformAdapter):
             finally:
                 if state['error']:
                     chat.error = state['error']
+                    # HTTP 200 流里的错误帧（例如 MoBook 1003 额度不足）：
+                    # 流已开始、组合无法再换成员，但至少把命中账号上额度冷却，
+                    # 下一单不再选中它。
+                    if is_quota_message(state['error']):
+                        self._cool_down(uid, PlatformError(
+                            state['error'], status=402,
+                            code='credits_exhausted'))
                 await _close()
 
         chat.raw_stream = relay()
