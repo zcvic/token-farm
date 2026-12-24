@@ -184,6 +184,8 @@ class ComboChatTest(unittest.TestCase):
         combo_adapter._currents.clear()
         combo_adapter._affinity.clear()
         combo_adapter._cooldowns.clear()
+        combo_adapter._pool_accounts.clear()
+        combo_adapter._pool_locks.clear()
         # 配置快照同理：这些用例用 `mock.patch.object(db, 'get_setting')` 伪造
         # 配置，不打掉缓存就会读到上一条用例留下的那份。
         combo.invalidate()
@@ -635,6 +637,10 @@ class ComboChatTest(unittest.TestCase):
             self._run({'p1': p1, 'p2': p2})
         self.assertIsNotNone(ctx.exception.retry_after,
                              '并发腾出来后重试是对的，不该吞掉等待提示')
+        for key in (('fast', 'p1/m1'), ('fast', 'p2/m2')):
+            until, _streak = combo_adapter._cooldowns[key]
+            self.assertLessEqual(until - time.monotonic(), 5.0,
+                                 'account_busy 是本地瞬时失败，不该冻结 15 秒')
 
     def test_cooldown_skips_failing_member_for_other_sessions(self) -> None:
         p1 = _FakeAdapter(PlatformError('挂了', status=503, code='platform_error'))
@@ -714,6 +720,22 @@ class ComboChatTest(unittest.TestCase):
             [(s['member'], s['reason']) for s in route.get('skipped') or []],
             [('blocked/global:gpt-5.6-sol', 'realm')])
 
+    def test_explicit_key_hit_skips_content_key_hash(self) -> None:
+        """稳定显式键命中后不再每轮计算内容指纹（长 system 提示的重复哈希）。"""
+        p1, p2 = self._pair(4)
+        body = {'prompt_cache_key': 'stable-session',
+                'messages': [{'role': 'system', 'content': 'x' * 4096},
+                             {'role': 'user', 'content': 'hello'}]}
+        with mock.patch.object(combo_module, 'content_key',
+                               wraps=session_affinity.content_key) as hashed:
+            first = self._run({'p1': p1, 'p2': p2}, body=body)
+            self.assertEqual(hashed.call_count, 1,
+                             '首次请求需要内容指纹做兜底绑定')
+            second = self._run({'p1': p1, 'p2': p2}, body=body)
+            self.assertEqual(first.model, second.model)
+            self.assertEqual(hashed.call_count, 1,
+                             '显式键命中后不该再三重复哈希内容')
+
     def test_disabled_bound_member_drops_affinity(self) -> None:
         p1, p2 = self._pair()
         body = {'prompt_cache_key': 'conv-y'}
@@ -791,6 +813,8 @@ class ComboPoolAvailabilityTest(unittest.TestCase):
         combo_adapter._affinity.clear()
         combo_adapter._cooldowns.clear()
         combo_adapter._availability.clear()
+        combo_adapter._pool_accounts.clear()
+        combo_adapter._pool_locks.clear()
         combo.invalidate()
 
     def _run(self, fake_map: dict,
@@ -892,6 +916,7 @@ class ComboPoolAvailabilityTest(unittest.TestCase):
         # 账号池暂时全部冷却：成员被跳过，且不再回退强行请求。
         p1.accounts = [{'uid': 'a', 'cooling': True,
                         'cooling_until': time.time() + 120}]
+        combo_adapter._pool_accounts.clear()
         with self.assertRaises(PlatformError) as ctx:
             self._run({'p1': p1}, raw=raw)
         self.assertEqual(ctx.exception.status, 503)
@@ -901,6 +926,7 @@ class ComboPoolAvailabilityTest(unittest.TestCase):
         self.assertEqual(p1.calls, ['m1'], '成员账号池不可用时不能再请求上游')
         # 账号池恢复后应清掉残留的进程内失败冷却，立即重新选中。
         p1.accounts = [{'uid': 'a'}]
+        combo_adapter._pool_accounts.clear()
         outcome = self._run({'p1': p1}, raw=raw)
         self.assertEqual(outcome.model, 'p1/m1')
         self.assertEqual(p1.calls, ['m1', 'm1'])
@@ -930,6 +956,7 @@ class ComboPoolAvailabilityTest(unittest.TestCase):
         # p1 账号冷却 → 容量 0：本次临时切到 p2，但绑定仍指向 p1。
         p1.accounts = [{'uid': 'a', 'cooling': True,
                         'cooling_until': time.time() + 60}]
+        combo_adapter._pool_accounts.clear()
         second = self._run({'p1': p1, 'p2': p2}, body=body)
         self.assertEqual(second.model, 'p2/m2')
         route = second.combo_route or {}
@@ -942,6 +969,7 @@ class ComboPoolAvailabilityTest(unittest.TestCase):
         self.assertEqual(bound, 'p1/m1', '账号池不可用不是永久故障：绑定必须保留')
         # 账号池恢复后自动回到原成员，不推进 SWRR 游标。
         p1.accounts = [{'uid': 'a'}]
+        combo_adapter._pool_accounts.clear()
         third = self._run({'p1': p1, 'p2': p2}, body=body)
         self.assertEqual(third.model, 'p1/m1')
         self.assertEqual((third.combo_route or {}).get('reason'), 'pinned')
@@ -966,6 +994,88 @@ class ComboPoolAvailabilityTest(unittest.TestCase):
         self.assertEqual(
             [(s['member'], s['reason']) for s in route.get('skipped') or []],
             [('p1/m1', 'no_accounts')])
+
+    def test_pool_accounts_snapshot_is_cached_across_requests(self) -> None:
+        class _CountingPool(_PoolAdapter):
+            def __init__(self, *results: object) -> None:
+                super().__init__(*results)
+                self.list_calls = 0
+
+            def list_accounts(self) -> list[dict]:
+                self.list_calls += 1
+                return super().list_accounts()
+
+        p1 = _CountingPool(PlatformChat(payload={'ok': True}),
+                           PlatformChat(payload={'ok': True}),
+                           PlatformChat(payload={'ok': True}))
+        raw = [_combo(members=[_member('p1', 'm1')])]
+        self._run({'p1': p1}, raw=raw)
+        self._run({'p1': p1}, raw=raw)
+        self.assertEqual(p1.list_calls, 1,
+                         '短 TTL 内同一平台的账号快照应跨请求复用')
+        combo_adapter._pool_accounts.clear()
+        self._run({'p1': p1}, raw=raw)
+        self.assertEqual(p1.list_calls, 2, '缓存清理后重新读取')
+
+    def test_has_accounts_hint_false_skips_list_accounts(self) -> None:
+        class _NoHintPool(_PoolAdapter):
+            def has_accounts_hint(self) -> bool:
+                return False
+
+            def list_accounts(self) -> list[dict]:
+                raise AssertionError('没有账号提示时不该触碰账号列表/网关')
+
+        p1 = _NoHintPool(PlatformChat(payload={'ok': True}), name='qoder')
+        p2 = _PoolAdapter(PlatformChat(payload={'ok': True}), name='p2')
+        outcome = self._run({'p1': p1, 'p2': p2})
+        self.assertEqual(outcome.model, 'p2/m2')
+        skipped = (outcome.combo_route or {}).get('skipped') or []
+        self.assertEqual([(s['member'], s['reason']) for s in skipped],
+                         [('p1/m1', 'no_accounts')])
+
+    def test_concurrent_requests_share_one_pool_load(self) -> None:
+        """并发冷启动只加载一次账号池（single-flight），避免瞬间打爆账号扫描。"""
+        import threading
+
+        class _SlowPool(_PoolAdapter):
+            def __init__(self) -> None:
+                super().__init__(*(PlatformChat(payload={'ok': True})
+                                   for _ in range(2)))
+                self.list_calls = 0
+                self._guard = threading.Lock()
+
+            def list_accounts(self) -> list[dict]:
+                with self._guard:
+                    self.list_calls += 1
+                time.sleep(0.05)
+                return super().list_accounts()
+
+        p1 = _SlowPool()
+        raw = [_combo(members=[_member('p1', 'm1')])]
+
+        async def both() -> None:
+            await asyncio.gather(
+                combo_adapter.chat('fast', {'prompt_cache_key': 'one'}),
+                combo_adapter.chat('fast', {'prompt_cache_key': 'two'}))
+
+        combo.invalidate()
+        with mock.patch.object(db, 'get_setting',
+                               lambda key, default=None: raw
+                               if key == 'model_combos' else default), \
+                mock.patch.object(combo_module, 'get_platform',
+                                  {'p1': p1}.get):
+            asyncio.run(both())
+        self.assertEqual(p1.list_calls, 1,
+                         '两个并发请求应共用一次账号池扫描')
+
+    def test_different_member_platforms_preload_concurrently(self) -> None:
+        """不同平台成员并发预加载；单平台内部仍去重。"""
+        p1 = _PoolAdapter(PlatformChat(payload={'ok': True}), name='p1')
+        p2 = _PoolAdapter(PlatformChat(payload={'ok': True}), name='p2')
+        raw = [_combo(members=[_member('p1', 'm1'), _member('p2', 'm2')])]
+        outcome = self._run({'p1': p1, 'p2': p2}, raw=raw)
+        self.assertEqual(outcome.model, 'p1/m1')
+        self.assertEqual(list(combo_adapter._pool_accounts), ['p1', 'p2'])
 
 
 class ComboSnapshotDbTest(unittest.TestCase):

@@ -48,6 +48,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from dataclasses import replace
@@ -133,6 +134,16 @@ _COOLDOWN_MAX = 600.0
 # 避免「每轮探测一次坏成员 → 换走 → 冷却结束再探测」的长期抖动。
 _BREAK_AFTER = 3
 
+# 本地失败 `account_busy`（单账号并发已满）的冷却：并发通常几秒内就腾出来，
+# 不该和 5xx 一样固定冻结 15 秒。按连续失败次数短退避，封顶 5 秒。
+_COOLDOWN_BUSY = 3.0
+_COOLDOWN_BUSY_MAX = 5.0
+
+# 账号池快照的跨请求短缓存（秒）。容量预判在**每个组合请求**上都要跑，
+# 文件型平台每次读盘、Qoder 每次走本地网关 HTTP；短 TTL 足以避免同一波
+# 请求重复扫盘，又不会让刚停用/冷却的账号长时间不可见。
+_POOL_CACHE_TTL = 2.0
+
 # 选路现场（`request_logs.combo_route`）的截断：只用于展示，条数 / 文本都封顶，
 # 避免成员很多或上游报错很长时把一条日志行放大。失败原因本身已含成员名。
 _ROUTE_MAX_ITEMS = 16
@@ -174,6 +185,32 @@ def _account_cooling_until(account: dict, now_epoch: float) -> float | None:
     return 0.0
 
 
+def _load_pool_accounts(adapter, platform_name: str) -> list[dict] | None:
+    """同步读取一个成员的账号池快照；失败/不支持返回 None（按未知放行）。
+
+    先问 `has_accounts_hint()`（不联网的廉价判断）：Qoder 这类内置网关平台，
+    直接 `list_accounts()` 会把网关进程拉起来；没有账号时热路径不该有这种
+    副作用。真正调用放在工作线程里（见 `ComboAdapter._prime_pool_accounts`）。
+    """
+    hint = getattr(adapter, 'has_accounts_hint', None)
+    if callable(hint):
+        try:
+            if not hint():
+                return []
+        except Exception as exc:  # noqa: BLE001 —— 提示失败按未知继续
+            logger.debug('combo 容量预判：平台 %s has_accounts_hint 失败：%s',
+                         platform_name, exc)
+    list_accounts = getattr(adapter, 'list_accounts', None)
+    if not callable(list_accounts):
+        return None
+    try:
+        return list_accounts()
+    except Exception as exc:  # noqa: BLE001 —— 容量预判失败按未知放行
+        logger.debug('combo 容量预判：平台 %s 账号列表不可用：%s',
+                     platform_name, exc)
+        return None
+
+
 def _member_availability(member: dict, accounts_cache: dict,
                          now_epoch: float | None = None) -> tuple[str, str, float | None]:
     """成员账号池可用性：`(状态, 说明, 预计恢复秒数)`。
@@ -185,6 +222,9 @@ def _member_availability(member: dict, accounts_cache: dict,
         拿不到 `/status` 快照；
       · 组合嵌套成员（平台为 combo）：避免递归；
       · 适配器读账号列表失败 / 不支持（没有 `list_accounts`）。
+
+    `accounts_cache` 是本次请求内的平台 → 账号列表缓存；组合适配器会在进入
+    选路前用跨请求短缓存预加载它（`_prime_pool_accounts`），这里直接复用。
     """
     platform_name = str(member.get('platform') or '').strip().lower()
     model = str(member.get('model') or '').strip()
@@ -199,12 +239,7 @@ def _member_availability(member: dict, accounts_cache: dict,
     if not callable(list_accounts):
         return _AVAIL_UNKNOWN, '', None
     if platform_name not in accounts_cache:
-        try:
-            accounts_cache[platform_name] = list_accounts()
-        except Exception as exc:  # noqa: BLE001 —— 容量预判失败按未知放行
-            logger.debug('combo 容量预判：平台 %s 账号列表不可用：%s',
-                         platform_name, exc)
-            accounts_cache[platform_name] = None
+        accounts_cache[platform_name] = _load_pool_accounts(adapter, platform_name)
     accounts = accounts_cache[platform_name]
     if not isinstance(accounts, list):
         return _AVAIL_UNKNOWN, '', None
@@ -396,6 +431,62 @@ class ComboAdapter(PlatformAdapter):
         # 账号池从不可用恢复为可用时清除该成员的进程内失败冷却（签到解锁、
         # 账号冷却到期、新增账号都能让下一请求立刻恢复）。
         self._availability: dict[tuple[str, str], str] = {}
+        # 跨请求的账号池快照短缓存：平台名 → (适配器对象, 观测时刻, 账号列表)。
+        # 键里记录适配器对象是为了测试/热替换时自动失效；TTL 见
+        # `_POOL_CACHE_TTL`。存的是原始账号列表而不是可用性结论——同一平台
+        # 可能被多个成员配成不同版本（realm），结论必须按成员再算。
+        self._pool_accounts: dict[str, tuple[object, float, list[dict] | None]] = {}
+        # 同一平台的并发冷启动去重（single-flight）：多个请求同时未命中缓存时
+        # 只让一个去扫盘 / 打本地网关，其余等它填好缓存后直接复用。
+        self._pool_locks: dict[str, asyncio.Lock] = {}
+
+    async def _prime_pool_accounts(self, member: dict,
+                                   accounts_cache: dict) -> None:
+        """把成员的账号列表预加载进本次请求的 `accounts_cache`。
+
+        命中跨请求短缓存时零 I/O；未命中时把同步的 `list_accounts()` 放进
+        工作线程，避免文件扫描 / Qoder 本地网关 HTTP 阻塞事件循环。
+        """
+        platform_name = str(member.get('platform') or '').strip().lower()
+        model = str(member.get('model') or '').strip()
+        if not platform_name or not model or platform_name in accounts_cache:
+            return
+        adapter = get_platform(platform_name)
+        if adapter is None or getattr(adapter, 'name', '') == 'combo':
+            return
+        if not getattr(adapter, 'routable', True):
+            return
+        if not callable(getattr(adapter, 'list_accounts', None)):
+            return
+
+        def fresh(entry) -> bool:
+            return (entry is not None and entry[0] is adapter
+                    and time.monotonic() - entry[1] < _POOL_CACHE_TTL)
+
+        entry = self._pool_accounts.get(platform_name)
+        if fresh(entry):
+            accounts_cache[platform_name] = entry[2]
+            return
+        lock = self._pool_locks.get(platform_name)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._pool_locks[platform_name] = lock
+        async with lock:
+            # 等锁期间可能已有别的请求填好缓存：再查一次，避免重复加载。
+            entry = self._pool_accounts.get(platform_name)
+            if fresh(entry):
+                accounts_cache[platform_name] = entry[2]
+                return
+            try:
+                accounts = await asyncio.to_thread(
+                    _load_pool_accounts, adapter, platform_name)
+            except Exception as exc:  # noqa: BLE001 —— 线程/执行器异常按未知放行
+                logger.debug('combo 容量预判：平台 %s 异步读取失败：%s',
+                             platform_name, exc)
+                accounts = None
+            self._pool_accounts[platform_name] = (
+                adapter, time.monotonic(), accounts)
+            accounts_cache[platform_name] = accounts
 
     # ── 会话粘性 ────────────────────────────────────────────
     def _binding(self, combo_name: str, key: str) -> str:
@@ -437,6 +528,10 @@ class ComboAdapter(PlatformAdapter):
         streak += 1
         if exc.status in _PERMANENT_STATUS:
             delay = _COOLDOWN_MAX
+        elif exc.code == 'account_busy':
+            # 并发已满只是本地瞬时状态：短退避即可，并发的槽位可能马上空出来。
+            delay = min(_COOLDOWN_BUSY_MAX,
+                        _COOLDOWN_BUSY * (2 ** (streak - 1)))
         else:
             start = (_COOLDOWN_RATE_LIMIT if exc.status == 429
                      else _COOLDOWN_QUOTA if exc.status == 402
@@ -453,11 +548,22 @@ class ComboAdapter(PlatformAdapter):
 
     def _currents_for(self, combo_name: str,
                       members: list[dict]) -> dict[str, float]:
-        """取该组合的 SWRR 游标，并清掉已被删除 / 改名的成员。"""
+        """取该组合的 SWRR 游标，并清掉已被删除 / 改名的成员及过期冷却。"""
         currents = self._currents.setdefault(combo_name, {})
         live = {combo_svc.member_key(m) for m in members}
         for stale in [k for k in currents if k not in live]:
             currents.pop(stale, None)
+        now = time.monotonic()
+        # 顺手清理：成员被移除后的冷却/可用性状态、已到期的冷却。
+        for key in [k for k, (_until, _streak) in list(self._cooldowns.items())
+                    if _until <= now]:
+            self._cooldowns.pop(key, None)
+        for key in [k for k in list(self._cooldowns)
+                    if k[0] == combo_name and k[1] not in live]:
+            self._cooldowns.pop(key, None)
+        for key in [k for k in list(self._availability)
+                    if k[0] == combo_name and k[1] not in live]:
+            self._availability.pop(key, None)
         return currents
 
     # ── 账号：虚拟平台没有账号 ────────────────────────────
@@ -523,12 +629,13 @@ class ComboAdapter(PlatformAdapter):
             raise PlatformError(f'未知组合 {model!r}', status=404,
                                 code='combo_not_found')
 
-        members = combo_svc.enabled_members(target)
-        if not members:
+        all_members = combo_svc.enabled_members(target)
+        if not all_members:
             # `load` 允许「全部成员停用」的组合存在（用户可能只是临时关掉），
             # 但调用时它没有任何可用去向，必须明确报错而不是静默回落到别处。
             raise PlatformError(f'组合「{target["name"]}」没有启用的成员',
                                 status=503, code='combo_all_failed')
+        members = all_members
 
         combo_name = target['name']
         # 版本限制在选路**之前**过滤：不匹配的成员若先被权重/粘性选中再抛 400，
@@ -565,6 +672,31 @@ class ComboAdapter(PlatformAdapter):
             members = allowed_members
 
         candidates: list[str] = []
+        explicit = ''
+        content_ready = False
+        content_value = ''
+
+        def content_candidate() -> str:
+            """懒计算内容指纹：显式键命中时不必每轮哈希整段 system/首条 user。
+
+            `messages:` 本身已经由内容派生，不再重复加一条 `content:`。
+            """
+            nonlocal content_ready, content_value
+            if not content_ready:
+                content_ready = True
+                if not explicit or not explicit.startswith('messages:'):
+                    content_value = content_key(body)
+            return content_value
+
+        def binding_keys() -> list[str]:
+            keys = list(candidates)
+            derived = content_candidate()
+            if derived and derived not in keys:
+                keys.append(derived)
+            return keys
+
+        pinned = None
+        hit_key = ''
         # 粘性可在平台设置里关闭（`platforms.combo.session_affinity`）：
         # 有些客户端每轮都换会话键，关掉比让它随机钉在某个成员上更可控。
         if runtime_settings.session_affinity(self.name):
@@ -573,22 +705,20 @@ class ComboAdapter(PlatformAdapter):
             explicit = affinity_key(body)
             if explicit:
                 candidates.append(explicit)
+                pinned = self._bound_member(combo_name, explicit, members)
+                if pinned is not None:
+                    hit_key = explicit
             # 显式键可能每轮都变（客户端把随机串塞进 prompt_cache_key）。
-            # 内容键只在显式键未命中时兜底；它命中时不写入新的显式键，
-            # 否则「每请求一个随机键」会把绑定表撑爆。`messages:` 本身
-            # 已经由内容派生，不再重复加一条。
-            if not explicit or not explicit.startswith('messages:'):
-                derived = content_key(body)
+            # 只有显式键**未命中**时才计算内容键兜底并查找；命中时不写入新的
+            # 显式键，否则「每请求一个随机键」会把绑定表撑爆。
+            if pinned is None:
+                derived = content_candidate()
                 if derived and derived not in candidates:
                     candidates.append(derived)
-
-        pinned = None
-        hit_key = ''
-        for candidate in candidates:
-            pinned = self._bound_member(combo_name, candidate, members)
-            if pinned is not None:
-                hit_key = candidate
-                break
+                if derived:
+                    pinned = self._bound_member(combo_name, derived, members)
+                    if pinned is not None:
+                        hit_key = derived
         had_pin = pinned is not None
 
         now = time.monotonic()
@@ -603,6 +733,19 @@ class ComboAdapter(PlatformAdapter):
         # 账号池层面无可用账号 / 全部冷却的等待提示（秒），用于全部跳过时
         # 给客户端一个早于自身退避策略的 Retry-After。
         pool_waits: list[float] = []
+        # 不同成员平台并发预加载：同一平台多个版本成员只读一次；并发冷启动
+        # 由 `_prime_pool_accounts` 内的 single-flight 锁合并。
+        primed: set[str] = set()
+        prime_members: list[dict] = []
+        for member in members:
+            name = str(member.get('platform') or '').strip().lower()
+            if name and name not in primed:
+                primed.add(name)
+                prime_members.append(member)
+        if prime_members:
+            await asyncio.gather(*(
+                self._prime_pool_accounts(item, accounts_cache)
+                for item in prime_members))
         for member in members:
             member_key = combo_svc.member_key(member)
             state, detail, wait = _member_availability(
@@ -639,6 +782,7 @@ class ComboAdapter(PlatformAdapter):
                     'member': member_key, 'reason': 'cooling',
                     'detail': '成员冷却中'})
 
+        currents = self._currents_for(combo_name, all_members)
         pinned_usable = bool(had_pin and pinned in available)
         if pinned_usable:
             # 粘住的成员仍可用：直接用，**不推进 SWRR 游标**——长会话会把
@@ -652,8 +796,7 @@ class ComboAdapter(PlatformAdapter):
             chosen = ranked[0] if ranked else None
             rest = ranked[1:]
         else:
-            chosen, rest = combo_svc.pick(
-                available, self._currents_for(combo_name, members))
+            chosen, rest = combo_svc.pick(available, currents)
             # 先绑定再调用：同一会话并发发出的两条请求也应落同一成员，等结果
             # 回来才绑定就晚了。首次请求若失败切走，会在成功分支改绑。
             if chosen is not None:
@@ -768,7 +911,7 @@ class ComboAdapter(PlatformAdapter):
                         if not had_pin:
                             # 新会话（或绑定已判定失效）：把本次成功的成员记到
                             # 所有候选键上，后续任何一条兜底路径都能命中。
-                            for candidate in candidates:
+                            for candidate in binding_keys():
                                 self._bind(combo_name, candidate, member)
                         elif same and hit_key:
                             # 已建立绑定：只续期**命中过的那个键**。显式键每轮
@@ -816,7 +959,7 @@ class ComboAdapter(PlatformAdapter):
                               or streak >= _BREAK_AFTER):
                 # 绑定的成员确定不可用 / 连续多次失败：解除绑定，
                 # 本次若切到别的成员并成功，就改绑过去。
-                for candidate in candidates:
+                for candidate in binding_keys():
                     self._affinity.unbind(
                         self._binding(combo_name, candidate))
                 had_pin = False

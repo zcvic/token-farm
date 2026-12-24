@@ -181,6 +181,8 @@ class ComboWorkBuddyChatTest(_DbCase):
         combo_instance._affinity.clear()
         combo_instance._cooldowns.clear()
         combo_instance._availability.clear()
+        combo_instance._pool_accounts.clear()
+        combo_instance._pool_locks.clear()
 
     def _ctx(self, key: dict) -> ChatContext:
         return ChatContext(key=key, ip='10.0.0.7', ua='pytest',
