@@ -324,12 +324,10 @@ class RegionPlumbingTest(LoginPollTestCase):
     """
 
     def test_poller_uses_region_from_start(self) -> None:
-        submit = mock.AsyncMock(return_value=(True, '地区已提交'))
+        init = mock.AsyncMock(return_value={'ok': True, 'message': '地区已提交'})
         with mock.patch.object(tencent, 'poll_login',
                                mock.AsyncMock(return_value=dict(_READY_GLOBAL))), \
-             mock.patch.object(tencent, 'submit_region', submit), \
-             mock.patch.object(tencent, 'claim_trial',
-                               mock.AsyncMock(return_value=(True, '已领取'))), \
+             mock.patch.object(tencent, 'init_global_account', init), \
              mock.patch.object(self.accounts, '_LOGIN_POLL_SECONDS', 0.01), \
              mock.patch.object(tencent, 'checkin',
                                mock.AsyncMock(return_value=(0, 'ok'))), \
@@ -340,18 +338,16 @@ class RegionPlumbingTest(LoginPollTestCase):
             asyncio.run(self.accounts._poll_login_background(
                 's-gl', 'global', 'HK', None, _USER))
 
-        self.assertTrue(submit.called, '国际版没做地区登记 —— 新号聊天会报 14017')
-        self.assertEqual(submit.call_args[0][1], 'HK')
+        self.assertTrue(init.called, '国际版没做地区登记 —— 新号聊天会报 14017')
+        self.assertEqual(init.await_args.kwargs.get('region'), 'HK')
 
     def test_poller_picks_up_region_that_arrives_later(self) -> None:
         """/auth/poll 带来的地区也要记下来给后台用（auth_start 时可能还没选）。"""
         self.accounts._login_regions['s-gl2'] = 'SG'
-        submit = mock.AsyncMock(return_value=(True, '地区已提交'))
+        init = mock.AsyncMock(return_value={'ok': True, 'message': '地区已提交'})
         with mock.patch.object(tencent, 'poll_login',
                                mock.AsyncMock(return_value=dict(_READY_GLOBAL))), \
-             mock.patch.object(tencent, 'submit_region', submit), \
-             mock.patch.object(tencent, 'claim_trial',
-                               mock.AsyncMock(return_value=(True, '已领取'))), \
+             mock.patch.object(tencent, 'init_global_account', init), \
              mock.patch.object(self.accounts, '_LOGIN_POLL_SECONDS', 0.01), \
              mock.patch.object(tencent, 'checkin',
                                mock.AsyncMock(return_value=(0, 'ok'))), \
@@ -362,7 +358,7 @@ class RegionPlumbingTest(LoginPollTestCase):
             asyncio.run(self.accounts._poll_login_background(
                 's-gl2', 'global', None, None, _USER))
 
-        self.assertEqual(submit.call_args[0][1], 'SG',
+        self.assertEqual(init.await_args.kwargs.get('region'), 'SG',
                          '后台轮询没读后来的地区（国际版会漏登记）')
 
     def test_poll_route_remembers_region(self) -> None:

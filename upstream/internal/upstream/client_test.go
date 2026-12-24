@@ -826,6 +826,60 @@ func TestDailyCheckinAlready(t *testing.T) {
 	}
 }
 
+func TestGlobalDailyCheckinUsesV2PathAndDesktopHeaders(t *testing.T) {
+	var gotPath string
+	var got http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		got = r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":0,"msg":"OK","data":{"credit":25}}`))
+	}))
+	defer srv.Close()
+
+	c := &Client{
+		HTTP:              srv.Client(),
+		BillingBaseCN:     "https://cn.invalid",
+		BillingBaseGlobal: srv.URL,
+		GlobalEnabled:     true,
+		ClientVersion:     "5.11.3", // 通用版本漂移；签到必须用成套 5.12.5 画像
+		DeviceToken:       "dt",
+	}
+	a := &auth.Auth{UID: "g1", AccessToken: "at", Domain: "www.workbuddy.ai", DeviceToken: "dt"}
+	if err := c.DailyCheckin(a); err != nil {
+		t.Fatalf("global DailyCheckin: %v", err)
+	}
+	if gotPath != "/v2/billing/meter/daily-checkin" {
+		t.Fatalf("path=%q want /v2/billing/meter/daily-checkin", gotPath)
+	}
+	wantUA := "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
+		"WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36"
+	want := map[string]string{
+		"Authorization":     "Bearer at",
+		"X-User-Id":         "g1",
+		"X-Domain":          "www.workbuddy.ai",
+		"X-Device-Token":    "dt",
+		"X-Client-Version":  "5.12.5",
+		"X-Client-Platform": "windows",
+		"X-Client-Product":  "workbuddy-ai",
+		"User-Agent":        wantUA,
+	}
+	for k, v := range want {
+		if got.Get(k) != v {
+			t.Errorf("%s=%q want %q", k, got.Get(k), v)
+		}
+	}
+	rid := got.Get("X-Request-ID")
+	if len(rid) != 32 || strings.Trim(rid, "0123456789abcdef") != "" {
+		t.Fatalf("X-Request-ID=%q want 32 hex chars", rid)
+	}
+	if got.Get("Origin") != "" || got.Get("X-CodeBuddy-Request") != "" ||
+		got.Get("X-Machine-ID") != "" || got.Get("X-Session-ID") != "" {
+		t.Errorf("global checkin 不应带通用/设备头：Origin=%q X-CodeBuddy-Request=%q Machine=%q Session=%q",
+			got.Get("Origin"), got.Get("X-CodeBuddy-Request"), got.Get("X-Machine-ID"), got.Get("X-Session-ID"))
+	}
+}
+
 // TestIsAlreadyCheckin "今天已签到"判定为幂等成功（中文/英文 markers 均命中）。
 func TestIsAlreadyCheckin(t *testing.T) {
 	c := testClient(func(r *http.Request) (*http.Response, error) {

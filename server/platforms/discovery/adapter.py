@@ -494,16 +494,27 @@ class DiscoveryAdapter(PlatformAdapter):
 
             received = data.get('has_received')
             ok = received is not False
-            message = ('已领取本月免费墨点' if ok
-                       else '本月免费墨点尚未开放领取')
+            ineligible = received is False
+            reason = ''
+            if ineligible:
+                check = data.get('grant_check')
+                raw_reason = check.get('reason') if isinstance(check, dict) else ''
+                reason = str(raw_reason or '').strip()[:200]
+            if ok:
+                message = '已领取本月免费墨点'
+            elif reason:
+                message = f'平台未向该账号发放免费墨点：{reason}'
+            else:
+                message = '平台未向该账号发放免费墨点（控制台未说明原因）'
             day = time.strftime('%Y-%m-%d')
             try:
                 store.patch_account(uid, {
                     'checkin': {
                         'last_at': int(time.time()),
-                        'last_result': 'ok' if ok else 'pending',
+                        # ineligible 是账号状态，不是错误：记为 ineligible，当天不再重复问。
+                        'last_result': 'ok' if ok else 'ineligible',
                         'reward': 0,
-                        'checked_day': day if ok else '',
+                        'checked_day': day,
                         'message': message,
                     },
                     'consoleState': 'ok' if ok else 'pending',
@@ -516,8 +527,8 @@ class DiscoveryAdapter(PlatformAdapter):
             return {
                 'ok': ok,
                 'checked_in': ok,
-                # 上游幂等、不区分「本次领取」与「本月早已领过」，只报结论。
                 'already': False,
+                'ineligible': ineligible,
                 'credits': 0,
                 'earned_credit': 0,
                 'reward': 0,
@@ -527,22 +538,36 @@ class DiscoveryAdapter(PlatformAdapter):
             }
 
     def _cached_checkin(self, account: dict) -> dict | None:
-        """今天已经成功签过：直接返回，不再打上游。"""
+        """今天已经问过：成功返回已领取；平台不发放返回 ineligible，不再重复打上游。"""
         state = account.get('checkin')
         if not isinstance(state, dict):
             return None
-        if str(state.get('last_result') or '') != 'ok':
+        result = str(state.get('last_result') or '')
+        if result not in ('ok', 'ineligible'):
             return None
         if str(state.get('checked_day') or '') != time.strftime('%Y-%m-%d'):
             return None
+        if result == 'ok':
+            return {
+                'ok': True,
+                'checked_in': True,
+                'already': True,
+                'credits': 0,
+                'earned_credit': 0,
+                'reward': 0,
+                'message': '今日已签到（本月免费墨点已领取）',
+                'uid': str(account.get('uid') or ''),
+                'realm': store.REALM,
+            }
         return {
-            'ok': True,
-            'checked_in': True,
-            'already': True,
+            'ok': False,
+            'checked_in': False,
+            'already': False,
+            'ineligible': True,
             'credits': 0,
             'earned_credit': 0,
             'reward': 0,
-            'message': '今日已签到（本月免费墨点已领取）',
+            'message': str(state.get('message') or '平台未向该账号发放免费墨点'),
             'uid': str(account.get('uid') or ''),
             'realm': store.REALM,
         }
@@ -641,6 +666,7 @@ class DiscoveryAdapter(PlatformAdapter):
         expires.sort(key=lambda item: item['expire_at'])
         state = account.get('checkin')
         checked_in = (isinstance(state, dict)
+                      and str(state.get('last_result') or '') == 'ok'
                       and str(state.get('checked_day') or '')
                       == time.strftime('%Y-%m-%d'))
         out = {

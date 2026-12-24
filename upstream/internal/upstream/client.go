@@ -1306,10 +1306,10 @@ func (c *Client) billingBase(a *auth.Auth) string {
 // billing 域端点路径（billingBase + path）。balance/checkin 与 report（report.go）同域，
 // 统一走 billingJSON 发请求。
 const (
-	billingMeterPath   = "/billing/meter/get-user-resource"    // global 首选（R9：国际版无 /v2 前缀）
-	dailyCheckinPath   = "/billing/meter/daily-checkin"        // global 首选
+	billingMeterPath   = "/billing/meter/get-user-resource"    // global 余额首选（R9：国际版无 /v2 前缀）
+	dailyCheckinPath   = "/billing/meter/daily-checkin"        // 旧候选，仅 global 签到兜底
 	billingMeterPathV2 = "/v2/billing/meter/get-user-resource" // CN 现状 / global fallback
-	dailyCheckinPathV2 = "/v2/billing/meter/daily-checkin"
+	dailyCheckinPathV2 = "/v2/billing/meter/daily-checkin"     // CN 与 global 签到首选
 )
 
 // billingMeterPaths 按 realm 返回 billing/meter 域路径候选序列：
@@ -1323,10 +1323,14 @@ func (c *Client) billingMeterPaths(a *auth.Auth) []string {
 	return []string{billingMeterPathV2}
 }
 
-// checkinMeterPaths 同上，针对 daily-checkin。
+// checkinMeterPaths 针对 daily-checkin。
+//
+// 2026-12-16 官方 WorkBuddy AI 5.12.5 国际版桌面端抓包确认：签到实际调用
+// POST https://www.workbuddy.ai/v2/billing/meter/daily-checkin（带 /v2），
+// 成功后业务码 code=0。因此 global 也以 /v2 为首选，旧无前缀路径只留作 404 兜底。
 func (c *Client) checkinMeterPaths(a *auth.Auth) []string {
 	if c.globalOn(a) {
-		return []string{dailyCheckinPath, dailyCheckinPathV2}
+		return []string{dailyCheckinPathV2, dailyCheckinPath}
 	}
 	return []string{dailyCheckinPathV2}
 }
@@ -2228,14 +2232,20 @@ func (c *Client) billingMeterJSON(a *auth.Auth, paths []string, method string, b
 // billingMeterJSONRaw 同 billingMeterJSON，但连原始 body 一起交回（见 doJSONRaw）。
 // 路径回落用的也是同一个判据：只有 ErrNotFound 才换下一个候选。
 func (c *Client) billingMeterJSONRaw(a *auth.Auth, paths []string, method string, body any) (raw []byte, data json.RawMessage, err error) {
+	return c.billingMeterJSONRawWithHeaders(a, paths, method, body, c.BillingHeaders)
+}
+
+// billingMeterJSONRawWithHeaders 同 billingMeterJSONRaw，但允许指定请求头构造器。
+func (c *Client) billingMeterJSONRawWithHeaders(a *auth.Auth, paths []string, method string, body any,
+	setHeaders func(*http.Request, *auth.Auth)) (raw []byte, data json.RawMessage, err error) {
 	var lastErr error
 	for i, p := range paths {
-		raw, data, err = c.billingJSONRaw(a, method, p, body)
+		raw, data, err = c.billingJSONRawWithHeaders(a, method, p, body, setHeaders)
 		if err != nil {
 			lastErr = err
 			var ue *Error
 			if i < len(paths)-1 && errors.As(err, &ue) && ue.Kind == ErrNotFound {
-				continue // /billing/meter/* 404 → 换 /v2/billing/meter/*
+				continue // /v2/billing/meter/* 404 → 旧无前缀路径兜底
 			}
 			return raw, nil, err
 		}

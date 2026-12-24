@@ -2,27 +2,16 @@
 
 ## 钉住的问题
 
-界面提示「5/6 个账号成功」，但账号池里 6 个有 1 个是**国际版**。国际版没有
-签到体系（上游对 global 账号直接过滤、不发请求），`checkin_all` 对它返回
-「已跳过」——既不会成功、也不是失败。可它此前仍然占着 `total` 的分母，
-于是用户看到「5/6」会以为有一个号漏签了，反复去点；而那个号无论点多少次
-都是「已跳过」。同理，`succeeded != total` 会让前端走「部分失败」分支，
-弹一个其实并不存在的告警。
+`total` / `succeeded` 只统计**本次真正发起并需要结果**的账号；跳过与已签到要
+单独报出来，让界面能说清「另有 N 个账号不适用 / 今日已签到」。
 
-## 正确口径
-
-`total` / `succeeded` 只统计**可签到**的账号；跳过的用 `skipped` 单独报出来，
-让界面能说清「另有 N 个账号不适用」。
-
-这个口径与前端已有的两处判断必须一致——否则同一个国际版账号会在三个地方
-得到三种待遇：
-
-  · 账号页**隐藏**它的签到按钮（注释：对国际版只会返回「已跳过」，属误导）
-  · 国际版视图**隐藏**「全部签到」按钮（理由同上）
-  · 批量统计**把它算进分母并计为不成功** ← 本文件修掉的就是这条
+2026-12-16 起国际版（workbuddy.ai）也有每日签到（官方桌面端抓包确认），
+所以 global 与 cn 一样参与；不再按 realm 跳过。企业账号（没有个人成长体系）
+与禁用 / 登录态失效的账号仍然跳过，不占分母、也不发无效请求。
 """
 from __future__ import annotations
 
+import asyncio
 import sys
 import tempfile
 import unittest
@@ -58,6 +47,9 @@ class CheckinAllScopeTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self._orig = (config.AUTH_DIR, config.DB_PATH, config.USERS_FILE)
+        self._orig_checkin_delay = (config.CHECKIN_DELAY_MIN_SECONDS,
+                                    config.CHECKIN_DELAY_MAX_SECONDS)
+        config.CHECKIN_DELAY_MIN_SECONDS = config.CHECKIN_DELAY_MAX_SECONDS = 0
         root = Path(self._tmp.name)
         config.AUTH_DIR = root / 'auths'
         config.DB_PATH = root / 'm.db'
@@ -85,6 +77,8 @@ class CheckinAllScopeTest(unittest.TestCase):
             self._db._conn.close()
         self._db._conn = None
         config.AUTH_DIR, config.DB_PATH, config.USERS_FILE = self._orig
+        config.CHECKIN_DELAY_MIN_SECONDS, config.CHECKIN_DELAY_MAX_SECONDS = \
+            self._orig_checkin_delay
         self._tmp.cleanup()
 
     def _run(self, accounts: list, realm_by_uid: dict,
@@ -100,6 +94,7 @@ class CheckinAllScopeTest(unittest.TestCase):
             return _raw(uid, realm_by_uid[uid])
 
         checkin = mock.AsyncMock(return_value=checkin_result)
+        status = {'connected': False, 'accounts': []}
         # 逃生门（global.enabled）的默认值取决于运行环境的 config.json，
         # 显式打开才能确定性地走到「国际版」分支
         with mock.patch.object(realm, '_read_global_config',
@@ -107,6 +102,8 @@ class CheckinAllScopeTest(unittest.TestCase):
                                              'billing_base': ''}), \
              mock.patch.object(realm, 'invalidate'), \
              mock.patch.object(wb2api, 'list_auth_accounts', return_value=accounts), \
+             mock.patch.object(wb2api, 'get_status',
+                               mock.AsyncMock(return_value=status)), \
              mock.patch.object(wb2api, 'read_account_file', side_effect=_read), \
              mock.patch.object(tencent, 'checkin', checkin), \
              mock.patch.object(accounts_router, '_CHECKIN_RETRY_DELAYS', ()):
@@ -116,44 +113,93 @@ class CheckinAllScopeTest(unittest.TestCase):
         out['__checkin_calls'] = checkin.call_count
         return out
 
-    def test_global_account_excluded_from_denominator(self) -> None:
-        """2 个国内 + 1 个国际 → 2/2 成功，1 个不适用（而不是 2/3）。"""
+    def test_global_account_included_from_denominator(self) -> None:
+        """2 个国内 + 1 个国际 → 3/3 成功（国际版 2026-12-16 起也有签到）。"""
         accounts = [_acc('workbuddy-a.json', CN_UID, '甲'),
                     _acc('workbuddy-b.json', CN2_UID, '乙'),
                     _acc('workbuddy-g.json', GL_UID, '国际号')]
         out = self._run(accounts, {CN_UID: 'cn', CN2_UID: 'cn', GL_UID: 'global'})
 
-        self.assertEqual(out['total'], 2, '分母不应包含国际版账号')
-        self.assertEqual(out['succeeded'], 2)
-        self.assertEqual(out['skipped'], 1)
-        # 跳过不能变成「失败」——否则前端会弹一个并不存在的告警
-        self.assertEqual(out['total'] - out['succeeded'], 0,
-                         '国际版账号被算成了失败，前端会误报「部分失败」')
-        # 国际版不发上游请求（风控），所以只应有 2 次签到调用
-        self.assertEqual(out['__checkin_calls'], 2,
-                         '对国际版账号发起了签到请求（应直接跳过）')
+        self.assertEqual(out['total'], 3, '分母应包含国际版账号')
+        self.assertEqual(out['succeeded'], 3)
+        self.assertEqual(out['skipped'], 0)
+        self.assertEqual(out['__checkin_calls'], 3, '国际版也应发起签到请求')
 
-    def test_skipped_flag_marks_the_global_account(self) -> None:
-        """逐条结果里也要能认出「跳过」，前端才能分类展示。"""
+    def test_global_result_has_no_skipped_flag(self) -> None:
+        """逐条结果里国际版不再标 skipped，前端按正常账号展示。"""
         accounts = [_acc('workbuddy-a.json', CN_UID, '甲'),
                     _acc('workbuddy-g.json', GL_UID, '国际号')]
         out = self._run(accounts, {CN_UID: 'cn', GL_UID: 'global'})
 
         by_nick = {r['nickname']: r for r in out['results']}
         self.assertTrue(by_nick['甲']['ok'])
-        self.assertFalse(by_nick['国际号']['ok'])
-        self.assertTrue(by_nick['国际号'].get('skipped'),
-                        '国际版账号没有 skipped 标记，前端无法与「真失败」区分')
-        self.assertEqual(by_nick['国际号']['code'], -2)
+        self.assertTrue(by_nick['国际号']['ok'])
+        self.assertFalse(by_nick['国际号'].get('skipped'))
 
-    def test_all_global_reports_zero_targets(self) -> None:
-        """整池都是国际版 → 0 个可签到，而不是 N 个失败。"""
+    def test_all_global_reports_all_targets(self) -> None:
+        """整池都是国际版 → 全部正常签到。"""
         accounts = [_acc('workbuddy-g.json', GL_UID, '国际号')]
         out = self._run(accounts, {GL_UID: 'global'})
 
-        self.assertEqual(out['total'], 0)
-        self.assertEqual(out['succeeded'], 0)
-        self.assertEqual(out['skipped'], 1)
+        self.assertEqual(out['total'], 1)
+        self.assertEqual(out['succeeded'], 1)
+        self.assertEqual(out['skipped'], 0)
+
+    def test_disabled_and_invalid_accounts_are_not_contacted(self) -> None:
+        """已禁用 / 登录态失效 / 令牌过期的账号不应再被拿去打上游。"""
+        accounts = [
+            _acc('workbuddy-ok.json', GL_UID, '正常号'),
+            dict(_acc('workbuddy-ban.json', CN_UID, '被限制号'),
+                 disabled=True, invalid_reason='账号存在异常行为'),
+            dict(_acc('workbuddy-dead.json', CN2_UID, '失效号'),
+                 needs_relogin=True, invalid_reason='登录态失效（被上游作废），需重登'),
+            dict(_acc('workbuddy-manual.json', CN_UID + '-x', '手停号'),
+                 manual_disabled=True),
+            dict(_acc('workbuddy-x.json.disabled', CN2_UID + '-y', '面板停用号'),
+                 disabled_by_panel=True),
+        ]
+        realm_by = {GL_UID: 'global', CN_UID: 'cn', CN2_UID: 'cn',
+                    CN_UID + '-x': 'cn', CN2_UID + '-y': 'cn'}
+        out = self._run(accounts, realm_by)
+        self.assertEqual(out['total'], 1)
+        self.assertEqual(out['succeeded'], 1)
+        self.assertEqual(out['inactive'], 4)
+        self.assertEqual(out['skipped'], 0)
+        self.assertEqual(out['__checkin_calls'], 1, '只有正常号可以发签到请求')
+        rows = {r['nickname']: r for r in out['results']}
+        for name in ('被限制号', '失效号', '手停号', '面板停用号'):
+            self.assertTrue(rows[name]['inactive'])
+            self.assertTrue(rows[name]['skipped'])
+            self.assertEqual(rows[name]['code'], -2)
+
+    def test_manual_batch_is_serial_with_random_gaps(self) -> None:
+        """手动全部签到也必须有随机间隔，不能再并发秒签多个号。"""
+        from server.services import taskpacing
+        accounts = [_acc('workbuddy-a.json', CN_UID, '甲'),
+                    _acc('workbuddy-b.json', CN2_UID, '乙'),
+                    _acc('workbuddy-g.json', GL_UID, '丙')]
+        config.CHECKIN_DELAY_MIN_SECONDS, config.CHECKIN_DELAY_MAX_SECONDS = 4, 9
+        slept: list[float] = []
+
+        async def fake_sleep(delay):
+            slept.append(delay)
+
+        with mock.patch.object(taskpacing.asyncio, 'sleep', side_effect=fake_sleep), \
+             mock.patch.object(taskpacing.random, 'randint', return_value=7) as draw:
+            out = self._run(accounts, {CN_UID: 'cn', CN2_UID: 'cn', GL_UID: 'global'})
+        self.assertEqual(out['succeeded'], 3)
+        self.assertEqual(slept, [7, 7], '3 个真实请求之间应有 2 个随机间隔')
+        self.assertEqual([c.args for c in draw.call_args_list], [(4, 9), (4, 9)])
+
+    def test_soft_reject_is_not_retried_automatically(self) -> None:
+        """歧义的 10001 软拒绝只上报一次，不能再按 5s/15s 自动追打。"""
+        from server.routers import accounts as accounts_router
+        call = mock.AsyncMock(return_value=(-3, '签到失败，请稍后重试'))
+        with mock.patch.object(accounts_router.tencent, 'checkin', call):
+            code, msg = asyncio.run(accounts_router._checkin_with_retry({}, 'global'))
+        self.assertEqual(code, -3)
+        self.assertIn('稍后重试', msg)
+        self.assertEqual(call.await_count, 1)
 
     def test_cn_only_unchanged(self) -> None:
         """全是国内版时口径不变（回归保护）。"""

@@ -721,11 +721,13 @@ async def fetch_credits(token: str, *, proxy: str | None = None,
 
 async def claim_free_grant(token: str, *, proxy: str | None = None,
                            timeout: float = C.CONSOLE_TIMEOUT) -> dict:
-    """领取当月免费墨点（幂等）；返回 `{has_received}`。"""
+    """领取当月免费墨点（幂等）；返回 `{has_received, grant_check}`。"""
     data = await _console_call('POST', C.FREE_GRANT_PATH, token,
                                proxy=proxy, timeout=timeout,
                                what='免费墨点')
-    return {'has_received': data.get('has_received')}
+    grant_check = data.get('grant_check')
+    return {'has_received': data.get('has_received'),
+            'grant_check': grant_check if isinstance(grant_check, dict) else {}}
 
 
 async def validate_console_token(token: str, *, proxy: str | None = None,

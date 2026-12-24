@@ -37,7 +37,7 @@ func (s *globalCheckinStub) handler() http.Handler {
 			}
 			fmt.Fprintf(w, `{"code":0,"data":{"active":%t,"today_checked_in":%t,"streak_days":3,"daily_credit":%d}}`,
 				s.active, s.checkedIn, s.daily)
-		case "/billing/meter/daily-checkin":
+		case "/billing/meter/daily-checkin", "/v2/billing/meter/daily-checkin":
 			s.checkinCalls.Add(1)
 			switch s.checkin {
 			case "already":

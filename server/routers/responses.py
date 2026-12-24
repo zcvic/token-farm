@@ -1712,7 +1712,9 @@ class _StreamTranslator:
                     'id': self.text_id,
                     'status': 'in_progress',
                     'role': 'assistant',
-                    'phase': 'commentary',
+                    # Chat delta 不区分「工具前的进度」与「最终回答」。
+                    # 开始时不猜 phase（猜 commentary 会把最终回答藏起来，issue #571），
+                    # 等收尾时再按 finish_reason 写 final_answer / commentary。
                     'content': [],
                 },
             }),

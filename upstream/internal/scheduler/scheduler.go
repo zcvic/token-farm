@@ -545,7 +545,9 @@ func (s *Scheduler) runCheckinNow(ctx context.Context) {
 // 把一轮 12 个号摊到 30 秒以上，远低于上游限流窗口。
 // 配置了 account-delay-min/max 的定时遍历会在此基础上再叠加随机抖动（accountGap）。
 // 测试可置 0。
-var checkinAccountDelay = 3 * time.Second
+// 2026-12-17 风控复盘：签到不再只图快。旧值 3s 在几十个号时仍会形成持续扫描；
+// 默认提高到 5s，配置了 account_delay_min/max 时 accountGap 还会在这个基线上叠加。
+var checkinAccountDelay = 5 * time.Second
 
 // checkinRetryDelays 签到遇到上游瞬时拒绝时的退避序列（issue #256）。
 //
@@ -554,9 +556,11 @@ var checkinAccountDelay = 3 * time.Second
 // 记 fail_checkin。测试可置空。
 var checkinRetryDelays = []time.Duration{5 * time.Second, 15 * time.Second, 60 * time.Second}
 
-// checkinRetryable 报告签到错误是否属于上游瞬时拒绝（值得退避重试）。
-// 单号手动签到都能成功而批量偶发失败，说明 10001 在这里表达的是"稍后重试"，
-// 而不是账号或参数问题——这类错误直接记 fail 只能等下一轮定时，白白错过当天。
+// checkinRetryable 报告签到错误是否属于明确的服务端故障（HTTP 5xx）。
+// 2026-12-17 风控复盘：业务码 10001 的「签到失败，请稍后重试」是歧义的软拒绝，
+// 也可能是风控在礼貌劝退；以前把 HTTP 400 + 10001 也自动重试 3 次（5/15/60s），
+// 会把一次可疑请求放大成四次。现在只对明确的 5xx 重试，10001 一律如实报失败，
+// 由用户稍后手动重试或等下一轮定时。HTTP 5xx 即使响应体夹带 10001 仍是服务端故障。
 func checkinRetryable(err error) bool {
 	var ue *upstream.Error
 	if !errors.As(err, &ue) {
@@ -565,7 +569,7 @@ func checkinRetryable(err error) bool {
 	if ue.Status >= 500 && ue.Status <= 599 {
 		return true
 	}
-	return upstream.CodeOf(ue.Msg) == "10001"
+	return false
 }
 
 // CheckinAll 全量签到：按需刷新 token → daily-checkin → 查余额 → 解冻冷却账号。

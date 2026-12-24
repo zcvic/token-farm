@@ -75,7 +75,8 @@ type CheckinReceipt struct {
 // 这种「HTTP 上成功、业务上失败」的回执会静默记成签到成功（Python 侧早已按失败处理，
 // 两边口径必须一致）。
 func (c *Client) CheckinReceipt(a *auth.Auth) (CheckinReceipt, error) {
-	raw, data, err := c.billingMeterJSONRaw(a, c.checkinMeterPaths(a), http.MethodPost, map[string]any{})
+	raw, data, err := c.billingMeterJSONRawWithHeaders(a, c.checkinMeterPaths(a),
+		http.MethodPost, map[string]any{}, c.CheckinHeaders)
 	rec := classifyCheckin(data, raw, err)
 	if err == nil && (rec.State == CheckinPending || rec.State == CheckinFailed) {
 		kind := Classify(http.StatusOK, rec.Msg)

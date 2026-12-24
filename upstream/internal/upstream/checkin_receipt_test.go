@@ -123,7 +123,7 @@ func TestCheckinReceiptCreditUnknown(t *testing.T) {
 	}
 }
 
-// global 首选路径 404 → 回落 /v2 后成功。回执也要能走通这条候选链。
+// global 首选 /v2 路径 404 → 回落旧无前缀路径后成功。回执也要能走通这条候选链。
 func TestCheckinReceiptGlobalFallback(t *testing.T) {
 	var mu sync.Mutex
 	var paths []string
@@ -131,7 +131,7 @@ func TestCheckinReceiptGlobalFallback(t *testing.T) {
 		mu.Lock()
 		paths = append(paths, r.URL.Path)
 		mu.Unlock()
-		if r.URL.Path == dailyCheckinPath {
+		if r.URL.Path == dailyCheckinPathV2 {
 			return jsonResp(404, `{"code":404,"msg":"not found"}`), nil
 		}
 		return jsonResp(200, `{"credit":100}`), nil
@@ -144,8 +144,8 @@ func TestCheckinReceiptGlobalFallback(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(paths) != 2 || paths[0] != dailyCheckinPath || paths[1] != dailyCheckinPathV2 {
-		t.Fatalf("候选路径=%v want [%s %s]", paths, dailyCheckinPath, dailyCheckinPathV2)
+	if len(paths) != 2 || paths[0] != dailyCheckinPathV2 || paths[1] != dailyCheckinPath {
+		t.Fatalf("候选路径=%v want [%s %s]", paths, dailyCheckinPathV2, dailyCheckinPath)
 	}
 }
 

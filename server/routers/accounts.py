@@ -21,7 +21,7 @@ from ..services import (
     accountcache, accountorder, credits as creditsvc, dailyplan, modelcatalog, profilesync,
     reload, renew, tasklog, taskrun, tencent, wb2api,
 )
-from ..services.realm import realm_of, supports_checkin
+from ..services.realm import realm_of, supports_checkin, supports_compensation
 from ..services.tencent import _normalise_expires_at
 from ..services import taskpacing
 
@@ -1152,22 +1152,19 @@ async def auth_poll(
         'proxy': result.get('proxy', ''),
     }
 
-    # 国际版：先做地区注册（未注册会导致后续聊天报 14017）
+    # 国际版：地区检测 → 提交 → overseas/user/register 激活 → 领取 trial。
+    # 此前提交地区后漏掉了二次 overseas/user/register 激活，且未选地区时不尝试
+    # 自动检测，导致新号仍报 14017。这里统一走 init_global_account，失败不阻断落盘。
     region_msg = ''
     if realm_of_result == 'global':
-        if region:
-            ok_r, region_msg = await tencent.submit_region(auth_probe, region)
-        else:
-            done, why = await tencent.registration_status(auth_probe)
-            if not done:
-                region_msg = '尚未完成地区注册，请在弹窗中选择地区后重试（否则聊天会报 14017）'
-        # 注册完成后再领一次性 trial（失败不阻断，已领过按幂等）
-        if region_msg == '' or region_msg.startswith('地区已提交'):
-            ok_t, trial_msg = await tencent.claim_trial(auth_probe)
-            if ok_t:
-                region_msg = f'{region_msg}；{trial_msg}'.strip('；')
+        init_res = await tencent.init_global_account(
+            auth_probe,
+            region=region,
+            auto_detect=config.GLOBAL_AUTO_INIT,
+        )
+        region_msg = str(init_res.get('message') or '')
 
-    # 自动签到（幂等，不阻断落盘）。国际版无签到体系，checkin 会直接跳过
+    # 自动签到（幂等，不阻断落盘）。国际版同样有每日签到（见 realm.supports_checkin）。
     code, message = await tencent.checkin(auth_probe, realm_of_result)
     db.add_checkin_log(
         str(result.get('uid', '')), str(result.get('nickname', '')),
@@ -1552,6 +1549,46 @@ def _load(filename: str, auth_dir: Path | None = None) -> dict:
         raise HTTPException(status_code=404, detail='账号文件不存在') from exc
 
 
+async def _checkin_account_metas(group: dict, base_dir: Path) -> list[dict]:
+    """读账号列表并合并上游运行时状态（disabled/manual_disabled/needs_relogin）。
+
+    单号签到同样不向已禁用 / 失效账号发请求：它们需要的是重新登录或解除限制，
+    不是拿旧 Token 反复换一个 401。`list_auth_accounts` 只读文件，不含 /status
+    的运行时字段；不合并的话 `_checkin_block_reason` 在生产里看不到上游禁用 /
+    手动停用状态。状态查询失败不影响本地字段判断。
+    """
+    accounts = wb2api.list_auth_accounts(base_dir)
+    try:
+        status = await wb2api.get_status(
+            base_url=group['base_url'],
+            api_key=upstreamsvc.forward_api_key(group),
+        )
+        wb2api.merge_pool_status(accounts, status)
+    except Exception:  # noqa: BLE001
+        pass
+    return accounts
+
+
+def _checkin_block_reason(acc: dict) -> str:
+    """账号当前不可签到的本地原因；空串表示可以请求。
+
+    这些状态来自账号池/上游状态，不是本次签到产生的失败，因此批量里按
+    skipped 处理、不写入签到失败日志，更不能再拿失效 Token 去打上游。
+    处于 cooling 但登录态仍有效的账号不拦截：签到本身可能帮助积分恢复。
+    """
+    if acc.get('disabled_by_panel'):
+        return '账号已在本面板临时禁用，已跳过签到'
+    if acc.get('manual_disabled'):
+        return '账号已被手动停用，已跳过签到'
+    if acc.get('disabled'):
+        return '账号已被系统禁用或上游限制，已跳过签到'
+    if acc.get('needs_relogin') or acc.get('invalid_reason'):
+        return '账号登录态已失效，请重新登录后再签到'
+    if acc.get('is_expired'):
+        return '账号登录令牌已过期，已跳过签到'
+    return ''
+
+
 @router.post('/accounts/{filename}/checkin')
 async def account_checkin(filename: str, upstream_id: int | None = Query(None),
                           user: dict = Depends(security.require_admin)) -> dict:
@@ -1563,6 +1600,19 @@ async def account_checkin(filename: str, upstream_id: int | None = Query(None),
     token = auth.get('accessToken', '')
     uid = str(acct.get('uid', ''))
     nickname = str(acct.get('nickname', ''))
+
+    # 单号签到同样不向已禁用/失效账号发请求（见 _checkin_block_reason）。
+    try:
+        base_name = (filename[:-len('.disabled')]
+                     if filename.endswith('.disabled') else filename)
+        names = {filename, base_name, base_name + '.disabled'}
+        metas = await _checkin_account_metas(group, base_dir)
+        meta = next((a for a in metas if a.get('file') in names), {})
+    except Exception:  # noqa: BLE001
+        meta = {}
+    blocked = _checkin_block_reason(meta)
+    if blocked:
+        return {'code': -2, 'message': blocked, 'skipped': True, 'inactive': True}
 
     if not token:
         db.add_checkin_log(uid, nickname, 'manual', False, None, '该账号无有效 accessToken')
@@ -1825,17 +1875,18 @@ async def refresh_all_credits(
 
 
 def _checkin_semaphore() -> asyncio.Semaphore:
-    """限制签到并发数：太高容易触发腾讯风控，太低又会拖到前端超时。"""
+    """保留并发硬上限（默认 1）；真正的错峰由 taskpacing 的最小间隔保证。"""
     return asyncio.Semaphore(config.CHECKIN_CONCURRENCY)
 
 
-# 批量签到的退避序列（issue #256）：上游偶发 `10001 签到失败，请稍后重试`，
-# 隔几秒单号重试即可成功。5s + 15s 总等待 20s，仍在面板 60s 超时内。
-_CHECKIN_RETRY_DELAYS = (5.0, 15.0)
+# 软拒绝不再自动重试：code -3 来自「10001 签到失败，请稍后重试」，也可能是
+# 风控软拒绝，无法仅凭业务码区分。自动 5s/15s 连打会把一次可疑请求放大成三次。
+# 改为如实报失败，由用户稍后手动重试（或等下一轮定时任务）。
+_CHECKIN_RETRY_DELAYS: tuple[float, ...] = ()
 
 
 async def _checkin_with_retry(payload: dict, realm) -> tuple[int, str]:
-    """执行签到；仅对 -3（上游瞬时拒绝）按 5s/15s 退避重试。"""
+    """执行一次签到；保留函数名给现有调用/tests，遇到软拒绝不自动追打。"""
     code, message = await tencent.checkin(payload, realm)
     for delay in _CHECKIN_RETRY_DELAYS:
         if code != -3:
@@ -1853,12 +1904,14 @@ async def checkin_all(upstream_id: int | None = Query(None),
     上游的自动签到只在失败时打日志、成功静默，且没有可触发的 HTTP 接口；
     这里用管理端自己的签到实现补齐「可手动触发 + 可追溯」。
 
-    并发执行（上限见 WB_CHECKIN_CONCURRENCY）：逐个 await 时，
-    几十个账号叠加腾讯 RPC 耗时会超过前端 60 秒超时——前端报失败、
-    后端却还在跑，用户容易重复点击。并发后总耗时约等于最慢的单个账号。
+    安全节奏优先：真实请求串行，相邻账号之间随机等待
+    WB_CHECKIN_DELAY_MIN_SECONDS..WB_CHECKIN_DELAY_MAX_SECONDS（默认 5..15 秒）。
+    官方桌面端是一台设备一个账号、由用户逐次触发；旧版一次扇出 5 个并发，
+    多号在 1~2 秒内集中签到，是显著的多账号行为聚类。
     """
-    base_dir = _require_dir(_group(upstream_id))
-    accounts = wb2api.list_auth_accounts(base_dir)
+    group = _group(upstream_id)
+    base_dir = _require_dir(group)
+    accounts = await _checkin_account_metas(group, base_dir)
     done_today = db.checkin_done_since(_today_start())
     sem = _checkin_semaphore()
 
@@ -1872,6 +1925,12 @@ async def checkin_all(upstream_id: int | None = Query(None),
         if acc.get('skip_tasks'):
             return {'nickname': nickname, 'ok': False, 'skipped': True,
                     'skip_tasks': True, 'message': '已设置不参与定时任务，已跳过'}
+        # 禁用/失效账号不发请求：拿已作废 Token 打签到只会多出 401 与风控噪音。
+        # 这类账号与「不支持签到」一样是跳过，不计入 total、不写签到失败日志。
+        blocked = _checkin_block_reason(acc)
+        if blocked:
+            return {'nickname': nickname, 'ok': False, 'skipped': True,
+                    'inactive': True, 'code': -2, 'message': blocked}
         try:
             raw = wb2api.read_account_file(filename, base_dir)
             auth = raw.get('auth') or {}
@@ -1886,9 +1945,9 @@ async def checkin_all(upstream_id: int | None = Query(None),
             db.add_checkin_log(uid, nickname, 'manual-batch', False, None, msg)
             return {'nickname': nickname, 'ok': False, 'message': msg}
 
-        # 国际版没有签到体系：直接跳过（不记失败，也不打上游请求）
+        # 该平台/账号不支持签到（企业账号等）：直接跳过，不打上游请求。
         if not supports_checkin(realm_of(auth)):
-            msg = '国际版无签到体系，已跳过'
+            msg = '该账号不支持签到，已跳过'
             db.add_checkin_log(uid, nickname, 'manual-batch', False, -2, msg)
             return {'nickname': nickname, 'ok': False, 'skipped': True,
                     'code': -2, 'message': msg}
@@ -1901,9 +1960,8 @@ async def checkin_all(upstream_id: int | None = Query(None),
                     'code': 10001, 'message': '今日已签到，已跳过'}
 
         async with sem:
-            # 传完整 auth dict：billing 域要带 X-User-Id 等身份头
-            # 瞬时 10001（上游短时限流）在 sem 内退避重试：放掉信号量再睡会让
-            # 其他账号涌入，重新制造并发峰值（issue #256）。
+            # 传完整 auth dict：billing 域要带 X-User-Id 等身份头。
+            # 软拒绝 -3 只上报不自动追打（见 _CHECKIN_RETRY_DELAYS 注释）。
             code, message = await _checkin_with_retry({
                 '_risk_auth_dir': str(base_dir),
                 'access_token': token,
@@ -1930,34 +1988,35 @@ async def checkin_all(upstream_id: int | None = Query(None),
         needs_request=lambda a: (a.get('uid') not in done_today
                                  and a.get('checkin_supported') is not False
                                  and not a.get('skip_tasks')
-                                 and not a.get('invalid_reason')),
+                                 and not _checkin_block_reason(a)),
+        min_bounds=config.checkin_delay_bounds(),
     )
-    # 两类账号都不进 `total` 分母，各自单独报数：
-    #   · skipped：国际版没有签到体系，既不会成功也不是失败。算进 total 会显示成
-    #     「5/6 成功」，用户以为漏签了一个号、反复去点——而它永远是「已跳过」。
+    # 三类账号都不进 `total` 分母，各自单独报数：
+    #   · skipped：账号不支持签到（如企业账号），或当前已禁用/失效。既不会成功
+    #     也不是本次失败；算进 total 会显示成「5/6 成功」，诱导用户反复去点。
     #   · already：今日已签到（本机记录命中而跳过，或上游对重复签到回了 10001 幂等
     #     拒绝）。算进 total 会把「无需重复」说成「刚签成功」，用户会以为这次点击
     #     真的又签了一次（实际一个积分都没发）。
     # 于是 total 的含义收敛成「本次真正发起并需要结果的账号数」，
     # succeeded 自然就是「这次真签上了几个」。`results[].pending`（上游瞬时拒绝，
     # code -3）仍在 total 里，它是「可重试的未完成」而不是成功。
-    # 于是 total 的含义收敛成「本次真正发起并需要结果的账号数」，
-    # succeeded 自然就是「这次真签上了几个」。
     applicable = [r for r in results if not r.get('skipped')]
     already = [r for r in applicable if r.get('already')]
     attempted = [r for r in applicable if not r.get('already')]
     succeeded = sum(1 for r in attempted if r['ok'])
-    # 「不参与定时任务」是用户显式设置，不是「国际版不适用」：单列一项，
-    # 否则界面那句「另有 N 个账号不适用：国际版无签到体系」会把它们算进去。
+    # 「不参与定时任务」是用户显式设置，不是「账号不支持签到」：单列一项，
+    # 否则界面那句「另有 N 个账号不适用」会把它们算进去。
     skip_tasks_n = sum(1 for r in results if r.get('skip_tasks'))
+    inactive_n = sum(1 for r in results if r.get('inactive'))
     if succeeded or already:
         # 有账号的「今日已签到」变化了：列表缓存作废（issue #444）。
-        _invalidate_account_cache(_group(upstream_id))
+        _invalidate_account_cache(group)
     return {
         'total': len(attempted),
         'succeeded': succeeded,
         'already': len(already),
-        'skipped': len(results) - len(applicable) - skip_tasks_n,
+        'skipped': len(results) - len(applicable) - skip_tasks_n - inactive_n,
+        'inactive': inactive_n,
         'skip_tasks': skip_tasks_n,
         'results': list(results),
     }
@@ -2986,6 +3045,10 @@ async def claim_compensation_all(upstream_id: int | None = Query(None),
             'proxy': str(raw.get('proxy') or ''),
         }
         realm = realm_of(auth)
+        # 活动补偿仅国内版有；国际版连状态查询都不发（签到放开后仍必须跳过）。
+        if not supports_compensation(realm):
+            return {'nickname': nickname, 'status': 'skipped', 'credit': 0,
+                    'message': '国际版无此活动，已跳过'}
         async with sem:
             ok, data, _msg = await tencent.compensation_status(self_auth, realm)
             if ok and tencent.compensation_already_claimed(data):
@@ -2996,7 +3059,7 @@ async def claim_compensation_all(upstream_id: int | None = Query(None),
 
     results = await taskpacing.run_accounts(
         'compensation', accounts, one,
-        needs_request=lambda a: (supports_checkin(realm_of(a))
+        needs_request=lambda a: (supports_compensation(realm_of(a))
                                  and not a.get('skip_tasks')
                                  and not a.get('invalid_reason')),
     )

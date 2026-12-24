@@ -47,7 +47,7 @@ class ScheduledAccountSpacingTest(unittest.IsolatedAsyncioTestCase):
 
     def fixture(self, uid):
         return {'uid': uid, 'file': uid, 'nickname': uid,
-                'checkin_supported': uid != 'global'}
+                'checkin_supported': True}
 
     async def sleep(self, delay):
         self.events.append(('wait', delay))
@@ -70,10 +70,12 @@ class ScheduledAccountSpacingTest(unittest.IsolatedAsyncioTestCase):
             if delay == dailyplan._TICK_SECONDS: raise asyncio.CancelledError
             await self.sleep(delay)
         self.patch(taskpacing.asyncio, 'sleep', side_effect=sleep)
-        self.patch(taskpacing.random, 'randint', side_effect=[31, 89])
+        self.patch(taskpacing.random, 'randint', side_effect=[31, 89, 47])
         with self.assertRaises(asyncio.CancelledError): await dailyplan._loop()
         self.assertEqual(self.events, [('request', 'one'), ('wait', 31),
-                                      ('request', 'two'), ('wait', 89), ('request', 'three')])
+                                      ('request', 'global'), ('wait', 89),
+                                      ('request', 'two'), ('wait', 47),
+                                      ('request', 'three')])
         mark.assert_called_once_with('checkin')
         self.assertFalse(taskpacing.is_scheduled())
 

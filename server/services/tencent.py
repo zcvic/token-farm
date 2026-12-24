@@ -32,6 +32,7 @@ from .realm import (
     billing_paths,
     chat_base,
     chat_paths,
+    checkin_headers,
     decorate_auth_url,
     device_token_for,
     headers as realm_headers,
@@ -39,6 +40,7 @@ from .realm import (
     realm_of,
     resolve_realm,
     supports_checkin,
+    supports_compensation,
     web_base,
 )
 
@@ -949,25 +951,26 @@ def is_already_checkin_message(code: int, message: str = '') -> bool:
 async def checkin(access_token: str | dict, realm: Realm = CN) -> tuple[int, str]:
     """每日签到。10001 = 今日已签到，属正常幂等。
 
-    **国际版没有签到体系**：上游调度器对 global 账号直接过滤、不发起任何请求
-    （理由是避免风控）。这里同样直接返回、不打接口——否则会白吃一个 4xx，
-    还可能被当成异常行为。
+    CN 与 global 都支持（2026-12-16 国际版官方桌面端抓包确认）：
+    `POST https://www.workbuddy.ai/v2/billing/meter/daily-checkin`，请求体 `{}`，
+    成功返回 HTTP 200 + `code=0`。国际版请求头走 `checkin_headers` 的桌面端形态；
+    国内版保持原 billing 头与 `/v2` 路径不变。
 
     access_token 可传字符串（只有 Authorization）或完整 auth dict
     （额外带上 X-User-Id 等身份头——上游 billing 域一直这么做，见 BillingHeaders）。
 
-    返回码：0 成功 / 10001 今日已签到 / -2 国际版跳过 / -3 上游瞬时拒绝
+    返回码：0 成功 / 10001 今日已签到 / -2 该版本不支持 / -3 上游瞬时拒绝
     （10001「签到失败，请稍后重试」或 code=0 却带失败文案，均可退避重试）/
     -1 网络或解析异常。
     """
     if not supports_checkin(realm):
-        return -2, '国际版无签到体系，已跳过'
+        return -2, '该账号不支持签到，已跳过'
     try:
         async with _account_http_client(access_token if isinstance(access_token, dict) else {}) as client:
             resp = await client.post(
                 f'{billing_base(realm)}{billing_paths(realm, "daily-checkin")[0]}',
                 json={},
-                headers=_billing_hdr(realm, access_token),
+                headers=checkin_headers(realm, access_token),
             )
         code, _ = _envelope(resp)
         msg = ''
@@ -1037,9 +1040,10 @@ async def claim_compensation(access_token: str | dict,
       · `failed`  —— 网络或协议层失败（可重试）
       · `skipped` —— 国际版没有这个活动，未发请求
     """
-    if not supports_checkin(realm):
+    if not supports_compensation(realm):
         # 公告只面向国内版（原话「面向 WorkBuddy 国内版全量用户」）；国际版连这个
-        # 模块都没有，打过去只会白吃一次 4xx —— 与签到的门控同理。
+        # 模块都没有，打过去只会白吃一次 4xx。注意不能再用 supports_checkin：
+        # 国际版签到已放开，补偿仍然只属于国内版。
         return 'skipped', 0, '国际版无此活动，已跳过'
     try:
         async with _account_http_client(access_token if isinstance(access_token, dict) else {}) as client:
@@ -2038,13 +2042,16 @@ def _explain_code(code: int | str, msg: str = '') -> str:
     return ' '.join(parts)
 
 
-# ── 国际版：地区注册与 trial ──────────────────────────────
-# 国际版新号必须先完成地区注册，否则聊天会报 14017「trial not activated」。
+# ── 国际版：地区注册激活与 trial ────────────────────────────
+# 国际版新号必须先完成「提交地区 → overseas/user/register 激活 → 领取 trial」，
+# 否则聊天会报 429 code=14017（The trial version is not yet activated），
+# 查积分会报 409 code=19025（cloud account business limit）。
 # 端口与流程对齐上游 scripts/global_region.py（从其反编译结果整理）：
-#   GET  /auth/realms/copilot/overseas/user/register?userId=<uid>  查是否已注册
-#   POST /console/login/account                                     提交地区
-#   POST /billing/ide/trial                                         领一次性 trial
-# 注意：**地区由使用者决定**，这里只提供提交能力，不替用户选国家。
+#   GET  /auth/realms/copilot/overseas/user/register?userId=<uid>  查状态 / 触发激活
+#   POST /billing/area/get-user-area-info                          自动检测地区
+#   POST /console/login/account                                    提交地区
+#   POST /billing/ide/trial                                        领一次性 trial
+# 注意：自动检测只放行 INTERNATIONAL_REGIONS 白名单内的地区码，绝不伪造国家。
 INTERNATIONAL_REGIONS: tuple[tuple[str, str], ...] = (
     # (IOS2 代码, 地区中文名) —— 国际版官网给出的可选短名单
     ('HK', '中国香港'),
@@ -2056,9 +2063,11 @@ INTERNATIONAL_REGIONS: tuple[tuple[str, str], ...] = (
     ('ID', '印度尼西亚'),
 )
 
+_NEEDS_REGION_MSG = '尚未完成地区注册'
+
 
 async def registration_status(auth: dict) -> tuple[bool, str]:
-    """查该国际版账号是否已完成地区注册。
+    """查该国际版账号是否已完成地区注册（同时也是提交地区后的激活端点）。
 
     返回 (ok, 说明)。ok=True 表示**已完成**（无需再注册）。
     国内版无此步骤，直接返回已完成。
@@ -2079,15 +2088,62 @@ async def registration_status(auth: dict) -> tuple[bool, str]:
         code, data = _envelope(resp)
         if code == 200 or code == 0:
             return True, '地区注册已完成'
-        if code == 500:
-            return False, '尚未完成地区注册'
-        # 「region required」也是未注册的一种表述
-        text = str(data or '')
-        if 'region required' in text.lower():
-            return False, '尚未完成地区注册'
+        raw_msg = ''
+        try:
+            env = resp.json()
+            if isinstance(env, dict):
+                raw_msg = str(env.get('msg') or env.get('message') or '')
+        except Exception:  # noqa: BLE001
+            raw_msg = ''
+        # code=500 或 msg/data 含 "region required" 均表示尚未完成地区注册
+        if code == 500 or 'region required' in f'{raw_msg} {data or ""}'.lower():
+            return False, _NEEDS_REGION_MSG
         return False, f'注册状态未知 code={code}'
     except Exception as exc:  # noqa: BLE001
         return False, f'查询注册状态异常: {err_text(exc)}'
+
+
+async def detect_region(auth: dict) -> tuple[bool, str, str]:
+    """自动检测国际版账号当前归属地区（对齐上游 scripts/global_region.py）。
+
+    返回 `(ok, ios2, 说明)`。只放行 `INTERNATIONAL_REGIONS` 白名单内的地区码；
+    上游返回名单外国家或空值时返回 `ok=False`，不替用户伪造地区。
+    """
+    realm = realm_of(auth)
+    if realm != GLOBAL:
+        return False, '', '国内版无需检测地区'
+    token = str(auth.get('access_token') or '')
+    if not token:
+        return False, '', '缺少 accessToken'
+    try:
+        async with _account_http_client(auth) as client:
+            resp = await client.post(
+                f'{billing_base(realm)}/billing/area/get-user-area-info',
+                json={'action': 'getUserAreaInfo'},
+                headers=_billing_hdr(realm, auth),
+            )
+        code, data = _envelope(resp)
+        if code != 0 or data is None:
+            return False, '', f'检测地区失败 code={code}'
+        inner = json.loads(data) if isinstance(data, str) else data
+        if not isinstance(inner, dict):
+            return False, '', '检测地区响应格式异常'
+        inner_code = inner.get('code')
+        if inner_code not in (None, 0):
+            return False, '', f'检测地区失败 code={inner_code}'
+        area = inner.get('data') if isinstance(inner.get('data'), dict) else inner
+        ios2 = str((area or {}).get('IOS2') or '').strip().upper()
+        if not ios2:
+            return False, '', '未检测到账号所属地区'
+        valid = {c for c, _ in INTERNATIONAL_REGIONS}
+        if ios2 not in valid:
+            return False, ios2, (
+                f'检测到的地区 {ios2!r} 不在国际版支持名单内'
+                f'（可选：{"、".join(sorted(valid))}）'
+            )
+        return True, ios2, f'检测到地区 {ios2}'
+    except Exception as exc:  # noqa: BLE001
+        return False, '', f'检测地区异常: {err_text(exc)}'
 
 
 async def submit_region(auth: dict, region_code: str) -> tuple[bool, str]:
@@ -2197,8 +2253,123 @@ async def claim_trial(auth: dict) -> tuple[bool, str]:
         code, data = _envelope(resp)
         if code == 0:
             return True, 'trial 已领取'
-        if code == 14051 or '14051' in str(data or ''):
+        raw_msg = ''
+        try:
+            env = resp.json()
+            if isinstance(env, dict):
+                raw_msg = str(env.get('msg') or env.get('message') or '')
+        except Exception:  # noqa: BLE001
+            raw_msg = ''
+        if code == 14051 or '14051' in f'{raw_msg} {data or ""}':
             return True, 'trial 此前已领取（幂等）'
         return False, f'领取 trial 失败 code={code}'
     except Exception as exc:  # noqa: BLE001
         return False, f'领取 trial 异常: {err_text(exc)}'
+
+
+async def init_global_account(
+    auth: dict,
+    region: str | None = None,
+    *,
+    auto_detect: bool = True,
+) -> dict:
+    """国际版账号一站式初始化：地区提交 → overseas/user/register 激活 → 领取 trial。
+
+    为什么必须把三步串成一个原子流程：
+      1. `submit_region` 只写用户属性，`GET /overseas/user/register` 才会真正激活
+         海外账号并开通计费主体；此前登录流在提交地区后直接调 `claim_trial`，漏掉了
+         二次 `registration_status`，导致新号仍报 14017 / 19025。
+      2. 用户未手动选地区时，若 `registration_status` 返回未注册且 `auto_detect=True`，
+         先调 `detect_region` 取回账号所属地区（仅放行白名单），再完成提交、激活与 trial。
+         检测失败或地区不在白名单时安全中止，不伪造国家。
+      3. 国内版直接无操作返回，不发任何出站请求。
+    """
+    if realm_of(auth) != GLOBAL:
+        return {
+            'ok': True,
+            'registered': True,
+            'trial_claimed': False,
+            'region': '',
+            'region_source': '',
+            'activated': False,
+            'message': '国内版无需国际版初始化',
+        }
+
+    reg = str(region or '').strip().upper()
+    if reg:
+        ok_sub, sub_msg = await submit_region(auth, reg)
+        if not ok_sub:
+            return {
+                'ok': False, 'registered': False, 'trial_claimed': False,
+                'region': reg, 'region_source': 'explicit', 'activated': False,
+                'message': sub_msg,
+            }
+        # 提交地区后必须再调 overseas/user/register 才真正完成激活
+        ok_reg, reg_msg = await registration_status(auth)
+        if not ok_reg:
+            return {
+                'ok': False, 'registered': False, 'trial_claimed': False,
+                'region': reg, 'region_source': 'explicit', 'activated': False,
+                'message': f'{sub_msg}，但注册激活未完成：{reg_msg}',
+            }
+        ok_trial, trial_msg = await claim_trial(auth)
+        return {
+            'ok': ok_trial, 'registered': True, 'trial_claimed': ok_trial,
+            'region': reg, 'region_source': 'explicit', 'activated': True,
+            'message': f'{sub_msg}；{trial_msg}',
+        }
+
+    done, status_msg = await registration_status(auth)
+    if done:
+        ok_trial, trial_msg = await claim_trial(auth)
+        return {
+            'ok': ok_trial, 'registered': True, 'trial_claimed': ok_trial,
+            'region': '', 'region_source': 'existing', 'activated': False,
+            'message': trial_msg if ok_trial else f'地区注册已完成；{trial_msg}',
+        }
+
+    # 非「未注册」错误（如网络异常、401、未知状态码）：不盲目提交地区。
+    if status_msg != _NEEDS_REGION_MSG:
+        return {
+            'ok': False, 'registered': False, 'trial_claimed': False,
+            'region': '', 'region_source': '', 'activated': False,
+            'message': status_msg,
+        }
+
+    if not auto_detect:
+        return {
+            'ok': False, 'registered': False, 'trial_claimed': False,
+            'region': '', 'region_source': '', 'activated': False,
+            'message': '尚未完成地区注册，请在弹窗中选择地区后重试（否则聊天会报 14017）',
+        }
+
+    ok_det, detected, det_msg = await detect_region(auth)
+    if not ok_det:
+        return {
+            'ok': False, 'registered': False, 'trial_claimed': False,
+            'region': detected, 'region_source': '', 'activated': False,
+            'message': f'尚未完成地区注册，自动检测地区失败：{det_msg}；请手动选择地区后重试（否则聊天会报 14017）',
+        }
+
+    ok_sub, sub_msg = await submit_region(auth, detected)
+    if not ok_sub:
+        return {
+            'ok': False, 'registered': False, 'trial_claimed': False,
+            'region': detected, 'region_source': 'detected', 'activated': False,
+            'message': sub_msg,
+        }
+
+    ok_reg, reg_msg = await registration_status(auth)
+    if not ok_reg:
+        return {
+            'ok': False, 'registered': False, 'trial_claimed': False,
+            'region': detected, 'region_source': 'detected', 'activated': False,
+            'message': f'{sub_msg}，但注册激活未完成：{reg_msg}',
+        }
+
+    ok_trial, trial_msg = await claim_trial(auth)
+    return {
+        'ok': ok_trial, 'registered': True, 'trial_claimed': ok_trial,
+        'region': detected, 'region_source': 'detected', 'activated': True,
+        'message': f'已自动检测地区（{detected}）并完成激活；{trial_msg}',
+    }

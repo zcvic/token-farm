@@ -79,7 +79,7 @@ class CodexCatalogTest(unittest.TestCase):
         self.assertEqual(bare['supported_reasoning_levels'], [])
         self.assertEqual(bare['input_modalities'], ['text'])
         # 缺省 / 脏版本按最老版过滤。
-        for version in ('', 'bogus', '1'):
+        for version in ('', 'bogus', '0.x.0'):
             got = codex_catalog(self._entries(), version)[0]
             self.assertEqual(
                 [x['effort'] for x in got['supported_reasoning_levels']],
@@ -89,6 +89,22 @@ class CodexCatalogTest(unittest.TestCase):
         self.assertEqual(
             [x['effort'] for x in got['supported_reasoning_levels']],
             ['low', 'high', 'max'])
+
+    def test_client_version_parsing(self) -> None:
+        """v 前缀 / 四段版本 / 缺失段补 0 都按数值比较（issue #334）。"""
+        from server.routers.codex_models import _version_at_least
+
+        def at_least(version: str) -> bool:
+            return _version_at_least(version, 0, 138, 0)
+
+        for version in ('0.138.0', '0.139', '1.0.0', '1.0.9',
+                        'v0.140.0', ' v0.138.0 ', 'V0.138.0',
+                        '0.138.0.1', 'v0.138.0.1', '1', 'v1'):
+            self.assertTrue(at_least(version), version)
+        for version in ('', 'bogus', '0.x.0', '0.137.0', '0.137.99',
+                        '0.137.9.99', 'v0.137.9', 'vv0.138.0',
+                        '0.138.0.garbage', 'v.138.0'):
+            self.assertFalse(at_least(version), version)
 
     def test_reasoning_accepts_platform_level_shape(self) -> None:
         rows = codex_catalog([

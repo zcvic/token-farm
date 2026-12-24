@@ -31,6 +31,14 @@ func (c *Client) billingJSON(a *auth.Auth, method, path string, body any) (json.
 // billingJSONRaw 同 billingJSON，但连原始 body 一起交回（见 doJSONRaw）。
 // 签到回执必须走这条：成功回执是平铺的，失败回执在 ≥400 分支不解信封。
 func (c *Client) billingJSONRaw(a *auth.Auth, method, path string, body any) ([]byte, json.RawMessage, error) {
+	return c.billingJSONRawWithHeaders(a, method, path, body, c.BillingHeaders)
+}
+
+// billingJSONRawWithHeaders 同 billingJSONRaw，但允许调用方指定请求头构造器。
+// 国际版签到用 CheckinHeaders（官方桌面端抓包形态），其余 billing 请求保持
+// BillingHeaders。
+func (c *Client) billingJSONRawWithHeaders(a *auth.Auth, method, path string, body any,
+	setHeaders func(*http.Request, *auth.Auth)) ([]byte, json.RawMessage, error) {
 	var rdr io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
@@ -43,7 +51,7 @@ func (c *Client) billingJSONRaw(a *auth.Auth, method, path string, body any) ([]
 	if err != nil {
 		return nil, nil, err
 	}
-	c.BillingHeaders(req, a)
+	setHeaders(req, a)
 	return c.doJSONRaw(a, req)
 }
 

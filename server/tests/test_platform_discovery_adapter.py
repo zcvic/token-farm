@@ -870,17 +870,44 @@ class DiscoveryAdapterTest(unittest.TestCase):
         self.assertTrue(again['already'])
         self.assertEqual(again_seen, [], '今日已签到不该再打上游')
 
-    def test_checkin_reports_not_open_yet(self) -> None:
+    def test_checkin_reports_ineligible_once_a_day_with_reason(self) -> None:
+        """平台这次没发放：报 ineligible + grant_check.reason，当天不再重复问（inkstone 0.1.27）。"""
         self._seed(uaaToken='uaa-token-3')
+        routes = {
+            C.FREE_GRANT_PATH: lambda r: self._ok({
+                'has_received': False,
+                'grant_check': {'reason': '该账号不在本期发放名单'}}),
+        }
+        seen: list = []
+        with self._console_http(routes, seen):
+            out = asyncio.run(self.adapter.checkin('dc_1'))
+        self.assertFalse(out['ok'])
+        self.assertFalse(out['checked_in'])
+        self.assertTrue(out['ineligible'])
+        self.assertIn('该账号不在本期发放名单', out['message'])
+        self.assertEqual(out['earned_credit'], 0)
+        saved = store.read_account('dc_1')
+        self.assertEqual(saved['checkin']['last_result'], 'ineligible')
+        self.assertEqual(saved['checkin']['checked_day'],
+                         time.strftime('%Y-%m-%d'))
+        self.assertEqual(len(seen), 1)
+
+        again_seen: list = []
+        with self._console_http(routes, again_seen):
+            again = asyncio.run(self.adapter.checkin('dc_1'))
+        self.assertTrue(again['ineligible'])
+        self.assertIn('该账号不在本期发放名单', again['message'])
+        self.assertEqual(again_seen, [], '同一账号当天不应每半小时重复请求 free-grant')
+
+    def test_checkin_ineligible_without_reason_says_so(self) -> None:
+        self._seed(uaaToken='uaa-token-3b')
         routes = {
             C.FREE_GRANT_PATH: lambda r: self._ok({'has_received': False}),
         }
         with self._console_http(routes):
             out = asyncio.run(self.adapter.checkin('dc_1'))
-        self.assertFalse(out['ok'])
-        self.assertFalse(out['checked_in'])
-        self.assertEqual(out['earned_credit'], 0)
-        self.assertFalse(store.read_account('dc_1')['checkin']['checked_day'])
+        self.assertTrue(out['ineligible'])
+        self.assertIn('未说明原因', out['message'])
 
     def test_checkin_maps_phone_required_as_ineligible(self) -> None:
         self._seed(uaaToken='uaa-token-4')
