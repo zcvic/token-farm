@@ -49,7 +49,7 @@ _ACCESS = 'AKACCESSKEY0001'
 _SECRET = 'c' * 32
 _STS_TOKEN = 'sts-token-xyz'
 _REFRESH = 'refresh-token-abcdef'
-# ????????? P-256 ??DPoP ????????????????
+# 每次测试动态生成 P-256 密钥与 DPoP 指纹，避免硬编码固定私钥
 _JWK = client.dpop.generate_jwk()
 
 
@@ -2201,7 +2201,7 @@ class RefreshDerivedTest(unittest.TestCase):
             return {'access': 'v3a', 'secret': 'v3s', 'securityToken': 'v3t'}
 
         async def boom(*args, **kwargs):
-            raise AssertionError('???????????')
+            raise AssertionError('会话未到期不该重新登录')
 
         auth = {'access': _ACCESS, 'secret': _SECRET,
                 'securityToken': _STS_TOKEN, 'enterpriseSession': session}
@@ -2261,7 +2261,7 @@ class RefreshDerivedTest(unittest.TestCase):
                                 code='oauth_enterprise_login_failed')
 
         async def boom(*args, **kwargs):
-            raise AssertionError('????????????')
+            raise AssertionError('企业登录失败后不该拉订阅')
 
         auth = {'access': _ACCESS, 'secret': _SECRET,
                 'securityToken': _STS_TOKEN, 'enterpriseSession': session}
