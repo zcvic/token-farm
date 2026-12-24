@@ -26,7 +26,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from server import config, db  # noqa: E402
-from server.platforms.base import PlatformChat, PlatformError  # noqa: E402
+from server.platforms.base import ChatContext, PlatformChat, PlatformError  # noqa: E402
 from server.platforms.combo import adapter as combo_adapter  # noqa: E402
 from server.routers import platforms as platforms_router  # noqa: E402
 from server.services import combo, metrics, session_affinity  # noqa: E402
@@ -190,7 +190,8 @@ class ComboChatTest(unittest.TestCase):
 
     def _run(self, fake_map: dict[str, _FakeAdapter], *,
              body: dict | None = None,
-             raw: list[dict] | None = None):
+             raw: list[dict] | None = None,
+             ctx: ChatContext | None = None):
         combos = [_combo()] if raw is None else raw
         combo.invalidate()
         with mock.patch.object(db, 'get_setting',
@@ -198,7 +199,7 @@ class ComboChatTest(unittest.TestCase):
                                if key == 'model_combos' else default):
             with mock.patch.object(combo_module, 'get_platform',
                                    fake_map.get):
-                return asyncio.run(combo_adapter.chat('fast', body or {}))
+                return asyncio.run(combo_adapter.chat('fast', body or {}, ctx))
 
     def _pair(self, count: int = 4) -> tuple[_FakeAdapter, _FakeAdapter]:
         return (_FakeAdapter(*[PlatformChat(payload={'ok': True})
@@ -669,6 +670,49 @@ class ComboChatTest(unittest.TestCase):
             combo_adapter._affinity.get(
                 combo_adapter._binding('fast', 'prompt_cache_key:k2')),
             '兜底命中的新显式键不该写入绑定表（随机键会撑爆容量）')
+
+    def test_routing_filters_realm_rejected_members_before_selection(self) -> None:
+        """限定版本的密钥：不匹配成员在选路前就被跳过，不能随机撞上 400。"""
+        blocked = _FakeAdapter(PlatformChat(payload={'ok': True}))
+        blocked.routable = False
+        allowed = _FakeAdapter(PlatformChat(payload={'ok': True}))
+        raw = [_combo(members=[
+            _member('blocked', 'global:gpt-5.6-sol', 100),
+            _member('allowed', 'm2', 1),
+        ])]
+        ctx = ChatContext(key={'realm': 'cn'}, ip='127.0.0.1')
+        outcome = self._run(
+            {'blocked': blocked, 'allowed': allowed},
+            body={'messages': [{'role': 'user', 'content': 'hi'}]},
+            raw=raw, ctx=ctx)
+        self.assertEqual(outcome.model, 'allowed/m2')
+        self.assertEqual(blocked.calls, [], '版本不匹配成员不该被选中或调用')
+        route = outcome.combo_route or {}
+        self.assertEqual(route.get('chosen'), 'allowed/m2')
+        skipped = route.get('skipped') or []
+        self.assertEqual(
+            [(s['member'], s['reason']) for s in skipped],
+            [('blocked/global:gpt-5.6-sol', 'realm')])
+
+    def test_all_realm_rejected_members_fail_with_400_before_calls(self) -> None:
+        blocked = _FakeAdapter(PlatformChat(payload={'ok': True}))
+        blocked.routable = False
+        raw = [_combo(members=[
+            _member('blocked', 'global:gpt-5.6-sol', 1),
+        ])]
+        ctx = ChatContext(key={'realm': 'cn'}, ip='127.0.0.1')
+        with self.assertRaises(PlatformError) as raised:
+            self._run({'blocked': blocked},
+                      body={'messages': [{'role': 'user', 'content': 'hi'}]},
+                      raw=raw, ctx=ctx)
+        self.assertEqual(raised.exception.status, 400)
+        self.assertEqual(raised.exception.code, 'realm_mismatch')
+        self.assertEqual(blocked.calls, [])
+        route = raised.exception.route or {}
+        self.assertEqual(route.get('reason'), 'realm')
+        self.assertEqual(
+            [(s['member'], s['reason']) for s in route.get('skipped') or []],
+            [('blocked/global:gpt-5.6-sol', 'realm')])
 
     def test_disabled_bound_member_drops_affinity(self) -> None:
         p1, p2 = self._pair()

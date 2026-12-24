@@ -549,7 +549,7 @@ function Row({log, comboId}: {log: RequestLog; comboId: string}) {
                 {t(`realm.${realm}`)}
               </span>
             ) : null}
-            {/* 选路依据：pinned / pinned-cooling / weighted（后端稳定码，
+            {/* 选路依据：pinned / pinned-cooling / pinned-unavailable / weighted / realm（后端稳定码，
                 与 `request_logs.combo_route.reason` 一致）。带 ↷ 表示这次
                 发生了故障切换——初选成员失败后才落到列表里这个成员。 */}
             {route?.reason ? (

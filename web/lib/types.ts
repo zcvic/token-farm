@@ -740,7 +740,7 @@ export interface LoginClientPairing {
  */
 export interface ComboRoute {
   v?: number;
-  /** 初选依据：pinned（粘性命中）/ pinned-cooling（粘性成员冷却）/ weighted */
+  /** 初选依据：pinned（粘性命中）/ pinned-cooling（粘性成员冷却）/ weighted / realm */
   reason: string;
   /** 初选成员（`平台/模型`，带版本时为 `平台/版本/模型`）；空串 = 无候选 */
   chosen: string;
@@ -762,7 +762,7 @@ export interface ComboRoute {
 export interface ComboRouteSkipped {
   /** 成员键（`平台/模型`，带版本时为 `平台/版本/模型`） */
   member: string;
-  /** no_accounts / all_cooling / unavailable / cooling */
+  /** no_accounts / all_cooling / unavailable / cooling / realm */
   reason: string;
   /** 可读说明 */
   detail: string;

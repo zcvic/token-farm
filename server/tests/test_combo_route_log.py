@@ -20,7 +20,9 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from server import config, db  # noqa: E402
+from server.platforms.base import PlatformChat  # noqa: E402
 from server.routers import gateway as G  # noqa: E402
+from server.services.platformcall import PlatformCall  # noqa: E402
 
 SNAPSHOT = {
     'v': 1,
@@ -69,6 +71,22 @@ class RecordWiringTest(unittest.TestCase):
         captured = self._capture(combo_route={'reason': object()})
         self.assertIsNone(captured.get('combo_route'))
         self.assertEqual(captured.get('mapped_model'), 'p2/m2')
+
+
+class PlatformCallRouteTest(unittest.TestCase):
+    def test_platform_call_exposes_combo_route(self) -> None:
+        """Responses / Anthropic 通过 PlatformCall 取到同一份组合选路现场。"""
+        class _Adapter:
+            def record_name(self, model: str) -> str:
+                return f'x/{model}'
+
+        snapshot = dict(SNAPSHOT)
+        chat = PlatformChat(payload={'ok': True}, combo_route=snapshot)
+        call = PlatformCall(chat, _Adapter(), 'fast', None)
+        self.assertIs(call.combo_route, snapshot)
+        self.assertIsNone(PlatformCall(
+            PlatformChat(payload={'ok': True}), _Adapter(), 'fast', None
+        ).combo_route)
 
 
 class _DbCase(unittest.TestCase):

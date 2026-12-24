@@ -1482,7 +1482,8 @@ async def _platform_messages(*, body: dict, stream: bool, key: dict, ip: str,
         latency = int((time.time() - started) * 1000)
         gateway._record(key, ip, model, record_name, exc.status, 0, 0, latency,
                         ua, exc.message, stream, effort=effort,
-                        realm=realm_hint or adapter.realm_of_model(bare_model))
+                        realm=realm_hint or adapter.realm_of_model(bare_model),
+                        combo_route=getattr(exc, 'route', None))
         return _err(exc.message, exc.status,
                     gateway._platform_err_type(exc.status, exc.code),
                     retry_after=exc.retry_after)
@@ -1502,7 +1503,7 @@ async def _platform_messages(*, body: dict, stream: bool, key: dict, ip: str,
             _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
             latency, ua, call.error, False, usage=usage or None,
             effort=effort, account=call.account, realm=call.realm,
-            count_requests=True)
+            count_requests=True, combo_route=call.combo_route)
         if call.status >= 400:
             return _err(call.error or '上游返回错误', call.status, 'api_error',
                         hint=gateway._error_hint(call.payload))
@@ -1545,7 +1546,8 @@ async def _platform_messages(*, body: dict, stream: bool, key: dict, ip: str,
                     latency, ua, state.get('error'), True,
                     usage=usage, first_token=state.get('first_token'),
                     first_frame=state.get('first_frame'), effort=effort,
-                    account=call.account, realm=call.realm, count_requests=True)
+                    account=call.account, realm=call.realm, count_requests=True,
+                    combo_route=call.combo_route)
 
     return StreamingResponse(gen(), status_code=call.status,
                              media_type='text/event-stream')

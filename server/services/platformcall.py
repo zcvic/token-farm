@@ -102,6 +102,11 @@ class PlatformCall:
         return self._chat.realm
 
     @property
+    def combo_route(self) -> dict | None:
+        """组合选路现场（与 gateway `_platform_chat` 记的同一份）；非组合为 None。"""
+        return self._chat.combo_route
+
+    @property
     def first_token_ms(self) -> int | None:
         return self._chat.first_token_ms
 

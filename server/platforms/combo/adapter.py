@@ -261,14 +261,15 @@ def _route_snapshot(reason: str, chosen: dict | None,
       · `reason`    —— 初选依据：`pinned`（粘性命中）/ `pinned-cooling`
                        （粘性成员在冷却，本次临时切走）/ `pinned-unavailable`
                        （粘性成员被账号池可用性判定跳过，本次临时切走）/
-                       `weighted`（新会话加权）；
+                       `weighted`（新会话加权）/ `realm`（全部成员被密钥版本
+                       限制过滤，未发出任何上游请求）；
       · `chosen`    —— 初选成员（不是最终去向：最终去向看 `attempts` 与日志
                        `mapped_model`）；为空表示一个候选都没有；
       · `attempts`  —— 实际尝试顺序（含初选）。末个不是 `chosen` 即发生了切换；
       · `failures`  —— 尝试失败的成员与原因，按发生顺序；
       · `cooling`   —— 本次选路时被跳过的冷却成员；
       · `skipped`   —— 选路阶段被跳过的成员与原因（账号池无账号 / 全部冷却 /
-                       无可用账号 / 成员冷却）。
+                       无可用账号 / 成员冷却 / 密钥版本不匹配）。
 
     `switched` 单独给一个布尔：日志页只读它就能标出「这次是故障切换」，
     不必两处比对。
@@ -530,6 +531,39 @@ class ComboAdapter(PlatformAdapter):
                                 status=503, code='combo_all_failed')
 
         combo_name = target['name']
+        # 版本限制在选路**之前**过滤：不匹配的成员若先被权重/粘性选中再抛 400，
+        # 会让限定版本的密钥随机撞上错误成员；而且首次选路时已写入的绑定会把它
+        # 一直钉在该成员上。这里先把它们排除出候选，并在日志 skipped 里说明。
+        realm_rejections: list[tuple[dict, object]] = []
+        if ctx is not None and ctx.key:
+            allowed_members: list[dict] = []
+            for member in members:
+                adapter = get_platform(member['platform'])
+                # 与调用前校验同一判据：只有裸模型名（非 routable）成员受
+                # 密钥版本约束，真实平台成员 trae/xxx 与直连一样不受限。
+                if adapter is None or getattr(adapter, 'routable', True):
+                    allowed_members.append(member)
+                    continue
+                reject = keysvc.realm_allows(ctx.key, member['model'],
+                                             member=True)
+                if reject is None:
+                    allowed_members.append(member)
+                else:
+                    realm_rejections.append((member, reject))
+            if not allowed_members:
+                skipped_realm = [
+                    {'member': combo_svc.member_key(member),
+                     'reason': 'realm', 'detail': str(reject)}
+                    for member, reject in realm_rejections
+                ]
+                reject = realm_rejections[0][1]
+                raise PlatformError(
+                    str(reject), status=getattr(reject, 'status', 403),
+                    code=getattr(reject, 'code', 'realm_mismatch'),
+                    route=_route_snapshot('realm', None, [], [], [],
+                                          skipped_realm))
+            members = allowed_members
+
         candidates: list[str] = []
         # 粘性可在平台设置里关闭（`platforms.combo.session_affinity`）：
         # 有些客户端每轮都换会话键，关掉比让它随机钉在某个成员上更可控。
@@ -561,7 +595,11 @@ class ComboAdapter(PlatformAdapter):
         now_epoch = time.time()
         accounts_cache: dict = {}
         routing_members: list[dict] = []
-        skipped_entries: list[dict] = []
+        skipped_entries: list[dict] = [
+            {'member': combo_svc.member_key(member),
+             'reason': 'realm', 'detail': str(reject)}
+            for member, reject in realm_rejections
+        ]
         # 账号池层面无可用账号 / 全部冷却的等待提示（秒），用于全部跳过时
         # 给客户端一个早于自身退避策略的 Retry-After。
         pool_waits: list[float] = []
@@ -670,27 +708,8 @@ class ComboAdapter(PlatformAdapter):
                 logger.warning('combo %s: 成员平台 %s 未注册，已跳过',
                                combo_name, member['platform'])
                 continue
-            # 版本校验必须在**调用成员之前**做。
-            #
-            # 网关入口名是 `combo/fast`，它不属于任何一个版本，所以 `_authorize`
-            # 传的是 `platform_model=True`，版本检查被跳过。成员却可能指向
-            # `global:xxx`：若不在这一层补一刀，限定国内版的密钥就能借组合用到
-            # 国际版模型，版本隔离静默失效。放在调用**之前**还有一层原因：等到
-            # 拿到结果再拒绝，那次上游调用已经发出去、积分已经花掉了。
-            #
-            # 判据用 `routable`：真实平台成员的 `trae/xxx` 与直连时一样不受 realm
-            # 约束；只有 WorkBuddy 这种裸模型名成员是版本相关的。
-            if ctx is not None and ctx.key and not getattr(adapter, 'routable', True):
-                reject = keysvc.realm_allows(ctx.key, member['model'], member=True)
-                if reject is not None:
-                    message = str(reject)
-                    raise PlatformError(
-                        message, status=getattr(reject, 'status', 403),
-                        code=getattr(reject, 'code', 'realm_mismatch'),
-                        route=_route_snapshot(
-                            reason, chosen, tried,
-                            [f'{key}: {message}'], cooling_keys,
-                            skipped_entries))
+            # 版本过滤已在选路之前完成（见 chat 开头）：不匹配的成员不会进入
+            # attempts，也不会写入会话绑定。这里只需按成员做版本透传。
             # 成员可以指定版本（`cn` / `global`）。组合入口 `combo/<name>` 自身
             # 不属于任何版本，网关传来的 `ctx.realm` 是 None；若不在这里补上，
             # 双区同名模型只能由平台自己猜（MiniMax 会在两版之间按账号分摊，
