@@ -25,6 +25,7 @@ import base64
 import hashlib
 import hmac
 import json
+import os
 import tempfile
 import time
 import unittest
@@ -1463,6 +1464,33 @@ class AdapterChatTest(_AdapterCase):
         with self.assertRaises(PlatformError) as caught:
             client._model_headers({'modelAppKey': '', 'modelAppSecret': ''})
         self.assertEqual(caught.exception.code, 'login_expired')
+
+    def test_dump_tool_writes_request_and_response_without_credentials(
+            self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ,
+                                 {'WB_OFFICEACE_DUMP_DIR': tmp}):
+                stem = client._dump_request(
+                    'POST', 'https://gw.example/v2/chat/completions',
+                    {'Authorization': 'Basic secret-basic',
+                     'x-span-id': 'abc'},
+                    {'model': 'glm-5.3', 'stream': True})
+                client._dump_response(stem, 200, {'Set-Cookie': 'sid=1'},
+                                      {'ok': True})
+            files = sorted(Path(tmp).glob('*.json'))
+            self.assertEqual(len(files), 2)
+            blob = ''.join(p.read_text(encoding='utf-8') for p in files)
+            self.assertNotIn('secret-basic', blob)
+            self.assertNotIn('sid=1', blob)
+            self.assertIn('Basic <redacted', blob)
+            self.assertIn('glm-5.3', blob)
+
+    def test_dump_tool_is_off_by_default(self) -> None:
+        with mock.patch.dict(os.environ, clear=False):
+            os.environ.pop('WB_OFFICEACE_DUMP_DIR', None)
+            self.assertEqual(client._dump_dir(), '')
+            self.assertEqual(client._dump_request(
+                'POST', 'https://gw.example/x', {}, {}), '')
 
 
 class AdapterLoginTest(_AdapterCase):

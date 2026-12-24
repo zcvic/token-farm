@@ -325,6 +325,85 @@ def explain_error(error: PlatformError) -> PlatformError:
     return error
 
 
+# ── 调试抓包（可选）：WB_OFFICEACE_DUMP_DIR ──────────────────
+# 与 WB_DUMATE_DUMP_DIR / WB_RACCOON_DUMP_DIR 同一套开关思路，默认关闭。
+# 打开后把模型调用的请求（头已脱敏）与响应落盘，供
+# `dev/officeace_capture.py --diff` 与官方抓包对照。
+_DUMP_MAX_BYTES = 512 * 1024
+_DUMP_SECRET_HEADERS = frozenset({
+    'authorization', 'proxy-authorization', 'cookie', 'set-cookie',
+    'x-security-token', 'x-auth-token', 'dpop',
+})
+
+
+def _dump_dir() -> str:
+    return str(os.environ.get('WB_OFFICEACE_DUMP_DIR') or '').strip()
+
+
+def _dump_stem() -> str:
+    return time.strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:8]
+
+
+def _dump_redact_headers(headers: object) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not isinstance(headers, dict):
+        return out
+    for key, value in headers.items():
+        text = str(value)
+        if str(key).lower() in _DUMP_SECRET_HEADERS:
+            prefix = text.split(' ', 1)[0] if ' ' in text else ''
+            out[str(key)] = (f'{prefix} <redacted len={len(text)}>'
+                             if prefix else f'<redacted len={len(text)}>')
+        else:
+            out[str(key)] = text
+    return out
+
+
+def _dump_request(method: str, url: str, headers: object,
+                  body: object) -> str:
+    root = _dump_dir()
+    if not root:
+        return ''
+    try:
+        os.makedirs(root, exist_ok=True)
+        stem = _dump_stem()
+        record = {
+            'ts': time.strftime('%Y-%m-%dT%H:%M:%S'),
+            'method': method,
+            'url': url,
+            'headers': _dump_redact_headers(headers),
+            'body': body,
+        }
+        with open(os.path.join(root, f'request-{stem}.json'), 'w',
+                  encoding='utf-8') as handle:
+            json.dump(record, handle, ensure_ascii=False, indent=2)
+        return stem
+    except (OSError, TypeError, ValueError):
+        return ''
+
+
+def _dump_response(stem: str, status: int, headers: object,
+                   body: object) -> None:
+    if not stem or not _dump_dir():
+        return
+    root = _dump_dir()
+    try:
+        os.makedirs(root, exist_ok=True)
+        if isinstance(body, str) and len(body) > _DUMP_MAX_BYTES:
+            body = body[:_DUMP_MAX_BYTES]
+        record = {
+            'ts': time.strftime('%Y-%m-%dT%H:%M:%S'),
+            'status': status,
+            'headers': _dump_redact_headers(headers),
+            'body': body,
+        }
+        with open(os.path.join(root, f'response-{stem}.json'), 'w',
+                  encoding='utf-8') as handle:
+            json.dump(record, handle, ensure_ascii=False, indent=2)
+    except (OSError, TypeError, ValueError):
+        pass
+
+
 # ── 请求头 ──────────────────────────────────────────────────
 _USAGE_MESSAGE_MAX = 512
 
@@ -428,9 +507,22 @@ async def open_chat(auth: object, payload: dict, *, proxy: str | None = None,
     url = maas_base(auth) + C.CHAT_PATH
 
     async def send(send_body: dict) -> httpx.Response:
-        return await gw.open_stream(url, headers=headers, body=send_body,
-                                    proxy=proxy, idle_timeout=idle_timeout,
-                                    lane=_LANE, label=_LABEL)
+        stem = _dump_request('POST', url, headers, send_body)
+        try:
+            response = await gw.open_stream(
+                url, headers=headers, body=send_body, proxy=proxy,
+                idle_timeout=idle_timeout, lane=_LANE, label=_LABEL)
+        except PlatformError as exc:
+            _dump_response(stem, int(getattr(exc, 'status', 0) or 0), {},
+                           {'error': exc.message})
+            raise
+        if stem:
+            status = int(getattr(response, 'status_code', 0) or 0)
+            resp_headers = getattr(response, 'headers', None)
+            _dump_response(stem, status,
+                           dict(resp_headers) if resp_headers is not None
+                           else {}, '')
+        return response
 
     try:
         return await send(body)
@@ -453,9 +545,17 @@ async def chat(auth: object, payload: dict, *, proxy: str | None = None,
     url = maas_base(auth) + C.CHAT_PATH
 
     async def send(send_body: dict) -> dict:
-        return await gw.chat_json(url, headers=headers, body=send_body,
-                                  proxy=proxy, timeout=timeout, lane=_LANE,
-                                  label=_LABEL)
+        stem = _dump_request('POST', url, headers, send_body)
+        try:
+            data = await gw.chat_json(
+                url, headers=headers, body=send_body, proxy=proxy,
+                timeout=timeout, lane=_LANE, label=_LABEL)
+        except PlatformError as exc:
+            _dump_response(stem, int(getattr(exc, 'status', 0) or 0), {},
+                           {'error': exc.message})
+            raise
+        _dump_response(stem, 200, {}, data)
+        return data
 
     try:
         return await send(body)
