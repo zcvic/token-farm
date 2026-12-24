@@ -59,6 +59,23 @@ CHECKIN_ACTIVITY_PATH = '/activity/getUserCheckinActivity'
 CHECKIN_CLAIM_PATH = '/activity/dailyCheckin'
 USER_PATH = '/user/getUserById'
 API_KEY_CONFIG_PATH = '/organization/getApiKeyConfigDetail'
+# 成长计划任务：查清单 → 领取任务（add）→ 完成后领取墨滴（earn）。
+QUERY_TASK_LIST_PATH = '/activity/queryUserTaskList'
+ADD_USER_TASK_PATH = '/activity/addUserTask'
+EARN_USER_TASK_POINT_PATH = '/activity/earnUserTaskPoint'
+# 活跃（签到）统计 / 档位奖励兑换 / 补签（补登）。
+ACTIVE_STAT_PATH = '/activity/queryUserActiveStat'
+ACTIVE_LIST_PATH = '/activity/queryUserActiveList'
+ACTIVE_REWARD_LIST_PATH = '/activity/queryUserActiveRewardList'
+REDEEM_ACTIVE_REWARD_PATH = '/activity/redeemUserActiveReward'
+MAKEUP_ACTIVE_RECORD_PATH = '/activity/makeupUserActiveRecord'
+# 兼容按「任务 / 奖励」命名的常量别名。
+TASK_LIST_PATH = QUERY_TASK_LIST_PATH
+ADD_TASK_PATH = ADD_USER_TASK_PATH
+EARN_TASK_POINT_PATH = EARN_USER_TASK_POINT_PATH
+ACTIVE_REWARD_LIST_PATH = ACTIVE_REWARD_LIST_PATH
+REDEEM_REWARD_PATH = REDEEM_ACTIVE_REWARD_PATH
+MAKEUP_RECORD_PATH = MAKEUP_ACTIVE_RECORD_PATH
 # 返回 {openClawProviders}：有值时是 {apiKey, baseUrl, api, models,
 # timeoutSeconds, defaultModel}（与桌面端 v0.5.11 主进程 llmConfig 校验同一
 # 形状），apiKey 即账号级 dcg- Key；null 表示该账号还没被桌面端「激活」——

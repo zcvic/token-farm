@@ -3716,7 +3716,17 @@ x-runable-device: dweb/a69d4f72ddd711c660237adaf5c76287ac5473f5
 - 余额：`POST /point/getUserPointAccount`；
 - 签到状态：`POST /activity/getUserCheckinActivity`；
 - 签到领取：`POST /activity/dailyCheckin`；
-- 上游没发奖励就按失败记录，不写今日已签。
+- 上游没发奖励就按失败记录，不写今日已签；
+- 成长计划任务：`/activity/queryUserTaskList` → `/activity/addUserTask`
+  （领取任务）/ `/activity/earnUserTaskPoint`（领墨滴）；任务需在客户端完成，
+  服务端只展示状态、领取任务与领取已完成奖励；
+- 活跃奖励与补签：`/activity/queryUserActiveStat` →
+  `/activity/queryUserActiveRewardList` → `/activity/redeemUserActiveReward`
+  （Day7/14/28 档位发墨滴 + 补登卡）；`/activity/makeupUserActiveRecord`
+  按 `YYYY-MM-DDT00:00:00` 消耗补登卡补签。任务页支持 `sync` / `checkin` /
+  `complete_task` / `redeem_reward` / `makeup` 动作；
+- 错误：HTTP 200 + `code=1003`（「1003-额度不足请充值」）统一归
+  `402 credits_exhausted`，账号进入积分冷却，组合路线切换其它成员。
 
 ### 22.4 有意不跟
 

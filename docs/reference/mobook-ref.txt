@@ -134,6 +134,38 @@
 #     是 Python 直连协议实现，无 Node 插件运行时，0 取；其余 16 条为其他插件 /
 #     文档变化，自动跳过。
 
+# 2026-12-24 桌面客户端网页资源实测（D:\Program Files\mobook，0.5.11）
+#   · 成长计划任务（网页签名接口，同一 gateway）：
+#       POST /activity/queryUserTaskList {userId, platform, appVersion?}
+#         → [{activity:{activityId, activityName, description, activityType},
+#             activityRule:{ruleId?, ruleType, benefit:{point}, condition? /
+#               conditionJson?}, userTaskRecord:{id, status, ext}}]
+#         status：0 Init(待领取) / 1 Doing(进行中) / 2 Completed(可领墨滴) /
+#         3 Claimed(已领取)；ext 可能是 JSON 字符串，含 point / totalCounts /
+#         finishCounts 等。任务本身需在客户端完成，所以 doing 无法由服务端代完成。
+#       POST /activity/addUserTask {userId, activityId}       → 更新后的任务行
+#       POST /activity/earnUserTaskPoint {userId, userTaskId, activityId}
+#         → 更新后的任务行（userTaskRecord.ext.point 为到账墨滴）
+#   · 活跃（签到）统计 / 档位奖励兑换 / 补签：
+#       POST /activity/queryUserActiveStat {userId}
+#         → {userActiveStat:{id, activeDays, makeupCardCounts, redeemCounts},
+#            userActiveReward?}
+#       POST /activity/queryUserActiveRewardList {userActiveStatId}
+#         → [{id, type (1=Day7 入门 / 2=Day14 进阶 / 3=Day28 巅峰),
+#             status (1 Available / 2 Redeemed / 3 Used),
+#             ext:{point, makeupCardCounts}}]（ext 也可能是 JSON 字符串）
+#       POST /activity/queryUserActiveList {userId, currentMonth?}
+#         → [{userActiveRecordId, activeTime, makeup}]（补签按日标记）
+#       POST /activity/redeemUserActiveReward {userActiveStatId,
+#                                                userActiveRewardId}
+#         → 更新后的奖励行（ext.point / ext.makeupCardCounts）
+#       POST /activity/makeupUserActiveRecord {userId,
+#         makeupTime:"YYYY-MM-DDT00:00:00"} → {makeup:true} 等
+#         消耗一张补登卡补签本月漏签日；活跃奖励里发放的也是补登卡。
+#   · 错误提示：网页接口 / 模型网关可能 HTTP 200 + code=1003
+#     ("1003-额度不足请充值")；本仓已统一归 402 credits_exhausted 并写积分冷却
+#     （见 adapter._complete_growth_tasks / creditcooling）。
+
 # 未同步评估（mobook，2026-12-24，checked 8d725ad489）
 #   · `2789a18a5c`（mobook 0.9.5：账本读不全时不报批次与到期，避免近似账本
 #     指挥额度路由）：本仓 mobook 只读 `/point/getUserPointAccount` 的权威余额，

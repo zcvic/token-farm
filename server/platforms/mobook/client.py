@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 import time
 from typing import Any, AsyncIterator
 from urllib.parse import urlencode
@@ -28,6 +29,7 @@ import httpx
 from ... import config
 from .. import openai_gateway as gw
 from ..base import PlatformError
+from ..creditcooling import is_quota_message
 from . import constants as C
 
 __all__ = ['sign_of', 'chat', 'open_chat', 'fetch_models', 'fetch_balance',
@@ -69,6 +71,153 @@ def _tk_uid(auth: object) -> tuple[str, str]:
     return str(data.get('tk') or '').strip(), str(data.get('uid') or '').strip()
 
 
+# ── 业务错误 / 额度耗尽识别 ─────────────────────────────────
+# MoBook 的模型网关与网页接口常把业务失败包在 **HTTP 200** 里：
+#   · 网页接口：`{code: 1003, message: "1003-额度不足请充值", success: false}`；
+#   · 模型网关：非流式 200 + JSON 错误信封，或流式 200 + 首帧 `error` / `code`。
+# 之前只看 HTTP 状态码，1003 会被当成正常响应（客户端收到 200）或普通 400/502，
+# 账号既不进冷却，组合也以为成功、继续把请求粘在这个号上。这里统一归类成
+# 402 `credits_exhausted`，交给适配器的额度冷却与组合失败切换。
+_AUTH_MARKERS = ('未登录', '登录已过期', 'Illegal authorization')
+_QUOTA_REPLY_MARKERS = (
+    '额度不足请充值', '余额不足请充值', '积分不足请充值', '墨滴不足请充值',
+    '额度不足，请充值', '余额不足，请充值', '积分不足，请充值',
+)
+
+
+def _is_quota_code(value: object) -> bool:
+    text = str(value or '').strip().lower()
+    if not text:
+        return False
+    if re.search(r'(?<!\d)1003(?!\d)', text):
+        return True
+    return any(hint in text for hint in (
+        'quota', 'insufficient', 'credits_exhausted', 'credit_exhausted',
+        'balance_insufficient'))
+
+
+def _payload_code(payload: object) -> object:
+    if not isinstance(payload, dict):
+        return None
+    error = payload.get('error')
+    if isinstance(error, dict) and error.get('code') not in (None, ''):
+        return error.get('code')
+    for key in ('code', 'errCode', 'error_code'):
+        value = payload.get(key)
+        if value not in (None, ''):
+            return value
+    detail = payload.get('detail')
+    if isinstance(detail, dict) and detail.get('code') not in (None, ''):
+        return detail.get('code')
+    return None
+
+
+def _payload_text(payload: object, text: str = '', *,
+                  secrets: tuple[object, ...] = ()) -> str:
+    said = ''
+    if isinstance(payload, (dict, list)):
+        said = str(gw.error_text(payload, '') or '').strip()
+        if said:
+            said = gw.field_said(said, secrets=secrets)
+    if not said:
+        said = gw.body_said(text, secrets=secrets)
+    return said
+
+
+def _is_error_envelope(payload: object) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    if payload.get('error'):
+        return True
+    if payload.get('success') is False:
+        return True
+    code = payload.get('code')
+    return code not in (None, '', 0, '0', 200, '200')
+
+
+def _raise_payload_error(payload: object, text: str = '', *,
+                         status: int = 200,
+                         secrets: tuple[object, ...] = (),
+                         default_code: str = 'web_error') -> None:
+    """HTTP 状态可能是 200：按业务信封里的 code / error / 文案判错并抛。"""
+    if not _is_error_envelope(payload):
+        # 有些错误体只有一个 `message: "1003-..."`（没有 code / error / success）。
+        if not (isinstance(payload, dict) and not payload.get('choices')
+                and is_quota_message(_payload_text(payload, text,
+                                                   secrets=secrets))):
+            return
+    message = _payload_text(payload, text, secrets=secrets) \
+        or f'HTTP {status}'
+    code = _payload_code(payload)
+    code_text = str(code or '').strip()
+    if status in (401, 403) or code_text in ('401', '403') \
+            or any(marker in message for marker in _AUTH_MARKERS):
+        raise PlatformError(message or '墨宝登录态已失效，请重新粘贴 Cookie',
+                            status=401, code='login_expired', payload=payload)
+    if _is_quota_code(code) or is_quota_message(message):
+        raise PlatformError(message or '墨宝额度不足，请充值',
+                            status=402, code='credits_exhausted',
+                            payload=payload)
+    if status == 429 or code_text == '429':
+        raise PlatformError(message, status=429, code='rate_limited',
+                            payload=payload)
+    if status >= 500:
+        raise PlatformError(message, status=502, code='upstream_error',
+                            payload=payload)
+    raise PlatformError(message, status=400, code=default_code,
+                        payload=payload)
+
+
+def _map_gateway_error(exc: PlatformError, *,
+                       secrets: tuple[object, ...] = ()) -> PlatformError:
+    """把 MoBook 网关的 4xx / 200+JSON / 文案额度错误统一成 402。"""
+    if exc.code == 'credits_exhausted' or exc.status == 402:
+        return exc
+    payload = getattr(exc, 'payload', None)
+    parts = [str(exc.message or '')]
+    if isinstance(payload, (dict, list)):
+        extra = str(gw.error_text(payload, '') or '').strip()
+        if extra:
+            parts.append(extra)
+    combined = ' '.join(part for part in parts if part)
+    if _is_quota_code(_payload_code(payload)) or is_quota_message(combined):
+        message = gw.body_said(exc.message, secrets=secrets) \
+            or combined or '墨宝额度不足，请充值'
+        return PlatformError(message, status=402, code='credits_exhausted',
+                             payload=payload)
+    return exc
+
+
+def _quota_reply(text: object) -> bool:
+    """网页智能体会话把额度不足当成「回答正文」返回时也要判出来。"""
+    stripped = str(text or '').strip()
+    if not stripped:
+        return False
+    if re.match(r'^1003(?:\D|$)', stripped):
+        return True
+    return any(marker in stripped for marker in _QUOTA_REPLY_MARKERS)
+
+
+def _quota_content(data: object) -> str:
+    """OpenAI 应答 / chunk 里把 1003 额度文案塞进正文的情况。"""
+    if not isinstance(data, dict):
+        return ''
+    choices = data.get('choices')
+    if not isinstance(choices, list):
+        return ''
+    for choice in choices:
+        if not isinstance(choice, dict):
+            continue
+        for key in ('message', 'delta'):
+            body = choice.get(key)
+            if not isinstance(body, dict):
+                continue
+            content = _content_text(body.get('content'))
+            if _quota_reply(content):
+                return content.strip()
+    return ''
+
+
 # ── 模型网关（OpenAI 兼容）─────────────────────────────────
 def _gw_headers(api_key: str) -> dict[str, str]:
     return {
@@ -92,9 +241,14 @@ async def fetch_models(auth: object, *, proxy: str | None = None,
     if not key:
         raise PlatformError('MoBook 账号缺少 API Key', status=401,
                             code='login_expired')
-    payload = await gw.get_json(C.MODEL_GATEWAY + C.MODELS_PATH,
-                                headers=_gw_headers(key), proxy=proxy,
-                                timeout=timeout, lane='mobook', label='MoBook')
+    try:
+        payload = await gw.get_json(C.MODEL_GATEWAY + C.MODELS_PATH,
+                                    headers=_gw_headers(key), proxy=proxy,
+                                    timeout=timeout, lane='mobook', label='MoBook')
+    except PlatformError as exc:
+        raise _map_gateway_error(exc, secrets=(key,)) from exc
+    _raise_payload_error(payload, '', status=200, secrets=(key,),
+                         default_code='upstream_error')
     return _parse_models(payload)
 
 
@@ -103,11 +257,149 @@ async def chat(auth: object, payload: dict, *, proxy: str | None = None,
     """非流式对话：有 API Key 走模型网关，否则走网页智能体会话。"""
     key = _auth_key(auth)
     if key:
-        return await gw.chat_json(C.MODEL_GATEWAY + C.CHAT_PATH,
-                                  headers=_gw_headers(key), body=payload,
-                                  proxy=proxy, timeout=timeout, lane='mobook',
-                                  label='MoBook')
+        try:
+            data = await gw.chat_json(C.MODEL_GATEWAY + C.CHAT_PATH,
+                                      headers=_gw_headers(key), body=payload,
+                                      proxy=proxy, timeout=timeout,
+                                      lane='mobook', label='MoBook')
+        except PlatformError as exc:
+            raise _map_gateway_error(exc, secrets=(key,)) from exc
+        _raise_payload_error(data, '', status=200, secrets=(key,),
+                             default_code='upstream_error')
+        quota_text = _quota_content(data)
+        if quota_text:
+            raise PlatformError(quota_text, status=402,
+                                code='credits_exhausted', payload=data)
+        return data
     return await agent_chat(auth, payload, proxy=proxy, timeout=timeout)
+
+
+def _check_stream_frame(obj: object, *, secrets: tuple[object, ...] = ()) -> None:
+    """模型网关 SSE 帧 / 200 JSON 信封里的业务错误。"""
+    if not isinstance(obj, dict):
+        return
+    if _is_error_envelope(obj):
+        _raise_payload_error(obj, '', status=200, secrets=secrets,
+                             default_code='upstream_error')
+    if not obj.get('choices'):
+        said = _payload_text(obj)
+        if _is_quota_code(_payload_code(obj)) or is_quota_message(said):
+            raise PlatformError(said or '墨宝额度不足，请充值', status=402,
+                                code='credits_exhausted', payload=obj)
+    quota_text = _quota_content(obj)
+    if quota_text:
+        raise PlatformError(quota_text, status=402,
+                            code='credits_exhausted', payload=obj)
+
+
+def _sse_json(line: bytes) -> tuple[bool, object]:
+    text = line.strip()
+    if not text.startswith(b'data:'):
+        return False, None
+    data = text[5:].strip()
+    if not data or data == b'[DONE]':
+        return False, None
+    try:
+        return True, json.loads(data.decode('utf-8', 'replace'))
+    except ValueError:
+        return False, None
+
+
+class _PeekedResponse:
+    """预读流头后把已读片段原样吐回，其余部分继续读上游响应。"""
+
+    def __init__(self, response: object, iterator: object,
+                 pending: list[bytes]) -> None:
+        self._response = response
+        self._iterator = iterator
+        self._pending = pending
+        self._closed = False
+
+    async def aiter_bytes(self) -> AsyncIterator[bytes]:
+        pending, self._pending = self._pending, []
+        for chunk in pending:
+            yield chunk
+        async for chunk in self._iterator:  # type: ignore[union-attr]
+            yield chunk
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        aclose = getattr(self._iterator, 'aclose', None)
+        if callable(aclose):
+            try:
+                await aclose()
+            except Exception:  # noqa: BLE001
+                pass
+        response_close = getattr(self._response, 'aclose', None)
+        if callable(response_close):
+            try:
+                await response_close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+async def _peek_gateway_stream(response: object, *,
+                               secrets: tuple[object, ...] = ()
+                               ) -> _PeekedResponse:
+    """预读模型网关流头：HTTP 200 的 error / 1003 帧在交给客户端前判成 402。"""
+    iterator = response.aiter_bytes().__aiter__()  # type: ignore[union-attr]
+    pending: list[bytes] = []
+    buf = b''
+    total = 0
+    try:
+        while True:
+            try:
+                chunk = await iterator.__anext__()
+            except StopAsyncIteration:
+                break
+            if not chunk:
+                continue
+            pending.append(chunk)
+            buf += chunk
+            total += len(chunk)
+            while b'\n' in buf:
+                line, buf = buf.split(b'\n', 1)
+                hit, obj = _sse_json(line)
+                if not hit:
+                    continue
+                _check_stream_frame(obj, secrets=secrets)
+                return _PeekedResponse(response, iterator, pending)
+            stripped = buf.lstrip()
+            if stripped[:1] in (b'{', b'['):
+                try:
+                    obj = json.loads(stripped.decode('utf-8', 'replace'))
+                except ValueError:
+                    obj = None
+                if obj is not None:
+                    _check_stream_frame(obj, secrets=secrets)
+                    return _PeekedResponse(response, iterator, pending)
+            if total >= 65536:
+                break
+        stripped = buf.strip()
+        if stripped[:1] in (b'{', b'['):
+            try:
+                obj = json.loads(stripped.decode('utf-8', 'replace'))
+            except ValueError:
+                obj = None
+            if obj is not None:
+                _check_stream_frame(obj, secrets=secrets)
+        return _PeekedResponse(response, iterator, pending)
+    except BaseException:
+        aclose = getattr(iterator, 'aclose', None)
+        if callable(aclose):
+            try:
+                await aclose()
+            except Exception:  # noqa: BLE001
+                pass
+        response_close = getattr(response, 'aclose', None)
+        if callable(response_close):
+            try:
+                await response_close()
+            except Exception:  # noqa: BLE001
+                pass
+        raise
 
 
 async def open_chat(auth: object, payload: dict, *, proxy: str | None = None,
@@ -117,10 +409,14 @@ async def open_chat(auth: object, payload: dict, *, proxy: str | None = None,
     key = _auth_key(auth)
     if key:
         headers = {**_gw_headers(key), 'Accept': 'text/event-stream'}
-        return await gw.open_stream(C.MODEL_GATEWAY + C.CHAT_PATH,
-                                    headers=headers, body=payload,
-                                    proxy=proxy, idle_timeout=idle_timeout,
-                                    lane='mobook', label='MoBook')
+        try:
+            response = await gw.open_stream(
+                C.MODEL_GATEWAY + C.CHAT_PATH, headers=headers, body=payload,
+                proxy=proxy, idle_timeout=idle_timeout, lane='mobook',
+                label='MoBook')
+        except PlatformError as exc:
+            raise _map_gateway_error(exc, secrets=(key,)) from exc
+        return await _peek_gateway_stream(response, secrets=(key,))
     # 先把会话建起来：凭据 / 模型错误在这一步就以真实状态码抛出去，而不是
     # 变成流里的错误帧。
     budget = _agent_budget(idle_timeout)
@@ -131,14 +427,18 @@ async def open_chat(auth: object, payload: dict, *, proxy: str | None = None,
 # ── 网页接口（签名）────────────────────────────────────────
 def _web_error(payload: object, status: int, text: str, *,
                secrets: tuple[object, ...] = ()) -> PlatformError:
-    message = gw.body_said(gw.error_text(payload, ''), secrets=secrets) \
-        or gw.body_said(text, secrets=secrets) or f'HTTP {status}'
-    code = payload.get('code') if isinstance(payload, dict) else None
-    if status in (401, 403) or code in (401, '401') \
-            or any(k in message for k in ('未登录', '登录已过期',
-                                          'Illegal authorization')):
+    message = _payload_text(payload, text, secrets=secrets) \
+        or f'HTTP {status}'
+    code = _payload_code(payload)
+    code_text = str(code or '').strip()
+    if status in (401, 403) or code_text in ('401', '403') \
+            or any(k in message for k in _AUTH_MARKERS):
         return PlatformError(message or '墨宝登录态已失效，请重新粘贴 Cookie',
                              status=401, code='login_expired', payload=payload)
+    if _is_quota_code(code) or is_quota_message(message):
+        return PlatformError(message or '墨宝额度不足，请充值',
+                             status=402, code='credits_exhausted',
+                             payload=payload)
     return PlatformError(message, status=400, code='web_error', payload=payload)
 
 
@@ -202,12 +502,11 @@ async def _web_call(path: str, *, tk: str, uid: str, data: dict | None = None,
                             + (f'：{said}' if said else ''),
                             status=502, code='bad_upstream')
     code = payload.get('code') if isinstance(payload, dict) else None
-    success = isinstance(payload, dict) and payload.get('success') is True
     if response.status_code == 401 or code in (401, '401') \
             or any(k in str(payload.get('message') or '')
-                   for k in ('未登录', '登录已过期', 'Illegal authorization')):
+                   for k in _AUTH_MARKERS):
         raise _web_error(payload, response.status_code, text, secrets=(tk,))
-    if code not in (0, '0', None) and not success:
+    if _is_quota_code(code) or _is_error_envelope(payload):
         raise _web_error(payload, response.status_code, text, secrets=(tk,))
     return payload.get('data') if isinstance(payload, dict) else None
 
@@ -272,6 +571,301 @@ async def claim_checkin(tk: str, uid: str, activity_id: int, *,
                            data={'userId': int(uid) if str(uid).isdigit() else 0,
                                  'activityId': int(activity_id)},
                            proxy=proxy, timeout=timeout)
+
+
+# ── 成长计划任务 / 活跃奖励 / 补签 ──────────────────────────
+def _uid_value(uid: object) -> int:
+    text = str(uid or '').strip()
+    return int(text) if text.isdigit() else 0
+
+
+def _int_or_none(value: object) -> int | None:
+    if isinstance(value, bool) or value in (None, ''):
+        return None
+    try:
+        return int(float(value))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+
+
+def _json_dict(value: object) -> dict:
+    if isinstance(value, dict):
+        return value
+    if not isinstance(value, str) or not value.strip():
+        return {}
+    try:
+        parsed = json.loads(value)
+    except ValueError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+_TASK_STATUS = {0: 'todo', 1: 'doing', 2: 'claimable', 3: 'claimed'}
+_REWARD_STATUS = {1: 'available', 2: 'redeemed', 3: 'used'}
+_REWARD_TIERS = {1: '入门档', 2: '进阶档', 3: '巅峰档'}
+
+
+def normalize_task(row: object, index: int = 0) -> dict | None:
+    """成长任务原始行 → 保留原字段 + 归一化字段（状态 / 奖励 / 进度）。"""
+    if not isinstance(row, dict):
+        return None
+    out = dict(row)
+    activity = row.get('activity') if isinstance(row.get('activity'), dict) else {}
+    rule = row.get('activityRule') if isinstance(row.get('activityRule'), dict) else {}
+    record = row.get('userTaskRecord') \
+        if isinstance(row.get('userTaskRecord'), dict) else {}
+    ext = _json_dict(record.get('ext'))
+    condition = rule.get('condition') if isinstance(rule.get('condition'), dict) \
+        else _json_dict(rule.get('conditionJson'))
+    activity_id = activity.get('activityId')
+    if activity_id is None:
+        activity_id = rule.get('activityId')
+    record_id = record.get('id')
+    rule_id = rule.get('ruleId')
+    title = str(activity.get('activityName')
+                or activity.get('name') or '').strip()
+    description = str(activity.get('description') or '').strip() or title
+    status_code = _int_or_none(record.get('status'))
+    status = _TASK_STATUS.get(status_code, 'todo')
+    benefit = rule.get('benefit') if isinstance(rule.get('benefit'), dict) else {}
+    benefit_point = _int_or_none(benefit.get('point'))
+    ext_point = _int_or_none(ext.get('point'))
+    reward = benefit_point if benefit_point is not None else (ext_point or 0)
+    target = _int_or_none(condition.get('totalCounts')) \
+        or _int_or_none(ext.get('totalCounts'))
+    current = _int_or_none(condition.get('finishCounts')
+                           if condition.get('finishCounts') is not None
+                           else condition.get('currentCounts'))
+    if current is None:
+        for key in ('finishCounts', 'currentCounts', 'finishCount',
+                    'currentCount'):
+            current = _int_or_none(ext.get(key))
+            if current is not None:
+                break
+    if target and current is not None:
+        current = min(current, target)
+    elif status in ('claimable', 'claimed') and target:
+        current = target
+    out.update({
+        'id': str(activity_id if activity_id is not None
+                  else (rule_id if rule_id is not None else index)),
+        'activity_id': activity_id,
+        'user_task_id': record_id,
+        'rule_id': rule_id,
+        'title': title or (str(activity_id) if activity_id is not None
+                           else f'任务 {index + 1}'),
+        'description': description,
+        'status': status,
+        'status_code': status_code,
+        'reward_points': int(reward),
+        'reward_ink_drops': int(reward),
+        'claimed_points': int(ext_point or 0),
+        'rule_type': _int_or_none(rule.get('ruleType')),
+        'activity_type': _int_or_none(activity.get('activityType')),
+        'progress_current': current,
+        'progress_target': target,
+        'ext': ext,
+        'condition': condition,
+    })
+    return out
+
+
+async def fetch_tasks(tk: str, uid: str, *, platform: str = 'web',
+                      app_version: str = '', proxy: str | None = None,
+                      timeout: float = C.WEB_TIMEOUT) -> list[dict]:
+    """成长计划任务清单（`/activity/queryUserTaskList`）。"""
+    data: dict[str, object] = {'userId': _uid_value(uid),
+                               'platform': platform or 'web'}
+    if str(app_version or '').strip():
+        data['appVersion'] = str(app_version).strip()
+    rows = await _web_call(C.QUERY_TASK_LIST_PATH, tk=tk, uid=uid, data=data,
+                           proxy=proxy, timeout=timeout)
+    out: list[dict] = []
+    for index, row in enumerate(rows if isinstance(rows, list) else []):
+        task = normalize_task(row, index)
+        if task is not None:
+            out.append(task)
+    return out
+
+
+async def accept_task(tk: str, uid: str, activity_id: object, *,
+                      proxy: str | None = None,
+                      timeout: float = C.WEB_TIMEOUT) -> dict | None:
+    """领取 / 开始一个 `todo` 成长任务（`/activity/addUserTask`）。"""
+    data = await _web_call(
+        C.ADD_USER_TASK_PATH, tk=tk, uid=uid,
+        data={'userId': _uid_value(uid), 'activityId': activity_id},
+        proxy=proxy, timeout=timeout)
+    return normalize_task(data, 0) if isinstance(data, dict) else None
+
+
+async def claim_task_points(tk: str, uid: str, user_task_id: object,
+                            activity_id: object, *, proxy: str | None = None,
+                            timeout: float = C.WEB_TIMEOUT) -> dict | None:
+    """领取已完成成长任务的墨滴（`/activity/earnUserTaskPoint`）。"""
+    data = await _web_call(
+        C.EARN_USER_TASK_POINT_PATH, tk=tk, uid=uid,
+        data={'userId': _uid_value(uid), 'userTaskId': user_task_id,
+              'activityId': activity_id},
+        proxy=proxy, timeout=timeout)
+    return normalize_task(data, 0) if isinstance(data, dict) else None
+
+
+def normalize_active_reward(row: object, index: int = 0) -> dict | None:
+    """活跃档位奖励（入门/进阶/巅峰）→ 保留原字段 + 归一化字段。"""
+    if not isinstance(row, dict):
+        return None
+    out = dict(row)
+    ext = _json_dict(row.get('ext'))
+    raw_id = row.get('id')
+    if raw_id is None:
+        raw_id = row.get('userActiveRewardId')
+    if raw_id is None:
+        raw_id = row.get('rewardId')
+    reward_id = _int_or_none(raw_id) or 0
+    type_num = _int_or_none(row.get('type'))
+    status_code = _int_or_none(row.get('status'))
+    name = _REWARD_TIERS.get(type_num)
+    if not name:
+        name = str(row.get('name') or row.get('rewardName') or '').strip() \
+            or (f'奖励 {type_num}' if type_num else '活跃奖励')
+    out.update({
+        'id': str(raw_id if raw_id is not None else index),
+        'reward_id': reward_id,
+        'user_active_reward_id': reward_id,
+        'type': type_num,
+        'name': name,
+        'reward_name': name,
+        'status': _REWARD_STATUS.get(status_code, 'unknown'),
+        'status_code': status_code,
+        'available': status_code == 1,
+        'ink_drops': int(_int_or_none(ext.get('point')) or 0),
+        'makeup_cards': int(_int_or_none(ext.get('makeupCardCounts')) or 0),
+        'ext': ext,
+    })
+    return out
+
+
+def normalize_active_stat(data: object) -> dict:
+    """`/activity/queryUserActiveStat` → 保留原字段 + 归一化字段。"""
+    raw = data if isinstance(data, dict) else {}
+    out = dict(raw)
+    stat = raw.get('userActiveStat') if isinstance(
+        raw.get('userActiveStat'), dict) else {}
+    reward_raw = raw.get('userActiveReward') \
+        if isinstance(raw.get('userActiveReward'), dict) else None
+    current_reward = normalize_active_reward(reward_raw, 0) \
+        if reward_raw is not None else None
+    makeup_cards = _int_or_none(stat.get('makeupCardCounts'))
+    if makeup_cards is None:
+        makeup_cards = _int_or_none(stat.get('makeupCards')) or 0
+    stat_id = stat.get('id')
+    out.update({
+        'stat': stat,
+        'user_active_stat': stat,
+        'id': stat_id,
+        'stat_id': stat_id,
+        'active_stat_id': stat_id,
+        'active_days': int(_int_or_none(stat.get('activeDays')) or 0),
+        'redeem_counts': int(_int_or_none(stat.get('redeemCounts')) or 0),
+        'makeup_card_counts': int(makeup_cards or 0),
+        'makeup_cards': int(makeup_cards or 0),
+        'current_reward': current_reward,
+        'user_active_reward': current_reward,
+    })
+    return out
+
+
+async def fetch_active_stat(tk: str, uid: str, *, proxy: str | None = None,
+                            timeout: float = C.WEB_TIMEOUT) -> dict:
+    data = await _web_call(C.ACTIVE_STAT_PATH, tk=tk, uid=uid,
+                           data={'userId': _uid_value(uid)},
+                           proxy=proxy, timeout=timeout)
+    return normalize_active_stat(data)
+
+
+async def fetch_active_rewards(tk: str, uid: str, stat_id: object, *,
+                               proxy: str | None = None,
+                               timeout: float = C.WEB_TIMEOUT) -> list[dict]:
+    rows = await _web_call(
+        C.ACTIVE_REWARD_LIST_PATH, tk=tk, uid=uid,
+        data={'userActiveStatId': stat_id},
+        proxy=proxy, timeout=timeout)
+    out: list[dict] = []
+    for index, row in enumerate(rows if isinstance(rows, list) else []):
+        reward = normalize_active_reward(row, index)
+        if reward is not None:
+            out.append(reward)
+    return out
+
+
+async def redeem_active_reward(tk: str, uid: str, stat_id: object,
+                               reward_id: object, *,
+                               proxy: str | None = None,
+                               timeout: float = C.WEB_TIMEOUT) -> dict | None:
+    data = await _web_call(
+        C.REDEEM_ACTIVE_REWARD_PATH, tk=tk, uid=uid,
+        data={'userActiveStatId': stat_id,
+              'userActiveRewardId': reward_id},
+        proxy=proxy, timeout=timeout)
+    return normalize_active_reward(data, 0) if isinstance(data, dict) else None
+
+
+async def makeup_active_record(tk: str, uid: str, makeup_time: str, *,
+                               proxy: str | None = None,
+                               timeout: float = C.WEB_TIMEOUT) -> dict:
+    data = await _web_call(
+        C.MAKEUP_ACTIVE_RECORD_PATH, tk=tk, uid=uid,
+        data={'userId': _uid_value(uid), 'makeupTime': str(makeup_time)},
+        proxy=proxy, timeout=timeout)
+    return data if isinstance(data, dict) and data else {'makeup': True}
+
+
+async def fetch_active_records(tk: str, uid: str, *,
+                               current_month: object = None,
+                               proxy: str | None = None,
+                               timeout: float = C.WEB_TIMEOUT) -> list[dict]:
+    data: dict[str, object] = {'userId': _uid_value(uid)}
+    if current_month is not None:
+        data['currentMonth'] = current_month
+    rows = await _web_call(C.ACTIVE_LIST_PATH, tk=tk, uid=uid, data=data,
+                           proxy=proxy, timeout=timeout)
+    out: list[dict] = []
+    for index, row in enumerate(rows if isinstance(rows, list) else []):
+        if not isinstance(row, dict):
+            continue
+        item = dict(row)
+        active_time = str(row.get('activeTime')
+                          or row.get('active_time') or '').strip()
+        record_id = row.get('userActiveRecordId')
+        if record_id is None:
+            record_id = row.get('id', index)
+        item.update({
+            'id': record_id,
+            'active_time': active_time,
+            'makeup': row.get('makeup') is True,
+        })
+        out.append(item)
+    return out
+
+
+# 兼容前端 / 参考实现里按端点命名的别名。
+query_user_tasks = fetch_tasks
+fetch_user_tasks = fetch_tasks
+list_tasks = fetch_tasks
+query_task_list = fetch_tasks
+add_user_task = accept_task
+earn_user_task_point = claim_task_points
+query_user_active_stat = fetch_active_stat
+fetch_user_active_stat = fetch_active_stat
+query_user_active_rewards = fetch_active_rewards
+query_user_active_reward_list = fetch_active_rewards
+fetch_active_reward_list = fetch_active_rewards
+redeem_user_active_reward = redeem_active_reward
+makeup_user_active_record = makeup_active_record
+query_user_active_records = fetch_active_records
+fetch_user_active_records = fetch_active_records
+query_user_active_list = fetch_active_records
 
 
 # ── 在售模型与倍率 ─────────────────────────────────────────
@@ -674,6 +1268,9 @@ async def _poll_deltas(ctx: dict, *, proxy: str | None,
                       **({'bot_id': bot['id']} if bot.get('id') else {})},
                 proxy=proxy, timeout=C.WEB_TIMEOUT)
             text, final = assistant_text(rows)
+            if _quota_reply(text):
+                raise PlatformError(text, status=402,
+                                    code='credits_exhausted')
             if _unavailable(text):
                 raise PlatformError(text, status=502,
                                     code='model_unavailable')

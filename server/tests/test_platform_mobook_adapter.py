@@ -16,9 +16,12 @@ from __future__ import annotations
 import asyncio
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
+
+import httpx
 
 from server import config, db
 from server.platforms import registry
@@ -152,6 +155,205 @@ class MoBookClientTest(unittest.TestCase):
         text, final = client.assistant_text(rows)
         self.assertTrue(final)
         self.assertTrue(client._unavailable(text))
+
+    def test_quota_1003_in_http_200_web_envelope_is_402(self) -> None:
+        """网页接口 HTTP 200 + code=1003 必须判成额度耗尽，而不是 400/成功。"""
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={
+                'code': 1003, 'message': '1003-额度不足请充值',
+                'success': False})
+
+        def fake_http(*args, **kwargs):
+            return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+        with mock.patch.object(config, 'http_client', fake_http):
+            with self.assertRaises(PlatformError) as ctx:
+                asyncio.run(client._web_call('/x', tk='tk-1', uid='1'))
+        self.assertEqual(ctx.exception.status, 402)
+        self.assertEqual(ctx.exception.code, 'credits_exhausted')
+        self.assertIn('1003', ctx.exception.message)
+
+    def test_quota_1003_in_http_200_chat_json_is_402(self) -> None:
+        """模型网关非流式 HTTP 200 + 业务错误信封不能被当成 200 成功返回。"""
+        async def fake_chat_json(*args, **kwargs):
+            return {'code': 1003, 'message': '1003-额度不足请充值'}
+
+        with mock.patch.object(client.gw, 'chat_json', new=fake_chat_json):
+            with self.assertRaises(PlatformError) as ctx:
+                asyncio.run(client.chat(
+                    {'key': _KEY, 'tk': '', 'uid': ''},
+                    {'model': 'booksgpt',
+                     'messages': [{'role': 'user', 'content': 'hi'}]}))
+        self.assertEqual(ctx.exception.status, 402)
+        self.assertEqual(ctx.exception.code, 'credits_exhausted')
+        self.assertIn('1003', ctx.exception.message)
+
+    def test_quota_1003_in_http_200_stream_head_is_402(self) -> None:
+        """模型网关流式 HTTP 200 的 error / 1003 首帧要在返回流前判成 402。"""
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                content='data: {"code":1003,"message":"1003-额度不足请充值"}\n\n',
+                headers={'content-type': 'text/event-stream'})
+
+        def fake_http(*args, **kwargs):
+            return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+        with mock.patch.object(config, 'http_client', fake_http):
+            with self.assertRaises(PlatformError) as ctx:
+                asyncio.run(client.open_chat(
+                    {'key': _KEY, 'tk': '', 'uid': ''},
+                    {'model': 'booksgpt', 'stream': True,
+                     'messages': [{'role': 'user', 'content': 'hi'}]}))
+        self.assertEqual(ctx.exception.status, 402)
+        self.assertEqual(ctx.exception.code, 'credits_exhausted')
+
+    def test_normal_stream_head_is_replayed_intact(self) -> None:
+        body = ('data: {"id":"c1","choices":[{"delta":{"content":"hi"}}]}\n\n'
+                'data: [DONE]\n\n')
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=body,
+                                  headers={'content-type': 'text/event-stream'})
+
+        def fake_http(*args, **kwargs):
+            return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+        async def collect() -> bytes:
+            stream = await client.open_chat(
+                {'key': _KEY, 'tk': '', 'uid': ''},
+                {'model': 'booksgpt', 'stream': True,
+                 'messages': [{'role': 'user', 'content': 'hi'}]})
+            try:
+                return b''.join([chunk async for chunk in stream.aiter_bytes()])
+            finally:
+                await stream.aclose()
+
+        with mock.patch.object(config, 'http_client', fake_http):
+            self.assertEqual(asyncio.run(collect()), body.encode('utf-8'))
+
+    def test_quota_reply_in_agent_session_is_402(self) -> None:
+        """网页智能体把 1003 文案当正文返回时同样按额度耗尽处理。"""
+        rows = [{'message_id': 1, 'message_type': 2, 'state': 'final',
+                 'message_content': json.dumps(
+                     {'text': '1003-额度不足请充值'}, ensure_ascii=False)}]
+        self.assertTrue(client._quota_reply('1003-额度不足请充值'))
+        self.assertFalse(client._quota_reply('普通回答'))
+        ctx = {'tk': 'tk', 'uid': '1', 'model': 'booksgpt', 'agent_id': 13,
+               'session_id': 9, 'bot': None}
+
+        async def fake_call(*args, **kwargs):
+            return rows
+
+        async def run():
+            gen = client._poll_deltas(ctx, proxy=None, timeout=5)
+            await gen.__anext__()
+
+        with mock.patch.object(client, '_web_call', new=fake_call), \
+                mock.patch.object(client, '_delete_session', new=mock.AsyncMock()), \
+                mock.patch.object(client.C, 'AGENT_POLL_INTERVAL', 0):
+            with self.assertRaises(PlatformError) as caught:
+                asyncio.run(run())
+        self.assertEqual(caught.exception.status, 402)
+        self.assertEqual(caught.exception.code, 'credits_exhausted')
+
+    def test_growth_tasks_and_active_rewards_endpoints(self) -> None:
+        """成长任务 / 活跃奖励 / 补签：路径、请求体与归一化字段。"""
+        calls: list[tuple[str, dict]] = []
+
+        async def fake_call(path, *, tk, uid, data=None, method='POST',
+                            proxy=None, timeout=0, **kwargs):
+            calls.append((path, dict(data or {})))
+            if path == C.QUERY_TASK_LIST_PATH:
+                return [{
+                    'activity': {'activityId': 11,
+                                 'activityName': '每日对话',
+                                 'description': '发送一条消息',
+                                 'activityType': 2},
+                    'activityRule': {'ruleType': 12,
+                                     'benefit': {'point': 30},
+                                     'condition': {'totalCounts': 1,
+                                                   'currentCounts': 0}},
+                    'userTaskRecord': {'id': 99, 'status': 2,
+                                       'ext': '{"point":30}'},
+                }]
+            if path == C.ADD_USER_TASK_PATH:
+                return {'activity': {'activityId': 11,
+                                     'activityName': '每日对话'},
+                        'activityRule': {'ruleType': 12,
+                                         'benefit': {'point': 30}},
+                        'userTaskRecord': {'id': 99, 'status': 1}}
+            if path == C.EARN_USER_TASK_POINT_PATH:
+                return {'activity': {'activityId': 11,
+                                     'activityName': '每日对话'},
+                        'activityRule': {'benefit': {'point': 30}},
+                        'userTaskRecord': {
+                            'id': 99, 'status': 3,
+                            'ext': {'point': 30, 'totalCounts': 1}}}
+            if path == C.ACTIVE_STAT_PATH:
+                return {'userActiveStat': {
+                            'id': 7, 'activeDays': 5, 'makeupCardCounts': 2,
+                            'redeemCounts': 0},
+                        'userActiveReward': None}
+            if path == C.ACTIVE_REWARD_LIST_PATH:
+                return [{'id': 21, 'type': 1, 'status': 1,
+                         'ext': '{"point":50,"makeupCardCounts":1}'}]
+            if path == C.REDEEM_ACTIVE_REWARD_PATH:
+                return {'id': 21, 'type': 1, 'status': 2,
+                        'ext': {'point': 50, 'makeupCardCounts': 1}}
+            if path == C.MAKEUP_ACTIVE_RECORD_PATH:
+                return {'makeup': True}
+            return None
+
+        with mock.patch.object(client, '_web_call', new=fake_call):
+            tasks = asyncio.run(client.fetch_tasks('tk', '12345'))
+            added = asyncio.run(client.accept_task('tk', '12345', 11))
+            earned = asyncio.run(
+                client.claim_task_points('tk', '12345', 99, 11))
+            stat = asyncio.run(client.fetch_active_stat('tk', '12345'))
+            rewards = asyncio.run(
+                client.fetch_active_rewards('tk', '12345', 7))
+            redeemed = asyncio.run(
+                client.redeem_active_reward('tk', '12345', 7, 21))
+            makeup = asyncio.run(
+                client.makeup_active_record('tk', '12345',
+                                            '2026-12-23T00:00:00'))
+
+        self.assertEqual(tasks[0]['status'], 'claimable')
+        self.assertEqual(tasks[0]['reward_points'], 30)
+        self.assertEqual(tasks[0]['activity_id'], 11)
+        self.assertEqual(tasks[0]['user_task_id'], 99)
+        self.assertEqual(added['status'], 'doing')
+        self.assertEqual(earned['status'], 'claimed')
+        self.assertEqual(earned['claimed_points'], 30)
+        self.assertEqual(stat['stat_id'], 7)
+        self.assertEqual(stat['active_days'], 5)
+        self.assertEqual(stat['makeup_cards'], 2)
+        self.assertEqual(rewards[0]['status'], 'available')
+        self.assertEqual(rewards[0]['ink_drops'], 50)
+        self.assertEqual(rewards[0]['makeup_cards'], 1)
+        self.assertEqual(redeemed['status'], 'redeemed')
+        self.assertEqual(makeup, {'makeup': True})
+        paths = [path for path, _ in calls]
+        self.assertEqual(paths, [
+            C.QUERY_TASK_LIST_PATH, C.ADD_USER_TASK_PATH,
+            C.EARN_USER_TASK_POINT_PATH, C.ACTIVE_STAT_PATH,
+            C.ACTIVE_REWARD_LIST_PATH, C.REDEEM_ACTIVE_REWARD_PATH,
+            C.MAKEUP_ACTIVE_RECORD_PATH])
+        bodies = {path: data for path, data in calls}
+        self.assertEqual(bodies[C.ADD_USER_TASK_PATH],
+                         {'userId': 12345, 'activityId': 11})
+        self.assertEqual(bodies[C.EARN_USER_TASK_POINT_PATH],
+                         {'userId': 12345, 'userTaskId': 99,
+                          'activityId': 11})
+        self.assertEqual(bodies[C.ACTIVE_REWARD_LIST_PATH],
+                         {'userActiveStatId': 7})
+        self.assertEqual(bodies[C.REDEEM_ACTIVE_REWARD_PATH],
+                         {'userActiveStatId': 7,
+                          'userActiveRewardId': 21})
+        self.assertEqual(bodies[C.MAKEUP_ACTIVE_RECORD_PATH],
+                         {'userId': 12345,
+                          'makeupTime': '2026-12-23T00:00:00'})
 
     def test_harness_question_reads_ask_user_chain(self) -> None:
         """智能体反问用户时正文为空、没有 final：问题只在 thought_chain 里。"""
@@ -546,6 +748,201 @@ class MoBookAdapterTest(unittest.TestCase):
         by_id = {m['model_name']: m for m in models}
         self.assertEqual(by_id['booksgpt']['credit_ratio'], 0.32)
         self.assertFalse(by_id['booksgpt']['tool_call'])
+
+    def test_quota_1003_cools_account_and_stops_repeat_requests(self) -> None:
+        """额度耗尽（402）写冷却标记；下一单不再选中该号，避免持续打上游。"""
+        self._seed(uid='mb_q', apiKey=_KEY)
+        calls: list[dict] = []
+
+        async def fake_chat(auth, payload, **kwargs):
+            calls.append(payload)
+            raise PlatformError('1003-额度不足请充值', status=402,
+                                code='credits_exhausted')
+
+        with mock.patch.object(client, 'chat', new=fake_chat):
+            with self.assertRaises(PlatformError) as ctx:
+                asyncio.run(self.adapter.chat(
+                    'booksgpt',
+                    {'messages': [{'role': 'user', 'content': 'hi'}]}))
+            self.assertEqual(ctx.exception.status, 402)
+            raw = store.read_account('mb_q')
+            self.assertGreater(float(raw.get('coolingUntil') or 0), time.time())
+            self.assertIn('[credit_exhausted]', str(raw.get('coolingReason')))
+            # 账号已冷却：第二次调用在本地就报没有可用账号，不再出网。
+            with self.assertRaises(PlatformError) as again:
+                asyncio.run(self.adapter.chat(
+                    'booksgpt',
+                    {'messages': [{'role': 'user', 'content': 'hi'}]}))
+            self.assertEqual(again.exception.code, 'no_account')
+        self.assertEqual(len(calls), 1)
+
+    def test_task_status_reads_growth_tasks_rewards_and_makeup_cards(self) -> None:
+        self._seed()
+        raw_task = {
+            'activity': {'activityId': 11, 'activityName': '每日对话',
+                         'description': '发送一条消息'},
+            'activityRule': {'ruleType': 12, 'benefit': {'point': 30},
+                             'condition': {'totalCounts': 1,
+                                           'currentCounts': 1}},
+            'userTaskRecord': {'id': 99, 'status': 2,
+                               'ext': {'point': 30}},
+        }
+        raw_reward = {'id': 21, 'type': 1, 'status': 1,
+                      'ext': '{"point":50,"makeupCardCounts":1}'}
+
+        async def fake_activity(tk, uid, **kwargs):
+            return {'activityId': 7, 'name': '签到', 'claimedToday': False,
+                    'claimedDays': 3, 'totalClaimed': 15,
+                    'dailyAmount': 5}
+
+        async def fake_tasks(tk, uid, **kwargs):
+            return [raw_task]
+
+        async def fake_stat(tk, uid, **kwargs):
+            return {'userActiveStat': {
+                'id': 88, 'activeDays': 6, 'makeupCardCounts': 2,
+                'redeemCounts': 1}}
+
+        async def fake_rewards(tk, uid, stat_id, **kwargs):
+            self.assertEqual(stat_id, 88)
+            return [raw_reward]
+
+        with mock.patch.object(client, 'checkin_activity', new=fake_activity), \
+                mock.patch.object(client, 'fetch_tasks', new=fake_tasks), \
+                mock.patch.object(client, 'fetch_active_stat', new=fake_stat), \
+                mock.patch.object(client, 'fetch_active_rewards',
+                                  new=fake_rewards):
+            out = asyncio.run(self.adapter.task_status('mb_1'))
+
+        self.assertTrue(self.adapter.supports_tasks())
+        self.assertEqual(out['checkin']['already'], False)
+        self.assertEqual(out['checkin']['continuous_days'], 3)
+        task = out['tasks'][0]
+        self.assertEqual(task['task_id'], '11')
+        self.assertEqual(task['title'], '每日对话')
+        self.assertEqual(task['status'], 'claimable')
+        self.assertTrue(task['auto'])
+        self.assertEqual(task['reward_points'], 30)
+        self.assertEqual(task['activity_id'], 11)
+        self.assertEqual(task['user_task_id'], 99)
+        self.assertEqual(out['task_groups'][0]['tasks'][0]['task_id'], '11')
+        self.assertEqual(out['makeup_cards'], 2)
+        self.assertEqual(out['active']['stat']['id'], 88)
+        reward = out['active_rewards'][0]
+        self.assertEqual(reward['reward_id'], 21)
+        self.assertEqual(reward['status'], 'available')
+        self.assertEqual(reward['ink_drops'], 50)
+        self.assertEqual(reward['makeup_cards'], 1)
+        self.assertEqual(out['errors'], [])
+        cached = store.read_account('mb_1')['taskCache']
+        self.assertEqual(cached['tasks'][0]['task_id'], '11')
+        self.assertEqual(cached['activeRewards'][0]['reward_id'], 21)
+
+    def test_run_task_complete_task_claims_reward_and_accepts_todo(self) -> None:
+        self._seed()
+        tasks = [
+            {'activity': {'activityId': 11, 'activityName': '领任务'},
+             'activityRule': {'benefit': {'point': 20}},
+             'userTaskRecord': {'id': 91, 'status': 0}},
+            {'activity': {'activityId': 12, 'activityName': '领墨滴'},
+             'activityRule': {'benefit': {'point': 30}},
+             'userTaskRecord': {'id': 92, 'status': 2}},
+            {'activity': {'activityId': 13, 'activityName': '去客户端'},
+             'activityRule': {'benefit': {'point': 40}},
+             'userTaskRecord': {'id': 93, 'status': 1}},
+        ]
+        added: list[tuple] = []
+        claimed: list[tuple] = []
+
+        async def fake_tasks(tk, uid, **kwargs):
+            return tasks
+
+        async def fake_accept(tk, uid, activity_id, **kwargs):
+            added.append(activity_id)
+            return {'activity': {'activityId': activity_id,
+                                 'activityName': '领任务'},
+                    'userTaskRecord': {'id': 91, 'status': 1}}
+
+        async def fake_claim(tk, uid, user_task_id, activity_id, **kwargs):
+            claimed.append((user_task_id, activity_id))
+            return {'activity': {'activityId': activity_id,
+                                 'activityName': '领墨滴'},
+                    'activityRule': {'benefit': {'point': 30}},
+                    'userTaskRecord': {'id': user_task_id, 'status': 3,
+                                       'ext': {'point': 30}}}
+
+        async def fake_snapshot(account_id):
+            return {'uid': account_id, 'tasks': [], 'task_groups': [],
+                    'errors': []}
+
+        with mock.patch.object(client, 'fetch_tasks', new=fake_tasks), \
+                mock.patch.object(client, 'accept_task', new=fake_accept), \
+                mock.patch.object(client, 'claim_task_points',
+                                  new=fake_claim), \
+                mock.patch.object(self.adapter, 'task_status',
+                                  new=fake_snapshot):
+            out = asyncio.run(
+                self.adapter.run_task('mb_1', 'complete_task'))
+
+        self.assertEqual(added, [11])
+        self.assertEqual(claimed, [(92, 12)])
+        self.assertEqual(out['action'], 'complete_task')
+        self.assertEqual(out['new_count'], 2)
+        self.assertEqual(out['fail_count'], 0)
+        by_id = {item['task_id']: item for item in out['results']}
+        self.assertTrue(by_id['12']['ok'])
+        self.assertEqual(by_id['12']['reward_points'], 30)
+        self.assertTrue(by_id['11']['ok'])
+        self.assertEqual(by_id['11']['status'], 'doing')
+
+    def test_run_task_redeems_active_reward_and_makes_up(self) -> None:
+        self._seed()
+        redeemed: list[tuple] = []
+        made_up: list[str] = []
+
+        async def fake_redeem(tk, uid, stat_id, reward_id, **kwargs):
+            redeemed.append((stat_id, reward_id))
+            return {'id': reward_id, 'type': 1, 'status': 2,
+                    'ext': {'point': 50, 'makeupCardCounts': 1}}
+
+        async def fake_makeup(tk, uid, makeup_time, **kwargs):
+            made_up.append(makeup_time)
+            return {'makeup': True}
+
+        async def fake_snapshot(account_id):
+            return {'uid': account_id, 'tasks': [], 'task_groups': [],
+                    'errors': []}
+
+        with mock.patch.object(client, 'redeem_active_reward',
+                               new=fake_redeem), \
+                mock.patch.object(client, 'makeup_active_record',
+                                  new=fake_makeup), \
+                mock.patch.object(self.adapter, 'task_status',
+                                  new=fake_snapshot):
+            out = asyncio.run(self.adapter.run_task(
+                'mb_1', 'redeem_reward', reward_id=21,
+                stat_id=88))
+            made = asyncio.run(self.adapter.run_task(
+                'mb_1', 'makeup', date='2026-12-23'))
+
+        self.assertEqual(redeemed, [(88, 21)])
+        self.assertEqual(out['action'], 'redeem_reward')
+        self.assertEqual(out['reward_id'], 21)
+        self.assertIn('50', out['desc'])
+        self.assertIn('补登卡', out['desc'])
+        self.assertEqual(made_up, ['2026-12-23T00:00:00'])
+        self.assertEqual(made['action'], 'makeup')
+        self.assertEqual(made['makeup_time'], '2026-12-23T00:00:00')
+        self.assertTrue(made['ok'])
+
+    def test_run_task_makeup_requires_date_and_rejects_unknown_action(self) -> None:
+        self._seed()
+        with self.assertRaises(PlatformError) as caught:
+            asyncio.run(self.adapter.run_task('mb_1', 'makeup'))
+        self.assertEqual(caught.exception.code, 'missing_makeup_date')
+        with self.assertRaises(PlatformError) as caught:
+            asyncio.run(self.adapter.run_task('mb_1', 'nope'))
+        self.assertEqual(caught.exception.code, 'task_unsupported')
 
     def test_capabilities_and_registry(self) -> None:
         self.assertTrue(self.adapter.supports_checkin)

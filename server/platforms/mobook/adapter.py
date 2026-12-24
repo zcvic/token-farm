@@ -12,6 +12,8 @@ MoBook 单区域平台（`realm_aware=False`）。
 """
 from __future__ import annotations
 
+import asyncio
+import re
 import time
 from typing import Any
 
@@ -43,6 +45,216 @@ def _rate(value: object) -> float | None:
     return number if number >= 0 else None
 
 
+def _int(value: object) -> int:
+    if isinstance(value, bool) or value in (None, ''):
+        return 0
+    try:
+        return int(float(value))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0
+
+
+def _int_or_none(value: object) -> int | None:
+    if isinstance(value, bool) or value in (None, ''):
+        return None
+    try:
+        return int(float(value))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+
+
+_TASK_STATUS_FROM_CODE = {0: 'todo', 1: 'doing', 2: 'claimable', 3: 'claimed'}
+_TASK_STATUSES = frozenset(_TASK_STATUS_FROM_CODE.values())
+_REWARD_STATUSES = frozenset({'available', 'redeemed', 'used'})
+_REWARD_STATUS_FROM_CODE = {1: 'available', 2: 'redeemed', 3: 'used'}
+_REWARD_TIERS = {1: '入门档', 2: '进阶档', 3: '巅峰档'}
+
+
+def _makeup_time(value: object) -> str:
+    """把 `2026-12-23` / 时间戳前缀统一成上游要的 `YYYY-MM-DDT00:00:00`。"""
+    text = str(value or '').strip()
+    if not text:
+        raise PlatformError('请提供要补签的日期（YYYY-MM-DD）', status=400,
+                            code='missing_makeup_date')
+    match = re.match(r'^(\d{4})[-/](\d{1,2})[-/](\d{1,2})'
+                     r'(?:[T\s](\d{1,2}):(\d{1,2}):(\d{1,2}))?', text)
+    if not match:
+        raise PlatformError(f'补签日期格式不正确：{text}', status=400,
+                            code='invalid_makeup_date')
+    year, month, day = (int(match.group(i)) for i in (1, 2, 3))
+    hour, minute, second = (int(match.group(i) or 0) for i in (4, 5, 6))
+    if not (1 <= month <= 12 and 1 <= day <= 31):
+        raise PlatformError(f'补签日期格式不正确：{text}', status=400,
+                            code='invalid_makeup_date')
+    return f'{year:04d}-{month:02d}-{day:02d}T{hour:02d}:{minute:02d}:{second:02d}'
+
+
+def _maybe_normalize_task(task: object, index: int = 0) -> dict:
+    if not isinstance(task, dict):
+        return {}
+    status = task.get('status')
+    looks_raw = any(k in task for k in ('activity', 'activityRule',
+                                        'userTaskRecord'))
+    if looks_raw or not isinstance(status, str) \
+            or status not in _TASK_STATUSES:
+        normalized = client.normalize_task(task, index)
+        if normalized is not None:
+            return normalized
+    return dict(task)
+
+
+def _task_view(task: object, index: int = 0) -> dict:
+    """成长任务 → 任务面板条目（同时保留上游定位字段供动作回传）。"""
+    data = _maybe_normalize_task(task, index)
+    status = str(data.get('status') or '').strip().lower()
+    if status not in _TASK_STATUSES:
+        status = _TASK_STATUS_FROM_CODE.get(
+            _int_or_none(data.get('status_code')), 'todo')
+    title = str(data.get('title') or data.get('name') or '').strip()
+    description = str(data.get('description')
+                      or data.get('sub_title') or '').strip()
+    reward = _int(data.get('reward_points'))
+    if not reward:
+        reward = _int(data.get('reward_ink_drops'))
+    target = _int_or_none(data.get('progress_target'))
+    if target is None:
+        target = _int_or_none(data.get('repeat_count'))
+    current = _int_or_none(data.get('progress_current'))
+    if current is None:
+        current = _int_or_none(data.get('completed_count')) or 0
+    if target and current is not None:
+        current = min(current, target)
+    activity_id = data.get('activity_id')
+    user_task_id = data.get('user_task_id')
+    task_id = str(data.get('task_id') or data.get('id')
+                  or (activity_id if activity_id is not None else index))
+    done = status == 'claimed'
+    auto = status in ('todo', 'claimable')
+    manual = 'client' if status == 'doing' else ''
+    item: dict[str, Any] = {
+        'task_id': task_id,
+        'task_type': str(data.get('task_type') or ''),
+        'title': title or task_id,
+        'sub_title': description if description and description != title else '',
+        'description': description or title,
+        'status': status,
+        'done': done,
+        'reward_points': reward,
+        'reward_count': 0,
+        'repeat_count': max(1, target or 1),
+        'completed_count': max(0, current or 0),
+        'auto': auto,
+        'manual_reason': manual,
+        'activity_id': activity_id,
+        'user_task_id': user_task_id,
+        'rule_type': _int_or_none(data.get('rule_type')),
+        'activity_type': _int_or_none(data.get('activity_type')),
+        'progress_current': current,
+        'progress_target': target,
+    }
+    if data.get('error'):
+        item['error'] = str(data.get('error'))
+    return item
+
+
+def _reward_view(reward: object, index: int = 0) -> dict:
+    data = reward if isinstance(reward, dict) else {}
+    if not isinstance(data.get('status'), str) \
+            or data.get('status') not in _REWARD_STATUSES:
+        normalized = client.normalize_active_reward(data, index)
+        if normalized is not None:
+            data = normalized
+    status = str(data.get('status') or '').strip().lower()
+    if status not in _REWARD_STATUSES:
+        status = _REWARD_STATUS_FROM_CODE.get(
+            _int_or_none(data.get('status_code')), 'unknown')
+    ext = data.get('ext') if isinstance(data.get('ext'), dict) \
+        else client._json_dict(data.get('ext'))
+    reward_id = _int(data.get('reward_id'))
+    if not reward_id:
+        reward_id = _int(data.get('user_active_reward_id'))
+    if not reward_id:
+        reward_id = _int(data.get('userActiveRewardId'))
+    if not reward_id:
+        reward_id = _int(data.get('id'))
+    type_num = _int_or_none(data.get('type'))
+    name = str(data.get('name') or data.get('reward_name') or '').strip() \
+        or _REWARD_TIERS.get(type_num, '') or '活跃奖励'
+    ink = data.get('ink_drops')
+    if ink is None:
+        ink = ext.get('point')
+    cards = data.get('makeup_cards')
+    if cards is None:
+        cards = ext.get('makeupCardCounts')
+    return {
+        'id': str(data.get('id') if data.get('id') is not None
+                  else (reward_id or index)),
+        'reward_id': reward_id,
+        'user_active_reward_id': reward_id,
+        'type': type_num,
+        'name': name,
+        'reward_name': name,
+        'status': status,
+        'status_code': _int_or_none(data.get('status_code')),
+        'available': status == 'available',
+        'ink_drops': _int(ink),
+        'makeup_cards': _int(cards),
+        'ext': ext,
+    }
+
+
+def _stat_view(stat: object) -> dict:
+    raw = stat if isinstance(stat, dict) else {}
+    if 'userActiveStat' in raw:
+        data = client.normalize_active_stat(raw)
+    else:
+        data = dict(raw)
+    inner = data.get('user_active_stat')
+    if not isinstance(inner, dict):
+        inner = data.get('userActiveStat')
+    if not isinstance(inner, dict):
+        inner = data.get('stat') if isinstance(data.get('stat'), dict) else {}
+    stat_id = data.get('stat_id')
+    if stat_id is None:
+        stat_id = data.get('active_stat_id')
+    if stat_id is None:
+        stat_id = data.get('id')
+    if stat_id is None:
+        stat_id = inner.get('id')
+    active_days = data.get('active_days')
+    if active_days is None:
+        active_days = inner.get('activeDays')
+    makeup_cards = data.get('makeup_card_counts')
+    if makeup_cards is None:
+        makeup_cards = data.get('makeup_cards')
+    if makeup_cards is None:
+        makeup_cards = inner.get('makeupCardCounts')
+    if makeup_cards is None:
+        makeup_cards = inner.get('makeupCards')
+    redeem_counts = data.get('redeem_counts')
+    if redeem_counts is None:
+        redeem_counts = inner.get('redeemCounts')
+    current_reward = data.get('current_reward')
+    if not isinstance(current_reward, dict):
+        current_reward = data.get('user_active_reward') \
+            if isinstance(data.get('user_active_reward'), dict) else None
+    if not isinstance(current_reward, dict):
+        raw_reward = data.get('userActiveReward') \
+            if isinstance(data.get('userActiveReward'), dict) else None
+        current_reward = _reward_view(raw_reward) if raw_reward else None
+    elif current_reward:
+        current_reward = _reward_view(current_reward)
+    return {
+        'stat_id': stat_id,
+        'id': stat_id,
+        'active_days': _int(active_days),
+        'makeup_cards': _int(makeup_cards),
+        'makeup_card_counts': _int(makeup_cards),
+        'redeem_counts': _int(redeem_counts),
+        'current_reward': current_reward,
+    }
+
+
 class MoBookAdapter(GatewayAdapter):
     name = 'mobook'
     label = 'MoBook（墨宝）'
@@ -63,6 +275,17 @@ class MoBookAdapter(GatewayAdapter):
     def __init__(self) -> None:
         super().__init__()
         self._credits: dict[str, tuple[float, dict]] = {}
+        self._task_locks: dict[str, asyncio.Lock] = {}
+
+    def _task_lock(self, account_id: str) -> asyncio.Lock:
+        lock = self._task_locks.get(account_id)
+        if lock is None:
+            lock = self._task_locks[account_id] = asyncio.Lock()
+        return lock
+
+    def supports_tasks(self) -> bool:
+        """墨宝有成长计划任务、活跃奖励兑换与补签，任务页可操作。"""
+        return True
 
     # ── 凭据 ──────────────────────────────────────────────
     def _auth(self, account: dict) -> dict:
@@ -417,6 +640,542 @@ class MoBookAdapter(GatewayAdapter):
             })
         except (FileNotFoundError, ValueError, OSError):
             pass
+
+    # ── 任务面板（成长任务 / 活跃奖励兑换 / 补签）──────────────
+    @staticmethod
+    def _task_cache(account: dict) -> dict:
+        cached = account.get('taskCache')
+        return dict(cached) if isinstance(cached, dict) else {}
+
+    def _write_task_cache(self, account_id: str, **fields: Any) -> None:
+        try:
+            account = self._require(account_id)
+            cache = self._task_cache(account)
+            cache.update(fields)
+            cache['syncedAt'] = int(time.time())
+            store.patch_account(account_id, {'taskCache': cache})
+        except (PlatformError, OSError, ValueError):
+            pass
+
+    @staticmethod
+    async def _safe_read(coro) -> tuple[Any, PlatformError | None]:
+        try:
+            return await coro, None
+        except PlatformError as exc:
+            return None, exc
+        except Exception as exc:  # noqa: BLE001
+            return None, PlatformError(str(exc) or '墨宝任务接口读取失败',
+                                        status=502, code='upstream_error')
+
+    @staticmethod
+    def _checkin_view(account: dict, activity: object) -> dict | None:
+        stored = account.get('checkin') \
+            if isinstance(account.get('checkin'), dict) else {}
+        if isinstance(activity, dict):
+            claimed = bool(activity.get('claimedToday'))
+            checked_day = str(stored.get('checked_day') or '')
+            earned = _int(stored.get('reward')) \
+                if checked_day == _today() else 0
+            daily = _int(activity.get('dailyAmount'))
+            return {
+                'ok': True,
+                'already': claimed,
+                'checked_in': claimed,
+                'message': '今日已签到' if claimed else (
+                    f'今日未签到（每日 +{daily} 墨滴）' if daily else '今日未签到'),
+                'earned_credit': earned,
+                'earned_this_run': 0,
+                'earned_at': stored.get('last_at'),
+                'continuous_days': _int(activity.get('claimedDays')),
+                'checked_days': _int(activity.get('claimedDays')),
+                'total_claimed': _int(activity.get('totalClaimed')),
+                'daily_amount': daily,
+                'activity_id': activity.get('activityId'),
+                'activity_name': str(activity.get('name') or ''),
+            }
+        if stored:
+            result = str(stored.get('last_result') or '')
+            already = result == 'already'
+            return {
+                'ok': result in ('ok', 'already'),
+                'already': already,
+                'checked_in': already,
+                'message': str(stored.get('message') or (
+                    '今日已签到' if already else '')),
+                'earned_credit': _int(stored.get('reward')),
+                'earned_this_run': 0,
+                'earned_at': stored.get('last_at'),
+                'continuous_days': _int(stored.get('continuous_days')),
+                'checked_day': str(stored.get('checked_day') or ''),
+            }
+        return None
+
+    def _task_snapshot_from_views(
+            self, account: dict, checkin: dict | None,
+            tasks: list[dict], stat: dict | None,
+            rewards: list[dict], *, synced_at: int,
+            errors: list[dict]) -> dict:
+        uid = str(account.get('uid') or '')
+        stat_view = stat or {}
+        active = {
+            'stat': stat_view,
+            'rewards': rewards,
+            'active_days': stat_view.get('active_days'),
+            'makeup_cards': stat_view.get('makeup_cards'),
+            'redeem_counts': stat_view.get('redeem_counts'),
+        }
+        task_groups = ([{
+            'group_code': 'growth',
+            'group_name': '成长计划',
+            'tasks': tasks,
+        }] if tasks else [])
+        return {
+            'uid': uid,
+            'nickname': str(account.get('nickname')
+                            or account.get('name') or ''),
+            'realm': store.STORE.realm,
+            'checkin': checkin,
+            'tasks': tasks,
+            'task_groups': task_groups,
+            'active': active,
+            'active_stat': stat_view or None,
+            'active_rewards': rewards,
+            'makeup_cards': stat_view.get('makeup_cards'),
+            'invite_codes': [],
+            'synced_at': int(synced_at),
+            'errors': errors,
+        }
+
+    async def task_status(self, account_id: str) -> dict:
+        """任务面板只读快照：签到 + 成长计划任务 + 活跃奖励 + 补签卡。
+
+        各接口独立容错；任一接口失败只记入 `errors`，不拖垮其它分段。
+        不在这里做任何写操作（签到 / 领取任务奖励 / 兑换 / 补签都由
+        `run_task` 显式触发）。
+        """
+        account = self._require(account_id)
+        uid = str(account.get('uid') or '')
+        tk, u = self._tk_uid(account)
+        if not tk:
+            raise PlatformError('该账号没有绑定网页 Cookie，无法读取任务',
+                                status=400, code='no_cookie')
+        proxy = self._proxy_for(account)
+        timeout = runtime_settings.credits_timeout(self.name)
+        cached = self._task_cache(account)
+        errors: list[dict] = []
+
+        async def read(endpoint: str, coro) -> Any:
+            value, err = await self._safe_read(coro)
+            if err is not None:
+                errors.append({'endpoint': endpoint, 'code': err.code,
+                               'message': err.message})
+            return value, err is None
+
+        (activity, activity_ok), (tasks_raw, tasks_ok), \
+            (stat_raw, stat_ok) = await asyncio.gather(
+                read('checkin/activity', client.checkin_activity(
+                    tk, u, proxy=proxy, timeout=timeout)),
+                read('activity/tasks', client.fetch_tasks(
+                    tk, u, proxy=proxy, timeout=timeout)),
+                read('activity/active-stat', client.fetch_active_stat(
+                    tk, u, proxy=proxy, timeout=timeout)),
+            )
+
+        rewards_raw: object = None
+        rewards_ok = False
+        stat_view = _stat_view(stat_raw) if stat_ok and isinstance(stat_raw, dict) \
+            else None
+        stat_id = stat_view.get('stat_id') if stat_view else None
+        if stat_id is not None:
+            rewards_raw, rewards_ok = await read(
+                'activity/active-rewards',
+                client.fetch_active_rewards(tk, u, stat_id, proxy=proxy,
+                                            timeout=timeout))
+
+        tasks_source: list = tasks_raw if tasks_ok and isinstance(
+            tasks_raw, list) else []
+        if not tasks_ok and isinstance(cached.get('tasks'), list):
+            tasks_source = cached['tasks']
+        tasks = [_task_view(item, index)
+                 for index, item in enumerate(tasks_source)
+                 if isinstance(item, dict)]
+
+        rewards: list[dict] = []
+        if rewards_ok and isinstance(rewards_raw, list):
+            rewards = [_reward_view(item, index)
+                       for index, item in enumerate(rewards_raw)
+                       if isinstance(item, dict)]
+        elif not stat_ok and isinstance(cached.get('activeRewards'), list):
+            rewards = [_reward_view(item, index)
+                       for index, item in enumerate(cached['activeRewards'])
+                       if isinstance(item, dict)]
+        if stat_view is None and not stat_ok and isinstance(
+                cached.get('activeStat'), dict):
+            stat_view = _stat_view(cached['activeStat'])
+
+        if activity_ok and isinstance(activity, dict):
+            checkin = self._checkin_view(account, activity)
+        else:
+            cached_checkin = cached.get('checkin')
+            checkin = self._checkin_view(account, None)
+            if isinstance(cached_checkin, dict):
+                checkin = cached_checkin
+
+        synced_at = int(time.time())
+        snapshot = self._task_snapshot_from_views(
+            account, checkin, tasks, stat_view, rewards,
+            synced_at=synced_at, errors=errors)
+
+        if tasks_ok or stat_ok or (activity_ok and isinstance(activity, dict)):
+            fields: dict[str, Any] = {}
+            if tasks_ok:
+                fields['tasks'] = tasks
+            if stat_ok and stat_view is not None:
+                fields['activeStat'] = stat_view
+            if rewards_ok:
+                fields['activeRewards'] = rewards
+            if activity_ok and checkin is not None:
+                fields['checkin'] = checkin
+            if fields:
+                self._write_task_cache(account_id, **fields)
+        else:
+            cached_ts = int(cached.get('syncedAt') or 0)
+            snapshot['synced_at'] = cached_ts
+        return snapshot
+
+    async def run_task(self, account_id: str, action: str, **params: Any) -> dict:
+        """任务动作：`sync` / `checkin` / `complete_task` / `redeem_reward`
+        / `makeup`。"""
+        name = str(action or '').strip().lower()
+        async with self._task_lock(str(account_id)):
+            if name == 'sync':
+                snapshot = await self.task_status(account_id)
+                snapshot.update({'ok': True, 'action': 'sync'})
+                return snapshot
+            if name == 'checkin':
+                return await self._task_checkin(account_id)
+            if name in ('complete_task', 'complete', 'claim_task',
+                        'growth_task', 'task_complete'):
+                return await self._complete_growth_tasks(
+                    account_id,
+                    task_id=str(params.get('task_id')
+                                or params.get('activity_id')
+                                or params.get('user_task_id') or ''))
+            if name in ('accept_task', 'start_task'):
+                return await self._complete_growth_tasks(
+                    account_id,
+                    task_id=str(params.get('task_id')
+                                or params.get('activity_id') or ''))
+            if name in ('redeem_reward', 'redeem_active_reward',
+                        'claim_reward', 'active_reward', 'claim_active_reward',
+                        'exchange_reward', 'exchange_active_reward',
+                        'redeem_checkin_reward', 'claim_checkin_reward',
+                        'checkin_reward', 'redeem_activity_reward',
+                        'exchange_checkin_reward'):
+                return await self._redeem_active_rewards(
+                    account_id,
+                    reward_id=(params.get('reward_id')
+                               or params.get('user_active_reward_id')
+                               or params.get('userActiveRewardId')
+                               or params.get('id')),
+                    stat_id=(params.get('stat_id')
+                             or params.get('user_active_stat_id')
+                             or params.get('active_stat_id')
+                             or params.get('userActiveStatId')))
+            if name in ('makeup', 'makeup_checkin', 'makeup_record',
+                        'makeup_active_record'):
+                return await self._task_makeup(
+                    account_id,
+                    params.get('date') or params.get('makeup_time')
+                    or params.get('makeupTime') or params.get('makeup_date')
+                    or params.get('day') or params.get('date_str'))
+            if name in ('redeem', 'redeem_code'):
+                reward_id = (params.get('reward_id')
+                             or params.get('user_active_reward_id')
+                             or params.get('userActiveRewardId'))
+                if reward_id not in (None, ''):
+                    return await self._redeem_active_rewards(
+                        account_id, reward_id=reward_id,
+                        stat_id=(params.get('stat_id')
+                                 or params.get('user_active_stat_id')
+                                 or params.get('userActiveStatId')))
+        raise PlatformError(f'不支持的任务动作 {name!r}', status=400,
+                            code='task_unsupported')
+
+    async def _task_checkin(self, account_id: str) -> dict:
+        result = await self.checkin(account_id)
+        snapshot = await self.task_status(account_id)
+        earned = int(result.get('earned_credit') or 0)
+        checkin = dict(snapshot.get('checkin') or {})
+        checkin.update({
+            'ok': bool(result.get('ok')),
+            'already': bool(result.get('already')),
+            'checked_in': bool(result.get('ok')),
+            'message': str(result.get('message') or ''),
+            'earned_credit': earned,
+            'earned_this_run': earned,
+        })
+        snapshot.update({'ok': bool(result.get('ok')), 'action': 'checkin',
+                         'checkin': checkin})
+        return snapshot
+
+    async def _complete_growth_tasks(self, account_id: str,
+                                     task_id: str = '') -> dict:
+        account = self._require(account_id)
+        tk, u = self._tk_uid(account)
+        if not tk:
+            raise PlatformError('该账号没有绑定网页 Cookie，无法处理成长任务',
+                                status=400, code='no_cookie')
+        proxy = self._proxy_for(account)
+        timeout = runtime_settings.credits_timeout(self.name)
+        raw_tasks = await client.fetch_tasks(tk, u, proxy=proxy,
+                                             timeout=timeout)
+        tasks = [_task_view(item, index)
+                 for index, item in enumerate(raw_tasks or [])
+                 if isinstance(item, dict)]
+        target_ref = str(task_id or '').strip()
+        explicit = bool(target_ref)
+        if explicit:
+            target = next((task for task in tasks if target_ref in {
+                str(task.get('task_id') or ''),
+                str(task.get('activity_id') or ''),
+                str(task.get('user_task_id') or ''),
+            }), None)
+            if target is None:
+                raise PlatformError(f'成长任务不存在：{target_ref}',
+                                    status=404, code='task_not_found')
+            targets = [target]
+        else:
+            targets = [task for task in tasks
+                       if not task.get('done') and task.get('auto')]
+
+        results: list[dict[str, Any]] = []
+        new_count = already_count = skipped_count = fail_count = 0
+        for task in targets:
+            status = str(task.get('status') or '')
+            base = {'task_id': str(task.get('task_id') or ''),
+                    'title': str(task.get('title') or ''),
+                    'status': status}
+            if status == 'claimed':
+                results.append({**base, 'ok': True, 'already': True})
+                already_count += 1
+                continue
+            if status == 'doing':
+                results.append({
+                    **base, 'ok': False, 'skipped': True,
+                    'manual_reason': 'client',
+                    'error': '需在墨宝客户端完成该任务',
+                })
+                skipped_count += 1
+                continue
+            if status == 'claimable':
+                activity_id = task.get('activity_id')
+                user_task_id = task.get('user_task_id')
+                if activity_id is None or user_task_id is None:
+                    if explicit:
+                        raise PlatformError('任务信息缺失，无法领取墨滴',
+                                            status=400, code='task_incomplete')
+                    results.append({**base, 'ok': False,
+                                    'error': '任务信息缺失'})
+                    fail_count += 1
+                    continue
+                try:
+                    updated = await client.claim_task_points(
+                        tk, u, user_task_id, activity_id, proxy=proxy,
+                        timeout=timeout)
+                except PlatformError as exc:
+                    if explicit:
+                        raise
+                    results.append({**base, 'ok': False,
+                                    'error': exc.message, 'code': exc.code})
+                    fail_count += 1
+                    continue
+                updated_view = _maybe_normalize_task(updated, 0) if updated \
+                    else {}
+                reward = (_int(updated_view.get('claimed_points'))
+                          or _int(updated_view.get('reward_points'))
+                          or _int(task.get('reward_points')))
+                results.append({
+                    **base, 'ok': True, 'already': False,
+                    'status': 'claimed', 'reward_points': reward,
+                })
+                new_count += 1
+                continue
+            if status == 'todo':
+                activity_id = task.get('activity_id')
+                if activity_id is None:
+                    if explicit:
+                        raise PlatformError('任务信息缺失，无法领取任务',
+                                            status=400, code='task_incomplete')
+                    results.append({**base, 'ok': False,
+                                    'error': '任务信息缺失'})
+                    fail_count += 1
+                    continue
+                try:
+                    await client.accept_task(tk, u, activity_id, proxy=proxy,
+                                             timeout=timeout)
+                except PlatformError as exc:
+                    if explicit:
+                        raise
+                    results.append({**base, 'ok': False,
+                                    'error': exc.message, 'code': exc.code})
+                    fail_count += 1
+                    continue
+                results.append({
+                    **base, 'ok': True, 'already': False, 'status': 'doing',
+                    'message': '已领取任务，请在墨宝客户端完成',
+                })
+                new_count += 1
+                continue
+
+        self._credits.pop(str(account.get('uid') or ''), None)
+        snapshot = await self.task_status(account_id)
+        snapshot.update({
+            'ok': fail_count == 0,
+            'action': 'complete_task',
+            'results': results,
+            'done_count': new_count + already_count,
+            'new_count': new_count,
+            'already_count': already_count,
+            'skipped_count': skipped_count,
+            'fail_count': fail_count,
+            'task_total': len(tasks),
+            'task_done': sum(1 for task in tasks if task.get('done')),
+            'auto_pending': sum(1 for task in tasks
+                                if task.get('auto') and not task.get('done')),
+        })
+        if not results:
+            snapshot['message'] = '没有可自动完成的成长任务'
+        if explicit and results:
+            first = results[0]
+            snapshot['task_id'] = str(first.get('task_id') or '')
+            snapshot['already_completed'] = bool(first.get('already'))
+            snapshot['desc'] = str(first.get('message')
+                                   or first.get('error') or '')
+        return snapshot
+
+    async def _redeem_active_rewards(self, account_id: str, *,
+                                     reward_id: object = None,
+                                     stat_id: object = None) -> dict:
+        account = self._require(account_id)
+        uid = str(account.get('uid') or '')
+        tk, u = self._tk_uid(account)
+        if not tk:
+            raise PlatformError('该账号没有绑定网页 Cookie，无法兑换奖励',
+                                status=400, code='no_cookie')
+        proxy = self._proxy_for(account)
+        timeout = runtime_settings.credits_timeout(self.name)
+        sid: object = stat_id if stat_id not in (None, '') else None
+        if sid is None:
+            stat = await client.fetch_active_stat(tk, u, proxy=proxy,
+                                                  timeout=timeout)
+            sid = _stat_view(stat).get('stat_id')
+        if sid is None:
+            raise PlatformError('墨宝没有返回活跃统计 id', status=502,
+                                code='bad_upstream')
+
+        explicit = reward_id not in (None, '')
+        results: list[dict[str, Any]] = []
+        redeemed_count = fail_count = 0
+        if explicit:
+            target_id = reward_id
+            updated = await client.redeem_active_reward(
+                tk, u, sid, target_id, proxy=proxy, timeout=timeout)
+            view = _reward_view(updated) if updated else {}
+            reward_num = _int(view.get('reward_id')) or _int(target_id)
+            results.append({
+                'ok': True,
+                'reward_id': reward_num,
+                'name': str(view.get('name') or ''),
+                'ink_drops': _int(view.get('ink_drops')),
+                'makeup_cards': _int(view.get('makeup_cards')),
+            })
+            redeemed_count = 1
+        else:
+            raw_rewards = await client.fetch_active_rewards(
+                tk, u, sid, proxy=proxy, timeout=timeout)
+            rewards = [_reward_view(item, index)
+                       for index, item in enumerate(raw_rewards or [])
+                       if isinstance(item, dict)]
+            available = [item for item in rewards
+                         if str(item.get('status') or '') == 'available'
+                         and _int(item.get('reward_id')) > 0]
+            if not available:
+                raise PlatformError('当前没有可兑换的活跃奖励', status=400,
+                                    code='no_active_reward')
+            for item in available:
+                rid = _int(item.get('reward_id'))
+                try:
+                    updated = await client.redeem_active_reward(
+                        tk, u, sid, rid, proxy=proxy, timeout=timeout)
+                except PlatformError as exc:
+                    results.append({
+                        'ok': False, 'reward_id': rid,
+                        'name': str(item.get('name') or ''),
+                        'error': exc.message, 'code': exc.code,
+                    })
+                    fail_count += 1
+                    continue
+                view = _reward_view(updated) if updated else {}
+                results.append({
+                    'ok': True,
+                    'reward_id': rid,
+                    'name': str(item.get('name')
+                                or view.get('name') or ''),
+                    'ink_drops': (_int(view.get('ink_drops'))
+                                  or _int(item.get('ink_drops'))),
+                    'makeup_cards': (_int(view.get('makeup_cards'))
+                                     or _int(item.get('makeup_cards'))),
+                })
+                redeemed_count += 1
+
+        self._credits.pop(uid, None)
+        snapshot = await self.task_status(account_id)
+        total_ink = sum(_int(item.get('ink_drops')) for item in results
+                        if item.get('ok'))
+        total_cards = sum(_int(item.get('makeup_cards')) for item in results
+                          if item.get('ok'))
+        desc = f'兑换成功 +{total_ink} 墨滴'
+        if total_cards:
+            desc += f' · +{total_cards} 张补登卡'
+        snapshot.update({
+            'ok': fail_count == 0,
+            'action': 'redeem_reward',
+            'results': results,
+            'redeemed_count': redeemed_count,
+            'fail_count': fail_count,
+            'desc': desc,
+        })
+        if explicit and results:
+            snapshot['reward_id'] = _int(results[0].get('reward_id'))
+        return snapshot
+
+    async def _task_makeup(self, account_id: str,
+                           date_value: object) -> dict:
+        account = self._require(account_id)
+        uid = str(account.get('uid') or '')
+        tk, u = self._tk_uid(account)
+        if not tk:
+            raise PlatformError('该账号没有绑定网页 Cookie，无法补签',
+                                status=400, code='no_cookie')
+        makeup_time = _makeup_time(date_value)
+        proxy = self._proxy_for(account)
+        timeout = runtime_settings.credits_timeout(self.name)
+        result = await client.makeup_active_record(
+            tk, u, makeup_time, proxy=proxy, timeout=timeout)
+        self._credits.pop(uid, None)
+        snapshot = await self.task_status(account_id)
+        ok = result.get('makeup') is not False \
+            if isinstance(result, dict) else True
+        snapshot.update({
+            'ok': ok,
+            'action': 'makeup',
+            'makeup_time': makeup_time,
+            'makeup_date': makeup_time[:10],
+            'result': result,
+            'desc': '补签成功' if ok else '补签未成功',
+        })
+        return snapshot
 
     # ── 积分 / 额度 ───────────────────────────────────────
     async def credits(self, account_id: str) -> dict:
