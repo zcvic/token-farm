@@ -661,7 +661,9 @@ class ChatRotationStopTest(_Base):
             status=503, code='endpoint_rate_limited'))
         self.assertEqual(err.status, 503)
         self.assertEqual(err.code, 'endpoint_rate_limited')
-        self.assertEqual(len(tried), 1, f'端点级限流不该换号，实际打了 {tried}')
+        self.assertEqual(set(tried), {tried[0]},
+                         f'端点级拒绝不该换号，实际打了 {tried}')
+        self.assertEqual(tried[0], 'cn-1')
         account = store.read_account(tried[0])
         self.assertFalse(store.is_cooling(account),
                          '端点级限流不是账号问题，不该冻结账号')

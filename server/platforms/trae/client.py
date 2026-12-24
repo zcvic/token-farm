@@ -224,6 +224,10 @@ def _error_fields(parsed: dict) -> tuple[str, str]:
     message = str(parsed.get('message') or parsed.get('Message')
                   or parsed.get('msg') or '')
     code = str(parsed.get('code') or parsed.get('Code') or '')
+    err_obj = parsed.get('error')
+    if isinstance(err_obj, dict):
+        message = message or str(err_obj.get('message') or err_obj.get('msg') or '')
+        code = code or str(err_obj.get('code') or '')
     meta = parsed.get('ResponseMetadata')
     error = meta.get('Error') if isinstance(meta, dict) else None
     if isinstance(error, dict):

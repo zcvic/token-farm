@@ -254,10 +254,23 @@
 #     adapter 早已有 `SessionAffinity` + `affinity_key` 内容兜底（显式键缺失时
 #     按 instructions/system + 首条 user 哈希），受 `session_affinity` 开关控制，
 #     无需改。
-#   · 未同步 `4f7e9836e1`（`deepseek-v4.1-flash-1214` 的 agent-v3
-#     `create_agent_task` 传输）：本仓没有 agent-v3 / `create_agent_task` 通道，
-#     只落地 SOLO 侧，IDE `build_chat_body` 保持原样；`8d2bb0bd09` 是测试提交，
-#     不移植；`df27aba540` 的 agent-v3 前缀稳定改动同样不适用。
+#   · 已落地 `4f7e9836e1`（agent-v3 `create_agent_task` 传输）与 magpie
+#     `packages/trae/agentv3.mjs` 的 4011 兜底：Trae CN 自 2026-12-21 起对部分
+#     账号的 `llm_utils_chat` 整条通路返回 4011（详情常见
+#     `access_rejected [U002]`），同一账号在官方客户端走 agent 任务仍可用。
+#     本地在 `server/platforms/trae/agent_v3.py` 实现协议：AES-256-GCM 密封
+#     （key 前 8 字节 XOR `X-Request-Pin` 盐、12 字节 nonce、`X-Requested-At`
+#     作 AAD、base64(nonce||ct||tag)）、同账号图片三步上传（get_resource_upload_url
+#     → PUT + CRC32 → commit）、MCP `client` 工具声明与 `run_mcp` 还原、SSE
+#     thought/output/tool_call/token_usage/turn_completion 解析；adapter 在
+#     solo 撞 4011 时同账号改试 agent-v3 一次，成功则该号一小时内优先走
+#     agent-v3（`_v3_hold`），失败仍按原 4011 上抛；agent-v3 首帧 4011 轮换
+#     `conversation_id` 重试一次（`b62a9f3e0d`）；`-max` 后缀只在不是目录
+#     独立模型时剥掉（0.2.84）；主要落点 agent_v3.py / adapter.py
+#     `_chat_accounts` / `_chat_once`，回归 test_platform_trae_agent_v3.py。
+#   · `8d2bb0bd09` 是测试提交，不移植；`df27aba540` 的 agent-v3 前缀稳定与
+#     自带 session_id 已按同口径落地（`conversation_id` 稳定派生、同日
+#     `current_time` 固定零点、`session_id` 复用明细计量键）。
 
 # 已落地（trae，checked b62a9f3e0d）
 #   · `publicKeyPEM` 缺失时由 EC P-256 私钥推导 SPKI 公钥 PEM 并保留，不因协议
@@ -269,8 +282,6 @@
 #     回归 test_platform_trae_deviceproof.py、test_platform_trae_adapter.py。
 
 # 未同步评估（trae，2026-12-23，checked b62a9f3e0d）
-#   · `b62a9f3e0d` 的 agent-v3 卡死时 4011 轮换 conversation_id：本仓没有
-#     agent-v3 / `create_agent_task` 通道，不适用。
 #   · `8cc0f5eb98`（v1.14.0，#20 #28 #34 #37 #38 + live credit refresh +
 #     context estimate）：#38 4008 配额耗尽同请求换号与余额隔离，与本仓既有
 #     有意偏离（上游 4008 不冷却、不换号）冲突；#37/#34 CN 设备绑定改用
@@ -334,5 +345,5 @@
 #     test_platform_trae_store.py / test_platform_trae_desktop.py /
 #     test_platform_trae_adapter.py（设备身份按区隔离、CN 设备附加、绑定字段）；
 #     全套 test_platform_trae_*.py 485 tests OK。未同步 #20 v5 通道 / #28 面板
-#     积分明细与上下文估算 / `4f7e9836e1` agent-v3 传输（本仓无对应通道）。
+#     积分明细与上下文估算（agent-v3 传输已另行落地，见上）。
 

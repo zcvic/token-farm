@@ -832,10 +832,11 @@ def error_from_event(data: Any, *, payload: Any = None) -> PlatformError:
     """
     if is_endpoint_error(data):
         return PlatformError(
-            'Trae 端点级限流（4011：upstream endpoint is rate limiting this '
-            'deployment）。上游对整条 llm_utils_chat 通路限流，不是单个账号的'
-            '额度或状态问题——换号、换模型、重登都无效，网关不会冷却任何账号；'
-            '请稍后重试。上游详情：%s' % _error_text(data),
+            'Trae 拒绝了 llm_utils_chat 请求（4011）。Trae CN 自 2026-12-21 起'
+            '对部分账号的整条 llm_utils_chat 通路返回 4011（常见详情为 '
+            'access_rejected [U002]），这不是账号额度或状态问题——换号、换模型、'
+            '重登都无效，网关不会冷却任何账号，并已尝试官方 agent 任务通道；'
+            '若仍失败请稍后重试或更换账号。上游详情：%s' % _error_text(data),
             status=503, code='endpoint_rate_limited',
             payload=payload if payload is not None else data)
     if is_quota_error(data):

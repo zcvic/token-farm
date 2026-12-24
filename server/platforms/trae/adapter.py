@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import secrets
 import time
@@ -25,7 +26,8 @@ from .. import settings as runtime_settings
 from ..base import ChatContext, PlatformAdapter, PlatformChat, PlatformError
 from ..creditcooling import quota_cooling_reason
 from ..limiter import AccountLimiter
-from . import catalog, chat as chatmod, client, desktop, deviceproof, enterprise, rates, store
+from . import (agent_v3, catalog, chat as chatmod, client, desktop,
+               deviceproof, enterprise, rates, store)
 from .constants import DEFAULT_REALM, REALMS, normalize_realm
 
 logger = logging.getLogger(__name__)
@@ -357,6 +359,10 @@ class TraeAdapter(PlatformAdapter):
         # 会话粘性：会话键 → 账号 uid。上游 prompt cache 按账号隔离，同一段对话
         # 在多账号间轮换会让前缀缓存全部作废（见 services/session_affinity）。
         self._affinity = SessionAffinity()
+        # 账号级 agent-v3 优先窗口（uid -> 最近一次 agent-v3 成功的时刻）。
+        # `llm_utils_chat` 返回 4011 后用 agent task 兜底成功，接下来一小时该号
+        # 直接先走 agent-v3，避免每次请求都先撞一次 4011（参考 magpie 0.2.83）。
+        self._v3_hold: dict[str, float] = {}
 
     # ── 内部工具 ──────────────────────────────────────────
     def _lock(self, account_id: str) -> asyncio.Lock:
@@ -1124,6 +1130,21 @@ class TraeAdapter(PlatformAdapter):
                 return 'solo'
         return 'chat'
 
+    @staticmethod
+    def _agent_v3_eligible(account: dict) -> bool:
+        """该账号能否在 `llm_utils_chat` 4011 时改走官方 agent 任务通道。"""
+        if normalize_realm(account.get('realm')) != 'cn':
+            return False
+        if agent_v3.is_disabled():
+            return False
+        if enterprise.is_enterprise_account(account):
+            return False
+        return bool(str(account.get('token') or '').strip())
+
+    def _agent_v3_held(self, uid: str) -> bool:
+        at = self._v3_hold.get(uid)
+        return bool(at) and time.time() - at < agent_v3.V3_HOLD_SECONDS
+
     # ── 对话 ──────────────────────────────────────────────
     def _candidates(self, model: str, realm_hint: str | None = None,
                     affinity: str | None = None) -> list[dict]:
@@ -1268,7 +1289,17 @@ class TraeAdapter(PlatformAdapter):
             order = [preferred]
             if normalize_realm(account.get('realm')) == 'cn':
                 order.append('solo' if preferred == 'chat' else 'chat')
-            for channel in order:
+            v3_ok = self._agent_v3_eligible(account)
+            # 该账号最近用 agent-v3 兜底成功过：一小时内先走 agent-v3，避免每次
+            # 都先吃一次 llm_utils_chat 的 4011。
+            if v3_ok and self._agent_v3_held(uid):
+                order = ['agent_v3', *order]
+            channels = list(order)
+            fallback_error: PlatformError | None = None
+            index = 0
+            while index < len(channels):
+                channel = channels[index]
+                index += 1
                 lease = None
                 release: Callable[[], None] = _noop
                 try:
@@ -1319,16 +1350,39 @@ class TraeAdapter(PlatformAdapter):
                             except (FileNotFoundError, ValueError, OSError):
                                 pass
                         raise
-                    # 4011 端点级限流：整条通路被限流，换号 / 换模型 / 重登都无效；
-                    # 不写任何冷却或累计，直接终止本次请求（503 语义，等上游放量）。
+                    # 4011：Trae CN 自 2026-12-21 起对部分账号的 llm_utils_chat
+                    # 整条通路直接拒绝（详情常是 access_rejected），换号 / 换模型 /
+                    # 重登都无效；官方客户端此时能聊是因为走 agent-v3 任务通道。
+                    # solo 撞 4011 时自动用 agent-v3 试一次，成功则记住一小时内优先；
+                    # 仍失败则按原口径直接上抛（不冷却、不累计、不换号）。
                     if _is_endpoint_limited(exc):
+                        if (channel == 'solo' and v3_ok
+                                and 'agent_v3' not in channels):
+                            fallback_error = exc
+                            channels.insert(index, 'agent_v3')
+                            continue
+                        if channel == 'agent_v3':
+                            self._v3_hold.pop(uid, None)
+                            if fallback_error is not None:
+                                raise fallback_error
+                            if index < len(channels):
+                                continue
+                        raise
+                    if channel == 'agent_v3':
+                        # agent task 拒绝/失败本次请求：若是 4011 兜底过来的，保
+                        # 留原始 4011；若本来就在优先窗口里，退回普通通道再试。
+                        self._v3_hold.pop(uid, None)
+                        if fallback_error is not None:
+                            raise fallback_error
+                        if index < len(channels):
+                            continue
                         raise
                     # 只有「凭据不可用」才换号；429/5xx 换号往往只是把限流扩散到更多账号
                     if exc.status in (401, 403):
                         break
                     # 通道不对（`[4023] model is unknown`）：换另一条通道再试一次，
                     # 并把结论记住，后续同模型请求不再白跑一次失败。
-                    if _is_model_unknown(exc) and channel != order[-1]:
+                    if _is_model_unknown(exc) and index < len(channels):
                         continue
                     # 账号 / 上游类错误：解绑，避免同一会话每轮都先撞同一个坏号。
                     # 请求本身的问题（400 等）保留绑定——账号没坏，下次还该走它。
@@ -1344,7 +1398,14 @@ class TraeAdapter(PlatformAdapter):
                     # 取消 / 非 PlatformError 的意外异常：同样要把名额还回去。
                     release()
                     raise
-                if channel != preferred:
+                if channel == 'agent_v3':
+                    # 只有 agent-v3 真正答完（到返回 PlatformChat 这一步）才进入
+                    # 优先窗口；流中途断掉不算成功，由 gateway 另行记账。
+                    self._v3_hold[uid] = time.time()
+                elif self._v3_hold.get(uid):
+                    # 普通通道（solo / chat）恢复可用：退出优先窗口。
+                    self._v3_hold.pop(uid, None)
+                if channel in ('chat', 'solo') and channel != preferred:
                     self._routes[model] = channel
                 self._last_used[uid] = time.time()
                 # 换号成功后改绑：否则这个会话每轮都会先撞一次坏号。
@@ -1571,36 +1632,97 @@ class TraeAdapter(PlatformAdapter):
             'protocol_hint': flags['tool_protocol_hint'],
             'reasoning_effort': flags['reasoning_effort'],
         }
-        try:
-            if channel == 'solo':
-                payload = client.build_solo_body(
-                    model, body.get('messages'), body,
-                    max_tokens=runtime_settings.solo_max_tokens(self.name),
-                    session_scope=session_scope,
-                    **build_flags)
-                response = await client.open_solo_chat(
-                    account, payload, timeout=request_timeout)
-                events = client.iter_solo_events(response, idle_timeout=idle_timeout)
-            else:
-                payload = client.build_chat_body(model, body.get('messages'), body,
-                                                 **build_flags)
-                response = await client.open_chat(
-                    account, payload, timeout=request_timeout)
-                events = client.iter_events(response, idle_timeout=idle_timeout)
-            stream = bool(body.get('stream'))
-
-            # 先读一帧：上游的鉴权/风控错误通常就是第一帧。此时还没向客户端写
-            # 任何字节，可以干净地改成 JSON 错误体，而不是发出半条流再断掉。
-            prefetched: list[tuple[str, Any]] = []
+        async def start_agent_v3():
             try:
-                first = await events.__anext__()
-            except StopAsyncIteration:
+                payload = await agent_v3.build_task_body(
+                    account, body, agent_v3.resolve_model_key(model),
+                    effort=(client.normalize_effort(
+                                client.requested_effort(body))
+                            if build_flags['reasoning_effort'] else None),
+                    session_scope=session_scope,
+                    explicit_session=client._explicit_solo_session(body) or None,
+                    session_id=build_flags['session_id'])
+            except agent_v3.AgentV3Error as exc:
+                raise PlatformError(str(exc), status=400,
+                                    code='agent_v3_invalid') from exc
+            except (RuntimeError, ValueError) as exc:
+                raise PlatformError(
+                    f'Trae agent 任务无法构造请求：{exc}',
+                    status=502, code='agent_v3_failed') from exc
+            except Exception as exc:  # noqa: BLE001 — 任务通道故障不能拖垮整次请求
+                raise PlatformError(
+                    f'Trae agent 任务无法构造请求：{exc}',
+                    status=502, code='agent_v3_failed') from exc
+            raw = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+            try:
+                response = await agent_v3.open_task(
+                    account, raw, timeout=request_timeout)
+            except agent_v3.AgentV3Error as exc:
+                raise PlatformError(str(exc), status=502,
+                                    code='agent_v3_unreachable') from exc
+            except Exception as exc:  # noqa: BLE001 — 任务通道故障不能拖垮整次请求
+                raise PlatformError(
+                    f'Trae agent 任务请求失败：{exc}',
+                    status=502, code='agent_v3_failed') from exc
+            events = agent_v3.iter_chat_events(
+                response,
+                allowed_names=(rescue_names if declared_tools else ()),
+                idle_timeout=idle_timeout)
+            return payload, response, events
+
+        try:
+            retry_v3 = channel == 'agent_v3'
+            prefetched: list[tuple[str, Any]] = []
+            while True:
+                if channel == 'solo':
+                    payload = client.build_solo_body(
+                        model, body.get('messages'), body,
+                        max_tokens=runtime_settings.solo_max_tokens(self.name),
+                        session_scope=session_scope,
+                        **build_flags)
+                    response = await client.open_solo_chat(
+                        account, payload, timeout=request_timeout)
+                    events = client.iter_solo_events(response,
+                                                     idle_timeout=idle_timeout)
+                elif channel == 'agent_v3':
+                    payload, response, events = await start_agent_v3()
+                else:
+                    payload = client.build_chat_body(model, body.get('messages'), body,
+                                                     **build_flags)
+                    response = await client.open_chat(
+                        account, payload, timeout=request_timeout)
+                    events = client.iter_events(response, idle_timeout=idle_timeout)
+                stream = bool(body.get('stream'))
+
+                # 先读到第一个「有效」帧：上游的鉴权/风控错误通常就在最前面，
+                # 中间可能夹着 metadata / task_created 之类的 bookkeeping 帧。
+                # 此时还没向客户端写任何字节，可以干净地改成 JSON 错误体，或
+                # 在 agent-v3 上轮换 conversation_id 重试一次。
+                prefetched = []
                 first = None
-            if first is not None:
-                if first[0] == 'error':
+                while True:
+                    try:
+                        item = await events.__anext__()
+                    except StopAsyncIteration:
+                        break
+                    if item[0] == 'metadata':
+                        prefetched.append(item)
+                        continue
+                    first = item
+                    break
+                if first is not None and first[0] == 'error':
                     await response.aclose()
+                    if retry_v3 and chatmod.is_endpoint_error(first[1]):
+                        retry_v3 = False
+                        agent_v3.rotate_conversation(
+                            body.get('messages'),
+                            client._explicit_solo_session(body) or None,
+                            session_scope)
+                        continue
                     raise chatmod.error_from_event(first[1])
-                prefetched.append(first)
+                if first is not None:
+                    prefetched.append(first)
+                break
         except BaseException:
             self._meter_abort(account, meter)
             raise
