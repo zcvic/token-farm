@@ -17,6 +17,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import hashlib
 import json
 import re
@@ -37,7 +39,7 @@ __all__ = ['sign_of', 'chat', 'open_chat', 'fetch_models', 'fetch_balance',
            'fetch_bots', 'fetch_api_key', 'fetch_api_key_config',
            'exchange_user_token', 'app_id_for_api', 'ensure_bot',
            'assistant_text', 'harness_question', 'prompt_from_messages',
-           'agent_chat']
+           'agent_chat', 'token_expires_at', 'token_needs_refresh']
 
 
 # ── 签名 ────────────────────────────────────────────────────
@@ -71,6 +73,35 @@ def _auth_key(auth: object) -> str:
 def _tk_uid(auth: object) -> tuple[str, str]:
     data = auth if isinstance(auth, dict) else {}
     return str(data.get('tk') or '').strip(), str(data.get('uid') or '').strip()
+
+
+def token_expires_at(token: object) -> float:
+    """读 user token（JWT）的 exp；不是 JWT / 读不出返回 0（按未知处理）。"""
+    text = str(token or '').strip()
+    parts = text.split('.')
+    if len(parts) < 3:
+        return 0.0
+    try:
+        payload = parts[1] + '=' * (-len(parts[1]) % 4)
+        data = json.loads(base64.urlsafe_b64decode(payload.encode('ascii')))
+    except (ValueError, TypeError, UnicodeEncodeError, binascii.Error):
+        return 0.0
+    exp = data.get('exp') if isinstance(data, dict) else None
+    if isinstance(exp, bool) or exp in (None, ''):
+        return 0.0
+    try:
+        number = float(exp)
+    except (TypeError, ValueError):
+        return 0.0
+    if number > 1e12:
+        number /= 1000.0
+    return number if number > 0 else 0.0
+
+
+def token_needs_refresh(token: object, *, skew: float = 300.0) -> bool:
+    """JWT 已过期或即将过期（默认提前 5 分钟）；非 JWT 不猜，返回 False。"""
+    exp = token_expires_at(token)
+    return bool(exp) and exp <= time.time() + max(0.0, float(skew))
 
 
 def _int(value: object, default: int = 0) -> int:

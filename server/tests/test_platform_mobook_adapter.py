@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import importlib
 import json
 import tempfile
@@ -34,6 +35,13 @@ from server.platforms.mobook.adapter import MoBookAdapter
 
 _KEY = 'dcg-abcdefghijklmnop'
 _COOKIE = '_tk=tk-abcdefgh; _uid=12345'
+
+
+def _jwt_with_exp(exp: float) -> str:
+    def seg(obj: dict) -> str:
+        raw = json.dumps(obj, separators=(',', ':')).encode('utf-8')
+        return base64.urlsafe_b64encode(raw).decode('ascii').rstrip('=')
+    return f'{seg({"alg": "HS256"})}.{seg({"exp": int(exp)})}.sig'
 
 
 class MoBookStoreTest(unittest.TestCase):
@@ -88,6 +96,17 @@ class MoBookClientTest(unittest.TestCase):
             self.assertEqual(client._auth_key({'key': value}), '')
         self.assertTrue(C.is_account_key(_KEY))
         self.assertEqual(client._auth_key({'key': _KEY}), _KEY)
+
+    def test_token_needs_refresh_reads_jwt_exp(self) -> None:
+        now = time.time()
+        expired = _jwt_with_exp(now - 60)
+        self.assertGreater(client.token_expires_at(expired), 0)
+        self.assertTrue(client.token_needs_refresh(expired))
+        self.assertTrue(client.token_needs_refresh(_jwt_with_exp(now + 60)))
+        self.assertFalse(client.token_needs_refresh(_jwt_with_exp(now + 3600)))
+        # 非 JWT（离线测试 / 粘贴的裸串）不猜，保持原行为。
+        self.assertEqual(client.token_expires_at('tk-abcdefgh'), 0.0)
+        self.assertFalse(client.token_needs_refresh('tk-abcdefgh'))
 
     def test_parse_models_list(self) -> None:
         self.assertEqual(
@@ -839,6 +858,85 @@ class MoBookAdapterTest(unittest.TestCase):
         cached = store.read_account('mb_1')['taskCache']
         self.assertEqual(cached['tasks'][0]['task_id'], '11')
         self.assertEqual(cached['activeRewards'][0]['reward_id'], 21)
+
+    def test_expired_cookie_refreshes_from_bot_token_for_tasks(self) -> None:
+        """桌面端 Cookie 库里的 `_tk` 过期但 `botToken` 仍有效：先换新再读任务。"""
+        expired = _jwt_with_exp(time.time() - 60)
+        fresh = _jwt_with_exp(time.time() + 3600)
+        self._seed(uid='mb_exp', apiKey='',
+                   cookie=f'_tk={expired}; _uid=105967; _oid=1000',
+                   botToken='btk_1', userId='105967', appId='110',
+                   platform='win32', orgId='1000', domainId='1000')
+        exchanges: list[dict] = []
+
+        async def fake_exchange(bot, uid, **kwargs):
+            exchanges.append({'bot': bot, 'uid': uid, **kwargs})
+            return {'token': fresh, 'uid': '105967', 'orgId': 1000}
+
+        async def fake_activity(tk, uid, **kwargs):
+            self.assertEqual(tk, fresh)
+            return {'activityId': 7, 'name': '签到', 'claimedToday': True,
+                    'claimedDays': 1, 'totalClaimed': 5, 'dailyAmount': 5}
+
+        async def fake_tasks(tk, uid, **kwargs):
+            self.assertEqual(tk, fresh)
+            return [{'activity': {'activityId': 11, 'activityName': '任务'},
+                     'activityRule': {'benefit': {'point': 30}},
+                     'userTaskRecord': {'id': 99, 'status': 0}}]
+
+        async def fake_stat(tk, uid, **kwargs):
+            self.assertEqual(tk, fresh)
+            return {'userActiveStat': {'id': 88, 'activeDays': 1,
+                                       'makeupCardCounts': 0}}
+
+        async def fake_rewards(tk, uid, stat_id, **kwargs):
+            return []
+
+        with mock.patch.object(client, 'exchange_user_token',
+                               new=fake_exchange), \
+                mock.patch.object(client, 'checkin_activity',
+                                  new=fake_activity), \
+                mock.patch.object(client, 'fetch_tasks', new=fake_tasks), \
+                mock.patch.object(client, 'fetch_active_stat', new=fake_stat), \
+                mock.patch.object(client, 'fetch_active_rewards',
+                                  new=fake_rewards):
+            out = asyncio.run(self.adapter.task_status('mb_exp'))
+
+        self.assertEqual(len(exchanges), 1)
+        self.assertEqual(exchanges[0]['bot'], 'btk_1')
+        self.assertTrue(exchanges[0]['force'])
+        self.assertEqual(out['errors'], [])
+        self.assertTrue(out['checkin']['checked_in'])
+        saved = store.read_account('mb_exp')
+        self.assertEqual(store.parse_session(saved['cookie'])[0], fresh)
+
+    def test_refresh_exchanges_expired_cookie_via_bot_token(self) -> None:
+        expired = _jwt_with_exp(time.time() - 60)
+        fresh = _jwt_with_exp(time.time() + 3600)
+        self._seed(uid='mb_exp2', apiKey='',
+                   cookie=f'_tk={expired}; _uid=105967; _oid=1000',
+                   botToken='btk_2', userId='105967', appId='110',
+                   platform='win32', orgId='1000', domainId='1000')
+        seen: list[str] = []
+
+        async def fake_exchange(bot, uid, **kwargs):
+            return {'token': fresh, 'uid': '105967', 'orgId': 1000}
+
+        async def fake_user(tk, uid, **kwargs):
+            seen.append(tk)
+            return {'name': 'new', 'id': 105967}
+
+        with mock.patch.object(client, 'exchange_user_token',
+                               new=fake_exchange), \
+                mock.patch.object(client, 'fetch_api_key',
+                                  new=mock.AsyncMock(return_value='')), \
+                mock.patch.object(client, 'fetch_user', new=fake_user):
+            asyncio.run(self.adapter.refresh_account('mb_exp2'))
+
+        self.assertEqual(seen, [fresh])
+        saved = store.read_account('mb_exp2')
+        self.assertEqual(store.parse_session(saved['cookie'])[0], fresh)
+        self.assertEqual(saved.get('consoleState'), 'ok')
 
     def test_run_task_complete_task_claims_reward_and_accepts_todo(self) -> None:
         self._seed()

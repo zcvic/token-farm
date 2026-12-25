@@ -191,6 +191,10 @@
 #         → {token, userId, orgId, expirationSeconds, expirationDate}
 #     Cookie 库被客户端独占 / 读不到时，靠它恢复网页会话（签到 / 积分 / 目录 /
 #     取 Key 全部可用）。请求只需 appKey + sign，不需要 authorization。
+#     注意网页 `_tk` 是有 `exp` 的 JWT，会先于 `botToken` 过期（实测桌面端
+#     Cookie 库里的 `_tk` 过期后所有网页接口都回 `Illegal authorization`，
+#     同一账号用 `botToken` 换新 token 后全部恢复）；导入的 Cookie 快过期 /
+#     已过期或网页接口 401 时要重新换一份并落盘，不能「有 `_tk` 就直接用」。
 #   · appId 映射（客户端 `account.appId` → 接口 `_appId`）：
 #       100 → 40（网页）；110 → Windows 200 / macOS 210（桌面）；其它数值原样。
 #   · `getApiKeyConfigDetail` 带 `deviceId`（= `hardware.fingerprint`）与

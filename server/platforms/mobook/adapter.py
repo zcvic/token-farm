@@ -483,14 +483,20 @@ class MoBookAdapter(GatewayAdapter):
             return True
         return account.get('has_console_token') is True
 
-    async def _ensure_cookie(self, account: dict) -> tuple[dict, str, str]:
-        """没有网页 Cookie 但导入了桌面 botToken 时，先换一份 user token 落盘。"""
+    async def _ensure_cookie(self, account: dict, *,
+                             force: bool = False) -> tuple[dict, str, str]:
+        """没有网页 Cookie / Cookie 里的 user token 快过期时，用桌面 botToken 换新。
+
+        `_tk` 是有期限的 JWT（默认 14 天），桌面端 Cookie 库里的值可能已经过期；
+        `botToken` 可随时匿名换新 user token，所以不能「有 tk 就直接用」。
+        """
         tk, uid = self._tk_uid(account)
-        if tk:
+        expired = bool(tk) and client.token_needs_refresh(tk)
+        if tk and not force and not expired:
             return account, tk, uid
         bot = str(account.get('botToken') or '').strip()
         if not bot:
-            return account, '', uid
+            return account, tk, uid
         upstream_uid = str(account.get('userId') or uid or '').strip()
         timeout = runtime_settings.credits_timeout(self.name)
         token = await client.exchange_user_token(
@@ -498,7 +504,8 @@ class MoBookAdapter(GatewayAdapter):
             domain_id=self._domain_id(account),
             app_id=account.get('appId') or 0,
             platform=account.get('platform') or 'win32',
-            proxy=self._proxy_for(account), timeout=timeout)
+            proxy=self._proxy_for(account), timeout=timeout,
+            force=force or expired)
         new_tk = str(token.get('token') or '').strip()
         new_uid = str(token.get('uid') or upstream_uid or '').strip()
         org = token.get('orgId') or self._org_id(account)
@@ -780,39 +787,47 @@ class MoBookAdapter(GatewayAdapter):
         timeout = runtime_settings.credits_timeout(self.name)
         patch: dict[str, Any] = {'refreshedAt': store.iso_from_epoch(time.time())}
 
-        # 桌面端 0.5.14：只有 mobook.json 的 botToken 时先换 user token 落盘；
-        # 换到后与网页 Cookie 同权，后续签到 / 任务 / 取 Key 都能用。
-        if not tk:
-            bot = str(account.get('botToken') or '').strip()
-            if bot:
-                try:
-                    token = await client.exchange_user_token(
-                        bot, str(account.get('userId') or u or '').strip(),
-                        org_id=self._org_id(account),
-                        domain_id=self._domain_id(account),
-                        app_id=account.get('appId') or 0,
-                        platform=account.get('platform') or 'win32',
-                        proxy=proxy, timeout=timeout)
-                except PlatformError as exc:
-                    patch['lastRefreshError'] = exc.message[:200]
-                else:
-                    tk = str(token.get('token') or '').strip()
-                    u = str(token.get('uid') or account.get('userId')
-                            or u or '').strip()
-                    org = token.get('orgId') or self._org_id(account)
-                    cookie = store.build_cookie(
-                        tk, u, org_id=org,
-                        existing=self._cookie_of(account))
-                    patch['cookie'] = cookie
-                    if u:
-                        patch['userId'] = u
-                    if org:
-                        patch['orgId'] = str(org)
-                    account = {**account, **patch}
-                    if org:
-                        account['orgId'] = str(org)
-                    if u:
-                        account['userId'] = u
+        # 桌面端 0.5.14：只有 botToken，或 Cookie 里的 user token 已过期 /
+        # 快过期时，用 botToken 换一份新的 user token 落盘；换到后与网页
+        # Cookie 同权，后续签到 / 任务 / 取 Key 都能用。
+        bot = str(account.get('botToken') or '').strip()
+
+        async def exchange_session(*, force: bool = False) -> bool:
+            nonlocal account, tk, u
+            if not bot:
+                return False
+            try:
+                token = await client.exchange_user_token(
+                    bot, str(account.get('userId') or u or '').strip(),
+                    org_id=self._org_id(account),
+                    domain_id=self._domain_id(account),
+                    app_id=account.get('appId') or 0,
+                    platform=account.get('platform') or 'win32',
+                    proxy=proxy, timeout=timeout, force=force)
+            except PlatformError as exc:
+                patch['lastRefreshError'] = exc.message[:200]
+                return False
+            tk = str(token.get('token') or '').strip()
+            u = str(token.get('uid') or account.get('userId')
+                    or u or '').strip()
+            org = token.get('orgId') or self._org_id(account)
+            cookie = store.build_cookie(
+                tk, u, org_id=org,
+                existing=self._cookie_of(account))
+            patch['cookie'] = cookie
+            if u:
+                patch['userId'] = u
+            if org:
+                patch['orgId'] = str(org)
+            account = {**account, **patch}
+            if org:
+                account['orgId'] = str(org)
+            if u:
+                account['userId'] = u
+            return bool(tk)
+
+        if not tk or client.token_needs_refresh(tk):
+            await exchange_session()
 
         if not api_key and not tk:
             if patch.get('lastRefreshError'):
@@ -883,17 +898,34 @@ class MoBookAdapter(GatewayAdapter):
 
         cookie_invalid = False
         if tk:
-            try:
-                user = await client.fetch_user(tk, u, proxy=proxy,
-                                               timeout=timeout, **web_kwargs)
-            except PlatformError as exc:
-                cookie_invalid = exc.status == 401
+            user: dict | None = None
+            user_error: PlatformError | None = None
+            for attempt in range(2):
+                try:
+                    user = await client.fetch_user(tk, u, proxy=proxy,
+                                                   timeout=timeout,
+                                                   **web_kwargs)
+                except PlatformError as exc:
+                    user_error = exc
+                    # Cookie 里的 user token 被服务端提前作废时，botToken
+                    # 还能换一份新的：重试一次，别直接把账号标成掉登录。
+                    if attempt == 0 and exc.status == 401 and bot \
+                            and await exchange_session(force=True):
+                        web_kwargs = self._web_kwargs(account)
+                        continue
+                    break
+                else:
+                    user_error = None
+                    break
+            if user_error is not None:
+                cookie_invalid = user_error.status == 401
                 patch['consoleState'] = 'expired' if cookie_invalid else 'error'
-                patch['consoleError'] = exc.message[:200]
+                patch['consoleError'] = user_error.message[:200]
                 if not api_key:
                     patch['loginState'] = '登录已失效'
-                    patch['lastRefreshError'] = exc.message[:200]
+                    patch['lastRefreshError'] = user_error.message[:200]
             else:
+                user = user or {}
                 patch['consoleState'] = 'ok'
                 patch['consoleError'] = ''
                 nickname = str(user.get('name') or '')
