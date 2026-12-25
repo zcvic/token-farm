@@ -17,13 +17,32 @@
     `appKey/sign/timestamp/version`。
   · 签名：`MD5(按 key 排序后的 key+value 拼接串 + secret).toUpperCase()`，
     `timestamp/path/version` 与请求体一起进签名表。
-  · Cookie 必须整段（`_tk=…; _uid=…`）：`_uid` 是签名里的 `_userId`。
+  · Cookie 必须整段（`_tk=…; _uid=…`）：`_uid` 是签名里的 `_userId`；
+    桌面端 0.5.14 起还会带 `_oid`（机构 id，写进 `_orgId`，生产默认 1000）。
+
+桌面客户端 0.5.14（`D:\\Program Files\\mobook`）实测补充：
+
+  · 登录态除 Cookie 外还落在 `%USERPROFILE%\\.mobook-harness\\mobook.json`：
+    `account.{userId,botToken,appId,domainId,wsUrl}`、`hardware.fingerprint`、
+    `environment`、`servers.apiGatewayBaseUrl`、`appVersion`。`botToken` 可通过
+    网页签名接口 `/organization/queryUserTokenByBotTokenV2` 换取与 `_tk` 同权
+    的 user token，Cookie 库被客户端独占时也能导入。
+  · 客户端 `account.appId`：100 → 网页接口 `_appId=40`；110 → 桌面接口
+    Windows `_appId=200` / macOS `_appId=210`。
+  · `getApiKeyConfigDetail` / `getBotListV3` 带 `deviceId`（硬件指纹）与
+    `botName`（机器名）时，`deviceId` 必须与该账号已登记设备一致，否则返回
+    code 2022（拿不到 Key）；探测时先在网页作用域 40 取，再在桌面作用域取。
+  · 测试环境（`environment=test`）网页网关是 `https://api-gateway.mobook.vip`，
+    模型网关是 `https://model-gateway.shuwenda.icu/v1`。
 """
 from __future__ import annotations
 
 # ── 上游 ────────────────────────────────────────────────────
 GATEWAY = 'https://api-gateway.shuwenda.com'
 MODEL_GATEWAY = 'https://model-gateway.shuwenda.com/v1'
+# 测试环境（mobook.json#environment=test）的两条网关。
+TEST_GATEWAY = 'https://api-gateway.mobook.vip'
+TEST_MODEL_GATEWAY = 'https://model-gateway.shuwenda.icu/v1'
 CHAT_PATH = '/chat/completions'
 MODELS_PATH = '/models'
 
@@ -34,9 +53,20 @@ VERSION = '1.0.0'
 APP_ID = 40
 ORG_ID = 1000
 DOMAIN_ID = 1000
-# 桌面客户端作用域：网页作用域（40）常取不到 API Key，桌面端（200）下才有。
+# 桌面客户端作用域：网页作用域（40）常取不到 API Key，桌面端下才有。
+# 客户端 account.appId 110 映射到桌面接口作用域：Windows 200 / macOS 210。
 # 两个作用域都要试（client.fetch_api_key），都拿不到就回落网页会话。
 DESKTOP_APP_ID = 200
+WIN_DESKTOP_APP_ID = 200
+MAC_DESKTOP_APP_ID = 210
+# 桌面客户端 mobook.json#account.appId 里的客户端 appId（映射成上面的 200/210）。
+DESKTOP_CLIENT_APP_ID = 110
+WEB_CLIENT_APP_ID = 100
+# 用桌面客户端 botToken 换 user token（14 天，与网页 _tk 同权）。
+USER_TOKEN_PATH = '/organization/queryUserTokenByBotTokenV2'
+DEVICE_BOT_PATH = '/organization/getBotListV3'
+# 设备指纹不匹配时服务端返回的业务码（getApiKeyConfigDetail）。
+DEVICE_MISMATCH_CODE = '2022'
 
 # 网页前端公共常量（appKey / appSecret）硬编码在 JS 里，不是账号的私有凭据。
 # 一旦被误存进账号的 apiKey 字段，拿去模型网关只会得到「401-API Key 不存在」。
@@ -184,7 +214,7 @@ SEED_MODELS: list[dict] = [
     {'id': 'hy4', 'name': 'Tencent-Hy4', 'multiplier': 0.28,
      'context_length': 960000, 'max_tokens': 65536,
      'modalities': ['text', 'image']},
-    {'id': 'hy4-flash', 'name': 'Tencent-Hy4-Flash', 'multiplier': 0.03,
+    {'id': 'hy4-flash', 'name': 'Tencent-Hy4.1-Flash', 'multiplier': 0.03,
      'context_length': 960000, 'max_tokens': 65536,
      'modalities': ['text', 'image']},
     {'id': 'glm-5.3', 'name': 'GLM-5.3', 'multiplier': 0.41,

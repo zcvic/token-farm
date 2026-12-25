@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import tempfile
 import time
@@ -27,7 +28,8 @@ from server import config, db
 from server.platforms import registry
 from server.platforms.base import PlatformError
 from server.platforms.mobook import adapter as mobook_singleton
-from server.platforms.mobook import catalog, client, constants as C, store
+from server.platforms.mobook import (catalog, client, constants as C, desktop,
+                                    store)
 from server.platforms.mobook.adapter import MoBookAdapter
 
 _KEY = 'dcg-abcdefghijklmnop'
@@ -949,6 +951,426 @@ class MoBookAdapterTest(unittest.TestCase):
         self.assertIs(registry.get('mobook'), mobook_singleton)
         self.assertEqual(registry.route_model('mobook/booksgpt'),
                          ('mobook', 'booksgpt', None))
+
+
+class MoBookDesktopStateTest(unittest.TestCase):
+    """桌面客户端 0.5.14 的 `mobook.json` 运行态与 botToken 导入。"""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+        self.meta = {
+            'version': 1,
+            'platform': 'win32',
+            'appVersion': '0.5.14',
+            'environment': 'production',
+            'servers': {'apiGatewayBaseUrl': 'https://api-gateway.shuwenda.com'},
+            'hardware': {'fingerprint': 'f' * 64},
+            'account': {
+                'userId': '105967',
+                'botToken': 'btk_desktop',
+                'appId': '110',
+                'domainId': '1000',
+                'wsUrl': 'wss://api-gateway.shuwenda.com/ws-agent/agentSocket',
+            },
+            'defaultModel': 'booksgpt',
+        }
+        (self.home / 'mobook.json').write_text(
+            json.dumps(self.meta, ensure_ascii=False), encoding='utf-8')
+        (self.home / '.credentials.yaml').write_text(
+            'version: 1\nrefs:\n  MOBOOK_API_KEY: dcg-desktop-key\n',
+            encoding='utf-8')
+        patch = mock.patch.object(desktop, 'harness_candidates',
+                                  return_value=[self.home])
+        patch.start()
+        self.addCleanup(patch.stop)
+        base = self.home / 'appdata'
+        patch = mock.patch.object(desktop, 'user_data_dir', return_value=base)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_read_client_state(self) -> None:
+        state = desktop.read_client_state()
+        self.assertEqual(state['userId'], '105967')
+        self.assertEqual(state['botToken'], 'btk_desktop')
+        self.assertEqual(state['appId'], '110')
+        self.assertEqual(state['deviceId'], 'f' * 64)
+        self.assertEqual(state['environment'], 'production')
+        self.assertEqual(state['defaultModel'], 'booksgpt')
+        self.assertTrue(state['botName'])
+
+    def test_read_accounts_merges_key_and_state(self) -> None:
+        rows = desktop.read_accounts()
+        self.assertEqual(len(rows), 1)
+        entry = rows[0]
+        self.assertEqual(entry['apiKey'], 'dcg-desktop-key')
+        self.assertEqual(entry['botToken'], 'btk_desktop')
+        self.assertEqual(entry['orgId'], '1000')
+        self.assertEqual(entry['source'], 'desktop')
+
+    def test_read_bundle_accepts_metadata_file(self) -> None:
+        import base64
+
+        def blob(name: str, text: str) -> dict:
+            return {'name': name,
+                    'data': base64.b64encode(text.encode('utf-8')).decode()}
+
+        rows = desktop.read_bundle([
+            blob('mobook.json', json.dumps(self.meta)),
+            blob('.credentials.yaml',
+                 'refs:\n  MOBOOK_API_KEY: dcg-bundle\n'),
+        ])
+        self.assertEqual(rows[0]['apiKey'], 'dcg-bundle')
+        self.assertEqual(rows[0]['botToken'], 'btk_desktop')
+        self.assertEqual(rows[0]['deviceId'], 'f' * 64)
+
+
+class MoBookClientDesktopScopeTest(unittest.TestCase):
+    """客户端 appId 映射、botToken 换 token、设备 Key 配置探测。"""
+
+    def setUp(self) -> None:
+        client.clear_caches()
+        self.addCleanup(client.clear_caches)
+
+    def test_app_id_for_api_mapping(self) -> None:
+        self.assertEqual(client.app_id_for_api(100, 'win32'), C.APP_ID)
+        self.assertEqual(client.app_id_for_api(110, 'win32'),
+                         C.WIN_DESKTOP_APP_ID)
+        self.assertEqual(client.app_id_for_api(110, 'darwin'),
+                         C.MAC_DESKTOP_APP_ID)
+        self.assertEqual(client.app_id_for_api(210, 'win32'), 210)
+        self.assertEqual(client.app_id_for_api(0, 'win32'),
+                         C.WIN_DESKTOP_APP_ID)
+
+    def test_exchange_user_token_caches(self) -> None:
+        calls: list[dict] = []
+
+        async def fake_call(path, *, tk, uid, data=None, method='POST',
+                            proxy=None, timeout=0, app_id=None, platform=None,
+                            org_id=0, domain_id=0, base_url='',
+                            anonymous=False, **kw):
+            calls.append({'path': path, 'data': data, 'app_id': app_id,
+                          'platform': platform, 'anonymous': anonymous})
+            return {'token': 'tk-exchanged', 'userId': 105967,
+                    'orgId': 1000, 'expirationSeconds': 3600}
+
+        with mock.patch.object(client, '_web_call', new=fake_call):
+            first = asyncio.run(client.exchange_user_token(
+                'btk_1', '105967', org_id=1000, domain_id=1000, app_id=110,
+                platform='win32', timeout=5))
+            second = asyncio.run(client.exchange_user_token(
+                'btk_1', '105967', org_id=1000, domain_id=1000, app_id=110,
+                platform='win32', timeout=5))
+        self.assertEqual(first['token'], 'tk-exchanged')
+        self.assertEqual(second['token'], 'tk-exchanged')
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]['path'], C.USER_TOKEN_PATH)
+        self.assertTrue(calls[0]['anonymous'])
+        self.assertEqual(calls[0]['app_id'], C.WIN_DESKTOP_APP_ID)
+        self.assertEqual(calls[0]['data'], {'botToken': 'btk_1'})
+
+    def test_fetch_api_key_config_drops_unregistered_device(self) -> None:
+        bodies: list[dict] = []
+
+        async def fake_call(path, *, tk, uid, data=None, method='POST',
+                            proxy=None, timeout=0, app_id=None, platform=None,
+                            org_id=0, domain_id=0, base_url='',
+                            anonymous=False, **kw):
+            bodies.append(dict(data or {}))
+            if data and data.get('deviceId'):
+                raise PlatformError('device mismatch', status=400,
+                                    code='web_error',
+                                    payload={'code': '2022'})
+            return {'openClawProviders': {'apiKey': 'dcg-live'},
+                    'defaultModel': 'booksgpt',
+                    'models': [{'id': 'eco', 'contextWindow': 128000,
+                                'maxTokens': 4096, 'input': ['text']}]}
+
+        with mock.patch.object(client, '_web_call', new=fake_call):
+            config = asyncio.run(client.fetch_api_key_config(
+                'tk-1', '42', timeout=5, device_id='fp', bot_name='PC'))
+        self.assertEqual(config['apiKey'], 'dcg-live')
+        self.assertEqual(config['defaultModel'], 'booksgpt')
+        self.assertEqual(len(config['models']), 1)
+        self.assertIn('deviceId', bodies[0])
+        self.assertNotIn('deviceId', bodies[1])
+
+    def test_agent_chat_rejects_image_without_key(self) -> None:
+        with self.assertRaises(PlatformError) as caught:
+            asyncio.run(client.agent_chat(
+                {'key': '', 'tk': 'tk-1', 'uid': '1'},
+                {'model': 'booksgpt', 'messages': [{
+                    'role': 'user',
+                    'content': [{'type': 'image_url',
+                                 'image_url': {'url': 'data:image/png;base64,x'}}],
+                }]}, timeout=5))
+        self.assertEqual(caught.exception.code, 'image_requires_api_key')
+
+
+class MoBookProtocolAddendumTest(unittest.TestCase):
+    """0.5.14 新增的事实：isFinal 收尾、反问新形状、目录窗口补齐、Cookie 字段。"""
+
+    def test_assistant_text_accepts_is_final_tag(self) -> None:
+        rows = [{'message_id': 2, 'message_type': 2, 'state': '',
+                 'message_tags': {'isFinal': 1},
+                 'message_content': json.dumps({'text': '好'},
+                                               ensure_ascii=False)}]
+        self.assertEqual(client.assistant_text(rows), ('好', True))
+
+    def test_harness_question_supports_questions_shape(self) -> None:
+        payload = {
+            'questions': [{
+                'id': 'need', 'header': '需要什么帮助',
+                'question': '是不是消息没发完整？',
+                'options': [{'label': '审校文字'}, {'label': '写大纲'}],
+            }],
+            'description': '是不是消息没发完整？',
+        }
+        rows = [{'message_id': 3, 'message_type': 2, 'state': '',
+                 'message_content': '{"text": ""}',
+                 'thought_chain': json.dumps([{
+                     'title': 'ask_user_question', 'status': 'start_stream',
+                     'content': json.dumps(payload, ensure_ascii=False),
+                 }], ensure_ascii=False)}]
+        question = client.harness_question(rows)
+        self.assertIn('是不是消息没发完整？', question)
+        self.assertIn('审校文字', question)
+        self.assertIn('写大纲', question)
+
+    def test_curated_uses_provider_models_for_unknown_ids(self) -> None:
+        seeds = [m for m in C.SEED_MODELS if m['id'] != 'brand-new']
+        with mock.patch.object(C, 'SEED_MODELS', seeds):
+            rows = catalog.curated(
+                [{'id': 'brand-new', 'multiplier': 0.5, 'name': '新模型'}],
+                provider_models=[{'id': 'brand-new',
+                                  'contextWindow': 2000000,
+                                  'maxTokens': 8192,
+                                  'input': ['text', 'image'],
+                                  'reasoning': True}])
+        row = next(m for m in rows if m['id'] == 'brand-new')
+        self.assertEqual(row['context_length'], 2000000)
+        self.assertEqual(row['max_tokens'], 8192)
+        self.assertIn('image', row['modalities'])
+        self.assertTrue(row['reasoning'])
+        self.assertEqual(row['multiplier'], 0.5)
+
+    def test_cookie_parse_and_build_keep_org_and_extra_fields(self) -> None:
+        raw = '_tk=tk-1; _uid=42; _oid=1000; acw_tc=abc'
+        parsed = store.parse_cookie(raw)
+        self.assertEqual(parsed['tk'], 'tk-1')
+        self.assertEqual(parsed['uid'], '42')
+        self.assertEqual(parsed['orgId'], '1000')
+        built = store.build_cookie('tk-2', '43', org_id='1001',
+                                   existing=raw)
+        parsed_built = store.parse_cookie(built)
+        self.assertEqual(parsed_built['tk'], 'tk-2')
+        self.assertEqual(parsed_built['uid'], '43')
+        self.assertEqual(parsed_built['orgId'], '1001')
+        self.assertIn('acw_tc=abc', built)
+
+    def test_import_bot_token_only_and_refresh_exchanges(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        patch = mock.patch.object(config, 'DATA_DIR', Path(tmp.name))
+        patch.start()
+        self.addCleanup(patch.stop)
+        adapter = MoBookAdapter()
+        public = adapter.import_account({
+            'botToken': 'btk_1', 'userId': '105967', 'orgId': '1000',
+            'appId': '110', 'platform': 'win32', 'deviceId': 'fp',
+            'botName': 'PC', 'defaultModel': 'booksgpt',
+        })
+        self.assertFalse(public['has_api_key'])
+        self.assertTrue(public['has_bot_token'])
+        self.assertEqual(public['org_id'], '1000')
+        raw = store.read_account(public['uid'])
+        self.assertEqual(raw['botToken'], 'btk_1')
+        self.assertEqual(raw['deviceId'], 'fp')
+        self.assertEqual(adapter._credential(raw), 'btk_1')
+
+        config_stub = {'apiKey': 'dcg-new', 'defaultModel': 'booksgpt',
+                       'models': [{'id': 'eco', 'contextWindow': 128000,
+                                   'maxTokens': 4096, 'input': ['text']}]}
+        with mock.patch.object(client, 'exchange_user_token', new=mock.AsyncMock(
+                return_value={'token': 'tk-1', 'uid': '105967',
+                              'orgId': 1000})), \
+                mock.patch.object(client, 'fetch_api_key', new=mock.AsyncMock(
+                    return_value='dcg-new')), \
+                mock.patch.object(client, 'last_api_key_config',
+                                  new=mock.Mock(return_value=config_stub)), \
+                mock.patch.object(client, 'fetch_models', new=mock.AsyncMock(
+                    return_value=[{'id': 'eco'}])), \
+                mock.patch.object(client, 'fetch_user', new=mock.AsyncMock(
+                    return_value={'name': 'JZSM', 'id': 105967})):
+            asyncio.run(adapter.refresh_account(public['uid']))
+        saved = store.read_account(public['uid'])
+        self.assertEqual(saved['apiKey'], 'dcg-new')
+        fields = store.parse_cookie(saved['cookie'])
+        self.assertEqual(fields['tk'], 'tk-1')
+        self.assertEqual(fields['uid'], '105967')
+        self.assertIn('eco', saved['providerModels'])
+        self.assertEqual(saved['defaultModel'], 'booksgpt')
+        self.assertEqual(adapter._auth(saved)['key'], 'dcg-new')
+
+
+class MoBookGrowthTaskViewTest(unittest.TestCase):
+    """成长任务的分类、可执行动作与活动有效期（桌面端 0.5.14 实测）。
+
+    上游 `queryUserTaskList` 的 `userTaskRecord.status` 有四种：0 待领取 /
+    1 进行中 / 2 已完成待领墨滴 / 3 已领取。面板要区分「领取任务」和「领取
+    墨滴」两种动作，并让活动已结束的任务不再给按钮——否则点了必然报错。
+    """
+
+    module = importlib.import_module('server.platforms.mobook.adapter')
+
+    @staticmethod
+    def _raw(**over) -> dict:
+        row = {
+            'activity': {'activityId': 11, 'activityName': '完成一次审校',
+                         'description': '用审校专家完成一次书稿审校',
+                         'activityType': 7, 'status': 1,
+                         'startTime': '2026-01-01 00:00:00',
+                         'endTime': '2099-12-31 23:59:59'},
+            'activityRule': {'ruleType': 12, 'benefit': {'point': 100},
+                             'condition': {'totalCounts': 1}},
+            'userTaskRecord': {'id': 99, 'status': 0},
+            'sort': 3,
+        }
+        row.update(over)
+        return row
+
+    def test_todo_offers_accept(self) -> None:
+        view = self.module._task_view(self._raw())
+        self.assertEqual(view['status'], 'todo')
+        self.assertEqual(view['action'], 'accept')
+        self.assertTrue(view['auto'])
+        self.assertEqual(view['group_code'], 'create')
+        self.assertEqual(view['group_name'], '专家与技能')
+
+    def test_claimable_offers_claim(self) -> None:
+        view = self.module._task_view(self._raw(
+            userTaskRecord={'id': 99, 'status': 2}))
+        self.assertEqual(view['status'], 'claimable')
+        self.assertEqual(view['action'], 'claim')
+        self.assertEqual(view['completed_count'], 1)
+
+    def test_doing_is_client_only(self) -> None:
+        view = self.module._task_view(self._raw(
+            userTaskRecord={'id': 99, 'status': 1}))
+        self.assertFalse(view['auto'])
+        self.assertEqual(view['action'], '')
+        self.assertEqual(view['manual_reason'], 'client')
+
+    def test_claimed_is_done(self) -> None:
+        view = self.module._task_view(self._raw(
+            userTaskRecord={'id': 99, 'status': 3}))
+        self.assertTrue(view['done'])
+        self.assertFalse(view['auto'])
+
+    def test_expired_activity_disables_action(self) -> None:
+        view = self.module._task_view(self._raw(
+            activity={'activityId': 11, 'activityName': '旧活动',
+                      'activityType': 7, 'status': 1,
+                      'startTime': '2025-01-01 00:00:00',
+                      'endTime': '2025-02-01 00:00:00'}))
+        self.assertFalse(view['active'])
+        self.assertFalse(view['auto'])
+        self.assertEqual(view['manual_reason'], 'expired')
+
+    def test_activity_active_window(self) -> None:
+        self.assertTrue(client.activity_active(None))
+        self.assertTrue(client.activity_active({'status': 1}))
+        self.assertFalse(client.activity_active({'status': 0}))
+        self.assertFalse(client.activity_active(
+            {'endTime': '2020-01-01 00:00:00'}))
+        self.assertFalse(client.activity_active(
+            {'startTime': '2099-01-01 00:00:00'}))
+
+    def test_group_order_is_stable(self) -> None:
+        views = [
+            self.module._task_view(self._raw(
+                activity={'activityId': 1, 'activityName': '公众号',
+                          'activityType': 11}, sort=1)),
+            self.module._task_view(self._raw(
+                activity={'activityId': 2, 'activityName': '审校',
+                          'activityType': 7}, sort=2)),
+            self.module._task_view(self._raw(
+                activity={'activityId': 3, 'activityName': '定时任务',
+                          'activityType': 8}, sort=3)),
+        ]
+        groups = self.module._group_tasks(views)
+        self.assertEqual([g['group_code'] for g in groups],
+                         ['create', 'tools', 'social'])
+        self.assertEqual([len(g['tasks']) for g in groups], [1, 1, 1])
+
+
+class MoBookGrowthTaskExpiredRunTest(unittest.TestCase):
+    """活动已结束的任务不再被批量动作误领。"""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self._orig_db = config.DB_PATH
+        config.DB_PATH = Path(self.tmp.name) / 'a.db'
+        db._conn = None
+        db.connect()
+        patch = mock.patch.object(config, 'DATA_DIR', Path(self.tmp.name))
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.adapter = MoBookAdapter()
+        store.save_account({'uid': 'mb_1', 'apiKey': _KEY, 'cookie': _COOKIE})
+
+    def tearDown(self) -> None:
+        if db._conn is not None:
+            db._conn.close()
+        db._conn = None
+        config.DB_PATH = self._orig_db
+
+    @staticmethod
+    def _expired_task() -> dict:
+        return {
+            'activity': {'activityId': 44, 'activityName': '关注公众号',
+                         'activityType': 11, 'status': 1,
+                         'startTime': '2025-01-01 00:00:00',
+                         'endTime': '2025-02-01 00:00:00'},
+            'activityRule': {'ruleType': 26, 'benefit': {'point': 500},
+                             'condition': {'totalCounts': 1}},
+            'userTaskRecord': {'id': None, 'status': 0},
+        }
+
+    def test_batch_skips_expired(self) -> None:
+        accepted: list = []
+
+        async def fake_tasks(tk, uid, **kwargs):
+            return [self._expired_task()]
+
+        async def fake_accept(tk, uid, activity_id, **kwargs):
+            accepted.append(activity_id)
+
+        async def fake_snapshot(account_id):
+            return {'uid': account_id, 'tasks': [], 'task_groups': [],
+                    'errors': []}
+
+        with mock.patch.object(client, 'fetch_tasks', new=fake_tasks), \
+                mock.patch.object(client, 'accept_task', new=fake_accept), \
+                mock.patch.object(self.adapter, 'task_status',
+                                  new=fake_snapshot):
+            out = asyncio.run(
+                self.adapter.run_task('mb_1', 'complete_task'))
+        self.assertEqual(accepted, [])
+        self.assertEqual(out['skipped_count'], 1)
+        self.assertEqual(out['results'][0]['manual_reason'], 'expired')
+
+    def test_explicit_expired_task_rejected(self) -> None:
+        async def fake_tasks(tk, uid, **kwargs):
+            return [self._expired_task()]
+
+        with mock.patch.object(client, 'fetch_tasks', new=fake_tasks):
+            with self.assertRaises(PlatformError) as caught:
+                asyncio.run(self.adapter.run_task(
+                    'mb_1', 'complete_task', task_id='44'))
+        self.assertEqual(caught.exception.code, 'task_expired')
 
 
 if __name__ == '__main__':

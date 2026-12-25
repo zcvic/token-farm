@@ -69,6 +69,48 @@ _REWARD_STATUSES = frozenset({'available', 'redeemed', 'used'})
 _REWARD_STATUS_FROM_CODE = {1: 'available', 2: 'redeemed', 3: 'used'}
 _REWARD_TIERS = {1: '入门档', 2: '进阶档', 3: '巅峰档'}
 
+# 成长任务分组：上游 `activity.activityType` 决定完成方式，同一类放一组，
+# 面板才能按「在哪做」分开看。分类只用于展示，动作仍由 status + active 决定。
+_TASK_GROUPS = {
+    7: ('create', '专家与技能'),
+    10: ('create', '专家与技能'),
+    8: ('tools', '效率工具'),
+    9: ('client', '客户端与小程序'),
+    12: ('notes', '笔记'),
+    11: ('social', '公众号与互动'),
+}
+_TASK_GROUP_ORDER = ('create', 'tools', 'notes', 'client', 'social', 'other')
+_OTHER_GROUP = ('other', '其他任务')
+
+
+def _compact_provider_models(models: object) -> dict[str, dict]:
+    """`openClawProviders.models` → 只保留目录补齐需要的窗口 / 模态元数据。"""
+    out: dict[str, dict] = {}
+    for row in models if isinstance(models, list) else []:
+        if not isinstance(row, dict):
+            continue
+        model_id = str(row.get('id') or row.get('model') or '').strip()
+        if not model_id:
+            continue
+        item: dict[str, Any] = {}
+        context = _int_or_none(row.get('contextWindow')
+                               or row.get('context_length'))
+        if context:
+            item['context_length'] = context
+        max_tokens = _int_or_none(row.get('maxTokens') or row.get('max_tokens'))
+        if max_tokens:
+            item['max_tokens'] = max_tokens
+        raw_input = row.get('input')
+        if not isinstance(raw_input, list) or not raw_input:
+            raw_input = row.get('modalities')
+        if isinstance(raw_input, list) and raw_input:
+            item['modalities'] = [str(x) for x in raw_input]
+        if row.get('reasoning') or row.get('supports_reasoning'):
+            item['reasoning'] = True
+        if item:
+            out[model_id] = item
+    return out
+
 
 def _makeup_time(value: object) -> str:
     """把 `2026-12-23` / 时间戳前缀统一成上游要的 `YYYY-MM-DDT00:00:00`。"""
@@ -103,13 +145,49 @@ def _maybe_normalize_task(task: object, index: int = 0) -> dict:
     return dict(task)
 
 
+def _task_group(activity_type: object) -> tuple[str, str]:
+    return _TASK_GROUPS.get(_int_or_none(activity_type), _OTHER_GROUP)
+
+
+def _group_tasks(tasks: list[dict]) -> list[dict]:
+    """按 `group_code` 把任务列表分组；顺序固定，空组不出现。"""
+    buckets: dict[str, dict] = {}
+    for task in tasks:
+        code = str(task.get('group_code') or 'other')
+        name = str(task.get('group_name') or '')
+        bucket = buckets.get(code)
+        if bucket is None:
+            bucket = buckets[code] = {'group_code': code,
+                                      'group_name': name,
+                                      'tasks': []}
+        elif not bucket['group_name'] and name:
+            bucket['group_name'] = name
+        bucket['tasks'].append(task)
+    order = {code: i for i, code in enumerate(_TASK_GROUP_ORDER)}
+    return sorted(buckets.values(),
+                  key=lambda g: (order.get(g['group_code'], len(order)),
+                                 str(g['group_name'] or '')))
+
+
 def _task_view(task: object, index: int = 0) -> dict:
-    """成长任务 → 任务面板条目（同时保留上游定位字段供动作回传）。"""
+    """成长任务 → 任务面板条目（同时保留上游定位字段供动作回传）。
+
+    `auto` 的语义是「服务端还能替用户推进」：只在活动仍有效、且状态为
+    待领取（todo，会调 `addUserTask` 领任务）或已完成待领墨滴（claimable，
+    会调 `earnUserTaskPoint`）时为真。活动下线（`active=False`）后即使上游
+    记录仍是 2 也不再给按钮，避免点了必然报错。
+
+    `doing` 是「任务已领、要在客户端实际用一次」，服务端帮不了，标
+    `manual_reason='client'`；活动过期标 `expired`，与「客户端完成」区分开。
+    """
     data = _maybe_normalize_task(task, index)
     status = str(data.get('status') or '').strip().lower()
     if status not in _TASK_STATUSES:
         status = _TASK_STATUS_FROM_CODE.get(
             _int_or_none(data.get('status_code')), 'todo')
+    active = data.get('active')
+    if not isinstance(active, bool):
+        active = True
     title = str(data.get('title') or data.get('name') or '').strip()
     description = str(data.get('description')
                       or data.get('sub_title') or '').strip()
@@ -129,8 +207,18 @@ def _task_view(task: object, index: int = 0) -> dict:
     task_id = str(data.get('task_id') or data.get('id')
                   or (activity_id if activity_id is not None else index))
     done = status == 'claimed'
-    auto = status in ('todo', 'claimable')
-    manual = 'client' if status == 'doing' else ''
+    auto = active and status in ('todo', 'claimable')
+    manual = ''
+    if not active and status != 'claimed':
+        manual = 'expired'
+    elif status == 'doing':
+        manual = 'client'
+    # `action` 决定面板按钮文案与语义：todo 是「领取任务」（addUserTask），
+    # claimable 是「领取墨滴」（earnUserTaskPoint），其余没有可点的动作。
+    action = ''
+    if auto:
+        action = 'accept' if status == 'todo' else 'claim'
+    group_code, group_name = _task_group(data.get('activity_type'))
     item: dict[str, Any] = {
         'task_id': task_id,
         'task_type': str(data.get('task_type') or ''),
@@ -139,11 +227,15 @@ def _task_view(task: object, index: int = 0) -> dict:
         'description': description or title,
         'status': status,
         'done': done,
+        'active': active,
+        'group_code': group_code,
+        'group_name': group_name,
         'reward_points': reward,
         'reward_count': 0,
         'repeat_count': max(1, target or 1),
         'completed_count': max(0, current or 0),
         'auto': auto,
+        'action': action,
         'manual_reason': manual,
         'activity_id': activity_id,
         'user_task_id': user_task_id,
@@ -288,22 +380,96 @@ class MoBookAdapter(GatewayAdapter):
         return True
 
     # ── 凭据 ──────────────────────────────────────────────
+    def _cookie_fields(self, account: dict) -> dict:
+        cookie = self._cookie_of(account)
+        return store.parse_cookie(cookie) if cookie else {
+            'tk': '', 'uid': '', 'orgId': ''}
+
+    def _org_id(self, account: dict) -> int:
+        raw = account.get('orgId')
+        if not str(raw or '').strip().isdigit():
+            raw = self._cookie_fields(account).get('orgId')
+        text = str(raw or '').strip()
+        return int(text) if text.isdigit() else 0
+
+    def _domain_id(self, account: dict) -> int:
+        text = str(account.get('domainId') or '').strip()
+        return int(text) if text.isdigit() else 0
+
+    def _base_url(self, account: dict) -> str:
+        raw = str(account.get('apiGatewayBaseUrl')
+                  or account.get('gatewayBaseUrl') or '').strip()
+        if raw:
+            return raw.rstrip('/')
+        env = str(account.get('environment') or '').strip().lower()
+        return C.TEST_GATEWAY if env == 'test' else ''
+
+    def _web_kwargs(self, account: dict) -> dict:
+        """非默认上下文才下发给客户端，保持老账号 / 测试的调用形状不变。"""
+        out: dict = {}
+        org = self._org_id(account)
+        if org and org != C.ORG_ID:
+            out['org_id'] = org
+        domain = self._domain_id(account)
+        if domain and domain != C.DOMAIN_ID:
+            out['domain_id'] = domain
+        base = self._base_url(account)
+        if base and base != C.GATEWAY:
+            out['base_url'] = base
+        return out
+
+    def _task_kwargs(self, account: dict) -> dict:
+        out = self._web_kwargs(account)
+        version = str(account.get('appVersion') or '').strip()
+        if version:
+            out['app_version'] = version
+        return out
+
     def _auth(self, account: dict) -> dict:
         """客户端认的凭据：`key` 走模型网关，`tk`/`uid` 走网页接口与会话。
 
         网页公共 appKey 被误存进 apiKey 时不当成账号 Key（否则走网关必 401），
-        鉴权形状里把 key 置空，让 client 回落到网页会话。
+        鉴权形状里把 key 置空，让 client 回落到网页会话。桌面端导入的上下文
+        （botToken / orgId / appId / environment / deviceId）按需附带。
         """
         tk, uid = self._tk_uid(account)
         raw_key = str(account.get('apiKey') or '').strip()
-        return {'key': raw_key if C.is_account_key(raw_key) else '',
-                'tk': tk, 'uid': uid}
+        out: dict[str, Any] = {
+            'key': raw_key if C.is_account_key(raw_key) else '',
+            'tk': tk, 'uid': uid,
+        }
+        bot = str(account.get('botToken') or '').strip()
+        if bot:
+            out['bot_token'] = bot
+        org = self._org_id(account)
+        if org and org != C.ORG_ID:
+            out['org_id'] = org
+        domain = self._domain_id(account)
+        if domain and domain != C.DOMAIN_ID:
+            out['domain_id'] = domain
+        base = self._base_url(account)
+        if base and base != C.GATEWAY:
+            out['base_url'] = base
+        env = str(account.get('environment') or '').strip()
+        if env:
+            out['environment'] = env
+        for source, target in (('appId', 'app_id'),
+                               ('platform', 'platform'),
+                               ('deviceId', 'device_id'),
+                               ('botName', 'bot_name'),
+                               ('appVersion', 'app_version'),
+                               ('defaultModel', 'default_model')):
+            value = str(account.get(source) or '').strip()
+            if value:
+                out[target] = value
+        return out
 
     def _credential(self, account: dict) -> str:
-        """「能不能对话」的判据：有效 API Key 与网页 Cookie 都算。"""
+        """「能不能对话」的判据：有效 API Key、网页 Cookie 与桌面 botToken 都算。"""
         raw_key = str(account.get('apiKey') or '').strip()
         return (raw_key if C.is_account_key(raw_key) else '') \
-            or self._tk_uid(account)[0]
+            or self._tk_uid(account)[0] \
+            or str(account.get('botToken') or '').strip()
 
     @staticmethod
     def _cookie_of(account: dict) -> str:
@@ -313,9 +479,44 @@ class MoBookAdapter(GatewayAdapter):
         return store.parse_session(self._cookie_of(account))
 
     def checkin_eligible(self, account: dict) -> bool:
-        if self._cookie_of(account):
+        if self._cookie_of(account) or account.get('botToken'):
             return True
         return account.get('has_console_token') is True
+
+    async def _ensure_cookie(self, account: dict) -> tuple[dict, str, str]:
+        """没有网页 Cookie 但导入了桌面 botToken 时，先换一份 user token 落盘。"""
+        tk, uid = self._tk_uid(account)
+        if tk:
+            return account, tk, uid
+        bot = str(account.get('botToken') or '').strip()
+        if not bot:
+            return account, '', uid
+        upstream_uid = str(account.get('userId') or uid or '').strip()
+        timeout = runtime_settings.credits_timeout(self.name)
+        token = await client.exchange_user_token(
+            bot, upstream_uid, org_id=self._org_id(account),
+            domain_id=self._domain_id(account),
+            app_id=account.get('appId') or 0,
+            platform=account.get('platform') or 'win32',
+            proxy=self._proxy_for(account), timeout=timeout)
+        new_tk = str(token.get('token') or '').strip()
+        new_uid = str(token.get('uid') or upstream_uid or '').strip()
+        org = token.get('orgId') or self._org_id(account)
+        cookie = store.build_cookie(
+            new_tk, new_uid, org_id=org,
+            existing=self._cookie_of(account))
+        patch: dict[str, Any] = {
+            'cookie': cookie, 'consoleState': 'ok', 'consoleError': '',
+        }
+        if new_uid:
+            patch['userId'] = new_uid
+        if org:
+            patch['orgId'] = str(org)
+        saved = store.patch_account(str(account.get('uid') or ''), patch)
+        updated = {**account, **patch}
+        if saved:
+            updated = {**updated, 'uid': str(saved.get('uid') or updated.get('uid') or '')}
+        return updated, new_tk, new_uid
 
     # ── 模型目录 ──────────────────────────────────────────
     def _public_model(self, raw: dict) -> dict:
@@ -350,18 +551,23 @@ class MoBookAdapter(GatewayAdapter):
         if account is None:
             return []
         try:
-            proxy = self._proxy_for(account)
+            account, tk, uid = await self._ensure_cookie(account)
         except PlatformError:
-            proxy = None
-        tk, uid = self._tk_uid(account)
+            return []
         if not tk:
             return []
         try:
-            show = await client.fetch_model_show(tk, uid, proxy=proxy,
-                                                 timeout=timeout)
+            proxy = self._proxy_for(account)
+        except PlatformError:
+            proxy = None
+        try:
+            show = await client.fetch_model_show(
+                tk, uid, proxy=proxy, timeout=timeout,
+                **self._web_kwargs(account))
         except PlatformError:
             return []
-        return catalog.curated(show)
+        return catalog.curated(
+            show, provider_models=account.get('providerModels'))
 
     # ── 导入 ──────────────────────────────────────────────
     def import_account(self, payload: dict) -> dict:
@@ -379,17 +585,35 @@ class MoBookAdapter(GatewayAdapter):
             api_key = ''
         cookie = store.normalize_cookie(
             _pick(raw, 'cookie', 'tk', 'token', 'session', 'console_token'))
-        if not api_key and not cookie:
-            raise PlatformError('需要提供 MoBook API Key 或网页 Cookie',
-                                status=400, code='invalid_account')
-        tk, uid_from_cookie = store.parse_session(cookie) if cookie else ('', '')
-        if cookie and not uid_from_cookie:
+        bot_token = store.normalize_key(
+            _pick(raw, 'botToken', 'bot_token'))
+        cookie_fields = store.parse_cookie(cookie) if cookie else {
+            'tk': '', 'uid': '', 'orgId': ''}
+        org_raw = _pick(raw, 'orgId', 'org_id', 'oid', '_oid') \
+            or cookie_fields.get('orgId') or ''
+        org_id = str(org_raw or '').strip()
+        if org_id and not org_id.isdigit():
+            org_id = ''
+        if cookie and not cookie_fields.get('uid'):
+            fallback_uid = _pick(raw, 'userId', 'uid')
+            if fallback_uid and cookie_fields.get('tk'):
+                cookie = store.build_cookie(
+                    cookie_fields['tk'], fallback_uid, org_id=org_id,
+                    existing=cookie)
+                cookie_fields = store.parse_cookie(cookie)
+            else:
+                raise PlatformError(
+                    '只给 _tk 不够：请粘贴整段 Cookie（_tk=…; _uid=…），_uid 在'
+                    '同一个 Cookie 里', status=400, code='invalid_account')
+        if not api_key and not cookie and not bot_token:
             raise PlatformError(
-                '只给 _tk 不够：请粘贴整段 Cookie（_tk=…; _uid=…），_uid 在'
-                '同一个 Cookie 里', status=400, code='invalid_account')
+                '需要提供 MoBook API Key、网页 Cookie 或桌面端登录态',
+                status=400, code='invalid_account')
+        user_id = _pick(raw, 'userId', 'user_id')
         try:
             uid = store.safe_id(
-                _pick(raw, 'uid') or self._resolve_uid(api_key, cookie))
+                _pick(raw, 'uid')
+                or self._resolve_uid(api_key, cookie, bot_token, user_id))
         except ValueError as exc:
             raise PlatformError(str(exc), status=400,
                                 code='invalid_account') from exc
@@ -409,10 +633,31 @@ class MoBookAdapter(GatewayAdapter):
             'lastRefreshError': '',
             'loginState': '正常',
         }
+        if org_id:
+            account['orgId'] = org_id
+        metadata = (
+            ('botToken', ('botToken', 'bot_token')),
+            ('userId', ('userId', 'user_id')),
+            ('domainId', ('domainId', 'domain_id')),
+            ('appId', ('appId', 'app_id')),
+            ('platform', ('platform', 'os')),
+            ('deviceId', ('deviceId', 'device_id')),
+            ('botName', ('botName', 'bot_name')),
+            ('environment', ('environment', 'env')),
+            ('apiGatewayBaseUrl', ('apiGatewayBaseUrl', 'gatewayBaseUrl',
+                                   'baseUrl', 'base_url')),
+            ('appVersion', ('appVersion', 'app_version')),
+            ('defaultModel', ('defaultModel', 'default_model')),
+        )
+        for target, keys in metadata:
+            value = _pick(raw, *keys) or str(old.get(target) or '')
+            if value:
+                account[target] = value
         self._credits.pop(uid, None)
         return store.public_account(store.save_account(account))
 
-    def _resolve_uid(self, api_key: str, cookie: str) -> str:
+    def _resolve_uid(self, api_key: str, cookie: str,
+                     bot_token: str = '', user_id: str = '') -> str:
         for account in store.list_accounts():
             existing = str(account.get('uid') or '')
             if not existing:
@@ -421,7 +666,9 @@ class MoBookAdapter(GatewayAdapter):
                 return existing
             if cookie and str(account.get('cookie') or '') == cookie:
                 return existing
-        return store.derive_uid(api_key or cookie)
+            if bot_token and str(account.get('botToken') or '') == bot_token:
+                return existing
+        return store.derive_uid(api_key or cookie or bot_token or user_id)
 
     # ── 从本机客户端导入 ──────────────────────────────────
     def import_from_desktop(self, *, realm: str | None = None) -> dict:
@@ -484,22 +731,34 @@ class MoBookAdapter(GatewayAdapter):
 
         base = '%APPDATA%/mobook'
         cookie_rel = desktop.COOKIE_REL.as_posix()
+        files = [
+            {'name': 'Cookies', 'path': f'{base}/{cookie_rel}',
+             'env': 'MOBOOK_USER_DATA_DIR',
+             'subdir': 'Partitions/ai/Network'},
+            {'name': 'Cookies',
+             'path': f'{base}/{desktop.LEGACY_COOKIE_REL.as_posix()}',
+             'env': 'MOBOOK_USER_DATA_DIR'},
+            # 只用来解 DPAPI 主密钥，不上传。
+            {'name': desktop.LOCAL_STATE_NAME,
+             'path': f'{base}/{desktop.LOCAL_STATE_NAME}',
+             'env': 'MOBOOK_USER_DATA_DIR', 'send': False},
+            # 桌面客户端运行态：userId / botToken / appId / deviceId / environment。
+            {'name': desktop.METADATA_FILE,
+             'path': f'~/{desktop.HARNESS_DIR}/{desktop.METADATA_FILE}',
+             'env': 'MOBOOK_HARNESS_HOME'},
+            {'name': desktop.METADATA_FILE,
+             'path': f'~/{desktop.HARNESS_DIR}/{desktop.METADATA_FILE}',
+             'env': 'DSH_HOME'},
+            # 明文 YAML 里的账号 API Key（dcg-sk-…），直接上传。
+            {'name': desktop.CREDENTIALS_FILE,
+             'path': f'~/{desktop.HARNESS_DIR}/{desktop.CREDENTIALS_FILE}',
+             'env': 'MOBOOK_HARNESS_HOME'},
+            {'name': desktop.CREDENTIALS_FILE,
+             'path': f'~/{desktop.HARNESS_DIR}/{desktop.CREDENTIALS_FILE}',
+             'env': 'DSH_HOME'},
+        ]
         return {
-            'files': [
-                {'name': 'Cookies', 'path': f'{base}/{cookie_rel}',
-                 'env': 'MOBOOK_USER_DATA_DIR',
-                 'subdir': 'Partitions/ai/Network'},
-                {'name': 'Cookies',
-                 'path': f'{base}/{desktop.LEGACY_COOKIE_REL.as_posix()}',
-                 'env': 'MOBOOK_USER_DATA_DIR'},
-                # 只用来解 DPAPI 主密钥，不上传。
-                {'name': desktop.LOCAL_STATE_NAME,
-                 'path': f'{base}/{desktop.LOCAL_STATE_NAME}',
-                 'env': 'MOBOOK_USER_DATA_DIR', 'send': False},
-                # 明文 YAML 里的账号 API Key（dcg-sk-…），直接上传。
-                {'name': desktop.CREDENTIALS_FILE,
-                 'path': f'~/{desktop.HARNESS_DIR}/{desktop.CREDENTIALS_FILE}'},
-            ],
+            'files': files,
             'dpapi': [
                 {'file': desktop.LOCAL_STATE_NAME,
                  'key_path': 'os_crypt.encrypted_key', 'out': 'master-key'},
@@ -513,33 +772,106 @@ class MoBookAdapter(GatewayAdapter):
         uid = str(account.get('uid') or '')
         raw_key = str(account.get('apiKey') or '').strip()
         # 只认真正的账号 Key：网页 appKey 公共常量与 `_tk` 都不能拿去调模型
-        # 网关（会得到假的 401）。`_credential` 把 Cookie 算作可对话凭据，但
-        # 网关探活只看 Key。
+        # 网关（会得到假的 401）。`_credential` 把 Cookie / botToken 算作可
+        # 对话凭据，但网关探活只看 Key。
         api_key = raw_key if C.is_account_key(raw_key) else ''
         tk, u = self._tk_uid(account)
-        if not api_key and not tk:
-            raise PlatformError('MoBook 账号缺少 API Key / 网页 Cookie',
-                                status=401, code='login_expired')
+        proxy = self._proxy_for(account)
         timeout = runtime_settings.credits_timeout(self.name)
         patch: dict[str, Any] = {'refreshedAt': store.iso_from_epoch(time.time())}
+
+        # 桌面端 0.5.14：只有 mobook.json 的 botToken 时先换 user token 落盘；
+        # 换到后与网页 Cookie 同权，后续签到 / 任务 / 取 Key 都能用。
+        if not tk:
+            bot = str(account.get('botToken') or '').strip()
+            if bot:
+                try:
+                    token = await client.exchange_user_token(
+                        bot, str(account.get('userId') or u or '').strip(),
+                        org_id=self._org_id(account),
+                        domain_id=self._domain_id(account),
+                        app_id=account.get('appId') or 0,
+                        platform=account.get('platform') or 'win32',
+                        proxy=proxy, timeout=timeout)
+                except PlatformError as exc:
+                    patch['lastRefreshError'] = exc.message[:200]
+                else:
+                    tk = str(token.get('token') or '').strip()
+                    u = str(token.get('uid') or account.get('userId')
+                            or u or '').strip()
+                    org = token.get('orgId') or self._org_id(account)
+                    cookie = store.build_cookie(
+                        tk, u, org_id=org,
+                        existing=self._cookie_of(account))
+                    patch['cookie'] = cookie
+                    if u:
+                        patch['userId'] = u
+                    if org:
+                        patch['orgId'] = str(org)
+                    account = {**account, **patch}
+                    if org:
+                        account['orgId'] = str(org)
+                    if u:
+                        account['userId'] = u
+
+        if not api_key and not tk:
+            if patch.get('lastRefreshError'):
+                store.patch_account(uid, patch)
+                raise PlatformError(patch['lastRefreshError'], status=401,
+                                    code='login_expired')
+            raise PlatformError('MoBook 账号缺少 API Key / 网页 Cookie',
+                                status=401, code='login_expired')
+
+        web_kwargs = self._web_kwargs(account)
         # 只有网页 Cookie 的账号：借它去取账号级 API Key（网页作用域 40 +
-        # 桌面作用域 200）。取到就落盘，后续对话改用模型网关（真流式 /
+        # 桌面作用域 200/210）。取到就落盘，后续对话改用模型网关（真流式 /
         # token 用量 / 图片）；取不到就留空，回落网页会话，不算登录失效。
         key_invalid = False
         if not api_key and tk:
+            key_kwargs = dict(web_kwargs)
+            for source, target in (('deviceId', 'device_id'),
+                                   ('botName', 'bot_name'),
+                                   ('appId', 'app_id'),
+                                   ('platform', 'platform')):
+                value = str(account.get(source) or '').strip()
+                if value:
+                    key_kwargs[target] = value
+            started = time.time()
             try:
                 discovered = await client.fetch_api_key(
-                    tk, u, proxy=self._proxy_for(account), timeout=timeout)
+                    tk, u, proxy=proxy, timeout=timeout, **key_kwargs)
             except Exception:  # noqa: BLE001 —— 取不到 Key 不该让探活失败
                 discovered = ''
             if C.is_account_key(discovered):
                 api_key = discovered
                 patch['apiKey'] = discovered
+                config = None
+                last_cfg = getattr(client, 'last_api_key_config', None)
+                if callable(last_cfg):
+                    try:
+                        config = last_cfg(tk, u, since=started)
+                    except TypeError:
+                        config = last_cfg(tk, u)
+                    except Exception:  # noqa: BLE001
+                        config = None
+                if isinstance(config, dict):
+                    default_model = str(config.get('defaultModel') or '').strip()
+                    if default_model:
+                        patch['defaultModel'] = default_model
+                    provider_models = _compact_provider_models(
+                        config.get('models'))
+                    if provider_models:
+                        patch['providerModels'] = provider_models
         if api_key:
+            auth = {'key': api_key, **web_kwargs}
+            env = str(account.get('environment') or '').strip()
+            if env:
+                auth['environment'] = env
+            base = self._base_url(account)
+            if base and base != C.GATEWAY:
+                auth['base_url'] = base
             try:
-                await client.fetch_models({'key': api_key},
-                                          proxy=self._proxy_for(account),
-                                          timeout=timeout)
+                await client.fetch_models(auth, proxy=proxy, timeout=timeout)
             except PlatformError as exc:
                 if exc.status == 401:
                     key_invalid = True
@@ -552,9 +884,8 @@ class MoBookAdapter(GatewayAdapter):
         cookie_invalid = False
         if tk:
             try:
-                user = await client.fetch_user(tk, u,
-                                               proxy=self._proxy_for(account),
-                                               timeout=timeout)
+                user = await client.fetch_user(tk, u, proxy=proxy,
+                                               timeout=timeout, **web_kwargs)
             except PlatformError as exc:
                 cookie_invalid = exc.status == 401
                 patch['consoleState'] = 'expired' if cookie_invalid else 'error'
@@ -571,6 +902,10 @@ class MoBookAdapter(GatewayAdapter):
                 mobile = str(user.get('mobile') or '')
                 if mobile and not str(account.get('name') or ''):
                     patch['name'] = mobile
+                user_id = user.get('id')
+                if user_id not in (None, '') and not str(
+                        account.get('userId') or ''):
+                    patch['userId'] = str(user_id)
 
         saved = store.patch_account(uid, patch)
         if key_invalid or (cookie_invalid and not api_key):
@@ -582,14 +917,15 @@ class MoBookAdapter(GatewayAdapter):
     async def checkin(self, account_id: str) -> dict:
         account = self._require(account_id)
         uid = str(account.get('uid') or '')
-        tk, u = self._tk_uid(account)
+        account, tk, u = await self._ensure_cookie(account)
         if not tk:
             raise PlatformError('该账号没有绑定网页 Cookie，无法签到',
                                 status=400, code='no_cookie')
         timeout = runtime_settings.credits_timeout(self.name)
         proxy = self._proxy_for(account)
-        activity = await client.checkin_activity(tk, u, proxy=proxy,
-                                                 timeout=timeout)
+        web_kwargs = self._web_kwargs(account)
+        activity = await client.checkin_activity(
+            tk, u, proxy=proxy, timeout=timeout, **web_kwargs)
         if activity is None:
             return {
                 'ok': False, 'checked_in': False, 'already': False,
@@ -599,7 +935,8 @@ class MoBookAdapter(GatewayAdapter):
             }
         if activity['claimedToday']:
             message = '今日已签到'
-            self._write_checkin(uid, ok=True, reward=0, message=message)
+            self._write_checkin(uid, ok=True, reward=0, message=message,
+                                result='already')
             return {
                 'ok': True, 'checked_in': True, 'already': True,
                 'credits': 0, 'earned_credit': 0, 'reward': 0,
@@ -608,7 +945,8 @@ class MoBookAdapter(GatewayAdapter):
 
         try:
             await client.claim_checkin(tk, u, activity['activityId'],
-                                       proxy=proxy, timeout=timeout)
+                                       proxy=proxy, timeout=timeout,
+                                       **web_kwargs)
         except PlatformError as exc:
             if exc.status == 401:
                 store.patch_account(uid, {'loginState': '登录已失效',
@@ -627,12 +965,13 @@ class MoBookAdapter(GatewayAdapter):
         }
 
     @staticmethod
-    def _write_checkin(uid: str, *, ok: bool, reward: int, message: str) -> None:
+    def _write_checkin(uid: str, *, ok: bool, reward: int, message: str,
+                       result: str = '') -> None:
         try:
             store.patch_account(uid, {
                 'checkin': {
                     'last_at': int(time.time()),
-                    'last_result': 'ok' if ok else 'error',
+                    'last_result': result or ('ok' if ok else 'error'),
                     'reward': reward,
                     'checked_day': _today() if ok else '',
                     'message': message[:200],
@@ -724,11 +1063,7 @@ class MoBookAdapter(GatewayAdapter):
             'makeup_cards': stat_view.get('makeup_cards'),
             'redeem_counts': stat_view.get('redeem_counts'),
         }
-        task_groups = ([{
-            'group_code': 'growth',
-            'group_name': '成长计划',
-            'tasks': tasks,
-        }] if tasks else [])
+        task_groups = _group_tasks(tasks)
         return {
             'uid': uid,
             'nickname': str(account.get('nickname')
@@ -755,7 +1090,7 @@ class MoBookAdapter(GatewayAdapter):
         """
         account = self._require(account_id)
         uid = str(account.get('uid') or '')
-        tk, u = self._tk_uid(account)
+        account, tk, u = await self._ensure_cookie(account)
         if not tk:
             raise PlatformError('该账号没有绑定网页 Cookie，无法读取任务',
                                 status=400, code='no_cookie')
@@ -763,6 +1098,8 @@ class MoBookAdapter(GatewayAdapter):
         timeout = runtime_settings.credits_timeout(self.name)
         cached = self._task_cache(account)
         errors: list[dict] = []
+        web_kwargs = self._web_kwargs(account)
+        task_kwargs = self._task_kwargs(account)
 
         async def read(endpoint: str, coro) -> Any:
             value, err = await self._safe_read(coro)
@@ -774,11 +1111,11 @@ class MoBookAdapter(GatewayAdapter):
         (activity, activity_ok), (tasks_raw, tasks_ok), \
             (stat_raw, stat_ok) = await asyncio.gather(
                 read('checkin/activity', client.checkin_activity(
-                    tk, u, proxy=proxy, timeout=timeout)),
+                    tk, u, proxy=proxy, timeout=timeout, **web_kwargs)),
                 read('activity/tasks', client.fetch_tasks(
-                    tk, u, proxy=proxy, timeout=timeout)),
+                    tk, u, proxy=proxy, timeout=timeout, **task_kwargs)),
                 read('activity/active-stat', client.fetch_active_stat(
-                    tk, u, proxy=proxy, timeout=timeout)),
+                    tk, u, proxy=proxy, timeout=timeout, **web_kwargs)),
             )
 
         rewards_raw: object = None
@@ -790,7 +1127,7 @@ class MoBookAdapter(GatewayAdapter):
             rewards_raw, rewards_ok = await read(
                 'activity/active-rewards',
                 client.fetch_active_rewards(tk, u, stat_id, proxy=proxy,
-                                            timeout=timeout))
+                                            timeout=timeout, **web_kwargs))
 
         tasks_source: list = tasks_raw if tasks_ok and isinstance(
             tasks_raw, list) else []
@@ -805,12 +1142,11 @@ class MoBookAdapter(GatewayAdapter):
             rewards = [_reward_view(item, index)
                        for index, item in enumerate(rewards_raw)
                        if isinstance(item, dict)]
-        elif not stat_ok and isinstance(cached.get('activeRewards'), list):
+        elif not rewards_ok and isinstance(cached.get('activeRewards'), list):
             rewards = [_reward_view(item, index)
                        for index, item in enumerate(cached['activeRewards'])
                        if isinstance(item, dict)]
-        if stat_view is None and not stat_ok and isinstance(
-                cached.get('activeStat'), dict):
+        if stat_view is None and isinstance(cached.get('activeStat'), dict):
             stat_view = _stat_view(cached['activeStat'])
 
         if activity_ok and isinstance(activity, dict):
@@ -922,14 +1258,16 @@ class MoBookAdapter(GatewayAdapter):
     async def _complete_growth_tasks(self, account_id: str,
                                      task_id: str = '') -> dict:
         account = self._require(account_id)
-        tk, u = self._tk_uid(account)
+        account, tk, u = await self._ensure_cookie(account)
         if not tk:
             raise PlatformError('该账号没有绑定网页 Cookie，无法处理成长任务',
                                 status=400, code='no_cookie')
         proxy = self._proxy_for(account)
         timeout = runtime_settings.credits_timeout(self.name)
-        raw_tasks = await client.fetch_tasks(tk, u, proxy=proxy,
-                                             timeout=timeout)
+        web_kwargs = self._web_kwargs(account)
+        raw_tasks = await client.fetch_tasks(
+            tk, u, proxy=proxy, timeout=timeout,
+            **self._task_kwargs(account))
         tasks = [_task_view(item, index)
                  for index, item in enumerate(raw_tasks or [])
                  if isinstance(item, dict)]
@@ -946,8 +1284,12 @@ class MoBookAdapter(GatewayAdapter):
                                     status=404, code='task_not_found')
             targets = [target]
         else:
+            # 活动已结束的任务也进批次：会被判成 skipped，让用户看到
+            # 「为什么这条没动」，而不是悄悄消失。
             targets = [task for task in tasks
-                       if not task.get('done') and task.get('auto')]
+                       if not task.get('done')
+                       and (task.get('auto')
+                            or task.get('manual_reason') == 'expired')]
 
         results: list[dict[str, Any]] = []
         new_count = already_count = skipped_count = fail_count = 0
@@ -956,6 +1298,18 @@ class MoBookAdapter(GatewayAdapter):
             base = {'task_id': str(task.get('task_id') or ''),
                     'title': str(task.get('title') or ''),
                     'status': status}
+            if not task.get('active', True) and status != 'claimed':
+                if explicit:
+                    raise PlatformError(
+                        f'该任务的活动已结束：{base["title"] or base["task_id"]}',
+                        status=400, code='task_expired')
+                results.append({
+                    **base, 'ok': False, 'skipped': True,
+                    'manual_reason': 'expired',
+                    'error': '该任务的活动已结束',
+                })
+                skipped_count += 1
+                continue
             if status == 'claimed':
                 results.append({**base, 'ok': True, 'already': True})
                 already_count += 1
@@ -982,7 +1336,7 @@ class MoBookAdapter(GatewayAdapter):
                 try:
                     updated = await client.claim_task_points(
                         tk, u, user_task_id, activity_id, proxy=proxy,
-                        timeout=timeout)
+                        timeout=timeout, **web_kwargs)
                 except PlatformError as exc:
                     if explicit:
                         raise
@@ -1013,7 +1367,7 @@ class MoBookAdapter(GatewayAdapter):
                     continue
                 try:
                     await client.accept_task(tk, u, activity_id, proxy=proxy,
-                                             timeout=timeout)
+                                             timeout=timeout, **web_kwargs)
                 except PlatformError as exc:
                     if explicit:
                         raise
@@ -1059,16 +1413,18 @@ class MoBookAdapter(GatewayAdapter):
                                      stat_id: object = None) -> dict:
         account = self._require(account_id)
         uid = str(account.get('uid') or '')
-        tk, u = self._tk_uid(account)
+        account, tk, u = await self._ensure_cookie(account)
         if not tk:
             raise PlatformError('该账号没有绑定网页 Cookie，无法兑换奖励',
                                 status=400, code='no_cookie')
         proxy = self._proxy_for(account)
         timeout = runtime_settings.credits_timeout(self.name)
+        web_kwargs = self._web_kwargs(account)
         sid: object = stat_id if stat_id not in (None, '') else None
         if sid is None:
             stat = await client.fetch_active_stat(tk, u, proxy=proxy,
-                                                  timeout=timeout)
+                                                  timeout=timeout,
+                                                  **web_kwargs)
             sid = _stat_view(stat).get('stat_id')
         if sid is None:
             raise PlatformError('墨宝没有返回活跃统计 id', status=502,
@@ -1080,7 +1436,8 @@ class MoBookAdapter(GatewayAdapter):
         if explicit:
             target_id = reward_id
             updated = await client.redeem_active_reward(
-                tk, u, sid, target_id, proxy=proxy, timeout=timeout)
+                tk, u, sid, target_id, proxy=proxy, timeout=timeout,
+                **web_kwargs)
             view = _reward_view(updated) if updated else {}
             reward_num = _int(view.get('reward_id')) or _int(target_id)
             results.append({
@@ -1093,7 +1450,7 @@ class MoBookAdapter(GatewayAdapter):
             redeemed_count = 1
         else:
             raw_rewards = await client.fetch_active_rewards(
-                tk, u, sid, proxy=proxy, timeout=timeout)
+                tk, u, sid, proxy=proxy, timeout=timeout, **web_kwargs)
             rewards = [_reward_view(item, index)
                        for index, item in enumerate(raw_rewards or [])
                        if isinstance(item, dict)]
@@ -1107,7 +1464,8 @@ class MoBookAdapter(GatewayAdapter):
                 rid = _int(item.get('reward_id'))
                 try:
                     updated = await client.redeem_active_reward(
-                        tk, u, sid, rid, proxy=proxy, timeout=timeout)
+                        tk, u, sid, rid, proxy=proxy, timeout=timeout,
+                        **web_kwargs)
                 except PlatformError as exc:
                     results.append({
                         'ok': False, 'reward_id': rid,
@@ -1154,7 +1512,7 @@ class MoBookAdapter(GatewayAdapter):
                            date_value: object) -> dict:
         account = self._require(account_id)
         uid = str(account.get('uid') or '')
-        tk, u = self._tk_uid(account)
+        account, tk, u = await self._ensure_cookie(account)
         if not tk:
             raise PlatformError('该账号没有绑定网页 Cookie，无法补签',
                                 status=400, code='no_cookie')
@@ -1162,7 +1520,8 @@ class MoBookAdapter(GatewayAdapter):
         proxy = self._proxy_for(account)
         timeout = runtime_settings.credits_timeout(self.name)
         result = await client.makeup_active_record(
-            tk, u, makeup_time, proxy=proxy, timeout=timeout)
+            tk, u, makeup_time, proxy=proxy, timeout=timeout,
+            **self._web_kwargs(account))
         self._credits.pop(uid, None)
         snapshot = await self.task_status(account_id)
         ok = result.get('makeup') is not False \
@@ -1181,7 +1540,7 @@ class MoBookAdapter(GatewayAdapter):
     async def credits(self, account_id: str) -> dict:
         account = self._require(account_id)
         uid = str(account.get('uid') or '')
-        tk, u = self._tk_uid(account)
+        account, tk, u = await self._ensure_cookie(account)
         if not tk:
             raise PlatformError('该账号没有绑定网页 Cookie，无法查询墨滴',
                                 status=400, code='no_cookie')
@@ -1190,7 +1549,8 @@ class MoBookAdapter(GatewayAdapter):
             return cached[1]
         data = await client.fetch_balance(
             tk, u, proxy=self._proxy_for(account),
-            timeout=runtime_settings.credits_timeout(self.name))
+            timeout=runtime_settings.credits_timeout(self.name),
+            **self._web_kwargs(account))
         cstate = account.get('checkin')
         checked_in = (isinstance(cstate, dict)
                       and str(cstate.get('checked_day') or '') == _today())
@@ -1223,7 +1583,7 @@ class MoBookAdapter(GatewayAdapter):
             'entitlement': None,
             'errors': [],
         }
-        if self._tk_uid(account)[0]:
+        if self._tk_uid(account)[0] or account.get('botToken'):
             try:
                 snap = await self.credits(account_id)
             except PlatformError as exc:

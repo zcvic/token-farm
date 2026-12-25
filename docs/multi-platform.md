@@ -3713,13 +3713,24 @@ x-runable-device: dweb/a69d4f72ddd711c660237adaf5c76287ac5473f5
 | 字段 | 说明 |
 | --- | --- |
 | `apiKey` | 调模型网关；没有也能对话（走网页会话） |
-| `cookie` | 网页 Cookie（`_tk` / `_uid`），网页会话、墨点积分与签到 |
+| `cookie` | 网页 Cookie（`_tk` / `_uid` / `_oid`），网页会话、墨点积分与签到 |
+| `botToken` | 桌面客户端 `mobook.json` 的登录态；可换与 `_tk` 同权的 user token |
 
 - 网页接口在 `https://api-gateway.shuwenda.com`，每个请求带 `appKey` 与
   `MD5(排序 key+value + APP_SECRET).toUpperCase()` 签名；
 - 整段 Cookie / 裸 Key 都支持（两个能力位都打开）；
+- 「从本机导入」读三处：Cookie 库（`Partitions/ai/Network/Cookies`，DPAPI +
+  AES-256-GCM）、`~/.mobook-harness/.credentials.yaml` 的 `MOBOOK_API_KEY`、
+  `~/.mobook-harness/mobook.json` 的 `account` / `hardware` 运行态；
+- 只导入到 `botToken` 也能用：刷新 / 签到 / 查余额时会先换 user token 并
+  落盘成 Cookie，Cookie 库被客户端独占读不到时仍可恢复网页会话；
+- 桌面端 `account.appId` 映射：100 → 网页作用域 40；110 → Windows 200 /
+  macOS 210；`getApiKeyConfigDetail` 带设备指纹（`hardware.fingerprint`）时
+  若该设备未登记会回 `code 2022`，此时去掉设备字段重试，不伪造设备；
 - 网页作用域取不到 API Key 是常态（`openClawProviders:null`），此时账号
-  只能走网页会话，不算登录失效。
+  只能走网页会话，不算登录失效；
+- 测试环境（`mobook.json` 的 `environment=test`）走
+  `https://api-gateway.mobook.vip` 与 `https://model-gateway.shuwenda.icu/v1`。
 
 ### 22.3 积分与签到
 
@@ -3730,6 +3741,15 @@ x-runable-device: dweb/a69d4f72ddd711c660237adaf5c76287ac5473f5
 - 成长计划任务：`/activity/queryUserTaskList` → `/activity/addUserTask`
   （领取任务）/ `/activity/earnUserTaskPoint`（领墨滴）；任务需在客户端完成，
   服务端只展示状态、领取任务与领取已完成奖励；
+  - 状态语义：`0 Init` 待领取 → 面板给「领取任务」（`action='accept'`）；
+    `1 Doing` 进行中 → 需去客户端实际用一次，标 `manual_reason='client'`；
+    `2 Completed` 已完成 → 给「领取墨滴」（`action='claim'`）；`3 Claimed`
+    已领取 → 完成态，无按钮；
+  - 分组按 `activity.activityType`：7/10 → 专家与技能、8 → 效率工具、12 →
+    笔记、9 → 客户端与小程序、11 → 公众号与互动，其余归「其它任务」；
+  - 活动过期（`activity.status` 非启用，或 `startTime`/`endTime` 不在当前
+    时间窗）判断 `active=false`，标 `manual_reason='expired'`，不再给按钮；
+    显式指定过期任务会抛 `task_expired`，批量动作跳过并计入 `skipped_count`；
 - 活跃奖励与补签：`/activity/queryUserActiveStat` →
   `/activity/queryUserActiveRewardList` → `/activity/redeemUserActiveReward`
   （Day7/14/28 档位发墨滴 + 补登卡）；`/activity/makeupUserActiveRecord`

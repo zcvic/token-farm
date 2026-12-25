@@ -34,8 +34,10 @@ from . import constants as C
 
 __all__ = ['sign_of', 'chat', 'open_chat', 'fetch_models', 'fetch_balance',
            'checkin_activity', 'claim_checkin', 'fetch_user', 'fetch_model_show',
-           'fetch_bots', 'fetch_api_key', 'ensure_bot', 'assistant_text',
-           'harness_question', 'prompt_from_messages', 'agent_chat']
+           'fetch_bots', 'fetch_api_key', 'fetch_api_key_config',
+           'exchange_user_token', 'app_id_for_api', 'ensure_bot',
+           'assistant_text', 'harness_question', 'prompt_from_messages',
+           'agent_chat']
 
 
 # ── 签名 ────────────────────────────────────────────────────
@@ -69,6 +71,105 @@ def _auth_key(auth: object) -> str:
 def _tk_uid(auth: object) -> tuple[str, str]:
     data = auth if isinstance(auth, dict) else {}
     return str(data.get('tk') or '').strip(), str(data.get('uid') or '').strip()
+
+
+def _int(value: object, default: int = 0) -> int:
+    if isinstance(value, bool) or value in (None, ''):
+        return default
+    try:
+        return int(float(value))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+
+
+def _is_desktop_os(platform: object) -> bool:
+    text = str(platform or '').strip().lower()
+    return text in ('win32', 'windows', 'linux', 'desktop') \
+        or text.startswith(('win', 'darwin', 'mac')) \
+        or text in ('macos', 'osx')
+
+
+def _is_mac_os(platform: object) -> bool:
+    text = str(platform or '').strip().lower()
+    return text in ('darwin', 'macos', 'mac', 'osx') \
+        or text.startswith('darwin')
+
+
+def app_id_for_api(app_id: object, platform: object = 'win32') -> int:
+    """客户端 `account.appId` → 网页接口 `_appId`。
+
+    桌面客户端 0.5.14：100（网页）→ 40；110（桌面）→ Windows 200 / macOS 210；
+    其它数值原样返回；未知时按桌面作用域（Windows 200）兜底。
+    """
+    value = _int(app_id, 0)
+    if value == C.WEB_CLIENT_APP_ID:
+        return C.APP_ID
+    if value == C.DESKTOP_CLIENT_APP_ID:
+        return C.MAC_DESKTOP_APP_ID if _is_mac_os(platform) \
+            else C.WIN_DESKTOP_APP_ID
+    if value > 0:
+        return value
+    return C.MAC_DESKTOP_APP_ID if _is_mac_os(platform) \
+        else C.WIN_DESKTOP_APP_ID
+
+
+def _desktop_header_platform(platform: object) -> str:
+    text = str(platform or '').strip()
+    if not text:
+        return 'desktop'
+    if _is_desktop_os(text):
+        return 'desktop'
+    return text
+
+
+def _environment(auth: object) -> str:
+    data = auth if isinstance(auth, dict) else {}
+    return str(data.get('environment') or '').strip().lower()
+
+
+def _model_gateway(auth: object = None) -> str:
+    data = auth if isinstance(auth, dict) else {}
+    base = str(data.get('model_base_url') or '').strip()
+    if base:
+        return base.rstrip('/')
+    if _environment(data) == 'test':
+        return C.TEST_MODEL_GATEWAY
+    return C.MODEL_GATEWAY
+
+
+def _web_ctx(auth: object) -> dict:
+    """把 auth 里非默认的网页上下文转成 `_web_call` 可选参数。
+
+    默认生产网关 / org 1000 / domain 1000 不下发任何额外参数，保持老账号与
+    离线测试的调用形状不变。
+    """
+    data = auth if isinstance(auth, dict) else {}
+    out: dict = {}
+    org_id = _int(data.get('org_id') or data.get('orgId'), 0)
+    if org_id and org_id != C.ORG_ID:
+        out['org_id'] = org_id
+    domain_id = _int(data.get('domain_id') or data.get('domainId'), 0)
+    if domain_id and domain_id != C.DOMAIN_ID:
+        out['domain_id'] = domain_id
+    base = str(data.get('base_url') or data.get('gatewayBaseUrl')
+               or data.get('apiGatewayBaseUrl') or '').strip()
+    if base and base.rstrip('/') != C.GATEWAY:
+        out['base_url'] = base.rstrip('/')
+    elif not base and _environment(data) == 'test':
+        out['base_url'] = C.TEST_GATEWAY
+    return out
+
+
+# 用桌面客户端 botToken 换来的 user token 缓存：(bot, uid, org, app) → (到期, token)
+_USER_TOKEN_CACHE: dict[tuple, tuple[float, str]] = {}
+_KEY_CONFIG_CACHE: dict[tuple[str, str], tuple[float, dict]] = {}
+
+
+def clear_caches() -> None:
+    """测试 / 重新导入时清掉进程内缓存。"""
+    _USER_TOKEN_CACHE.clear()
+    _KEY_CONFIG_CACHE.clear()
+    _BOT_CACHE.clear()
 
 
 # ── 业务错误 / 额度耗尽识别 ─────────────────────────────────
@@ -118,7 +219,7 @@ def _payload_text(payload: object, text: str = '', *,
     if isinstance(payload, (dict, list)):
         said = str(gw.error_text(payload, '') or '').strip()
         if said:
-            said = gw.field_said(said, secrets=secrets)
+            said = gw.body_said(said, secrets=secrets)
     if not said:
         said = gw.body_said(text, secrets=secrets)
     return said
@@ -242,7 +343,7 @@ async def fetch_models(auth: object, *, proxy: str | None = None,
         raise PlatformError('MoBook 账号缺少 API Key', status=401,
                             code='login_expired')
     try:
-        payload = await gw.get_json(C.MODEL_GATEWAY + C.MODELS_PATH,
+        payload = await gw.get_json(_model_gateway(auth) + C.MODELS_PATH,
                                     headers=_gw_headers(key), proxy=proxy,
                                     timeout=timeout, lane='mobook', label='MoBook')
     except PlatformError as exc:
@@ -258,7 +359,7 @@ async def chat(auth: object, payload: dict, *, proxy: str | None = None,
     key = _auth_key(auth)
     if key:
         try:
-            data = await gw.chat_json(C.MODEL_GATEWAY + C.CHAT_PATH,
+            data = await gw.chat_json(_model_gateway(auth) + C.CHAT_PATH,
                                       headers=_gw_headers(key), body=payload,
                                       proxy=proxy, timeout=timeout,
                                       lane='mobook', label='MoBook')
@@ -271,6 +372,7 @@ async def chat(auth: object, payload: dict, *, proxy: str | None = None,
             raise PlatformError(quota_text, status=402,
                                 code='credits_exhausted', payload=data)
         return data
+    auth = await _resolve_auth(auth)
     return await agent_chat(auth, payload, proxy=proxy, timeout=timeout)
 
 
@@ -411,12 +513,13 @@ async def open_chat(auth: object, payload: dict, *, proxy: str | None = None,
         headers = {**_gw_headers(key), 'Accept': 'text/event-stream'}
         try:
             response = await gw.open_stream(
-                C.MODEL_GATEWAY + C.CHAT_PATH, headers=headers, body=payload,
-                proxy=proxy, idle_timeout=idle_timeout, lane='mobook',
-                label='MoBook')
+                _model_gateway(auth) + C.CHAT_PATH, headers=headers,
+                body=payload, proxy=proxy, idle_timeout=idle_timeout,
+                lane='mobook', label='MoBook')
         except PlatformError as exc:
             raise _map_gateway_error(exc, secrets=(key,)) from exc
         return await _peek_gateway_stream(response, secrets=(key,))
+    auth = await _resolve_auth(auth)
     # 先把会话建起来：凭据 / 模型错误在这一步就以真实状态码抛出去，而不是
     # 变成流里的错误帧。
     budget = _agent_budget(idle_timeout)
@@ -439,6 +542,13 @@ def _web_error(payload: object, status: int, text: str, *,
         return PlatformError(message or '墨宝额度不足，请充值',
                              status=402, code='credits_exhausted',
                              payload=payload)
+    if status == 429 or code_text == '429':
+        return PlatformError(message, status=429, code='rate_limited',
+                             payload=payload)
+    # 上游 5xx（含 HTML 错误页 / JSON 错误信封）统一按上游故障，不误报 400。
+    if status >= 500 or code_text in ('500', '502', '503', '504'):
+        return PlatformError(message, status=502, code='upstream_error',
+                             payload=payload)
     return PlatformError(message, status=400, code='web_error', payload=payload)
 
 
@@ -446,14 +556,21 @@ async def _web_call(path: str, *, tk: str, uid: str, data: dict | None = None,
                     method: str = 'POST', proxy: str | None = None,
                     timeout: float = C.WEB_TIMEOUT,
                     app_id: int | None = None,
-                    platform: str | None = None) -> object:
+                    platform: str | None = None,
+                    org_id: object = 0,
+                    domain_id: object = 0,
+                    base_url: str = '',
+                    anonymous: bool = False) -> object:
     tk = str(tk or '').strip()
-    if not tk:
+    if not tk and not anonymous:
         raise PlatformError('缺少墨宝 Cookie（_tk）', status=401,
                             code='login_expired')
     scope_app = C.APP_ID if app_id is None else int(app_id)
-    meta = {'_orgId': C.ORG_ID, '_domainId': C.DOMAIN_ID, '_appId': scope_app,
-            '_userId': int(uid) if str(uid or '').isdigit() else 0}
+    org = _int(org_id, 0) or C.ORG_ID
+    domain = _int(domain_id, 0) or C.DOMAIN_ID
+    user_id = int(uid) if str(uid or '').isdigit() else 0
+    meta = {'_orgId': org, '_domainId': domain, '_appId': scope_app,
+            '_userId': user_id}
     body = {**meta, **(data or {})}
     timestamp = int(time.time() * 1000)
     sign = sign_of(body, timestamp, path)
@@ -463,7 +580,6 @@ async def _web_call(path: str, *, tk: str, uid: str, data: dict | None = None,
                        for k, v in query_src.items()})
     headers = {
         'content-type': 'application/json',
-        'authorization': tk,
         'appkey': C.APP_KEY,
         'sign': sign,
         'timestamp': str(timestamp),
@@ -472,11 +588,14 @@ async def _web_call(path: str, *, tk: str, uid: str, data: dict | None = None,
         'platform': platform or 'web',
         'source_system': 'dcg-agent-web',
         'app_version': C.VERSION,
-        'user_id': str(meta['_userId']),
-        'org_id': str(meta['_orgId']),
+        'user_id': str(user_id),
+        'org_id': str(org),
         'User-Agent': C.UA,
     }
-    url = f'{C.GATEWAY}{path}?{query}'
+    if tk:
+        headers['authorization'] = tk
+    gateway = str(base_url or '').strip().rstrip('/') or C.GATEWAY
+    url = f'{gateway}{path}?{query}'
     try:
         async with config.http_client(
                 httpx.Timeout(timeout, connect=10),
@@ -490,40 +609,118 @@ async def _web_call(path: str, *, tk: str, uid: str, data: dict | None = None,
     except httpx.HTTPError as exc:
         raise gw.network_error('墨宝网页接口', exc) from exc
     text = response.text
+    secrets = (tk,) if tk else ()
     if not text.strip():
-        if response.status_code == 401:
+        if response.status_code in (401, 403):
             raise PlatformError('墨宝登录态已失效', status=401,
                                 code='login_expired')
+        if response.status_code >= 400:
+            raise _web_error(None, response.status_code, text, secrets=secrets)
         return None
     payload = gw.json_or_none(response)
     if payload is None:
-        said = gw.body_said(text, secrets=(tk,))
+        said = gw.body_said(text, secrets=secrets)
         raise PlatformError('墨宝接口返回的不是 JSON'
                             + (f'：{said}' if said else ''),
                             status=502, code='bad_upstream')
     code = payload.get('code') if isinstance(payload, dict) else None
-    if response.status_code == 401 or code in (401, '401') \
-            or any(k in str(payload.get('message') or '')
-                   for k in _AUTH_MARKERS):
-        raise _web_error(payload, response.status_code, text, secrets=(tk,))
-    if _is_quota_code(code) or _is_error_envelope(payload):
-        raise _web_error(payload, response.status_code, text, secrets=(tk,))
+    message = str(payload.get('message') or '') \
+        if isinstance(payload, dict) else ''
+    if response.status_code >= 400 or response.status_code in (401, 403) \
+            or code in (401, 403, '401', '403') \
+            or any(k in message for k in _AUTH_MARKERS) \
+            or _is_quota_code(code) or _is_error_envelope(payload):
+        raise _web_error(payload, response.status_code, text, secrets=secrets)
     return payload.get('data') if isinstance(payload, dict) else None
 
 
+async def exchange_user_token(bot_token: str, uid: str, *,
+                              org_id: object = 0, domain_id: object = 0,
+                              app_id: object = 0, platform: object = 'win32',
+                              proxy: str | None = None,
+                              timeout: float = C.WEB_TIMEOUT,
+                              force: bool = False) -> dict:
+    """桌面客户端 `botToken` → 与网页 `_tk` 同权的 user token（默认 14 天）。
+
+    不需要 Cookie，请求本身也走同一套 appKey/sign 签名。返回
+    `{token, uid, orgId, expiresAt, expirationSeconds}`；客户端 0.5.14 的
+    `mobook.json#account.botToken` 即此凭据。Cookie 库读不到时可据此恢复会话。
+    """
+    bot = str(bot_token or '').strip()
+    if not bot:
+        raise PlatformError('缺少 MoBook 桌面端登录态（botToken）',
+                            status=401, code='login_expired')
+    scope_app = app_id_for_api(
+        app_id or C.DESKTOP_CLIENT_APP_ID, platform or 'win32')
+    org = _int(org_id, 0) or C.ORG_ID
+    domain = _int(domain_id, 0) or C.DOMAIN_ID
+    cache_key = (bot, str(uid or ''), org, domain, scope_app)
+    hit = _USER_TOKEN_CACHE.get(cache_key)
+    if hit and not force and hit[0] > time.time():
+        return {'token': hit[1], 'uid': str(uid or ''), 'orgId': org,
+                'expiresAt': int(hit[0]), 'expirationSeconds': 0}
+    data = await _web_call(
+        C.USER_TOKEN_PATH, tk='', uid=str(uid or ''),
+        data={'botToken': bot}, app_id=scope_app,
+        platform=_desktop_header_platform(platform), org_id=org,
+        domain_id=domain, anonymous=True, proxy=proxy, timeout=timeout)
+    row = data if isinstance(data, dict) else {}
+    token = str(row.get('token') or '').strip()
+    if not token:
+        raise PlatformError('墨宝没有返回用户会话令牌', status=502,
+                            code='bad_upstream')
+    expires_seconds = _int(row.get('expirationSeconds'), 0)
+    expires_at = _int(row.get('expirationDate'), 0)
+    if expires_at > 10 ** 12:
+        expires_at = expires_at // 1000
+    ttl = expires_seconds if expires_seconds > 0 else 3600
+    if expires_at > time.time():
+        ttl = min(ttl, max(60, int(expires_at - time.time())))
+    ttl = max(60, min(ttl - 60, 6 * 3600))
+    _USER_TOKEN_CACHE[cache_key] = (time.time() + ttl, token)
+    resolved_uid = str(row.get('userId') or uid or '').strip()
+    return {
+        'token': token,
+        'uid': resolved_uid,
+        'orgId': _int(row.get('orgId'), org),
+        'expiresAt': expires_at,
+        'expirationSeconds': expires_seconds,
+    }
+
+
+async def _resolve_auth(auth: object) -> dict:
+    """网页会话凭据补齐：只有 `bot_token` 时先换 user token（结果带缓存）。"""
+    data = dict(auth) if isinstance(auth, dict) else {}
+    if _auth_key(data) or _tk_uid(data)[0]:
+        return data
+    bot = str(data.get('bot_token') or data.get('botToken') or '').strip()
+    if not bot:
+        return data
+    uid = str(data.get('uid') or data.get('userId') or '').strip()
+    token = await exchange_user_token(
+        bot, uid, org_id=data.get('org_id') or data.get('orgId'),
+        domain_id=data.get('domain_id') or data.get('domainId'),
+        app_id=data.get('app_id') or data.get('appId') or 0,
+        platform=data.get('platform') or 'win32')
+    data['tk'] = token['token']
+    if not data.get('uid'):
+        data['uid'] = token['uid']
+    return data
+
+
 async def fetch_user(tk: str, uid: str, *, proxy: str | None = None,
-                     timeout: float = C.WEB_TIMEOUT) -> dict:
+                     timeout: float = C.WEB_TIMEOUT, **ctx) -> dict:
     data = await _web_call(C.USER_PATH, tk=tk, uid=uid, proxy=proxy,
-                           timeout=timeout)
+                           timeout=timeout, **ctx)
     return data if isinstance(data, dict) else {}
 
 
 async def fetch_balance(tk: str, uid: str, *, proxy: str | None = None,
-                        timeout: float = C.WEB_TIMEOUT) -> dict:
+                        timeout: float = C.WEB_TIMEOUT, **ctx) -> dict:
     data = await _web_call(C.POINT_PATH, tk=tk, uid=uid,
                            data={'accountType': '10', 'userId': int(uid)
                                  if str(uid).isdigit() else 0},
-                           proxy=proxy, timeout=timeout)
+                           proxy=proxy, timeout=timeout, **ctx)
     data = data if isinstance(data, dict) else {}
     amount = data.get('pointAmount')
     try:
@@ -535,11 +732,12 @@ async def fetch_balance(tk: str, uid: str, *, proxy: str | None = None,
 
 
 async def checkin_activity(tk: str, uid: str, *, proxy: str | None = None,
-                           timeout: float = C.WEB_TIMEOUT) -> dict | None:
+                           timeout: float = C.WEB_TIMEOUT,
+                           **ctx) -> dict | None:
     data = await _web_call(C.CHECKIN_ACTIVITY_PATH, tk=tk, uid=uid,
                            data={'userId': int(uid) if str(uid).isdigit() else 0,
                                  'appId': C.APP_ID, '_appId': C.APP_ID},
-                           proxy=proxy, timeout=timeout)
+                           proxy=proxy, timeout=timeout, **ctx)
     data = data if isinstance(data, dict) else {}
     activity = data.get('activity')
     if not isinstance(activity, dict) or activity.get('activityId') is None:
@@ -566,11 +764,11 @@ async def checkin_activity(tk: str, uid: str, *, proxy: str | None = None,
 
 async def claim_checkin(tk: str, uid: str, activity_id: int, *,
                         proxy: str | None = None,
-                        timeout: float = C.WEB_TIMEOUT) -> object:
+                        timeout: float = C.WEB_TIMEOUT, **ctx) -> object:
     return await _web_call(C.CHECKIN_CLAIM_PATH, tk=tk, uid=uid,
                            data={'userId': int(uid) if str(uid).isdigit() else 0,
                                  'activityId': int(activity_id)},
-                           proxy=proxy, timeout=timeout)
+                           proxy=proxy, timeout=timeout, **ctx)
 
 
 # ── 成长计划任务 / 活跃奖励 / 补签 ──────────────────────────
@@ -605,8 +803,55 @@ _REWARD_STATUS = {1: 'available', 2: 'redeemed', 3: 'used'}
 _REWARD_TIERS = {1: '入门档', 2: '进阶档', 3: '巅峰档'}
 
 
+def _wall_time(value: object) -> float:
+    """`2026-12-01 00:00:00` / ISO / 秒或毫秒时间戳 → epoch 秒（认不出返回 0）。"""
+    if isinstance(value, bool) or value is None:
+        return 0.0
+    if isinstance(value, (int, float)):
+        number = float(value)
+        return number / 1000 if number > 1e12 else number
+    text = str(value).strip()
+    if not text:
+        return 0.0
+    if re.fullmatch(r'\d+(?:\.\d+)?', text):
+        number = float(text)
+        return number / 1000 if number > 1e12 else number
+    for fmt in ('%Y-%m-%d %H:%M:%S', '%Y-%m-%dT%H:%M:%S'):
+        try:
+            return time.mktime(time.strptime(text[:19], fmt))
+        except ValueError:
+            continue
+    return 0.0
+
+
+def activity_active(activity: object) -> bool:
+    """活动是否仍在有效期内（`status=1` 且当前时间落在起止之间）。
+
+    作用域两端各放宽一天：上游时间是北京时间，服务端可能跑在 UTC，跨时区
+    比较差几个小时不该把一个当天到期的活动误判成已结束。
+    """
+    if not isinstance(activity, dict):
+        return True
+    status = activity.get('status')
+    if status not in (None, '', 1, '1'):
+        return False
+    now = time.time()
+    start = _wall_time(activity.get('startTime'))
+    if start and now < start - 86400:
+        return False
+    end = _wall_time(activity.get('endTime'))
+    if end and now > end + 86400:
+        return False
+    return True
+
+
 def normalize_task(row: object, index: int = 0) -> dict | None:
-    """成长任务原始行 → 保留原字段 + 归一化字段（状态 / 奖励 / 进度）。"""
+    """成长任务原始行 → 保留原字段 + 归一化字段（状态 / 奖励 / 进度）。
+
+    `status` 是 `userTaskRecord.status`：0 待领取（还没有 record）、1 进行中、
+    2 已完成待领墨滴、3 已领取。`active` 表示活动本身还在有效期内——活动
+    下线后即使记录是 2 也不该再让用户点「领取」。
+    """
     if not isinstance(row, dict):
         return None
     out = dict(row)
@@ -664,6 +909,8 @@ def normalize_task(row: object, index: int = 0) -> dict | None:
         'activity_type': _int_or_none(activity.get('activityType')),
         'progress_current': current,
         'progress_target': target,
+        'sort_no': _int_or_none(out.get('sort')),
+        'active': activity_active(activity),
         'ext': ext,
         'condition': condition,
     })
@@ -672,14 +919,14 @@ def normalize_task(row: object, index: int = 0) -> dict | None:
 
 async def fetch_tasks(tk: str, uid: str, *, platform: str = 'web',
                       app_version: str = '', proxy: str | None = None,
-                      timeout: float = C.WEB_TIMEOUT) -> list[dict]:
+                      timeout: float = C.WEB_TIMEOUT, **ctx) -> list[dict]:
     """成长计划任务清单（`/activity/queryUserTaskList`）。"""
     data: dict[str, object] = {'userId': _uid_value(uid),
                                'platform': platform or 'web'}
     if str(app_version or '').strip():
         data['appVersion'] = str(app_version).strip()
     rows = await _web_call(C.QUERY_TASK_LIST_PATH, tk=tk, uid=uid, data=data,
-                           proxy=proxy, timeout=timeout)
+                           proxy=proxy, timeout=timeout, **ctx)
     out: list[dict] = []
     for index, row in enumerate(rows if isinstance(rows, list) else []):
         task = normalize_task(row, index)
@@ -690,24 +937,25 @@ async def fetch_tasks(tk: str, uid: str, *, platform: str = 'web',
 
 async def accept_task(tk: str, uid: str, activity_id: object, *,
                       proxy: str | None = None,
-                      timeout: float = C.WEB_TIMEOUT) -> dict | None:
+                      timeout: float = C.WEB_TIMEOUT, **ctx) -> dict | None:
     """领取 / 开始一个 `todo` 成长任务（`/activity/addUserTask`）。"""
     data = await _web_call(
         C.ADD_USER_TASK_PATH, tk=tk, uid=uid,
         data={'userId': _uid_value(uid), 'activityId': activity_id},
-        proxy=proxy, timeout=timeout)
+        proxy=proxy, timeout=timeout, **ctx)
     return normalize_task(data, 0) if isinstance(data, dict) else None
 
 
 async def claim_task_points(tk: str, uid: str, user_task_id: object,
                             activity_id: object, *, proxy: str | None = None,
-                            timeout: float = C.WEB_TIMEOUT) -> dict | None:
+                            timeout: float = C.WEB_TIMEOUT,
+                            **ctx) -> dict | None:
     """领取已完成成长任务的墨滴（`/activity/earnUserTaskPoint`）。"""
     data = await _web_call(
         C.EARN_USER_TASK_POINT_PATH, tk=tk, uid=uid,
         data={'userId': _uid_value(uid), 'userTaskId': user_task_id,
               'activityId': activity_id},
-        proxy=proxy, timeout=timeout)
+        proxy=proxy, timeout=timeout, **ctx)
     return normalize_task(data, 0) if isinstance(data, dict) else None
 
 
@@ -777,20 +1025,22 @@ def normalize_active_stat(data: object) -> dict:
 
 
 async def fetch_active_stat(tk: str, uid: str, *, proxy: str | None = None,
-                            timeout: float = C.WEB_TIMEOUT) -> dict:
+                            timeout: float = C.WEB_TIMEOUT,
+                            **ctx) -> dict:
     data = await _web_call(C.ACTIVE_STAT_PATH, tk=tk, uid=uid,
                            data={'userId': _uid_value(uid)},
-                           proxy=proxy, timeout=timeout)
+                           proxy=proxy, timeout=timeout, **ctx)
     return normalize_active_stat(data)
 
 
 async def fetch_active_rewards(tk: str, uid: str, stat_id: object, *,
                                proxy: str | None = None,
-                               timeout: float = C.WEB_TIMEOUT) -> list[dict]:
+                               timeout: float = C.WEB_TIMEOUT,
+                               **ctx) -> list[dict]:
     rows = await _web_call(
         C.ACTIVE_REWARD_LIST_PATH, tk=tk, uid=uid,
         data={'userActiveStatId': stat_id},
-        proxy=proxy, timeout=timeout)
+        proxy=proxy, timeout=timeout, **ctx)
     out: list[dict] = []
     for index, row in enumerate(rows if isinstance(rows, list) else []):
         reward = normalize_active_reward(row, index)
@@ -802,34 +1052,37 @@ async def fetch_active_rewards(tk: str, uid: str, stat_id: object, *,
 async def redeem_active_reward(tk: str, uid: str, stat_id: object,
                                reward_id: object, *,
                                proxy: str | None = None,
-                               timeout: float = C.WEB_TIMEOUT) -> dict | None:
+                               timeout: float = C.WEB_TIMEOUT,
+                               **ctx) -> dict | None:
     data = await _web_call(
         C.REDEEM_ACTIVE_REWARD_PATH, tk=tk, uid=uid,
         data={'userActiveStatId': stat_id,
               'userActiveRewardId': reward_id},
-        proxy=proxy, timeout=timeout)
+        proxy=proxy, timeout=timeout, **ctx)
     return normalize_active_reward(data, 0) if isinstance(data, dict) else None
 
 
 async def makeup_active_record(tk: str, uid: str, makeup_time: str, *,
                                proxy: str | None = None,
-                               timeout: float = C.WEB_TIMEOUT) -> dict:
+                               timeout: float = C.WEB_TIMEOUT,
+                               **ctx) -> dict:
     data = await _web_call(
         C.MAKEUP_ACTIVE_RECORD_PATH, tk=tk, uid=uid,
         data={'userId': _uid_value(uid), 'makeupTime': str(makeup_time)},
-        proxy=proxy, timeout=timeout)
+        proxy=proxy, timeout=timeout, **ctx)
     return data if isinstance(data, dict) and data else {'makeup': True}
 
 
 async def fetch_active_records(tk: str, uid: str, *,
                                current_month: object = None,
                                proxy: str | None = None,
-                               timeout: float = C.WEB_TIMEOUT) -> list[dict]:
+                               timeout: float = C.WEB_TIMEOUT,
+                               **ctx) -> list[dict]:
     data: dict[str, object] = {'userId': _uid_value(uid)}
     if current_month is not None:
         data['currentMonth'] = current_month
     rows = await _web_call(C.ACTIVE_LIST_PATH, tk=tk, uid=uid, data=data,
-                           proxy=proxy, timeout=timeout)
+                           proxy=proxy, timeout=timeout, **ctx)
     out: list[dict] = []
     for index, row in enumerate(rows if isinstance(rows, list) else []):
         if not isinstance(row, dict):
@@ -871,7 +1124,8 @@ query_user_active_list = fetch_active_records
 # ── 在售模型与倍率 ─────────────────────────────────────────
 async def fetch_model_show(tk: str, uid: str, *, agent_id: int = C.DEFAULT_AGENT_ID,
                            proxy: str | None = None,
-                           timeout: float = C.MODELS_TIMEOUT) -> list[dict]:
+                           timeout: float = C.MODELS_TIMEOUT,
+                           **ctx) -> list[dict]:
     """网页模型选择器那份清单：`modelCode` / `name` / `multiplier` / `isDefault`。
 
     这是**在售**的目录（含倍率），与模型网关 `/v1/models` 的 62 个 id 不同：
@@ -879,7 +1133,7 @@ async def fetch_model_show(tk: str, uid: str, *, agent_id: int = C.DEFAULT_AGENT
     """
     data = await _web_call(C.MODEL_SHOW_PATH, tk=tk, uid=uid,
                            data={'agentId': int(agent_id)}, method='GET',
-                           proxy=proxy, timeout=timeout)
+                           proxy=proxy, timeout=timeout, **ctx)
     rows = data if isinstance(data, list) else []
     out: list[dict] = []
     for row in rows:
@@ -891,8 +1145,12 @@ async def fetch_model_show(tk: str, uid: str, *, agent_id: int = C.DEFAULT_AGENT
         out.append({
             'id': model_id,
             'name': str(row.get('name') or '').strip(),
+            'description': str(row.get('description') or '').strip(),
             'multiplier': _num(row.get('multiplier')),
             'default': row.get('isDefault') is True,
+            'sort_no': _int(row.get('sortNo'), 0),
+            'labels': [str(x) for x in row.get('labels') or []
+                       if isinstance(x, (str, int, float))],
         })
     return out
 
@@ -931,10 +1189,10 @@ def _bot_rows(data: object) -> list[dict]:
 
 
 async def fetch_bots(tk: str, uid: str, *, proxy: str | None = None,
-                     timeout: float = C.WEB_TIMEOUT) -> list[dict]:
+                     timeout: float = C.WEB_TIMEOUT, **ctx) -> list[dict]:
     data = await _web_call(C.BOT_LIST_PATH, tk=tk, uid=uid,
                            data={'userId': int(uid) if str(uid).isdigit() else 0},
-                           proxy=proxy, timeout=timeout)
+                           proxy=proxy, timeout=timeout, **ctx)
     return _bot_rows(data)
 
 
@@ -973,40 +1231,125 @@ def _pick_api_key(providers: object) -> str:
     return ''
 
 
-async def fetch_api_key(tk: str, uid: str, *, proxy: str | None = None,
-                        timeout: float = C.WEB_TIMEOUT) -> str:
-    """用网页 Cookie 尝试取账号级 API Key（优先网页作用域、再桌面作用域）。
+def _normalize_api_key_config(data: object) -> dict | None:
+    if not isinstance(data, dict):
+        return None
+    provider = data.get('openClawProviders')
+    key = _pick_api_key(provider)
+    if not key:
+        return None
+    rows = provider.get('models') if isinstance(provider, dict) else None
+    if not isinstance(rows, list) and isinstance(data.get('models'), list):
+        rows = data.get('models')
+    return {
+        'apiKey': key,
+        'baseUrl': str((provider or {}).get('baseUrl') or '').strip()
+        if isinstance(provider, dict) else '',
+        'api': str((provider or {}).get('api') or '').strip()
+        if isinstance(provider, dict) else '',
+        'defaultModel': str(data.get('defaultModel') or '').strip(),
+        'models': rows if isinstance(rows, list) else [],
+        'userId': _int(data.get('userId'), 0),
+        'status': _int(data.get('status'), 0),
+    }
 
-    网页作用域（_appId 40）常返回 `openClawProviders: null`，桌面作用域
-    （_appId 200 / platform:desktop）才有 Key；两者都可能没有——这时返回空串，
-    账号回落网页会话，不报错（不是登录失效）。不伪造 / 新建设备去骗 Key。
+
+def _device_mismatch(exc: PlatformError) -> bool:
+    code = str(_payload_code(getattr(exc, 'payload', None)) or '').strip()
+    return code == C.DEVICE_MISMATCH_CODE \
+        or C.DEVICE_MISMATCH_CODE in str(exc.message or '')
+
+
+async def fetch_api_key_config(tk: str, uid: str, *, proxy: str | None = None,
+                               timeout: float = C.WEB_TIMEOUT,
+                               org_id: object = 0, domain_id: object = 0,
+                               base_url: str = '',
+                               device_id: str = '', bot_name: str = '',
+                               app_id: object = 0,
+                               platform: object = 'win32') -> dict | None:
+    """取账号模型配置（API Key / defaultModel / models / 窗口元数据）。
+
+    先在网页作用域（_appId 40）取；拿不到再按客户端 appId 映射到桌面作用域
+    （110 → Windows 200 / macOS 210，platform: desktop）。带 `deviceId` /
+    `botName` 时若服务端回 code 2022（设备不匹配）则去掉设备字段重试一次，
+    不伪造设备。两者都没有 Key 时返回 None（账号回落网页会话，不算掉登录）。
     """
     if not tk:
-        return ''
-    for app_id, platform in ((C.APP_ID, 'web'),
-                             (C.DESKTOP_APP_ID, 'desktop')):
+        return None
+    ctx: dict = {}
+    org = _int(org_id, 0)
+    if org and org != C.ORG_ID:
+        ctx['org_id'] = org
+    domain = _int(domain_id, 0)
+    if domain and domain != C.DOMAIN_ID:
+        ctx['domain_id'] = domain
+    if str(base_url or '').strip():
+        ctx['base_url'] = str(base_url).strip().rstrip('/')
+    device: dict = {}
+    if str(device_id or '').strip():
+        device['deviceId'] = str(device_id).strip()
+    if str(bot_name or '').strip():
+        device['botName'] = str(bot_name).strip()
+
+    async def at_scope(scope_app: int, scope_platform: str) -> dict | None:
+        body = dict(device)
         try:
             data = await _web_call(
+                C.API_KEY_CONFIG_PATH, tk=tk, uid=uid, data=body or None,
+                proxy=proxy, timeout=timeout, app_id=scope_app,
+                platform=scope_platform, **ctx)
+        except PlatformError as exc:
+            if not body or not _device_mismatch(exc):
+                return None
+            data = await _web_call(
                 C.API_KEY_CONFIG_PATH, tk=tk, uid=uid,
-                proxy=proxy, timeout=timeout,
-                app_id=app_id, platform=platform)
-        except PlatformError:
-            continue
-        if not isinstance(data, dict):
-            continue
-        key = _pick_api_key(data.get('openClawProviders'))
-        if key:
-            return key
-    return ''
+                proxy=proxy, timeout=timeout, app_id=scope_app,
+                platform=scope_platform, **ctx)
+        return _normalize_api_key_config(data)
+
+    config = await at_scope(C.APP_ID, 'web')
+    if config is None:
+        scope_app = app_id_for_api(
+            app_id or C.DESKTOP_CLIENT_APP_ID, platform or 'win32')
+        config = await at_scope(scope_app, 'desktop')
+    if config is not None:
+        _KEY_CONFIG_CACHE[(str(uid), str(tk))] = (time.time(), config)
+    return config
+
+
+def last_api_key_config(tk: str, uid: str,
+                        since: float = 0.0) -> dict | None:
+    """最近一次 `fetch_api_key` / `fetch_api_key_config` 拿到的完整配置。"""
+    hit = _KEY_CONFIG_CACHE.get((str(uid), str(tk)))
+    if not hit or time.time() - hit[0] > 120:
+        return None
+    if since and hit[0] < float(since):
+        return None
+    return dict(hit[1])
+
+
+async def fetch_api_key(tk: str, uid: str, *, proxy: str | None = None,
+                        timeout: float = C.WEB_TIMEOUT, **ctx) -> str:
+    """用网页 Cookie 尝试取账号级 API Key（优先网页作用域、再桌面作用域）。"""
+    config = await fetch_api_key_config(
+        tk, uid, proxy=proxy, timeout=timeout,
+        org_id=ctx.get('org_id', 0), domain_id=ctx.get('domain_id', 0),
+        base_url=str(ctx.get('base_url') or ''),
+        device_id=str(ctx.get('device_id') or ''),
+        bot_name=str(ctx.get('bot_name') or ''),
+        app_id=ctx.get('app_id') or 0,
+        platform=ctx.get('platform') or 'win32')
+    return str((config or {}).get('apiKey') or '')
 
 
 async def ensure_bot(tk: str, uid: str, *, proxy: str | None = None,
-                     timeout: float = C.WEB_TIMEOUT) -> dict | None:
-    key = (str(uid or ''), str(tk or ''))
+                     timeout: float = C.WEB_TIMEOUT,
+                     cache_key: str = '', **ctx) -> dict | None:
+    key = (str(uid or ''), str(tk or ''), str(cache_key or ''))
     hit = _BOT_CACHE.get(key)
     if hit and time.time() - hit[0] < _BOT_TTL:
         return hit[1]
-    bots = await fetch_bots(tk, uid, proxy=proxy, timeout=timeout)
+    bots = await fetch_bots(tk, uid, proxy=proxy, timeout=timeout, **ctx)
     if not bots:
         _BOT_CACHE.pop(key, None)
         return None
@@ -1026,7 +1369,7 @@ def prompt_from_messages(messages: object) -> str:
         content = _content_text(message.get('content'))
         if not content.strip():
             continue
-        if role == 'system':
+        if role in ('system', 'developer'):
             parts.append('（系统设定）' + content.strip())
         elif role == 'assistant':
             parts.append('（助手先说过的）' + content.strip())
@@ -1052,15 +1395,34 @@ def _content_text(content: object) -> str:
     return '\n'.join(x for x in out if x)
 
 
+def _message_has_image(messages: object) -> bool:
+    """OpenAI messages 里是否带图片（网页会话通道不支持，需 API Key 走网关）。"""
+    for message in messages if isinstance(messages, list) else []:
+        if not isinstance(message, dict):
+            continue
+        content = message.get('content')
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            kind = str(part.get('type') or '').strip().lower()
+            if kind.startswith('image') or part.get('image_url') \
+                    or part.get('image'):
+                return True
+    return False
+
+
 def assistant_text(rows: object) -> tuple[str, bool]:
     """一条回答的正文与收尾标记。
 
     墨宝把一次回答拆成多段回复（`retry_index` / `message_id` 递增），正文取
-    **最后一条有字**的段；真正的收尾是额外多出的一条 `state == 'final'`。
+    **最后一条有字**的段；真正的收尾是额外多出的一条 `state == 'final'`
+    （或 `message_tags.isFinal == 1`）。
     """
     replies = [m for m in (rows if isinstance(rows, list) else [])
-               if isinstance(m, dict) and int(m.get('message_type') or 0) == 2]
-    replies.sort(key=lambda m: int(m.get('message_id') or 0))
+               if isinstance(m, dict) and _int(m.get('message_type')) == 2]
+    replies.sort(key=lambda m: _int(m.get('message_id')))
     text = ''
     final = False
     for row in replies:
@@ -1074,10 +1436,13 @@ def assistant_text(rows: object) -> tuple[str, bool]:
             parsed = content
         else:
             parsed = None
-        piece = str((parsed or {}).get('text') or '')
+        piece = str((parsed or {}).get('text') or '') \
+            if isinstance(parsed, dict) else ''
         if piece.strip():
             text = piece
-        if str(row.get('state') or '') == 'final':
+        tags = row.get('message_tags')
+        if str(row.get('state') or '') == 'final' \
+                or (isinstance(tags, dict) and bool(tags.get('isFinal'))):
             final = True
     return text, final
 
@@ -1103,6 +1468,59 @@ def _chain_of(row: dict) -> list[dict]:
         if isinstance(chain, list) else []
 
 
+def _question_from_item(item: dict, payload: object) -> str:
+    """把一条 `ask_user_question` 的 content 还原成可读文本。"""
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload) if payload.strip() else {}
+        except ValueError:
+            payload = {'question': payload}
+    if not isinstance(payload, dict):
+        return ''
+    blocks: list[str] = []
+    questions = payload.get('questions')
+    if isinstance(questions, list):
+        for row in questions:
+            if not isinstance(row, dict):
+                continue
+            question = str(row.get('question') or row.get('description')
+                           or row.get('header') or '').strip()
+            labels: list[str] = []
+            for option in row.get('options') or []:
+                if isinstance(option, dict):
+                    label = str(option.get('label') or '').strip()
+                    if label:
+                        labels.append(label)
+                elif isinstance(option, str) and option.strip():
+                    labels.append(option.strip())
+            if labels:
+                question = (question + '\n' if question else '') \
+                    + '可选项：' + ' / '.join(labels)
+            if question:
+                blocks.append(question)
+    if not blocks:
+        question = str(payload.get('question') or payload.get('description')
+                       or payload.get('header') or '').strip()
+        labels: list[str] = []
+        for option in payload.get('options') or []:
+            if isinstance(option, dict):
+                label = str(option.get('label') or '').strip()
+                if label:
+                    labels.append(label)
+            elif isinstance(option, str) and option.strip():
+                labels.append(option.strip())
+        if labels:
+            question = (question + '\n' if question else '') \
+                + '可选项：' + ' / '.join(labels)
+        if question:
+            blocks.append(question)
+    if not blocks:
+        question = str(item.get('name') or item.get('title') or '').strip()
+        if question:
+            blocks.append(question)
+    return '\n\n'.join(blocks)
+
+
 def harness_question(rows: object) -> str:
     """把智能体的「反问用户」还原成一段可读文本；没有反问返回空串。
 
@@ -1114,11 +1532,18 @@ def harness_question(rows: object) -> str:
       · 优先取 `start_stream`（问题已成型、还在等用户）的行；`complete` 表示
         用户已在网页上答过，这时正文会补上，不再还原成反问。
 
-    返回的是给客户端看的提问文本（`question` + 选项），调用方据此结束本轮。
+    0.5.14 起 `content` 既可能是旧的 `{question, options}`，也可能是新的
+    `{questions: [{id, header, question, multi_select, options}], description}`。
+    返回最新一条（message_id 最大）反问的提问文本（问题 + 选项），调用方据此
+    结束本轮。
     """
     best = ''
+    best_id = -1
     for row in rows if isinstance(rows, list) else []:
-        if not isinstance(row, dict) or int(row.get('message_type') or 0) != 2:
+        if not isinstance(row, dict) or _int(row.get('message_type')) != 2:
+            continue
+        message_id = _int(row.get('message_id'))
+        if message_id < best_id:
             continue
         content = row.get('message_content')
         if isinstance(content, str):
@@ -1135,28 +1560,12 @@ def harness_question(rows: object) -> str:
                 continue
             if str(item.get('status') or '') not in _QUESTION_OPEN_STATES:
                 continue
-            payload = item.get('content')
-            if isinstance(payload, str):
-                try:
-                    payload = json.loads(payload) if payload.strip() else {}
-                except ValueError:
-                    payload = {'question': payload}
-            if not isinstance(payload, dict):
+            question = _question_from_item(item, item.get('content'))
+            if not question:
                 continue
-            question = str(payload.get('question')
-                           or payload.get('description') or '').strip()
-            labels: list[str] = []
-            for option in payload.get('options') or []:
-                if isinstance(option, dict):
-                    label = str(option.get('label') or '').strip()
-                    if label:
-                        labels.append(label)
-            if not question and not labels:
-                continue
-            if labels:
-                question = (question + '\n' if question else '') \
-                    + '可选项：' + ' / '.join(labels)
-            best = question
+            if message_id >= best_id:
+                best = question
+                best_id = message_id
     return best
 
 
@@ -1187,22 +1596,34 @@ def _common_prefix_len(a: str, b: str) -> int:
 async def _open_session(auth: object, payload: dict, *, proxy: str | None,
                         timeout: float) -> dict:
     """建会话 + 发出这一条消息，返回轮询需要的上下文。"""
+    auth = await _resolve_auth(auth)
     tk, uid = _tk_uid(auth)
     if not tk:
         raise PlatformError('MoBook 账号缺少网页 Cookie', status=401,
                             code='login_expired')
     model = str(payload.get('model') or C.DEFAULT_MODEL)
-    prompt = prompt_from_messages(payload.get('messages'))
+    messages = payload.get('messages')
+    if _message_has_image(messages):
+        raise PlatformError(
+            '墨宝网页会话不支持图片输入：请先为账号获取 / 绑定 API Key'
+            '（dcg-…）后走模型网关，或去掉图片后重试',
+            status=400, code='image_requires_api_key')
+    prompt = prompt_from_messages(messages)
     if not prompt.strip():
         raise PlatformError('MoBook 请求里没有可发送的文本', status=400,
                             code='invalid_request')
     agent_id = int(payload.get('agent_id') or C.DEFAULT_AGENT_ID)
-    bot = await ensure_bot(tk, uid, proxy=proxy, timeout=timeout)
+    web_ctx = _web_ctx(auth)
+    cache_key = '|'.join((str(_int(auth.get('org_id'), 0)),
+                          str(web_ctx.get('base_url') or ''),
+                          str(auth.get('app_id') or '')))
+    bot = await ensure_bot(tk, uid, proxy=proxy, timeout=timeout,
+                           cache_key=cache_key, **web_ctx)
     data = await _web_call(
         C.SESSION_NEW_PATH, tk=tk, uid=uid,
         data={'agent_id': agent_id, 'model': model,
               **({'bot_id': bot['id']} if bot else {})},
-        proxy=proxy, timeout=timeout)
+        proxy=proxy, timeout=timeout, **web_ctx)
     try:
         session_id = int((data or {}).get('session_id') or 0)
     except (TypeError, ValueError):
@@ -1224,9 +1645,9 @@ async def _open_session(auth: object, payload: dict, *, proxy: str | None,
         **({'bot_token': bot['token']} if bot else {}),
     }
     await _web_call(C.SESSION_SEND_PATH, tk=tk, uid=uid, data=body,
-                    proxy=proxy, timeout=timeout)
+                    proxy=proxy, timeout=timeout, **web_ctx)
     return {'tk': tk, 'uid': uid, 'model': model, 'agent_id': agent_id,
-            'session_id': session_id, 'bot': bot}
+            'session_id': session_id, 'bot': bot, 'web_ctx': web_ctx}
 
 
 async def _delete_session(ctx: dict, *, proxy: str | None) -> None:
@@ -1236,7 +1657,8 @@ async def _delete_session(ctx: dict, *, proxy: str | None) -> None:
                         data={'session_id': ctx['session_id'],
                               **({'bot_token': bot['token']}
                                  if bot.get('token') else {})},
-                        proxy=proxy, timeout=8)
+                        proxy=proxy, timeout=8,
+                        **(ctx.get('web_ctx') or {}))
     except Exception:  # noqa: BLE001 —— 清理失败不该盖住真正的错误
         pass
 
@@ -1262,11 +1684,12 @@ async def _poll_deltas(ctx: dict, *, proxy: str | None,
             await asyncio.sleep(C.AGENT_POLL_INTERVAL)
             rows = await _web_call(
                 C.SESSION_MESSAGES_PATH, tk=ctx['tk'], uid=ctx['uid'],
-                data={'last_message_id': 0, 'limit': 20,
+                data={'last_message_id': 0, 'limit': 100,
                       'session_id': ctx['session_id'],
                       'agent_id': ctx['agent_id'],
                       **({'bot_id': bot['id']} if bot.get('id') else {})},
-                proxy=proxy, timeout=C.WEB_TIMEOUT)
+                proxy=proxy, timeout=C.WEB_TIMEOUT,
+                **(ctx.get('web_ctx') or {}))
             text, final = assistant_text(rows)
             if _quota_reply(text):
                 raise PlatformError(text, status=402,
@@ -1307,6 +1730,7 @@ async def _poll_deltas(ctx: dict, *, proxy: str | None,
 async def agent_chat(auth: object, payload: dict, *, proxy: str | None = None,
                      timeout: float = C.CHAT_TIMEOUT) -> dict:
     """网页智能体的非流式对话，形状与 OpenAI `chat.completion` 一致。"""
+    auth = await _resolve_auth(auth)
     budget = _agent_budget(timeout)
     ctx = await _open_session(auth, payload, proxy=proxy, timeout=budget)
     parts: list[str] = []

@@ -146,6 +146,13 @@
 #       POST /activity/addUserTask {userId, activityId}       → 更新后的任务行
 #       POST /activity/earnUserTaskPoint {userId, userTaskId, activityId}
 #         → 更新后的任务行（userTaskRecord.ext.point 为到账墨滴）
+#       · userTaskRecord.status 与面板动作：0 Init→「领取任务」(addUserTask)；
+#         1 Doing→只能在客户端完成，服务端标 manual_reason=client；2 Completed
+#         →「领取墨滴」(earnUserTaskPoint)；3 Claimed→完成态。
+#       · activity.activityType 决定分组：7/10 专家与技能、8 效率工具、12 笔记、
+#         9 客户端与小程序、11 公众号与互动，其余归其它任务。
+#       · 活动有效期：activity.status 非启用，或 startTime/endTime 不在当前时间
+#         窗（北京时间墙钟）即视为过期，面板不给按钮，批量动作跳过。
 #   · 活跃（签到）统计 / 档位奖励兑换 / 补签：
 #       POST /activity/queryUserActiveStat {userId}
 #         → {userActiveStat:{id, activeDays, makeupCardCounts, redeemCounts},
@@ -172,5 +179,51 @@
 #     不做获得流水的批次回填 / 到期推演（见上文 042b7edcdb 段的说明），没有
 #     nearestExpiry / pools 字段可改，0 取；其余 73 条为浏览器运行时 / 其他插件 /
 #     文档，自动跳过。
+
+# 2026-12-25 桌面客户端 0.5.14（D:\Program Files\mobook）实测
+#   · 登录态第三份来源：`%USERPROFILE%\.mobook-harness\mobook.json`
+#       `account.{userId,botToken,appId,domainId,wsUrl}`、`hardware.fingerprint`、
+#       `environment`、`servers.apiGatewayBaseUrl`、`appVersion`、`defaultModel`。
+#     `DSH_HOME` / `MOBOOK_HARNESS_HOME` 可改目录。
+#   · `botToken`（btk_…）可匿名换取 user token（与网页 `_tk` 同权，默认 14 天）：
+#       POST /organization/queryUserTokenByBotTokenV2
+#         {_orgId,_domainId,_appId,_userId, botToken}
+#         → {token, userId, orgId, expirationSeconds, expirationDate}
+#     Cookie 库被客户端独占 / 读不到时，靠它恢复网页会话（签到 / 积分 / 目录 /
+#     取 Key 全部可用）。请求只需 appKey + sign，不需要 authorization。
+#   · appId 映射（客户端 `account.appId` → 接口 `_appId`）：
+#       100 → 40（网页）；110 → Windows 200 / macOS 210（桌面）；其它数值原样。
+#   · `getApiKeyConfigDetail` 带 `deviceId`（= `hardware.fingerprint`）与
+#     `botName`（= 机器名）时会被服务端校验：deviceId 不是该账号已登记设备时
+#     回 code 2022 且不给 Key（不是掉登录），去掉设备字段重试即可。
+#     返回 `{openClawProviders:{apiKey, baseUrl, api, models:[{id, name,
+#     contextWindow, maxTokens, input, reasoning}]}, defaultModel, userId,
+#     status}`：`models` 是 64 个网关 id 的窗口 / 模态元数据，可用来补齐
+#     在售清单里没有窗口数的新模型（本仓 `catalog.curated(provider_models=…)`）。
+#   · `GET /modelgw/v1/model-show?agentId=13` 每行还有 `description` /
+#     `iconUrl` / `labels`（如「夜间折扣」）/ `sortNo` / `multiplierDescription`。
+#   · 会话消息（`/chat/message_list_by_session_id`）里 `state` 已经不是唯一收尾
+#     标志：`message_tags.isFinal == 1` 同样表示本轮结束（0.5.14 实测 final 行
+#     带 `state=final` + `message_tags:{isFinal:1}`，普通正文行两者都没有）。
+#     正文与 final 可能分属不同 message_id，仍取最后一条非空正文。
+#   · `ask_user_question` 的 `content` 新增形状：
+#       {questions:[{id, header, question, multi_select, options:[{label,
+#         description}]}], description}
+#     旧形状 `{question, options}` 仍会出现；`status=complete` 时 content 只剩
+#     `{answers:[…]}`，正文随后补上，不能再当反问下发。
+#   · 网页会话仍不支持图片输入：带 image part 的 messages 在网页通道会被压成
+#     纯文本（图片静默丢失）。本仓改为明确报 400 `image_requires_api_key`。
+#   · 测试环境（`environment=test`）：网页网关 `https://api-gateway.mobook.vip`，
+#     模型网关 `https://model-gateway.shuwenda.icu/v1`；生产见上文。
+#   · 成长任务（0.5.14 复测，实测 uid 105967）：`queryUserTaskList` 返回 17 条，
+#     其中只有 activity 19 为 doing、其余为 todo（status=0）；`userTaskRecord.status`
+#     0/1/2/3 = Init/Doing/Completed/Claimed，对应面板动作 accept/（客户端）/
+#     claim/完成。`activityType` 用于分组（7/10 专家与技能、8 效率工具、12 笔记、
+#     9 客户端与小程序、11 公众号与互动、其余其它）。活动 `status` 非启用或
+#     `startTime`/`endTime` 不在时间窗即为过期，面板不给按钮。
+#   · `queryUserActiveStat` 实测 `activeDays=0`、`makeupCardCounts=0`，奖励
+#     `status_code=0` → `available=false`，这是未达标而非接口异常。
+#   · 媒体网关 v3（`/v3/images/generations`、`/v3/tts/create`，Bearer 账号 Key）
+#     是客户端出图 / 配音通道，本仓网关只做对话，不代理媒体生成。
 
 

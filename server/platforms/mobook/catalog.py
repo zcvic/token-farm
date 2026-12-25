@@ -44,6 +44,36 @@ def _rate(value: object) -> float | None:
     return number if number >= 0 else None
 
 
+def _provider_map(provider_models: object) -> dict[str, dict]:
+    """`openClawProviders.models` → id 小写索引的窗口 / 模态 / 思考元数据。"""
+    rows = provider_models
+    if isinstance(rows, dict):
+        rows = rows.get('models')
+    if not isinstance(rows, list):
+        return {}
+    out: dict[str, dict] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        model_id = str(row.get('id') or row.get('model') or '').strip()
+        if not model_id:
+            continue
+        raw_input = row.get('input')
+        if not isinstance(raw_input, list) or not raw_input:
+            raw_input = row.get('modalities')
+        out[model_id.lower()] = {
+            'context_length': _int(row.get('contextWindow')
+                                   or row.get('context_length')),
+            'max_tokens': _int(row.get('maxTokens') or row.get('max_tokens')),
+            'modalities': ([str(x) for x in raw_input]
+                           if isinstance(raw_input, list) and raw_input
+                           else []),
+            'reasoning': bool(row.get('reasoning')
+                              or row.get('supports_reasoning')),
+        }
+    return out
+
+
 def normalize(models: object) -> list[dict]:
     out: list[dict] = []
     seen: set[str] = set()
@@ -66,6 +96,7 @@ def normalize(models: object) -> list[dict]:
         out.append({
             'id': model_id,
             'name': str(entry.get('name') or model_id),
+            'description': str(entry.get('description') or ''),
             'context_length': _int(entry.get('context_length')
                                    or entry.get('context_window')),
             'max_tokens': _int(entry.get('max_tokens')),
@@ -74,6 +105,7 @@ def normalize(models: object) -> list[dict]:
                               or entry.get('supports_reasoning')),
             'tool_call': entry.get('tool_call') is True,
             'multiplier': _rate(entry.get('multiplier')),
+            'default': bool(entry.get('default') or entry.get('isDefault')),
             'type': 'chat',
         })
     return out
@@ -83,7 +115,8 @@ def default_models() -> list[dict]:
     return normalize([dict(m) for m in C.SEED_MODELS])
 
 
-def curated(show: object) -> list[dict]:
+def curated(show: object,
+            provider_models: object = None) -> list[dict]:
     """把网页在售清单叠到内置快照上。
 
     **在售清单非空时以它为准**（快照只提供上下文窗口 / 最大输出 / 模态）：
@@ -91,7 +124,9 @@ def curated(show: object) -> list[dict]:
       · 清单里的模型才下发，快照里还留着、上游已经下架的（`deepseek-v3` /
         `deepseek-r1`）直接剔除 —— 它们只会在客户端选到时变成一句
         「当前选择的模型暂时无法使用」；
-      · 清单里有、快照里没有的新模型按默认窗口追加，倍率取实时的；
+      · 清单里有、快照里没有的新模型按默认窗口追加，倍率取实时的；若账号的
+        `openClawProviders.models` 带了这个 id 的窗口 / 模态 / 思考标记，
+        优先用它（客户端 0.5.14 的 `/organization/getApiKeyConfigDetail` 下发）；
       · 清单为空（账号没 Cookie / 接口失败）时退回整张快照。
 
     顺序沿用快照，保证模型选择器的排列稳定；新模型追加在末尾。
@@ -105,6 +140,7 @@ def curated(show: object) -> list[dict]:
             live[model_id.lower()] = row
     if not live:
         return default_models()
+    provider = _provider_map(provider_models)
 
     merged: list[dict] = []
     seen: set[str] = set()
@@ -121,15 +157,28 @@ def curated(show: object) -> list[dict]:
             entry['name'] = str(meta['name'])
         if meta.get('multiplier') is not None:
             entry['multiplier'] = meta['multiplier']
+        if meta.get('description'):
+            entry['description'] = str(meta['description'])
+        if meta.get('default'):
+            entry['default'] = True
         merged.append(entry)
     for model_id, meta in live.items():
         if model_id in seen:
             continue
+        extra = provider.get(model_id, {})
+        modalities = extra.get('modalities') or []
         merged.append({
             'id': str(meta.get('id') or '').strip(),
             'name': str(meta.get('name') or meta.get('id') or ''),
-            'context_length': CONTEXT_OVERRIDES.get(model_id, DEFAULT_CONTEXT),
-            'max_tokens': DEFAULT_MAX_TOKENS,
+            'description': str(meta.get('description') or ''),
+            'context_length': (CONTEXT_OVERRIDES.get(model_id)
+                               or extra.get('context_length')
+                               or DEFAULT_CONTEXT),
+            'max_tokens': (extra.get('max_tokens')
+                           or DEFAULT_MAX_TOKENS),
+            'modalities': modalities or ['text'],
+            'reasoning': bool(extra.get('reasoning')),
             'multiplier': meta.get('multiplier'),
+            'default': bool(meta.get('default')),
         })
     return normalize(merged)
