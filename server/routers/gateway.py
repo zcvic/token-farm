@@ -2387,17 +2387,21 @@ async def tools_search(request: Request):
     if err:
         return err
 
-    try:
-        body = await request.json()
-    except Exception:  # noqa: BLE001
-        _record(key, ip, '', '', 400, 0, 0, 0, ua, '请求体不是合法 JSON', False,
-                account_expected=False)
-        return _oai_error('请求体必须是 JSON 对象', 400, 'invalid_request_error', 'invalid_body')
-
-    if not isinstance(body, dict):
-        _record(key, ip, '', '', 400, 0, 0, 0, ua, '请求体不是 JSON 对象', False,
-                account_expected=False)
-        return _oai_error('请求体必须是 JSON 对象', 400, 'invalid_request_error', 'invalid_body')
+    # 用共享的逐块读取器：本端点必须和 chat / Responses / Anthropic 一样受
+    # **实际读取**大小约束。此前直接 `await request.json()` 会先把整段 body
+    # 读进内存再解析，一个已鉴权的分块请求就能绕过网关的内存护栏。
+    body, body_error = await _read_json_body(request)
+    if body_error:
+        if body_error.status_code == 400:
+            # 保持 /v1/tools/search 既有错误契约：非法 JSON 与非对象 JSON
+            # 都返回 400 + code=invalid_body，不能因为复用共享读取器变成 code=null。
+            _record(key, ip, '', '', 400, 0, 0, 0, ua,
+                    '请求体不是合法 JSON 或不是 JSON 对象', False, account_expected=False)
+            return _oai_error('请求体必须是 JSON 对象', 400,
+                              'invalid_request_error', 'invalid_body')
+        _record(key, ip, '', '', body_error.status_code, 0, 0, 0, ua,
+                '请求体超限', False, account_expected=False)
+        return body_error
 
     query = str(body.get('query') or '').strip()
     if not isinstance(body.get('query'), str) or not query:
