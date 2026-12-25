@@ -585,20 +585,22 @@ func (h *Handler) modelList() []map[string]any {
 }
 
 // fetchGlobalModels 返回 global 模型名单（纯动态探测结果）及被探测账号。
-// 与 fetchDynamicModels（CN 侧）同语义不同归位：缓存/失败回落封在 upstream.FetchGlobalModels
-// （内部 1h + 5min 负缓存）。本方法只负责"何时探测"：
+// 与 fetchDynamicModels（CN 侧）同语义不同归位：缓存/失败回落/多号顺延封在
+// upstream.FetchGlobalModelsAny（内部 1h + 5min 负缓存，首号失败顺延下一个号，
+// 最多 upstream.CatalogProbeAccounts 个）。本方法只负责"何时探测"：
 //   - 池中无 global 账号 → 空名单 + nil 账号（不发起上游调用）；
-//   - 有 global 账号 → 单账号 Pick（global 域谓词），交 upstream 探测。
+//   - 有 global 账号 → RealmAuths（global 域谓词）交 upstream 探测。
 //
 // 返回的 acct 供调用方在同一账号上取富 ModelInfo（FetchGlobalModelInfos 与
 // FetchGlobalModels 共享缓存，不会触发第二次上游探测）。
 // GlobalEnabled=false 时 modelList 已不进入本分支（逃生门在调用方 gate）。
 func (h *Handler) fetchGlobalModels() ([]string, *auth.Auth) {
-	acct := h.cfg.Pool.PickExcludingForRealm(nil, "", "global")
-	if acct == nil {
+	accts := h.cfg.Pool.RealmAuths("global", upstream.CatalogProbeAccounts)
+	if len(accts) == 0 {
 		return nil, nil
 	}
-	return h.cfg.Upstream.FetchGlobalModels(acct), acct
+	names, used := h.cfg.Upstream.FetchGlobalModelsAny(accts)
+	return names, used
 }
 
 // rewriteModel 把 outbound chat body 的 model 字段替换为 bare（保留其余字段原样）。
@@ -623,10 +625,11 @@ func rewriteModel(body []byte, bare string) []byte {
 }
 
 // fetchDynamicModels 从池中任一健康 CN 账号拉模型列表（含 contextWindow/maxTokens），缓存 1h。
-// 拉取失败记录时间戳进入 5min 负缓存，冷却期内直接返回 nil（纯动态，无静态表兜底），
+// 拉取失败记录时间戳进入 5min 负缓存，冷却期内先沿用上次成功快照（纯动态，无静态表兜底），
 // 避免反复打上游。
-// 只从 CN realm 账号拉取（PickExcludingForRealm(nil,"","cn")）：全局账号的模型列表
-// 未必与 CN 一致，动态模型表只服务 CN 前缀（global 走独立探测）。
+// 只从 CN realm 账号拉取：全局账号的模型列表未必与 CN 一致，动态模型表只服务 CN 前缀
+// （global 走独立探测）。首号探测失败顺延下一个号（最多 upstream.CatalogProbeAccounts 个），
+// 全失败才进负缓存。
 func (h *Handler) fetchDynamicModels() []upstream.ModelInfo {
 	dynamicModelsCache.RLock()
 	if len(dynamicModelsCache.ids) > 0 && time.Since(dynamicModelsCache.fetched) < dynamicModelsTTL {
@@ -642,11 +645,11 @@ func (h *Handler) fetchDynamicModels() []upstream.ModelInfo {
 	}
 	dynamicModelsCache.RUnlock()
 
-	acct := h.cfg.Pool.PickExcludingForRealm(nil, "", "cn")
-	if acct == nil {
+	accts := h.cfg.Pool.RealmAuths("cn", upstream.CatalogProbeAccounts)
+	if len(accts) == 0 {
 		return nil
 	}
-	infos, err := h.cfg.Upstream.FetchModels(acct)
+	infos, _, err := h.cfg.Upstream.FetchModelsFirstOK(accts)
 	if err != nil || len(infos) == 0 {
 		// 拉取失败只进负缓存（5min lastFail），不 NoteError（P1-6/发现 6）：
 		// NoteError 喂的是 chat 熔断器，models 端点偶发 5xx 跨界惩罚 chat 通道

@@ -1268,3 +1268,44 @@
 #     / internal/proxypool 地区分组，本仓没有这些模块，0 取。其中 `b0a90b9b61`
 #     的 internal/upstream 日志 body 512→1024 片段：本仓 Go 现为 200，记档不取
 #     （Error.Msg 仍是 200，透传口径不变）。
+#
+# 2026-12-25 同步（upstream 651206df6b..0ac3ef0d47；misakano d8dcede81f..11b661c88a）
+#   · 已取 upstream `ebc71d8db0` + `8557a9608c` 的**网关半边**：`/v1/tools/search`
+#     改走共享逐块读取器（`gateway._read_json_body`），与 chat / Responses /
+#     Anthropic 共用同一份「实际读取」上限——分块传输（无 Content-Length）不能再
+#     把整段 body 先读进内存。400 分支保持既有错误契约（code=invalid_body），
+#     不因复用共享读取器退化成 code=null。落点 server/routers/gateway.py::tools_search，
+#     回归 server/tests/test_gateway_tools_search.py（新增「非对象 JSON」与
+#     「分块超限 413」两条，`_request` 辅助改走 stream()）。
+#     **未取**同批次的媒体台 / 媒体接口（`aeecb06893`、`65e18a8ad8`、`02997e2d95`、
+#     `59ea7f0f66`、`7a3601be8a`）：本仓没有媒体数据面（无 server/routers/media.py、
+#     无 image-studio / video 页面），判定同 `M-P2-1`。**未取** `contrib/autofarm`
+#     系列 19 条：独立进程的养号扩展，与本仓「Python 面板 + Go 网关」运行时不共用，
+#     默认关闭且需自建容器。**未取** `7c2c266317`（隐藏账号保护预警横幅）：本仓已
+#     在 2026-11-28 批次把预警**归位**到设置页（账号页 / 仪表盘不再渲染），与参考仓
+#     「三处全删」是不同取舍，保持现状。`56f34d7611` / `0ac3ef0d47` 等发版提交与
+#     合并提交：版本线独立，不跟。
+#   · 已取 misakano `b5ca65c1fa`：
+#     - **messages[].content 归一**：上游只认 `content:""` 这一种「无内容」写法，
+#       JSON `null`、缺字段、空数组 `[]` 一律 400 `code=4001 param is invalid`，
+#       且换号重试无效（客户端重放同一段历史永远 400）。新增 `normalizeMessageContent`
+#       在 `normalizeRoles` 之后、`normalizeImageURL` 之前统一归一为空串；非空数组
+#       （多模态 parts）与字符串原样，messages 整体缺失/为空不兜。与 sanitize 开关
+#       解耦（协议兼容而非脱敏）。落点 upstream/internal/upstream/payload.go，
+#       回归 message_content_null_test.go。
+#     - **模型目录探测多号顺延**：此前只试 `uids[0]`，首号 401 时整份目录一直拉不到、
+#       池里其它健康号从不被尝试。现在按候选顺序顺延，最多
+#       `upstream.CatalogProbeAccounts`（3）个账号，首个成功即停，**全失败才落负缓存**；
+#       目录拉取失败只换号、不 `NoteError`（不喂 chat 熔断器）。落点
+#       pool/realm.go::RealmAuths、upstream/client.go::FetchModelsFirstOK、
+#       upstream/global_models.go（`fetchGlobalModelsOnce` 改收候选切片，
+#       新增 FetchGlobalModelsAny / FetchGlobalModelInfosAny）、
+#       upstream/internal/server/handler.go 的 fetchDynamicModels / fetchGlobalModels，
+#       回归 global_models_any_test.go。
+#     - **有意偏离**：本仓没有 `internal/panel`，参考仓同提交的面板模型页
+#       （`/panel/api/models` 首号顺延）半边不取——本仓面板取目录走 Python 侧
+#       `server/services/` 与 Go `/v1/models`，无对应路由。`cmd/server` 的
+#       `warmModelRates` 本仓没有该函数（目录预热在 handler 侧缓存里），对应改动不取。
+#   · 未取 misakano `11b661c88a`（proxypool 支持 Cloudflare WARP 节点）：本仓
+#     upstream 没有 `internal/proxypool`，代理按账号路由（见 `M-P2-19` / `M-B-24`）；
+#     `d6e66313d3`（AutoBot 移除 404 仓库）与本仓无关。

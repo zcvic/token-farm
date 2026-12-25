@@ -24,6 +24,23 @@ func (p *Pool) AvailableUIDsForRealm(realm string) []string {
 	return p.availableUIDsLocked(realm, func(e *entry, now time.Time) bool { return e.healthy(now) })
 }
 
+// RealmAuths 返回 realm 域前 limit 个可用账号（顺序同 AvailableUIDsForRealm，按 UID 升序）；
+// limit <= 0 表示不限。模型目录探测专用：首号失效（401 / 过期）时顺延下一个号，
+// 不再吊死在 uids[0] 上（池里其它号健康、目录同步却一直 401）。
+func (p *Pool) RealmAuths(realm string, limit int) []*auth.Auth {
+	uids := p.AvailableUIDsForRealm(realm)
+	if limit > 0 && len(uids) > limit {
+		uids = uids[:limit]
+	}
+	out := make([]*auth.Auth, 0, len(uids))
+	for _, uid := range uids {
+		if a := p.AuthByUID(uid); a != nil {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
 // AvailableUIDsForModelRealm 同 AvailableUIDsForModel，但仅返回 Realm()==realm 的账号
 // （6004 模型豁免照常生效）。realm=="" 退化为 AvailableUIDsForModel。
 func (p *Pool) AvailableUIDsForModelRealm(model, realm string) []string {
