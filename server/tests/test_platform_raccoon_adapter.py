@@ -2543,7 +2543,7 @@ class RaccoonAdapterTest(unittest.TestCase):
     def test_checkin_accepts_claimed_daily_points_from_bills(self) -> None:
         """`status=claimed` + 账单有今天的 daily_grant = 今天已签（不重复记账）。"""
         self._seed()
-        day = self._today_or_grace_day()
+        day = client.beijing_date()
 
         async def fake_grant(account, access, **kwargs):
             return {'ok': True, 'granted': False, 'popups': [], 'toast': None,
@@ -2601,7 +2601,7 @@ class RaccoonAdapterTest(unittest.TestCase):
             self) -> None:
         """上游还标着 claimable、但今天的分已到账：按已签记，别显示「待领取」。"""
         self._seed()
-        day = self._today_or_grace_day()
+        day = client.beijing_date()
 
         async def fake_grant(account, access, **kwargs):
             return {'ok': True, 'granted': True, 'popups': [], 'toast': None,
@@ -2695,7 +2695,7 @@ class RaccoonAdapterTest(unittest.TestCase):
     def test_checkin_treats_already_claimed_as_today_claimed(self) -> None:
         """`already_claimed`（1000204）= 今天已领：按账单核对成 `already`，不报错。"""
         self._seed(captchaParam='captcha-1')
-        day = self._today_or_grace_day()
+        day = client.beijing_date()
 
         async def fake_grant(account, access, **kwargs):
             return {'ok': True, 'granted': False, 'popups': [], 'toast': None,
