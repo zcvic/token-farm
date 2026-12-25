@@ -319,3 +319,15 @@
 #     dashboard.html / i18n / docs/routing-workbench-local.md 不移植——本仓有
 #     自己的管理端，面板契约不跟。
 
+
+# 2026-12-25 同步（qoder 566db04afc..7daeb2fda4）
+#   · 整目录 re-vendor 到 1.10.10（7daeb2fda4）：本地账号权重 / 明文导出 / 导入来源白名单
+#     补丁经三方合并原样保留（vendor_qoder.py --check 通过）。
+#   · 带入协议事实：COSY_VERSION 1.2.2-hotfix.2（桌面端 0.6.12 / worker 1.2.2-hotfix.2）、
+#     默认 app 档案（ClientType=10 / product=app / scene=app / data-policy=disagree，
+#     QD_COSY_PROFILE=cli 可回退）、intl openapi/gateway 首选 api.qoder.sh（旧
+#     openapi/api3/api2/api1 回退）、CN openapi 回退 gateway.qoder.com.cn、模型目录
+#     v3 qcode 与 v2 合并（v3 优先、v2 补全）、10605 排队租约协议（queue/status 轮询
+#     + finish 释放，QD_QUEUE_PROTOCOL 默认开）。
+#   · 回归：test_qoder_vendor.py 更新 intl openapi 主机断言并新增
+#     Desktop0612ProtocolTest（COSY 常量 / profile、区域 openapi 回退）。

@@ -400,6 +400,9 @@ REALM_CONFIGS = {
                    or "https://openapi.qoder.com.cn",
         "gateway": (_VPC_CN or {}).get("gateway")
                    or "https://gateway.qoder.com.cn",
+        # 桌面端 0.6.12 worker 把 CN openapi 指向 gateway.qoder.com.cn；旧
+        # openapi.qoder.com.cn 仍可用，保留为主、网关为回退。
+        "openapi_fallbacks": ("https://gateway.qoder.com.cn",),
         "website": (_VPC_CN or {}).get("website") or "https://qoder.com.cn",
         "domain": (_VPC_CN or {}).get("domain") or "qoder.com.cn",
         "vpc_instance": (_VPC_CN or {}).get("instance", ""),
@@ -418,14 +421,15 @@ REALM_CONFIGS = {
     },
     "intl": {
         "name": "国际版 (Global)",
-        "openapi": "https://openapi.qoder.sh",
-        # 推理主机取自 0.4.3 客户端的 endpoint 缓存/内置候选（api1 主选，
-        # api2/api3 为官方故障切换域名）：api1 连不上时按顺序切换。
-        # issue #64（逆向官方 0.4.8 的 endpoint 缓存）：国际版把推理与“安全推理”
-        # 拆成两个集群——inference=api3、securityInference=api2；api1 已不在官方
-        # 候选首位（本机实测也常年超时）。这里按官方顺序对齐：api3 主、api2/api1 备。
-        "gateway": os.environ.get("QD_INTL_GATEWAY") or "https://api3.qoder.sh",
-        "gateway_fallbacks": ("https://api2.qoder.sh", "https://api1.qoder.sh"),
+        # 桌面端 0.6.12 worker（runtime 1.2.2-hotfix.2）的 global 站点表：
+        #   openApiBaseUrl = https://api.qoder.sh
+        #   gatewayBaseUrl = https://api.qoder.sh/qsvr
+        # 旧 openapi.qoder.sh / api3.qoder.sh 仍作为回退，不再作为首选。
+        "openapi": "https://api.qoder.sh",
+        "openapi_fallbacks": ("https://openapi.qoder.sh",),
+        "gateway": os.environ.get("QD_INTL_GATEWAY") or "https://api.qoder.sh",
+        "gateway_fallbacks": ("https://api3.qoder.sh", "https://api2.qoder.sh",
+                             "https://api1.qoder.sh"),
         # 官方另有 securityInference 用途端点（intl=api2）；网关不主动调用，仅记录。
         "security_inference": "https://api2.qoder.sh",
         "website": "https://qoder.com",
@@ -1155,6 +1159,28 @@ def _first_identity_with_vote(realm, account_id, rounds=IDENTITY_VOTE_ROUNDS,
     return picked
 
 
+def cached_machine_identity(realm):
+    """只读已缓存的原生机器身份（内存 → 落盘），绝不触发子进程采样。
+
+    供每次出站请求拼 Cosy-MachineCode/Token/Type 头使用。native_machine_identity()
+    的首次冷启动含 runtime-info 子进程 + 多数表决（秒级），不能放在请求热路径。
+    没有缓存时返回 {}，调用方回退到按账号稳定派生的机器字段。
+    """
+    now = time.time()
+    hit = _native_ident_cache.get(realm)
+    if hit and now - hit[0] < NATIVE_IDENTITY_TTL and hit[1]:
+        return dict(hit[1])
+    try:
+        if _identity_cache_enabled():
+            stored = _load_identity_cache(realm, now)
+            if stored:
+                _native_ident_cache[realm] = (now, stored)
+                return dict(stored)
+    except Exception:
+        pass
+    return {}
+
+
 def native_machine_identity(realm, account_id, force=False):
     """调用官方原生桥取真实机器身份；任何失败返回 {}（调用方回退派生值）。
 
@@ -1354,6 +1380,10 @@ def openapi_candidates(realm, cfg=None):
     base = str(cfg.get("openapi") or "").rstrip("/")
     if base:
         out.append(base)
+    for host in cfg.get("openapi_fallbacks") or ():
+        host = str(host or "").rstrip("/")
+        if host and host not in out:
+            out.append(host)
     domain = str(cfg.get("domain") or "").strip()
     # 国际版活动平台另有一个可用入口 center.qoder.sh（0.4.3 客户端仍引用；实测
     # intl=200 / cn=401），放在官网域名之前作为回退。

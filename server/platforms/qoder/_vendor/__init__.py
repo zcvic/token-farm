@@ -1,7 +1,7 @@
 """qoder2api-hub 的内置副本（vendor）。
 
 上游：https://github.com/shuishuipingan/qoder2api-hub
-版本：1.10.9（commit 566db04afc2b41ea8af8ed54f2bbae7639f7a14c，整目录追平）
+版本：1.10.10（commit 7daeb2fda4874e163cd18efcffc3652ea09f3fdd）
 许可：MIT，见同目录 LICENSE。
 
 与上游的差异有四类：
@@ -25,8 +25,8 @@
 升级方式见 `README.md`。
 """
 
-VERSION = '1.10.9'
+VERSION = '1.10.10'
 UPSTREAM = 'https://github.com/shuishuipingan/qoder2api-hub'
-UPSTREAM_COMMIT = '566db04afc2b41ea8af8ed54f2bbae7639f7a14c'
+UPSTREAM_COMMIT = '7daeb2fda4874e163cd18efcffc3652ea09f3fdd'
 
 __all__ = ['VERSION', 'UPSTREAM', 'UPSTREAM_COMMIT']

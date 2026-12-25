@@ -520,16 +520,22 @@ def rsa_pkcs1v15_encrypt(plain: bytes, n: int = None, e: int = None) -> bytes:
 # ---------------------------------------------------------------------------
 # COSY 会话与签名
 # ---------------------------------------------------------------------------
-# COSY 协议版本：对齐官方 qodercli 1.1.75（cosy-version 头与 payload 共用）；
+# COSY 协议版本：对齐 Qoder 桌面端 0.6.12（2026-12-23 发布）内置 worker runtime
+# 1.2.2-hotfix.2（runtime-info.json / umid manifest 同号）。官方 CLI 1.2.5 也内嵌
+# 同一份 worker 1.2.2-hotfix.2；旧 1.1.75 被上游视为过期客户端。
 # 支持 QD_COSY_VERSION 覆盖。
-COSY_VERSION = (os.environ.get("QD_COSY_VERSION") or "1.1.75").strip() or "1.1.75"
+COSY_VERSION = (os.environ.get("QD_COSY_VERSION") or "1.2.2-hotfix.2").strip() or "1.2.2-hotfix.2"
 # 官方 CLI 的推理/模型请求不设 User-Agent：签名 WASM 的头表里没有它，请求经
 # 打包的 undici fetch 发出，由 undici 补默认值 "undici"。
 COSY_USER_AGENT = (os.environ.get("QD_COSY_UA") or "undici").strip() or "undici"
 # issue #113：上游按「客户端身份」决定模型授权（kmodel_latest 对桌面端是 vsc:
 # 999.999.999 = 未放量，CLI 才放行）。clienttype 与 version 一样允许覆盖，
 # 这样用户能把自己的 CLI 身份原样搬过来验证，而不必改代码。
-COSY_CLIENT_TYPE = (os.environ.get("QD_COSY_CLIENTTYPE") or "5").strip() or "5"
+# 桌面端 worker 的归属档案：ClientType=10 / Business-Product=app / Scene=app /
+# Data-Policy=disagree（与 Magpie 0.2.100+ 对齐）；QD_COSY_PROFILE=cli 回退旧 CLI 头。
+COSY_PROFILE = (os.environ.get("QD_COSY_PROFILE") or "app").strip().lower() or "app"
+COSY_CLIENT_TYPE = (os.environ.get("QD_COSY_CLIENTTYPE") or
+                    ("10" if COSY_PROFILE not in ("cli", "legacy") else "5")).strip() or "5"
 # issue #64（逆向官方客户端）：官方请求层对所有请求注入 Cosy-MachineOS，
 # Cosy-MachineHostname 只在 infer-sse 场景带；QD_COSY_OS_HEADERS=0 可关。
 def _cosy_os_headers():
@@ -593,8 +599,9 @@ class CosySession(object):
     """
 
     def __init__(self, uid, nickname="", access_token="", refresh_token="",
-                 user_type=DEFAULT_USER_TYPE, org_id="", org_name=""):
+                 user_type=DEFAULT_USER_TYPE, org_id="", org_name="", realm=""):
         self.uid = uid or ""
+        self.realm = realm or ""
         # 稳定设备指纹（防多号关联 / 防机器码漂移）
         self.machine_id = derive_id(self.uid, "machine")
         self.machine_token = derive_machine_token(self.uid)
@@ -646,14 +653,53 @@ class CosySession(object):
 
     def headers(self, body: str, raw_url: str, model_key: str = "",
                 sse: bool = True, accept: str = "text/event-stream") -> dict:
-        """构造一次推理/模型接口的完整 COSY 签名头（对齐 qodercli 1.1.75）。"""
+        """构造一次推理/模型接口的完整 COSY 签名头。
+
+        默认桌面 app 档案（0.6.12 worker 1.2.2-hotfix.2）：Cosy-ClientType=10、
+        Cosy-Business-Product/Scene=app、Cosy-Data-Policy=disagree；聊天请求
+        带 UMID 原生机器身份 MachineCode/Token/Type（无原生组件时回退派生值）。
+        QD_COSY_PROFILE=cli 保留旧 CLI 头形态，便于排查/覆盖。
+        """
         _, date, bearer = self.bearer(body, raw_url)
+        if COSY_PROFILE in ("cli", "legacy"):
+            h = {
+                "cosy-data-policy": "agree",
+                "content-type": "application/json",
+                "cosy-business-product": "cli",
+                "cosy-business-type": "agent",
+                "cosy-scene": "assistant",
+                "cosy-clienttype": COSY_CLIENT_TYPE,
+                "cosy-date": date,
+                "cosy-user": self.uid,
+                "cosy-key": self.cosy_key,
+                "accept": accept,
+                "authorization": bearer,
+                "accept-encoding": "identity",
+                "cosy-version": COSY_VERSION,
+                "cosy-machineid": self.machine_id,
+                "cosy-machinetoken": self.machine_token,
+                "cosy-machinetype": self.machine_type,
+                "cosy-clientip": "169.254.198.161",
+                "login-version": "v2",
+                "user-agent": COSY_USER_AGENT,
+            }
+            if _cosy_os_headers():
+                h["cosy-machineos"] = COSY_MACHINE_OS
+                if sse:
+                    h["cosy-machinehostname"] = self.machine_hostname
+            if sse:
+                h["cache-control"] = "no-cache"
+            if model_key:
+                h["x-model-key"] = model_key
+                h["x-model-source"] = "system"
+            return h
+        # 官方桌面端 app 档案（Magpie chatHeaders + 0.6.12 worker 中间件）
         h = {
-            "cosy-data-policy": "agree",
+            "cosy-data-policy": "disagree",
             "content-type": "application/json",
-            "cosy-business-product": "cli",
+            "cosy-business-product": "app",
             "cosy-business-type": "agent",
-            "cosy-scene": "assistant",
+            "cosy-scene": "app",
             "cosy-clienttype": COSY_CLIENT_TYPE,
             "cosy-date": date,
             "cosy-user": self.uid,
@@ -663,12 +709,29 @@ class CosySession(object):
             "accept-encoding": "identity",
             "cosy-version": COSY_VERSION,
             "cosy-machineid": self.machine_id,
-            "cosy-machinetoken": self.machine_token,
-            "cosy-machinetype": self.machine_type,
-            "cosy-clientip": "169.254.198.161",
             "login-version": "v2",
             "user-agent": COSY_USER_AGENT,
         }
+        ident = {}
+        try:
+            if self.realm:
+                from . import qoder_accounts as _accounts
+                # 热路径只用已缓存身份：native_machine_identity 冷启动会跑
+                # runtime-info 子进程 + 多数表决（秒级），不能放进每次请求头。
+                ident = _accounts.cached_machine_identity(self.realm) or {}
+        except Exception:
+            ident = {}
+        if sse:
+            # chatHeaders：不带 Cosy-ClientIp；真实 UMID 身份优先
+            h["cosy-machinetoken"] = ident.get("machineToken") or self.machine_token
+            h["cosy-machinetype"] = ident.get("machineType") or self.machine_type
+            if ident.get("machineCode"):
+                h["cosy-machinecode"] = ident["machineCode"]
+        else:
+            # cosyHeaders（模型清单/签到等）：ClientIp=machineId，Token=machineId，Type=5
+            h["cosy-clientip"] = self.machine_id
+            h["cosy-machinetoken"] = self.machine_id
+            h["cosy-machinetype"] = "5"
         if _cosy_os_headers():
             h["cosy-machineos"] = COSY_MACHINE_OS
             if sse:
@@ -705,6 +768,7 @@ class CosySessionCache(object):
             user_type=getattr(account, "user_type", "") or DEFAULT_USER_TYPE,
             org_id=getattr(account, "organization_id", ""),
             org_name=getattr(account, "organization_name", ""),
+            realm=getattr(account, "realm", "") or "",
         )
         with self._lock:
             self._entries[key] = (token, sess)

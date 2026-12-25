@@ -361,7 +361,10 @@ class RealmOpenapiHostTest(unittest.TestCase):
         seen = self._patch_http({'campaigns': [], 'showCampaign': True})
         self._account('intl', 'qoder.com').campaigns(force=True)
         self.assertTrue(seen)
-        self.assertTrue(all('openapi.qoder.sh' in u for u in seen), seen)
+        # 2026-12-25 对齐 Qoder 桌面端 0.6.12：国际版 openapi 首选 api.qoder.sh，
+        # 旧的 openapi.qoder.sh 退为回退。
+        self.assertTrue(all('api.qoder.sh' in u for u in seen), seen)
+        self.assertTrue(all('openapi.qoder.sh' not in u for u in seen), seen)
 
     def test_realm_inferred_from_domain(self) -> None:
         # 老凭证没有 realm 字段时按 domain 反推，不能默认落到国内
@@ -409,6 +412,25 @@ class ExportPatchTest(unittest.TestCase):
             source = fh.read()
         self.assertIn('identify_key(supplied)', source)
         self.assertIn('include_secrets=include_secrets', source)
+
+
+class Desktop0612ProtocolTest(unittest.TestCase):
+    """Qoder 桌面端 0.6.12（worker 1.2.2-hotfix.2）协议常量与默认档案。"""
+
+    def test_default_cosy_version_and_app_profile(self) -> None:
+        from server.platforms.qoder._vendor import qoder_sign
+        self.assertEqual(qoder_sign.COSY_VERSION, '1.2.2-hotfix.2')
+        self.assertEqual(qoder_sign.COSY_PROFILE, 'app')
+        self.assertEqual(qoder_sign.COSY_CLIENT_TYPE, '10')
+
+    def test_intl_and_cn_openapi_fallbacks(self) -> None:
+        intl = qoder_accounts.get_realm_config('intl')
+        self.assertEqual(intl['openapi'], 'https://api.qoder.sh')
+        self.assertIn('https://openapi.qoder.sh',
+                      intl.get('openapi_fallbacks') or ())
+        cn = qoder_accounts.get_realm_config('cn')
+        self.assertIn('https://gateway.qoder.com.cn',
+                      cn.get('openapi_fallbacks') or ())
 
 
 class VendorManifestTest(unittest.TestCase):

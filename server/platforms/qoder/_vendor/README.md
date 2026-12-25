@@ -6,8 +6,8 @@
 
 | 项 | 值 |
 | --- | --- |
-| 上游版本 | `1.10.9` |
-| 上游 commit | `566db04afc2b41ea8af8ed54f2bbae7639f7a14c` |
+| 上游版本 | `1.10.10` |
+| 上游 commit | `7daeb2fda4874e163cd18efcffc3652ea09f3fdd` |
 | 许可 | MIT（见 `LICENSE`） |
 | 第三方依赖 | 无必装依赖（Pillow 可选：缺失时图片原样透传，不做压缩） |
 
