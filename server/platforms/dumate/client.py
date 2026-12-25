@@ -26,13 +26,14 @@ import httpx
 
 from ... import config
 from ..base import PlatformError
-from . import constants as C
+from . import constants as C, store
 
 __all__ = [
     'fetch_token', 'fetch_user_info', 'login_bonus_info', 'claim_login_bonus',
     'quota_overview', 'usage_records', 'tasks', 'complete_task',
     'draw_status', 'draw', 'claim_prize', 'invitation_code', 'invited_count',
-    'redeem_invitation_code', 'chat', 'open_chat',
+    'redeem_invitation_code', 'activity_status', 'activity_modules',
+    'activity_page_status', 'rate_limit_check', 'chat', 'open_chat',
 ]
 
 
@@ -143,26 +144,63 @@ def _selected_proxy(proxy: str | None) -> str:
     return str(proxy).strip()
 
 
+def _web_csrf_token(cookie: str) -> str:
+    """从 Cookie 里取官方控制台请求头 `csrftoken`（`bce-user-info` 同值）。
+
+    官方桌面端 `bceConsoleRequest` 发 `/api/dumate/*` 时会把 Cookie 里的
+    `csrftoken` 提到请求头。`console.bce.baidu.com` 对写接口会校验它：
+    缺了直接回 `success:false` 登录凭证过期；`dumate.baidu.com` 虽然
+    不校验它，但成长计划写动作（任务完成 / 抽奖）在那边容易被判
+    `antibot_risk_blocked`、返回只有 `notice` 没有 `draw_record_id` 的结果。
+    """
+    try:
+        jar = store.parse_cookie(cookie)
+    except Exception:  # noqa: BLE001 —— Cookie 畸形时退回不带该头
+        return ''
+    for key in ('bce-user-info', 'csrftoken', 'csrfToken'):
+        value = str(jar.get(key) or '').strip()
+        if value:
+            return value
+    return ''
+
+
 def _web_headers(cookie: str, base: str = C.WEB_BASE, *,
-                 headers: dict[str, str] | None = None) -> dict[str, str]:
+                 headers: dict[str, str] | None = None,
+                 device_id: str = '') -> dict[str, str]:
     # 官方桌面端 `bceConsoleRequest` 在网页请求上带 XHR / 版本 / 渠道 / 客户端
     # 类型指纹（`console-client.js`）。签到接口要求 `desktop` + `dumate-version`，
     # 只发 `web` 会被拒为「当前版本无法参加此活动」（业务码 410105）。
     merged = {
         'Cookie': cookie,
         'Accept': 'application/json, text/plain, */*',
+        'Content-Type': 'application/json',
         'Accept-Language': 'zh-CN,zh;q=0.9',
         'X-Requested-With': 'XMLHttpRequest',
         'X-Dumate-Client-Type': C.CLIENT_TYPE,
         'dumate-version': C.APP_VERSION,
         'X-Dumate-Channel': C.CLIENT_CHANNEL,
-        'Referer': base + '/app',
+        # 官方 console-client 的 Referer 是 origin + '/'；旧网页入口用 /app。
+        'Referer': (base.rstrip('/') + '/'
+                    if base.rstrip('/') == C.CONSOLE_BASE.rstrip('/')
+                    else base + '/app'),
         'Origin': base,
         'User-Agent': C.UA,
     }
+    csrf = _web_csrf_token(cookie)
+    if csrf:
+        merged['csrftoken'] = csrf
+    device = str(device_id or '').strip()
+    if device:
+        merged['X-Dumate-Device-Id'] = device
     if headers:
         merged.update({str(key): str(value) for key, value in headers.items()})
     return merged
+
+
+def _device_kwarg(device_id: str = '') -> dict[str, str]:
+    """只在有设备号时才把 `device_id` 传进 `_web_json`（兼容旧单测的假实现）。"""
+    value = str(device_id or '').strip()
+    return {'device_id': value} if value else {}
 
 
 def _traceparent() -> str:
@@ -305,6 +343,17 @@ def pick_result(payload: object) -> object:
     return payload
 
 
+def _message_text(value: object) -> str:
+    """上游 message 偶尔是 `{global: "登录凭证已过期…"}` 这种多语言对象。"""
+    if isinstance(value, dict):
+        for key in ('global', 'zh', 'zh-CN', 'cn', 'message', 'msg'):
+            nested = value.get(key)
+            if nested not in (None, ''):
+                return str(nested)
+        return ''
+    return str(value) if value not in (None, '') else ''
+
+
 def _expired(payload: object, status: int) -> bool:
     if status == 401:
         return True
@@ -314,7 +363,14 @@ def _expired(payload: object, status: int) -> bool:
         code = int(payload.get('code'))
     except (TypeError, ValueError):
         code = 0
-    return code in C.EXPIRED_CODES
+    if code in C.EXPIRED_CODES:
+        return True
+    # console.bce.baidu.com 的会话失效：HTTP 200 + success:false +
+    # message:{global:"登录凭证已过期，请重新登录"}（没有 code）。
+    message = _message_text(payload.get('message'))
+    return bool(payload.get('success') is False and message
+                and '登录' in message
+                and ('过期' in message or '失效' in message))
 
 
 def _error_text(payload: object, fallback: str) -> str:
@@ -322,10 +378,12 @@ def _error_text(payload: object, fallback: str) -> str:
         for key in ('message', 'msg', 'error_message', 'desc'):
             value = payload.get(key)
             if value:
-                return str(value)
+                text = _message_text(value)
+                if text:
+                    return text
         error = payload.get('error')
         if isinstance(error, dict) and error.get('message'):
-            return str(error['message'])
+            return _message_text(error.get('message')) or str(error['message'])
         if isinstance(error, str):
             return error
     return fallback
@@ -373,8 +431,22 @@ def _raise_web(payload: object, status: int, what: str) -> None:
 _PRODUCTION_WEB_BASES = frozenset({'https://www.dumate.cn', 'https://dumate.cn'})
 
 
-def _web_bases() -> list[str]:
-    """网页接口的候选 base：生产主域遇网关层裸 403 时追加 dumate.baidu.com。"""
+def _web_bases(cookie: str = '') -> list[str]:
+    """网页接口域名候选。
+
+    官方桌面端（`console-client.js`）的 `/api/dumate/*` 全部打
+    `console.bce.baidu.com`，并带 Cookie 派生出的 `csrftoken`；有这套凭证时
+    优先走官方控制台，避免 `dumate.baidu.com` 把成长计划写动作判成
+    `antibot_risk_blocked`。没有 `bce-user-info` / csrftoken 的旧 Cookie 仍走
+    原路径（www.dumate.cn → dumate.baidu.com 容灾）。
+    """
+    if _web_csrf_token(cookie):
+        console = C.CONSOLE_BASE.rstrip('/')
+        bases = [console]
+        fallback = C.WEB_BASE_FALLBACK.rstrip('/')
+        if fallback and fallback not in bases:
+            bases.append(fallback)
+        return bases
     base = C.WEB_BASE.rstrip('/')
     bases = [base]
     if base in _PRODUCTION_WEB_BASES and C.WEB_BASE_FALLBACK not in bases:
@@ -394,21 +466,23 @@ async def _web_json(method: str, path: str, cookie: str, *,
                     proxy: str | None = None,
                     timeout: float = C.API_TIMEOUT,
                     body: dict | None = None,
-                    headers: dict[str, str] | None = None) -> dict:
+                    headers: dict[str, str] | None = None,
+                    device_id: str = '') -> dict:
     """网页接口的一次 JSON 调用。
 
     生产主域遇网关层裸 403（growth-plan 的 tasks / draw/status 实测）时换
     dumate.baidu.com 重试一次；业务 403 / 401 / 5xx / 网络错误都不换域。换域后
     Referer / Origin 跟随实际候选域，POST 保留 body 与额外请求头。
     """
-    bases = _web_bases()
+    bases = _web_bases(cookie)
     for index, base in enumerate(bases):
         async with config.http_client(
                 httpx.Timeout(timeout, connect=10),
                 proxy=_selected_proxy(proxy), lane='dumate') as client:
             response = await client.request(
                 method, base + path,
-                headers=_web_headers(cookie, base, headers=headers),
+                headers=_web_headers(cookie, base, headers=headers,
+                                      device_id=device_id),
                 json=body if body is not None else None)
         text = response.text
         try:
@@ -440,7 +514,8 @@ async def _web_json(method: str, path: str, cookie: str, *,
 
 # ── token ───────────────────────────────────────────────────
 async def fetch_token(cookie: str, *, proxy: str | None = None,
-                      timeout: float = C.TOKEN_TIMEOUT) -> dict:
+                      timeout: float = C.TOKEN_TIMEOUT,
+                      device_id: str = '') -> dict:
     """用网页 cookie 换模型网关 token。
 
     候选域只在「这一域本身不通」时切换：网络错误 / 5xx / 2xx 非 JSON。
@@ -458,7 +533,8 @@ async def fetch_token(cookie: str, *, proxy: str | None = None,
                     httpx.Timeout(timeout, connect=8),
                     proxy=_selected_proxy(proxy), lane='dumate') as client:
                 response = await client.get(
-                    host + C.TOKEN_PATH, headers=_web_headers(cookie))
+                    host + C.TOKEN_PATH,
+                    headers=_web_headers(cookie, host, device_id=device_id))
         except httpx.HTTPError as exc:
             last = (0, None, str(exc))
             continue
@@ -505,9 +581,11 @@ async def fetch_token(cookie: str, *, proxy: str | None = None,
 
 # ── 账号信息 / 签到 / 积分 ──────────────────────────────────
 async def fetch_user_info(cookie: str, *, proxy: str | None = None,
-                          timeout: float = C.API_TIMEOUT) -> dict:
+                          timeout: float = C.API_TIMEOUT,
+                          device_id: str = '') -> dict:
     payload = await _web_json('GET', C.USER_INFO_PATH, cookie,
-                              proxy=proxy, timeout=timeout)
+                              proxy=proxy, timeout=timeout,
+                              **_device_kwarg(device_id))
     result = pick_result(payload)
     data = result if isinstance(result, dict) else {}
     # `bceAccountId` 是网关真正认的用户维度：官方桌面端出网时
@@ -528,9 +606,11 @@ async def fetch_user_info(cookie: str, *, proxy: str | None = None,
 
 
 async def login_bonus_info(cookie: str, *, proxy: str | None = None,
-                           timeout: float = C.API_TIMEOUT) -> dict:
+                           timeout: float = C.API_TIMEOUT,
+                           device_id: str = '') -> dict:
     payload = await _web_json('GET', C.LOGIN_BONUS_INFO_PATH, cookie,
-                              proxy=proxy, timeout=timeout)
+                              proxy=proxy, timeout=timeout,
+                              **_device_kwarg(device_id))
     result = pick_result(payload)
     data = result if isinstance(result, dict) else {}
     return {
@@ -544,16 +624,20 @@ async def login_bonus_info(cookie: str, *, proxy: str | None = None,
 
 
 async def claim_login_bonus(cookie: str, *, proxy: str | None = None,
-                            timeout: float = C.API_TIMEOUT) -> dict:
+                            timeout: float = C.API_TIMEOUT,
+                            device_id: str = '') -> dict:
     payload = await _web_json('POST', C.LOGIN_BONUS_PATH, cookie,
-                              proxy=proxy, timeout=timeout)
+                              proxy=proxy, timeout=timeout,
+                              **_device_kwarg(device_id))
     return {'result': pick_result(payload), 'raw': payload}
 
 
 async def quota_overview(cookie: str, *, proxy: str | None = None,
-                         timeout: float = C.API_TIMEOUT) -> dict:
+                         timeout: float = C.API_TIMEOUT,
+                         device_id: str = '') -> dict:
     payload = await _web_json('GET', C.QUOTA_OVERVIEW_PATH + C.QUOTA_QUERY,
-                              cookie, proxy=proxy, timeout=timeout)
+                              cookie, proxy=proxy, timeout=timeout,
+                              **_device_kwarg(device_id))
     result = pick_result(payload)
     data = result if isinstance(result, dict) else {}
 
@@ -618,7 +702,8 @@ async def quota_overview(cookie: str, *, proxy: str | None = None,
 async def usage_records(cookie: str, *, start_at: int | None = None,
                         end_at: int | None = None, page: int | None = None,
                         limit: int | None = None, proxy: str | None = None,
-                        timeout: float = C.API_TIMEOUT) -> dict:
+                        timeout: float = C.API_TIMEOUT,
+                        device_id: str = '') -> dict:
     """积分消耗记录（`/points/records/usage`，对话扣费明细）。
 
     上游**必须**带 `startAt` / `endAt`，缺一个就报「参数错误:StartAt」。返回的
@@ -637,7 +722,8 @@ async def usage_records(cookie: str, *, start_at: int | None = None,
         query.append(f'limit={int(limit)}')
     suffix = ('?' + '&'.join(query)) if query else ''
     payload = await _web_json('GET', C.USAGE_RECORDS_PATH + suffix, cookie,
-                              proxy=proxy, timeout=timeout)
+                              proxy=proxy, timeout=timeout,
+                              **_device_kwarg(device_id))
     data = unwrap_result(payload)
     rows: list[dict] = []
     for item in (data.get('list') or []):
@@ -677,7 +763,8 @@ def unwrap_result(payload: object) -> dict:
     """网页接口的结果可能再套一层 `result`（bundle 的 unwrap 同口径）。"""
     data: object = pick_result(payload)
     for _ in range(3):
-        if isinstance(data, dict) and 'code' in data and 'result' in data:
+        if (isinstance(data, dict) and 'result' in data
+                and any(key in data for key in ('code', 'success'))):
             data = data['result']
             continue
         break
@@ -772,10 +859,17 @@ def _normalize_task(task: dict, group: dict) -> dict:
 
 
 async def tasks(cookie: str, *, proxy: str | None = None,
-                timeout: float = C.API_TIMEOUT) -> dict:
-    """成长计划任务列表：`GET /activity/growth-plan/tasks?device=web`。"""
-    payload = await _web_json('GET', C.TASKS_PATH + C.TASKS_QUERY, cookie,
-                              proxy=proxy, timeout=timeout)
+                timeout: float = C.API_TIMEOUT,
+                device_id: str = '') -> dict:
+    """成长计划任务列表：`POST /activity/growth-plan/tasks`。
+
+    安装版桌面端（1.0.104）已把任务列表改成 POST，body 带 `device: pc` 与
+    `version`；`device=pc` 才会带 PC 侧任务（PC_PUSH / DUAL_LOGIN）。
+    """
+    payload = await _web_json(
+        'POST', C.TASKS_PATH, cookie, proxy=proxy, timeout=timeout,
+        body={'device': C.TASKS_DEVICE, 'version': C.APP_VERSION},
+        **_device_kwarg(device_id))
     data = unwrap_result(payload)
     groups: list[dict] = []
     flat: list[dict] = []
@@ -801,7 +895,8 @@ async def tasks(cookie: str, *, proxy: str | None = None,
 
 
 async def complete_task(cookie: str, task_id: str, *, proxy: str | None = None,
-                        timeout: float = C.API_TIMEOUT) -> dict:
+                        timeout: float = C.API_TIMEOUT,
+                        device_id: str = '') -> dict:
     """上报任务完成：`POST /activity/growth-plan/task/complete` body `{task_id}`。
 
     业务失败（例如 410121「该任务次数已发放」）由 `_web_json` 抛
@@ -814,16 +909,18 @@ async def complete_task(cookie: str, task_id: str, *, proxy: str | None = None,
     payload = await _web_json(
         'POST', C.TASK_COMPLETE_PATH, cookie, proxy=proxy, timeout=timeout,
         body={'task_id': _id_payload(task_id),
-              'source': C.ACTIVITY_SOURCE_PC})
+              'source': C.ACTIVITY_SOURCE_PC},
+        **_device_kwarg(device_id))
     return {'result': unwrap_result(payload), 'raw': payload}
 
 
 async def draw_status(cookie: str, *, proxy: str | None = None,
-                      timeout: float = C.API_TIMEOUT) -> dict:
+                      timeout: float = C.API_TIMEOUT,
+                      device_id: str = '') -> dict:
     """抽奖状态：剩余次数 / 奖品池 / 我的奖品 / 中奖记录。"""
     payload = await _web_json(
-        'GET', f'{C.DRAW_STATUS_PATH}?source={C.ACTIVITY_SOURCE}', cookie,
-        proxy=proxy, timeout=timeout)
+        'GET', f'{C.DRAW_STATUS_PATH}?source={C.ACTIVITY_SOURCE_PC}', cookie,
+        proxy=proxy, timeout=timeout, **_device_kwarg(device_id))
     data = unwrap_result(payload)
     return {
         # 缺字段 / null 与「确实是 0 次」要分开：前者不该把抽奖按钮锁死。
@@ -841,7 +938,8 @@ async def draw_status(cookie: str, *, proxy: str | None = None,
 
 
 async def draw(cookie: str, request_id: str, *, proxy: str | None = None,
-               timeout: float = C.API_TIMEOUT) -> dict:
+               timeout: float = C.API_TIMEOUT,
+               device_id: str = '') -> dict:
     """抽一次奖：`POST /activity/growth-plan/draw`。
 
     幂等键（客户端用 `crypto.randomUUID()` 生成），必须每次新生成；复用同一个
@@ -854,8 +952,27 @@ async def draw(cookie: str, request_id: str, *, proxy: str | None = None,
         'POST', C.DRAW_PATH, cookie, proxy=proxy, timeout=timeout,
         body={'x-bce-request-id': key, 'request_id': key,
               'source': C.ACTIVITY_SOURCE_PC},
-        headers={'X-Bce-Request-Id': key})
+        headers={'X-Bce-Request-Id': key},
+        **_device_kwarg(device_id))
     data = unwrap_result(payload)
+    record_id = str(data.get('draw_record_id')
+                    or data.get('drawRecordId')
+                    or data.get('record_id')
+                    or data.get('recordId') or '').strip()
+    # 上游风控拦截时 HTTP 仍 200 + code 0，只在 result 里塞一条 notice
+    # （例如 `{"code":"antibot_risk_blocked","message":"您的账号异常…"}`），
+    # 没有 draw_record_id。直接报「缺少 draw_record_id」会误导排障，按 notice
+    # 的业务码与文案抛出，界面能提示申诉。
+    notice = data.get('notice')
+    if not isinstance(notice, dict) and isinstance(payload, dict):
+        notice = payload.get('notice')
+    if not record_id and isinstance(notice, dict) and (
+            notice.get('code') or notice.get('message')):
+        code = str(notice.get('code') or '').strip() or 'draw_notice'
+        message = str(notice.get('message') or '').strip() \
+            or str(data.get('message') or payload.get('message') or '').strip() \
+            or '抽奖被上游拦截，奖励未发放'
+        raise PlatformError(message, status=403, code=code, payload=payload)
     # 网页端把奖品字段直接放在抽奖结果顶层（`prize_name` / `prize_type` /
     # `prize_value`），不是嵌套的 `prize` 对象。
     prize: dict[str, Any] = {}
@@ -866,14 +983,14 @@ async def draw(cookie: str, request_id: str, *, proxy: str | None = None,
     if not prize and isinstance(nested, dict):
         prize = dict(nested)
     return {
-        'draw_record_id': str(data.get('draw_record_id')
-                              or data.get('drawRecordId') or ''),
+        'draw_record_id': record_id,
         'remaining_draws': _optional_int(
             data.get('remaining_draws', data.get('remainingDraws'))),
         'prize': prize or None,
         'prize_name': str(prize.get('prize_name') or prize.get('name') or ''),
         'prize_type': str(prize.get('prize_type') or ''),
         'draw_time': str(data.get('draw_time') or ''),
+        'notice': notice if isinstance(notice, dict) else None,
         'raw': data,
         'payload': payload,
     }
@@ -881,7 +998,8 @@ async def draw(cookie: str, request_id: str, *, proxy: str | None = None,
 
 async def claim_prize(cookie: str, draw_record_id: str, *,
                       contact: str = '', proxy: str | None = None,
-                      timeout: float = C.API_TIMEOUT) -> dict:
+                      timeout: float = C.API_TIMEOUT,
+                      device_id: str = '') -> dict:
     """领取实物奖品：`POST /activity/growth-plan/prize/claim`。
 
     积分 / 会员类奖品抽到即自动到账，**不要**再调这个接口；对已 SUCCESS 的
@@ -893,18 +1011,20 @@ async def claim_prize(cookie: str, draw_record_id: str, *,
         body['contact'] = str(contact).strip()
     payload = await _web_json(
         'POST', C.PRIZE_CLAIM_PATH, cookie, proxy=proxy, timeout=timeout,
-        body=body)
+        body=body, **_device_kwarg(device_id))
     return {'result': unwrap_result(payload), 'raw': payload}
 
 
 async def invitation_code(cookie: str, *, proxy: str | None = None,
                           timeout: float = C.API_TIMEOUT,
-                          activity_id: str = '') -> dict:
+                          activity_id: str = '',
+                          device_id: str = '') -> dict:
     """自己名下的邀请码：`GET /invitation_code/get?activityId=`。"""
     path = C.INVITATION_CODE_GET_PATH
     if activity_id:
         path += '?activityId=' + activity_id
-    payload = await _web_json('GET', path, cookie, proxy=proxy, timeout=timeout)
+    payload = await _web_json('GET', path, cookie, proxy=proxy, timeout=timeout,
+                              **_device_kwarg(device_id))
     data = unwrap_result(payload)
     return {
         'invitation_code': str(data.get('invitationCode') or ''),
@@ -917,12 +1037,14 @@ async def invitation_code(cookie: str, *, proxy: str | None = None,
 
 async def invited_count(cookie: str, *, proxy: str | None = None,
                         timeout: float = C.API_TIMEOUT,
-                        activity_id: str = '') -> dict:
+                        activity_id: str = '',
+                        device_id: str = '') -> dict:
     """邀请统计：`GET /invitation_code/invited/count?activityId=`。"""
     path = C.INVITATION_CODE_INVITED_COUNT_PATH
     if activity_id:
         path += '?activityId=' + activity_id
-    payload = await _web_json('GET', path, cookie, proxy=proxy, timeout=timeout)
+    payload = await _web_json('GET', path, cookie, proxy=proxy, timeout=timeout,
+                              **_device_kwarg(device_id))
     data = unwrap_result(payload)
     return {
         'invited_count': _int(data.get('invitedCount')),
@@ -934,7 +1056,8 @@ async def invited_count(cookie: str, *, proxy: str | None = None,
 async def redeem_invitation_code(cookie: str, code: str, *,
                                  proxy: str | None = None,
                                  timeout: float = C.API_TIMEOUT,
-                                 activity_id: str = '') -> dict:
+                                 activity_id: str = '',
+                                 device_id: str = '') -> dict:
     """填写别人的邀请码：`POST /invitation_code/redeem`。
 
     body 与网页 bundle 一致：`{invitationCode, timezone, source, activityId?}`。
@@ -943,13 +1066,14 @@ async def redeem_invitation_code(cookie: str, code: str, *,
     body: dict[str, Any] = {
         'invitationCode': str(code or '').strip(),
         'timezone': C.INVITATION_TIMEZONE,
-        'source': C.ACTIVITY_SOURCE,
+        'source': C.ACTIVITY_SOURCE_PC,
+        'redeemActivity': C.INVITE_REDEEM_ACTIVITY,
     }
     if activity_id:
         body['activityId'] = activity_id
     payload = await _web_json(
         'POST', C.INVITATION_CODE_REDEEM_PATH, cookie, proxy=proxy,
-        timeout=timeout, body=body)
+        timeout=timeout, body=body, **_device_kwarg(device_id))
     data = unwrap_result(payload)
     return {
         'message': str(payload.get('message') or '')
@@ -958,6 +1082,78 @@ async def redeem_invitation_code(cookie: str, code: str, *,
         else data,
         'raw': data,
         'payload': payload,
+    }
+
+
+async def activity_status(cookie: str, *, proxy: str | None = None,
+                          timeout: float = C.API_TIMEOUT,
+                          device_id: str = '') -> dict:
+    """成长计划活动状态：`GET /api/dumate/activity/status`。
+
+    对应安装版 `getStatus`：`?activity_id=growth_plan_2026&activity_version=2`
+    → `{enabled, start_time, end_time}`（当前面板不直接展示，供排障 / 校验）。
+    """
+    payload = await _web_json(
+        'GET', C.ACTIVITY_STATUS_PATH + C.ACTIVITY_STATUS_QUERY, cookie,
+        proxy=proxy, timeout=timeout, **_device_kwarg(device_id))
+    data = unwrap_result(payload)
+    return {
+        'enabled': data.get('enabled'),
+        'start_time': data.get('start_time', data.get('startTime')),
+        'end_time': data.get('end_time', data.get('endTime')),
+        'raw': data,
+    }
+
+
+async def activity_modules(cookie: str, *, proxy: str | None = None,
+                           timeout: float = C.API_TIMEOUT,
+                           device_id: str = '') -> dict:
+    """成长计划页面模块：`GET /api/dumate/activity/growth-plan/modules`。"""
+    payload = await _web_json(
+        'GET', C.ACTIVITY_MODULES_PATH, cookie, proxy=proxy, timeout=timeout,
+        **_device_kwarg(device_id))
+    data = unwrap_result(payload)
+    modules = data.get('modules')
+    return {
+        'modules': modules if isinstance(modules, list) else [],
+        'raw': data,
+    }
+
+
+async def activity_page_status(cookie: str, *, proxy: str | None = None,
+                               timeout: float = C.API_TIMEOUT,
+                               device_id: str = '') -> dict:
+    """成长计划页面状态：`GET /api/dumate/activity/growth-plan/page/status`。"""
+    payload = await _web_json(
+        'GET', C.ACTIVITY_PAGE_STATUS_PATH, cookie, proxy=proxy,
+        timeout=timeout, **_device_kwarg(device_id))
+    data = unwrap_result(payload)
+    return {
+        'has_opened_page': data.get('has_opened_page',
+                                     data.get('hasOpenedPage')),
+        'growth_plan_enable': data.get('growth_plan_enable',
+                                       data.get('growthPlanEnable')),
+        'raw': data,
+    }
+
+
+async def rate_limit_check(cookie: str, *, enable_timer: bool = False,
+                           proxy: str | None = None,
+                           timeout: float = C.API_TIMEOUT,
+                           device_id: str = '') -> dict:
+    """只读模型限流诊断：`GET /api/dumate/user/rate_limit/check`。"""
+    path = C.RATE_LIMIT_CHECK_PATH + '?clientType=desktop'
+    if enable_timer:
+        path += '&enableTimer=true'
+    payload = await _web_json('GET', path, cookie, proxy=proxy,
+                              timeout=timeout, **_device_kwarg(device_id))
+    data = unwrap_result(payload)
+    throttle = data.get('modelThrottleInfo')
+    throttle = throttle if isinstance(throttle, dict) else {}
+    return {
+        'throttled': bool(throttle.get('throttled')),
+        'model_throttle_info': throttle,
+        'raw': data,
     }
 
 

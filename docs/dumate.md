@@ -4,7 +4,7 @@ token-farm 的 **DuMate** 平台对接百度搭子（DuMate）的两套上游：
 
 | 用途 | 地址 |
 | --- | --- |
-| 网页服务（登录 / token / 签到 / 任务 / 邀请码） | `https://www.dumate.cn/api/dumate` |
+| 网页服务（登录 / token / 签到 / 任务 / 邀请码） | 官方桌面端 `https://console.bce.baidu.com/api/dumate`；旧 Cookie 兜底 `https://www.dumate.cn/api/dumate` → `https://dumate.baidu.com` |
 | 模型网关（OpenAI 兼容） | `https://dumate-svc.baidu.com/gateway/apis/v1` |
 
 协议照 [`dumate2api`](https://github.com/wearetheone777/dumate2api)（MIT）重写为
@@ -120,11 +120,10 @@ DuMate 账号页的「任务」分段（`supports_tasks=true`）包含成长任�
 
 ### 4.1 成长任务
 
-任务列表 `GET /activity/growth-plan/tasks?device=web`，字段见
-`docs/reference/dumate-ref.txt`。安装版客户端核实了同一套接口
-（`POST /activity/growth-plan/tasks`，body `{device:'web', riskContext}`），
-本端仍用 `GET`，两者返回同一份 `groups` / `tasks`。完成判据与客户端一致：
-`completed_count >= repeat_count`。
+任务列表 `POST /activity/growth-plan/tasks`，body 带 `device: pc` 与
+`version`（安装版 1.0.104 桌面端口径）；`device=pc` 才会返回 PC 侧任务
+（`PC_PUSH` / `DUAL_LOGIN`），字段见 `docs/reference/dumate-ref.txt`。完成
+判据与客户端一致：`completed_count >= repeat_count`。
 
 可自动完成的类型：
 
@@ -155,10 +154,16 @@ DuMate 账号页的「任务」分段（`supports_tasks=true`）包含成长任�
 
 ### 4.2 抽奖
 
-`GET /activity/growth-plan/draw/status?source=web` 返回剩余次数、奖品池、
+`GET /activity/growth-plan/draw/status?source=pc` 返回剩余次数、奖品池、
 我的奖品与中奖记录；`POST /activity/growth-plan/draw` 的幂等键在 body
-（网页客户端用 `x-bce-request-id`，`request_id` 也被接受，本仓两个都带）。
+（`x-bce-request-id`，请求头带同值 `X-Bce-Request-Id`）。
 **每次必须新 UUID**，复用会被上游当成重复请求。
+
+带 `bce-user-info` 的登录态会优先走官方桌面端同款 `console.bce.baidu.com`
+并把 Cookie 里的 `bce-user-info` 作为 `csrftoken` 请求头，同时带账号的
+`X-Dumate-Device-Id`；这样成长计划写动作不会被 `dumate.baidu.com` 判成
+`antibot_risk_blocked`。若上游仍返回风控 `notice`，会按其中的业务码与文案
+报错，而不是笼统的「缺少 draw_record_id」。
 
 成功响应顶层就是中奖记录（`draw_record_id` / `prize_name` / `prize_type` /
 `remaining_draws`）。`prize_type=PHYSICAL` 的实物奖需要收货信息后再调
@@ -215,8 +220,8 @@ token 锁，同一把锁不可重入会死锁。所有写接口由路由记审�
 - 对外模型 id 统一加 `dumate/` 前缀（如 `dumate/model-text`）。
 - 模型清单优先读本机客户端 `qianfan_desk_xdg/<account>/config/opencode/opencode.json`
   ，其次读缓存，最后回落到包内 `catalog.json` 快照。
-- 内置快照按 2026-12-21 客户端目录（1.0.103.676）刷新（`asOf=2026-12-21`）：
-  客户端启动时同步的 42 条模型里过滤出 18 个对话模型；`glm-5` 是 `model-text`
+- 内置快照按 2026-12-25 客户端目录（1.0.104.678）刷新（`asOf=2026-12-25`）：
+  客户端启动时同步的 43 条模型里过滤出 18 个对话模型；`glm-5` 是 `model-text`
   的别名不进目录，内部 `model-*`（`model-text` 除外）、OCR / 向量 / 重排 / 生图
   条目也被过滤；已下线的 `BG-*` / `minimax-m4` / `glm-53` / `glm-54` /
   `deepseek-v4-pro` 不再保留。
@@ -228,7 +233,7 @@ token 锁，同一把锁不可重入会死锁。所有写接口由路由记审�
   完整 42 条模型的实测结果见
   [`dumate-model-benchmark-2026-12-21.md`](dumate-model-benchmark-2026-12-21.md)。
 - `reasoning` 标记取客户端 `thinking.mode`（`switchable` / `always` 算会思考，
-  `never` 不算）：1.0.103 目录里是 `dm-auto-model/text.L1` /
+  `never` 不算）：1.0.104 目录里是 `dm-auto-model/text.L1` /
   `dm-auto-model/text.L2` / `ernie-v55-flash-preview` / `kimi-k31` /
   `qwen38-flash` / `qwen4-max` 六个。它只影响模型列表的
   「支持推理」标记与筛选；真正的档位下发仍只走 `reasoning.py` 的白名单。
@@ -241,11 +246,11 @@ token 锁，同一把锁不可重入会死锁。所有写接口由路由记审�
   占位）。2026-12-10 实测 BG-* 缺设备号或来源头会回 400
   `required headers invalid: bad request`；旧模型带上无副作用。
 - **按官方出网日志逐项对齐**（`Gateway.log` 的 `To remote-llm` 行；字段集合取自
-  2026-12-10 的 1.0.101.613 样本，版本段已跟到安装版 1.0.103.676）：
+  2026-12-10 的 1.0.101.613 样本，版本段已跟到安装版 1.0.104.678）：
 
   | 出网字段 | token-farm 取值 |
   | --- | --- |
-  | `User-Agent` | `<ai-sdk 前缀> DumateApp/1.0.103.676`，见 `constants.CHAT_UA` |
+  | `User-Agent` | `<ai-sdk 前缀> DumateApp/1.0.104.678`，见 `constants.CHAT_UA` |
   | `Baggage` | `dumate.uid` / `dumate.request_id` / `dumate.session_id` / `user.id` / `dumate.device_id` |
   | `X-Dumate-Session-Title` | 首条用户消息的纯文本（≤60 字），见 `_session_title` |
   | `X-Dumate-Request-Id` | 每次新 UUID（`X-Bce-Request-Id` 同值） |
@@ -259,7 +264,7 @@ token 锁，同一把锁不可重入会死锁。所有写接口由路由记审�
   键。两者都**只补缺不覆盖**：调用方自己带的键原样保留。
 
   2026-12-14 用安装版 `dumate-main-server.exe`（1.0.102.652）反汇编复核；
-  2026-12-21 复核 1.0.103.676 仍保留同一组常量与头注入：
+  2026-12-25 复核 1.0.104.678 仍保留同一组常量与头注入：
   `handler.extractAndOverrideLLMRequest` 注入的 `request_source` 固定为
   `qianfan-desk`，`user_domain_id` 取后端 `DUMATE_ACCOUNT_ID`（即登录态里的
   `bceAccountId`）；`helpers.AddDumateHeaders` 从登录态设置

@@ -414,7 +414,8 @@ class DumateAdapter(PlatformAdapter):
                 return cached[1]
             try:
                 info = await client.fetch_token(
-                    cookie, proxy=proxy, timeout=self._session_timeout())
+                    cookie, proxy=proxy, timeout=self._session_timeout(),
+                    device_id=_gateway_identity(account)[1])
             except PlatformError as exc:
                 self._tokens.pop(uid, None)
                 raise
@@ -594,8 +595,9 @@ class DumateAdapter(PlatformAdapter):
         try:
             await self._token_for(account, proxy=proxy, force=True)
             try:
-                info = await client.fetch_user_info(cookie, proxy=proxy,
-                                                    timeout=timeout)
+                _, device_id = _gateway_identity(account)
+                info = await client.fetch_user_info(
+                    cookie, proxy=proxy, timeout=timeout, device_id=device_id)
             except PlatformError:
                 info = {}
         except PlatformError as exc:
@@ -644,24 +646,27 @@ class DumateAdapter(PlatformAdapter):
         proxy = self._proxy_for(account)
         timeout = runtime_settings.credits_timeout(self.name)
         cookie = str(account.get('cookie') or '')
+        _, device_id = _gateway_identity(account)
 
         before_snapshot: dict = {}
         before = None
         try:
             before_snapshot = await client.quota_overview(
-                cookie, proxy=proxy, timeout=timeout)
+                cookie, proxy=proxy, timeout=timeout, device_id=device_id)
             before = _num(before_snapshot.get('left'))
         except PlatformError:
             before_snapshot = {}
             before = None
 
-        info = await client.login_bonus_info(cookie, proxy=proxy, timeout=timeout)
+        info = await client.login_bonus_info(
+            cookie, proxy=proxy, timeout=timeout, device_id=device_id)
         already = bool(info.get('has_issued'))
         claimed = False
         message = '今日已签到' if already else ''
         if not already:
             try:
-                await client.claim_login_bonus(cookie, proxy=proxy, timeout=timeout)
+                await client.claim_login_bonus(
+                    cookie, proxy=proxy, timeout=timeout, device_id=device_id)
                 claimed = True
                 message = '签到成功'
             except PlatformError as exc:
@@ -678,7 +683,7 @@ class DumateAdapter(PlatformAdapter):
         after = None
         try:
             after_snapshot = await client.quota_overview(
-                cookie, proxy=proxy, timeout=timeout)
+                cookie, proxy=proxy, timeout=timeout, device_id=device_id)
             after = _num(after_snapshot.get('left'))
         except PlatformError:
             after_snapshot = {}
@@ -795,16 +800,22 @@ class DumateAdapter(PlatformAdapter):
         timeout = self._session_timeout()
         cookie = str(account.get('cookie') or '')
         cached = self._task_cache(account)
+        _, device_id = _gateway_identity(account)
 
         (tasks_live, tasks_err), (draw_live, draw_err), \
             (invite_live, invite_err), (count_live, count_err) = await asyncio.gather(
-                self._safe_read(client.tasks(cookie, proxy=proxy, timeout=timeout)),
-                self._safe_read(client.draw_status(cookie, proxy=proxy,
-                                                   timeout=timeout)),
-                self._safe_read(client.invitation_code(cookie, proxy=proxy,
-                                                       timeout=timeout)),
-                self._safe_read(client.invited_count(cookie, proxy=proxy,
-                                                     timeout=timeout)),
+                self._safe_read(client.tasks(
+                    cookie, proxy=proxy, timeout=timeout,
+                    device_id=device_id)),
+                self._safe_read(client.draw_status(
+                    cookie, proxy=proxy, timeout=timeout,
+                    device_id=device_id)),
+                self._safe_read(client.invitation_code(
+                    cookie, proxy=proxy, timeout=timeout,
+                    device_id=device_id)),
+                self._safe_read(client.invited_count(
+                    cookie, proxy=proxy, timeout=timeout,
+                    device_id=device_id)),
             )
 
         errors: list[dict] = []
@@ -1075,8 +1086,10 @@ class DumateAdapter(PlatformAdapter):
         cookie = str(account.get('cookie') or '')
         proxy = self._proxy_for(account)
         timeout = self._session_timeout()
+        _, device_id = _gateway_identity(account)
 
-        data = await client.tasks(cookie, proxy=proxy, timeout=timeout)
+        data = await client.tasks(cookie, proxy=proxy, timeout=timeout,
+                                  device_id=device_id)
         flat = [t for t in data.get('tasks') or [] if isinstance(t, dict)]
         if task_id:
             target = next((t for t in flat if t.get('task_id') == task_id), None)
@@ -1118,7 +1131,8 @@ class DumateAdapter(PlatformAdapter):
                     await self._send_task_query(account, task, proxy=proxy)
                 payload = await self._task_write(
                     lambda: client.complete_task(
-                        cookie, tid, proxy=proxy, timeout=timeout))
+                        cookie, tid, proxy=proxy, timeout=timeout,
+                        device_id=device_id))
                 reward = payload.get('result') if isinstance(
                     payload.get('result'), dict) else {}
                 results.append({
@@ -1141,7 +1155,8 @@ class DumateAdapter(PlatformAdapter):
                                     'error': exc.message, 'code': exc.code})
 
         refreshed, refresh_error = await self._safe_read(
-            client.tasks(cookie, proxy=proxy, timeout=timeout))
+            client.tasks(cookie, proxy=proxy, timeout=timeout,
+                         device_id=device_id))
         tasks_data = refreshed if isinstance(refreshed, dict) else data
         self._write_task_cache(
             uid, tasks=tasks_data.get('tasks') or [],
@@ -1203,15 +1218,17 @@ class DumateAdapter(PlatformAdapter):
         cookie = str(account.get('cookie') or '')
         proxy = self._proxy_for(account)
         timeout = self._session_timeout()
+        _, device_id = _gateway_identity(account)
 
-        status = await client.draw_status(cookie, proxy=proxy, timeout=timeout)
+        status = await client.draw_status(cookie, proxy=proxy, timeout=timeout,
+                                          device_id=device_id)
         remaining = status.get('remaining_draws')
         if isinstance(remaining, int) and remaining <= 0:
             raise PlatformError('没有可抽奖次数', status=409,
                                 code='no_draws', payload=status)
 
         result = await client.draw(cookie, str(uuid.uuid4()), proxy=proxy,
-                                   timeout=timeout)
+                                   timeout=timeout, device_id=device_id)
         if not result.get('draw_record_id'):
             raise PlatformError('抽奖响应缺少 draw_record_id', status=502,
                                 code='bad_draw_response', payload=result)
@@ -1271,9 +1288,10 @@ class DumateAdapter(PlatformAdapter):
                 async with self._task_lock(uid):
                     proxy = self._proxy_for(account)
                     timeout = self._session_timeout()
+                    _, device_id = _gateway_identity(account)
                     status = await client.draw_status(
                         str(account.get('cookie') or ''), proxy=proxy,
-                        timeout=timeout)
+                        timeout=timeout, device_id=device_id)
                     remaining = status.get('remaining_draws')
                     if isinstance(remaining, int) and remaining <= 0:
                         row.update(skipped=True, remaining_draws=0)
@@ -1364,7 +1382,8 @@ class DumateAdapter(PlatformAdapter):
         result = await client.claim_prize(
             str(account.get('cookie') or ''), record,
             contact=str(contact or '').strip(),
-            proxy=self._proxy_for(account), timeout=self._session_timeout())
+            proxy=self._proxy_for(account), timeout=self._session_timeout(),
+            device_id=_gateway_identity(account)[1])
         self._credits.pop(uid, None)
         return {
             'uid': uid,
@@ -1388,11 +1407,13 @@ class DumateAdapter(PlatformAdapter):
         cookie = str(account.get('cookie') or '')
         proxy = self._proxy_for(account)
         timeout = self._session_timeout()
+        _, device_id = _gateway_identity(account)
 
         # 先查自己的码：填自己的码上游也会拒，提前给出更明确的提示。
         try:
             own = await client.invitation_code(cookie, proxy=proxy,
-                                               timeout=timeout)
+                                               timeout=timeout,
+                                               device_id=device_id)
         except PlatformError:
             own = {}
         if own.get('invitation_code') and own['invitation_code'] == value:
@@ -1400,7 +1421,7 @@ class DumateAdapter(PlatformAdapter):
                                 code='self_invite_code')
 
         result = await client.redeem_invitation_code(
-            cookie, value, proxy=proxy, timeout=timeout)
+            cookie, value, proxy=proxy, timeout=timeout, device_id=device_id)
         notice = result.get('notice')
         desc = str(result.get('message') or '')
         if not desc:
@@ -1435,7 +1456,8 @@ class DumateAdapter(PlatformAdapter):
         }
         try:
             snapshot = await client.quota_overview(
-                str(account.get('cookie') or ''), proxy=proxy, timeout=timeout)
+                str(account.get('cookie') or ''), proxy=proxy, timeout=timeout,
+                device_id=_gateway_identity(account)[1])
             out['session_usage'] = {
                 'total': snapshot.get('total'),
                 'used': snapshot.get('used'),
@@ -1461,15 +1483,16 @@ class DumateAdapter(PlatformAdapter):
         「今天」和「近 7 天」两个口径，失败只记进 `errors`，不影响余额显示。
         """
         cookie = str(account.get('cookie') or '')
+        device_id = _gateway_identity(account)[1]
         now = int(time.time())
         today = db.day_start_ts()
         try:
             day = await client.usage_records(
                 cookie, start_at=today, end_at=now, limit=1,
-                proxy=proxy, timeout=timeout)
+                proxy=proxy, timeout=timeout, device_id=device_id)
             week = await client.usage_records(
                 cookie, start_at=today - 6 * 86400, end_at=now, limit=20,
-                proxy=proxy, timeout=timeout)
+                proxy=proxy, timeout=timeout, device_id=device_id)
         except PlatformError as exc:
             out['errors'].append({'endpoint': 'usage_records',
                                   'code': exc.code, 'message': exc.message})
@@ -1512,13 +1535,14 @@ class DumateAdapter(PlatformAdapter):
         start = db.day_start_ts(
             db.day_of(now - max(0, int(days) - 1) * 86400))
         cookie = str(account.get('cookie') or '')
+        device_id = _gateway_identity(account)[1]
         rows: list[dict] = []
         total = 0
         page = 1
         while page <= 20:
             data = await client.usage_records(
                 cookie, start_at=start, end_at=now, page=page, limit=100,
-                proxy=proxy, timeout=timeout)
+                proxy=proxy, timeout=timeout, device_id=device_id)
             chunk = data.get('list') or []
             rows.extend(chunk)
             total = max(total, int(_num(data.get('total_count')) or 0))
@@ -1577,7 +1601,8 @@ class DumateAdapter(PlatformAdapter):
         proxy = self._proxy_for(account)
         timeout = runtime_settings.credits_timeout(self.name)
         snapshot = await client.quota_overview(
-            str(account.get('cookie') or ''), proxy=proxy, timeout=timeout)
+            str(account.get('cookie') or ''), proxy=proxy, timeout=timeout,
+            device_id=_gateway_identity(account)[1])
         total = _num(snapshot.get('total'))
         used = _num(snapshot.get('used'))
         left = _num(snapshot.get('left'))
@@ -1942,7 +1967,8 @@ class DumateAdapter(PlatformAdapter):
             return account_id, device_id
         try:
             info = await client.fetch_user_info(
-                cookie, proxy=proxy, timeout=self._session_timeout())
+                cookie, proxy=proxy, timeout=self._session_timeout(),
+                device_id=device_id)
         except Exception:  # noqa: BLE001 —— 补身份是尽力而为，失败不阻断对话
             # 网络错误 / 上游异常 / 形状不符都沿用旧兜底，下次再补。
             return account_id, device_id

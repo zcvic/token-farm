@@ -149,7 +149,7 @@ class DumateCatalogTest(unittest.TestCase):
         self.assertTrue(all(m['type'] == 'chat' for m in models))
 
     def test_default_catalog_tracks_installed_app_models(self) -> None:
-        """内置快照按 2026-12-21 客户端目录刷新（1.0.103.676，42 条 → 18 个对话模型）。"""
+        """内置快照按 2026-12-25 客户端目录刷新（1.0.104.678，43 条 → 18 个对话模型）。"""
         ids = {m['id'] for m in catalog.default_models()}
         for model_id in ('dm-auto-model/mm.L0', 'dm-auto-model/text.L0',
                          'ernie-v55-flash-preview', 'kimi-k31', 'qwen4-max'):
@@ -165,7 +165,7 @@ class DumateCatalogTest(unittest.TestCase):
         self.assertNotIn('glm-5', ids)
         self.assertNotIn('tmp1-model-text', ids,
                          '临时重复条目不应进内置目录')
-        self.assertEqual(C.CATALOG_AS_OF, '2026-12-21')
+        self.assertEqual(C.CATALOG_AS_OF, '2026-12-25')
 
     def test_default_catalog_marks_thinking_models(self) -> None:
         """客户端 `thinking.mode != never` 的模型在快照里都要标 reasoning。"""
@@ -217,6 +217,79 @@ class DumateWebFallbackTest(unittest.TestCase):
         self.assertEqual(headers['X-Dumate-Channel'], C.CLIENT_CHANNEL)
         self.assertEqual(headers['X-Dumate-Client-Type'], 'desktop')
         self.assertEqual(C.CLIENT_TYPE, 'desktop')
+
+    def test_web_headers_add_csrf_token_and_device_id(self) -> None:
+        cookie = _COOKIE + '; bce-user-info=csrf-123'
+        headers = client._web_headers(cookie, device_id='1|windows.' + 'a' * 64)
+        self.assertEqual(headers['csrftoken'], 'csrf-123')
+        self.assertEqual(headers['X-Dumate-Device-Id'], '1|windows.' + 'a' * 64)
+        self.assertNotIn('csrftoken', client._web_headers(_COOKIE),
+                         '没有 bce-user-info 时不伪造 csrftoken')
+        console = client._web_headers(cookie, C.CONSOLE_BASE)
+        self.assertEqual(console['Referer'],
+                         'https://console.bce.baidu.com/')
+        self.assertEqual(console['Content-Type'], 'application/json')
+        self.assertIn('DuMate/1.0.104', console['User-Agent'])
+
+    def test_quota_and_tasks_follow_installed_10_0_104(self) -> None:
+        self.assertEqual(C.APP_VERSION, '1.0.104')
+        self.assertEqual(C.APP_BUILD, '678')
+        self.assertIn('ignoreLoginBonus=true', C.QUOTA_QUERY)
+        self.assertEqual(C.TASKS_QUERY, '?device=pc')
+        seen: list[dict] = []
+
+        async def fake_web(method, path, cookie, **kwargs):
+            seen.append({'method': method, 'path': path, **kwargs})
+            return {'code': 0, 'result': {'groups': [], 'tasks': []}}
+
+        with mock.patch.object(client, '_web_json', new=fake_web):
+            asyncio.run(client.tasks('cookie'))
+        self.assertEqual(seen[0]['method'], 'POST')
+        self.assertEqual(seen[0]['path'], C.TASKS_PATH)
+        self.assertEqual(seen[0]['body']['device'], 'pc')
+        self.assertEqual(seen[0]['body']['version'], C.APP_VERSION)
+
+    def test_redeem_invitation_uses_desktop_body(self) -> None:
+        seen: dict = {}
+
+        async def fake_web(method, path, cookie, **kwargs):
+            seen.update({'method': method, 'path': path, **kwargs})
+            return {'code': 0, 'result': {}}
+
+        with mock.patch.object(client, '_web_json', new=fake_web):
+            asyncio.run(client.redeem_invitation_code('cookie', 'CODE'))
+        self.assertEqual(seen['body']['source'], 'pc')
+        self.assertEqual(seen['body']['redeemActivity'], 'invite_bonus')
+        self.assertEqual(seen['body']['timezone'], C.INVITATION_TIMEZONE)
+
+    def test_console_auth_failure_is_login_expired(self) -> None:
+        payload = {'success': False, 'message': {
+            'global': '登录凭证已过期，请重新登录'}}
+        self.assertTrue(client._expired(payload, 200))
+        self.assertIn('登录凭证已过期', client._error_text(payload, 'x'))
+
+    def test_official_cookie_prefers_console_host(self) -> None:
+        """有 console 会话（bce-user-info）时优先走官方桌面端同款域名。"""
+        seen: list[httpx.Request] = []
+        cookie = _COOKIE + '; bce-user-info=csrf-123; bce-sessionid=sess-1'
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            self.assertEqual(request.headers['csrftoken'], 'csrf-123')
+            return httpx.Response(200, json={'code': 0, 'result': {
+                'remaining_draws': 1, 'prizes': [], 'my_prizes': [],
+                'winning_records': []}})
+
+        def factory(timeout, **kwargs):
+            return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+        with mock.patch.object(config, 'http_client', new=factory):
+            out = asyncio.run(client.draw_status(cookie))
+        self.assertEqual(out['remaining_draws'], 1)
+        self.assertEqual([r.url.host for r in seen],
+                         ['console.bce.baidu.com'])
+        self.assertEqual(seen[0].headers['origin'],
+                         'https://console.bce.baidu.com')
 
     def test_claim_login_bonus_sends_desktop_identity(self) -> None:
         """签到必须按桌面端身份发：web 来源会被 410105 拒掉。"""
@@ -1349,7 +1422,7 @@ class DumateAdapterTest(unittest.TestCase):
         self.assertEqual(C.CHAT_UA,
                          'ai-sdk/openai-compatible/1.0.32 '
                          'ai-sdk/provider-utils/3.0.21 '
-                         'runtime/bun/1.4.5 DumateApp/1.0.103.676')
+                         'runtime/bun/1.4.5 DumateApp/1.0.104.678')
         self.assertTrue(headers['User-Agent'].endswith(
             f'DumateApp/{C.APP_VERSION}.{C.APP_BUILD}'))
         self.assertEqual(headers['Accept'], '*/*')
@@ -2328,6 +2401,32 @@ class DumateAdapterTest(unittest.TestCase):
                          '请求头也要带同一个幂等键（2026-12-17 实锤形状）')
         self.assertEqual(out['prize_name'], '会员 3 天')
         self.assertEqual(out['prize_type'], 'VIRTUAL')
+
+    def test_draw_antibot_notice_is_not_missing_draw_record_id(self) -> None:
+        """风控拦截的 200+notice 响应要报上游业务码，而不是「缺少 draw_record_id」。"""
+        async def fake_web(method, path, cookie, **kwargs):
+            return {'code': 0, 'message': '', 'success': True, 'result': {
+                'notice': {
+                    'type': 'toast',
+                    'code': 'antibot_risk_blocked',
+                    'message': '您的账号异常，奖励暂不发放，可点击申诉',
+                }}}
+
+        with mock.patch.object(client, '_web_json', new=fake_web):
+            with self.assertRaises(PlatformError) as ctx:
+                asyncio.run(client.draw('cookie', 'uuid-1'))
+        self.assertEqual(ctx.exception.code, 'antibot_risk_blocked')
+        self.assertIn('账号异常', ctx.exception.message)
+
+    def test_draw_accepts_record_id_alias(self) -> None:
+        async def fake_web(method, path, cookie, **kwargs):
+            return {'code': 0, 'result': {
+                'record_id': 'dr-alias', 'remaining_draws': 1,
+                'prize_name': '积分', 'prize_type': 'POINTS'}}
+
+        with mock.patch.object(client, '_web_json', new=fake_web):
+            out = asyncio.run(client.draw('cookie', 'uuid-1'))
+        self.assertEqual(out['draw_record_id'], 'dr-alias')
 
     def test_normalize_task_uses_count_ratio_and_auto_types(self) -> None:
         done = client._normalize_task(

@@ -45,17 +45,28 @@ DRAW_PATH = '/api/dumate/activity/growth-plan/draw'
 TASKS_PATH = '/api/dumate/activity/growth-plan/tasks'
 TASK_COMPLETE_PATH = '/api/dumate/activity/growth-plan/task/complete'
 PRIZE_CLAIM_PATH = '/api/dumate/activity/growth-plan/prize/claim'
+ACTIVITY_MODULES_PATH = '/api/dumate/activity/growth-plan/modules'
+ACTIVITY_PAGE_STATUS_PATH = '/api/dumate/activity/growth-plan/page/status'
 ACTIVITY_STATUS_PATH = '/api/dumate/activity/status'
+RATE_LIMIT_CHECK_PATH = '/api/dumate/user/rate_limit/check'
 
 # 「成长计划」当前活动 id / 版本（前端 bundle 与参考实现同口径）。
 ACTIVITY_ID = 'growth_plan_2026'
 ACTIVITY_VERSION = 2
-# 任务列表要带 device，否则上游会按未知终端裁掉一部分任务。
-TASKS_QUERY = '?device=web'
+ACTIVITY_STATUS_QUERY = (
+    f'?activity_id={ACTIVITY_ID}&activity_version={ACTIVITY_VERSION}')
+# 任务列表的终端口径：官方桌面端按 `device=pc` 取，才会带 PC 侧任务
+# （PC_PUSH / DUAL_LOGIN 等）；旧实现的 `device=web` 会被裁掉这些任务。
+TASKS_DEVICE = 'pc'
+TASKS_QUERY = f'?device={TASKS_DEVICE}'
+# 邀请有礼兑换的活动标记（桌面端请求体固定带）。
+INVITE_REDEEM_ACTIVITY = 'invite_bonus'
 # 抽奖 / 领取接口的来源标记（与网页客户端一致）。
 ACTIVITY_SOURCE = 'web'
 # 任务完成 / 抽奖写接口的来源标记。2026-12-17 社区实锤：这两个写接口要发
-# `source: "pc"` 才按桌面端口径记账（读接口 draw/status 与邀请码仍用 web）。
+# `source: "pc"` 才按桌面端口径记账。官方桌面端（console-client.js）的
+# `/api/dumate/*` 全部打 console.bce.baidu.com；带 bce-user-info 的会话由
+# client._web_bases 优先走该域，并把它作为 csrftoken 请求头。
 ACTIVITY_SOURCE_PC = 'pc'
 
 # 邀请码（「邀请有礼」）：网页端 5090 bundle 的 `/api/dumate/invitation_code/*`。
@@ -86,9 +97,10 @@ AUTO_DRAW_MAX_PER_ACCOUNT = 20
 AUTO_DRAW_INTERVAL_SECONDS = 0.8
 AUTO_DRAW_ACCOUNT_INTERVAL_SECONDS = 1.2
 
-# 积分概览要带 clientType/timezone，否则上游按网页默认口径回（时区不同，
-# 「今日」边界会漂）。
-QUOTA_QUERY = '?clientType=desktop&timezone=Asia%2FShanghai'
+# 积分概览要带 clientType/timezone；安装版 1.0.104 另外带
+# ignoreLoginBonus=true（桌面端按活跃积分显示，登录奖励包仍会出现在 packages）。
+QUOTA_QUERY = (
+    '?timezone=Asia%2FShanghai&clientType=desktop&ignoreLoginBonus=true')
 
 # ── 模型网关（Bearer token 鉴权）────────────────────────────
 GATEWAY_BASE = 'https://dumate-svc.baidu.com/gateway/apis/v1'
@@ -114,18 +126,18 @@ CLIENT_TYPE = 'desktop'
 # 部分新模型（BG-*）走更严的频控。这三项对旧接口无副作用，统一补齐。
 #
 # `APP_VERSION` 是应用版本（`DuMate.exe` 的 FileVersion），`APP_BUILD` 是构建号：
-# 官方出网 UA 写成 `DumateApp/1.0.103.676`。1.0.103 的两段取自安装包
+# 官方出网 UA 写成 `DumateApp/1.0.104.678`。两段取自安装包
 # `resources/app.asar` 里的 `package.json`（`version` / `buildVersion`），并有
-# `Main.log`（`currentVersion="1.0.103.676"`）佐证，不是推测值。
-APP_VERSION = '1.0.103'
-APP_BUILD = '676'
+# `Main.log`（`currentVersion="1.0.104.678"`）佐证，不是推测值。
+APP_VERSION = '1.0.104'
+APP_BUILD = '678'
 CLIENT_CHANNEL = 'default'
 # 对话网关的 User-Agent。官方桌面客户端转发到 `dumate-svc` 时整串是
 # `<调用方 UA> DumateApp/<版本>.<构建>`（opencode 走 ai-sdk，出网日志里就是
 # 下面这串）；`DumateApp/...` 后缀是网关识别「官方客户端」的标记，缺了会落到
-# 更严的频控档位。网页接口仍用浏览器 UA（见 `UA`）。
-# 1.0.103 内置的 `@ai-sdk/openai-compatible@1.0.32` 搭配
-# `@ai-sdk/provider-utils@3.0.21`（exe 主模块文件表顺序可核对），Bun 仍为 1.4.5。
+# 更严的频控档位。网页接口用官方 Electron/Chromium 的 UA（见 `UA`）。
+# 1.0.104 仍内置 `@ai-sdk/openai-compatible@1.0.32` 搭配
+# `@ai-sdk/provider-utils@3.0.21`，Bun 仍为 1.4.5。
 CHAT_UA = ('ai-sdk/openai-compatible/1.0.32 ai-sdk/provider-utils/3.0.21 '
            f'runtime/bun/1.4.5 DumateApp/{APP_VERSION}.{APP_BUILD}')
 # 对话体的 `extra_parameters.request_source`：官方客户端固定写 `qianfan-desk`
@@ -142,8 +154,10 @@ ACCOUNT_ID = 'global'
 # 带不带都能跑，统一发这一个值，与桌面客户端一致。
 PRD_SOURCE = 'personal'
 
+# 安装版 1.0.104 的 Electron 43 / Chromium 150 默认 UA（`Gateway.log` 样本）。
 UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-      '(KHTML, like Gecko) Chrome/120.0 Safari/537.36')
+      f'(KHTML, like Gecko) DuMate/{APP_VERSION} Chrome/150.0.7871.114 '
+      'Electron/43.1.1 Safari/537.36')
 
 # token 提前刷新的余量：留 5 分钟，避免请求刚好压在过期点上。
 TOKEN_SKEW_SECONDS = 5 * 60
@@ -256,4 +270,4 @@ def _load_catalog() -> list[dict]:
 
 
 CATALOG = _load_catalog()
-CATALOG_AS_OF = '2026-12-21'
+CATALOG_AS_OF = '2026-12-25'

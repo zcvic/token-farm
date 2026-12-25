@@ -1,6 +1,6 @@
 """从本机 DuMate 客户端导入已登录的会话（**只读**）。
 
-安装版 DuMate（Electron，`DumateApp/1.0.103.676`）把浏览器 Cookie 加密后写在
+安装版 DuMate（Electron，`DumateApp/1.0.104.678`）把浏览器 Cookie 加密后写在
 用户目录：
 
     %APPDATA%\\qianfan-desktop-app\\auth.json
