@@ -11,7 +11,7 @@ import (
 // globalUAString global realm 默认出站 UA：第二段品牌为官方国际版的 slug
 // `workbuddy-ai`（Electron userAgentFallback 的 asciiSlug 形态），版本段按 realm
 // 取内置默认（global 5.12.5 / CLI 2.181.0）。
-const globalUAString = "WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0"
+const globalUAString = "WorkBuddy/5.13.4 WorkBuddy/5.13.4 CLI/2.185.0"
 
 // TestChatHeadersGlobalRealm global 账号的 chat 请求头对齐 intl 三件套：
 //  1. UA 第二段为 `workbuddy-ai/<v>`（非 CN 的 `WorkBuddy/<v>`）；
@@ -139,7 +139,7 @@ func TestDefaultWorkBuddyUAForGlobal(t *testing.T) {
 	}
 	// version 覆盖仍生效：global 平台段跟随 clientVersion，CLI 段取 global 默认。
 	c2 := &Client{ClientVersion: "6.0.0"}
-	if got := c2.defaultWorkBuddyUAFor(&auth.Auth{Domain: "www.workbuddy.ai"}); got != "WorkBuddy/6.0.0 workbuddy-ai/6.0.0 CLI/2.181.0" {
+	if got := c2.defaultWorkBuddyUAFor(&auth.Auth{Domain: "www.workbuddy.ai"}); got != "WorkBuddy/6.0.0 WorkBuddy/6.0.0 CLI/2.185.0" {
 		t.Errorf("defaultWorkBuddyUAFor(global, v6) = %q", got)
 	}
 }

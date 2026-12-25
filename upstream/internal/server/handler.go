@@ -1417,6 +1417,20 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				st.status = http.StatusBadRequest
 				return
 			}
+			// 上游明确声明 retry_policy.retry=false 的参数错误：换账号不会改变
+			// 请求体，立即 400 透传原文，不轮转、不罚号（issue #577）。
+			if kind == upstream.ErrBadParams && upstream.RetryDisabled(respBody) {
+				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
+				fail(acct.UID)
+				msg := string(respBody)
+				if strings.TrimSpace(msg) == "" {
+					msg = "request parameters were rejected by the upstream service"
+				}
+				writeOpenAIErrorHint(w, http.StatusBadRequest, "invalid_request", msg,
+					h.hintOf(kind, string(respBody), bareModel, reqHasImage, uerr))
+				st.status = http.StatusBadRequest
+				return
+			}
 			// 6020「queue.waiting.title」/6021「queue.full.title」/11134 供应商过载：
 			// 上游**容量信号**，与账号健康无关 —— 不罚号（保留既有修正：按 ErrSoftRate
 			// 罚号会与全冷却兜底互相喂成整池停摆），但保留请求内轮转（排队可用性是

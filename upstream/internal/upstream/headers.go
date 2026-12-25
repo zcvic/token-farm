@@ -14,21 +14,20 @@ const (
 	// defaultClientVersionCN / defaultClientVersionGlobal 出站 WorkBuddy 客户端版本段
 	// （UA 的 `WorkBuddy/<ver>` 与白名单头组的 X-IDE-Version）。
 	//
-	// 取值来自官方分发包（2026-12-16 复核：CN 5.13.1 与 GL 5.12.5 均拆包 + 动态抓包双证）：
+	// 取值来自官方分发包（2026-12-25 复核：CN 5.13.2 / GL 5.13.4 拆包 + 真机抓包双证）：
 	//
-	//	国内版 WorkBuddy    5.13.1（endpoint www.workbuddy.cn）
-	//	国际版 WorkBuddy AI 5.12.5（endpoint www.workbuddy.ai）
+	//	国内版 WorkBuddy    5.13.2（endpoint www.workbuddy.cn）
+	//	国际版 WorkBuddy AI 5.13.4（endpoint www.workbuddy.ai）
 	//
-	// **必须按 realm 分开**：两侧分发包不同档，全局一个值会把国际号的 UA 拼成
-	// 「5.13.1 + CLI/2.185.0」这种官方不存在的组合。config upstream.client_version
-	// 可覆盖（空 = 按 realm 取内置默认）。
-	defaultClientVersionCN     = "5.13.1"
-	defaultClientVersionGlobal = "5.12.5"
+	// 两侧 5.13.x 协议代码同源，CLI 版本也并档到 2.185.0。
+	// config upstream.client_version 可覆盖（空 = 按 realm 取内置默认）。
+	defaultClientVersionCN     = "5.13.2"
+	defaultClientVersionGlobal = "5.13.4"
 	// defaultCliVersion* 出站 UA 中 `CLI/<ver>` 段版本 = 各分发包内置的
-	// @genie/agent-cli，**随包走**：国内 5.13.1 带 2.185.0，国际 5.12.5 仍 2.181.0。
+	// @genie/agent-cli，**随包走**：CN 5.13.2 / GL 5.13.4 都是 2.185.0。
 	// config upstream.cli_version 可覆盖（空 = 按 realm 取默认）。
 	defaultCliVersionCN     = "2.185.0"
-	defaultCliVersionGlobal = "2.181.0"
+	defaultCliVersionGlobal = "2.185.0"
 
 	// defaultClientIdentityPlatform / defaultClientIdentityProduct 桌面端
 	// X-Client-* 头里的两段固定值。真机国内版恒为 windows / WorkBuddy
@@ -42,10 +41,10 @@ const (
 	originRefererCN     = "https://www.codebuddy.cn"
 	originRefererGlobal = "https://www.workbuddy.ai"
 
-	// 官方 WorkBuddy AI 桌面端 5.12.5 国际版签到抓包（2026-12-16）的完整画像。
-	// 版本号、Chrome、Electron 必须成套使用：通用默认也是 5.12.5，但配置可覆盖；
+	// 官方 WorkBuddy AI 桌面端 5.13.4 国际版签到抓包（2026-12-25）的完整画像。
+	// 版本号、Chrome、Electron 必须成套使用：通用默认也是 5.13.4，但配置可覆盖；
 	// 若只替换版本号会拼出自相矛盾的客户端指纹。
-	globalCheckinClientVersion   = "5.12.5"
+	globalCheckinClientVersion   = "5.13.4"
 	globalCheckinChromeVersion   = "138.0.7204.251"
 	globalCheckinElectronVersion = "37.10.3"
 )
@@ -85,6 +84,17 @@ func (c *Client) cliVersion(a *auth.Auth) string {
 		return c.CliVersion
 	}
 	return defaultCliVersionFor(a)
+}
+
+// cliVersionForRealm 与 cliVersion 同口径，但按 realm 串取（prepareBody 手上只有 realm）。
+func (c *Client) cliVersionForRealm(realm string) string {
+	if c != nil && c.CliVersion != "" {
+		return c.CliVersion
+	}
+	if realmKey(realm) == "global" {
+		return defaultCliVersionGlobal
+	}
+	return defaultCliVersionCN
 }
 
 // injectClientIdentityHeaders 注入桌面端新增的 X-Client-* 三头。
@@ -159,14 +169,16 @@ func uaBrandFor(a *auth.Auth) string {
 // 首段**恒为驼峰 `WorkBuddy`**（SDK 把 productName 的驼峰形态写死），只有第二段
 // 按 realm 换品牌 slug：
 //
-//	CN 5.13.1    → WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0
-//	global 5.12.5 → WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0
+//	CN 5.13.2    → WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0
+//	global 5.13.4 → WorkBuddy/5.13.4 WorkBuddy/5.13.4 CLI/2.185.0
 //
+// 2026-12-25 真机抓包：5.13.x 起两版第二段都统一成驼峰 `WorkBuddy`；slug 只留在 RPC 族。
 // 官方无任何 UA 随机化，故默认确定性。realm 判定委托 auth.Realm()（含全局开关
 // 逃生门）。
 func (c *Client) defaultWorkBuddyUAFor(a *auth.Auth) string {
 	ver := c.clientVersion(a)
-	return "WorkBuddy/" + ver + " " + uaBrandFor(a) + "/" + ver + " CLI/" + c.cliVersion(a)
+	// 5.13.x 起两版 chat UA 第二段都统一成驼峰 `WorkBuddy`；slug 只留在 RPC 族。
+	return "WorkBuddy/" + ver + " WorkBuddy/" + ver + " CLI/" + c.cliVersion(a)
 }
 
 // defaultWorkBuddyUA 返回 CN 形态的默认 UA（默认账号形态即 CN，零回归兼容
@@ -264,6 +276,9 @@ func (c *Client) CommonHeaders(req *http.Request, a *auth.Auth) {
 	// injectClientIdentityHeaders。放在这里是因为 chat / refresh / v3-config /
 	// console / report / busy 各族都从 CommonHeaders 起头，一处覆盖 RPC 层全部路径。
 	c.injectClientIdentityHeaders(req, a)
+	// 5.13.2 / 5.13.4 真机 RPC 全链路携带 X-Device-Token；没有配置 device_token
+	// 时 injectDeviceToken 直接跳过（不伪造）。
+	c.injectDeviceToken(req, a)
 	// X-CodeBuddy-Request: 1（官方客户端风控闸门头，所有 API 请求必带，D1）。
 	req.Header.Set("X-CodeBuddy-Request", "1")
 	// Accept-Language 按 realm 切（D5）：CN zh-CN，global en-US。官方客户端按账号域
@@ -322,8 +337,21 @@ type ChatMeta struct {
 // meta 为会话头族元数据（CN/global 同构，纯新增，不改既有头），见 injectConversationHeaders。
 func (c *Client) ChatHeaders(req *http.Request, a *auth.Auth, clientIP string, meta ChatMeta) {
 	c.CommonHeaders(req, a)
+	// 5.13.x chat 不再带 X-Requested-With / X-CodeBuddy-Request；RPC 族仍保留。
+	req.Header.Del("X-Requested-With")
+	req.Header.Del("X-CodeBuddy-Request")
+	// 5.13.x chat 每条模型请求无条件带这两个头。
+	req.Header.Set("X-Agent-Core", "agent-cli")
+	req.Header.Set("X-Feature-Module", "local-task")
 	// chat 流式 Accept 覆盖 CommonHeaders 的非流式默认（D6）。
 	req.Header.Set("Accept", "application/json, text/event-stream")
+	// 5.13.x 真机 chat 不再带 X-Requested-With / X-CodeBuddy-Request；RPC 族
+	//（/v3/config 等）仍由 CommonHeaders 保留。
+	req.Header.Del("X-Requested-With")
+	req.Header.Del("X-CodeBuddy-Request")
+	// 5.13.x chat 每条模型请求无条件带这两个头。
+	req.Header.Set("X-Agent-Core", "agent-cli")
+	req.Header.Set("X-Feature-Module", "local-task")
 	// UA 覆盖回 chat（SDK buildUserAgent）形态：CommonHeaders 按 RPC 层把 global 的
 	// 首段写成品牌 slug，chat 首段必须是驼峰 `WorkBuddy`（见 userAgent/rpcUAFor）。
 	req.Header.Set("User-Agent", c.userAgent(a))

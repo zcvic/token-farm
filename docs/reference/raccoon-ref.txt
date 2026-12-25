@@ -1302,3 +1302,14 @@
 
 
 
+
+# 未同步评估（raccoon/coding2api，2026-12-25，checked ba78c0a4e3）
+#   · 93e6d4917c（COD-333 403 access_rejected→RESTRICTED）：本仓 trae/chat.py 与
+#     trae/agent_v3.py 已覆盖 access_rejected 403→risk_control/RESTRICTED 语义，无需重复移植。
+#   · 53e6644ae（COD-341 失败归因 / 健康度 / 告警 / 端点背压）：改动在参考仓
+#     engine/executor、scheduler、db/repo、tasks/alerting 与 zen provider；本仓无该执行
+#     引擎与告警账本，raccoon 200108/200109 已由 constants.RISK_CONTROL_CODES 映射 429
+#     冷却，184 属于其内部归因字段，不适用。
+#   · d8c082029a（COD-340 cleanup_orphan_dim 脚本）：参考仓运维脚本，本仓无对应表 / 脚本，不取。
+#   · a78c0a4e3 发版提交与 raccoon2api c163a976d8 Add no-claude guard：
+#     版本线与仓库护栏维护，不取。

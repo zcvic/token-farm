@@ -27,7 +27,7 @@ from server.services import realm, tencent  # noqa: E402
 
 CAPTURED_UA = (
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-    '(KHTML, like Gecko) WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5 '
+    '(KHTML, like Gecko) WorkBuddyAI/5.13.4 workbuddy-ai/5.13.4 '
     'Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36'
 )
 
@@ -89,7 +89,7 @@ class GlobalCheckinRequestTest(unittest.TestCase):
             'X-Domain': 'www.workbuddy.ai',
             'X-Device-Token': 'v3:device-token',
             'User-Agent': CAPTURED_UA,
-            'X-Client-Version': '5.12.5',
+            'X-Client-Version': '5.13.4',
             'X-Client-Platform': 'windows',
             'X-Client-Product': 'workbuddy-ai',
         }
@@ -113,9 +113,9 @@ class GlobalCheckinRequestTest(unittest.TestCase):
         with mock.patch.object(realm, 'client_version', return_value='5.11.3'):
             h = realm.checkin_headers('global', GLOBAL_AUTH)
             ua = realm.checkin_ua('global')
-        self.assertEqual(h['X-Client-Version'], '5.12.5')
+        self.assertEqual(h['X-Client-Version'], '5.13.4')
         self.assertEqual(ua, CAPTURED_UA)
-        self.assertIn('WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5', ua)
+        self.assertIn('WorkBuddyAI/5.13.4 workbuddy-ai/5.13.4', ua)
         self.assertNotIn('5.11.3', ua)
 
     def test_global_without_device_token_uses_stable_fingerprint(self) -> None:
@@ -148,7 +148,7 @@ class GlobalCheckinRequestTest(unittest.TestCase):
     def test_cn_keeps_existing_billing_headers(self) -> None:
         cn_auth = dict(GLOBAL_AUTH, domain='www.codebuddy.cn', realm='cn')
         h = realm.checkin_headers('cn', cn_auth)
-        self.assertEqual(h['User-Agent'], 'WorkBuddy/5.13.1')
+        self.assertEqual(h['User-Agent'], 'WorkBuddy/5.13.2')
         self.assertEqual(h['X-CodeBuddy-Request'], '1')
         self.assertEqual(h['Origin'], 'https://www.codebuddy.cn')
         self.assertRegex(h.get('X-Machine-ID', ''), r'^[0-9a-f]{36}$')

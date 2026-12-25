@@ -1217,7 +1217,8 @@ func (c *Client) prepareBody(body []byte, realm, uid, conversationID, convReqID 
 		// （issue #84：往 WorkBuddy 上游发 low/max 非法，须降级到 high）。
 		efforts, defs = globalEffortMap(efforts, defs)
 	}
-	body = PrepareBodyOptWithEffortsAndDefault(body, c.SanitizeFingerprints, efforts, defs)
+	body = prepareBodyOptWithExtras(body, c.SanitizeFingerprints, efforts, defs,
+		c.cliVersionForRealm(realm), conversationID, convReqID, true)
 	// prompt_cache_key 注入（P0 费用优化，费用降 ~17×）：按账号隔离的稳定缓存键，
 	// 让同一客户端对同一账号的连续请求命中上游前缀缓存。
 	body = InjectPromptCacheKey(body, uid, conversationID)

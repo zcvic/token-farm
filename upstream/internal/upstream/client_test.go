@@ -853,13 +853,13 @@ func TestGlobalDailyCheckinUsesV2PathAndDesktopHeaders(t *testing.T) {
 		t.Fatalf("path=%q want /v2/billing/meter/daily-checkin", gotPath)
 	}
 	wantUA := "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
-		"WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36"
+		"WorkBuddyAI/5.13.4 workbuddy-ai/5.13.4 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36"
 	want := map[string]string{
 		"Authorization":     "Bearer at",
 		"X-User-Id":         "g1",
 		"X-Domain":          "www.workbuddy.ai",
 		"X-Device-Token":    "dt",
-		"X-Client-Version":  "5.12.5",
+		"X-Client-Version":  "5.13.4",
 		"X-Client-Platform": "windows",
 		"X-Client-Product":  "workbuddy-ai",
 		"User-Agent":        wantUA,

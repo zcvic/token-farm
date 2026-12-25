@@ -6,18 +6,26 @@ import (
 	"workbuddy2api/internal/auth"
 )
 
-// TestCommonHeadersCodeBuddyRequest 所有出站请求统一注入
-// X-CodeBuddy-Request: 1（官方客户端风控闸门头，D1）。
-// chat/billing/refresh 三类出站均覆盖。
+// TestCommonHeadersCodeBuddyRequest RPC 族（/v3/config、billing、refresh）保留
+// X-CodeBuddy-Request: 1；5.13.x chat 已不再发送该头。
 func TestCommonHeadersCodeBuddyRequest(t *testing.T) {
 	a := &auth.Auth{AccessToken: "at", UID: "u1"}
 	c := &Client{}
 
-	// chat 路径
+	// chat 路径：5.13.x 真机不再带 X-CodeBuddy-Request / X-Requested-With
 	req := mustRequest(t)
 	c.ChatHeaders(req, a, "", ChatMeta{})
-	if got := req.Header.Get("X-CodeBuddy-Request"); got != "1" {
-		t.Errorf("chat X-CodeBuddy-Request = %q want %q", got, "1")
+	if got := req.Header.Get("X-CodeBuddy-Request"); got != "" {
+		t.Errorf("chat X-CodeBuddy-Request = %q want empty", got)
+	}
+	if got := req.Header.Get("X-Requested-With"); got != "" {
+		t.Errorf("chat X-Requested-With = %q want empty", got)
+	}
+	if got := req.Header.Get("X-Agent-Core"); got != "agent-cli" {
+		t.Errorf("chat X-Agent-Core = %q want agent-cli", got)
+	}
+	if got := req.Header.Get("X-Feature-Module"); got != "local-task" {
+		t.Errorf("chat X-Feature-Module = %q want local-task", got)
 	}
 
 	// billing 路径

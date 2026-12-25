@@ -2,7 +2,7 @@
 // 两侧都发，只有产品段按 realm 分叉（CN 驼峰 WorkBuddy / GL slug workbuddy-ai）；
 // 版本段按 realm 取内置默认，可被 config 覆盖。
 //
-// 为什么必须有这条测试：两侧分发包版本不同（CN 5.13.1 / GL 5.12.5），国际版
+// 为什么必须有这条测试：两侧分发包版本不同（CN 5.13.2 / GL 5.13.4），国际版
 // 自 5.11.7 起 app.asar 已有 proxy-env2 的 registerOutboundHeaderProvider，真机
 // 280/339 条首方 flow 带三头，取值恒为 `5.11.7 / windows / workbuddy-ai`（5.12.5
 // 静态拆包确认 buildClientIdentityHeaders 取值口径未变）。旧实现
@@ -23,7 +23,7 @@ func TestClientIdentityCN(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "https://copilot.tencent.com/v2/report", nil)
 	c.CommonHeaders(req, a)
 	for hdr, want := range map[string]string{
-		"X-Client-Version":  "5.13.1",
+		"X-Client-Version":  "5.13.2",
 		"X-Client-Platform": "windows",
 		"X-Client-Product":  "WorkBuddy",
 	} {
@@ -39,7 +39,7 @@ func TestClientIdentityGlobal(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "https://www.workbuddy.ai/v2/report", nil)
 	c.CommonHeaders(req, a)
 	for hdr, want := range map[string]string{
-		"X-Client-Version":  "5.12.5",
+		"X-Client-Version":  "5.13.4",
 		"X-Client-Platform": "windows",
 		"X-Client-Product":  "workbuddy-ai",
 	} {
@@ -57,8 +57,8 @@ func TestClientIdentityBillingByRealm(t *testing.T) {
 		wantVersion string
 		wantProduct string
 	}{
-		{"cn", &auth.Auth{AccessToken: "at", UID: "u1"}, "5.13.1", "WorkBuddy"},
-		{"global", &auth.Auth{AccessToken: "at", UID: "u1", Domain: "www.workbuddy.ai"}, "5.12.5", "workbuddy-ai"},
+		{"cn", &auth.Auth{AccessToken: "at", UID: "u1"}, "5.13.2", "WorkBuddy"},
+		{"global", &auth.Auth{AccessToken: "at", UID: "u1", Domain: "www.workbuddy.ai"}, "5.13.4", "workbuddy-ai"},
 	} {
 		req := httptest.NewRequest(http.MethodGet, "https://billing.example/v2/billing/meter/x", nil)
 		c.BillingHeaders(req, tc.a)
@@ -85,7 +85,7 @@ func TestClientIdentityFollowsClientVersion(t *testing.T) {
 }
 
 // TestDropClientIdentityHeaders 小程序口径必须撤掉桌面三头，避免发出
-// `5.13.1 / miniprogram / WorkBuddy` 这种官方不存在的第四种组合。
+// `5.13.2 / miniprogram / WorkBuddy` 这种官方不存在的第四种组合。
 func TestDropClientIdentityHeaders(t *testing.T) {
 	a := &auth.Auth{AccessToken: "at", UID: "u1"}
 	c := &Client{}
@@ -105,13 +105,13 @@ func TestRPCUAForRealmShape(t *testing.T) {
 	c := &Client{}
 	cn := &auth.Auth{}
 	gl := &auth.Auth{Domain: "www.workbuddy.ai"}
-	if got, want := c.rpcUAFor(cn), "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0"; got != want {
+	if got, want := c.rpcUAFor(cn), "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0"; got != want {
 		t.Errorf("rpcUAFor(cn) = %q want %q", got, want)
 	}
-	if got, want := c.rpcUAFor(gl), "workbuddy-ai/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0"; got != want {
+	if got, want := c.rpcUAFor(gl), "workbuddy-ai/5.13.4 workbuddy-ai/5.13.4 CLI/2.185.0"; got != want {
 		t.Errorf("rpcUAFor(global) = %q want %q", got, want)
 	}
-	if got, want := c.userAgent(gl), "WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0"; got != want {
+	if got, want := c.userAgent(gl), "WorkBuddy/5.13.4 WorkBuddy/5.13.4 CLI/2.185.0"; got != want {
 		t.Errorf("userAgent(global) = %q want %q", got, want)
 	}
 }

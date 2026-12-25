@@ -55,7 +55,7 @@ CN_ORIGIN = 'https://www.codebuddy.cn'
 # 2026-12-16 抓包：官方 WorkBuddy AI 5.12.5 国际版桌面端签到请求的完整运行时画像。
 # 版本号、Chrome、Electron 必须成套使用：通用出站默认值会随版本升级漂移，
 # 只替换其中一个会拼出「旧版本 + 新内核」的自相矛盾指纹。
-GLOBAL_CHECKIN_CLIENT_VERSION = '5.12.5'
+GLOBAL_CHECKIN_CLIENT_VERSION = '5.13.4'
 GLOBAL_CHECKIN_CHROME_VERSION = '138.0.7204.251'
 GLOBAL_CHECKIN_ELECTRON_VERSION = '37.10.3'
 
@@ -146,10 +146,11 @@ def realm_of(auth: dict | None) -> Realm:
 # **必须分档**：两侧分发包不同档，全局一个值会把国际号拼成
 # 「5.13.1 + CLI/2.185.0」这种官方不存在的组合。config upstream.client_version /
 # cli_version 可覆盖（空 = 按 realm 取内置默认）。
-CLIENT_VERSION_CN = '5.13.1'
-CLIENT_VERSION_GLOBAL = '5.12.5'
+# 2026-12-25 对齐官方分发包：CN 5.13.2 / GL 5.13.4，CLI 两侧并档 2.185.0
+CLIENT_VERSION_CN = '5.13.2'
+CLIENT_VERSION_GLOBAL = '5.13.4'
 CLI_VERSION_CN = '2.185.0'
-CLI_VERSION_GLOBAL = '2.181.0'
+CLI_VERSION_GLOBAL = '2.185.0'
 
 # 桌面端 X-Client-* 三头里的两段固定值：平台两侧恒为 windows；产品段按 realm
 # 分叉——国内驼峰 WorkBuddy，国际是打包期改写后的小写 slug workbuddy-ai（与 UA
@@ -216,12 +217,12 @@ def cli_version(realm: Realm | None = None) -> str:
 #
 # 为什么不复用 config：这两个值属于「真机指纹」，跟着分发包版本走，不该让部署方
 # 随手改；改错会让授权页按旧客户端渲染并埋点（参考仓记录：落后两个小版本即触发）。
-LOGIN_VERSION_CN = '5.13.1'
-LOGIN_VERSION_GLOBAL = '5.12.5'
+LOGIN_VERSION_CN = '5.13.2'
+LOGIN_VERSION_GLOBAL = '5.13.4'
 
 
 def login_version(realm: Realm) -> str:
-    """登录授权链接里的 `version` 参数值（CN 5.13.1 / Global 5.12.5）。"""
+    """登录授权链接里的 `version` 参数值（CN 5.13.2 / Global 5.13.4）。"""
     return LOGIN_VERSION_GLOBAL if realm == GLOBAL else LOGIN_VERSION_CN
 
 
@@ -294,11 +295,12 @@ def ua_brand_for(realm: Realm) -> str:
 
 def _ua(realm: Realm) -> str:
     """chat 域出站 UA。镜像上游 defaultWorkBuddyUAFor：
-    `WorkBuddy/<ver> <brand>/<ver> CLI/<cli>`。版本段按 realm 取（CN 5.13.1 /
-    global 5.12.5），品牌段见 ua_brand_for。
+    `WorkBuddy/<ver> WorkBuddy/<ver> CLI/<cli>`（2026-12-25 起两版第二段
+    统一驼峰 WorkBuddy，slug 只留在 RPC 族）。版本段按 realm 取
+    （CN 5.13.2 / global 5.13.4），CLI 两侧都是 2.185.0。
     """
     ver = client_version(realm)
-    return f'WorkBuddy/{ver} {ua_brand_for(realm)}/{ver} CLI/{cli_version(realm)}'
+    return f'WorkBuddy/{ver} WorkBuddy/{ver} CLI/{cli_version(realm)}'
 
 
 def billing_ua(realm: Realm | None = None) -> str:

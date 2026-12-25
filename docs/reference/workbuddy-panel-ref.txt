@@ -1309,3 +1309,24 @@
 #   · 未取 misakano `11b661c88a`（proxypool 支持 Cloudflare WARP 节点）：本仓
 #     upstream 没有 `internal/proxypool`，代理按账号路由（见 `M-P2-19` / `M-B-24`）；
 #     `d6e66313d3`（AutoBot 移除 404 仓库）与本仓无关。
+
+# 2026-12-25 同步（upstream 0ac3ef0d47..9e6b087358；misakano 11b661c88a..a3bf4571a6）
+#   · 已取 upstream 35970bbfb3（issue #577）：string 形态 stop 归一为单元素数组、空串
+#     删除该字段；上游错误体显式 retry_policy.retry=false 的参数错误立即 400 透传原文，
+#     不轮转、不罚号。落点 upstream/internal/upstream/{payload.go,retry_policy.go} 与
+#     internal/server/handler.go；回归 payload_extras_test.go / retry_policy_test.go。
+#   · 已取 misakano 700a89fbd 的协议事实并落到本仓现有精简结构：
+#       - 版本升到 CN 5.13.2 / GL 5.13.4，CLI 两侧并档 2.185.0；Python realm/config 同步；
+#       - chat UA 两版第二段统一 WorkBuddy/<ver> WorkBuddy/<ver> CLI/<cli>（RPC 仍按
+#         realm 用 slug）；chat 去掉 X-Requested-With / X-CodeBuddy-Request，补
+#         X-Agent-Core: agent-cli 与 X-Feature-Module: local-task；
+#       - RPC 全链路带 X-Device-Token（取不到不伪造）。
+#     **未取**同提交的 X-Auth-Method / X-Userinfo 个人号 bearer 身份头（本仓精简 auth 没有
+#     TokenSource / IdSource / IsAPIKey 身份模型）、baggage 8 段 / X-Stainless 7.39.0 /
+#     acp-connection-id 移除（本仓没有该头族与 SDK 注入层）、headorder / fixture /
+#     desktop.go / modelbusy / proxy / webagent / loginsite（本仓未移植这些模块）。
+#   · 已取 misakano 3bf4571a6：出站 chat body 补 cache_retention / reasoning_summary /
+#     extra_vars（harnessMetadata 为 JSON 字符串 + contextWindowId 按会话稳定的 UUIDv7），
+#     缺才补、已有不动；落点 payload_extras.go + prepareBody 生产路径（公开 PrepareBodyOpt*
+#     测试锚点不注入），回归 payload_extras_test.go。
+#   · **未取** 9e6b087358 / 800f529740 发版与更新日志提交（版本线独立）。
