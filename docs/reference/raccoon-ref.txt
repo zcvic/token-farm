@@ -1279,5 +1279,26 @@
 #     官方桌面端 1.3.2/1.3.3 快照（11 条），不是 pi-provider 的 8 条 live 列表；
 #     两者口径不同，本轮不删条目，记档待官方桌面端下一版快照再核。
 
+# 未同步评估（raccoon/coding2api，2026-12-25，checked a59815b793）
+#   · `6a1895405f`（minimax_code 签到/积分改用桌面端浏览器 UA + X-Mavis-Desktop-Channel；
+#     2026-12-17 起网关按 UA 给脚本回合成成功、积分不入账；credit/details 兼容 data 包裹）：
+#     协议事实可信，但来自**另一实现**（RobbsLuo/Coding2API 的 Python provider）的抓包，
+#     与本仓 minimax 适配层（magpie-community 口径）的 UA / 头族不同源。本仓签到已走
+#     `sign='web'` 渲染进程口径（uuid / 8 位 device_id / os_name / browser_name=Chrome），
+#     差一条 Electron 桌面 UA 与 X-Mavis-Desktop-Channel。按本目录约定「要真实抓包复核，
+#     不要凭别家实现猜」，本轮**记为候选、不取**；等本仓有 MiniMax 真机签到回执与账本
+#     对照后再定。
+#   · `59a211595b`（COD-337 账号级模型黑名单支持 re: 正则 scope）：参考仓是**单账号 ×
+#     模型**的正则黑名单，本仓 modelpolicy 是全局 hidden / allowed 与 per-key 白名单，
+#     无「按账号正则 deny」这一层；属新功能（对应本地清单的 D-8 模型规则），不在本轮取。
+#   · `5a21822b8a`（CodeArts 额度耗尽后不再反复 400）：参考仓改的是 engine/executor 的
+#     选号与复探链；本仓无 engine/executor，codearts 适配层已有 creditcooling 的额度
+#     冷却，语义部分重叠、落点不同构，不搬。
+#   · `a8a5d64aa0`（TRAE llm_utils_chat / create_agent_task）与本仓 trae 适配层不同源；
+#     `d396ae5b43`（检索结果 date 归一）本仓已于 2026-12-24 取过（见上）；其余
+#     `cca9f00db9` / `4def193976` / `7820112092` / `23829d86ba` / `ee13af4190` /
+#     `8d830a9f04` / `80966fbc16` / `a59815b793` / `f56fd4316a` 均为参考仓自身 DB /
+#     引擎 / 测试 / 文档维护，本仓无对应模块，0 取。
+
 
 
