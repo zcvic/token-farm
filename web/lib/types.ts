@@ -3209,7 +3209,15 @@ export interface PlatformTaskItem {
   done?: boolean;
   /** QUERY_INPUT / USE_SKILL：后端可以自动完成 */
   auto?: boolean;
-  /** 不能自动完成的原因（invite / subscription / client），供界面提示 */
+  /**
+   * 后端当前能推进的动作（MoBook）：
+   * `accept` = 领取任务（addUserTask）、`claim` = 领取墨滴（earnUserTaskPoint）。
+   * 其它平台没有这个字段，按钮仍按 `auto` 显示「完成」。
+   */
+  action?: string;
+  /** 任务所属活动是否仍在有效期内（MoBook；false 时不再给按钮） */
+  active?: boolean;
+  /** 不能自动完成的原因（invite / subscription / client / expired），供界面提示 */
   manual_reason?: string;
   display_terminal?: string[];
   group_code?: string;

@@ -1047,7 +1047,9 @@ export function PlatformTasksPanel({
                   disabled={!isAdmin || busy !== '' || !autoPending}
                   title={
                     isAdmin
-                      ? t('platforms.tasks.growthRunAutoHint')
+                      ? isMobook
+                        ? t('platforms.tasks.growthRunAutoHintMobook')
+                        : t('platforms.tasks.growthRunAutoHint')
                       : t('platforms.tasks.adminOnly')
                   }
                   onClick={() => void runAction('complete_task')}
@@ -1148,6 +1150,24 @@ export function PlatformTasksPanel({
                       const link = /^https?:\/\//i.test(task.jump_link || '')
                         ? task.jump_link
                         : '';
+                      // MoBook 两种可点动作语义不同：`accept` 是领取任务（之后
+                      // 要去客户端完成），`claim` 是领取已完成任务的墨滴。
+                      const accept = isMobook && task.action === 'accept';
+                      const claim = isMobook && task.action === 'claim';
+                      const actionLabel = accept
+                        ? t('platforms.tasks.growthAcceptTask')
+                        : claim
+                          ? t('platforms.tasks.growthClaimInk')
+                          : isLingxi
+                            ? t('platforms.tasks.claimNow')
+                            : t('platforms.tasks.growthComplete');
+                      const actionHint = accept
+                        ? t('platforms.tasks.growthAcceptHint')
+                        : claim
+                          ? t('platforms.tasks.growthClaimHint')
+                          : isLingxi
+                            ? t('platforms.tasks.claimNowHint')
+                            : t('platforms.tasks.growthQueryHint');
                       return (
                         <div
                           key={`${group.group_code || ''}-${task.task_id}`}
@@ -1228,9 +1248,7 @@ export function PlatformTasksPanel({
                                 variant="outline"
                                 className="h-7 rounded-full px-2.5 text-[10px]"
                                 disabled={!isAdmin || busy !== ''}
-                                title={isLingxi
-                                  ? t('platforms.tasks.claimNowHint')
-                                  : t('platforms.tasks.growthQueryHint')}
+                                title={actionHint}
                                 onClick={() =>
                                   void runAction(
                                     'complete_task',
@@ -1242,9 +1260,7 @@ export function PlatformTasksPanel({
                                 {running
                                   ? <Loader2 className="animate-spin" />
                                   : <Check />}
-                                {isLingxi
-                                  ? t('platforms.tasks.claimNow')
-                                  : t('platforms.tasks.growthComplete')}
+                                {actionLabel}
                               </Button>
                             ) : (
                               <>
@@ -1253,7 +1269,9 @@ export function PlatformTasksPanel({
                                     ? t('platforms.tasks.growthNeedInvite')
                                     : task.manual_reason === 'subscription'
                                       ? t('platforms.tasks.growthNeedSubscription')
-                                      : t('platforms.tasks.growthNeedClient')}
+                                      : task.manual_reason === 'expired'
+                                        ? t('platforms.tasks.growthNeedExpired')
+                                        : t('platforms.tasks.growthNeedClient')}
                                 </span>
                                 {link ? (
                                   <a
