@@ -64,6 +64,7 @@ func PrepareBodyOptWithEffortsAndDefault(src []byte, sanitize bool, efforts map[
 	// items、关键字取值类型、顶层 $ref、enum 补 type（见 schema_normalize.go）。
 	normalizeToolPatterns(obj)
 	normalizeRoles(obj)
+	normalizeMessageContent(obj)
 	normalizeImageURL(obj)
 	// tool 配对四步（见 tool_pairing.go）：先并相邻调用批，再重排早到结果、再 repack、
 	// 最后清理。所有模型一律执行（独立于 deepseek-only 的 sanitize 开关）。这是「让请求
@@ -253,6 +254,36 @@ func normalizeRoles(obj map[string]any) {
 		if strings.EqualFold(strings.TrimSpace(role), "developer") {
 			msg["role"] = "system"
 			log.Printf("[upstream] role normalized developer->system idx=%d", i)
+		}
+	}
+}
+
+// normalizeMessageContent 把「无内容」的 messages[].content 归一为空串。
+//
+// 上游只认 content:"" 这一种「无内容」写法：JSON null、缺字段、空数组 [] 一律
+// 400 code=4001 param is invalid，且报错看着像「模型坏了」——换号重试无效，
+// 客户端重放同一段历史永远 400。带 tool_calls 的 assistant 本可省 content
+// （上游放行），但补 "" 同样 200，因此不分角色一律归一。
+//
+// 非空数组（多模态 parts）、字符串与其他形态原样；messages 整体缺失/为空不在此兜。
+// 与 normalizeRoles 同口径：这是「协议兼容」而非「内容脱敏」，与 sanitize 开关解耦。
+func normalizeMessageContent(obj map[string]any) {
+	msgs, ok := obj["messages"].([]any)
+	if !ok {
+		return
+	}
+	for _, rawMsg := range msgs {
+		msg, ok := rawMsg.(map[string]any)
+		if !ok {
+			continue
+		}
+		c, has := msg["content"]
+		if !has || c == nil {
+			msg["content"] = ""
+			continue
+		}
+		if parts, ok := c.([]any); ok && len(parts) == 0 {
+			msg["content"] = ""
 		}
 	}
 }
