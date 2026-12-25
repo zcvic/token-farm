@@ -467,6 +467,8 @@ function Row({log}: {log: RequestLog}) {
               <Detail label={t('logs.rowIp')} value={log.ip || '—'} mono />
               <Detail label={t('logs.rowRequestId')} value={log.request_id || '—'} mono />
               <Detail label="User-Agent" value={log.ua || '—'} mono />
+              {/* 映射模型：组合 / 别名解析后实际落到的模型，可能和上方「模型」列不同 */}
+              <Detail label={t('logs.rowMappedModel')} value={log.mapped_model || '—'} mono />
               <Detail label={t('logs.colEffort')} value={log.effort || '—'} mono />
               <Detail
                 label={t('logs.rowFirstFrame')}
