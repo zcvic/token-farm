@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
 import json
 import tempfile
 import unittest
@@ -103,7 +104,13 @@ class AgentV3BodyTest(unittest.TestCase):
         self.assertIn('User: 第一轮', body['query'])
         variables = json.loads(body['render_context']['variables'])
         self.assertEqual(variables['custom_agent_prompt'], '你是助手')
-        self.assertTrue(variables['current_time'].endswith('00:00:00, Thursday'))
+        # 星期几跟随当天日期，不能硬编码（写死 Thursday 只在周四通过）。
+        weekday = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday',
+                   'Saturday', 'Sunday'][
+            datetime.datetime.now(
+                datetime.timezone(datetime.timedelta(hours=8))).weekday()]
+        self.assertTrue(variables['current_time']
+                        .endswith('00:00:00, ' + weekday))
 
     def test_current_turn_image_uploaded_history_placeholder(self) -> None:
         png = ('data:image/png;base64,'
