@@ -5,9 +5,13 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import os
 import secrets
+import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from fastapi import Depends, HTTPException, Request
@@ -125,6 +129,18 @@ def dummy_verify(pwd: str) -> None:
 
 
 # ── 用户存储 ─────────────────────────────────────────────
+_users_lock = threading.RLock()
+
+
+@contextmanager
+def edit_users() -> Iterator[dict]:
+    """把同一面板进程的读、改、原子替换串起来，避免并发写丢掉会话吊销或角色变更。"""
+    with _users_lock:
+        cfg = load_users()
+        yield cfg
+        save_users(cfg)
+
+
 def load_users() -> dict:
     """读取 users.json。
 
@@ -139,7 +155,9 @@ def load_users() -> dict:
     """
     config.ensure_dirs()
     if not config.USERS_FILE.exists():
-        return bootstrap_users()
+        with _users_lock:
+            if not config.USERS_FILE.exists():
+                return bootstrap_users()
     try:
         data = json.loads(config.USERS_FILE.read_text(encoding='utf-8'))
     except Exception as exc:  # noqa: BLE001
@@ -309,15 +327,16 @@ def _unsign(token: str, secret: str) -> dict | None:
         if not hmac.compare_digest(expect, sig):
             return None
         obj = json.loads(payload)
-        if obj.get('exp', 0) < time.time():
+        if obj.get('exp', 0) <= time.time():
             return None
         return obj
     except Exception:
         return None
 
 
-def issue_token(username: str, role: str, *, orig: int | None = None) -> str:
-    """签发会话 cookie（登录与**续期**共用）。
+def issue_token(username: str, role: str, *, orig: int | None = None,
+                users: dict | None = None) -> str:
+    """签发会话 cookie。滑动续期由 renew_session 保留旧版本号和截止时间。
 
     载荷里带 `sv`（session version）：该用户当前的会话版本号。改密码 / 改角色 /
     「吊销会话」都会递增它，于是**已签发的 cookie 立即失效**——否则被盗会话
@@ -333,14 +352,44 @@ def issue_token(username: str, role: str, *, orig: int | None = None) -> str:
     """
     now = int(time.time())
     started = int(orig or now)
-    cfg = load_users()
+    # 登录使用核验密码时的同一份用户快照。核验期间如已改密或吊销，
+    # 旧密码对应的会话不能获得新版本号。
+    cfg = users if users is not None else load_users()
     sv = session_version(cfg, username)
     payload = json.dumps(
-        {'username': username, 'role': role, 'sv': sv,
+        {'username': username, 'role': role, 'sv': sv, 'sid': secrets.token_urlsafe(18),
          'iat': now, 'orig': started,
          'exp': started + config.SESSION_DAYS * 86400}
     )
     return _sign(payload, cfg['secret'])
+
+
+def renew_session(token: str) -> str | None:
+    """仅更新活动时间，保留签发时的身份、会话版本与绝对截止时间。
+
+    续期不重新调用 `issue_token`：那会拿当前用户表的版本号重签，等于让一个
+    已吊销或角色已变的会话「洗白」。管理员缩短会话期限时取较早的时间，调长时
+    也不能替旧会话延寿。
+    """
+    cfg = load_users()
+    obj = _unsign(token, cfg['secret'])
+    if not obj or idle_expired(obj) or not needs_renewal(obj):
+        return None
+    username = obj.get('username')
+    row = next((u for u in cfg['users'] if u.get('username') == username), None)
+    if not username or not row or _session_revoked(row, obj):
+        return None
+    now = int(time.time())
+    started = obj.get('orig')
+    if not isinstance(started, int) or not 0 < started <= now:
+        return None
+    expires = min(obj['exp'], started + config.SESSION_DAYS * 86400)
+    if expires <= now:
+        return None
+    if expires < obj['exp']:
+        # 同一登录早先签发的副本可能仍有更长的有效期。退出时必须覆盖它们。
+        obj.setdefault('original_exp', obj['exp'])
+    return _sign(json.dumps({**obj, 'iat': now, 'exp': expires}), cfg['secret'])
 
 
 def idle_expired(obj: dict) -> bool:
@@ -599,20 +648,60 @@ def session_version(cfg: dict, username: str) -> int:
     return 0
 
 
+def _session_id(obj: dict) -> str:
+    # 旧 cookie 没有独立标识。沿用首次签发时间，使同一会话续期前后的标识一致。
+    return obj.get('sid') or f"legacy:{obj.get('orig') or obj.get('exp')}"
+
+
+def _session_revoked(row: dict, obj: dict) -> bool:
+    # 损坏的吊销记录不能当作「从未退出」，也不能让 /me 或 /logout 抛 500。
+    version = row.get('sv', 0)
+    if type(version) is not int and not (isinstance(version, str) and version.isdecimal()):
+        return True
+    try:
+        if obj.get('sv', 0) != int(version) or int(version) < 0:
+            return True
+    except (ValueError, OverflowError):
+        return True
+    entries = row.get('logged_out', {})
+    if not isinstance(entries, dict):
+        return True
+    if any(type(end) is not int and not (type(end) is float and math.isfinite(end))
+           for end in entries.values()):
+        return True
+    return _session_id(obj) in entries
+
+
+def logout_session(token: str) -> None:
+    """让本次登录签发的所有续期副本一起失效，不影响其他设备。"""
+    if not token:
+        return
+    with _users_lock:
+        cfg = load_users()
+        obj = _unsign(token, cfg['secret'])
+        if not obj:
+            return
+        row = next((u for u in cfg['users'] if u.get('username') == obj.get('username')), None)
+        if not row or _session_revoked(row, obj):
+            return
+        # 仅保存随机会话标识和截止时间。超过绝对期限后旧 cookie 已无法使用。
+        now = time.time()
+        entries = {sid: end for sid, end in row.get('logged_out', {}).items() if end > now}
+        entries[_session_id(obj)] = max(obj['exp'], obj.get('original_exp', obj['exp']))
+        row['logged_out'] = entries
+        save_users(cfg)
+
+
 def revoke_sessions(username: str) -> int:
     """递增该用户的会话版本，返回新值。其全部既有 cookie 立即失效。"""
-    cfg = load_users()
-    new_sv = 0
-    for u in cfg.get('users', []):
-        if u.get('username') == username:
-            try:
-                new_sv = int(u.get('sv') or 0) + 1
-            except (TypeError, ValueError):
-                new_sv = 1
-            u['sv'] = new_sv
-            break
-    save_users(cfg)
-    return new_sv
+    with edit_users() as cfg:
+        for u in cfg.get('users', []):
+            if u.get('username') == username:
+                new_sv = session_version(cfg, username) + 1
+                u['sv'] = new_sv
+                u.pop('logged_out', None)
+                return new_sv
+    return 0
 
 
 def audit(actor: dict | None, action: str, target: str = '', detail: str = '',
@@ -662,8 +751,12 @@ def _cookie_identity(request: Request, cfg: dict) -> dict:
     if not row:
         # 用户已被删除：其 token 不应继续有效
         raise HTTPException(status_code=401, detail='未登录')
-    if int(obj.get('sv') or 0) != session_version(cfg, username):
-        # 改密码 / 改角色 / 手动吊销之后，旧 token 作废
+    if _session_revoked(row, obj):
+        # 改密码 / 改角色 / 手动吊销 / 退出登录之后，旧 token 作废
+        raise HTTPException(status_code=401, detail='登录状态已失效，请重新登录')
+    # 缩短部署的总期限后，未走到续期的旧 Cookie 也应按当前期限过期。
+    started = obj.get('orig')
+    if isinstance(started, int) and started + config.SESSION_DAYS * 86400 <= time.time():
         raise HTTPException(status_code=401, detail='登录状态已失效，请重新登录')
     if idle_expired(obj):
         # 闲置超时（滑动窗口）：常用的人会不断续期，放着不用的到点失效。

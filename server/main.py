@@ -655,16 +655,13 @@ async def cache_headers(request: Request, call_next):
     # 为什么放中间件而不是 current_user 里：那个函数是 FastAPI 依赖，只负责
     # **解析身份**，在它里面写响应会耦合出不必要的层，而且它被大量接口调用、
     # 有的还是只读的。中间件是唯一能看到「响应对象 + 请求状态」的地方。
-    if getattr(request.state, 'session_renew', False):
+    # 路由主动写入或清除 Cookie 时不得再追加续期响应，尤其是吊销会话。
+    if (getattr(request.state, 'session_renew', False)
+            and response.status_code < 400 and 'set-cookie' not in response.headers):
         try:
             token = request.cookies.get(config.COOKIE_NAME) or ''
-            cfg = security.load_users()
-            obj = security._unsign(token, cfg['secret']) or {}
-            username = str(obj.get('username') or '')
-            if username:
-                # orig 原样延续 —— 续期只推后**空闲截止**，不延长**总寿命**。
-                # role 传空：鉴权一律以用户表为准（载荷里的 role 仅作展示参考）。
-                fresh = security.issue_token(username, '', orig=int(obj.get('orig') or 0) or None)
+            fresh = security.renew_session(token)
+            if fresh:
                 response.set_cookie(
                     config.COOKIE_NAME, fresh,
                     max_age=config.SESSION_DAYS * 86400, httponly=True,
