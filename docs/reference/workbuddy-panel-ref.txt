@@ -1330,3 +1330,102 @@
 #     缺才补、已有不动；落点 payload_extras.go + prepareBody 生产路径（公开 PrepareBodyOpt*
 #     测试锚点不注入），回归 payload_extras_test.go。
 #   · **未取** 9e6b087358 / 800f529740 发版与更新日志提交（版本线独立）。
+
+# 2026-12-26 同步（upstream 9e6b087358..3b52a5f62a；misakano a3bf4571a6..2ab3239bfb）
+#   · 已取 `1143d5fd55e`（#440 网关错误隔离）：UpstreamUnavailable 增加 public_message
+#     （仅绑定状态，不外泄分组名/内部 ID），网关三协议 502/503 统一脱敏返回，诊断
+#     细节只进日志。落点 server/upstreamsvc.py、services/wbforward.py（upstream_hint）、
+#     routers/{gateway,anthropic,responses}.py；回归 test_gateway_upstream_hint.py、
+#     test_gateway_error_contract.py。
+#   · 已取 `33623bcc26b`（CORS）：无前缀 /responses 别名纳入裸 API 路径，
+#     expose-headers 补 retry-after。落点 services/gatewaycors.py、main.py；回归
+#     test_gateway_cors.py。
+#   · 已取 `fee131ed742`：chat / Responses 保留标准 image detail。落点
+#     routers/gateway.py::_image_part_to_openai、routers/responses.py::_text_of_parts；
+#     回归 test_gateway_images_channel.py。
+#   · 已取 `8318c1e8242`：viewer 更新元数据最小化（白名单字段 + integrity 子集）、
+#     非 admin 隐藏 check_update 错误、versions 仅 admin 出 upstream_dir、错误套
+#     redact_credentials；UpdatePanel 非 admin 只显 HTTP 状态码。落点
+#     services/updater.py、routers/system.py、web/components/common/settings/UpdatePanel.tsx；
+#     回归 test_update_log_redaction.py。
+#   · 已取 `b9edeffa15c` + `ca9279e5f45`（accountrisk 简化版）：保护中暂停不受 200 行
+#     历史限制且按 realm 分页；resume 校验 429 与更新后的暂停（newer_pause）并清零
+#     failures。落点 services/accountrisk.py、routers/accounts.py；回归 test_account_risk.py。
+#     **未取** `167875b364e`（清理历史时保留最新暂停）：本仓无 prune_older_than /
+#     account_risk_events 清理路径。
+#   · 已取 `006b471a695` + `2670ad23816` + `c5a6b2c543c`（会话硬化）：users 双检锁与
+#     原子编辑、_unsign 校验 exp、issue_token 绑定 users、renew_session / revoke_sessions、
+#     缩短 SESSION_DAYS 后退出仍吊销早期会话、损坏会话记录拒绝、_session_revoked
+#     fail-closed；logout 使本次登录及其续期失效。落点 security.py、routers/{auth,settings}.py、
+#     main.py；回归 test_session_hardening.py。
+#   · 已取 `a17f6c09915`：requirements 提升安全下限（fastapi>=0.133.0 等）。
+#   · 已取 `77b9e63f582`：test_accounts_sort.py 以 UTF-8 读取 Node 输出。
+#   · 已取 `9e841c49bc6` + `422db9b2d54`（Windows 打包/更新）：build.ps1 补
+#     deploy/update.py、CHANGELOG.md，缺文档改 throw；update.ps1 失败清 tempTar、
+#     必需产物加 requirements.txt、依赖安装前移。落点 windows/launcher/build.ps1、
+#     windows/update.ps1；回归 test_docs_packaging.py、test_windows_scripts.py。
+#   · 已取 `c34929e7b1e`（含祖先 `dc002bafab5`）credits 核对：按实际 uid 与
+#     HTTP 状态统计不限量账户，401|12153 认 session_dead、note_session_failure /
+#     clear_session_dead，refresh_all_credits 信号量内读文件、脱敏。落点
+#     services/{credits,tencent,wb2api}.py、routers/accounts.py；回归 test_session_dead.py、
+#     test_outbound_concurrency.py。
+#   · 已取 `1a424edf6ba`：余额查询与离线快照严格限定密钥分组与版本。落点
+#     routers/balance.py、services/balance_realm.py；回归 test_balance_api.py。
+#   · 已取 `7770300a676` 的并发刷新合并与重登保护（**未取** grouppool 部分）：
+#     tencent 凭证比较/条件写回/刷新硬化/expiresAt 归一、renew 刷新计划与合并、
+#     wb2api 读盘加固。落点 services/{tencent,wb2api,renew}.py、routers/accounts.py；
+#     新增 test_refresh_coordination.py；同步适配 test_scheduled_account_spacing.py
+#     （刷新改读在线文件 read_account_file，到点全量刷新后不再重复 renew_once），
+#     回归 test_token_renew.py、test_refresh_plan.py、test_expires_at_millis.py。
+#   · 已取 `d250f5b5ae6`（三协议错误状态与重试时间，#440）：wbforward 取 Retry-After
+#     与统一错误字段、model_missing 按解析后业务码判定避免 requestId 误判；gateway
+#     统一 _UpstreamFailure/_http_failure；anthropic 流式握手失败保留 error 事件与真实
+#     状态码、429 Retry-After；responses 走统一错误响应；logs 暴露 account_expected。
+#     落点 services/wbforward.py、routers/{gateway,anthropic,responses,logs}.py；回归
+#     test_gateway_error_contract.py、test_anthropic_stream_errors.py、test_responses_api.py。
+#     **未取** protocol 列、_account_fields 与 grouppool 部分（本仓无对应结构）。
+#   · 已取 `b9c05bcc080`（#581）：停用个人账号（上游手动停用 / 面板改名停用）可单独
+#     签到，保留批量跳过规则与系统禁用/保护暂停/登录失效/过期/企业账号的保护；
+#     account_checkin 返回 ok/skipped/inactive 并记录实际 uid 的业务成败。落点
+#     routers/accounts.py、services/wb2api.py、web/app/(main)/accounts/page.tsx、
+#     web/lib/{account-status,types,api}.ts、五语言 locale、docs/features.md；回归
+#     test_checkin_today_status.py、test_checkin_all_scope.py、account-status.test.mjs。
+#   · 已取 `8389daf33a6`（#440 日志排查）：按业务错误与状态码返回五语排查建议
+#     （request-log-hint），日志详情区分「无账号记录（无需回填）」。落点
+#     web/lib/request-log-hint.ts、logs/page.tsx、types.ts、五语言 locale；回归
+#     request-log-hint.test.mjs、test_web_i18n.py。
+#   · **未取** `51ece344676`（按媒体流水/协议/视频任务号回填账号）：本仓 request_logs
+#     无 protocol/task_id 列，也无媒体数据面管线。
+#   · **未取** `f0574d98815` 等额度排队（creditqueue）、`2511e9a882e` 等图片预算
+#     （imagebudget）、`e21aee23fd4` 单密钥/总 RPM 热更新、`c516cbdf135` 企微通知：
+#     本仓无对应模块/落点，留作候选。
+#   · **未取** grouppool 系列 `3656b2c2817`、`a1b5c820cd0`、`4dfc3285024`、
+#     `aad2f58eb44`、`412d26bddf0`、`64c15e96869`、`acd6f644444`：本仓无
+#     server/services/grouppool.py。
+#   · **未取** studio / media / 视频系列（`98a13c7da8b`、`ac2db85b22e`、`3070bdf860e`、
+#     `47b5aea676e`、`09efb7e1e5a`、`172045907db`、`f04f82b67e1`、`645c31da8cd`、
+#     `e1b9f50ea4e`、`e2cc80b31ff`、`743e182328e`、`220dd22e769` 等）：本仓无
+#     studio/media 页面与数据面。
+#   · **未取** UI/前端打磨：`bed435855aa`（账号保护预警改按需展开；本仓
+#     AccountRiskWarnings 为较早基线）、`ccc17655504`（区分限制/失效/未知有效期与
+#     仪表盘重构；后端已在 merge_pool_status 对 needs_relogin 置空积分，前端细化
+#     暂缓）、`298c6aab782`、`826f815545a`（账号页前端并发/多语刷新）、
+#     `80c2d5ed9b4`（auth-context 跨标签页重验；本仓 auth-context 无 generation 会话
+#     基线）、`4811f948e27`（个人资料运行时版本）、`d41ee38572b`（邀请按钮；
+#     本仓无 AccountInviteButton）、`a8293cc344e`（web 依赖 axios 安全下限；需联网刷新
+#     lock，留待依赖更新）。
+#   · **未取** 发版/CI/纯测试/文档提交：`fd31d41b466`、`00a138d139c`、`d1555ed7735`、
+#     `343cdc07476`、`5ac0b21791d`、`1233908a6db`、`a4a50e49c63`、`706644b8040`、
+#     `df8049099e6`、`55cfb38f2ad`、`6cd2e1666f5`、`b4139b6c23f`、`043342686fc`、
+#     `4485a727f22`（本仓无 .github/workflows/web-tests.yml）等（版本线独立 / 仅上游
+#     测试文件 / 无对应工作流）。
+#
+# 未同步评估（misakano，2026-12-26，checked 2ab3239bfb）
+#   · `c350b925cb`（导入时保留本地备注）：仅 internal/panel，本仓无该模块，0 取。
+#   · `2ab3239bfb`（并发网关 401 合并）、`534f126768`（非流式聚合认异常 finish_reason）、
+#     `bcf702aebc`（流尾工具调用参数完整性）：虽落在 internal/server，但本仓 Go 尚未
+#     实现其前置能力——没有 `IsGatewayUnauthorized` 的网关 401「refresh 求证再计死」
+#     分支、没有 `abnormalFinishReason` / `reqlog.OutcomeStreamError·Interrupted`，
+#     chatStatsReader 也还没有 `finishReason` / `sawToolCalls` / `stripToolCallNames`
+#     （这些均属本仓未移植的中间版本）。无落点，0 取；若后续补齐该批 Go 观测/错误
+#     分类能力，可再回头取这三条。

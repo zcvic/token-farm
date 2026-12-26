@@ -5,8 +5,8 @@
       "ref": "docs/reference/workbuddy-panel-ref.txt",
       "repo": "https://github.com/ithtelab/workbuddy-manager",
       "branch": "main",
-      "anchor": "35970bbfb32d300cd6d29e9dc3c9c3fc8352abe2",
-      "checked": "9e6b0873589ff201eb0d1442c0cf501e5713d2d2",
+      "anchor": "9e841c49bc627dda550875ef71d0321443b0fb4d",
+      "checked": "3b52a5f62a6c636463fe34cd2fc1c76ffe1b6569",
       "adapter": "upstream",
       "tests": [
         "server/tests/test_docs_packaging.py",
@@ -27,7 +27,7 @@
       "repo": "https://github.com/misakano7545/workbuddy2api-panel",
       "branch": "main",
       "anchor": "a3bf4571a6a1caa37a8c0e683161fb93afffcd03",
-      "checked": "a3bf4571a6a1caa37a8c0e683161fb93afffcd03",
+      "checked": "2ab3239bfb1403778324ffd6b2a3d04337cb5898",
       "adapter": "upstream",
       "tests": [
         "server/tests/test_docs_packaging.py"
