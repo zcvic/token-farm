@@ -10,6 +10,7 @@ import asyncio
 import calendar
 from contextlib import asynccontextmanager
 import json
+import logging
 import os
 import re
 import tempfile
@@ -46,6 +47,10 @@ from .realm import (
 
 from .errtext import err_text
 from .filelock import file_lock
+
+
+logger = logging.getLogger(__name__)
+
 
 class AccountExistsError(ValueError):
     """Raised when an import attempts to replace an existing account without consent."""
@@ -415,14 +420,23 @@ def _expires_at_millis(raw: object) -> bool:
 
 
 def _normalise_expires_at(raw: object) -> int:
-    """把 `expiresAt` 归一到 epoch **秒**；非法/缺失返回 0（= 未知，不是已过期）。"""
+    """把 `expiresAt` 归一到 epoch **秒**；非法/缺失返回 0（= 未知，不是已过期）。
+
+    `true` 之类布尔脏值、超出 Python 时间可表示范围的数字都按未知处理：
+    前者会被 `int()` 变成 1（1970 年，误判为已过期），后者在任何展示/比较里
+    都会溢出。
+    """
+    if isinstance(raw, bool):
+        return 0
     try:
         value = int(raw or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
     if value <= 0:
         return 0
-    return (value // 1000 if value > _EXPIRES_AT_MILLIS_THRESHOLD else value)
+    if value > _EXPIRES_AT_MILLIS_THRESHOLD:
+        value //= 1000
+    return value if value <= 253402300799 else 0  # 9999-12-31 23:59:59 UTC
 
 
 def _write_back_expires_at(raw: object, millis: bool) -> int:
@@ -439,8 +453,22 @@ def _write_back_expires_at(raw: object, millis: bool) -> int:
     return seconds * 1000 if millis else seconds
 
 
+def same_credentials(raw: dict, expected: dict) -> bool:
+    """核对发起刷新时的账号和凭证。分组可读取扁平或嵌套账号文件。"""
+    if not isinstance(raw, dict):
+        return False
+    account = raw.get('account') if isinstance(raw.get('account'), dict) else {}
+    auth = raw.get('auth') if isinstance(raw.get('auth'), dict) else {}
+    uid = account.get('uid') or raw.get('uid')
+    access = auth.get('accessToken') or raw.get('accessToken') or raw.get('access_token')
+    refresh = auth.get('refreshToken') or raw.get('refreshToken') or raw.get('refresh_token')
+    return all(str(value or '').strip() == str(expected.get(key) or '').strip() for key, value in (
+        ('uid', uid), ('access_token', access), ('refresh_token', refresh),
+    ))
+
+
 def update_auth_tokens(filename: str, fields: dict,
-                       auth_dir: Path | None = None) -> None:
+                       auth_dir: Path | None = None, *, expected: dict | None = None) -> None:
     """就地更新账号文件里的 token 字段，**其余原样保留**（issue #40）。
 
     与 `write_auth_file` 的分工：那个是「新建/重登」，按登录响应重建整份文件；
@@ -458,6 +486,8 @@ def update_auth_tokens(filename: str, fields: dict,
     target = _safe_auth_path(filename, auth_dir)
     # 读—改—写必须串行（见 filelock.py）：否则续期与其它写者会互相覆盖。
     with file_lock(target):
+        if target.is_symlink():
+            raise ValueError('账号文件不能是符号链接')
         try:
             raw = json.loads(target.read_text(encoding='utf-8'))
         except FileNotFoundError:
@@ -466,6 +496,9 @@ def update_auth_tokens(filename: str, fields: dict,
             raise ValueError(f'账号文件无法解析，已放弃写入：{err_text(exc)}') from exc
         if not isinstance(raw, dict):
             raise ValueError('账号文件格式异常，已放弃写入')
+        # 刷新在锁外进行；写回前复核凭证未被重登/续期换掉，避免旧结果覆盖新登录。
+        if expected is not None and not same_credentials(raw, expected):
+            raise ValueError('刷新期间账号凭证已变更，已保留新凭证')
 
         auth = raw.get('auth')
         if not isinstance(auth, dict):
@@ -798,6 +831,23 @@ async def verify_session_by_refresh(account: dict) -> tuple[str, str, dict]:
     return verdict, message, fields
 
 
+def _refresh_rejection(status: int, envelope: dict, text: str) -> str:
+    """明确的凭证拒绝码；空串表示不能断定（网络/限流/服务端故障）。
+
+    只按已知码判断，绝不回显响应正文或令牌。
+    """
+    if status not in (200, 400, 401):
+        return ''
+    code = str(envelope.get('code') or '').strip()
+    if code == '12153':
+        return '12153'
+    if envelope.get('error') == 'invalid_grant':
+        return 'invalid_grant'
+    if _refresh_session_dead(status, text):
+        return '登录态失效'
+    return ''
+
+
 async def _refresh_token_request(auth: dict) -> tuple[bool, str, dict, bool, str]:
     """用 refreshToken 换新的 accessToken（issue #40）。
 
@@ -829,7 +879,8 @@ async def _refresh_token_request(auth: dict) -> tuple[bool, str, dict, bool, str
     `X-Auth-Refresh-Source: plugin` 是官方客户端的刷新渠道标识，缺了可能被风控
     当异常来源（上游 D3 实测）。
     """
-    refresh = str(auth.get('refresh_token') or '').strip()
+    refresh = auth.get('refresh_token')
+    refresh = refresh.strip() if isinstance(refresh, str) else ''
     if '_risk_auth_dir' in auth:
         from . import accountrisk
         if await accountrisk.paused(str(auth.get('uid') or ''), auth['_risk_auth_dir']):
@@ -855,7 +906,20 @@ async def _refresh_token_request(auth: dict) -> tuple[bool, str, dict, bool, str
     url = f'{chat_base(realm)}/v2/plugin/auth/token/refresh'
     try:
         async with _account_http_client(auth) as client:
+            # 保护性暂停检查也可能等待网络。等待期间若已换号、重登或续期，
+            # 不再把旧凭证发出去。响应回来后写入时还要在文件锁内复核一次。
+            if '_refresh_file' in auth:
+                from . import wb2api
+                try:
+                    current = wb2api.read_account_file(*auth['_refresh_file'])
+                except (ValueError, OSError):
+                    return (False, '无法确认当前账号凭证，未发送刷新请求', {}, False, VERIFY_INCONCLUSIVE)
+                if not same_credentials(current, auth):
+                    return (False, '账号凭证已变更，请刷新列表后再试', {}, False, VERIFY_INCONCLUSIVE)
             resp = await client.post(url, headers=headers)
+    except (httpx.LocalProtocolError, UnicodeEncodeError):
+        # httpx 的请求头编码错误可能带完整的 header value。
+        return False, '刷新请求头格式异常，请检查账号文件', {}, False, VERIFY_INCONCLUSIVE
     except Exception as exc:  # noqa: BLE001
         return False, f'刷新异常: {err_text(exc)}', {}, False, VERIFY_INCONCLUSIVE
 
@@ -868,41 +932,67 @@ async def _refresh_token_request(auth: dict) -> tuple[bool, str, dict, bool, str
             return False, ('令牌刷新接口限流（HTTP 429），不是凭证失效；'
                            + ('已保护性暂停该账号，请查看账号预警' if paused else '请查看账号预警，暂停状态尚未确认')), {}, False, VERIFY_INCONCLUSIVE
         # 12153 / session dead 的典型表现：refreshToken 也失效了，只能重新登录。
-        # 说清楚「该重新扫码」比让用户反复点刷新有用。
+        # 说清楚「该重新扫码」比让用户反复点刷新有用，但不回显响应正文。
         # 三态：4xx 且非 429 是上游明确拒绝（dead）；408 是超时语义、5xx 是服务端
         # 故障，都拿不到明确判词，归 inconclusive 保守保留原凭据。
         status_code = resp.status_code
+        text = _response_body_text(resp)
+        try:
+            parsed = resp.json()
+            envelope = parsed if isinstance(parsed, dict) else {}
+        except Exception:  # noqa: BLE001
+            envelope = {}
+        rejected = _refresh_rejection(status_code, envelope, text)
         if 400 <= status_code < 500 and status_code not in (408, 429):
             verdict = VERIFY_DEAD
         else:
             verdict = VERIFY_INCONCLUSIVE
-        return (False, (f'刷新失败（HTTP {resp.status_code}）——'
-                        '若反复失败说明登录态已失效，需重新扫码或登录'), {},
-                _refresh_session_dead(status_code,
-                                      _response_body_text(resp)), verdict)
+        if rejected:
+            message = f'刷新凭证已被拒绝（HTTP {status_code}，{rejected}），请重新扫码或登录'
+        elif status_code == 401:
+            message = '刷新请求被拒绝（HTTP 401），请检查账号状态；持续失败时请重新扫码或登录'
+        else:
+            message = f'刷新失败（HTTP {status_code}），请检查上游服务和网络后再试'
+        fields = {'session_rejected': True} if rejected else {}
+        return False, message, fields, _refresh_session_dead(status_code, text), verdict
 
     try:
         data = resp.json()
     except Exception:  # noqa: BLE001
         return False, '刷新响应不是 JSON', {}, False, VERIFY_INCONCLUSIVE
 
+    # 错误信息会进入任务记录和界面，只使用已知码，不能回显响应正文或令牌。
+    envelope = data if isinstance(data, dict) else {}
+    rejected = _refresh_rejection(resp.status_code, envelope, _response_body_text(resp))
+    if rejected:
+        return (False, f'刷新凭证已被拒绝（HTTP {resp.status_code}，{rejected}），请重新扫码或登录',
+                {'session_rejected': True}, True, VERIFY_DEAD)
+    code = str(envelope.get('code', '')).strip()
+    if code not in ('', '0', '200'):
+        return False, '刷新接口返回业务错误，未更改本地凭证', {}, False, VERIFY_DEAD
+
     # 上游可能把结果包在 data 里（与登录接口同风格），两种形态都认
     body = (data.get('data') if isinstance(data, dict)
             and isinstance(data.get('data'), dict) else data)
     if not isinstance(body, dict):
         return False, '刷新响应格式异常', {}, False, VERIFY_INCONCLUSIVE
-    new_access = str(body.get('accessToken') or '')
-    if not new_access:
+    # 只接受可打印 ASCII：字符串化 dict / 带换行的值会写坏请求头与账号文件。
+    new_access = body.get('accessToken')
+    if not isinstance(new_access, str) or not re.fullmatch(r'[!-~]+', new_access):
         # 上游正常应答（JSON 对象）却拒绝发放新 accessToken：按明确拒绝处理。
-        return False, '刷新响应里没有 accessToken —— 需重新扫码或登录', {}, False, VERIFY_DEAD
+        return False, '刷新响应缺少有效的 accessToken，请检查上游响应后再决定是否重新扫码', {}, False, VERIFY_DEAD
 
     out: dict = {'access_token': new_access}
-    new_refresh = str(body.get('refreshToken') or '')
-    if new_refresh:
+    new_refresh = body.get('refreshToken')
+    if new_refresh not in (None, ''):
+        if not isinstance(new_refresh, str) or not re.fullmatch(r'[!-~]+', new_refresh):
+            return False, '刷新响应中的 refreshToken 格式异常，未更改本地凭证', {}, False, VERIFY_INCONCLUSIVE
         out['refresh_token'] = new_refresh
     # expiresIn 缺省时**保留旧到期时间**（与上游 preserveExpiry 同口径）：
     # 拿不到就不要乱写，否则会把有效期改成错的值、让面板显示误导信息。
     expires_in = body.get('expiresIn')
+    if isinstance(expires_in, str) and re.fullmatch(r'[0-9]{1,9}', expires_in):
+        expires_in = int(expires_in)
     if isinstance(expires_in, bool):
         expires_in = None
     if isinstance(expires_in, (int, float)) and 0 < expires_in < 10 * 365 * 86400:
@@ -912,7 +1002,11 @@ async def _refresh_token_request(auth: dict) -> tuple[bool, str, dict, bool, str
 
     if '_risk_auth_dir' in auth:
         from . import accountrisk
-        await accountrisk.note_refresh_success(uid, auth['_risk_auth_dir'])
+        try:
+            await accountrisk.note_refresh_success(uid, auth['_risk_auth_dir'])
+        except Exception as exc:  # noqa: BLE001 —— 预警状态更新失败不能丢掉已轮换的凭证
+            logger.warning('更新预警状态失败 uid=%s（凭证仍会写回）: %s',
+                           uid[:8], type(exc).__name__)
     when = out.get('expires_at')
     if when:
         left = max(0, when - int(time.time()))
@@ -1085,6 +1179,18 @@ def compensation_already_claimed(data: object) -> bool:
     return False
 
 
+def _credit_envelope(resp: httpx.Response) -> tuple[int, Any]:
+    # 代理拒绝、节流与临时服务错误优先于响应体，不能拿错误页里的 code
+    # 给账号累计登录失败，也不能把 5xx 中的旧账单当成一次成功查询。
+    if resp.status_code in (407, 429) or resp.status_code >= 500:
+        return resp.status_code, None
+    code, data = _envelope(resp)
+    # 4xx 可附带业务错误码（例如 12153），但不能用旧的成功正文清除登录告警。
+    if code == 0 and not 200 <= resp.status_code < 300:
+        return resp.status_code, None
+    return code, data
+
+
 async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list[dict]]:
     """查询账号**实时**积分余额与各套餐到期时间。
 
@@ -1151,7 +1257,7 @@ async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list
                 if resp.status_code != 404:
                     break
         assert resp is not None
-        code, data = _envelope(resp)
+        code, data = _credit_envelope(resp)
         if code != 0 or not data:
             return False, None, f'查询失败 code={code}', []
 
@@ -1296,7 +1402,7 @@ async def _fetch_enterprise_credits(
             resp = await client.post(
                 f'{billing_base(realm)}{path}', json={}, headers=hdr
             )
-        code, data = _envelope(resp)
+        code, data = _credit_envelope(resp)
         if code != 0 or not isinstance(data, dict):
             return False, None, f'企业额度查询失败 code={code}', []
 

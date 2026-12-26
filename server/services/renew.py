@@ -144,20 +144,60 @@ def _needs_renew(expires_at: int, now: int | None = None) -> bool:
     return expires_at - now <= _RENEW_BEFORE_SECONDS
 
 
-def _account_payload(raw: dict) -> dict:
+def _account_payload(raw: dict, base_dir: Path | None = None) -> dict:
     """账号文件 → `tencent.refresh_token` 需要的扁平结构。"""
-    acct = raw.get('account') or {}
-    auth = raw.get('auth') or {}
+    acct = raw.get('account') if isinstance(raw.get('account'), dict) else {}
+    auth = raw.get('auth') if isinstance(raw.get('auth'), dict) else {}
     return {
+        '_risk_auth_dir': str(base_dir or config.AUTH_DIR),
         'access_token': auth.get('accessToken', ''),
         'refresh_token': auth.get('refreshToken', ''),
         'uid': acct.get('uid', ''),
+        'nickname': str(acct.get('nickname') or ''),
         'enterprise_id': acct.get('enterpriseId', ''),
         'domain': auth.get('domain', ''),
-        'realm': auth.get('realm'),
+        'realm': raw.get('realm') or auth.get('realm'),
         'device_token': str(raw.get('device_token') or ''),
         'proxy': str(raw.get('proxy') or ''),
+        'proxy_session': str(raw.get('proxy_session') or ''),
     }
+
+
+async def refresh_and_save(filename: str, base_dir: Path | None,
+                           auth: dict) -> tuple[bool, str, dict]:
+    """刷新一次并写回：发送前/写回前都核对凭证，明确拒绝才计入登录态失效。
+
+    `auth` 需含 `_refresh_file = (filename, base_dir)`（由调用方设置），
+    使其在真正发请求前回读文件复核；写回时 `expected=` 再在文件锁内复核一次。
+    """
+    uid = str(auth.get('uid') or '')
+    ok, message, fields = await tencent.refresh_token(auth)
+    if not ok:
+        if fields.get('session_rejected'):
+            # 若等待响应期间已重登，不把旧账号的失败记到新的登录态上。
+            try:
+                current = wb2api.read_account_file(filename, base_dir)
+            except (ValueError, OSError):
+                current = None
+            if current is not None and tencent.same_credentials(current, auth):
+                try:
+                    creditsvc.note_session_failure(uid)
+                except Exception:  # noqa: BLE001
+                    pass
+        return False, message, {}
+    try:
+        tencent.update_auth_tokens(filename, fields, base_dir, expected=auth)
+    except (ValueError, OSError) as exc:
+        # 刷新成功但写不进去：如实说清。**不能报成功**——磁盘上还是旧 token，
+        # 重启后又变回过期状态，比直接失败更难查。
+        return False, f'{message}，但写入账号文件失败：{err_text(exc)}（有效期未保存）', {}
+    # 刷新成功证明 refreshToken 仍有效、会话已恢复：清掉「登录态失效（需重登）」
+    # 标记（issue #546），否则刚被续期救回来的账号列表里还挂着旧徽章。
+    try:
+        creditsvc.clear_session_dead(uid)
+    except Exception:  # noqa: BLE001
+        pass
+    return True, message, fields
 
 
 def _iter_accounts():
@@ -168,12 +208,17 @@ def _iter_accounts():
     这种错误完全看不出来。
     """
     dirs: list[Path | None] = [None]
-    seen: set[str] = set()
+    # 按解析后的绝对路径去重：不同分组可能登记同一个目录（或它的别名），
+    # 同一账号会被巡检两次，第二次拿着刚轮换过的旧 RT 再刷一次。
+    seen = {config.AUTH_DIR.resolve()}
     for up in upstreamsvc.list_upstreams(include_default=False):
         raw = str(up.get('auth_dir') or '').strip()
-        if not raw or raw in seen:
+        if not raw:
             continue
-        seen.add(raw)
+        directory = Path(raw).resolve()
+        if directory in seen:
+            continue
+        seen.add(directory)
         dirs.append(Path(raw))
     for d in dirs:
         for acct in wb2api.list_auth_accounts(d):
@@ -208,42 +253,42 @@ async def refresh_all(force: bool = False, now: int | None = None) -> dict:
         if not force and not _needs_renew(int(acct.get('expires_at') or 0), now):
             continue
         await pacer.wait()
-        stats['checked'] += 1
         name = acct['file']
         # 日志与限频用的标签：不同分组的同名文件要区分开，否则两组的同名账号
         # 会共用同一条限频记录，其中一组的问题被另一组静默掩盖。
         label = name if base_dir is None else f'{base_dir.name}/{name}'
         try:
-            raw = wb2api.read_account_file_any(name, base_dir)
+            # 排队期间可能已停用、删除、重新登录或续期。定时任务只认原来的在线
+            # 文件，不能沿用手工操作的 .disabled 回退读取（那个文件已退出账号池）。
+            raw = wb2api.read_account_file(name, base_dir)
+        except FileNotFoundError:
+            stats['skipped'] += 1
+            continue
         except Exception as exc:  # noqa: BLE001
             _note_failure(label, f'读取失败: {err_text(exc)}', acct)
+            stats['checked'] += 1
             stats['failed'] += 1
             continue
-        payload = _account_payload(raw)
-        payload['_risk_auth_dir'] = str(base_dir or config.AUTH_DIR)
+        payload = _account_payload(raw, base_dir)
+        # 发送前与写回前都要核对凭证：排队期间账号可能已经重登或续期。
+        payload['_refresh_file'] = (name, base_dir)
+        expires_at = wb2api.account_expiry((raw.get('auth') or {}).get('expiresAt'))
+        if (acct.get('uid') and str(acct['uid']) != str(payload['uid'])) or (
+                not force and not _needs_renew(expires_at, now)):
+            stats['skipped'] += 1
+            continue
+        stats['checked'] += 1
         if not payload['refresh_token']:
             # 没有 refreshToken 就是真的续不了（要么重新扫码，要么它本就只有
             # 一个长期令牌）。记一次日志，别静默——用户看任务记录能明白原因。
             _note_failure(label, '缺少 refreshToken，无法续期（需重新扫码或登录）', acct)
             stats['failed'] += 1
             continue
-        ok, message, fields = await tencent.refresh_token(payload)
+        ok, message, _fields = await refresh_and_save(name, base_dir, payload)
         if not ok:
             _note_failure(label, message, acct)
             stats['failed'] += 1
             continue
-        try:
-            tencent.update_auth_tokens(name, fields, base_dir)
-        except Exception as exc:  # noqa: BLE001
-            _note_failure(label, f'刷新成功但写入失败: {err_text(exc)}', acct)
-            stats['failed'] += 1
-            continue
-        # 刷新成功证明 refreshToken 仍有效、会话已恢复：清掉「登录态失效（需重登）」
-        # 标记（issue #546），否则刚被续期救回来的账号列表里还挂着旧徽章。
-        try:
-            creditsvc.clear_session_dead(str(acct.get('uid') or ''))
-        except Exception:  # noqa: BLE001
-            pass
         stats['renewed'] += 1
         _last_fail_log.pop(label, None)
         logger.info('token 已续期: %s（%s）', label, message)
@@ -350,6 +395,10 @@ def plan_next_run(plan: dict | None = None, now: int | None = None) -> int | Non
     now = int(time.time()) if now is None else now
     last = plan['last_run']
     base = max(now, last + plan['interval_days'] * 86400) if last > 0 else now
+    # 巡检并非一定在 00 分完成。间隔到期时仍落在计划小时内，就在该分钟可执行，
+    # 不能把「03:20 已满五天」错误推迟到第六天的 03:00。
+    if time.localtime(base).tm_hour == plan['hour']:
+        return base
     day = datetime.date(*time.localtime(base)[:3])
     for i in range(400):
         cand = int(datetime.datetime.combine(
@@ -1099,31 +1148,19 @@ async def _loop() -> None:
     """定时巡检（首轮延迟一点，避免与启动期的其他初始化抢资源）。"""
     await asyncio.sleep(30)
     while True:
-        try:
-            with taskpacing.scheduled_execution():
-                stats = await renew_once()
-            if any(stats[k] for k in ('renewed', 'failed')):
-                logger.info('token 续期巡检：%s', stats)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            logger.warning('token 续期巡检异常: %s', exc)
-        # 平台账号（Trae / Qoder / MiniMax Code / Cline）各单独一段：账号目录与刷新协议
-        # 都与 WorkBuddy 不同，一段抛错不该让其他段整小时都跑不到。
-        for _name, label, runner in _PLATFORM_RENEWERS:
-            try:
-                pstats = await runner()
-                if any(pstats[k] for k in ('renewed', 'failed')):
-                    logger.info('%s token 续期巡检：%s', label, pstats)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                logger.warning('%s token 续期巡检异常: %s', label, exc)
-        # 令牌刷新计划：到点就无条件全量刷一轮（与上面的寿命巡检独立，
-        # 一段出错不该拖住另一段）。
+        due = False
+        next_run = None
         try:
             plan = get_plan()
-            if plan_is_due(plan):
+            due = plan_is_due(plan)
+            if not due:
+                next_run = plan_next_run(plan)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning('读取令牌刷新计划失败，继续按有效期巡检: %s', exc)
+        if due:
+            # 全量刷新已经包含临期账号与平台账号。同一轮再单独巡检会把这些账号
+            # 刷新两次——多一次一次性 refresh token 轮换，只增加丢链风险。
+            try:
                 logger.info('令牌刷新计划触发（每 %d 天，%02d 点档）',
                             plan['interval_days'], plan['hour'])
                 with taskpacing.scheduled_execution():
@@ -1139,12 +1176,38 @@ async def _loop() -> None:
                             raise
                         except Exception as exc:  # noqa: BLE001
                             logger.warning('令牌刷新计划（%s）异常：%s', label, exc)
+                mark_plan_ran()
+                _record_plan(pstats)
                 logger.info('令牌刷新计划完成：%s', pstats)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            logger.warning('令牌刷新计划异常: %s', exc)
-        await asyncio.sleep(_CHECK_INTERVAL_SECONDS)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning('令牌刷新计划异常: %s', exc)
+        else:
+            try:
+                with taskpacing.scheduled_execution():
+                    stats = await renew_once()
+                if any(stats[k] for k in ('renewed', 'failed')):
+                    logger.info('token 续期巡检：%s', stats)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning('token 续期巡检异常: %s', exc)
+            # 平台账号（Trae / Qoder / MiniMax Code / Cline）各单独一段：账号目录与刷新协议
+            # 都与 WorkBuddy 不同，一段抛错不该让其他段整小时都跑不到。
+            for _name, label, runner in _PLATFORM_RENEWERS:
+                try:
+                    pstats = await runner()
+                    if any(pstats[k] for k in ('renewed', 'failed')):
+                        logger.info('%s token 续期巡检：%s', label, pstats)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning('%s token 续期巡检异常: %s', label, exc)
+        delay = _CHECK_INTERVAL_SECONDS
+        if next_run is not None:
+            delay = min(delay, max(1, next_run - int(time.time())))
+        await asyncio.sleep(delay)
 
 
 def start_scheduler() -> bool:

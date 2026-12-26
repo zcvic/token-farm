@@ -50,6 +50,7 @@ import {
   availabilityGroupLabelKey,
   availabilityLabelKey,
   availabilityOf,
+  canCheckin,
   isAccountBanned,
   isLongIdle,
   needsRelogin,
@@ -465,7 +466,7 @@ function WorkbuddyAccountsPage() {
       const r = await accountApi.checkinAll(groupId);
       const failed = r.total - r.succeeded;
       // 两类账号都不计入分母，各自补一句说明，否则用户会以为漏签了：
-      //   skipped — 国际版没有签到体系，点多少次都是「已跳过」
+      //   skipped — 账号不支持签到（如企业账号），点多少次都是「已跳过」
       //   already — 今天已经签过，本次没再打上游（这正是「不重复签到」的效果）
       const notes = [
         r.skipped > 0 ? t('accounts.checkinSkippedNote', {skipped: r.skipped}) : '',
@@ -475,8 +476,8 @@ function WorkbuddyAccountsPage() {
       const note = notes ? ' ' + notes : '';
       if (r.total === 0) {
         // 「今天都已签到」和「没有可签到的账号」是两回事：前者是正常且理想的状态
-        // （说明当天不用再操作），后者说明池子里没有国内版账号。混成一句「没有
-        // 可签到的账号」会让前者看起来像出了问题。
+        // （说明当天不用再操作），后者说明池子里没有可签到的个人账号。混成一句
+        // 「没有可签到的账号」会让前者看起来像出了问题。
         if (r.already > 0) {
           notify.ok(
             t('accounts.checkinNothingPending'),
@@ -783,22 +784,11 @@ function WorkbuddyAccountsPage() {
     setPage(1);
   }
 
-  /**
-   * 今天还没签到的账号数 —— 「全部签到」按钮据此显示与禁用。
-   *
-   * 判据与签到按钮的**可见条件**保持一致（国内版、且未被面板停用）：面板停用的
-   * 账号已完全退出账号池、签到也跟着停了，把它算进「待签到」会让按钮牌子上
-   * 永远留着一个点不掉、也签不了的数字。
-   */
+  // 「全部签到」覆盖当前分组的两个版本，不受页面筛选影响。手动停用和
+  // 不参与定时任务的账号可逐个签，但批量会跳过，不计入按钮上的待签数。
   const pendingCheckin = useMemo(
-    () =>
-      visible.filter(
-        (a) =>
-          (a.realm ?? 'cn') === 'cn' &&
-          a.disabled_by_panel !== true &&
-          a.checkin_today == null,
-      ).length,
-    [visible],
+    () => merged.filter((a) => canCheckin(a, 'batch') && a.checkin_today == null).length,
+    [merged],
   );
 
   /** 可尝试重登修复的账号数，不含上游封禁。 */
@@ -1382,17 +1372,20 @@ function WorkbuddyAccountsPage() {
   /** 单账号操作按钮组 */
   function renderActions(a: Account) {
     const busy = busyFile === a.file;
-    // 国际版没有签到体系（上游对 global 账号直接过滤，不发请求）。
-    // 这一行的「签到」按钮对国际版账号只会返回「已跳过」，属误导，故不显示。
-    const canCheckin = (a.realm ?? 'cn') === 'cn';
+    // 单签不要求重新启用转发，仍检查系统禁用、会话失效与保护暂停。
+    const checkinAllowed = canCheckin(a, 'single');
+    // 活动任务仍是国内版专属；不能跟着签到一起对国际版放开。
+    const canRunTasks = (a.realm ?? 'cn') === 'cn';
     // 今天已经签过：按钮转为「已签到」并禁用。
     // 为什么要在界面上拦：腾讯对重复签到回 10001（幂等成功），所以点下去「看着
     // 也能成功」——但每次都真打一次 RPC，还会在签到记录里堆一串「今日已签到」，
     // 把真正的失败记录挤下去。后端另有一道拦截（不发请求），这里是让用户
     // 一眼看出「不用再点了」，而不是点了之后才知道。
     const checkinDone = a.checkin_today != null;
-    // 本面板改名停用（issue #21）：账号已完全退出账号池，签到等任务也随之停掉，
-    // 所以隐藏其它操作（它们对这个号已无意义）。
+    const checkinTitle = checkinDone
+      ? t('accounts.checkinDoneTitle', {at: fmtDateTime(a.checkin_today as number)})
+      : checkinAllowed ? t('accounts.checkin') : t('accounts.checkinUnavailable');
+    // 本面板改名停用（issue #21）：账号退出上游账号池，仍可由面板手动单签。
     const paused = a.disabled_by_panel === true;
     // 上游状态位停用（issue #45）：**任务照常执行**是这条路的重点，所以签到 /
     // 测试 / 刷新 Token 这些操作仍然可用、也必须仍然可见——否则用户会以为
@@ -1401,7 +1394,7 @@ function WorkbuddyAccountsPage() {
     // 上游**系统自动禁用**（12153 连败 / 11140 被封）：也不在选号池里
     // （`healthy()` 直接 false），但 `manual_disabled` 是 false。
     const autoDisabled = a.disabled === true;
-    // `off` = **完全退出账号池**：隐藏签到 / 测试 / 刷新这些操作（对这个号已无意义）。
+    // 改名停用仍隐藏测试 / 刷新等操作。
     // 注意自动禁用**不算**——它的账号文件仍被上游加载、凭证仍然有效，测试/刷新
     // 恰恰是排查它为什么坏的手段（用户就是靠「连通性测试通过」确认凭证没问题的）。
     const off = paused || viaBit;
@@ -1475,7 +1468,7 @@ function WorkbuddyAccountsPage() {
         {/* 临时停用 / 启用（issue #21、#45）。放在最前：它是最轻的「止血」动作——
             某个号在拖后腿（一直失败、触发风控）时，先停用它比删掉更合适
             （删除会丢凭证、只能重新扫码；停用是可逆的）。 */}
-        {(!off || viaBit) && canCheckin && (
+        {a.checkin_supported !== false && (
           <Button
             variant="ghost"
             size="icon"
@@ -1485,12 +1478,9 @@ function WorkbuddyAccountsPage() {
                 ? 'text-emerald-600 hover:text-emerald-600 disabled:opacity-100 dark:text-emerald-400'
                 : '')
             }
-            title={
-              checkinDone
-                ? t('accounts.checkinDoneTitle', {at: fmtDateTime(a.checkin_today as number)})
-                : t('accounts.checkin')
-            }
-            disabled={busy || checkinDone}
+            title={checkinTitle}
+            aria-label={checkinTitle}
+            disabled={busy || checkinDone || !checkinAllowed}
             onClick={() => run(a.file, () => accountApi.checkin(a.file, groupId),
                                t('accounts.opDone'))}
           >
@@ -1500,9 +1490,9 @@ function WorkbuddyAccountsPage() {
         {/* 活动任务（单账号）：与「任务」页的一键执行是同一套（调用上游
             task_runner.py），区别是只对这一个账号跑 —— 池子里某个号想单独
             补一轮任务时，不必把全部账号再跑一遍。国际版不适用 CN 任务中心
-            （脚本自己会 skip），所以与签到按钮同一个可见条件。
+            （脚本自己会 skip），所以仍按国内版显示，不能跟着签到一起放开。
             分组账号同样可用（issue #274）：脚本通过 WB2A_AUTHS 读该分组的目录。 */}
-        {(!off || viaBit) && canCheckin && (
+        {(!off || viaBit) && canRunTasks && (
           <Button
             variant="ghost"
             size="icon"
@@ -1722,16 +1712,15 @@ function WorkbuddyAccountsPage() {
                 <span className="sm:hidden">{t('accounts.probeShort')}</span>
               </Button>
             )}
-            {/* 「全部签到」仅国内版显示：国际版**没有签到体系**（上游调度器对
-                global 账号直接过滤，不发请求）。显示一个按下去只会得到「已跳过」
-                的按钮是误导，直接不给。 */}
+            {/* 「全部签到」对 CN 与 global 都显示：两边个人账号都支持每日签到；
+                企业账号由后端 checkin_supported 标记跳过，不进待签数。 */}
             {/* 「全部签到」反映当天状态：
                 · 还有待签的 → 文案回到「全部签到」，并带上待签数（不用点进去数）
                 · 今天都签过了 → 文案变「今日已签」并禁用。禁用比「点了提示已签到」
                   更好：重复点击本来就不该发生，让按钮自己说出原因，比点完再报错省一次往返。
                 判据 pendingCheckin 与每行签到按钮的可见条件一致，不会出现
                 「按钮说还有 1 个、列表里却找不到那个号」的矛盾。 */}
-            {isAdmin && realm === 'cn' && (
+            {isAdmin && (
               <Button
                 size="sm"
                 variant="outline"

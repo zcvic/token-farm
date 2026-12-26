@@ -30,6 +30,9 @@ from . import tencent
 # 到期时间还是上一分钟那次查询的」这种自相矛盾的展示。
 _cache: dict[str, tuple[float, bool, int | float | None, str, list[dict]]] = {}
 TTL_SECONDS = 60
+# 只让最后发起的查询修改登录标记和快照。重登/续期后忽略旧凭证的迟到结果，
+# 避免并发打开多个页面的一批 401 被当成多次独立确认。
+_pending_checks: dict[str, object] = {}
 
 # 余额快照持久化在 settings 表，重启后仍能继续比对
 _SNAP_KEY = 'credits_snapshot'
@@ -239,7 +242,7 @@ def record_balance(uid: str, nickname: str, credits: int | float | None,
 _SESSION_DEAD_KEY = 'credits_session_dead'
 _SESSION_DEAD_TTL = 7 * 86400
 _SESSION_DEAD_MIN_FAILS = 2
-_401_RE = re.compile(r'code=401\b')
+_401_RE = re.compile(r'^(?:企业额度)?查询失败 code=(?:401|12153)\b')
 
 
 def _is_upstream_401(message: str) -> bool:
@@ -261,7 +264,7 @@ def _is_upstream_401(message: str) -> bool:
 
 
 def _session_dead_raw() -> dict:
-    """原始标记表：{uid: {'n': 连续失败次数, 'at': 首次置位时刻}}。"""
+    """原始标记表。at 在待确认时记首次失败时间，确认时改为首次置位时间。"""
     try:
         raw = db.get_setting(_SESSION_DEAD_KEY)
     except Exception:  # noqa: BLE001
@@ -279,27 +282,28 @@ def _session_dead_raw() -> dict:
             try:
                 out[str(k)] = {'n': int(v.get('n') or 0),
                                'at': float(v.get('at') or 0)}
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
         else:
-            # 兼容旧形态（uid -> 时间戳）：当作已置位。
+            # 兼容旧形态（uid -> 时间戳）：当作已置位 1 次。
             try:
                 out[str(k)] = {'n': _SESSION_DEAD_MIN_FAILS, 'at': float(v)}
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
     return out
+
+
+def session_dead_since() -> dict[str, float]:
+    """已确认且未过期的账号及本次首次确认时间。持续失败不重复触发通知。"""
+    now = time.time()
+    return {uid: rec['at'] for uid, rec in _session_dead_raw().items()
+            if rec['n'] >= _SESSION_DEAD_MIN_FAILS and rec['at'] > 0
+            and 0 <= now - rec['at'] <= _SESSION_DEAD_TTL}
 
 
 def session_dead_uids() -> set[str]:
     """已置位且未过期的「登录态失效」uid 集合。"""
-    now = time.time()
-    out: set[str] = set()
-    for uid, rec in _session_dead_raw().items():
-        if rec['n'] < _SESSION_DEAD_MIN_FAILS:
-            continue
-        if now - rec['at'] <= _SESSION_DEAD_TTL:
-            out.add(uid)
-    return out
+    return set(session_dead_since())
 
 
 def _locally_expired(auth: dict) -> bool:
@@ -337,20 +341,21 @@ def _save_session_dead(marks: dict) -> None:
 
 
 def note_session_failure(uid: str) -> None:
-    """记一次 401。只在计数变化时写库（列表轮询会频繁调用）。"""
+    """过期后重新累计。已确认的告警保持首次置位时间，不因轮询而无限续期。"""
     if not uid:
         return
     uid = str(uid)
-    marks = _session_dead_raw()
-    rec = marks.get(uid) or {'n': 0, 'at': 0.0}
-    n = min(int(rec['n']) + 1, 99)
-    at = rec['at']
-    if n >= _SESSION_DEAD_MIN_FAILS and not at:
-        at = time.time()   # 首次达到阈值 → TTL 从这里起算
-    if n == rec['n'] and at == rec['at']:
-        return
-    marks[uid] = {'n': n, 'at': at}
-    _save_session_dead(marks)
+    with db._lock:
+        marks = _session_dead_raw()
+        rec = marks.get(uid)
+        now = time.time()
+        n = 0
+        if rec and rec['at'] > 0 and 0 <= now - rec['at'] <= _SESSION_DEAD_TTL:
+            n = max(0, rec['n'])
+        if n >= _SESSION_DEAD_MIN_FAILS:
+            return
+        marks[uid] = {'n': n + 1, 'at': now}
+        _save_session_dead(marks)
 
 
 def clear_session_dead(uid: str) -> None:
@@ -358,11 +363,13 @@ def clear_session_dead(uid: str) -> None:
     if not uid:
         return
     uid = str(uid)
-    marks = _session_dead_raw()
-    if uid not in marks:
-        return
-    marks.pop(uid, None)
-    _save_session_dead(marks)
+    _pending_checks.pop(uid, None)
+    with db._lock:
+        marks = _session_dead_raw()
+        if uid not in marks:
+            return
+        marks.pop(uid)
+        _save_session_dead(marks)
 
 
 async def get_credits(
@@ -385,11 +392,21 @@ async def get_credits(
             ok, credits, message, expiries = hit
             return ok, credits, f'{message}（缓存）', True, cache_age(uid), expiries
 
-    ok, credits, message, expiries = await tencent.fetch_credits(auth)
+    ticket = object()
     if uid:
-        # 登录态失效标记（issue #490）：只在**明确的 401** 上计数，且连续达到
-        # 阈值才算数。非 401 的临时失败（超时 / 5xx / 代理错误）什么都不做 ——
-        # 不能把已有的有效标记清掉，否则一次网络抖动就抹掉告警。
+        _pending_checks[uid] = ticket
+    try:
+        ok, credits, message, expiries = await tencent.fetch_credits(auth)
+    finally:
+        current = _pending_checks.get(uid) is ticket
+        if current:
+            _pending_checks.pop(uid, None)
+    if uid and not current:
+        return ok, credits, message, False, None, expiries
+    if uid:
+        # 登录态失效标记：明确的 401 / 12153 连续达到阈值才算数。
+        # 其他临时失败（超时 / 5xx / 代理错误）什么都不做 —— 不能把已有的
+        # 有效标记清掉，否则一次网络抖动就抹掉告警。
         if ok:
             clear_session_dead(uid)
         elif _is_upstream_401(message):

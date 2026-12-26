@@ -62,8 +62,28 @@ def _safe_file(filename: str, auth_dir: Path | None = None) -> Path:
     return target
 
 
+def _read_account_json(path: Path) -> dict:
+    """坏文件只影响自身，不能让整组列表或续期巡检中断。
+
+    顺带拒绝符号链接：账号文件会被原地写回，跟随链接等于允许借它改写任意文件。
+    """
+    if path.is_symlink():
+        raise ValueError('账号文件不能是符号链接')
+    raw = json.loads(path.read_text(encoding='utf-8'))
+    if not isinstance(raw, dict) or any(
+        raw.get(key) is not None and not isinstance(raw[key], dict) for key in ('account', 'auth')
+    ):
+        raise ValueError('账号文件格式异常')
+    return raw
+
+
 def read_account_file(filename: str, auth_dir: Path | None = None) -> dict:
-    return json.loads(_safe_file(filename, auth_dir).read_text(encoding='utf-8'))
+    return _read_account_json(_safe_file(filename, auth_dir))
+
+
+def account_expiry(value: object) -> int:
+    """账号到期时刻（epoch 秒）；缺失、布尔脏值或超出可表示范围返回 0。"""
+    return _normalise_expires_at(value)
 
 
 def account_auth_dict(raw: dict, directory: Path | None = None) -> dict:
@@ -82,10 +102,7 @@ def account_auth_dict(raw: dict, directory: Path | None = None) -> dict:
     """
     acct = raw.get('account') or {}
     auth = raw.get('auth') or {}
-    try:
-        expires_at = int(auth.get('expiresAt') or 0)
-    except (TypeError, ValueError):
-        expires_at = 0
+    expires_at = account_expiry(auth.get('expiresAt'))
     return {
         '_risk_auth_dir': str(directory or config.AUTH_DIR),
         'access_token': auth.get('accessToken', ''),
@@ -348,7 +365,7 @@ _SESSION_DEAD_CACHE: dict = {'at': 0.0, 'set': set()}
 
 def _session_dead_cached() -> set[str]:
     now = time.time()
-    if now - float(_SESSION_DEAD_CACHE['at']) > 30:
+    if not 0 <= now - float(_SESSION_DEAD_CACHE['at']) <= 30:
         try:
             from .credits import session_dead_uids
             _SESSION_DEAD_CACHE['set'] = session_dead_uids()
@@ -388,7 +405,7 @@ def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
     files += sorted(base.glob('workbuddy*.json.disabled'))
     for path in files:
         try:
-            raw = json.loads(path.read_text(encoding='utf-8'))
+            raw = _read_account_json(path)
         except Exception:
             continue
         acct = raw.get('account', {}) or {}
@@ -396,7 +413,7 @@ def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
         # 官方 CLI / 桌面端的凭据把 expiresAt 写成**毫秒**（实测 1795254516410）。
         # 不归一会让「剩余时间」算出五万多年、续期永远不触发，最终静默掉线。
         # 归一在这里做一次，下游（进度条、续期窗口、排序）就都拿到秒。
-        exp = _normalise_expires_at(auth.get('expiresAt'))
+        exp = account_expiry(auth.get('expiresAt'))
         token = str(auth.get('accessToken') or '')
 
         # 上游 `Parse` 明确拒绝的情形：accessToken 为空时直接返回
@@ -432,7 +449,7 @@ def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
                 # 旧的 proxy_pool（一个账号挂多条线路）已废弃，不再透传。
                 'proxy_session': str(raw.get('proxy_session') or ''),
                 'uid': str(acct.get('uid', '')),
-                'nickname': acct.get('nickname') or '未命名',
+                'nickname': str(acct.get('nickname') or '未命名'),
                 'enterprise_id': acct.get('enterpriseId', '') or '',
                 'expires_at': exp,
                 # expiresAt=0 is an unknown expiry, not an already expired token.
@@ -513,7 +530,7 @@ def merge_pool_status(accounts: list[dict], status: dict) -> list[dict]:
         if a['needs_relogin']:
             a['credits'] = None
             if not a.get('invalid_reason'):
-                a['invalid_reason'] = '登录态失效（被上游作废），需重登'
+                a['invalid_reason'] = '登录态失效（连续被上游拒绝），请检查令牌或重新登录'
         if not p:
             # 上游未返回该账号：可能刚添加尚未重载，也可能上游根本没加载成功。
             # 保持其余字段为 None（前端据此单独展示，而不是当成「在线」）。
@@ -524,6 +541,9 @@ def merge_pool_status(accounts: list[dict], status: dict) -> list[dict]:
             # 反而要去查文件（实测会在界面上产生这种误导）。
             if a.get('disabled_by_panel') and not a.get('invalid_reason'):
                 a['invalid_reason'] = '已在本面板临时禁用（不会被上游加载）'
+                # #581 这条是未入池的展示说明，不代表凭证失效。单次签到不能
+                # 靠匹配上面的文案放行，也不能忽略已有的真实错误。
+                a['invalid_reason_code'] = 'panel_disabled'
             continue
         credits = p.get('credits')
         # 登录态失效时上游那份 credits 也是旧快照，不能覆盖掉上面刚置的空值。

@@ -164,6 +164,28 @@ class AccountRiskTest(unittest.TestCase):
             self.assertTrue(asyncio.run(accountrisk.resume(item['id']))[0])
             clear.assert_awaited_once();manual.assert_not_called();revive.assert_not_called()
 
+    def test_outdated_review_cannot_clear_newer_pause(self):
+        self.pool['accounts'][0]['refresh_risk'] = self.risk(needs_review=True, failures=3)
+        item = asyncio.run(accountrisk.warnings())['items'][0]
+        newer = self.risk(until=self.now + 400, last_failure_at=self.now + 10, needs_review=True, failures=4)
+        accountrisk.observe_pause(config.AUTH_DIR, {**wb2api.list_auth_accounts()[0], 'refresh_risk': newer})
+        with mock.patch.object(wb2api, 'clear_refresh_risk', new=mock.AsyncMock()) as clear:
+            ok, message = asyncio.run(accountrisk.resume(item['id']))
+            clear.assert_not_called()
+        self.assertFalse(ok)
+        self.assertIn('已变化', message)
+
+    def test_active_pause_survives_history_limit(self):
+        self.pool['accounts'][0]['refresh_risk'] = self.risk()
+        asyncio.run(accountrisk.warnings())
+        account = wb2api.list_auth_accounts()[0]
+        for offset in range(1, 260):
+            accountrisk.record(config.AUTH_DIR, account, 'checkin', 500, self.now + offset)
+        items = asyncio.run(accountrisk.warnings())['items']
+        paused = [i for i in items if i['paused']]
+        self.assertEqual(len(paused), 1, '保护中的暂停不能被 200 行历史截断')
+        self.assertEqual(paused[0]['uid'], self.uid)
+
     def test_scope_does_not_leak(self):
         accountrisk.record(config.AUTH_DIR,wb2api.list_auth_accounts()[0],'token_refresh',429,self.now)
         other={**upstreamsvc.default_upstream(),'id':9,'name':'other','auth_dir':str(self.root/'other')}
