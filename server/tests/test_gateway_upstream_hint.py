@@ -1,4 +1,4 @@
-"""网关在连不上上游时，报错要说清「往哪打的、有没有走代理」（issue #167）。
+"""网关在连不上上游时，面板日志要说清「往哪打的、有没有走代理」（issue #167）。
 
 背景：两位用户报同一件事 —— 直接 curl 上游是通的，经面板调用所有模型一律 502。
 原来的报错只有异常文本（`上游不可用: ConnectError: ...`），看不出两件最要紧的：
@@ -9,6 +9,8 @@
     是自动直连的）。
 
 这两条信息决定了用户该去改什么，所以按「提示必须指向真正能改的地方」的原则钉住。
+自上游 1143d5fd55e 起这条提示只进面板日志：客户端响应统一成一句「上游暂不可用」，
+提示本身也只留 scheme://host[:port] 与「经/直连」，不带上游路径和代理地址。
 """
 from __future__ import annotations
 
@@ -40,8 +42,9 @@ class UpstreamHintTest(unittest.TestCase):
         """公网域名 + 全局出口代理 = 这一跳会走代理（issue #167 最可能的成因）。"""
         hint = self._hint('http://up.example.com:7863', 'socks5://user:pw@proxy.example:1080')
         self.assertIn('经出口代理', hint)
-        self.assertIn('socks5://user:***@proxy.example:1080', hint, '代理凭据要脱敏')
+        self.assertNotIn('user', hint, '代理用户名不能出现在报错里')
         self.assertNotIn('pw@', hint, '代理密码不能出现在报错里')
+        self.assertNotIn('proxy.example', hint, '诊断只需表明是否经代理')
         self.assertIn('502', hint)
 
     def test_internal_host_with_proxy_says_direct(self) -> None:
@@ -52,6 +55,12 @@ class UpstreamHintTest(unittest.TestCase):
 
     def test_empty_base_yields_nothing(self) -> None:
         self.assertEqual(self._hint(''), '')
+
+    def test_upstream_credentials_query_and_fragment_are_not_leaked(self) -> None:
+        hint = self._hint('https://user:super-secret@up.example.com:7863/api?token=abc#sig')
+        self.assertIn('https://up.example.com:7863', hint)
+        for secret in ('user', 'super-secret', '/api', 'token=abc', 'sig'):
+            self.assertNotIn(secret, hint)
 
 
 if __name__ == '__main__':

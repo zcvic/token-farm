@@ -8,6 +8,7 @@ import os
 import logging
 import threading
 import time
+from typing import NamedTuple
 
 import httpx
 
@@ -43,6 +44,71 @@ _retry_after_seconds = wbforward.retry_after_seconds
 _retry_after_header = wbforward.retry_after_header
 _model_missing_body = wbforward.model_missing_body
 _scan_sse = wbforward.scan_sse
+
+
+class _UpstreamFailure(NamedTuple):
+    status: int
+    body: object
+    text: str
+    headers: dict[str, str]
+
+    @property
+    def missing_model(self) -> bool:
+        error = self.body.get('error') if isinstance(self.body, dict) else None
+        return (self.status == 404 and isinstance(error, dict)
+                and error.get('code') == 'model_not_found')
+
+    def openai_response(self) -> JSONResponse:
+        body = self.body if self.body is not None else {
+            'error': {'message': self.text[:1000], 'type': 'api_error'}}
+        return JSONResponse(body, status_code=self.status, headers=self.headers)
+
+
+def _http_failure(resp, data: object, text: str | None = None) -> _UpstreamFailure | None:
+    """三个协议统一判断上游的 HTTP 错误，再按各自格式返回。成功路径不读正文。"""
+    status = resp.status_code
+    if status < 400:
+        return None
+    if text is None:
+        text = getattr(resp, 'text', '') or (str(data) if data is not None else '')
+    if not text.strip():
+        text = f'HTTP {status}'
+    if status >= 500:
+        missing = _model_missing_body(data, text)
+        if missing is not None:
+            return _UpstreamFailure(404, missing, text, {})
+    headers: dict[str, str] = {}
+    if status == 429:
+        # 优先采用上游给的 Retry-After 头，没有再从文案里的重置墙钟换算。
+        seconds = wbforward.retry_after_from_headers(getattr(resp, 'headers', None), text)
+        headers = _retry_after_header(seconds) or {}
+    return _UpstreamFailure(status, data, text, headers)
+
+
+async def _read_http_failure(resp, client, *, limit: int = 1 << 20) -> _UpstreamFailure:
+    """开流前收到 4xx/5xx。限量拼好错误体再解码，截取日志不能破坏 JSON。"""
+    raw = bytearray()
+    try:
+        async for chunk in resp.aiter_bytes():
+            raw.extend(chunk[:limit - len(raw)])
+            if len(raw) >= limit:
+                break
+    except Exception:  # noqa: BLE001 - 已收到状态行，读失败也要保留原始 HTTP 状态
+        pass
+    finally:
+        with _shielded_cleanup():
+            try:
+                await resp.aclose()
+            finally:
+                await client.aclose()
+    text = raw.decode('utf-8', errors='replace')
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        data = None
+    failure = _http_failure(resp, data, text)
+    assert failure is not None
+    return failure
 
 
 def _oai_error(message: str, status: int = 400, err_type: str = 'invalid_request_error',
@@ -562,9 +628,18 @@ def _image_part_to_openai(part: dict) -> dict | None:
         return ''
 
     if kind in ('input_image', 'image_url'):
-        url = _url_of(part.get('image_url')) or _url_of(part.get('url'))
+        source = part.get('image_url')
+        url = _url_of(source) or _url_of(part.get('url'))
         if url:
-            return {'type': 'image_url', 'image_url': {'url': url}}
+            # Chat 的 detail 在 image_url 内，Responses 的 input_image 则在外层。
+            # 只传标准档位，避免把对象里的任意附加字段带给上游。
+            image: dict = {'url': url}
+            detail = source.get('detail') if isinstance(source, dict) else None
+            if detail is None:
+                detail = part.get('detail')
+            if detail in ('auto', 'low', 'high', 'original'):
+                image['detail'] = detail
+            return {'type': 'image_url', 'image_url': image}
         return None
     if kind == 'image':
         source = part.get('source')
@@ -933,8 +1008,32 @@ def _upstream_headers(upstream: dict | None = None) -> dict:
 
 
 def _upstream_hint(upstream: dict | None) -> str:
-    """502/503 时补一句「本次打的是哪个上游、这一跳会不会走出口代理」。"""
+    """只为面板日志补一句「本次打的是哪个上游主机、这一跳会不会走出口代理」。"""
     return wbforward.upstream_hint(upstream)
+
+
+# 回给 API 调用方的 502 文案：异常的原始文本多半带完整 URL / 请求头 / 代理地址，
+# 只进面板日志；客户端只要知道「上游不可用」，免得把内部拓扑带出去
+# （上游 1143d5fd55e）。
+_UPSTREAM_UNAVAILABLE = '上游暂不可用，请稍后重试或联系管理员'
+
+
+def _unavailable_response() -> JSONResponse:
+    return _oai_error(_UPSTREAM_UNAVAILABLE, 502, 'api_error', 'upstream_unavailable')
+
+
+def _upstream_diagnostic(exc: Exception, upstream: dict | None) -> str:
+    """面板日志用的诊断文本：只记异常类型 + 脱敏后的上游提示。
+
+    httpx 的异常文本可能包含完整请求 URL、非法认证头或代理地址，不能直接
+    记进请求日志或抓包记录（两者都可能被导出 / 展示给只读用户）。
+    """
+    kind = type(exc).__name__
+    try:
+        hint = _upstream_hint(upstream)
+    except Exception:  # noqa: BLE001 - 配置损坏时也不能把原来的 502 变成 500
+        hint = ''
+    return f'上游不可用（{kind}）{hint}'
 
 
 def _upstream_for(key: dict | None, *, ip: str, model: str, mapped: str,
@@ -950,10 +1049,9 @@ def _upstream_for(key: dict | None, *, ip: str, model: str, mapped: str,
     except upstreamsvc.UpstreamUnavailable as exc:
         _record(key, ip, model, mapped, 503, 0, 0, 0, ua, str(exc), False,
                 account_expected=False)
-        # 这里不加 _upstream_hint：本函数讲的是「密钥绑定的上游不可用」，作用域里
-        # 也没有那个上游对象 —— 报出默认上游的地址只会把人带偏（异常文本已经说清
-        # 是哪个分组、该启用还是改绑）。
-        return None, _oai_error(str(exc), 503, 'api_error', 'upstream_unavailable')
+        # 日志记完整的 `str(exc)`（带分组名与内部 ID，已登录用户排查用）；
+        # 响应体只回 `public_message`（绑定状态），别把分组名漏给 API 调用方。
+        return None, _oai_error(exc.public_message, 503, 'api_error', 'upstream_unavailable')
 
 
 # `_scan_sse` 见文件顶部别名（实现：`services/wbforward.scan_sse`）。
@@ -1273,9 +1371,11 @@ async def _models_payload(request: Request, key: dict, ip: str):
         payload = _disambiguate_promo_names(payload)
         return payload, resp.status_code, None
     except Exception as exc:  # noqa: BLE001
+        diagnostic = _upstream_diagnostic(exc, upstream)
         latency = int((time.time() - started) * 1000)
-        _record(key, ip, '', '', 502, 0, 0, latency, request.headers.get('user-agent'), str(exc), False)
-        return None, 0, _oai_error(f'上游不可用: {exc}' + _upstream_hint(upstream), 502, 'api_error', 'upstream_unavailable')
+        _record(key, ip, '', '', 502, 0, 0, latency, request.headers.get('user-agent'),
+                diagnostic, False)
+        return None, 0, _unavailable_response()
 
 
 @router.get('/v1/models')
@@ -2197,12 +2297,12 @@ async def _chat(request: Request, upstream_path: str):
             upstream=upstream, upstream_path=upstream_path, body=body,
             stream=stream, started=started)
     except Exception as exc:  # noqa: BLE001
+        diagnostic = _upstream_diagnostic(exc, upstream)
         latency = int((time.time() - started) * 1000)
         _record(key, ip, requested_model or '', mapped or '', 502, 0, 0, latency,
-                ua, str(exc), stream, effort=effort,
+                ua, diagnostic, stream, effort=effort,
                 account_expected=_account_expected_after_error(exc))
-        return _oai_error(f'上游不可用: {exc}' + _upstream_hint(upstream), 502,
-                          'api_error', 'upstream_unavailable')
+        return _unavailable_response()
 
     if not outcome.streaming:
         latency = int((time.time() - started) * 1000)
@@ -2443,8 +2543,8 @@ async def tools_search(request: Request):
         return JSONResponse({'error': {'message': resp.text[:1000], 'type': 'api_error'}},
                             status_code=resp.status_code)
     except Exception as exc:  # noqa: BLE001
+        diagnostic = _upstream_diagnostic(exc, upstream)
         latency = int((time.time() - started) * 1000)
-        _record(key, ip, '', '', 502, 0, 0, latency, ua, str(exc), False,
+        _record(key, ip, '', '', 502, 0, 0, latency, ua, diagnostic, False,
                 account_expected=False)
-        return _oai_error(f'上游不可用: {exc}' + _upstream_hint(upstream), 502,
-                          'api_error', 'upstream_unavailable')
+        return _unavailable_response()

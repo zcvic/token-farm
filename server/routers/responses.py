@@ -325,6 +325,16 @@ def _failed(message: str, status: int, err_type: str = 'api_error',
                               retry_after=retry_after)
 
 
+def _http_error_response(failure: gateway._UpstreamFailure) -> JSONResponse:
+    """开流前收到 HTTP 错误，保留模型缺失语义、上游建议和重试时间。"""
+    if failure.missing_model:
+        return failure.openai_response()
+    response = _failed(_upstream_error_text(failure.body, fallback=failure.text[:500]),
+                       failure.status, hint=gateway._error_hint(failure.body))
+    response.headers.update(failure.headers)
+    return response
+
+
 def _upstream_error_text(data: object, resp: object = None,
                          *, fallback: str = '') -> str:
     """从上游错误体里取出人可读的原因（拿不到就退回原文/默认文案）。
@@ -388,12 +398,9 @@ def _text_of_parts(content: object) -> tuple[str, list[dict]]:
                 texts.append(text)
                 blocks.append({'type': 'text', 'text': text})
         elif kind in ('input_image', 'image_url'):
-            url = part.get('image_url') or part.get('url')
-            # Responses 允许 image_url 是字符串或 {url: ...}
-            if isinstance(url, dict):
-                url = url.get('url')
-            if isinstance(url, str) and url:
-                blocks.append({'type': 'image_url', 'image_url': {'url': url}})
+            image = gateway._image_part_to_openai(part)
+            if image is not None:
+                blocks.append(image)
     return '\n'.join(texts), blocks
 
 
@@ -2393,7 +2400,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
     except upstreamsvc.UpstreamUnavailable as exc:
         gateway._record(key, ip, model, mapped or '', 503, 0, 0, 0, ua, str(exc), False,
                         account_expected=False)
-        return _failed(str(exc), 503, 'api_error', 'upstream_unavailable')
+        return _failed(exc.public_message, 503, 'api_error', 'upstream_unavailable')
     url = f'{upstream["base_url"]}/v1/chat/completions'
     started = time.time()
 
@@ -2409,17 +2416,19 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 usage = data.get('usage') or {}
             except Exception:  # noqa: BLE001
                 data = None
+            failure = gateway._http_failure(resp, data)
+            status_code = failure.status if failure else resp.status_code
+            error = failure.text[:500] if failure else None
             # 整份 usage 交过去（而不是只取 credit）：扣费与提示词缓存三段
             # 都在这一份里，分开取就会出现「某条协议缓存永远是空的」（issue #69）。
             gateway._record(
-                key, ip, model, mapped or '', resp.status_code,
+                key, ip, model, mapped or '', status_code,
                 _usage_int(usage.get('prompt_tokens')), _usage_int(usage.get('completion_tokens')),
-                latency, ua, None if resp.status_code < 400 else str(data)[:500], False,
+                latency, ua, error, False,
                 usage=usage, effort=effort, count_requests=True,
             )
-            if resp.status_code >= 400:
-                return _failed(_upstream_error_text(data, resp), resp.status_code,
-                               hint=gateway._error_hint(data))
+            if failure:
+                return _http_error_response(failure)
             if not isinstance(data, dict):
                 # 200 但响应体不是 JSON：不能当作「成功但空回答」返回——那正是
                 # 最难排查的一种表现（客户端不重试、不报错）。原样把上游的响应
@@ -2441,10 +2450,11 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 'invalid_tool_search_arguments' if isinstance(exc, ToolSearchArgumentsError)
                 else 'invalid_custom_tool_arguments')
         except Exception as exc:  # noqa: BLE001
+            diagnostic = gateway._upstream_diagnostic(exc, upstream)
             latency = int((time.time() - started) * 1000)
-            gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, str(exc), False,
+            gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, diagnostic, False,
                             account_expected=gateway._account_expected_after_error(exc))
-            return _failed(f'上游不可用：{exc}', 502)
+            return _failed(gateway._UPSTREAM_UNAVAILABLE, 502)
 
     # ── 流式 ──
     client = config.http_client(upstreamtimeout.read_timeout_seconds(), connect=5)
@@ -2454,36 +2464,21 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
         resp = await client.send(req, stream=True)
     except Exception as exc:  # noqa: BLE001
         await client.aclose()
+        diagnostic = gateway._upstream_diagnostic(exc, upstream)
         latency = int((time.time() - started) * 1000)
-        gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, str(exc), True,
+        gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, diagnostic, True,
                         account_expected=gateway._account_expected_after_error(exc))
-        return _failed(f'上游不可用：{exc}', 502)
+        return _failed(gateway._UPSTREAM_UNAVAILABLE, 502)
 
     # 上游直接报错：**开流之前**用真实状态码回掉。
     # 若开始流式（HTTP 200 已定），状态码就没法再改了——错误只能裹进事件里，
     # 而客户端会把「流正常结束」当成成功，错误就显得像「空回答」。
     if resp.status_code >= 400:
-        raw = b''
-        try:
-            # send(..., stream=True) returns an HTTPX Response, which does not
-            # implement the async context-manager protocol. Read it directly.
-            raw = await resp.aread()
-        except Exception:  # noqa: BLE001
-            raw = b''
-        finally:
-            await resp.aclose()
-            await client.aclose()
-        text = raw.decode('utf-8', errors='replace')[:500]
-        parsed = None
-        try:
-            parsed = json.loads(text)
-        except ValueError:
-            pass
+        failure = await gateway._read_http_failure(resp, client, limit=MAX_SSE_BUFFER)
         latency = int((time.time() - started) * 1000)
-        gateway._record(key, ip, model, mapped or '', resp.status_code, 0, 0, latency,
-                        ua, text, True)
-        return _failed(_upstream_error_text(parsed, None, fallback=text),
-                       resp.status_code, hint=gateway._error_hint(parsed))
+        gateway._record(key, ip, model, mapped or '', failure.status, 0, 0, latency, ua,
+                        failure.text[:500], True, effort=effort, count_requests=True)
+        return _http_error_response(failure)
 
     async def gen():
         state: dict = {}

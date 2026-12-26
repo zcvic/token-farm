@@ -151,6 +151,72 @@ class ModelMissingRewriteTest(unittest.TestCase):
         self.assertIsNotNone(body)
         self.assertEqual(body['error']['code'], 'model_not_found')
 
+    def test_request_id_containing_11102_is_not_misclassified(self) -> None:
+        """requestId 里恰好有 11102 不能把普通 503 误判成模型不存在。"""
+        payload = {'error': {'code': 'no_healthy_account', 'message': 'pool busy',
+                             'requestId': 'req-11102'}}
+        self.assertIsNone(gateway._model_missing_body(payload, json.dumps(payload)))
+
+    def test_business_code_forms_are_all_recognized(self) -> None:
+        for raw in (
+            '{"error":{"code":"11102","message":"unknown service"}}',
+            '{"error":{"message":"11102: unknown service"}}',
+            '{"error":{"message":"code=11102 unknown service"}}',
+            '{"error":"11102: unknown service"}',
+            json.dumps({'error': {'message': json.dumps({'code': 11102, 'msg': 'unknown service'})}}),
+        ):
+            with self.subTest(raw=raw):
+                body = gateway._model_missing_body(json.loads(raw), raw)
+                self.assertIsNotNone(body)
+                self.assertEqual(body['error']['code'], 'model_not_found')
+
+
+class UpstreamFailureTest(unittest.TestCase):
+    def _resp(self, status: int, headers: dict | None = None, text: str = ''):
+        return type('R', (), {'status_code': status, 'headers': headers or {}, 'text': text})()
+
+    def test_retry_after_header_takes_precedence(self) -> None:
+        resp = self._resp(429, {'retry-after': '41'}, '{"error":{"message":"busy"}}')
+        failure = gateway._http_failure(resp, {'error': {'message': 'busy'}})
+        self.assertEqual(failure.status, 429)
+        self.assertEqual(failure.headers, {'Retry-After': '41'})
+
+    def test_invalid_retry_after_header_falls_back_to_body(self) -> None:
+        resp = self._resp(429, {'retry-after': 'Wed, 21 Oct 2026 07:28:00 GMT'}, '')
+        failure = gateway._http_failure(resp, None, '{"error":{"message":"busy"}}')
+        self.assertEqual(failure.headers, {})
+
+
+class StreamHttpFailureTest(unittest.IsolatedAsyncioTestCase):
+    async def _read(self, chunks, limit=1024):
+        async def aiter_bytes():
+            for chunk in chunks:
+                if isinstance(chunk, Exception):
+                    raise chunk
+                yield chunk
+
+        client = mock.Mock(aclose=mock.AsyncMock())
+        resp = mock.Mock(status_code=503, aiter_bytes=aiter_bytes, aclose=mock.AsyncMock(),
+                         headers={})
+        failure = await gateway._read_http_failure(resp, client, limit=limit)
+        resp.aclose.assert_awaited_once()
+        client.aclose.assert_awaited_once()
+        return failure
+
+    async def test_limit_and_incomplete_body_preserve_the_status(self) -> None:
+        failure = await self._read([b'12', b'3456', b'78'], limit=5)
+        self.assertEqual((failure.status, failure.text), (503, '12345'))
+        failure = await self._read([b'busy', OSError('read failed')])
+        self.assertEqual((failure.status, failure.text), (503, 'busy'))
+
+    async def test_split_unicode_and_json_over_log_cutoff(self) -> None:
+        payload = {'error': {'message': '服务' * 300, 'code': 11102}}
+        raw = json.dumps(payload, ensure_ascii=False).encode()
+        split = raw.index('服'.encode()) + 1
+        failure = await self._read([raw[:split], raw[split:]], limit=4096)
+        self.assertEqual(failure.status, 404)
+        self.assertEqual(failure.body['error']['message'], payload['error']['message'])
+
 
 class OaiErrorHeaderTest(unittest.TestCase):
     def test_retry_after_lands_on_response(self) -> None:
@@ -338,6 +404,34 @@ class GatewayErrorContractHTTPTest(unittest.TestCase):
         r = self._post(self._body(stream=True), 500, body)
         self.assertEqual(r.status_code, 500)
         self.assertIn('upstream boom', r.text)
+
+    def test_unavailable_bindings_keep_internal_identity_in_panel_only(self) -> None:
+        """绑定缺失 / 停用：响应体只说绑定状态，分组名与内部 ID 只进面板日志。"""
+        from server import db, upstreamsvc
+
+        for upstream, reason, private in (
+            (None, '不存在', '#7819'),
+            ({'enabled': False, 'name': 'private-tenant'}, '已停用', 'private-tenant'),
+        ):
+            with mock.patch.object(upstreamsvc, 'get_upstream', return_value=upstream):
+                with self.assertRaises(upstreamsvc.UpstreamUnavailable) as caught:
+                    upstreamsvc.resolve_for_key({'upstream_id': 7819})
+            with mock.patch.object(upstreamsvc, 'resolve_for_key',
+                                   side_effect=caught.exception):
+                bodies = {
+                    '/v1/messages': self._body(max_tokens=8, stream=True),
+                    '/v1/responses': {'model': 'cn:glm-5.3-flash', 'input': 'hi', 'stream': True},
+                    '/v1/chat/completions': self._body(stream=True),
+                }
+                for path, body in bodies.items():
+                    with self.subTest(reason=reason, path=path):
+                        r = self.c.post(path, json=body,
+                                        headers={'Authorization': 'Bearer ' + self.key})
+                        self.assertEqual(r.status_code, 503)
+                        self.assertIn(reason, r.text)
+                        self.assertNotIn(private, r.text)
+                        row = db.query_one('SELECT error FROM request_logs ORDER BY id DESC LIMIT 1')
+                        self.assertIn(private, row['error'])
 
 
 if __name__ == '__main__':

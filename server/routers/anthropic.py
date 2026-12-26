@@ -38,7 +38,7 @@ import time
 import uuid
 
 from fastapi import APIRouter, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from .. import config, db, iputil, keysvc, platforms, upstreamsvc
 from ..routers.security import get_config as get_security_config
@@ -1639,7 +1639,7 @@ async def messages(request: Request):
         gateway._record(key, ip, model, mapped or '', 503, 0, 0, 0, ua, str(exc), False,
                         account_expected=False)
         # anthropic 的错误体没有 code 字段（只有 type），故第三参给 type
-        return _err(str(exc), 503, 'api_error')
+        return _err(exc.public_message, 503, 'api_error')
     url = f'{upstream["base_url"]}/v1/chat/completions'
     started = time.time()
 
@@ -1655,30 +1655,34 @@ async def messages(request: Request):
                 usage = data.get('usage') or {}
             except Exception:  # noqa: BLE001
                 data = None
+            failure = gateway._http_failure(resp, data)
+            status_code = failure.status if failure else resp.status_code
+            error = failure.text[:500] if failure else None
             # 整份 usage 交过去（而不是只取 credit）：扣费与提示词缓存三段
             # 都在这一份里，分开取就会出现「某条协议缓存永远是空的」（issue #69）。
             gateway._record(
-                key, ip, model, mapped or '', resp.status_code,
+                key, ip, model, mapped or '', status_code,
                 _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
-                latency, ua, None if resp.status_code < 400 else str(data)[:500], False,
+                latency, ua, error, False,
                 usage=usage, effort=effort, count_requests=True,
             )
-            if resp.status_code >= 400:
-                msg = ''
-                if isinstance(data, dict):
-                    err_obj = data.get('error')
-                    msg = str(err_obj.get('message') if isinstance(err_obj, dict) else err_obj) or str(data)[:300]
-                else:
-                    msg = resp.text[:300]
-                return _err(msg, resp.status_code, 'api_error',
-                            hint=gateway._error_hint(data))
+            if failure:
+                msg = responses._upstream_error_text(
+                    failure.body, fallback=failure.text[:500])
+                response = _err(
+                    msg, failure.status,
+                    'not_found_error' if failure.missing_model else 'api_error',
+                    hint=gateway._error_hint(failure.body))
+                response.headers.update(failure.headers)
+                return response
             return JSONResponse(to_anthropic_response(
                 data if isinstance(data, dict) else {}, model, thinking=want_thinking))
         except Exception as exc:  # noqa: BLE001
+            diagnostic = gateway._upstream_diagnostic(exc, upstream)
             latency = int((time.time() - started) * 1000)
-            gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, str(exc), False,
+            gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, diagnostic, False,
                             account_expected=gateway._account_expected_after_error(exc))
-            return _err(f'上游不可用：{exc}', 502, 'api_error')
+            return _err(gateway._UPSTREAM_UNAVAILABLE, 502, 'api_error')
 
     # ── 流式 ────────────────────────────────────────────────
     client = config.http_client(upstreamtimeout.read_timeout_seconds(), connect=5)
@@ -1688,12 +1692,30 @@ async def messages(request: Request):
         resp = await client.send(req, stream=True)
     except Exception as exc:  # noqa: BLE001
         await client.aclose()
+        diagnostic = gateway._upstream_diagnostic(exc, upstream)
         latency = int((time.time() - started) * 1000)
-        gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, str(exc), True,
+        gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, diagnostic, True,
                         account_expected=gateway._account_expected_after_error(exc))
-        return _err(f'上游不可用：{exc}', 502, 'api_error')
+        return _err(gateway._UPSTREAM_UNAVAILABLE, 502, 'api_error')
 
     status_code = resp.status_code
+
+    if status_code >= 400:
+        # 握手已经失败，不能再向客户端宣告 HTTP 200。仍保留兼容客户端期待的
+        # error → message_stop 事件顺序。真正开流后的错误由下方生成器处理。
+        failure = await gateway._read_http_failure(resp, client, limit=MAX_SSE_BUFFER)
+        latency = int((time.time() - started) * 1000)
+        error = failure.text[:500]
+        translator = _StreamTranslator(model, thinking=want_thinking)
+        content = _event('error', {
+            'type': 'error',
+            'error': {'type': 'not_found_error' if failure.missing_model else 'api_error',
+                      'message': error},
+        }) + b''.join(translator.finish(None, force=True))
+        gateway._record(key, ip, model, mapped or '', failure.status, 0, 0, latency,
+                        ua, error, True, effort=effort, count_requests=True)
+        return Response(content, status_code=failure.status,
+                        media_type='text/event-stream', headers=failure.headers)
 
     async def gen():
         state: dict = {}

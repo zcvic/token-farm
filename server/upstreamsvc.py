@@ -41,7 +41,16 @@ class UpstreamUnavailable(Exception):
 
     单独一个异常类型而不是返回 None：调用方必须显式决定怎么处理，而不是
     不小心走到「拿不到就回落默认上游」那条**隔离失效**的路径（见模块 docstring）。
+
+    分两句话：`str(exc)` 带分组名与内部 ID，只进面板请求日志（已登录用户排查用）；
+    `public_message` 回给 API 调用方，只说绑定状态 —— 密钥持有者不该从错误体里
+    读到别人的分组名或上游编号。
     """
+
+    def __init__(self, message: str, *,
+                 public_message: str = '密钥绑定的上游暂不可用，请联系管理员') -> None:
+        super().__init__(message)
+        self.public_message = public_message
 
 
 def _clean(value: object, limit: int) -> str:
@@ -275,10 +284,12 @@ def resolve_for_key(key: dict | None) -> dict:
     if row is None:
         raise UpstreamUnavailable(
             f'密钥绑定的上游 #{uid} 不存在（可能已被删除）——'
-            '请到「设置 → 上游」重新绑定，或改用未绑定上游的密钥')
+            '请到「设置 → 上游」重新绑定，或改用未绑定上游的密钥',
+            public_message='密钥绑定的上游不存在，请联系管理员检查绑定')
     if not row['enabled']:
         raise UpstreamUnavailable(
-            f'密钥绑定的上游「{row["name"]}」已停用 —— 启用它，或把密钥改绑到其它上游')
+            f'密钥绑定的上游「{row["name"]}」已停用 —— 启用它，或把密钥改绑到其它上游',
+            public_message='密钥绑定的上游已停用，请联系管理员检查绑定')
     return row
 
 

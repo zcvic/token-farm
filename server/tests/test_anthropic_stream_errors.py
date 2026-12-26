@@ -71,14 +71,15 @@ class StreamErrorPassthroughTest(unittest.TestCase):
     def _headers(self) -> dict:
         return {'x-api-key': self.key, 'anthropic-version': '2023-06-01'}
 
-    def _post_stream(self, upstream_status: int, upstream_body: str):
+    def _post_stream(self, upstream_status: int, upstream_body: str,
+                     headers: dict | None = None):
         """发一次流式请求，返回响应。上游用假对象替掉。"""
         from server import config
 
         class _Resp:
             def __init__(self) -> None:
                 self.status_code = upstream_status
-                self.headers = {'content-type': 'application/json'}
+                self.headers = {'content-type': 'application/json', **(headers or {})}
                 self.text = upstream_body
 
             def json(self):
@@ -126,9 +127,18 @@ class StreamErrorPassthroughTest(unittest.TestCase):
     def test_short_upstream_error_reaches_client(self) -> None:
         """**核心回归**：一二百字节的错误体也必须透传（原来被 4000 阈值滤掉）。"""
         r = self._post_stream(400, self._SHORT_ERROR)
+        self.assertEqual(r.status_code, 400,
+                         '握手失败不能仍宣告 HTTP 200，否则客户端会把错误当正常流')
         self.assertIn('event: error', r.text,
                       '上游报错但客户端没收到 error 事件——这就是「静默空回复」的成因')
         self.assertIn('does not exist', r.text, '错误内容应透传，不能只给个笼统提示')
+
+    def test_upstream_429_stream_carries_retry_after(self) -> None:
+        r = self._post_stream(429, '{"error":{"message":"busy"}}',
+                              headers={'retry-after': '41'})
+        self.assertEqual(r.status_code, 429)
+        self.assertEqual(r.headers.get('retry-after'), '41')
+        self.assertIn('event: error', r.text)
 
     def test_error_is_not_treated_as_success(self) -> None:
         """错误响应不能只给一套「成功收尾」的事件——那是客户端误判的来源。"""

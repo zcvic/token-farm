@@ -77,26 +77,89 @@ def retry_after_header(seconds: int | None) -> dict[str, str] | None:
     return {'Retry-After': str(int(seconds))}
 
 
+def retry_after_from_headers(headers: object, text: str | None) -> int | None:
+    """优先采用上游的 `Retry-After` 头；无有效头时再从文案里解析墙钟。
+
+    有些上游（或中间代理）直接给了标准头，这时不该再拿中文文案去估算——两者
+    不一致时以头为准。只接受 1..86400 秒的纯数字，避免把 HTTP-date 等不认识的
+    形态原样透传给客户端。
+    """
+    try:
+        supplied = str((headers or {}).get('retry-after', '')).strip()  # type: ignore[union-attr]
+    except Exception:  # noqa: BLE001 - 某些伪响应对象的 headers 不是映射
+        supplied = ''
+    if re.fullmatch(r'[0-9]{1,5}', supplied):
+        seconds = int(supplied)
+        if 0 < seconds <= 86400:
+            return seconds
+    return retry_after_seconds(text)
+
+
+def _error_fields(source: object, fallback: object = None) -> tuple[object, str]:
+    """读取实际业务码。OpenAI 错误的 message 还可能嵌着一层 {code,msg}。"""
+    if not isinstance(source, dict):
+        return fallback, str(source or '')
+    code = source.get('code', fallback)
+    message = str(source.get('msg') or source.get('message') or '')
+    if message.lstrip().startswith('{'):
+        try:
+            nested = json.loads(message)
+        except (ValueError, RecursionError):
+            nested = None
+        if isinstance(nested, dict):
+            code = nested.get('code', code)
+            message = str(nested.get('msg') or nested.get('message') or message)
+    return code, message
+
+
 def model_missing_body(payload: object, text: str) -> dict | None:
     """上游把「该模型在所有账号上都不存在」（11102）包成 503 时改判 404。
 
     重试无意义（换多少账号都没有这个模型），而 5xx 会让客户端反复重试、也把
-    排障方向带到「号池挂了」。只在文案确实来自 11102 时改判，其余原样透传。
+    排障方向带到「号池挂了」。只在文案确实来自 11102 / 14401 时改判，其余原样
+    透传。
 
     新版本上游把 11102/14401 归请求级、直接回 400 `model_unavailable` 并透传
     原文，不再走「整池被挡 → 503 no_healthy_account」这条路；本函数因此主要
     服务于旧版本上游，保留是为了滚动升级期间两种口径都能落到 404。
+
+    判定必须基于**解析后的业务码/文案**，不能只做子串匹配：上游错误里的
+    `requestId`（如 `req-11102`）恰好含这串数字时，会把一次普通 503 误判成
+    「模型不存在」。
     """
-    if not text or ('11102' not in text and 'service info not found' not in text
-                    and 'route config not found' not in text):
-        return None
     err = payload.get('error') if isinstance(payload, dict) else None
-    message = str(err.get('message') or '') if isinstance(err, dict) else ''
+    if isinstance(err, str):
+        code, detail = payload.get('code'), err  # type: ignore[union-attr]
+        message = err
+    elif isinstance(err, dict):
+        code, detail = _error_fields(err, payload.get('code'))  # type: ignore[union-attr]
+        message = str(err.get('message') or err.get('msg') or '')
+    elif isinstance(payload, dict):
+        code, detail = _error_fields(payload, payload.get('code'))
+        message = str(payload.get('message') or payload.get('msg') or '')
+    else:
+        parsed = None
+        if text:
+            try:
+                parsed = json.loads(text)
+            except (ValueError, RecursionError):
+                parsed = None
+        if isinstance(parsed, dict):
+            return model_missing_body(parsed, text)
+        code, detail = None, str(text or '')
+        message = ''
+    code_text = str(code if code is not None else '').strip()
+    if (code_text not in ('11102', 'model_not_found', '14401')
+            and 'service info not found' not in detail.lower()
+            and 'route config not found' not in detail.lower()
+            and not re.match(r'^\s*(?:code\s*[:=]\s*)?11102(?:\s|[:：]|$)', detail, re.I)):
+        return None
     body: dict = {'error': {'message': message or text[:500],
                             'type': 'invalid_request_error',
                             'code': 'model_not_found'}}
-    if isinstance(err, dict) and err.get('gateway_hint'):
-        body['error']['gateway_hint'] = err['gateway_hint']
+    hint = str((err or {}).get('gateway_hint') or '') if isinstance(err, dict) else ''
+    if hint.strip():
+        body['error']['gateway_hint'] = hint.strip()[:300]
     return body
 
 
@@ -234,7 +297,7 @@ def upstream_headers(upstream: dict | None = None) -> dict:
 
 
 def upstream_hint(upstream: dict | None) -> str:
-    """502/503 时补一句「本次打的是哪个上游、这一跳会不会走出口代理」。
+    """只为面板日志补一句「本次打的是哪个上游主机、这一跳会不会经出口代理」。
 
     为什么要有（issue #167：两位用户都报「直接 curl 上游是通的、经面板全 502」）：
     原来的报错只有异常文本，看不出面板往哪打的、中间有没有代理。而最常见的两种成因
@@ -246,23 +309,33 @@ def upstream_hint(upstream: dict | None) -> str:
 
     `_is_internal_host` 与转发用的判断是同一个函数，所以这里说的「会走代理」
     与真实行为一致。
+
+    **不再进客户端响应**：路径、userinfo、query、fragment 以及代理地址都可能带凭据
+    或内部拓扑，所以只留 scheme://host[:port]，代理只说「经/直连」不写出口代理
+    本身（上游 1143d5fd55e）。
     """
     up = upstream if upstream is not None else upstreamsvc.default_upstream()
     base = str(up.get('base_url') or '').strip()
     if not base:
         return ''
     try:
-        host = urlsplit(base).hostname
+        parts = urlsplit(base)
+        host = parts.hostname
+        if (parts.scheme not in ('http', 'https') or not host
+                or not re.fullmatch(r'[a-zA-Z0-9._:-]+', host)):
+            return ''
+        # 路径、userinfo、query、fragment 均可能带上游凭据或签名。
+        hostname = f'[{host}]' if ':' in host else host
+        netloc = hostname + (f':{parts.port}' if parts.port else '')
+        safe_base = f'{parts.scheme}://{netloc}'
     except ValueError:
-        host = None
+        return ''
     proxy = config.effective_http_proxy()
     if proxy and host:
         if config._is_internal_host(host):       # noqa: SLF001 —— 与转发判断同一份实现
-            return f'（本次请求的上游：{base}；该地址属内网/本机，这一跳直连）'
-        masked = proxyroutes.mask_url(proxy)
-        return (f'（本次请求的上游：{base}；这一跳会经出口代理 {masked} —— '
-                f'代理到不了这个地址就会 502）')
-    return f'（本次请求的上游：{base}）'
+            return f'（本次请求的上游：{safe_base}；该地址属内网/本机，这一跳直连）'
+        return f'（本次请求的上游：{safe_base}；这一跳经出口代理，代理无法连接上游时会返回 502）'
+    return f'（本次请求的上游：{safe_base}）'
 
 
 @dataclass
@@ -332,8 +405,9 @@ async def forward(*, upstream: dict, upstream_path: str, body: dict, stream: boo
         # 503 会让人以为号池挂了（与响应体不一致）。
         status = 404 if missing is not None else resp.status_code
         retry_after = None
-        if resp.status_code == 429 and data is not None:
-            retry_after = retry_after_seconds(json.dumps(data, ensure_ascii=False))
+        if resp.status_code == 429:
+            # 上游若直接给了 Retry-After 头就照用；否则从文案里的重置墙钟换算。
+            retry_after = retry_after_from_headers(resp.headers, text_repr or resp.text)
         return ForwardOutcome(
             status=status,
             payload=missing if missing is not None else (
@@ -359,15 +433,18 @@ async def forward(*, upstream: dict, upstream_path: str, body: dict, stream: boo
     # 返回，状态码与文案保持上游原样（唯一的例外是 11102 → 404）。
     if status_code >= 400:
         raw = await resp.aread()
+        resp_headers = resp.headers
         await resp.aclose()
         await client.aclose()
         text = raw.decode('utf-8', errors='replace')
-        missing = model_missing_body(_error_payload(text), text) if status_code >= 500 else None
+        payload = _error_payload(text)
+        missing = model_missing_body(payload, text) if status_code >= 500 else None
         return ForwardOutcome(
             status=404 if missing is not None else status_code,
-            payload=missing if missing is not None else _error_payload(text),
+            payload=missing if missing is not None else payload,
             headers=retry_after_header(
-                retry_after_seconds(text) if status_code == 429 else None) or {},
+                retry_after_from_headers(resp_headers, text)
+                if status_code == 429 else None) or {},
             error_text=text[:500],
         )
 
