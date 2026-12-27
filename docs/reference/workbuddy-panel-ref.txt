@@ -1429,3 +1429,30 @@
 #     chatStatsReader 也还没有 `finishReason` / `sawToolCalls` / `stripToolCallNames`
 #     （这些均属本仓未移植的中间版本）。无落点，0 取；若后续补齐该批 Go 观测/错误
 #     分类能力，可再回头取这三条。
+#
+# 2026-12-27 同步（upstream 3b52a5f62a..9b6c8f0adc；misakano 2ab3239bfb..4ea2c1644a）
+#   · 已取 `06bc73efd76` + `364e6672a7d` 的设备令牌约束（协议事实）：真机 v3 令牌实测
+#     1.2~1.3KB（超过旧 1KB 上限），文件上限改 4KB（留 64B 给尾部空白，trim 后再判长）；
+#     token 必须是可见 ASCII（0x21..0x7e），含控制字符 / 空白 / 换行一律拒绝（防头注入）；
+#     路径是目录时拒绝；文件缓存 TTL 5 分钟 → 1 分钟（外部供给器刷新间隔 10s~1min）。
+#     落点 upstream/internal/upstream/device_token.go（DeviceTokenMaxLen、
+#     ValidDeviceToken、readTrimmedFile）、client.go / headers.go 注释；回归
+#     upstream/internal/upstream/device_token_test.go 的 TestDeviceTokenFileAcceptsRealV3Length。
+#     **有意偏离**：不采用参考仓的「DeviceTokenFile 配置后文件优先」——本仓无外部供给器
+#     持续刷新，每号 auth 落盘的新鲜 token 优先（保持 auth > config > file）。
+#   · **未取** `f3da05d581d` + `4ea2c1644a0`（X-Device-Token 社区方案全量：内存推送 API、
+#     按号目录 `<dir>/<uid>.txt`、DeviceTokenIntl 默认只 CN 发、5 秒热读缓存、配置热生效、
+#     内置 turing-sdk 供给器与 native-only 回落）：依赖本机官方 turing-sdk / Wine 生成器
+#     与 internal/panel（本仓无该模块），且是中等规模 Go 变更，留作候选、单独批次按真机
+#     复核。协议事实先记档：国际版默认不发 X-Device-Token（避免多号共用设备令牌被关联，
+#     配 `device_token_intl` 才发）；目录模式缺号不回退；登录 `/v2/plugin/auth/token`
+#     在配置设备令牌时也带 X-Device-Token 并把令牌随账号入盘。
+#   · **未取** `52d33aba543`（归档记逻辑状态、事件结果按 outcome 判成功）：落在
+#     internal/panel 与本仓没有的 requestTrace/logging.go 观测能力（本仓 upstream/
+#     internal/server/logging.go 无 requestTrace），无落点，0 取。
+#   · **未取** upstream `d1489201a49`（v2.13.2 版本号）、`32b57c129ed`（路由编辑器 /
+#     移动端价格与更新状态 UI）、`75a914e807e`（按 Docker 挂载重载代理与路由/绑定完整性，
+#     跨 20 文件含 dev 补丁）、`5ea1ff28cbe`（OpenRC 检测与更新重启协调）、
+#     `b685eea7d9b` + `07ef3a24b6a` + `0adb8e15101`（Kimi K3.2 Flash 带日期价目、
+#     聚合与重建保留用量；本仓 pricing.py 尚无按模型 effective_from / validate_override，
+#     且 db 重建口径改动大）：产品 UI / 部署大改 / 版本线独立 / 定价单独批次，留作候选。

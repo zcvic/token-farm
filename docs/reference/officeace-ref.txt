@@ -222,3 +222,8 @@
 #   · 不 vendor 任何插件源码 / 不引 magpie 运行时。
 #   · `/v2` 路径统一跟桌面端 / magpie 一致（曾用 `/v1`，现对
     deepseek-v4.1-flash 等模型回 81016；MaaS V1 已停止演进）。
+
+# 未同步评估（officeace/dsh-connect，2026-12-27，checked 823f8c6117）
+#   · `8887e7f1fe3`（v0.2.3 支持 DSH 0.3.0-rc.5）：仅放宽 peerDependencies 范围、
+#     移除 DSH 0.3 已删的 client inject 与同步版本号，docs/protocol.md 只改一处
+#     本机路径措辞，无协议事实变化；本仓不 vendor 插件，0 取。
