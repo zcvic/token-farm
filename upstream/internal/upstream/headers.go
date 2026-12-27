@@ -237,7 +237,8 @@ func (c *Client) billingUA(a *auth.Auth) string {
 
 // resolveDeviceToken 解析本次请求的 X-Device-Token 取值。
 // 优先级：auth.Auth.DeviceToken（每号）> Client.DeviceToken（config 全局）> 文件兜底。
-// 三者皆空/读失败则返回空串（调用方不注入该头，优雅降级）。
+// 三者皆空/读失败/内容非法则返回空串（调用方不注入该头，优雅降级）。
+// 有意偏离参考仓：不采用文件优先（本仓无外部供给器持续刷新，每号落盘的 token 更新）。
 // 为什么不放进 CommonHeaders：鉴权/刷新类头（refresh / FetchModels）给设备 token
 // 无意义且可能被上游风控误判为异常客户端；只在 chat/billing 业务请求注入。
 func (c *Client) resolveDeviceToken(a *auth.Auth) string {

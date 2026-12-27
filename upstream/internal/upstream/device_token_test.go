@@ -104,7 +104,7 @@ func TestDeviceTokenFromConfigOrFile_Overrides(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			// 每个用例用独立缓存：device token 文件缓存 5 分钟，case 间会串扰。
+			// 每个用例用独立缓存：device token 文件缓存 1 分钟，case 间会串扰。
 			save := resetDeviceTokenFileCache(fp)
 			defer save()
 			a := &auth.Auth{AccessToken: "at", UID: "u1", DeviceToken: tc.auth}
@@ -137,11 +137,11 @@ func TestDeviceTokenFromConfigOrFile_Overrides(t *testing.T) {
 	}
 }
 
-// TestDeviceTokenFileTooLarge 文件超过 1KB 时忽略不注入。
+// TestDeviceTokenFileTooLarge 文件超过 4KB 上限时忽略不注入。
 func TestDeviceTokenFileTooLarge(t *testing.T) {
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "device_token")
-	if err := os.WriteFile(fp, []byte(strings.Repeat("x", 2048)), 0o600); err != nil {
+	if err := os.WriteFile(fp, []byte(strings.Repeat("x", 5000)), 0o600); err != nil {
 		t.Fatalf("write file: %v", err)
 	}
 	save := resetDeviceTokenFileCache(fp)
@@ -153,8 +153,38 @@ func TestDeviceTokenFileTooLarge(t *testing.T) {
 	}
 }
 
+// TestDeviceTokenFileAcceptsRealV3Length 真机 v3 令牌 1.2~1.3KB，不能被旧的 1KB 上限拒绝；
+// 含控制字符/内部空白的内容必须拒绝（防头注入）。
+func TestDeviceTokenFileAcceptsRealV3Length(t *testing.T) {
+	dir := t.TempDir()
+	longTok := "v3:" + strings.Repeat("a", 1246)
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"real_length", longTok + "\n", longTok},
+		{"embedded_newline", "v3:abc\ndef", ""},
+		{"embedded_space", "v3:abc def", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fp := filepath.Join(dir, tc.name)
+			if err := os.WriteFile(fp, []byte(tc.body), 0o600); err != nil {
+				t.Fatalf("write file: %v", err)
+			}
+			save := resetDeviceTokenFileCache(fp)
+			defer save()
+			c := &Client{DeviceTokenFile: fp}
+			if got := c.resolveDeviceToken(&auth.Auth{AccessToken: "at"}); got != tc.want {
+				t.Errorf("resolveDeviceToken() len=%d want len=%d", len(got), len(tc.want))
+			}
+		})
+	}
+}
+
 // resetDeviceTokenFileCache 替换全局 device token 文件缓存并返回恢复函数。
-// 文件缓存 5 分钟 TTL，测试间需清空避免串扰。
+// 文件缓存 1 分钟 TTL，测试间需清空避免串扰。
 func resetDeviceTokenFileCache(path string) (restore func()) {
 	dtFileCache.mu.Lock()
 	origPath := dtFileCache.path

@@ -1066,8 +1066,9 @@ type Client struct {
 	DeviceToken string
 
 	// DeviceTokenFile 宿主落盘的 device token 文件路径（可选，空 = 不读文件）。
-	// 读取频率限 5 分钟一次缓存（见 device_token.go），>1KB 或读失败则忽略。
+	// 读取频率限 1 分钟一次缓存（见 device_token.go），>4KB、含非可见 ASCII 或读失败则忽略。
 	// 解析优先级：auth.Auth.DeviceToken > DeviceToken（config）> DeviceTokenFile（文件）。
+	// 有意偏离参考仓：不采用文件优先——本仓无外部供给器持续刷新，每号落盘的 token 更新。
 	DeviceTokenFile string
 
 	// ClientName 用量归属头取值（X-Product / X-IDE-Name / X-IDE-Type / X-IDE-Version）。
