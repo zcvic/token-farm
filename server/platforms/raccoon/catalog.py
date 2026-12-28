@@ -80,6 +80,10 @@ def normalize(models: object) -> list[dict]:
             'billing_discounts': client._discounts_of(raw),
             'points_multiplier': client._nonneg_num(
                 raw.get('points_multiplier')),
+            'upgrade_pricing': client._tier_pricing_of(
+                raw, 'upgrade_pricing', 'pro'),
+            'free_pricing': client._tier_pricing_of(
+                raw, 'free_pricing', 'free'),
             'free': (effective == 0) if effective is not None
             else bool(raw.get('free')),
             'thinking': thinking,

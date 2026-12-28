@@ -285,6 +285,54 @@ class RaccoonCatalogTest(unittest.TestCase):
         self.assertEqual(by_id['b']['max_tokens'], 0)
         self.assertEqual(by_id['b']['ability_level'], 1)
 
+    def test_parse_catalog_preserves_1_3_7_tier_pricing(self) -> None:
+        payload = {'code': 0, 'data': {'categories': [
+            {'type': 'chat', 'models': [{
+                'name': 'sn-x', 'description': 'X',
+                'upgrade_pricing': {
+                    'membership_tier': 'pro',
+                    'billing_multiplier': 1.2,
+                    'billing_effective_multiplier': 0.9,
+                    'billing_status': 'discount',
+                    'billing_status_note': ' pro discount ',
+                },
+                'free_pricing': {
+                    'membership_tier': 'free',
+                    'billing_multiplier': 2,
+                    'billing_status': 'normal',
+                },
+            }, {
+                'name': 'sn-y',
+                'upgrade_pricing': {'membership_tier': 'free'},
+                'free_pricing': {'membership_tier': 'pro'},
+            }]},
+        ]}}
+        models = {m['id']: m for m in client.parse_catalog(payload)}
+        self.assertEqual(models['sn-x']['upgrade_pricing'], {
+            'membership_tier': 'pro',
+            'billing_multiplier': 1.2,
+            'billing_effective_multiplier': 0.9,
+            'billing_status': 'discount',
+            'billing_status_note': 'pro discount',
+        })
+        self.assertEqual(models['sn-x']['free_pricing'], {
+            'membership_tier': 'free',
+            'billing_multiplier': 2.0,
+            'billing_effective_multiplier': None,
+            'billing_status': 'normal',
+            'billing_status_note': '',
+        })
+        self.assertIsNone(models['sn-y']['upgrade_pricing'])
+        self.assertIsNone(models['sn-y']['free_pricing'])
+
+        rows = catalog.normalize([{
+            'id': 'sn-x',
+            'upgrade_pricing': models['sn-x']['upgrade_pricing'],
+            'free_pricing': models['sn-x']['free_pricing'],
+        }])
+        self.assertEqual(rows[0]['upgrade_pricing']['billing_status'], 'discount')
+        self.assertEqual(rows[0]['free_pricing']['membership_tier'], 'free')
+
     def test_catalog_normalize_preserves_presentation_fields(self) -> None:
         rows = catalog.normalize([{
             'id': 'sn-x', 'name': 'X', 'ability_level': 4,
@@ -389,6 +437,10 @@ class RaccoonCatalogTest(unittest.TestCase):
             models = asyncio.run(client.fetch_catalog('tok'))
         self.assertEqual([m['id'] for m in models], ['sn-x'])
         self.assertEqual(len(calls), 2)
+        self.assertEqual(
+            calls[0], C.LLM_V2 + C.CATALOG_PATH + C.CATALOG_QUERY)
+        self.assertEqual(C.CATALOG_QUERY,
+                         '?include_upgrade_model_previews=true')
         sleep.assert_awaited_once_with(C.CATALOG_RETRY_DELAY)
 
     def test_fetch_catalog_does_not_retry_other_network_errors(self) -> None:
@@ -1616,7 +1668,7 @@ class RaccoonProtocolTest(unittest.TestCase):
         headers = first['headers']
         self.assertEqual(headers['X-Client-Name'], C.CLIENT_DIAGNOSTIC_NAME)
         self.assertEqual(headers['X-Client-Version'], C.CLIENT_VERSION_RAW)
-        self.assertEqual(headers['X-Client-Version'], '1.3.6')
+        self.assertEqual(headers['X-Client-Version'], '1.3.7')
         self.assertEqual(headers['X-Client-Platform'], C.CLIENT_PLATFORM)
         self.assertEqual(headers['X-Client-Channel'], 'official')
         self.assertEqual(headers['X-Org-Code'], 'acme')
