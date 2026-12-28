@@ -284,7 +284,7 @@ export default function TasksPage() {
     } finally {
       setCollectBusy(false);
     }
-  }, [reload]);
+  }, [reload, t]);
 
   function accountLabel(l: {uid?: string; nickname?: string; note?: string}) {
     const uid = l.uid || '';

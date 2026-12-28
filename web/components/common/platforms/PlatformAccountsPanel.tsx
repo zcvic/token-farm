@@ -2600,6 +2600,8 @@ export function PlatformAccountsPanel({
               )}
               {loginQrVisible && (
                 <div className="flex justify-center">
+                  {/* 扫码图是后端返回的 data URL，交给 next/image 优化没有意义，也走不了静态导出 */}
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
                   <img
                     src={login.qr}
                     alt={platform === 'dumate'

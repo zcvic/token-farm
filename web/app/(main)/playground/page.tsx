@@ -240,7 +240,7 @@ export default function PlaygroundPage() {
       setStreaming(false);
       abortRef.current = null;
     }
-  }, [input, msgs, model, effort, realm, platform, isWorkbuddy, streaming]);
+  }, [input, msgs, model, effort, realm, platform, isWorkbuddy, streaming, t]);
 
   const stop = () => abortRef.current?.abort();
 

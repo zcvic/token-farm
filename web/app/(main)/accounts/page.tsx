@@ -297,7 +297,12 @@ function WorkbuddyAccountsPage() {
   /** 账号池；`undefined` = 还没取到（首屏加载中，或它自己失败了） */
   const accounts: Account[] | undefined = values.pool?.accounts;
   const upstream: UpstreamStatus | null = poolStatus.values.upstream ?? null;
-  const groups: UpstreamEndpoint[] = groupList.values.groups?.items || [];
+  // `|| []` 每次渲染都会造一个新数组；下游 useMemo（sharedInstance）拿它当依赖，
+  // 不兜住就会每帧重算。分组清单只在真的拉到新数据时才换引用。
+  const groups: UpstreamEndpoint[] = useMemo(
+    () => groupList.values.groups?.items || [],
+    [groupList.values.groups],
+  );
   /**
    * 当前分组的元信息：manageable = 该分组配了本地账号目录（可加 / 移 / 删账号）。
    * 与账号池同一次响应，所以直接从它派生，不再单独存一份（少一处会不同步的状态）。
@@ -317,10 +322,14 @@ function WorkbuddyAccountsPage() {
    * 返回值合并成「是否全部成功」——本页有若干「先写再刷新」的动作（签到、删账号、
    * 移分组…），它们要能区分「写失败」与「写成功但列表没刷上」，后者绝不能报成前者。
    */
+  // useAsyncAll 每次渲染都返回新对象，但 reload 本身是稳定引用；先取出来，
+  // 既让依赖数组诚实，又不会因为对象身份变化而反复重建回调。
+  const reloadPool = poolStatus.reload;
+  const reloadGroups = groupList.reload;
   const reloadAll = useCallback(async () => {
-    const [a, b, c] = await Promise.all([reload(), poolStatus.reload(), groupList.reload()]);
+    const [a, b, c] = await Promise.all([reload(), reloadPool(), reloadGroups()]);
     return a && b && c;
-  }, [reload, poolStatus.reload, groupList.reload]);
+  }, [reload, reloadPool, reloadGroups]);
 
   /**
    * 扫码登录成功后的收尾（「添加账户」与「重登」**共用**这一份）。
@@ -382,8 +391,8 @@ function WorkbuddyAccountsPage() {
   // 心跳同时刷**上游状态**（poolStatus）：只刷账号池的话，页头那组「可用 / 冷却」
   // 会停在进页面那一刻；账号行内的冷却来自 pool 的合并结果，本来就会刷。
   const heartbeatReload = useCallback(
-    () => { void reload(); void poolStatus.reload(); },
-    [reload, poolStatus.reload]);
+    () => { void reload(); void reloadPool(); },
+    [reload, reloadPool]);
   useHeartbeat(heartbeatReload, 30000);
 
   /** 刷新所有账号的实时积分（直接向腾讯查询，非上游缓存值） */
@@ -408,7 +417,7 @@ function WorkbuddyAccountsPage() {
     } finally {
       setCreditsBusy(false);
     }
-  }, [groupId]);
+  }, [groupId, t]);
 
   /** 只刷新单个账号的积分（issue #432）：账号多时不必把整池都打一遍上游 */
   const refreshOneCredits = useCallback(async (file: string) => {
@@ -457,7 +466,7 @@ function WorkbuddyAccountsPage() {
     } finally {
       setRefreshTokensBusy(false);
     }
-  }, [reloadAll, groupId]);
+  }, [reloadAll, groupId, t]);
 
   /** 批量签到：逐账号记录结果 */
   const checkinAll = useCallback(async () => {
@@ -503,7 +512,7 @@ function WorkbuddyAccountsPage() {
     } finally {
       setCheckinAllBusy(false);
     }
-  }, [reloadAll, groupId]);
+  }, [reloadAll, groupId, t]);
 
   /**
    * 将本地 auths 文件与上游账号池状态按 uid 合并。
