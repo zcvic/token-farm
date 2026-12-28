@@ -222,3 +222,12 @@
 #   · 不 vendor 任何插件源码 / 不引 magpie 运行时。
 #   · `/v2` 路径统一跟桌面端 / magpie 一致（曾用 `/v1`，现对
     deepseek-v4.1-flash 等模型回 81016；MaaS V1 已停止演进）。
+
+# 未同步评估（officeace/dsh-connect，2026-12-28，checked 823f8c6117）
+#   · `8887e7f1fe`（release 0.2.3 - support DSH 0.3.0-rc.5）：只放宽 package.json /
+#     package-lock.json 的 DSH peer 依赖范围（追加 `>=0.3.0-rc.1 <0.4.0-0`）、
+#     移除 DSH 0.3 已删除的 `dsh-client-ui-settings-plugins` 客户端注入声明、
+#     同步版本号；docs/protocol.md 仅把「参考」证据来源的本机路径措辞从
+#     `/d/software/...` 改为「本机同工作区」。没有协议事实变化，不取。
+#   · `823f8c6117`（release artifact，HEAD）：只新增 release/0.2.3 的 tgz 与
+#     sha256，无代码 / 协议改动；另有 1 条自动跳过。
