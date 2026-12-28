@@ -356,6 +356,10 @@ _QUWORK = _NATIVE_POOL
 # 选号实现。订阅面 STS 的续期在适配器内部按「剩余 ≤ 总有效期 50%」自动做，
 # 走 `credits_timeout`，不需要额外开关（续期只换 STS 三元组，不影响对话）。
 _OFFICEACE = _NATIVE_POOL
+# 蚂蚁数科 DTMaaS 是原生选号 / 在线目录 / Credits 余额查询，与 Loomy 同一组
+# 策略；没有签到，也没有「保底积分」选号实现。控制台 Cookie 只影响积分查询，
+# 失效不会冻结仍持有 API Key 的对话账号。
+_DTMAAS = _NATIVE_POOL
 # 组合是虚拟平台，没有自己的账号 / 目录，但**会话粘性**直接决定它会不会把
 # 同一段对话拆到多个成员平台（缓存作废，上下文被反复重读）。它与 Trae /
 # Loomy 用同一组开关，运维可以关掉或调整时长，而不必改代码 / 重启。
@@ -387,6 +391,7 @@ _BY_PLATFORM: dict[str, frozenset[str]] = {
     'lobsterai': _LOBSTERAI,
     'quwork': _QUWORK,
     'officeace': _OFFICEACE,
+    'dtmaas': _DTMAAS,
     'combo': _COMBO,
 }
 

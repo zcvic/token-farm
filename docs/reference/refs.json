@@ -591,6 +591,36 @@
         "server/tests/test_platform_officeace_adapter.py"
       ],
       "note": "AK/SK 形态（SDK-HMAC-SHA256）的交叉核对，用于确认 CLAW 域两个端点（权限校验 / 接入模型）的签名与请求头"
+    },
+    "dtmaas/magpie": {
+      "ref": "docs/reference/dtmaas-ref.txt",
+      "repo": "https://github.com/ikashana/magpie-dtmaas-auth",
+      "branch": "main",
+      "anchor": "58d190eb18d8ba4595b8360dcd8809ac699af729",
+      "checked": "58d190eb18d8ba4595b8360dcd8809ac699af729",
+      "adapter": "server/platforms/dtmaas",
+      "tests": [
+        "server/tests/test_platform_dtmaas_adapter.py"
+      ],
+      "watch": [
+        "index.mjs"
+      ],
+      "note": "主参考：API Key 对话、分页模型目录与公开目录富化（限时免费 / 读图 / 非对话过滤）、Ling SSE 缺 [DONE] 修复、控制台 Cookie 查 Credits。有意不跟：浏览器 CDP 自动登录、Set-Cookie 会话轮换写回、跨进程磁盘用量缓存。"
+    },
+    "dtmaas/credits": {
+      "ref": "docs/reference/dtmaas-ref.txt",
+      "repo": "https://github.com/LxxfyHcc/dsh-antdigital-credits",
+      "branch": "main",
+      "anchor": "9845c0ac578ac582730f29476f5c94dba8531c2d",
+      "checked": "9845c0ac578ac582730f29476f5c94dba8531c2d",
+      "adapter": "server/platforms/dtmaas",
+      "tests": [
+        "server/tests/test_platform_dtmaas_adapter.py"
+      ],
+      "watch": [
+        "index.js"
+      ],
+      "note": "控制台会话协议：Cookie 归一化（逐行非回溯）、userInfo 递归找 tenantId、credit/plan/overview 字段口径与缺失推导、会话失效判定（401/403/3xx/HTML/10002/Forbidden/verifyUserSession）、activePackages 与 nearestExpireDays 到期口径。"
     }
   }
 }

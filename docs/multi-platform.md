@@ -111,6 +111,13 @@ runable.com 的**网页会话 token**（手工粘贴，没有 refresh、没有�
   `refresh_token` 一次性轮换且与 DPoP 私钥绑定，必须**先落盘再使用**；签到
   幂等（2xx 且 `bonus_skus` 空 = 今天已领）；本机导入只取桌面端 `models.json`
   的模型网关凭据（能对话，不能签到）。
+- **蚂蚁数科 DTMaaS（Ant Digital MaaS）**（`dtmaas/` 前缀，§32）：单区域平台，
+  两组凭据用途分离：API Key（`sk-…`，Bearer）走 OpenAI 兼容网关对话与模型
+  目录；控制台会话 Cookie + `tenantId` 查 Credits 余额与套餐到期。只有 API Key
+  也能对话（读不到积分）；控制台 Cookie 失效不把 API Key 判成登录失效。模型
+  目录分页拉取并并行查公开目录，标「限时免费」、识别读图并过滤非对话模型；
+  Ling 流式干净结束但没有 `[DONE]` 时补终止帧。**没有签到、没有网页登录**，
+  支持粘贴整段 Cookie / API Key 导入。
 
 ---
 
@@ -1140,6 +1147,7 @@ data/platforms/trae/accounts/<uid>.json
 | LobsterAI | `platforms/lobsterai/` | `lb_` | `accessToken`（JWT）+ `refreshToken` |
 | QuWork | `platforms/quwork/` | `qw_` | `llmToken`（模型，`sk-…`）+ `token`（平台，积分 / 签到），可只给一种 |
 | 华为云果办 OfficeAce | `platforms/officeace/` | `oa_` | `modelAppKey` / `modelAppSecret`（模型网关 Basic，不过期）+ `access` / `secret` / `securityToken` / `projectId`（订阅面 STS）+ `refreshToken` + `dpopJwk`，模型凭据可单独给 |
+| 蚂蚁数科 DTMaaS | `platforms/dtmaas/` | `dt_` | `apiKey`（对话 / 模型目录，`sk-…`）+ `cookie` + `tenantId`（控制台 Credits），可只给 API Key 或只给控制台 Cookie |
 
 三个新平台（Discovery / Kilo / Cline）与豆包都**没有** `desktopPath`：它们不读也
 不回写本机客户端，`import_from_desktop` 不存在，管理端的「从本机导入」入口不会
@@ -4475,4 +4483,96 @@ DevEco Code **没有签到、没有积分 / 余额接口**：`checkin` 明确返
   影响额度 / 签到，不冻结对话。
 - 不进 `renew.py` 定时巡检（见 §6.2）：订阅凭据由适配器在查额度 / 签到时惰性
   续期，且**刻意不做定时巡检**——一次性 refresh token 被并发续两次就换废了。
+
+## 32. 蚂蚁数科 DTMaaS（Ant Digital MaaS）
+
+原生实现，包 `server/platforms/dtmaas/`（`constants.py` / `store.py` /
+`catalog.py` / `client.py` / `adapter.py`）。协议事实来自社区实现
+`ikashana/magpie-dtmaas-auth` 与 `LxxfyHcc/dsh-antdigital-credits`（另有
+`magpie-maas-antdigital` / `magpie-maas` / `opencode-antdigital-auth` /
+`opencode-antmaas-auth` 交叉核对），只取协议、原生重写，详见
+`docs/reference/dtmaas-ref.txt`。
+
+### 32.1 单区域与两组凭据
+
+- 单区域平台（`realm_aware=False`），模型名前缀 `dtmaas/`，账号 uid 前缀
+  `dt_`，配置组沿用 `_NATIVE_POOL`。
+- **两条链路、两组凭据用途分离**：
+  - 模型网关 `https://maas-api.antdigital.com/v1`：`apiKey`（`sk-…`，
+    `Authorization: Bearer`），走 `/chat/completions` 对话与 `/models` 目录；
+  - 控制台 `https://maas.antdigital.com`：会话 `cookie` + `tenantId`，走
+    `/onexapi/common/spi/userInfo` 解析租户、`/api/v1/tenants/{tenantId}/credit/plan/overview`
+    查 Credits 余额与套餐到期。
+- 导入字段 `('key', 'cookie', 'tenantId')`（`supports_key_import=True`、
+  `supports_cookie_import=True`）：别名接受 `apiKey` / `api_key` / `key` /
+  `token` / `secret`、`cookie` / `console_cookie` / `consoleCookie` /
+  `session`、`tenantId` / `tenant_id` / `tenant`；API Key 与 Cookie 至少给一个。
+  Cookie 归一化逐行、非回溯地识别 cURL `-H` / `-b`、JSON `"cookie"="…"`、
+  PowerShell `cookie = "…"`、`Cookie:` 行，最后才退回整段文本。
+- 只有控制台 Cookie 的账号允许保存（能查积分 / 解析 tenantId），但
+  `_credential()` 只看 API Key，因此不参与推理选号。同一把 API Key / 同一段
+  Cookie / 同一个 tenantId 重复导入命中同一 `uid`，补字段时保留旧值。
+- **没有签到**（`supports_checkin=False`，`checkin` 明确报
+  `checkin_unsupported`），**没有网页登录**（`supports_web_login=False`），
+  也没有本机桌面端导入。
+
+### 32.2 模型目录
+
+- 主目录 `GET /v1/models?limit=100&after_id=…` 按 `last_id` 翻页，
+  `has_more=false` 停；游标重复 / 空即停，最多 20 页。主目录 401 判
+  `login_expired`；非 401 失败退回 `GET /compatible-mode/v1/models`，两条都
+  失败时错误信息同时带两边原因。
+- 同时并行拉公开目录 `GET /api/v1/model-service/public/page-list`（最多 10 页，
+  失败静默忽略）：`free=true` 列表里的模型打 `free: true` / `tag: "限时免费"`；
+  完整目录补展示名、上下文 / 输出上限、`VISUAL_UNDERSTANDING` 读图能力，并用
+  `modelProtocolCompatibility` 判断是否 OpenAI 兼容对话模型。
+- 非对话模型过滤：名称按 `-/_` 边界命中 `asr` / `audio` / `tts` /
+  `embedding` / `rerank` / `image` / `video` / `decision` / `medguard` 的排除
+  （如 `happywan`、`qwen-audio-3.1-tts-next`、`lingdt-decision-fast-1.0`）；
+  目录声明只走其它协议（如 `System One`）的排除；目录全 false 时退回类型 /
+  系列规则（`ling` / `deepseek` / `glm` / `kimi` / `minimax` / `qwen` / `step`）。
+- 热门模型（`deepseek-v4.1-flash-1214`、`ling-3.2-air`、`ling-3.2-flash`、
+  `qwen3-coder-flash`、`glm-5.4`）排前，其余保持上游顺序。在线目录拉不到时
+  退回 43 条内置快照，默认 `deepseek-v4.1-flash-1214`。模型 ID 大小写敏感
+  （如 `MiniMax-M2.5`），公开目录索引用小写匹配但保留原始 ID。
+
+### 32.3 对话与 SSE 终止帧修复
+
+- 上游是原生 OpenAI Chat Completions，只剥 `dtmaas/` 前缀并透传，不做形状
+  翻译。
+- Ling 系列的流式响应常常干净结束但没有 `data: [DONE]`。`client.open_chat`
+  包一层透传响应：逐字节转发，同时按行检查 SSE——只有「已出现非 error 的
+  `finish_reason`、没有流内 error / 非法 JSON 帧、没有仍未结束的 choice、结尾
+  没有未换行残留」全部满足时才追加 `\ndata: [DONE]\n\n`，其它情况一字节不改。
+  多字节 UTF-8 被切在字符中间也安全（行检查按字节缓冲，只在换行处解码）。
+
+### 32.4 Credits 余额、刷新与降级
+
+| 用途 | 接口 | 口径 |
+| --- | --- | --- |
+| 租户解析 | `GET /onexapi/common/spi/userInfo` | 递归找 `tenantId`（大小写不敏感、深度 ≤ 8、防环），缺 `tenantId` 时自动回填 |
+| 余额 | `GET /api/v1/tenants/{tenantId}/credit/plan/overview` | 带 `Cookie`、`Accept: application/json`、`Referer: …/console/token-plan`，不跟随重定向 |
+| 探活 | 模型网关 `GET /v1/models` / 控制台 overview | 401 / 会话失效分别记录 |
+
+- 余额字段：`totalCredit` 总额、`totalRemainingCredit`（兼容
+  `totalRemainCredit`）剩余、`totalConsumedCredit` 已用（缺失按总额 - 剩余）、
+  `monthlyConsumedCredit` 本月消费；三者全缺报 502，不伪造 0。
+  `activePackages[]` 给出套餐名（`packageDisplayName` / `packageName` /
+  `packageCode`）、总额 / 剩余 / 已用与到期（`expireTime` 或 `expireDays`）。
+  最早到期只收 `remaining > 0` 且有到期时间的套餐；没有时退回
+  `nearestExpireDays`，按本地日终 23:59:59.999 归一。
+- **控制台会话失效判定**：HTTP 401 / 403、3xx、HTML / login 页面、200 信封
+  `success:false` 且 `errorCode == 10002` / `errorMsg` 为 `Forbidden` /
+  `errorDetail` 含 `verifyUserSession failed` → `login_expired`（401）。其它
+  `success:false` / 5xx 是 `upstream_error`（502），不误判成 Cookie 过期。
+- 积分查询 60 秒缓存（按 uid）；失败但有旧快照时回退旧数据并带 `stale: true`
+  与错误后缀「（显示的是上次数据）」。没有 Cookie 报 `no_cookie`，缺 tenantId
+  且 userInfo 也解析不出报 `no_tenant_id`（均 400）。
+- 刷新 / 探活矩阵：API Key 用 `/v1/models` 探活，401 标
+  `loginState=登录已失效` 并抛 401；控制台 Cookie 失效只记
+  `consoleState=expired` / `consoleError`，**不改变仍有 API Key 的
+  `loginState`**；只有 Cookie 且失效才抛 401。其它上游错误只记错误信息。
+- 只有 API Key 的账号能对话，`usage` 报 `quota_known=False` 并附脱敏 Key，
+  不伪造 0；`credits` 明确报 `no_cookie`。不进 `renew.py` 定时巡检：没有
+  refresh token，刷新只在用户手动刷新 / 探活时发生。
 

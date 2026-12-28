@@ -58,7 +58,7 @@ class CookieImportCapabilityTest(unittest.TestCase):
         # 面板要能把整段 Cookie 直接粘进来；魔搭的网页 Cookie 可自动换出 / 新建
         # `ms-` 访问令牌，也允许只贴 Cookie。
         for name in ('bailu', 'mobook', 'tabbit', 'astudio', 'meoo',
-                     'modelscope'):
+                     'modelscope', 'dtmaas'):
             with self.subTest(platform=name):
                 self.assertTrue(self.items[name].get('supports_cookie_import'),
                                 name)
@@ -70,6 +70,8 @@ class CookieImportCapabilityTest(unittest.TestCase):
             with self.subTest(platform=name):
                 self.assertEqual(self.items[name].get('import_fields'),
                                  ['key', 'cookie'], name)
+        self.assertEqual(self.items['dtmaas'].get('import_fields'),
+                         ['key', 'cookie', 'tenantId'])
         self.assertEqual(self.items['meoo'].get('import_fields'),
                          ['key', 'project_ak', 'cookie'])
         self.assertEqual(self.items['tabbit'].get('import_fields'), [])
@@ -100,6 +102,7 @@ class CookieImportCapabilityTest(unittest.TestCase):
             'astudio': ('https://agent.xfyun.cn/xingchen-studio/', ''),
             'meoo': ('https://meoo.com', ''),
             'modelscope': ('https://modelscope.cn', 'https://www.modelscope.ai'),
+            'dtmaas': ('https://maas.antdigital.com', ''),
         }
         for name, (home, home_intl) in expected.items():
             with self.subTest(platform=name):
@@ -113,7 +116,7 @@ class CookieImportCapabilityTest(unittest.TestCase):
         # 一段无关文本当成 token。
         self.assertIs(PlatformAdapter.supports_key_import, False)
         for name in ('bailu', 'mobook', 'tabbit', 'astudio', 'meoo', 'runable',
-                     'modelscope'):
+                     'modelscope', 'dtmaas'):
             with self.subTest(platform=name):
                 self.assertTrue(self.items[name].get('supports_key_import'),
                                 name)

@@ -183,6 +183,7 @@ const IMPORT_DESC_SUFFIX: Record<string, string> = {
   modelscope: 'Modelscope',
   quwork: 'Quwork',
   officeace: 'Officeace',
+  dtmaas: 'Dtmaas',
 };
 
 const IMPORT_PLACEHOLDER_SUFFIX = IMPORT_DESC_SUFFIX;
@@ -274,6 +275,20 @@ const IMPORT_FIELD_OVERRIDE: Record<
       placeholder: 'platforms.importFieldOfficeaceTokenPlaceholder',
     },
   },
+  dtmaas: {
+    key: {
+      label: 'platforms.importFieldDtmaasKey',
+      placeholder: 'platforms.importFieldDtmaasKeyPlaceholder',
+    },
+    cookie: {
+      label: 'platforms.importFieldDtmaasCookie',
+      placeholder: 'platforms.importFieldDtmaasCookiePlaceholder',
+    },
+    tenantId: {
+      label: 'platforms.importFieldDtmaasTenant',
+      placeholder: 'platforms.importFieldDtmaasTenantPlaceholder',
+    },
+  },
 };
 
 /**
@@ -302,6 +317,7 @@ const IMPORT_NEEDS_SUFFIX: Record<string, string> = {
   modelscope: 'Modelscope',
   quwork: 'Quwork',
   officeace: 'Officeace',
+  dtmaas: 'Dtmaas',
 };
 
 /** 空账号态说明的平台 → i18n 键后缀（`platforms.noAccountsDesc<suffix>`）。 */
@@ -324,6 +340,7 @@ const NO_ACCOUNTS_SUFFIX: Record<string, string> = {
   modelscope: 'Modelscope',
   quwork: 'Quwork',
   officeace: 'Officeace',
+  dtmaas: 'Dtmaas',
 };
 
 /** 积分来源说明的平台 → i18n 键后缀（`platforms.creditsHint<suffix>`）。 */
@@ -344,6 +361,7 @@ const CREDITS_HINT_SUFFIX: Record<string, string> = {
   modelscope: 'Modelscope',
   quwork: 'Quwork',
   officeace: 'Officeace',
+  dtmaas: 'Dtmaas',
 };
 
 /**
