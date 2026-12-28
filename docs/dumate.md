@@ -86,7 +86,15 @@ Cookie 导入时如果账号文件里没有它，适配器会在探活（`refres
   重载后仍可见；`month_points` / `total_times` / `sign_in_days` 原样透传给面板。
   签到接口同时校验 `X-Dumate-Client-Type` 与 `dumate-version`：必须按桌面端发
   `desktop` + 当前版本，只发 `web` 会被业务码 `410105` 拒掉
-  （「您当前版本无法参加此活动，请更新成最新版本」）。
+  （「您当前版本无法参加此活动，请更新成最新版本」）。1.0.105 起 `loginBonus`
+  的 POST body 带 `riskContext`（见 `docs/reference/dumate-ref.txt`）。
+- **一次性积分福利（1.0.105）**：`POST /points/activity/status`（body
+  `{activityIds:["old_n4k7p2","new_r8m3x9"], activity_version:2}`）查新人 /
+  老客 5000 积分活动，`activityList` 里有 `available` 且未 `granted` 时再
+  `POST /points/activity/grant`（body `{activityId}`）。签到流程会在每日奖励
+  之后顺带领取一次并把这些积分并入 `earned_credit`（结果里另带
+  `bonus_credit` / `activity_grant`，账号 `checkin.activity_grant` 持久化）；
+  活动是一次性的，已领取后重复签到不会再记收入。领取失败不影响每日签到。
 - **对话消耗**：`GET /points/records/usage?startAt=&endAt=&page=&limit=`
   （必须带 `startAt` / `endAt`，否则报「参数错误:StartAt」）。`consumedPoints`
   是窗口内总扣费，`list[]` 是逐条扣费（`createdAt` 秒、`pointsChange` 带负号
@@ -120,10 +128,13 @@ DuMate 账号页的「任务」分段（`supports_tasks=true`）包含成长任�
 
 ### 4.1 成长任务
 
-任务列表 `POST /activity/growth-plan/tasks`，body 带 `device: pc` 与
-`version`（安装版 1.0.104 桌面端口径）；`device=pc` 才会返回 PC 侧任务
+任务列表 `POST /activity/growth-plan/tasks`，body 带 `device: pc`、`version` 与
+`riskContext`（安装版 1.0.105 桌面端口径）；`device=pc` 才会返回 PC 侧任务
 （`PC_PUSH` / `DUAL_LOGIN`），字段见 `docs/reference/dumate-ref.txt`。完成
-判据与客户端一致：`completed_count >= repeat_count`。
+判据与客户端一致：`completed_count >= repeat_count`。1.0.105 新增的
+`CREATE_SCHEDULED_TASK` / `FIRST_CREATE_SCHEDULED_TASK` /
+`MEDIA_SUITE_CREATION` / `SUITE` / `COFFEE_TEAM` / `CODE_MODE` 等类型归为
+`manual_reason=client`，不冒充可自动完成。
 
 可自动完成的类型：
 
@@ -156,8 +167,9 @@ DuMate 账号页的「任务」分段（`supports_tasks=true`）包含成长任�
 
 `GET /activity/growth-plan/draw/status?source=pc` 返回剩余次数、奖品池、
 我的奖品与中奖记录；`POST /activity/growth-plan/draw` 的幂等键在 body
-（`x-bce-request-id`，请求头带同值 `X-Bce-Request-Id`）。
-**每次必须新 UUID**，复用会被上游当成重复请求。
+（`x-bce-request-id`，请求头带同值 `X-Bce-Request-Id`），body 同时带
+`source: pc` 与 `riskContext`（`completeTask` 同样带 `riskContext` 与
+`source: pc`）。**每次必须新 UUID**，复用会被上游当成重复请求。
 
 带 `bce-user-info` 的登录态会优先走官方桌面端同款 `console.bce.baidu.com`
 并把 Cookie 里的 `bce-user-info` 作为 `csrftoken` 请求头，同时带账号的
@@ -220,7 +232,8 @@ token 锁，同一把锁不可重入会死锁。所有写接口由路由记审�
 - 对外模型 id 统一加 `dumate/` 前缀（如 `dumate/model-text`）。
 - 模型清单优先读本机客户端 `qianfan_desk_xdg/<account>/config/opencode/opencode.json`
   ，其次读缓存，最后回落到包内 `catalog.json` 快照。
-- 内置快照按 2026-12-25 客户端目录（1.0.104.678）刷新（`asOf=2026-12-25`）：
+- 内置快照按 2026-12-28 客户端目录（1.0.105.704）刷新（`asOf=2026-12-28`，
+  与 1.0.104 同一份 43 条 / 18 个对话模型；仅版本与核对日期更新）：
   客户端启动时同步的 43 条模型里过滤出 18 个对话模型；`glm-5` 是 `model-text`
   的别名不进目录，内部 `model-*`（`model-text` 除外）、OCR / 向量 / 重排 / 生图
   条目也被过滤；已下线的 `BG-*` / `minimax-m4` / `glm-53` / `glm-54` /
@@ -233,7 +246,7 @@ token 锁，同一把锁不可重入会死锁。所有写接口由路由记审�
   完整 42 条模型的实测结果见
   [`dumate-model-benchmark-2026-12-21.md`](dumate-model-benchmark-2026-12-21.md)。
 - `reasoning` 标记取客户端 `thinking.mode`（`switchable` / `always` 算会思考，
-  `never` 不算）：1.0.104 目录里是 `dm-auto-model/text.L1` /
+  `never` 不算）：1.0.105 目录里是 `dm-auto-model/text.L1` /
   `dm-auto-model/text.L2` / `ernie-v55-flash-preview` / `kimi-k31` /
   `qwen38-flash` / `qwen4-max` 六个。它只影响模型列表的
   「支持推理」标记与筛选；真正的档位下发仍只走 `reasoning.py` 的白名单。
@@ -246,11 +259,11 @@ token 锁，同一把锁不可重入会死锁。所有写接口由路由记审�
   占位）。2026-12-10 实测 BG-* 缺设备号或来源头会回 400
   `required headers invalid: bad request`；旧模型带上无副作用。
 - **按官方出网日志逐项对齐**（`Gateway.log` 的 `To remote-llm` 行；字段集合取自
-  2026-12-10 的 1.0.101.613 样本，版本段已跟到安装版 1.0.104.678）：
+  2026-12-10 的 1.0.101.613 样本，版本段已跟到安装版 1.0.105.704）：
 
   | 出网字段 | token-farm 取值 |
   | --- | --- |
-  | `User-Agent` | `<ai-sdk 前缀> DumateApp/1.0.104.678`，见 `constants.CHAT_UA` |
+  | `User-Agent` | `<ai-sdk 前缀> DumateApp/1.0.105.704`，见 `constants.CHAT_UA` |
   | `Baggage` | `dumate.uid` / `dumate.request_id` / `dumate.session_id` / `user.id` / `dumate.device_id` |
   | `X-Dumate-Session-Title` | 首条用户消息的纯文本（≤60 字），见 `_session_title` |
   | `X-Dumate-Request-Id` | 每次新 UUID（`X-Bce-Request-Id` 同值） |
@@ -264,7 +277,7 @@ token 锁，同一把锁不可重入会死锁。所有写接口由路由记审�
   键。两者都**只补缺不覆盖**：调用方自己带的键原样保留。
 
   2026-12-14 用安装版 `dumate-main-server.exe`（1.0.102.652）反汇编复核；
-  2026-12-25 复核 1.0.104.678 仍保留同一组常量与头注入：
+  2026-12-28 复核 1.0.105.704 仍保留同一组常量与头注入：
   `handler.extractAndOverrideLLMRequest` 注入的 `request_source` 固定为
   `qianfan-desk`，`user_domain_id` 取后端 `DUMATE_ACCOUNT_ID`（即登录态里的
   `bceAccountId`）；`helpers.AddDumateHeaders` 从登录态设置
@@ -343,7 +356,9 @@ UUID、空池）、邀请码（拒绝自己的码 / 大小写只 strip）、任�
 本机客户端导入（AES-256-GCM 解密 / 多账号 / 设备号）、网关指纹（UA /
 `Baggage` / 会话标题 / `extra_parameters` 补缺不覆盖 / `stream_options`）、
 身份补齐（缺 `bceAccountId` 时从 `/user/info` 落盘真实 id）、对话请求间隔
-（默认 500ms、0 = 关掉），以及百度扫码登录的事件 / 兑换解析与会话状态机。
+（默认 500ms、0 = 关掉）、`riskContext`（网页写接口 / 签到 / 任务 / 抽奖 /
+邀请码）、一次性积分福利的状态 / 领取 / 签到只记一次，以及百度扫码登录的
+事件 / 兑换解析与会话状态机。
 
 `server/tests/test_platform_auto_draw.py` 覆盖每日自动抽奖的调度口径：
 到点、开关、同一小时只跑一次、失败不阻塞其它平台；抽奖循环本身（无次数不

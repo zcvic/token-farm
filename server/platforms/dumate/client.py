@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
+import urllib.parse
 import uuid
 from typing import Any
 
@@ -33,6 +35,7 @@ __all__ = [
     'quota_overview', 'usage_records', 'tasks', 'complete_task',
     'draw_status', 'draw', 'claim_prize', 'invitation_code', 'invited_count',
     'redeem_invitation_code', 'activity_status', 'activity_modules',
+    'points_activity_status', 'points_activity_grant',
     'activity_page_status', 'rate_limit_check', 'chat', 'open_chat',
 ]
 
@@ -201,6 +204,46 @@ def _device_kwarg(device_id: str = '') -> dict[str, str]:
     """只在有设备号时才把 `device_id` 传进 `_web_json`（兼容旧单测的假实现）。"""
     value = str(device_id or '').strip()
     return {'device_id': value} if value else {}
+
+
+def _risk_context(cookie: str = '', device_id: str = '') -> dict:
+    """复刻桌面端渲染器 1.0.105 的 `riskContext`（网页写接口的客户端环境块）。
+
+    官方 `riskContext` 构造器在桌面端返回：
+    `{app:"universe", js_env:"h5", jt, z, oz, ver:<app 版本>,
+    ua:<Electron UA>, c:<设备号里的 64 位 hex>, baiduid:<Cookie BAIDUID>}`。
+    其中 `jt` / `z` / `oz` 来自百度 Banti 风控脚本，纯 HTTP 环境拿不到，按官方
+    构造器失败时的兜底发空串；其余字段都可从账号 / 客户端常量稳定拼出。
+    `c` 只在设备号形如 `<数字>|<darwin|windows|linux>.<64hex>` 时附带（官方正则
+    同口径），`baiduid` 只在 Cookie 里存在且不超过 256 字符时附带。
+    """
+    context: dict[str, Any] = {
+        'app': C.RISK_APP,
+        'js_env': C.RISK_JS_ENV,
+        'jt': '',
+        'z': '',
+        'oz': '',
+        'ver': C.APP_VERSION,
+        'ua': C.UA,
+    }
+    device = str(device_id or '').strip()
+    match = re.match(
+        r'^\d+\|(?:darwin|windows|linux)\.([a-f0-9]{64})$', device, re.I)
+    if match:
+        context['c'] = match.group(1)
+    try:
+        jar = store.parse_cookie(cookie)
+    except Exception:  # noqa: BLE001 —— Cookie 畸形时省略 baiduid
+        jar = {}
+    baiduid = str(jar.get('BAIDUID') or '').strip()
+    if baiduid:
+        try:
+            baiduid = urllib.parse.unquote(baiduid)
+        except Exception:  # noqa: BLE001
+            pass
+        if len(baiduid) <= 256:
+            context['baiduid'] = baiduid
+    return context
 
 
 def _traceparent() -> str:
@@ -626,10 +669,140 @@ async def login_bonus_info(cookie: str, *, proxy: str | None = None,
 async def claim_login_bonus(cookie: str, *, proxy: str | None = None,
                             timeout: float = C.API_TIMEOUT,
                             device_id: str = '') -> dict:
+    # 1.0.105 起登录奖励写接口带 `riskContext`（官方 `claimLoginBonus` 同口径）。
+    body = {'riskContext': _risk_context(cookie, device_id)}
     payload = await _web_json('POST', C.LOGIN_BONUS_PATH, cookie,
-                              proxy=proxy, timeout=timeout,
+                              proxy=proxy, timeout=timeout, body=body,
                               **_device_kwarg(device_id))
     return {'result': pick_result(payload), 'raw': payload}
+
+
+def _activity_list(data: object) -> list[dict]:
+    """归一 `points/activity/status` 的 `activityList[]`。"""
+    if not isinstance(data, dict):
+        return []
+    raw = data.get('activityList')
+    if not isinstance(raw, list):
+        raw = data.get('activity_list')
+    out: list[dict] = []
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict):
+            continue
+        activity_id = str(item.get('activityId')
+                          or item.get('activity_id') or '').strip()
+        if not activity_id:
+            continue
+        out.append({
+            'activity_id': activity_id,
+            'activity_status': str(item.get('activityStatus')
+                                   or item.get('activity_status') or ''),
+            'granted': item.get('granted') is True,
+            'version': item.get('version'),
+            'raw': item,
+        })
+    return out
+
+
+def _activity_variant(activities: list[dict]) -> tuple[str, dict]:
+    """按 1.0.105 前端 `resolveVariant` 口径判旧 / 新 / 已领 / 无资格。
+
+    取第一条 `activityStatus == 'available'` 的活动；`granted` 为真时归为
+    `granted`，否则按 activityId 认 `old` / `new`。其余 activityId 不算资格。
+    """
+    for item in activities:
+        if item.get('activity_status') != 'available':
+            continue
+        if item.get('granted'):
+            return 'granted', item
+        aid = item.get('activity_id')
+        if aid == C.POINTS_ACTIVITY_OLD_ID:
+            return 'old', item
+        if aid == C.POINTS_ACTIVITY_NEW_ID:
+            return 'new', item
+        return 'ineligible', item
+    return 'ineligible', {}
+
+
+async def points_activity_status(cookie: str, *, proxy: str | None = None,
+                                 timeout: float = C.API_TIMEOUT,
+                                 device_id: str = '') -> dict:
+    """一次性积分福利活动状态：`POST /api/dumate/points/activity/status`。
+
+    body 固定 `{activityIds:[old_n4k7p2, new_r8m3x9], activity_version:2}`。
+    返回 `variant`: `old` / `new`（可领取）/ `granted`（已领）/ `ineligible`。
+    """
+    payload = await _web_json(
+        'POST', C.POINTS_ACTIVITY_STATUS_PATH, cookie, proxy=proxy,
+        timeout=timeout,
+        body={'activityIds': list(C.POINTS_ACTIVITY_IDS),
+              'activity_version': C.POINTS_ACTIVITY_VERSION},
+        **_device_kwarg(device_id))
+    data = unwrap_result(payload)
+    activities = _activity_list(data)
+    variant, chosen = _activity_variant(activities)
+    return {
+        'variant': variant,
+        'available': variant in ('old', 'new'),
+        'activity_id': str(chosen.get('activity_id') or ''),
+        'version': chosen.get('version'),
+        'activities': activities,
+        'raw': data,
+    }
+
+
+async def points_activity_grant(cookie: str, activity_id: str = '', *,
+                                proxy: str | None = None,
+                                timeout: float = C.API_TIMEOUT,
+                                device_id: str = '') -> dict:
+    """领取一次性积分福利：`POST /api/dumate/points/activity/grant`。
+
+    body `{activityId}`；响应 result 是 `{success, message}`（成功时 `success`
+    为真）。`activity_id` 不传时先查一次状态，取可领取的 old / new 活动。
+    """
+    chosen = str(activity_id or '').strip()
+    variant = ''
+    if not chosen:
+        status = await points_activity_status(
+            cookie, proxy=proxy, timeout=timeout, device_id=device_id)
+        variant = str(status.get('variant') or '')
+        chosen = str(status.get('activity_id') or '') \
+            if variant in ('old', 'new') else ''
+    if not chosen:
+        return {'ok': False, 'success': False, 'skipped': True,
+                'variant': variant, 'activity_id': '',
+                'message': '暂无可领取的积分活动', 'raw': {}}
+    payload = await _web_json(
+        'POST', C.POINTS_ACTIVITY_GRANT_PATH, cookie, proxy=proxy,
+        timeout=timeout, body={'activityId': chosen},
+        **_device_kwarg(device_id))
+    data = unwrap_result(payload)
+    result = pick_result(payload)
+    if isinstance(result, bool):
+        success = result
+        message = ''
+    elif isinstance(data, dict):
+        success = data.get('success') is True
+        message = str(data.get('message') or data.get('msg') or '')
+    else:
+        success = False
+        message = ''
+    if not message and isinstance(payload, dict):
+        message = str(payload.get('message') or payload.get('msg') or '')
+    if not variant:
+        if chosen == C.POINTS_ACTIVITY_OLD_ID:
+            variant = 'old'
+        elif chosen == C.POINTS_ACTIVITY_NEW_ID:
+            variant = 'new'
+    return {
+        'ok': success,
+        'success': success,
+        'skipped': False,
+        'variant': variant,
+        'activity_id': chosen,
+        'points': C.POINTS_ACTIVITY_BONUS_POINTS if success else 0,
+        'message': message,
+        'raw': data,
+    }
 
 
 async def quota_overview(cookie: str, *, proxy: str | None = None,
@@ -823,6 +996,12 @@ _TASK_MANUAL_REASONS = {
     'DOWNLOAD_PC_CHAT': 'client',
     'DUAL_LOGIN': 'client',
     'COFFEE2026': 'client',
+    'COFFEE_TEAM': 'client',
+    'CREATE_SCHEDULED_TASK': 'client',
+    'FIRST_CREATE_SCHEDULED_TASK': 'client',
+    'MEDIA_SUITE_CREATION': 'client',
+    'SUITE': 'client',
+    'CODE_MODE': 'client',
 }
 
 
@@ -863,12 +1042,16 @@ async def tasks(cookie: str, *, proxy: str | None = None,
                 device_id: str = '') -> dict:
     """成长计划任务列表：`POST /activity/growth-plan/tasks`。
 
-    安装版桌面端（1.0.104）已把任务列表改成 POST，body 带 `device: pc` 与
-    `version`；`device=pc` 才会带 PC 侧任务（PC_PUSH / DUAL_LOGIN）。
+    安装版桌面端（1.0.105）已把任务列表改成 POST，body 带 `device: pc`、
+    `version` 与 `riskContext`；`device=pc` 才会带 PC 侧任务（PC_PUSH /
+    DUAL_LOGIN）。1.0.105 新增的 CREATE_SCHEDULED_TASK /
+    MEDIA_SUITE_CREATION / SUITE / COFFEE_TEAM 等仍需在客户端完成，
+    `_TASK_MANUAL_REASONS` 统一归为 `client`。
     """
     payload = await _web_json(
         'POST', C.TASKS_PATH, cookie, proxy=proxy, timeout=timeout,
-        body={'device': C.TASKS_DEVICE, 'version': C.APP_VERSION},
+        body={'device': C.TASKS_DEVICE, 'version': C.APP_VERSION,
+              'riskContext': _risk_context(cookie, device_id)},
         **_device_kwarg(device_id))
     data = unwrap_result(payload)
     groups: list[dict] = []
@@ -909,6 +1092,7 @@ async def complete_task(cookie: str, task_id: str, *, proxy: str | None = None,
     payload = await _web_json(
         'POST', C.TASK_COMPLETE_PATH, cookie, proxy=proxy, timeout=timeout,
         body={'task_id': _id_payload(task_id),
+              'riskContext': _risk_context(cookie, device_id),
               'source': C.ACTIVITY_SOURCE_PC},
         **_device_kwarg(device_id))
     return {'result': unwrap_result(payload), 'raw': payload}
@@ -951,6 +1135,7 @@ async def draw(cookie: str, request_id: str, *, proxy: str | None = None,
     payload = await _web_json(
         'POST', C.DRAW_PATH, cookie, proxy=proxy, timeout=timeout,
         body={'x-bce-request-id': key, 'request_id': key,
+              'riskContext': _risk_context(cookie, device_id),
               'source': C.ACTIVITY_SOURCE_PC},
         headers={'X-Bce-Request-Id': key},
         **_device_kwarg(device_id))
@@ -1068,6 +1253,7 @@ async def redeem_invitation_code(cookie: str, code: str, *,
         'timezone': C.INVITATION_TIMEZONE,
         'source': C.ACTIVITY_SOURCE_PC,
         'redeemActivity': C.INVITE_REDEEM_ACTIVITY,
+        'riskContext': _risk_context(cookie, device_id),
     }
     if activity_id:
         body['activityId'] = activity_id

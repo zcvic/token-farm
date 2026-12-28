@@ -639,6 +639,63 @@ class DumateAdapter(PlatformAdapter):
         return loginmod.cancel(login_id)
 
     # ── 任务 ──────────────────────────────────────────────
+    async def _claim_points_activity(self, cookie: str, *, proxy: str | None,
+                                     timeout: float,
+                                     device_id: str) -> dict:
+        """领取 1.0.105 的一次性积分福利（新人 / 老客 5000 分）。
+
+        活动是**一次性**的：状态接口按 `activityList` 认 old / new / granted；
+        只有可领取时才发 grant，失败只记在返回里，不拖垮每日签到。
+        """
+        try:
+            status = await client.points_activity_status(
+                cookie, proxy=proxy, timeout=timeout, device_id=device_id)
+        except PlatformError as exc:
+            return {'ok': False, 'claimed': False, 'variant': '',
+                    'activity_id': '', 'points': 0,
+                    'error': exc.message, 'code': exc.code}
+        except Exception as exc:  # noqa: BLE001 —— 福利领取是尽力而为
+            return {'ok': False, 'claimed': False, 'variant': '',
+                    'activity_id': '', 'points': 0,
+                    'error': str(exc) or 'activity_status_failed'}
+        variant = str(status.get('variant') or '')
+        activity_id = str(status.get('activity_id') or '')
+        if variant not in ('old', 'new'):
+            return {'ok': True, 'claimed': False, 'variant': variant,
+                    'activity_id': activity_id, 'points': 0, 'message': ''}
+        if not activity_id:
+            activity_id = (C.POINTS_ACTIVITY_OLD_ID
+                           if variant == 'old' else C.POINTS_ACTIVITY_NEW_ID)
+        try:
+            grant = await client.points_activity_grant(
+                cookie, activity_id, proxy=proxy, timeout=timeout,
+                device_id=device_id)
+        except PlatformError as exc:
+            return {'ok': False, 'claimed': False, 'variant': variant,
+                    'activity_id': activity_id, 'points': 0,
+                    'error': exc.message, 'code': exc.code}
+        except Exception as exc:  # noqa: BLE001
+            return {'ok': False, 'claimed': False, 'variant': variant,
+                    'activity_id': activity_id, 'points': 0,
+                    'error': str(exc) or 'activity_grant_failed'}
+        message = str(grant.get('message') or '').strip()
+        if grant.get('ok'):
+            points = int(grant.get('points')
+                         or C.POINTS_ACTIVITY_BONUS_POINTS)
+            label = '新人' if variant == 'new' else '老客'
+            return {
+                'ok': True, 'claimed': True, 'variant': variant,
+                'activity_id': activity_id, 'points': points,
+                'message': f'{label}积分福利 {points} 已到账',
+            }
+        already = any(token in message for token in ('已领取', '已领', '重复'))
+        return {
+            'ok': True, 'claimed': False,
+            'variant': 'granted' if already else variant,
+            'activity_id': activity_id, 'points': 0,
+            'message': message,
+        }
+
     async def checkin(self, account_id: str) -> dict:
         """每日签到：先查是否已签，未签再领（重复调用幂等）。"""
         account = self._require(account_id)
@@ -689,6 +746,14 @@ class DumateAdapter(PlatformAdapter):
             after_snapshot = {}
             after = None
 
+        # 1.0.105 的一次性积分福利（新人 / 老客 5000 分）：放在每日签到之后、
+        # 余额快照之后领取，这样 `earned` 里每日奖励与福利分开算、余额再加回
+        # 福利金额，不会把已经算进前后差额的每日奖励重复加一遍。
+        activity = await self._claim_points_activity(
+            cookie, proxy=proxy, timeout=timeout, device_id=device_id)
+        bonus = int(activity.get('points') or 0) \
+            if activity.get('claimed') else 0
+
         # 登录奖励在服务端**当天 00:00 已自动发放**，手动签到通常只会看到
         # `has_issued=true`；余额早已含这笔，前后差值恒为 0。这里也从额度包里
         # 认出今天那笔 `source=login_bonus` 的发放额，并用 `auto_grant_at`
@@ -717,12 +782,42 @@ class DumateAdapter(PlatformAdapter):
             # 已签到：这次点击没有触发发放，但今天的自动奖励确实到账了。
             earned = int(round(_num(grant.get('total')) or 0))
 
+        if bonus > 0:
+            earned += bonus
+            if after is not None:
+                after += bonus
+            elif before is not None:
+                after = before + bonus
+            if activity.get('message'):
+                message = (f'{message}，{activity["message"]}'
+                           if message else str(activity['message']))
+
         now = int(time.time())
         prev_earned = _int_or_zero(prev_checkin.get('earned_credit'))
         prev_earned_at = _int_or_zero(prev_checkin.get('earned_at'))
         if earned > 0:
             prev_earned = earned
             prev_earned_at = now
+        prev_activity = (prev_checkin.get('activity_grant')
+                         if isinstance(prev_checkin.get('activity_grant'), dict)
+                         else {})
+        activity_state = dict(prev_activity)
+        if activity.get('variant'):
+            activity_state['variant'] = activity.get('variant')
+        if activity.get('activity_id'):
+            activity_state['activity_id'] = activity.get('activity_id')
+        if bonus > 0:
+            activity_state.update({
+                'points': bonus, 'claimed': True, 'at': now,
+                'message': str(activity.get('message') or ''),
+            })
+        else:
+            activity_state.setdefault('points', 0)
+            activity_state.setdefault('claimed', False)
+        if activity.get('ok') is False:
+            activity_state['error'] = str(activity.get('error') or '')
+        else:
+            activity_state.pop('error', None)
         self._credits.pop(uid, None)
         checkin = {
             'last_at': now,
@@ -737,6 +832,7 @@ class DumateAdapter(PlatformAdapter):
             'earned_credit': prev_earned,
             'earned_at': prev_earned_at or None,
             'auto_grant_at': grant_at or auto_grant_at or None,
+            'activity_grant': activity_state,
         }
         patch: dict[str, Any] = {'checkin': checkin}
         if after is not None:
@@ -757,6 +853,9 @@ class DumateAdapter(PlatformAdapter):
             # 上次真正到账额（界面展示用；repeat 点击不清零）。
             'last_earned': prev_earned,
             'earned_at': prev_earned_at or None,
+            # 本次签到顺带领取的一次性积分福利（新人 / 老客 5000 分）。
+            'bonus_credit': bonus,
+            'activity_grant': activity_state,
             'message': message,
             'uid': uid,
             'realm': 'cn',
