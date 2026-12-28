@@ -139,6 +139,14 @@
     判成登录失效。模型目录分页拉取并并行查公开目录，标记「限时免费」、识别
     读图能力并过滤非对话模型；流式透传在 Ling 缺 `[DONE]` 且干净结束时补
     终止帧。**没有签到、没有网页登录**，支持粘贴整段 Cookie / API Key 导入。
+  · CCode（ccode.si）—— 原生实现，单区域平台，模型名以 `ccode/` 为前缀。
+    只有 API key（在 `app.ccode.si/keys` 创建）一种凭据，走
+    `https://api.ccode.si/v1` 的 OpenAI 兼容对话与 `/models` / `/limits` /
+    `/key` / `/usage` 只读端点；没有签到、网页登录或 Cookie 流程。官方 CLI
+    1.12.9 起 chat 带三道门槛（`User-Agent: Bun/1.4.2`、
+    `x-ccode-client: ccode/1.12.9`、`messages[0]` system 开头句），由客户端
+    自动补齐；403 `plan_required` 改写成双语升级提示，其余 403 / 401 原样
+    透传。额度按美元计（5 小时 / 周 / 月三池 + 付费余额）。
   · 组合（combo）—— **虚拟平台**：没有账号，只把 `combo/<name>` 按权重
     分发给上面这些真实平台。因此不在界面里露出（`ui_visible=False`）。
 """
@@ -177,6 +185,7 @@ from .lobsterai import adapter as lobsterai_adapter
 from .quwork import adapter as quwork_adapter
 from .officeace import adapter as officeace_adapter
 from .dtmaas import adapter as dtmaas_adapter
+from .ccode import adapter as ccode_adapter
 from .combo import adapter as combo_adapter
 
 # 注册内置平台。放在 import 之后而不是模块顶层逐个 register，是为了让
@@ -209,6 +218,7 @@ register(lobsterai_adapter)
 register(quwork_adapter)
 register(officeace_adapter)
 register(dtmaas_adapter)
+register(ccode_adapter)
 register(combo_adapter)
 
 __all__ = [

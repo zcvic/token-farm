@@ -37,6 +37,7 @@
 | `lobsterai-ref.txt` | `server/platforms/lobsterai/` | LobsterAI（网易有道龙虾） |
 | `quwork-ref.txt` | `server/platforms/quwork/` | QuWork（qurvis）：`magpie-quwork` / `dsh-connect-quwork` |
 | `officeace-ref.txt` | `server/platforms/officeace/` | 华为云果办 OfficeAce：`magpie-officeace` / `dsh-connect-officeAce` / `OfficeAce-Daily` / `magpie-officeace-plugin` / `magpie-officeace-aksk` |
+| `ccode-ref.txt` | `server/platforms/ccode/` | CCode（ccode.si）：`aqiu817/magpie-ccode` / `top728272-oss/magpie-ccode` |
 | `dtmaas-ref.txt` | `server/platforms/dtmaas/` | 蚂蚁数科 DTMaaS：`magpie-dtmaas-auth` / `dsh-antdigital-credits` / `magpie-maas-antdigital` |
 | `workbuddy-panel-ref.txt` | 面板上游 `workbuddy-manager` | 协议事实与有意偏离 |
 

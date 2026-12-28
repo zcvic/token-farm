@@ -184,6 +184,7 @@ const IMPORT_DESC_SUFFIX: Record<string, string> = {
   quwork: 'Quwork',
   officeace: 'Officeace',
   dtmaas: 'Dtmaas',
+  ccode: 'Ccode',
 };
 
 const IMPORT_PLACEHOLDER_SUFFIX = IMPORT_DESC_SUFFIX;
@@ -289,6 +290,12 @@ const IMPORT_FIELD_OVERRIDE: Record<
       placeholder: 'platforms.importFieldDtmaasTenantPlaceholder',
     },
   },
+  ccode: {
+    key: {
+      label: 'platforms.importFieldCcodeKey',
+      placeholder: 'platforms.importFieldCcodeKeyPlaceholder',
+    },
+  },
 };
 
 /**
@@ -318,6 +325,7 @@ const IMPORT_NEEDS_SUFFIX: Record<string, string> = {
   quwork: 'Quwork',
   officeace: 'Officeace',
   dtmaas: 'Dtmaas',
+  ccode: 'Ccode',
 };
 
 /** 空账号态说明的平台 → i18n 键后缀（`platforms.noAccountsDesc<suffix>`）。 */
@@ -341,6 +349,7 @@ const NO_ACCOUNTS_SUFFIX: Record<string, string> = {
   quwork: 'Quwork',
   officeace: 'Officeace',
   dtmaas: 'Dtmaas',
+  ccode: 'Ccode',
 };
 
 /** 积分来源说明的平台 → i18n 键后缀（`platforms.creditsHint<suffix>`）。 */
@@ -362,6 +371,7 @@ const CREDITS_HINT_SUFFIX: Record<string, string> = {
   quwork: 'Quwork',
   officeace: 'Officeace',
   dtmaas: 'Dtmaas',
+  ccode: 'Ccode',
 };
 
 /**
@@ -1290,7 +1300,8 @@ export function PlatformAccountsPanel({
    * 数据到了再定。
    */
   const creditUnitOf = scopedAccounts.some((a) => credits[a.uid]?.unit === 'usd')
-      || (Object.keys(credits).length === 0 && platform === 'kilo')
+      || (Object.keys(credits).length === 0
+        && (platform === 'kilo' || platform === 'ccode'))
     ? 'usd' as const
     : 'credits' as const;
   const creditColumnLabel = creditUnitOf === 'usd'

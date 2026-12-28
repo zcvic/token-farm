@@ -118,6 +118,12 @@ runable.com 的**网页会话 token**（手工粘贴，没有 refresh、没有�
   目录分页拉取并并行查公开目录，标「限时免费」、识别读图并过滤非对话模型；
   Ling 流式干净结束但没有 `[DONE]` 时补终止帧。**没有签到、没有网页登录**，
   支持粘贴整段 Cookie / API Key 导入。
+- **CCode（ccode.si）**（`ccode/` 前缀，§33）：单区域平台，只有 API Key
+  （`Authorization: Bearer`）一种凭据，在 `app.ccode.si/keys` 创建；对话走
+  `api.ccode.si/v1` 的 OpenAI 兼容接口（需官方 CLI 的 `Bun/1.4.2` UA、
+  `x-ccode-client` 请求头与 `messages[0]` 的 CCode 系统开头句），额度按美元
+  分 5 小时 / 周 / 月三池并合并付费 Key 余额；**没有签到、网页登录或
+  Cookie 流程**，免费档目录为空时退回内置 14 条快照（含 `-free` 孪生）。
 
 ---
 
@@ -1148,6 +1154,7 @@ data/platforms/trae/accounts/<uid>.json
 | QuWork | `platforms/quwork/` | `qw_` | `llmToken`（模型，`sk-…`）+ `token`（平台，积分 / 签到），可只给一种 |
 | 华为云果办 OfficeAce | `platforms/officeace/` | `oa_` | `modelAppKey` / `modelAppSecret`（模型网关 Basic，不过期）+ `access` / `secret` / `securityToken` / `projectId`（订阅面 STS）+ `refreshToken` + `dpopJwk`，模型凭据可单独给 |
 | 蚂蚁数科 DTMaaS | `platforms/dtmaas/` | `dt_` | `apiKey`（对话 / 模型目录，`sk-…`）+ `cookie` + `tenantId`（控制台 Credits），可只给 API Key 或只给控制台 Cookie |
+| CCode | `platforms/ccode/` | `cc_` | `apiKey`（对话 / 模型目录 / 额度 / 用量，`sk-…`） |
 
 三个新平台（Discovery / Kilo / Cline）与豆包都**没有** `desktopPath`：它们不读也
 不回写本机客户端，`import_from_desktop` 不存在，管理端的「从本机导入」入口不会
@@ -4575,4 +4582,101 @@ DevEco Code **没有签到、没有积分 / 余额接口**：`checkin` 明确返
 - 只有 API Key 的账号能对话，`usage` 报 `quota_known=False` 并附脱敏 Key，
   不伪造 0；`credits` 明确报 `no_cookie`。不进 `renew.py` 定时巡检：没有
   refresh token，刷新只在用户手动刷新 / 探活时发生。
+
+## 33. CCode（ccode.si）
+
+原生实现，包 `server/platforms/ccode/`（`constants.py` / `store.py` /
+`catalog.py` / `client.py` / `adapter.py`）。协议事实来自社区实现
+`aqiu817/magpie-ccode` 与 `top728272-oss/magpie-ccode`（另以
+`dawn1115/opencode-ccode-auth`、`serein772/dsh-ccode` 交叉核对登录口径），
+只取协议、原生重写，详见 `docs/reference/ccode-ref.txt`。
+
+### 33.1 单区域与单一凭据
+
+- 单区域平台（`realm_aware=False`），模型名前缀 `ccode/`，账号 uid 前缀
+  `cc_`，配置组沿用 `_NATIVE_POOL`。
+- 唯一凭据是 API Key（`Authorization: Bearer <key>`），在
+  `https://app.ccode.si/keys` 创建；导入接受 `apiKey` / `api_key` / `key` /
+  `token` 以及 `Authorization: Bearer sk-…` 整行，同把 Key 重复导入命中同一
+  `uid`。**没有签到**（`supports_checkin=False`，`checkin` 明确报 400
+  `checkin_unsupported`）、**没有网页登录**（`supports_web_login=False`）、
+  **没有 Cookie 流程**（`supports_cookie_import=False`），
+  `supports_key_import=True`、`import_fields=('key',)`。
+- 上游地址 `https://api.ccode.si/v1`：对话 `POST /chat/completions`（OpenAI
+  兼容；上游另有 Anthropic `/v1/messages`，本仓只接 OpenAI 形状），只读
+  `GET /models`、`GET /limits`、`GET /key`、`GET /usage?days=N`。
+
+### 33.2 对话门槛与 403 改写
+
+- 免费 plan 的 Key 只允许官方客户端调用，三道门槛缺一即 403
+  `plan_required`：
+  - `User-Agent: Bun/1.4.2`（值敏感，换成插件 UA 会被拒）；
+  - `x-ccode-client: ccode/1.12.9`；
+  - `messages[0]` 必须是 `role: "system"` 且 content 字符串以
+    `You are CCode, an interactive agent that helps you with software
+    engineering tasks. You work with the user toward their goal, using your
+    own judgment along the way.` 开头。
+- 系统开头句补齐是纯函数：已有 system 但没开头句 → 前置开头句 + `\n\n`
+  保留原内容；首条不是 system / 为空 / 非数组 → 在最前 `unshift` 一条
+  system；首条 system 的 content 不是字符串（如多模态块列表）→ 原样返回。
+  绝不修改调用方 payload 与 messages。
+- 错误改写只针对 **JSON 体 `error.code == "plan_required"`** 的 403：换成
+  双语提示（「free plan 只能在官方应用内使用；外部调用需要 Starter 或 Pro
+  plan」），`status=403`、`code='plan_required'`，保留原始 payload。其他
+  403 JSON（如 `model_not_allowed`）与非 JSON 403（WAF / Cloudflare HTML）
+  原样透传，401 不动。注意共享网关 `response_error` 会把 401/403 都映成
+  `status=401 / code='login_expired'`，因此判定只看 `payload.error.code`。
+  `plan_required` 不把账号标失效、不冷却，由选号换下一个账号重试。
+- 只读端点带插件 UA `magpie-ccode/1.0.0` + `x-ccode-client: ccode/1.12.9`
+  与同一个 Bearer。
+
+### 33.3 模型目录与静态兜底
+
+| 字段 | 来源 / 归一化 |
+| --- | --- |
+| id / name | `id ?? model ?? name`；`display_name` / `displayName` / `name` → id |
+| 上下文 / 输出 | `context_window` / `contextWindow` / `context_length` / `limit.context`（默认 131072）；`max_output_tokens` / `maxTokens` / `max_tokens` / `limit.output`（默认 16384） |
+| reasoning | `capabilities.reasoning`（对象或布尔）/ `raw.reasoning`；对象给 `modes` + `efforts` 时生成 `thinking.levels`（`modes` 含 `none` 时合入 `none`），已归一化条目二次归一幂等 |
+| modalities | `modalities.input` / `capabilities.input`（列表或 `{text,image}`）/ `capabilities.vision` / `vision`，默认 `['text']`，读图 `['text','image']` |
+| 价格 | `pricing`（兼容 `prompt` / `completion` / `input_per_million` 等别名）→ `cost.{input,output,reasoning,cache_read,cache_write}` |
+| 其他 | `tool_call` 默认 true；`free` = 上游标记或 id 以 `-free` 结尾；`family` = `/^claude/i` 为 anthropic，其余 openai |
+
+- **保留 `-free` 孪生**：上游目录里的 `-free` 模型如实列出并标
+  `free: true`（参考实现会过滤掉）。
+- `GET /models` 对 free Key 可能返回 `data: []`，或请求失败时，退回内置
+  `SEED_MODELS`（2026-12-03 快照，14 条 = 7 条正名 + 7 条 `-free` 孪生，
+  默认 `glm-5.4`，规格 / 价格合并参考仓库数据，并发上限 4）。
+
+### 33.4 额度、用量与刷新
+
+| 用途 | 接口 | 口径 |
+| --- | --- | --- |
+| 三池额度 | `GET /v1/limits` | `{plan, windows:{five_hour,weekly,monthly}, tiers}`，单位美元；跳过缺 limit 或 `limit<=0` 的窗口；空 / 缺 windows 报「CCode quota response is empty / CCode 额度响应为空」 |
+| 付费余额 | `GET /v1/key` | `{plan, credits:{limit,used,remaining}, topup_credits, rate_limits, expires_at}`；free plan `credits.limit=0` 不生成余额窗口；付费 plan 生成 `Balance / 余额` 窗口 |
+| 用量 | `GET /v1/usage?days=30` | `totals`（requests / input_tokens / output_tokens / cost）+ 按天 / 模型明细，放进 `usage()` 的 `api_usage` |
+| 探活 | `GET /v1/key` | 401/403 标 `loginState=登录已失效` 并抛 401；成功落盘 `keyId` / `keyPrefix` / `keyPlan` / `rateLimits` |
+
+- 窗口名固定 `5-hour / 5 小时池`、`Weekly / 周池`、`Monthly / 月池`，span
+  5h / 7 天 / 30 天；`used` 是已用百分比
+  `Math.round((used/limit)*1000)/10`（如 5/70 → 7.1），`display` 是
+  `$<已用> / $<上限>`（`fmtUsd`：≥100 取整、≥1 两位、≥0.01 三位、其余五位，
+  如 0.000615 → `0.00062`）；`amount` 是已用金额、`limit`、`unit: 'usd'`，
+  `resetsAt` 保留上游 `Date.parse` 毫秒。付费余额窗口的 `amount` 是已用金额
+  （不是剩余），显示 `$<剩余> left of $<上限>`，remaining 缺失回退
+  `max(limit-used, 0)`。
+- `credits` 合并 `/limits` + `/key`：主数字优先取付费 Key 的
+  `credits.remaining`，否则取 `/limits` 的月池；`expires` 只收 `remaining>0`
+  且有 `resets_at` 的窗口，`{amount: 剩余, expire_at: epoch 秒, label}` 按
+  到期升序，`next_expire_at` 取最早一条；`source='ccode/limits+key'`，
+  60 秒缓存。单个端点失败不拖垮另一个；`/usage` 失败只进 `errors` 不影响
+  `credits` 与用量主数字。
+- 免费档官方额度 $10/月、$2/5 小时、$5/周，30 RPM、4 并发。不进
+  `renew.py` 定时巡检：没有 refresh token，刷新只在用户手动刷新 / 探活时发生。
+
+### 33.5 有意不跟
+
+- 不做 Anthropic `/v1/messages`：本仓网关只接 OpenAI 形状，客户端自行走
+  OpenAI 兼容入口。
+- 不过滤 `-free` 孪生条目，也不伪造签到 / 网页登录 / Cookie 导入。
+- 不改写非 JSON 403（WAF / Cloudflare 页）或非 `plan_required` 的 403。
 

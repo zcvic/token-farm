@@ -48,7 +48,7 @@ class CookieImportCapabilityTest(unittest.TestCase):
 
     def test_other_platforms_do_not_advertise_cookie_import(self) -> None:
         for name in ('trae', 'qoder', 'loomy', 'minimax', 'discovery',
-                     'kilo', 'cline'):
+                     'kilo', 'cline', 'ccode'):
             with self.subTest(platform=name):
                 self.assertFalse(self.items[name].get('supports_cookie_import'),
                                  name)
@@ -103,6 +103,7 @@ class CookieImportCapabilityTest(unittest.TestCase):
             'meoo': ('https://meoo.com', ''),
             'modelscope': ('https://modelscope.cn', 'https://www.modelscope.ai'),
             'dtmaas': ('https://maas.antdigital.com', ''),
+            'ccode': ('https://ccode.si', ''),
         }
         for name, (home, home_intl) in expected.items():
             with self.subTest(platform=name):
@@ -116,7 +117,7 @@ class CookieImportCapabilityTest(unittest.TestCase):
         # 一段无关文本当成 token。
         self.assertIs(PlatformAdapter.supports_key_import, False)
         for name in ('bailu', 'mobook', 'tabbit', 'astudio', 'meoo', 'runable',
-                     'modelscope', 'dtmaas'):
+                     'modelscope', 'dtmaas', 'ccode'):
             with self.subTest(platform=name):
                 self.assertTrue(self.items[name].get('supports_key_import'),
                                 name)

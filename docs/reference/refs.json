@@ -405,6 +405,18 @@
       ],
       "note": "协议事实来自两个 MIT 社区实现：Practice019/magpie-quwork（登录 / 续期 / 签到 / 积分三桶 / 模型目录最全）与 Haruka06317/dsh-connect-quwork（本机 sqlite / DSH 凭据读取与自动签到实测）。两者都是 OpenCode / DSH 插件形态，本仓只取协议事实并原生重写，不 vendor 源码。未 pin 远端提交号，故登记为 local；升级时按 docs/reference 约定重取核对。"
     },
+    "ccode": {
+      "kind": "local",
+      "ref": "docs/reference/ccode-ref.txt",
+      "source": "community-protocol-notes",
+      "version": "2026-12-03",
+      "checked": "2026-12-28",
+      "adapter": "server/platforms/ccode",
+      "tests": [
+        "server/tests/test_platform_ccode_adapter.py"
+      ],
+      "note": "协议事实来自两个 MIT 社区实现 aqiu817/magpie-ccode（chat 门槛、目录 / 额度 / 用量映射与 free key 真机 fixture）与 top728272-oss/magpie-ccode（地址、限流默认值、含 -free 孪生的静态兜底目录），并以 dawn1115/opencode-ccode-auth 与 serein772/dsh-ccode 交叉核对 API key 登录口径。四者都是插件形态，本仓只取协议事实并原生重写，不 vendor 源码。未 pin 远端提交号，故登记为 local；升级时按 docs/reference 约定重取核对。"
+    },
     "inkstone": {
       "ref": "docs/reference/inkstone-ref.txt",
       "repo": "https://github.com/magpie-community/plugins",

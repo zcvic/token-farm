@@ -1,0 +1,125 @@
+# CCode（ccode.si）协议事实 — 本仓 CCode 适配层的参考
+
+# 参考范围：四个社区实现（2026-12 核对）：
+#   · aqiu817/magpie-ccode（MIT）—— 协议最全：chat 门槛、目录 / 额度 / 用量
+#     映射与单测 fixture（2026-11-28 free key 真机响应）；
+#   · top728272-oss/magpie-ccode（MIT）—— 地址、限流默认值、静态兜底目录
+#     （含 `-free` 孪生，2026-12-03 快照）；
+#   · dawn1115/opencode-ccode-auth 与 serein772/dsh-ccode —— 交叉核对 API key
+#     登录口径（无网页登录 / Cookie 流程）。
+# 四者都是 OpenCode / Magpie / DSH 插件形态。本项目只取协议事实，在
+# server/platforms/ccode/ 里用 httpx + 标准库原生重写，不引入插件运行时，
+# 不复制源码。来源 / 核对时间 / 测试见 docs/reference/refs.json 的
+# `sources.ccode`（kind=local：没有 pin 远端提交号，升级时重取核对）。
+
+# 协议事实（已落地）：
+#   · 单一 API base：https://api.ccode.si/v1
+#       POST /chat/completions   OpenAI 兼容对话（上游也支持 Anthropic
+#                                /v1/messages，本仓只接 OpenAI 形状）
+#       GET  /models             模型目录（free key 可能返回 `data: []`）
+#       GET  /limits             美元额度三池（5 小时 / 周 / 月）+ tiers
+#       GET  /key                API Key 信息、plan、付费余额、限流
+#       GET  /usage?days=30      按天 / 模型用量
+#   · 凭据只有 API key（`Authorization: Bearer <key>`），在
+#     https://app.ccode.si/keys 创建；没有签到、网页登录或 Cookie 流程
+#     → adapter 能力位：supports_key_import=True、import_fields=('key',)、
+#     supports_checkin=False、supports_web_login=False、
+#     supports_cookie_import=False、realm_aware=False；checkin 抛 400
+#     `checkin_unsupported`。
+#   · chat 三道门槛（官方 CLI 1.12.9 起，缺一即 403 plan_required）：
+#       - `User-Agent: Bun/1.4.2`（值敏感，实测插件 UA 会 403）；
+#       - `x-ccode-client: ccode/1.12.9`；
+#       - `messages[0]` 必须是 system 且 content 字符串以 SYSTEM_OPENING
+#         开头（前缀匹配、须在首位）：
+#         "You are CCode, an interactive agent that helps you with software
+#          engineering tasks. You work with the user toward their goal, using
+#          your own judgment along the way."
+#       不是则补前缀 / unshift 一条 system；首条 system 的 content 不是字符串
+#       （例如多模态列表）时原样返回；空 / 非数组安全。纯函数，绝不改调用方
+#       payload / messages（GatewayAdapter 已先 chat_body 复制）。
+#     落点：constants.SYSTEM_OPENING / CHAT_USER_AGENT + client.with_system_opening
+#       / inject_opening / chat / open_chat。
+#   · 只读端点（/models /limits /key /usage）带插件 UA
+#     `magpie-ccode/1.0.0` + `x-ccode-client: ccode/1.12.9`
+#     （参考实现 fetchJSON 口径）；Bearer 同 chat。
+#   · 403 处理：只有 JSON 体 `error.code === "plan_required"` 改写成双语
+#     PLAN_REQUIRED_TEXT（「free plan 只能在官方应用内使用；外部调用需要
+#     Starter 或 Pro plan」），status=403、code='plan_required'，保留原始
+#     payload；其他 403 JSON（如 `model_not_allowed`）与非 JSON 403
+#     （WAF / Cloudflare HTML 页）原样透传，401 不动。
+#     注意：openai_gateway.response_error 会把 401/403 都映成
+#     status=401/login_expired，所以判定只看 payload.error.code，不看转换后
+#     的 status。落点：client._plan_required_error / _rewrite_or_reraise。
+#   · `GET /v1/models` 条目：{id, object, created, owned_by, display_name,
+#     description, context_window, max_output_tokens,
+#     pricing:{unit,input,output,reasoning,cache_read,cache_write,long_context},
+#     capabilities:{reasoning:{modes,efforts,default}|null}}。
+#     归一化（catalog.normalize）：
+#       - id = id ?? model ?? name；name = display_name / displayName /
+#         name → id；context 默认 131072，output 默认 16384；tool_call 默认
+#         true；family = /^claude/i ? anthropic : openai；
+#       - reasoning 认 capabilities.reasoning（对象或布尔）/ raw.reasoning，
+#         efforts + modes 生成 `thinking.levels`（含 modes 有 none 时的 none），
+#         已归一化的 `levels` 二次归一仍幂等；
+#       - modalities 认 modalities.input / capabilities.input（列表或
+#         {text,image} 映射）/ capabilities.vision / vision → 默认 ['text']；
+#       - pricing 兼容 prompt / completion / input_per_million 等别名，输出
+#         内部 `cost:{input,output,reasoning,cache_read,cache_write}`；
+#       - free = raw.free 或 id 以 `-free` 结尾（**保留** `-free` 孪生，
+#         参考 aqiu817 会过滤掉；本仓如实列出并标 free:true）。
+#     落点：catalog.normalize / default_models；`GatewayAdapter._public_model`
+#       消费归一化字段。
+#   · 目录空 / 失败兜底：`GET /v1/models` 的 data 为空 → fetch_models 返回 []
+#     → GatewayAdapter 退回 constants.SEED_MODELS（2026-12-03 快照，14 条 =
+#     7 条正名 + 7 条 `-free` 孪生；规格 / 价格取 aqiu817 FALLBACK_MODELS，
+#     名称取 top728272 FALLBACK_MODELS；默认模型 glm-5.4，并发上限 4）。
+#   · `GET /v1/limits`：{plan, windows:{five_hour,weekly,monthly}, tiers}，
+#     单位美元。映射（client.limits_to_magpie）：
+#       - 跳过缺 limit 或 limit<=0 的窗口；空 / 缺 windows → 错误
+#         "CCode quota response is empty / CCode 额度响应为空"；
+#       - 窗口名 WINDOW_NAMES：5-hour / 5 小时池、Weekly / 周池、
+#         Monthly / 月池；span 5h / 7*86400 / 30*86400；
+#       - used = Math.round((used/limit)*1000)/10（百分比一位小数）；
+#       - display = `$<fmtUsd(used)> / $<fmtUsd(limit)>`（如 $0.00062 / $2）；
+#       - amount = used 金额、limit、unit='usd'；resetsAt 保留 Date.parse 毫秒；
+#       - plan = `CCode <plan ?? 'unknown'>`。
+#     金额格式 fmtUsd：|v|>=100 取整；>=1 两位；>=0.01 三位；否则五位，
+#     按 JS Math.round（floor(x+0.5)）与去尾零输出数字串。
+#   · `GET /v1/key`：{id, prefix, plan, credits:{limit,used,remaining},
+#     topup_credits:{remaining}（或 topup）、rate_limits:{requests_per_minute,
+#     tokens_per_minute,concurrent_requests}, spend_cap?, expires_at}。
+#     free plan `credits.limit=0` → keyToMagpie 返回 None（不生成余额窗口）；
+#     付费 plan 生成 `{name:"Balance / 余额", used: 已用百分比,
+#     span:30*86400, display:"$<remaining> left of $<limit>",
+#     amount: 已用金额（不是剩余）, limit, unit:"usd"}`，remaining 缺失时回退
+#     max(limit-used, 0)。语义倒置回归：limit 70 / used 5 / remaining 65 →
+#     used=7.1、amount=5（不是 92.9）。
+#     refresh_account 读 /key：401/403 → 标「登录已失效」并抛 401
+#     login_expired；成功落盘 keyId/keyPrefix/keyPlan/rateLimits。
+#   · `GET /v1/usage?days=30`：{from,to,totals:{requests,input_tokens,
+#     output_tokens,cost}, data:[{date,model,requests,input_tokens,
+#     output_tokens,reasoning_tokens,cache_read_tokens,cost}]}；归一成
+#     usage_to_snapshot（totals + days），放进 usage() 的 `api_usage`。
+#   · adapter.credits 合并 /limits + /key：
+#       - 主数字（remain/limit/used/credits）：付费 key 用 /key 的
+#         credits.remaining，否则用 /limits 的 monthly 窗口；
+#       - expires：三池里 remaining>0 且有 resets_at 的窗口按到期时间升序，
+#         `{amount: remaining, expire_at: epoch 秒, label}`；next_expire_at 取
+#         最早一条；
+#       - source='ccode/limits+key'；plan_name=`CCode <plan>`；windows 带出
+#         全部窗口（含付费余额窗口）；缓存 TTL = credits_ttl('ccode')。
+#   · free tier 官方额度：$10/月、$2/5h、$5/周；30 RPM、4 并发
+#     → constants.FREE_POOL_USD / FREE_5H_USD / FREE_WEEK_USD / DEFAULT_RPM /
+#     DEFAULT_CONCURRENCY / MAX_CONCURRENCY。
+
+# 有意不跟
+#   · 不引入参考包的插件运行时、不 vendor 源码：选号 / 冷却 / 会话粘性 / 目录
+#     缓存都在本仓共享骨架（gateway / openai_gateway / keystore）。
+#   · 不做 Anthropic `/v1/messages`：本仓网关只接 OpenAI 形状，客户端自行走
+#     OpenAI 兼容入口。
+#   · 不过滤 `-free` 孪生条目（aqiu817 过滤）：本仓如实列出并标 free:true，
+#     让用户看得到上游目录与免费档。
+#   · 不伪造签到 / 网页登录 / Cookie 导入：CCode 只有 API key；checkin 明确
+#     报 400 `checkin_unsupported`。
+#   · 不把非 JSON 403（WAF / Cloudflare 页）或非 `plan_required` 的 403 改写
+#     成升级提示；不让 403 plan_required 触发账号失效或冷却（换号重试）。

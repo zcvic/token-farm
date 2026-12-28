@@ -360,6 +360,10 @@ _OFFICEACE = _NATIVE_POOL
 # 策略；没有签到，也没有「保底积分」选号实现。控制台 Cookie 只影响积分查询，
 # 失效不会冻结仍持有 API Key 的对话账号。
 _DTMAAS = _NATIVE_POOL
+# CCode（ccode.si）是原生选号 / 在线目录（free key 可能回空目录 → 退回静态
+# 快照）/ 美元额度三池 + 付费余额，与 Loomy 同一组策略；没有「保底积分」
+# 选号实现，也没有签到 / 网页登录 / 桌面端回写。
+_CCODE = _NATIVE_POOL
 # 组合是虚拟平台，没有自己的账号 / 目录，但**会话粘性**直接决定它会不会把
 # 同一段对话拆到多个成员平台（缓存作废，上下文被反复重读）。它与 Trae /
 # Loomy 用同一组开关，运维可以关掉或调整时长，而不必改代码 / 重启。
@@ -392,6 +396,7 @@ _BY_PLATFORM: dict[str, frozenset[str]] = {
     'quwork': _QUWORK,
     'officeace': _OFFICEACE,
     'dtmaas': _DTMAAS,
+    'ccode': _CCODE,
     'combo': _COMBO,
 }
 
