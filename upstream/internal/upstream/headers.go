@@ -235,23 +235,9 @@ func (c *Client) billingUA(a *auth.Auth) string {
 	return "WorkBuddy/" + c.clientVersion(a)
 }
 
-// resolveDeviceToken 解析本次请求的 X-Device-Token 取值。
-// 优先级：auth.Auth.DeviceToken（每号）> Client.DeviceToken（config 全局）> 文件兜底。
-// 三者皆空/读失败则返回空串（调用方不注入该头，优雅降级）。
-// 为什么不放进 CommonHeaders：鉴权/刷新类头（refresh / FetchModels）给设备 token
-// 无意义且可能被上游风控误判为异常客户端；只在 chat/billing 业务请求注入。
-func (c *Client) resolveDeviceToken(a *auth.Auth) string {
-	if a != nil && a.DeviceToken != "" {
-		return a.DeviceToken
-	}
-	if c != nil && c.DeviceToken != "" {
-		return c.DeviceToken
-	}
-	if c != nil && c.DeviceTokenFile != "" {
-		return readDeviceTokenFile(c.DeviceTokenFile)
-	}
-	return ""
-}
+// resolveDeviceToken / injectDeviceToken 的定义在 device_token.go：
+// 解析优先级为按号推送 > 文件/目录 > 全局推送 > 账号凭证 > 静态全局配置，
+// 国际版默认不发（需 device_token_intl=true），详见 device_token.go 文件头注释。
 
 // injectDeviceToken 在 req 注入 X-Device-Token 头（仅当取到非空 token）。
 func (c *Client) injectDeviceToken(req *http.Request, a *auth.Auth) {
@@ -394,7 +380,7 @@ func (c *Client) ChatHeaders(req *http.Request, a *auth.Auth, clientIP string, m
 	// 客户端 IP 透传：仅当 PassthroughIP=true 且本次请求 clientIP 参数非空（见 handler 设置）。
 	// 缺省 false（反代安全边界：不把内网/代理 IP 暴露给上游）。
 	c.injectClientIP(req, clientIP)
-	// 设备风控头：auth 每号 > config 全局 > 文件兜底；空则不注入（见 resolveDeviceToken）。
+	// 设备风控头：按号推送 > 文件/目录 > 全局推送 > 账号凭证 > 静态全局配置；空则不注入（见 resolveDeviceToken）。
 	c.injectDeviceToken(req, a)
 	// 会话头族（对话/请求/消息/B3 链路）：纯新增，CN/global 同构，见 injectConversationHeaders。
 	c.injectConversationHeaders(req, meta)
@@ -562,7 +548,8 @@ func (c *Client) BillingHeaders(req *http.Request, a *auth.Auth) {
 	if d := a.DomainValue(); d != "" {
 		req.Header.Set("X-Domain", d)
 	}
-	// 设备风控头：billing 域（report/travel/balance/checkin）同样注入（见 resolveDeviceToken）。
+	// 设备风控头：billing 域（report/travel/balance/checkin）同样注入（见 resolveDeviceToken）；
+	// 国际版默认不发，由 device_token_intl 开关放行。
 	c.injectDeviceToken(req, a)
 	// X-Client-* 身份头：billing 真机同样带（3/3 条 resource-summary 全有），
 	// 与 RPC 层同口径按 realm 隔离。

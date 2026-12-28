@@ -171,7 +171,7 @@ func main() {
 		// 不必重启上游，聊天请求立刻按新线路出站。
 		stopProxyWatch := make(chan struct{})
 		defer close(stopProxyWatch)
-		go watchProxyConfig(*cfgPath, stopProxyWatch)
+		go watchProxyConfig(*cfgPath, stopProxyWatch, up)
 	}
 	if n := len(cfg.Features.SanitizeExtraFeatures); n > 0 {
 		log.Printf("净化额外特征词表已加载：%d 条（config.json features.sanitize_extra_features）", n)
@@ -182,9 +182,10 @@ func main() {
 	// 版本段（upstream.client_version / cli_version）：空 = 各走内置默认。
 	up.ClientVersion = cfg.Upstream.ClientVersion
 	up.CliVersion = cfg.Upstream.CliVersion
-	// 设备风控头（X-Device-Token）全局兜底 + 文件读取路径；空 = 不注入。
-	up.DeviceToken = cfg.Upstream.DeviceToken
-	up.DeviceTokenFile = cfg.Upstream.DeviceTokenFile
+	// 设备风控头（X-Device-Token）：静态全局兜底 + 文件/按号目录 + intl 开关，原子替换。
+	up.SetDeviceTokenConfig(cfg.Upstream.DeviceToken, cfg.Upstream.DeviceTokenFile, cfg.Upstream.DeviceTokenIntl)
+	// 内置设备令牌供给器（仅配置 upstream.device_token_sdk_dir 才实际拉起子进程）。
+	up.ConfigureDeviceTokenFeeder(cfg.Upstream.DeviceTokenSDKDir, cfg.Upstream.DeviceTokenNode)
 	// 用量归属头（X-Product/X-IDE-*）+ 客户端 IP 透传开关（见 ChatHeaders / handler）。
 	up.ClientName = cfg.Upstream.ClientName
 	up.PassthroughIP = cfg.Upstream.PassthroughIP
@@ -297,6 +298,8 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	go sch.Run(ctx)
+	// 内置设备令牌供给器后台循环（配置了 upstream.device_token_sdk_dir 才实际生成令牌）。
+	go up.RunDeviceTokenFeeder(ctx)
 
 	srv := &http.Server{
 		Addr:              cfg.Listen,

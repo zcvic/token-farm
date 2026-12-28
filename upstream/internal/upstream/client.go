@@ -41,9 +41,9 @@ const (
 	// ErrModelMissing 11102/14401「该模型 id 在上游不存在」→ 请求级错误：不罚号、
 	// 不轮转，末端 400 透传原文（issue #280 实测换遍全池是同一句）。
 	ErrModelMissing
-	ErrWafBlock         // 403 + 非业务信封体（APISIX WAF 拦截页/空体）→ 账号软冷却 + 抖动退避（WAF 403 修复 P0-1）
-	ErrPromptTooLong    // 11115「prompt is too long」→ 请求级错误（上下文超限是请求的问题非账号的问题）：不罚号、不轮转，末端透传原文
-	ErrImageInvalid     // 图片请求格式/数据无效 → 请求级错误：不罚号、不轮转，末端透传原文
+	ErrWafBlock      // 403 + 非业务信封体（APISIX WAF 拦截页/空体）→ 账号软冷却 + 抖动退避（WAF 403 修复 P0-1）
+	ErrPromptTooLong // 11115「prompt is too long」→ 请求级错误（上下文超限是请求的问题非账号的问题）：不罚号、不轮转，末端透传原文
+	ErrImageInvalid  // 图片请求格式/数据无效 → 请求级错误：不罚号、不轮转，末端透传原文
 	// ErrUnsupportedContent 11101「unsupported content type」（input_audio / video
 	// 等）→ 请求级错误：同 body 换任何账号都是同一个解析错误，不罚号、不轮转，
 	// 末端 400 透传原文（issue #530：此前按 ErrBadParams 轮完整池，最后 503）。
@@ -1059,16 +1059,26 @@ type Client struct {
 	// 用户仍可显式配置完全自定义的 UA。
 	UserAgent string
 
-	// DeviceToken 设备风控 Token（X-Device-Token 头）兜底来源：config upstream.device_token。
-	// 仅当 auth.Auth.DeviceToken 为空时才取此值；两者皆空则不注入该头。
-	// 容器内无桌面端 Turing SDK，这是把外部（宿主/桌面端）生成的 token 注入的入口。
-	// 另见 DeviceTokenFile 缓存读取：宿主可把 token 落 /app/data/device_token 共用。
+	// DeviceToken 设备风控 Token（X-Device-Token 头）静态全局兜底来源：config upstream.device_token。
+	// 解析优先级见 internal/upstream/device_token.go（按号推送 > 文件/目录 > 全局推送（含内置供给器） > 账号 > 本项）。
 	DeviceToken string
 
-	// DeviceTokenFile 宿主落盘的 device token 文件路径（可选，空 = 不读文件）。
-	// 读取频率限 5 分钟一次缓存（见 device_token.go），>1KB 或读失败则忽略。
-	// 解析优先级：auth.Auth.DeviceToken > DeviceToken（config）> DeviceTokenFile（文件）。
+	// DeviceTokenFile 设备 token 文件（或按号目录）路径，5 秒热读缓存。
 	DeviceTokenFile string
+
+	// DeviceTokenIntl 国际版是否也发送 X-Device-Token（默认 false：只在 CN 发）。
+	DeviceTokenIntl bool
+
+	// dtCfgMu 保护上面三个配置字段（面板保存配置热生效，与请求路径并发读写）。
+	dtCfgMu sync.RWMutex
+
+	// dtPushMu/dtPushGlobal/dtPushByUID 面板 API 推送的内存设备令牌（不落盘）。
+	dtPushMu     sync.RWMutex
+	dtPushGlobal *pushedDeviceToken
+	dtPushByUID  map[string]*pushedDeviceToken
+
+	// dtFeed 内置 SDK 设备令牌供给器状态（见 device_token_feeder.go）。
+	dtFeed deviceTokenFeeder
 
 	// ClientName 用量归属头取值（X-Product / X-IDE-Name / X-IDE-Type / X-IDE-Version）。
 	// 空（默认）= "WorkBuddy"：伪造官方桌面端指纹（X-IDE-* 四头 + X-Agent-Purpose，
