@@ -13,6 +13,7 @@ MoBook 单区域平台（`realm_aware=False`）。
 from __future__ import annotations
 
 import asyncio
+import datetime
 import re
 import time
 from typing import Any
@@ -65,9 +66,10 @@ def _int_or_none(value: object) -> int | None:
 
 _TASK_STATUS_FROM_CODE = {0: 'todo', 1: 'doing', 2: 'claimable', 3: 'claimed'}
 _TASK_STATUSES = frozenset(_TASK_STATUS_FROM_CODE.values())
-_REWARD_STATUSES = frozenset({'available', 'redeemed', 'used'})
+_REWARD_STATUSES = frozenset({'available', 'redeemed', 'used', 'locked'})
 _REWARD_STATUS_FROM_CODE = {1: 'available', 2: 'redeemed', 3: 'used'}
-_REWARD_TIERS = {1: '入门档', 2: '进阶档', 3: '巅峰档'}
+_REWARD_TIERS = {k: v[0] for k, v in C.ACTIVE_REWARD_TIERS.items()}
+_REWARD_UNLOCK_DAYS = {k: v[1] for k, v in C.ACTIVE_REWARD_TIERS.items()}
 
 # 成长任务分组：上游 `activity.activityType` 决定完成方式，同一类放一组，
 # 面板才能按「在哪做」分开看。分类只用于展示，动作仍由 status + active 决定。
@@ -81,6 +83,41 @@ _TASK_GROUPS = {
 }
 _TASK_GROUP_ORDER = ('create', 'tools', 'notes', 'client', 'social', 'other')
 _OTHER_GROUP = ('other', '其他任务')
+
+
+def _date_prefix(value: object) -> datetime.date | None:
+    match = re.match(r'^(\d{4})[-/](\d{1,2})[-/](\d{1,2})',
+                     str(value or '').strip())
+    if not match:
+        return None
+    try:
+        return datetime.date(*(int(match.group(i)) for i in (1, 2, 3)))
+    except ValueError:
+        return None
+
+
+def _active_calendar(records: object, today: datetime.date) -> tuple[list[int], list[int]]:
+    """网页版月度活跃地图：本月已对话日 / 其中补登日（按天号排序）。"""
+    dialogued: set[int] = set()
+    made_up: set[int] = set()
+    for row in records if isinstance(records, list) else []:
+        if not isinstance(row, dict):
+            continue
+        day = _date_prefix(row.get('active_time') or row.get('activeTime'))
+        if day is None or day.year != today.year or day.month != today.month:
+            continue
+        dialogued.add(day.day)
+        if row.get('makeup') is True:
+            made_up.add(day.day)
+    return sorted(dialogued), sorted(made_up)
+
+
+def _makeup_options(today: datetime.date,
+                    dialogued_days: list[int]) -> list[str]:
+    """网页版可补登的日期：本月已过去、且当天没有对话记录的日期。"""
+    taken = set(dialogued_days)
+    return [f'{today.year:04d}-{today.month:02d}-{day:02d}'
+            for day in range(1, today.day) if day not in taken]
 
 
 def _compact_provider_models(models: object) -> dict[str, dict]:
@@ -113,7 +150,11 @@ def _compact_provider_models(models: object) -> dict[str, dict]:
 
 
 def _makeup_time(value: object) -> str:
-    """把 `2026-12-23` / 时间戳前缀统一成上游要的 `YYYY-MM-DDT00:00:00`。"""
+    """把 `2026-12-23` / 时间戳前缀统一成上游要的 `YYYY-MM-DDT00:00:00`。
+
+    网页版只能点选「本月已过去、且当天未对话」的日期；这里至少拦掉不存在的
+    日期与未来日期，月末 / 补登卡的资格仍以上游校验为准。
+    """
     text = str(value or '').strip()
     if not text:
         raise PlatformError('请提供要补签的日期（YYYY-MM-DD）', status=400,
@@ -125,7 +166,17 @@ def _makeup_time(value: object) -> str:
                             code='invalid_makeup_date')
     year, month, day = (int(match.group(i)) for i in (1, 2, 3))
     hour, minute, second = (int(match.group(i) or 0) for i in (4, 5, 6))
-    if not (1 <= month <= 12 and 1 <= day <= 31):
+    try:
+        target = time.strptime(f'{year:04d}-{month:02d}-{day:02d}',
+                               '%Y-%m-%d')
+    except ValueError as exc:
+        raise PlatformError(f'补签日期不存在：{text}', status=400,
+                            code='invalid_makeup_date') from exc
+    today = time.strptime(_today(), '%Y-%m-%d')
+    if target > today:
+        raise PlatformError(f'不能补签未来日期：{text}', status=400,
+                            code='invalid_makeup_date')
+    if not (0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 59):
         raise PlatformError(f'补签日期格式不正确：{text}', status=400,
                             code='invalid_makeup_date')
     return f'{year:04d}-{month:02d}-{day:02d}T{hour:02d}:{minute:02d}:{second:02d}'
@@ -135,13 +186,12 @@ def _maybe_normalize_task(task: object, index: int = 0) -> dict:
     if not isinstance(task, dict):
         return {}
     status = task.get('status')
-    looks_raw = any(k in task for k in ('activity', 'activityRule',
-                                        'userTaskRecord'))
-    if looks_raw or not isinstance(status, str) \
-            or status not in _TASK_STATUSES:
-        normalized = client.normalize_task(task, index)
-        if normalized is not None:
-            return normalized
+    if isinstance(status, str) and status in _TASK_STATUSES \
+            and 'activity_id' in task and 'reward_points' in task:
+        return dict(task)
+    normalized = client.normalize_task(task, index)
+    if normalized is not None:
+        return normalized
     return dict(task)
 
 
@@ -200,7 +250,7 @@ def _task_view(task: object, index: int = 0) -> dict:
     current = _int_or_none(data.get('progress_current'))
     if current is None:
         current = _int_or_none(data.get('completed_count')) or 0
-    if target and current is not None:
+    if target:
         current = min(current, target)
     activity_id = data.get('activity_id')
     user_task_id = data.get('user_task_id')
@@ -219,6 +269,20 @@ def _task_view(task: object, index: int = 0) -> dict:
     if auto:
         action = 'accept' if status == 'todo' else 'claim'
     group_code, group_name = _task_group(data.get('activity_type'))
+    condition = data.get('condition') if isinstance(data.get('condition'),
+                                                    dict) else {}
+    path = str(data.get('path') or condition.get('path') or '').strip()
+    qr_code_url = str(data.get('qr_code_url')
+                      or condition.get('qrCodeUrl') or '').strip()
+    if path and not re.match(r'^https?://', path, flags=re.I):
+        # 上游的 path 是站内路由（例如 /notes、/scheduled-tasks），面板在
+        # 新标签页打开网站对应页面即可，不能让浏览器当成当前站点路径。
+        path = 'https://www.mobook.me' + (path if path.startswith('/')
+                                          else '/' + path)
+    jump_link = path if re.match(r'^https?://', path, flags=re.I) \
+        else (qr_code_url if re.match(r'^https?://', qr_code_url, flags=re.I)
+              else '')
+    rule_type = _int_or_none(data.get('rule_type'))
     item: dict[str, Any] = {
         'task_id': task_id,
         'task_type': str(data.get('task_type') or ''),
@@ -239,8 +303,24 @@ def _task_view(task: object, index: int = 0) -> dict:
         'manual_reason': manual,
         'activity_id': activity_id,
         'user_task_id': user_task_id,
-        'rule_type': _int_or_none(data.get('rule_type')),
+        'rule_type': rule_type,
+        'rule_code': str(data.get('rule_code')
+                         or C.TASK_RULE_TYPES.get(rule_type, '')),
+        'rule_name': str(data.get('rule_name')
+                         or C.TASK_RULE_LABELS.get(rule_type, '')),
         'activity_type': _int_or_none(data.get('activity_type')),
+        'product_name': str(data.get('product_name')
+                            or condition.get('productName') or '').strip(),
+        'skill_name': str(data.get('skill_name')
+                          or condition.get('skillName') or '').strip(),
+        'product_id': _int_or_none(data.get('product_id')
+                                   if data.get('product_id') is not None
+                                   else condition.get('productId')),
+        'agent_id': _int_or_none(data.get('agent_id')
+                                 if data.get('agent_id') is not None
+                                 else condition.get('agentId')),
+        'jump_link': jump_link,
+        'qr_code_url': qr_code_url,
         'progress_current': current,
         'progress_target': target,
     }
@@ -251,15 +331,16 @@ def _task_view(task: object, index: int = 0) -> dict:
 
 def _reward_view(reward: object, index: int = 0) -> dict:
     data = reward if isinstance(reward, dict) else {}
-    if not isinstance(data.get('status'), str) \
-            or data.get('status') not in _REWARD_STATUSES:
+    status = str(data.get('status') or '').strip().lower()
+    already = status in _REWARD_STATUSES and 'status_code' in data
+    if not already:
         normalized = client.normalize_active_reward(data, index)
         if normalized is not None:
             data = normalized
     status = str(data.get('status') or '').strip().lower()
+    status_code = _int_or_none(data.get('status_code'))
     if status not in _REWARD_STATUSES:
-        status = _REWARD_STATUS_FROM_CODE.get(
-            _int_or_none(data.get('status_code')), 'unknown')
+        status = _REWARD_STATUS_FROM_CODE.get(status_code, 'locked')
     ext = data.get('ext') if isinstance(data.get('ext'), dict) \
         else client._json_dict(data.get('ext'))
     reward_id = _int(data.get('reward_id'))
@@ -278,6 +359,13 @@ def _reward_view(reward: object, index: int = 0) -> dict:
     cards = data.get('makeup_cards')
     if cards is None:
         cards = ext.get('makeupCardCounts')
+    unlock_days = _int_or_none(data.get('unlock_days'))
+    if unlock_days is None:
+        unlock_days = _REWARD_UNLOCK_DAYS.get(type_num)
+    unlocked = status in ('available', 'redeemed', 'used')
+    reached = data.get('reached')
+    if not isinstance(reached, bool):
+        reached = unlocked
     return {
         'id': str(data.get('id') if data.get('id') is not None
                   else (reward_id or index)),
@@ -287,8 +375,10 @@ def _reward_view(reward: object, index: int = 0) -> dict:
         'name': name,
         'reward_name': name,
         'status': status,
-        'status_code': _int_or_none(data.get('status_code')),
+        'status_code': status_code,
         'available': status == 'available',
+        'reached': reached,
+        'unlock_days': unlock_days,
         'ink_drops': _int(ink),
         'makeup_cards': _int(cards),
         'ext': ext,
@@ -418,9 +508,27 @@ class MoBookAdapter(GatewayAdapter):
             out['base_url'] = base
         return out
 
+    def _app_scope(self, account: dict) -> int:
+        """网页接口的 `_appId`：桌面端 110 → Win 200 / Mac 210；未登记按网页 40。"""
+        raw = str(account.get('appId') or '').strip()
+        if raw.isdigit() and int(raw) > 0:
+            return client.app_id_for_api(raw, account.get('platform') or 'win32')
+        return C.APP_ID
+
+    @staticmethod
+    def _app_version(account: dict) -> str:
+        return str(account.get('appVersion') or '').strip()
+
     def _task_kwargs(self, account: dict) -> dict:
         out = self._web_kwargs(account)
-        version = str(account.get('appVersion') or '').strip()
+        platform = str(account.get('platform') or '').strip().lower()
+        # 只有小程序 webview 的 ios / android 会带 platform / appId；桌面与
+        # 网页保持服务端默认口径。
+        if platform in C.TASK_PLATFORM_APP_IDS:
+            out['platform'] = platform
+        else:
+            out['platform'] = 'web'
+        version = self._app_version(account)
         if version:
             out['app_version'] = version
         return out
@@ -957,7 +1065,9 @@ class MoBookAdapter(GatewayAdapter):
         proxy = self._proxy_for(account)
         web_kwargs = self._web_kwargs(account)
         activity = await client.checkin_activity(
-            tk, u, proxy=proxy, timeout=timeout, **web_kwargs)
+            tk, u, proxy=proxy, timeout=timeout,
+            app_id=self._app_scope(account),
+            app_version=self._app_version(account), **web_kwargs)
         if activity is None:
             return {
                 'ok': False, 'checked_in': False, 'already': False,
@@ -976,9 +1086,9 @@ class MoBookAdapter(GatewayAdapter):
             }
 
         try:
-            await client.claim_checkin(tk, u, activity['activityId'],
-                                       proxy=proxy, timeout=timeout,
-                                       **web_kwargs)
+            claimed = await client.claim_checkin(
+                tk, u, activity['activityId'], proxy=proxy, timeout=timeout,
+                app_version=self._app_version(account), **web_kwargs)
         except PlatformError as exc:
             if exc.status == 401:
                 store.patch_account(uid, {'loginState': '登录已失效',
@@ -986,15 +1096,24 @@ class MoBookAdapter(GatewayAdapter):
             self._write_checkin(uid, ok=False, reward=0, message=exc.message)
             raise
 
-        reward = int(activity.get('dailyAmount') or 0)
+        updated = client.parse_checkin_activity(claimed) \
+            if isinstance(claimed, dict) else None
+        reward = int((updated or {}).get('dailyAmount')
+                     or activity.get('dailyAmount') or 0)
         message = '签到成功'
         self._write_checkin(uid, ok=True, reward=reward, message=message)
         self._credits.pop(uid, None)
-        return {
+        result = {
             'ok': True, 'checked_in': True, 'already': False,
             'credits': 0, 'earned_credit': reward, 'reward': reward,
             'message': message, 'uid': uid, 'realm': store.STORE.realm,
+            'activity_id': activity.get('activityId'),
+            'activity_name': str(activity.get('name') or ''),
         }
+        if updated:
+            result['continuous_days'] = _int(updated.get('claimedDays'))
+            result['total_claimed'] = _int(updated.get('totalClaimed'))
+        return result
 
     @staticmethod
     def _write_checkin(uid: str, *, ok: bool, reward: int, message: str,
@@ -1061,8 +1180,11 @@ class MoBookAdapter(GatewayAdapter):
                 'checked_days': _int(activity.get('claimedDays')),
                 'total_claimed': _int(activity.get('totalClaimed')),
                 'daily_amount': daily,
+                'previous_point': _int(activity.get('previousPoint')),
+                'product_name': str(activity.get('productName') or ''),
                 'activity_id': activity.get('activityId'),
                 'activity_name': str(activity.get('name') or ''),
+                'end_time': str(activity.get('endTime') or ''),
             }
         if stored:
             result = str(stored.get('last_result') or '')
@@ -1085,15 +1207,26 @@ class MoBookAdapter(GatewayAdapter):
             self, account: dict, checkin: dict | None,
             tasks: list[dict], stat: dict | None,
             rewards: list[dict], *, synced_at: int,
-            errors: list[dict]) -> dict:
+            errors: list[dict], records: list[dict] | None = None,
+            year_active: dict | None = None,
+            today: datetime.date | None = None) -> dict:
         uid = str(account.get('uid') or '')
         stat_view = stat or {}
+        active_days = stat_view.get('active_days')
+        dialogued_days, makeup_days = _active_calendar(records, today) \
+            if today else ([], [])
+        current_date = today or datetime.date.today()
+        options = _makeup_options(current_date, dialogued_days)
         active = {
             'stat': stat_view,
             'rewards': rewards,
-            'active_days': stat_view.get('active_days'),
+            'active_days': active_days,
             'makeup_cards': stat_view.get('makeup_cards'),
             'redeem_counts': stat_view.get('redeem_counts'),
+            'dialogued_days': dialogued_days,
+            'makeup_days': makeup_days,
+            'today_dialogued': current_date.day in set(dialogued_days),
+            'year_active': year_active or None,
         }
         task_groups = _group_tasks(tasks)
         return {
@@ -1108,6 +1241,14 @@ class MoBookAdapter(GatewayAdapter):
             'active_stat': stat_view or None,
             'active_rewards': rewards,
             'makeup_cards': stat_view.get('makeup_cards'),
+            'active_records': records if isinstance(records, list) else [],
+            'active_month': f'{current_date.year:04d}-{current_date.month:02d}',
+            'dialogued_days': dialogued_days,
+            'makeup_days': makeup_days,
+            'makeup_options': options,
+            'today_dialogued': current_date.day in set(dialogued_days),
+            'year_active': year_active or None,
+            'active_rate': (year_active or {}).get('active_rate'),
             'invite_codes': [],
             'synced_at': int(synced_at),
             'errors': errors,
@@ -1132,6 +1273,7 @@ class MoBookAdapter(GatewayAdapter):
         errors: list[dict] = []
         web_kwargs = self._web_kwargs(account)
         task_kwargs = self._task_kwargs(account)
+        today_date = datetime.date.today()
 
         async def read(endpoint: str, coro) -> Any:
             value, err = await self._safe_read(coro)
@@ -1141,13 +1283,22 @@ class MoBookAdapter(GatewayAdapter):
             return value, err is None
 
         (activity, activity_ok), (tasks_raw, tasks_ok), \
-            (stat_raw, stat_ok) = await asyncio.gather(
+            (stat_raw, stat_ok), (records_raw, records_ok), \
+            (year_raw, year_ok) = await asyncio.gather(
                 read('checkin/activity', client.checkin_activity(
-                    tk, u, proxy=proxy, timeout=timeout, **web_kwargs)),
+                    tk, u, proxy=proxy, timeout=timeout,
+                    app_id=self._app_scope(account),
+                    app_version=self._app_version(account), **web_kwargs)),
                 read('activity/tasks', client.fetch_tasks(
                     tk, u, proxy=proxy, timeout=timeout, **task_kwargs)),
                 read('activity/active-stat', client.fetch_active_stat(
                     tk, u, proxy=proxy, timeout=timeout, **web_kwargs)),
+                read('activity/active-list', client.fetch_active_records(
+                    tk, u, current_month=True, proxy=proxy, timeout=timeout,
+                    **web_kwargs)),
+                read('activity/year-active-stat',
+                     client.fetch_year_active_stat(
+                         tk, u, proxy=proxy, timeout=timeout, **web_kwargs)),
             )
 
         rewards_raw: object = None
@@ -1180,6 +1331,23 @@ class MoBookAdapter(GatewayAdapter):
                        if isinstance(item, dict)]
         if stat_view is None and isinstance(cached.get('activeStat'), dict):
             stat_view = _stat_view(cached['activeStat'])
+        active_days = _int((stat_view or {}).get('active_days'))
+        for reward in rewards:
+            unlock_days = _int_or_none(reward.get('unlock_days'))
+            if not reward.get('reached') and unlock_days is not None:
+                reward['reached'] = active_days >= unlock_days
+
+        records: list[dict] = []
+        if records_ok and isinstance(records_raw, list):
+            records = [row for row in records_raw if isinstance(row, dict)]
+        elif not records_ok and isinstance(cached.get('activeRecords'), list):
+            records = [row for row in cached['activeRecords']
+                       if isinstance(row, dict)]
+        year_active: dict | None = None
+        if year_ok and isinstance(year_raw, dict):
+            year_active = year_raw
+        elif isinstance(cached.get('yearActive'), dict):
+            year_active = cached['yearActive']
 
         if activity_ok and isinstance(activity, dict):
             checkin = self._checkin_view(account, activity)
@@ -1192,9 +1360,11 @@ class MoBookAdapter(GatewayAdapter):
         synced_at = int(time.time())
         snapshot = self._task_snapshot_from_views(
             account, checkin, tasks, stat_view, rewards,
-            synced_at=synced_at, errors=errors)
+            synced_at=synced_at, errors=errors, records=records,
+            year_active=year_active, today=today_date)
 
-        if tasks_ok or stat_ok or (activity_ok and isinstance(activity, dict)):
+        if tasks_ok or stat_ok or records_ok or year_ok \
+                or (activity_ok and isinstance(activity, dict)):
             fields: dict[str, Any] = {}
             if tasks_ok:
                 fields['tasks'] = tasks
@@ -1202,6 +1372,10 @@ class MoBookAdapter(GatewayAdapter):
                 fields['activeStat'] = stat_view
             if rewards_ok:
                 fields['activeRewards'] = rewards
+            if records_ok:
+                fields['activeRecords'] = records
+            if year_ok and isinstance(year_active, dict):
+                fields['yearActive'] = year_active
             if activity_ok and checkin is not None:
                 fields['checkin'] = checkin
             if fields:
@@ -1330,6 +1504,10 @@ class MoBookAdapter(GatewayAdapter):
             base = {'task_id': str(task.get('task_id') or ''),
                     'title': str(task.get('title') or ''),
                     'status': status}
+            for extra in ('jump_link', 'qr_code_url', 'rule_name',
+                          'product_name', 'skill_name'):
+                if task.get(extra):
+                    base[extra] = str(task.get(extra))
             if not task.get('active', True) and status != 'claimed':
                 if explicit:
                     raise PlatformError(
@@ -1409,7 +1587,7 @@ class MoBookAdapter(GatewayAdapter):
                     continue
                 results.append({
                     **base, 'ok': True, 'already': False, 'status': 'doing',
-                    'message': '已领取任务，请在墨宝客户端完成',
+                    'message': '已领取任务，请在墨宝客户端或网页完成',
                 })
                 new_count += 1
                 continue

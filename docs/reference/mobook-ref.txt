@@ -231,3 +231,86 @@
 #     是客户端出图 / 配音通道，本仓网关只做对话，不代理媒体生成。
 
 
+
+
+# 2026-12-28 桌面客户端 0.5.14 内嵌网页版实测补充（签到 / 成长任务 / 活跃地图）
+#   设备：D:\Program Files\mobook\versions\0.5.14-cbf0da1d6abd（resources/app.asar）
+#   网页资源：static.mobook.me/mobook-web/12252240-release-0ec9e89/js/
+#             index-B1_pPD3H.js（成长计划页）、chunk-app-store-Bcod-52i.js（签到）
+#   并用本机已登录账号（uid 105967）做了只读接口复测。
+#   · 签到（chunk-app-store）：
+#       POST /activity/getUserCheckinActivity
+#         {userId, appId, _appId, appVersion?}
+#         appId/_appId 不是固定 40：网页 40（web）、Windows 桌面 200（pcWindows）、
+#         macOS 210（pcMac）；桌面端（window.DCG_CLAW）带 appVersion。
+#         返回 {activity:{activityId, activityName, startTime, endTime},
+#               checkinStat:{checkinStatus, checkinDays, totalPoints},
+#               activityRule:{benefit:{point, previousPoint}, condition:{productName}}}
+#         `checkinStatus == 1` 才是今日已签；`point <= 0` / 缺 productName 时网页
+#         不认为这是有效签到活动（签到弹窗直接不显示）。
+#       POST /activity/dailyCheckin {userId, activityId, appVersion?}
+#         code=0 但 data 为空 → 客户端直接报「领取失败，请稍后重新领取」；
+#         成功时 data 与 getActivity 同形状（带更新后的 checkinStat，网页直接用它
+#         刷新天数 / 累计墨滴）。本仓 claim_checkin 对空 data 抛 502 bad_upstream，
+#         适配器优先用返回里的 dailyAmount / checkinDays / totalPoints。
+#       POST /activity/getUserCheckinPopup {userId} → {popupDailyCheckin: bool}
+#         只决定是否弹签到弹窗，不参与「今天签没签」判定（本仓仅保留客户端方法）。
+#   · 成长任务（成长计划页 index-B1_pPD3H.js）：
+#       POST /activity/queryUserTaskList
+#         {userId, platform?, appVersion?, appId?, _appId?}
+#         platform 来自 URL 查询参数（小程序 webview 用 ios/android），此时才带
+#         appId/_appId：ios=70、android=60；网页 / 桌面不带 appId。实测 ios 返回 14
+#         条、web / win32 / 无 platform 返回 17 条；桌面端 appVersion 0.5.14 被接受。
+#       ruleType 常量：12 UseExpert / 13 UseSkill / 14 UseScheduleTask /
+#         15 DesktopChat / 16 MiniProgramChat / 17 UseExpertTimes /
+#         18 UseMultipleExpert / 19 UseMultipleSkill / 20 ReviewAnnotation /
+#         22 Knowledge / 23 KnowledgeSecondary / 26 FollowOfficialAccount /
+#         27 FollowServiceAccount。
+#       进度：condition.finishCounts|currentCounts → userTaskRecord.ext 的
+#         finishCounts|currentCounts|finishCount|currentCount → 都没有时
+#         claimable/claimed 视为 totalCounts，其余为 0（本仓 normalize_task 已对齐）。
+#       任务完成动作：todo 调 addUserTask {userId, activityId} 变 doing；doing 不再
+#         调任何接口，网页端按 ruleType 跳路由 / 弹公众号二维码 / 拉起桌面或小程序；
+#         claimable 调 earnUserTaskPoint {userId, userTaskId, activityId}；
+#         claimed 是无按钮的完成态。
+#       去完成入口：condition.path（站内路由，如 /scheduled-tasks，或
+#         https://mobook.me/promotional）、condition.qrCodeUrl（公众号 / 服务号
+#         二维码图片）；本仓暴露为 jump_link（站内路由补 https://www.mobook.me）
+#         与 qr_code_url，并保留 rule_code / rule_name / product_name / skill_name。
+#       网页版过滤缺标题或奖励为负 / 非有限数的任务；本仓保留原行但奖励按 0。
+#   · 活跃地图 / 补签 / 全年活跃：
+#       POST /activity/queryUserActiveStat {userId}
+#         → {userActiveStat:{id, activeDays, makeupCardCounts, redeemCounts,
+#                            startTime, endTime},
+#            userActiveReward:{id, type, status, ext:{point, makeupCardCounts, ...}}}
+#         `activeDays` 是网页上「当前连续活跃天数」；`userActiveReward` 是当前
+#         档位（与 rewards 列表同一形状）。
+#       POST /activity/queryUserActiveRewardList {userActiveStatId}
+#         → [{id, type: 1|2|3, status: 0|1|2|3,
+#             ext:{point, makeupCardCounts, unredeemedTime, redeemTime, useTime}}]
+#         type 1/2/3 = 入门档 / 进阶档 / 巅峰档（网页常量 Day7 / Day14 / Day28，
+#         解锁需连续活跃 7 / 14 / 28 天）；status 0 未解锁（网页映射 disabled/locked，
+#         不是异常）、1 available 可兑换、2 redeemed 已兑换、3 used 已使用。
+#         实测未达标账号三档都是 status=0；本仓状态名改为 locked（原 unknown），
+#         并保留 status_code / unlock_days / reached，重复归一化不再把 status_code
+#         洗成 null。
+#       POST /activity/redeemUserActiveReward {userActiveStatId, userActiveRewardId}
+#         只允许 status=1 的档位；返回更新后的奖励行；网页 toast 读 ext.point 与
+#         ext.makeupCardCounts 报「+N 墨滴 · +N 张补登卡」。
+#       POST /activity/queryUserActiveList {userId, currentMonth?}
+#         currentMonth=true 查当月、false 查全部月份（网页「全年活跃记录」用它）；
+#         返回 [{userActiveRecordId, activeTime:"YYYY-MM-DDTHH:mm:ss", makeup}]。
+#         本仓 task_status 并发取当月：dialogued_days / makeup_days / today_dialogued；
+#         makeup_options 只列「本月已过去且当天未对话」的日期（网页 canMakeup
+#         = 当月 && 非今日 && 当天未对话）。
+#       POST /activity/queryUserYearActiveStat {userId}
+#         → {activeDays, activeRate}；activeRate 是 0–1 小数（网页显示时 ×100）。
+#         本仓暴露为 year_active / active_rate。
+#       POST /activity/makeupUserActiveRecord {userId, makeupTime:"YYYY-MM-DDT00:00:00"}
+#         消耗一张补登卡补登本月漏签日；网页成功后本地 activeDays+1、补登卡-1、
+#         并把当天标成已补登；补登卡不足 / 非当月 / 已对话日由服务端拒绝。
+#         本仓额外在本地拦不存在的日期与未来日期（invalid_makeup_date），不越权
+#         代填当月 / 补登卡资格（以上游为准）。
+#   · 签名布尔值：网页 String(true/false) 是小写；本仓 sign_of 此前用 Python
+#     str(bool) 得到 True/False，现改为 true/false，与 queryUserActiveList 的
+#     currentMonth 等布尔字段一致。

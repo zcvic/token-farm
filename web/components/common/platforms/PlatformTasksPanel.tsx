@@ -350,6 +350,9 @@ export function PlatformTasksPanel({
   const makeupCards = status?.makeup_cards ?? status?.active?.makeup_cards
     ?? activeStat?.makeup_cards ?? activeStat?.makeup_card_counts;
   const activeStatId = activeStat?.stat_id ?? activeStat?.id ?? null;
+  const makeupOptions = status?.makeup_options ?? [];
+  const dialoguedDays = status?.dialogued_days ?? [];
+  const noMakeupCard = typeof makeupCards === 'number' && makeupCards <= 0;
   const endpointErrors = status?.errors ?? [];
 
   return (
@@ -904,6 +907,9 @@ export function PlatformTasksPanel({
                     {t('platforms.tasks.activeDays', {n: activeDays ?? 0})}
                   </span>
                   <span className="tabular-nums">
+                    {t('platforms.tasks.activeMonthDialogued', {n: dialoguedDays.length})}
+                  </span>
+                  <span className="tabular-nums">
                     {t('platforms.tasks.makeupCards', {n: makeupCards ?? 0})}
                   </span>
                 </div>
@@ -952,6 +958,13 @@ export function PlatformTasksPanel({
                               +{reward.makeup_cards} {t('platforms.tasks.makeupCardUnit')}
                             </span>
                           ) : null}
+                          {!available && !redeemed && Number(reward.unlock_days ?? 0) > 0 ? (
+                            <span className="tabular-nums">
+                              {t('platforms.tasks.rewardUnlockHint', {
+                                n: Number(reward.unlock_days),
+                              })}
+                            </span>
+                          ) : null}
                         </div>
                       </div>
                       <Button
@@ -990,19 +1003,38 @@ export function PlatformTasksPanel({
                     void runAction('makeup', {date: makeupDate.trim()});
                   }}
                 >
-                  <Input
-                    type="date"
-                    value={makeupDate}
-                    onChange={(e) => setMakeupDate(e.target.value)}
-                    className="h-8 min-w-[160px] flex-1 rounded-xl text-xs"
-                    disabled={!isAdmin || busy !== ''}
-                    aria-label={t('platforms.tasks.makeupPlaceholder')}
-                  />
+                  {makeupOptions.length > 0 ? (
+                    <Select value={makeupDate} onValueChange={setMakeupDate}>
+                      <SelectTrigger
+                        className="h-8 min-w-[160px] flex-1 rounded-xl text-xs"
+                        aria-label={t('platforms.tasks.makeupPlaceholder')}
+                        disabled={!isAdmin || busy !== '' || noMakeupCard}
+                      >
+                        <SelectValue placeholder={t('platforms.tasks.makeupPlaceholder')} />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {makeupOptions.map((day) => (
+                          <SelectItem key={day} value={day} className="text-xs">
+                            {day}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  ) : (
+                    <Input
+                      type="date"
+                      value={makeupDate}
+                      onChange={(e) => setMakeupDate(e.target.value)}
+                      className="h-8 min-w-[160px] flex-1 rounded-xl text-xs"
+                      disabled={!isAdmin || busy !== '' || noMakeupCard}
+                      aria-label={t('platforms.tasks.makeupPlaceholder')}
+                    />
+                  )}
                   <Button
                     type="submit"
                     size="sm"
                     className="h-8 shrink-0 rounded-full px-3 text-[11px]"
-                    disabled={!isAdmin || busy !== '' || !makeupDate.trim()}
+                    disabled={!isAdmin || busy !== '' || !makeupDate.trim() || noMakeupCard}
                   >
                     {busy === 'makeup' ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
                     {t('platforms.tasks.makeupRun')}
@@ -1178,12 +1210,12 @@ export function PlatformTasksPanel({
                               <span className="truncate text-xs font-medium">
                                 {task.title || task.task_id}
                               </span>
-                              {task.task_type ? (
+                              {(task.task_type || task.rule_name) ? (
                                 <Badge
                                   variant="secondary"
                                   className="rounded-md px-1 text-[9px] font-normal text-muted-foreground"
                                 >
-                                  {task.task_type}
+                                  {task.task_type || task.rule_name}
                                 </Badge>
                               ) : null}
                               {task.done ? (
@@ -1243,25 +1275,38 @@ export function PlatformTasksPanel({
                             {task.done ? (
                               <Check className="h-4 w-4 text-emerald-600" />
                             ) : task.auto ? (
-                              <Button
-                                size="sm"
-                                variant="outline"
-                                className="h-7 rounded-full px-2.5 text-[10px]"
-                                disabled={!isAdmin || busy !== ''}
-                                title={actionHint}
-                                onClick={() =>
-                                  void runAction(
-                                    'complete_task',
-                                    {task_id: task.task_id},
-                                    key,
-                                  )
-                                }
-                              >
-                                {running
-                                  ? <Loader2 className="animate-spin" />
-                                  : <Check />}
-                                {actionLabel}
-                              </Button>
+                              <>
+                                {isMobook && link ? (
+                                  <a
+                                    href={link}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="text-muted-foreground hover:text-foreground"
+                                    title={t('platforms.tasks.growthOpen')}
+                                  >
+                                    <ArrowUpRight className="h-3.5 w-3.5" />
+                                  </a>
+                                ) : null}
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  className="h-7 rounded-full px-2.5 text-[10px]"
+                                  disabled={!isAdmin || busy !== ''}
+                                  title={actionHint}
+                                  onClick={() =>
+                                    void runAction(
+                                      'complete_task',
+                                      {task_id: task.task_id},
+                                      key,
+                                    )
+                                  }
+                                >
+                                  {running
+                                    ? <Loader2 className="animate-spin" />
+                                    : <Check />}
+                                  {actionLabel}
+                                </Button>
+                              </>
                             ) : (
                               <>
                                 <span className="text-[10px] text-muted-foreground">

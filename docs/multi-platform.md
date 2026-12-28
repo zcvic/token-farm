@@ -3735,26 +3735,38 @@ x-runable-device: dweb/a69d4f72ddd711c660237adaf5c76287ac5473f5
 ### 22.3 积分与签到
 
 - 余额：`POST /point/getUserPointAccount`；
-- 签到状态：`POST /activity/getUserCheckinActivity`；
-- 签到领取：`POST /activity/dailyCheckin`；
-- 上游没发奖励就按失败记录，不写今日已签；
+- 签到状态：`POST /activity/getUserCheckinActivity`（桌面端按 `appId` 40 / 200 /
+  210 与 `appVersion` 上报，与客户端一致）；签到领取：`POST /activity/dailyCheckin`
+  （同样带 `appVersion`）。上游 `code=0` 但 `data` 为空按失败（`领取失败，请稍后
+  重新领取`），成功时返回里的 `checkinStat` / `dailyAmount` 优先用于到账与天数；
 - 成长计划任务：`/activity/queryUserTaskList` → `/activity/addUserTask`
-  （领取任务）/ `/activity/earnUserTaskPoint`（领墨滴）；任务需在客户端完成，
-  服务端只展示状态、领取任务与领取已完成奖励；
+  （领取任务）/ `/activity/earnUserTaskPoint`（领墨滴）；任务需在客户端或网页
+  完成，服务端只展示状态、领取任务与领取已完成奖励；
   - 状态语义：`0 Init` 待领取 → 面板给「领取任务」（`action='accept'`）；
-    `1 Doing` 进行中 → 需去客户端实际用一次，标 `manual_reason='client'`；
+    `1 Doing` 进行中 → 需去客户端 / 网页实际用一次，标 `manual_reason='client'`；
     `2 Completed` 已完成 → 给「领取墨滴」（`action='claim'`）；`3 Claimed`
     已领取 → 完成态，无按钮；
-  - 分组按 `activity.activityType`：7/10 → 专家与技能、8 → 效率工具、12 →
-    笔记、9 → 客户端与小程序、11 → 公众号与互动，其余归「其它任务」；
+  - 任务通过 `ruleType` 标记形态（12 使用专家、13 使用技能、14 设置定时任务、
+    15 桌面端对话、16 小程序对话、20 审校批注、22/23 知识库、26/27 关注公众号 /
+    服务号等），面板展示 `rule_name`；`condition.path` / `condition.qrCodeUrl`
+    下发为 `jump_link` / `qr_code_url`，正在进行的任务可一键打开对应网页入口或
+    公众号二维码；
+  - 小程序 webview 的 `platform=ios|android` 会额外带 `appId/_appId`（70 / 60），
+    网页 / 桌面端不带；进度缺省时已完成 / 已领取按满进度、其余按 0；
+  - 分组按 `activity.activityType`：7/10 → 专家与技能、8 → 效率工具、12 → 笔记、
+    9 → 客户端与小程序、11 → 公众号与互动，其余归「其它任务」；
   - 活动过期（`activity.status` 非启用，或 `startTime`/`endTime` 不在当前
     时间窗）判断 `active=false`，标 `manual_reason='expired'`，不再给按钮；
     显式指定过期任务会抛 `task_expired`，批量动作跳过并计入 `skipped_count`；
-- 活跃奖励与补签：`/activity/queryUserActiveStat` →
-  `/activity/queryUserActiveRewardList` → `/activity/redeemUserActiveReward`
-  （Day7/14/28 档位发墨滴 + 补登卡）；`/activity/makeupUserActiveRecord`
-  按 `YYYY-MM-DDT00:00:00` 消耗补登卡补签。任务页支持 `sync` / `checkin` /
-  `complete_task` / `redeem_reward` / `makeup` 动作；
+- 活跃地图与补签：`/activity/queryUserActiveStat` → `/activity/queryUserActiveRewardList`
+  → `/activity/redeemUserActiveReward`（Day7 / Day14 / Day28 档位发墨滴 + 补登卡；
+  档位 `status` 0 未解锁 / 1 可兑换 / 2 已兑换 / 3 已使用，并给出 `unlock_days`
+  与 `reached`）；`/activity/queryUserActiveList` 取当月活跃记录，面板展示本月
+  已对话天数与可补登日期（`makeup_options` 只列本月已过去且当天未对话的日期）；
+  `/activity/queryUserYearActiveStat` 给出全年活跃天数 / 活跃率；补签仍走
+  `/activity/makeupUserActiveRecord`（`YYYY-MM-DDT00:00:00`，消耗补登卡；本地先
+  拦掉不存在与未来日期）。任务页支持 `sync` / `checkin` / `complete_task` /
+  `redeem_reward` / `makeup` 动作；
 - 错误：HTTP 200 + `code=1003`（「1003-额度不足请充值」）统一归
   `402 credits_exhausted`，账号进入积分冷却，组合路线切换其它成员。
 

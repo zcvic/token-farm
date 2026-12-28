@@ -3204,6 +3204,22 @@ export interface PlatformTaskStatus {
   active_rewards?: PlatformActiveReward[];
   /** MoBook：当前可用补登卡数 */
   makeup_cards?: number | null;
+  /** MoBook：当月活跃记录（对话日 / 补登日） */
+  active_records?: PlatformActiveRecord[];
+  /** MoBook：活跃地图所在月份（YYYY-MM） */
+  active_month?: string;
+  /** MoBook：本月已对话日（1-31） */
+  dialogued_days?: number[];
+  /** MoBook：本月补登日（1-31） */
+  makeup_days?: number[];
+  /** MoBook：本月可补登日期（YYYY-MM-DD，已过去的未对话日） */
+  makeup_options?: string[];
+  /** MoBook：今天是否已对话 */
+  today_dialogued?: boolean;
+  /** MoBook：全年活跃统计 */
+  year_active?: PlatformActiveYear | null;
+  /** MoBook：全年活跃率（0-1） */
+  active_rate?: number | null;
   /** DuMate：单路读取失败的明细（面板照常显示其它分段） */
   errors?: PlatformTaskEndpointError[];
 }
@@ -3235,6 +3251,14 @@ export interface PlatformTaskItem {
   active?: boolean;
   /** 不能自动完成的原因（invite / subscription / client / expired），供界面提示 */
   manual_reason?: string;
+  /** MoBook：规则类型码 / 名称（用于「去完成」时提示任务形态） */
+  rule_type?: number | null;
+  rule_code?: string;
+  rule_name?: string;
+  product_name?: string;
+  skill_name?: string;
+  /** MoBook：公众号 / 服务号任务二维码图片地址 */
+  qr_code_url?: string;
   display_terminal?: string[];
   group_code?: string;
   group_name?: string;
@@ -3273,9 +3297,27 @@ export interface PlatformActiveReward {
   status?: string;
   status_code?: number | null;
   available?: boolean;
+  /** 连续活跃天数是否已达到该档位（含已领取 / 已兑换） */
+  reached?: boolean;
+  /** 解锁所需连续活跃天数（7 / 14 / 28） */
+  unlock_days?: number | null;
   ink_drops?: number;
   makeup_cards?: number;
   ext?: Record<string, unknown>;
+}
+
+/** MoBook：当月活跃地图的一条记录。 */
+export interface PlatformActiveRecord {
+  id?: number | string;
+  active_time?: string;
+  makeup?: boolean;
+}
+
+/** MoBook：全年活跃统计（`queryUserYearActiveStat`）。 */
+export interface PlatformActiveYear {
+  active_days?: number;
+  active_rate?: number;
+  raw?: Record<string, unknown>;
 }
 
 /** MoBook：活跃统计（活跃天数 / 补登卡 / 已兑换档位）。 */
@@ -3295,6 +3337,10 @@ export interface PlatformActiveOverview {
   active_days?: number;
   makeup_cards?: number;
   redeem_counts?: number;
+  dialogued_days?: number[];
+  makeup_days?: number[];
+  today_dialogued?: boolean;
+  year_active?: PlatformActiveYear | null;
 }
 
 /** 抽奖状态（DuMate `/activity/growth-plan/draw/status`）。 */

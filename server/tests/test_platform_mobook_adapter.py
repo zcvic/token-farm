@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import datetime
 import importlib
 import json
 import tempfile
@@ -87,6 +88,19 @@ class MoBookClientTest(unittest.TestCase):
         one = client.sign_of({'a': 1, 'b': 2}, 1, '/p')
         two = client.sign_of({'b': 2, 'a': 1}, 1, '/p')
         self.assertEqual(one, two)
+
+    def test_sign_serialises_booleans_like_web(self) -> None:
+        """网页 `String(true)` 是小写：`currentMonth:true` 的签名不能写成 True。"""
+        data = {'userId': 1, 'currentMonth': True}
+        sig = client.sign_of(data, 1700000000000, '/activity/queryUserActiveList')
+        parts = (
+            f'currentMonthtruepath/activity/queryUserActiveList'
+            f'timestamp1700000000000userId1version{C.VERSION}'
+        )
+        import hashlib
+        want = hashlib.md5(
+            (parts + C.APP_SECRET).encode('utf-8')).hexdigest().upper()
+        self.assertEqual(sig, want)
 
     def test_app_key_is_not_account_key(self) -> None:
         """网页公共常量不是账号 Key：不能拿去模型网关（会 401）。"""
@@ -376,6 +390,131 @@ class MoBookClientTest(unittest.TestCase):
                          {'userId': 12345,
                           'makeupTime': '2026-12-23T00:00:00'})
 
+    def test_checkin_activity_app_scope_and_version(self) -> None:
+        """桌面端签到：`appId/_appId` 用桌面作用域并带上 `appVersion`。"""
+        calls: list[tuple[str, dict]] = []
+
+        async def fake_call(path, *, tk, uid, data=None, **kwargs):
+            calls.append((path, dict(data or {})))
+            if path == C.CHECKIN_ACTIVITY_PATH:
+                return {
+                    'activity': {'activityId': 41, 'activityName': '领墨滴',
+                                 'startTime': '2026-12-01 00:00:00',
+                                 'endTime': '2026-12-31 23:59:59'},
+                    'checkinStat': {'checkinStatus': 0, 'checkinDays': 2,
+                                    'totalPoints': 1000},
+                    'activityRule': {
+                        'benefit': {'point': 500, 'previousPoint': 100},
+                        'condition': {'productName': '体验官'},
+                    },
+                }
+            if path == C.CHECKIN_CLAIM_PATH:
+                return {
+                    'activity': {'activityId': 41, 'activityName': '领墨滴'},
+                    'checkinStat': {'checkinStatus': 1, 'checkinDays': 3,
+                                    'totalPoints': 1500},
+                    'activityRule': {'benefit': {'point': 500}},
+                }
+            return None
+
+        with mock.patch.object(client, '_web_call', new=fake_call):
+            activity = asyncio.run(client.checkin_activity(
+                'tk', '12345', app_id=200, app_version='0.5.14'))
+            claimed = asyncio.run(client.claim_checkin(
+                'tk', '12345', 41, app_version='0.5.14'))
+
+        self.assertEqual(activity['claimedToday'], False)
+        self.assertEqual(activity['dailyAmount'], 500)
+        self.assertEqual(activity['previousPoint'], 100)
+        self.assertEqual(activity['productName'], '体验官')
+        self.assertEqual(activity['endTime'], '2026-12-31 23:59:59')
+        updated = client.parse_checkin_activity(claimed)
+        self.assertEqual(updated['claimedToday'], True)
+        self.assertEqual(updated['claimedDays'], 3)
+        self.assertEqual(updated['totalClaimed'], 1500)
+        bodies = [data for _, data in calls]
+        self.assertEqual(bodies[0], {
+            'userId': 12345, 'appId': 200, '_appId': 200,
+            'appVersion': '0.5.14'})
+        self.assertEqual(bodies[1], {
+            'userId': 12345, 'activityId': 41, 'appVersion': '0.5.14'})
+
+    def test_claim_checkin_empty_data_is_failure(self) -> None:
+        async def fake_call(path, *, tk, uid, data=None, **kwargs):
+            return None
+
+        with mock.patch.object(client, '_web_call', new=fake_call):
+            with self.assertRaises(PlatformError) as caught:
+                asyncio.run(client.claim_checkin('tk', '12345', 41))
+        self.assertEqual(caught.exception.code, 'bad_upstream')
+        self.assertIn('领取失败', caught.exception.message)
+
+    def test_fetch_tasks_platform_and_metadata(self) -> None:
+        """小程序平台带 appId；任务行补 path / 二维码 / 规则名 / 进度默认 0。"""
+        calls: list[dict] = []
+
+        async def fake_call(path, *, tk, uid, data=None, **kwargs):
+            calls.append(dict(data or {}))
+            return [{
+                'activity': {'activityId': 44, 'activityName': '关注公众号',
+                             'description': '关注并登录小程序', 'activityType': 11,
+                             'status': 1,
+                             'startTime': '2026-01-01 00:00:00',
+                             'endTime': '2099-01-01 00:00:00'},
+                'activityRule': {
+                    'ruleType': 26, 'benefit': {'point': 500},
+                    'condition': {
+                        'totalCounts': 1, 'qrCodeUrl': 'https://x/qr.png',
+                        'productName': '墨宝', 'agentId': 16, 'productId': 9},
+                },
+                'userTaskRecord': {'id': None, 'status': 0},
+            }]
+
+        with mock.patch.object(client, '_web_call', new=fake_call):
+            web = asyncio.run(client.fetch_tasks('tk', '12345'))
+            ios = asyncio.run(client.fetch_tasks(
+                'tk', '12345', platform='ios', app_version='0.5.14'))
+            mobile = asyncio.run(client.fetch_tasks(
+                'tk', '12345', platform='android'))
+
+        self.assertEqual(calls[0], {'userId': 12345, 'platform': 'web'})
+        self.assertEqual(calls[1], {
+            'userId': 12345, 'platform': 'ios', 'appVersion': '0.5.14',
+            'appId': 70, '_appId': 70})
+        self.assertEqual(calls[2], {
+            'userId': 12345, 'platform': 'android',
+            'appId': 60, '_appId': 60})
+        row = web[0]
+        self.assertEqual(row['rule_code'], 'follow_official_account')
+        self.assertEqual(row['rule_name'], '关注公众号')
+        self.assertEqual(row['qr_code_url'], 'https://x/qr.png')
+        self.assertEqual(row['product_name'], '墨宝')
+        self.assertEqual(row['agent_id'], 16)
+        self.assertEqual(row['product_id'], 9)
+        self.assertEqual(row['progress_current'], 0)
+        self.assertEqual(row['progress_target'], 1)
+        self.assertEqual(ios[0]['progress_current'], 0)
+
+    def test_normalize_active_reward_idempotent_and_locked(self) -> None:
+        raw = {'id': 332274, 'type': 3, 'status': 0,
+               'ext': {'point': 15000, 'makeupCardCounts': 1}}
+        once = client.normalize_active_reward(raw)
+        twice = client.normalize_active_reward(once)
+        self.assertEqual(once['status'], 'locked')
+        self.assertEqual(once['status_code'], 0)
+        self.assertEqual(once['unlock_days'], 28)
+        self.assertFalse(once['reached'])
+        self.assertEqual(twice['status'], 'locked')
+        self.assertEqual(twice['status_code'], 0)
+        self.assertEqual(twice['unlock_days'], 28)
+        self.assertFalse(twice['available'])
+        avail = client.normalize_active_reward({
+            'id': 1, 'type': 1, 'status': 1,
+            'ext': '{"point":50,"makeupCardCounts":1}'})
+        self.assertEqual(avail['status'], 'available')
+        self.assertEqual(avail['unlock_days'], 7)
+        self.assertTrue(avail['reached'])
+
     def test_harness_question_reads_ask_user_chain(self) -> None:
         """智能体反问用户时正文为空、没有 final：问题只在 thought_chain 里。"""
         chain = [{
@@ -580,6 +719,53 @@ class MoBookAdapterTest(unittest.TestCase):
         self.assertFalse(out['already'])
         self.assertEqual(out['earned_credit'], 5)
         self.assertEqual(claimed['id'], 7)
+
+    def test_checkin_desktop_scope_and_claim_response(self) -> None:
+        """桌面账号：签到处带 200/0.5.14；到账 / 天数取签到返回的新状态。"""
+        self._seed(uid='mb_desk', apiKey='', cookie=_COOKIE,
+                   appId='110', platform='win32', appVersion='0.5.14')
+        seen: dict = {}
+        claimed_kwargs: dict = {}
+
+        async def fake_activity(tk, uid, **kwargs):
+            seen.update(kwargs)
+            return {'activityId': 41, 'name': '领墨滴', 'claimedToday': False,
+                    'dailyAmount': 500, 'claimedDays': 2,
+                    'totalClaimed': 1000, 'previousPoint': 100,
+                    'productName': '体验官', 'endTime': '2026-12-31 23:59:59'}
+
+        async def fake_claim(tk, uid, activity_id, **kwargs):
+            claimed_kwargs.update(kwargs)
+            return {
+                'activity': {'activityId': 41, 'activityName': '领墨滴'},
+                'checkinStat': {'checkinStatus': 1, 'checkinDays': 3,
+                                'totalPoints': 1500},
+                'activityRule': {'benefit': {'point': 500}},
+            }
+
+        with mock.patch.object(client, 'checkin_activity', new=fake_activity), \
+                mock.patch.object(client, 'claim_checkin', new=fake_claim):
+            out = asyncio.run(self.adapter.checkin('mb_desk'))
+        self.assertEqual(seen.get('app_id'), 200)
+        self.assertEqual(seen.get('app_version'), '0.5.14')
+        self.assertEqual(claimed_kwargs.get('app_version'), '0.5.14')
+        self.assertTrue(out['ok'])
+        self.assertEqual(out['earned_credit'], 500)
+        self.assertEqual(out['continuous_days'], 3)
+        self.assertEqual(out['total_claimed'], 1500)
+
+    def test_makeup_rejects_invalid_and_future_dates(self) -> None:
+        self._seed()
+        tomorrow = (datetime.date.today()
+                    + datetime.timedelta(days=1)).isoformat()
+        with self.assertRaises(PlatformError) as bad:
+            asyncio.run(self.adapter.run_task('mb_1', 'makeup',
+                                              date='2026-02-31'))
+        self.assertEqual(bad.exception.code, 'invalid_makeup_date')
+        with self.assertRaises(PlatformError) as future:
+            asyncio.run(self.adapter.run_task('mb_1', 'makeup',
+                                              date=tomorrow))
+        self.assertEqual(future.exception.code, 'invalid_makeup_date')
 
     def test_checkin_no_activity(self) -> None:
         self._seed()
@@ -810,11 +996,25 @@ class MoBookAdapterTest(unittest.TestCase):
         }
         raw_reward = {'id': 21, 'type': 1, 'status': 1,
                       'ext': '{"point":50,"makeupCardCounts":1}'}
+        locked_reward = {'id': 22, 'type': 3, 'status': 0,
+                         'ext': '{"point":150,"makeupCardCounts":1}'}
+        today = datetime.date.today()
+        records = [
+            {'userActiveRecordId': 1,
+             'activeTime': f'{today.year:04d}-{today.month:02d}-01T10:00:00',
+             'makeup': False},
+            {'userActiveRecordId': 2,
+             'activeTime': f'{today.year:04d}-{today.month:02d}-02T10:00:00',
+             'makeup': True},
+        ]
+        seen_checkin: dict = {}
 
         async def fake_activity(tk, uid, **kwargs):
+            seen_checkin.update(kwargs)
             return {'activityId': 7, 'name': '签到', 'claimedToday': False,
                     'claimedDays': 3, 'totalClaimed': 15,
-                    'dailyAmount': 5}
+                    'dailyAmount': 5, 'productName': '体验官',
+                    'endTime': '2026-12-31 23:59:59'}
 
         async def fake_tasks(tk, uid, **kwargs):
             return [raw_task]
@@ -826,18 +1026,33 @@ class MoBookAdapterTest(unittest.TestCase):
 
         async def fake_rewards(tk, uid, stat_id, **kwargs):
             self.assertEqual(stat_id, 88)
-            return [raw_reward]
+            return [raw_reward, locked_reward]
+
+        async def fake_records(tk, uid, **kwargs):
+            self.assertTrue(kwargs.get('current_month'))
+            return records
+
+        async def fake_year(tk, uid, **kwargs):
+            return {'active_days': 12, 'active_rate': 0.25, 'raw': {}}
 
         with mock.patch.object(client, 'checkin_activity', new=fake_activity), \
                 mock.patch.object(client, 'fetch_tasks', new=fake_tasks), \
                 mock.patch.object(client, 'fetch_active_stat', new=fake_stat), \
                 mock.patch.object(client, 'fetch_active_rewards',
-                                  new=fake_rewards):
+                                  new=fake_rewards), \
+                mock.patch.object(client, 'fetch_active_records',
+                                  new=fake_records), \
+                mock.patch.object(client, 'fetch_year_active_stat',
+                                  new=fake_year):
             out = asyncio.run(self.adapter.task_status('mb_1'))
 
         self.assertTrue(self.adapter.supports_tasks())
+        # 未登记 appId 的网页账号按 40 发；桌面端 appId=110 的账号另见下测。
+        self.assertEqual(seen_checkin.get('app_id'), 40)
+        self.assertEqual(seen_checkin.get('app_version'), '')
         self.assertEqual(out['checkin']['already'], False)
         self.assertEqual(out['checkin']['continuous_days'], 3)
+        self.assertEqual(out['checkin']['product_name'], '体验官')
         task = out['tasks'][0]
         self.assertEqual(task['task_id'], '11')
         self.assertEqual(task['title'], '每日对话')
@@ -852,12 +1067,34 @@ class MoBookAdapterTest(unittest.TestCase):
         reward = out['active_rewards'][0]
         self.assertEqual(reward['reward_id'], 21)
         self.assertEqual(reward['status'], 'available')
+        self.assertEqual(reward['status_code'], 1)
+        self.assertEqual(reward['unlock_days'], 7)
+        self.assertTrue(reward['reached'])
         self.assertEqual(reward['ink_drops'], 50)
         self.assertEqual(reward['makeup_cards'], 1)
+        locked = out['active_rewards'][1]
+        self.assertEqual(locked['status'], 'locked')
+        self.assertEqual(locked['status_code'], 0)
+        self.assertEqual(locked['unlock_days'], 28)
+        self.assertFalse(locked['reached'])
+        # 活跃地图：本月 1 日已对话、2 日补登；今天已对话则不在可补登日期里。
+        self.assertEqual(out['dialogued_days'], [1, 2])
+        self.assertEqual(out['makeup_days'], [2])
+        self.assertEqual(out['active_month'],
+                         f'{today.year:04d}-{today.month:02d}')
+        self.assertEqual(out['today_dialogued'], today.day in (1, 2))
+        self.assertEqual(out['year_active']['active_days'], 12)
+        self.assertEqual(out['active_rate'], 0.25)
+        expected_options = [
+            f'{today.year:04d}-{today.month:02d}-{day:02d}'
+            for day in range(1, today.day) if day not in (1, 2)]
+        self.assertEqual(out['makeup_options'], expected_options)
         self.assertEqual(out['errors'], [])
         cached = store.read_account('mb_1')['taskCache']
         self.assertEqual(cached['tasks'][0]['task_id'], '11')
         self.assertEqual(cached['activeRewards'][0]['reward_id'], 21)
+        self.assertEqual(cached['activeRecords'], records)
+        self.assertEqual(cached['yearActive']['active_days'], 12)
 
     def test_expired_cookie_refreshes_from_bot_token_for_tasks(self) -> None:
         """桌面端 Cookie 库里的 `_tk` 过期但 `botToken` 仍有效：先换新再读任务。"""
@@ -892,19 +1129,37 @@ class MoBookAdapterTest(unittest.TestCase):
         async def fake_rewards(tk, uid, stat_id, **kwargs):
             return []
 
+        async def fake_records(tk, uid, **kwargs):
+            return []
+
+        async def fake_year(tk, uid, **kwargs):
+            return {'active_days': 0, 'active_rate': 0.0, 'raw': {}}
+
+        seen_app: dict = {}
+
+        async def fake_activity_with_scope(tk, uid, **kwargs):
+            seen_app.update(kwargs)
+            return await fake_activity(tk, uid, **kwargs)
+
         with mock.patch.object(client, 'exchange_user_token',
                                new=fake_exchange), \
                 mock.patch.object(client, 'checkin_activity',
-                                  new=fake_activity), \
+                                  new=fake_activity_with_scope), \
                 mock.patch.object(client, 'fetch_tasks', new=fake_tasks), \
                 mock.patch.object(client, 'fetch_active_stat', new=fake_stat), \
                 mock.patch.object(client, 'fetch_active_rewards',
-                                  new=fake_rewards):
+                                  new=fake_rewards), \
+                mock.patch.object(client, 'fetch_active_records',
+                                  new=fake_records), \
+                mock.patch.object(client, 'fetch_year_active_stat',
+                                  new=fake_year):
             out = asyncio.run(self.adapter.task_status('mb_exp'))
 
         self.assertEqual(len(exchanges), 1)
         self.assertEqual(exchanges[0]['bot'], 'btk_1')
         self.assertTrue(exchanges[0]['force'])
+        self.assertEqual(seen_app.get('app_id'), 200)
+        self.assertEqual(seen_app.get('app_version'), '')
         self.assertEqual(out['errors'], [])
         self.assertTrue(out['checkin']['checked_in'])
         saved = store.read_account('mb_exp')
@@ -1365,6 +1620,42 @@ class MoBookGrowthTaskViewTest(unittest.TestCase):
             userTaskRecord={'id': 99, 'status': 3}))
         self.assertTrue(view['done'])
         self.assertFalse(view['auto'])
+
+    def test_task_view_exposes_rule_and_jump_target(self) -> None:
+        """doing / todo 都能看到规则类型与去完成入口（path / 公众号二维码）。"""
+        view = self.module._task_view(self._raw(
+            userTaskRecord={'id': 99, 'status': 1},
+            activityRule={
+                'ruleType': 14, 'benefit': {'point': 300},
+                'condition': {'totalCounts': 1, 'productName': '定时任务',
+                              'path': '/scheduled-tasks'},
+            }))
+        self.assertEqual(view['rule_type'], 14)
+        self.assertEqual(view['rule_code'], 'use_schedule_task')
+        self.assertEqual(view['rule_name'], '设置定时任务')
+        self.assertEqual(view['product_name'], '定时任务')
+        self.assertEqual(view['jump_link'],
+                         'https://www.mobook.me/scheduled-tasks')
+        self.assertEqual(view['progress_current'], 0)
+
+        qr = self.module._task_view(self._raw(
+            activityRule={
+                'ruleType': 26, 'benefit': {'point': 500},
+                'condition': {'totalCounts': 1,
+                              'qrCodeUrl': 'https://x/follow.png'},
+            }))
+        self.assertEqual(qr['rule_code'], 'follow_official_account')
+        self.assertEqual(qr['qr_code_url'], 'https://x/follow.png')
+        self.assertEqual(qr['jump_link'], 'https://x/follow.png')
+
+        external = self.module._task_view(self._raw(
+            activityRule={
+                'ruleType': 15, 'benefit': {'point': 100},
+                'condition': {'totalCounts': 1,
+                              'path': 'https://mobook.me/promotional'},
+            }))
+        self.assertEqual(external['jump_link'],
+                         'https://mobook.me/promotional')
 
     def test_expired_activity_disables_action(self) -> None:
         view = self.module._task_view(self._raw(

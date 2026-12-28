@@ -87,6 +87,7 @@ DEFAULT_AGENT_ID = 13
 POINT_PATH = '/point/getUserPointAccount'
 CHECKIN_ACTIVITY_PATH = '/activity/getUserCheckinActivity'
 CHECKIN_CLAIM_PATH = '/activity/dailyCheckin'
+CHECKIN_POPUP_PATH = '/activity/getUserCheckinPopup'
 USER_PATH = '/user/getUserById'
 API_KEY_CONFIG_PATH = '/organization/getApiKeyConfigDetail'
 # 成长计划任务：查清单 → 领取任务（add）→ 完成后领取墨滴（earn）。
@@ -95,10 +96,54 @@ ADD_USER_TASK_PATH = '/activity/addUserTask'
 EARN_USER_TASK_POINT_PATH = '/activity/earnUserTaskPoint'
 # 活跃（签到）统计 / 档位奖励兑换 / 补签（补登）。
 ACTIVE_STAT_PATH = '/activity/queryUserActiveStat'
+ACTIVE_YEAR_STAT_PATH = '/activity/queryUserYearActiveStat'
 ACTIVE_LIST_PATH = '/activity/queryUserActiveList'
 ACTIVE_REWARD_LIST_PATH = '/activity/queryUserActiveRewardList'
 REDEEM_ACTIVE_REWARD_PATH = '/activity/redeemUserActiveReward'
 MAKEUP_ACTIVE_RECORD_PATH = '/activity/makeupUserActiveRecord'
+
+# 网页 bundle（桌面客户端 0.5.14 内嵌 12252240-release-0ec9e89）实测补充：
+#   · 成长任务 `queryUserTaskList`：Web / 桌面只带 userId（+ 可选 appVersion）；
+#     小程序 webview 的 `platform=ios|android` 才附带 appId/_appId（70 / 60）。
+TASK_PLATFORM_APP_IDS = {'ios': 70, 'android': 60}
+#   · 活跃奖励档位：type 1/2/3 → 名称与解锁所需连续活跃天数（7 / 14 / 28）。
+ACTIVE_REWARD_TIERS = {
+    1: ('入门档', 7),
+    2: ('进阶档', 14),
+    3: ('巅峰档', 28),
+}
+ACTIVE_MONTH_DAYS = 28
+#   · 成长任务 ruleType（网页常量 UseExpert…FollowServiceAccount）。
+TASK_RULE_TYPES = {
+    12: 'use_expert',
+    13: 'use_skill',
+    14: 'use_schedule_task',
+    15: 'desktop_chat',
+    16: 'mini_program_chat',
+    17: 'use_expert_times',
+    18: 'use_multiple_expert',
+    19: 'use_multiple_skill',
+    20: 'review_annotation',
+    22: 'knowledge',
+    23: 'knowledge_secondary',
+    26: 'follow_official_account',
+    27: 'follow_service_account',
+}
+TASK_RULE_LABELS = {
+    12: '使用专家',
+    13: '使用技能',
+    14: '设置定时任务',
+    15: '桌面端对话',
+    16: '小程序对话',
+    17: '使用专家',
+    18: '使用多个专家',
+    19: '使用多个技能',
+    20: '审校批注',
+    22: '个人知识库',
+    23: '知识库',
+    26: '关注公众号',
+    27: '关注服务号',
+}
 # 兼容按「任务 / 奖励」命名的常量别名。
 TASK_LIST_PATH = QUERY_TASK_LIST_PATH
 ADD_TASK_PATH = ADD_USER_TASK_PATH

@@ -35,16 +35,30 @@ from ..creditcooling import is_quota_message
 from . import constants as C
 
 __all__ = ['sign_of', 'chat', 'open_chat', 'fetch_models', 'fetch_balance',
-           'checkin_activity', 'claim_checkin', 'fetch_user', 'fetch_model_show',
+           'checkin_activity', 'claim_checkin', 'fetch_checkin_popup',
+           'parse_checkin_activity', 'fetch_user', 'fetch_model_show',
            'fetch_bots', 'fetch_api_key', 'fetch_api_key_config',
            'exchange_user_token', 'app_id_for_api', 'ensure_bot',
            'assistant_text', 'harness_question', 'prompt_from_messages',
-           'agent_chat', 'token_expires_at', 'token_needs_refresh']
+           'agent_chat', 'token_expires_at', 'token_needs_refresh',
+           'fetch_tasks', 'accept_task', 'claim_task_points',
+           'fetch_active_stat', 'fetch_active_rewards', 'fetch_active_records',
+           'fetch_year_active_stat', 'redeem_active_reward',
+           'makeup_active_record']
 
 
 # ── 签名 ────────────────────────────────────────────────────
 def _md5(text: str) -> str:
     return hashlib.md5(text.encode('utf-8')).hexdigest().upper()
+
+
+def _sign_text(value: object) -> str:
+    """签名里的值文本：与网页 `String(value)` 一致（布尔是小写 true/false）。"""
+    if isinstance(value, bool):
+        return 'true' if value else 'false'
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+    return str(value)
 
 
 def sign_of(data: dict, timestamp: int, path: str, *,
@@ -57,9 +71,7 @@ def sign_of(data: dict, timestamp: int, path: str, *,
         value = merged[key]
         if value is None:
             continue
-        text = json.dumps(value, ensure_ascii=False, separators=(',', ':')) \
-            if isinstance(value, (dict, list)) else str(value)
-        parts.append(f'{key}{text}')
+        parts.append(f'{key}{_sign_text(value)}')
     return _md5(''.join(parts) + secret)
 
 
@@ -762,44 +774,97 @@ async def fetch_balance(tk: str, uid: str, *, proxy: str | None = None,
     return {'amount': amount, 'accountId': data.get('id') or 0}
 
 
-async def checkin_activity(tk: str, uid: str, *, proxy: str | None = None,
-                           timeout: float = C.WEB_TIMEOUT,
-                           **ctx) -> dict | None:
-    data = await _web_call(C.CHECKIN_ACTIVITY_PATH, tk=tk, uid=uid,
-                           data={'userId': int(uid) if str(uid).isdigit() else 0,
-                                 'appId': C.APP_ID, '_appId': C.APP_ID},
-                           proxy=proxy, timeout=timeout, **ctx)
+def parse_checkin_activity(data: object) -> dict | None:
+    """`getUserCheckinActivity` / `dailyCheckin` 的 data → 归一化签到活动。
+
+    桌面客户端网页版（0.5.14）只认 `activity.activityId` 非空的响应；`dailyCheckin`
+    成功时返回同形状的对象（含更新后的 `checkinStat`），可复用同一解析。
+    """
     data = data if isinstance(data, dict) else {}
     activity = data.get('activity')
     if not isinstance(activity, dict) or activity.get('activityId') is None:
         return None
     stat = data.get('checkinStat') if isinstance(data.get('checkinStat'),
                                                  dict) else {}
-    benefit = data.get('activityRule') if isinstance(data.get('activityRule'),
-                                                     dict) else {}
-    daily = benefit.get('benefit') or benefit.get('activityBenefit') or {}
-    daily_amount = 0
+    rule = data.get('activityRule') if isinstance(data.get('activityRule'),
+                                                  dict) else {}
+    daily = rule.get('benefit') if isinstance(rule.get('benefit'), dict) else {}
+    if not daily:
+        fallback = rule.get('activityBenefit')
+        daily = fallback if isinstance(fallback, dict) else {}
+    condition = rule.get('condition') if isinstance(rule.get('condition'),
+                                                    dict) else {}
     try:
-        daily_amount = int((daily or {}).get('point') or 0)
+        daily_amount = int(daily.get('point') or 0)
     except (TypeError, ValueError):
         daily_amount = 0
+    try:
+        previous_point = int(daily.get('previousPoint') or 0)
+    except (TypeError, ValueError):
+        previous_point = 0
+    activity_id = _int_or_none(activity.get('activityId'))
+    if activity_id is None:
+        return None
     return {
-        'activityId': int(activity.get('activityId')),
-        'name': str(activity.get('activityName') or ''),
-        'claimedToday': int(stat.get('checkinStatus') or 0) == 1,
-        'claimedDays': int(stat.get('checkinDays') or 0),
-        'totalClaimed': int(stat.get('totalPoints') or 0),
+        'activityId': int(activity_id),
+        'name': str(activity.get('activityName') or '').strip(),
+        'claimedToday': _int(stat.get('checkinStatus'), 0) == 1,
+        'claimedDays': _int(stat.get('checkinDays'), 0),
+        'totalClaimed': _int(stat.get('totalPoints'), 0),
         'dailyAmount': daily_amount,
+        'previousPoint': previous_point,
+        'productName': str(condition.get('productName') or '').strip(),
+        'startTime': str(activity.get('startTime') or '').strip(),
+        'endTime': str(activity.get('endTime') or '').strip(),
     }
+
+
+async def checkin_activity(tk: str, uid: str, *, proxy: str | None = None,
+                           timeout: float = C.WEB_TIMEOUT,
+                           app_id: object = None,
+                           app_version: object = '',
+                           **ctx) -> dict | None:
+    """签到活动状态；`appId/_appId` 与桌面端一致（网页 40 / Win 200 / Mac 210）。"""
+    scope = _int(app_id, C.APP_ID) or C.APP_ID
+    data: dict[str, object] = {
+        'userId': _uid_value(uid), 'appId': scope, '_appId': scope,
+    }
+    version = str(app_version or '').strip()
+    if version:
+        data['appVersion'] = version
+    payload = await _web_call(C.CHECKIN_ACTIVITY_PATH, tk=tk, uid=uid,
+                              data=data, proxy=proxy, timeout=timeout, **ctx)
+    return parse_checkin_activity(payload)
 
 
 async def claim_checkin(tk: str, uid: str, activity_id: int, *,
                         proxy: str | None = None,
-                        timeout: float = C.WEB_TIMEOUT, **ctx) -> object:
-    return await _web_call(C.CHECKIN_CLAIM_PATH, tk=tk, uid=uid,
-                           data={'userId': int(uid) if str(uid).isdigit() else 0,
-                                 'activityId': int(activity_id)},
+                        timeout: float = C.WEB_TIMEOUT,
+                        app_version: object = '',
+                        **ctx) -> object:
+    """每日签到；`appVersion` 随桌面端带上。上游 code=0 但 data 为空不算成功。"""
+    data: dict[str, object] = {
+        'userId': _uid_value(uid), 'activityId': int(activity_id),
+    }
+    version = str(app_version or '').strip()
+    if version:
+        data['appVersion'] = version
+    payload = await _web_call(C.CHECKIN_CLAIM_PATH, tk=tk, uid=uid,
+                              data=data, proxy=proxy, timeout=timeout, **ctx)
+    if not payload:
+        raise PlatformError('领取失败，请稍后重新领取', status=502,
+                            code='bad_upstream')
+    return payload
+
+
+async def fetch_checkin_popup(tk: str, uid: str, *, proxy: str | None = None,
+                              timeout: float = C.WEB_TIMEOUT,
+                              **ctx) -> bool:
+    """是否显示每日签到弹窗（`popupDailyCheckin`）；只作提示，不参与签到判定。"""
+    data = await _web_call(C.CHECKIN_POPUP_PATH, tk=tk, uid=uid,
+                           data={'userId': _uid_value(uid)},
                            proxy=proxy, timeout=timeout, **ctx)
+    return isinstance(data, dict) and data.get('popupDailyCheckin') is True
 
 
 # ── 成长计划任务 / 活跃奖励 / 补签 ──────────────────────────
@@ -831,7 +896,10 @@ def _json_dict(value: object) -> dict:
 
 _TASK_STATUS = {0: 'todo', 1: 'doing', 2: 'claimable', 3: 'claimed'}
 _REWARD_STATUS = {1: 'available', 2: 'redeemed', 3: 'used'}
-_REWARD_TIERS = {1: '入门档', 2: '进阶档', 3: '巅峰档'}
+_REWARD_TIERS = {k: v[0] for k, v in C.ACTIVE_REWARD_TIERS.items()}
+_REWARD_UNLOCK_DAYS = {k: v[1] for k, v in C.ACTIVE_REWARD_TIERS.items()}
+_REWARD_STATUS_CODES = {'available': 1, 'redeemed': 2, 'used': 3}
+_REWARD_STATUS_VALUES = frozenset({'available', 'redeemed', 'used', 'locked'})
 
 
 def _wall_time(value: object) -> float:
@@ -918,10 +986,15 @@ def normalize_task(row: object, index: int = 0) -> dict | None:
             current = _int_or_none(ext.get(key))
             if current is not None:
                 break
-    if target and current is not None:
+    if current is None:
+        # 网页版 zs()：没有进度字段时，已完成 / 已领取按满进度算，其余为 0。
+        current = target if (
+            target and status in ('claimable', 'claimed')) else 0
+    if target:
         current = min(current, target)
-    elif status in ('claimable', 'claimed') and target:
-        current = target
+    rule_type = _int_or_none(rule.get('ruleType'))
+    path = str(condition.get('path') or '').strip()
+    qr_code_url = str(condition.get('qrCodeUrl') or '').strip()
     out.update({
         'id': str(activity_id if activity_id is not None
                   else (rule_id if rule_id is not None else index)),
@@ -936,8 +1009,16 @@ def normalize_task(row: object, index: int = 0) -> dict | None:
         'reward_points': int(reward),
         'reward_ink_drops': int(reward),
         'claimed_points': int(ext_point or 0),
-        'rule_type': _int_or_none(rule.get('ruleType')),
+        'rule_type': rule_type,
+        'rule_code': C.TASK_RULE_TYPES.get(rule_type, ''),
+        'rule_name': C.TASK_RULE_LABELS.get(rule_type, ''),
         'activity_type': _int_or_none(activity.get('activityType')),
+        'path': path,
+        'qr_code_url': qr_code_url,
+        'product_name': str(condition.get('productName') or '').strip(),
+        'skill_name': str(condition.get('skillName') or '').strip(),
+        'product_id': _int_or_none(condition.get('productId')),
+        'agent_id': _int_or_none(condition.get('agentId')),
         'progress_current': current,
         'progress_target': target,
         'sort_no': _int_or_none(out.get('sort')),
@@ -951,11 +1032,23 @@ def normalize_task(row: object, index: int = 0) -> dict | None:
 async def fetch_tasks(tk: str, uid: str, *, platform: str = 'web',
                       app_version: str = '', proxy: str | None = None,
                       timeout: float = C.WEB_TIMEOUT, **ctx) -> list[dict]:
-    """成长计划任务清单（`/activity/queryUserTaskList`）。"""
-    data: dict[str, object] = {'userId': _uid_value(uid),
-                               'platform': platform or 'web'}
-    if str(app_version or '').strip():
-        data['appVersion'] = str(app_version).strip()
+    """成长计划任务清单（`/activity/queryUserTaskList`）。
+
+    网页 / 桌面端只带 `userId` 与可选的 `platform` / `appVersion`；`platform` 为
+    `ios` / `android`（小程序 webview）时额外带上 `appId/_appId`（70 / 60），
+    与客户端网页版 `kn()` 一致。
+    """
+    plat = str(platform or '').strip().lower()
+    data: dict[str, object] = {'userId': _uid_value(uid)}
+    if plat:
+        data['platform'] = plat
+    version = str(app_version or '').strip()
+    if version:
+        data['appVersion'] = version
+    scope = C.TASK_PLATFORM_APP_IDS.get(plat)
+    if scope is not None:
+        data['appId'] = scope
+        data['_appId'] = scope
     rows = await _web_call(C.QUERY_TASK_LIST_PATH, tk=tk, uid=uid, data=data,
                            proxy=proxy, timeout=timeout, **ctx)
     out: list[dict] = []
@@ -991,22 +1084,41 @@ async def claim_task_points(tk: str, uid: str, user_task_id: object,
 
 
 def normalize_active_reward(row: object, index: int = 0) -> dict | None:
-    """活跃档位奖励（入门/进阶/巅峰）→ 保留原字段 + 归一化字段。"""
+    """活跃档位奖励（入门/进阶/巅峰）→ 保留原字段 + 归一化字段。
+
+    幂等：已经归一化过的行（`status` 是字符串）再次进入时保留 `status_code`
+    ——否则 `status=0`（未解锁）会被 `_int_or_none('locked')` 洗成 `None`。
+    """
     if not isinstance(row, dict):
         return None
     out = dict(row)
-    ext = _json_dict(row.get('ext'))
+    ext = row.get('ext') if isinstance(row.get('ext'), dict) \
+        else _json_dict(row.get('ext'))
     raw_id = row.get('id')
     if raw_id is None:
         raw_id = row.get('userActiveRewardId')
     if raw_id is None:
         raw_id = row.get('rewardId')
     reward_id = _int_or_none(raw_id) or 0
-    type_num = _int_or_none(row.get('type'))
-    status_code = _int_or_none(row.get('status'))
-    name = _REWARD_TIERS.get(type_num)
+    raw_type = _int_or_none(row.get('type'))
+    type_num = raw_type if raw_type is not None \
+        else _int_or_none(row.get('reward_type'))
+    raw_status = row.get('status')
+    if isinstance(raw_status, str) \
+            and raw_status.strip().lower() in _REWARD_STATUS_VALUES:
+        status = raw_status.strip().lower()
+        status_code = _int_or_none(row.get('status_code'))
+        if status_code is None:
+            status_code = _REWARD_STATUS_CODES.get(status)
+    else:
+        status_code = _int_or_none(raw_status)
+        status = _REWARD_STATUS.get(status_code, 'locked')
+    unlocked = status in ('available', 'redeemed', 'used')
+    unlock_days = _REWARD_UNLOCK_DAYS.get(type_num)
+    name = str(row.get('name') or row.get('reward_name')
+               or row.get('rewardName') or '').strip()
     if not name:
-        name = str(row.get('name') or row.get('rewardName') or '').strip() \
+        name = _REWARD_TIERS.get(type_num) \
             or (f'奖励 {type_num}' if type_num else '活跃奖励')
     out.update({
         'id': str(raw_id if raw_id is not None else index),
@@ -1015,9 +1127,11 @@ def normalize_active_reward(row: object, index: int = 0) -> dict | None:
         'type': type_num,
         'name': name,
         'reward_name': name,
-        'status': _REWARD_STATUS.get(status_code, 'unknown'),
+        'status': status,
         'status_code': status_code,
         'available': status_code == 1,
+        'reached': unlocked,
+        'unlock_days': unlock_days,
         'ink_drops': int(_int_or_none(ext.get('point')) or 0),
         'makeup_cards': int(_int_or_none(ext.get('makeupCardCounts')) or 0),
         'ext': ext,
@@ -1078,6 +1192,27 @@ async def fetch_active_rewards(tk: str, uid: str, stat_id: object, *,
         if reward is not None:
             out.append(reward)
     return out
+
+
+async def fetch_year_active_stat(tk: str, uid: str, *, proxy: str | None = None,
+                                 timeout: float = C.WEB_TIMEOUT,
+                                 **ctx) -> dict:
+    """全年活跃统计（`/activity/queryUserYearActiveStat`）：`{activeDays, activeRate}`。"""
+    data = await _web_call(C.ACTIVE_YEAR_STAT_PATH, tk=tk, uid=uid,
+                           data={'userId': _uid_value(uid)},
+                           proxy=proxy, timeout=timeout, **ctx)
+    raw = data if isinstance(data, dict) else {}
+    days = _int_or_none(raw.get('activeDays'))
+    rate = raw.get('activeRate')
+    try:
+        rate_value = float(rate) if rate is not None else 0.0
+    except (TypeError, ValueError):
+        rate_value = 0.0
+    return {
+        'active_days': int(days or 0),
+        'active_rate': max(0.0, rate_value),
+        'raw': raw,
+    }
 
 
 async def redeem_active_reward(tk: str, uid: str, stat_id: object,
@@ -1142,6 +1277,8 @@ add_user_task = accept_task
 earn_user_task_point = claim_task_points
 query_user_active_stat = fetch_active_stat
 fetch_user_active_stat = fetch_active_stat
+query_user_year_active_stat = fetch_year_active_stat
+fetch_user_year_active_stat = fetch_year_active_stat
 query_user_active_rewards = fetch_active_rewards
 query_user_active_reward_list = fetch_active_rewards
 fetch_active_reward_list = fetch_active_rewards
