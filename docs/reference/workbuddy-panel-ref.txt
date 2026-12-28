@@ -1429,30 +1429,93 @@
 #     chatStatsReader 也还没有 `finishReason` / `sawToolCalls` / `stripToolCallNames`
 #     （这些均属本仓未移植的中间版本）。无落点，0 取；若后续补齐该批 Go 观测/错误
 #     分类能力，可再回头取这三条。
-#
-# 2026-12-27 同步（upstream 3b52a5f62a..9b6c8f0adc；misakano 2ab3239bfb..4ea2c1644a）
-#   · 已取 `06bc73efd76` + `364e6672a7d` 的设备令牌约束（协议事实）：真机 v3 令牌实测
-#     1.2~1.3KB（超过旧 1KB 上限），文件上限改 4KB（留 64B 给尾部空白，trim 后再判长）；
-#     token 必须是可见 ASCII（0x21..0x7e），含控制字符 / 空白 / 换行一律拒绝（防头注入）；
-#     路径是目录时拒绝；文件缓存 TTL 5 分钟 → 1 分钟（外部供给器刷新间隔 10s~1min）。
-#     落点 upstream/internal/upstream/device_token.go（DeviceTokenMaxLen、
-#     ValidDeviceToken、readTrimmedFile）、client.go / headers.go 注释；回归
-#     upstream/internal/upstream/device_token_test.go 的 TestDeviceTokenFileAcceptsRealV3Length。
-#     **有意偏离**：不采用参考仓的「DeviceTokenFile 配置后文件优先」——本仓无外部供给器
-#     持续刷新，每号 auth 落盘的新鲜 token 优先（保持 auth > config > file）。
-#   · **未取** `f3da05d581d` + `4ea2c1644a0`（X-Device-Token 社区方案全量：内存推送 API、
-#     按号目录 `<dir>/<uid>.txt`、DeviceTokenIntl 默认只 CN 发、5 秒热读缓存、配置热生效、
-#     内置 turing-sdk 供给器与 native-only 回落）：依赖本机官方 turing-sdk / Wine 生成器
-#     与 internal/panel（本仓无该模块），且是中等规模 Go 变更，留作候选、单独批次按真机
-#     复核。协议事实先记档：国际版默认不发 X-Device-Token（避免多号共用设备令牌被关联，
-#     配 `device_token_intl` 才发）；目录模式缺号不回退；登录 `/v2/plugin/auth/token`
-#     在配置设备令牌时也带 X-Device-Token 并把令牌随账号入盘。
-#   · **未取** `52d33aba543`（归档记逻辑状态、事件结果按 outcome 判成功）：落在
-#     internal/panel 与本仓没有的 requestTrace/logging.go 观测能力（本仓 upstream/
-#     internal/server/logging.go 无 requestTrace），无落点，0 取。
-#   · **未取** upstream `d1489201a49`（v2.13.2 版本号）、`32b57c129ed`（路由编辑器 /
-#     移动端价格与更新状态 UI）、`75a914e807e`（按 Docker 挂载重载代理与路由/绑定完整性，
-#     跨 20 文件含 dev 补丁）、`5ea1ff28cbe`（OpenRC 检测与更新重启协调）、
-#     `b685eea7d9b` + `07ef3a24b6a` + `0adb8e15101`（Kimi K3.2 Flash 带日期价目、
-#     聚合与重建保留用量；本仓 pricing.py 尚无按模型 effective_from / validate_override，
-#     且 db 重建口径改动大）：产品 UI / 部署大改 / 版本线独立 / 定价单独批次，留作候选。
+
+
+# 2026-12-28 同步（upstream 3b52a5f62a..32b57c129e；misakano 2ab3239bfb..d221c721fc）
+#   · 已取 upstream 0adb8e1510 / 07ef3a24b6 / b685eea7d9（计费价目与用量重建）：
+#       - pricing.json 补 kimi-k3.2-flash（2026-12-22 起、cache_hit 0.04 / cache_miss 2.0 /
+#         output 8.0，source 链接）。pricing.py：validate_override 统一校验（YYYY-MM-DD
+#         规范化、峰谷/节假日结构、非负有限数字），model 级 effective_from 独立过滤；
+#         describe 暴露 override_invalid，_read_override 冷读并发保护与旧坏配置保留
+#         可编辑，version_for 过滤未来价，cost_with_prices 复算入口。
+#       - db.py：recording_usage() 记账范围；bump_usage(mapped_model=) 按实际映射模型计价、
+#         统计仍按请求 model 分组；回填只带回日志已记录 cost/cache 不按新价重算；rebuild
+#         逐笔按调用时刻与映射模型重算（保留 NULL vs 0、缺 cache 不反推、批 1024），
+#         _usage_lock + BEGIN IMMEDIATE + total_changes/data_version 修订校验，忙时
+#         UsageRebuildBusy → 409。本地保留 platform 维度与 usage_daily/hourly 平台键。
+#       - 适配本仓：无 media.py / 视频迟到用量链路，routers/media.py 与视频测试未取；
+#         gateway._record 加 @db.recording_usage() 并传 mapped_model；stats.rebuild_usage
+#         捕 UsageRebuildBusy → 409；settings._validate_pricing 委托 pricing.validate_override；
+#         本地 normalize_model 的平台/组合前缀剥离保留。回归 test_kimi_pricing.py、
+#         test_pricing_override.py、test_usage_pricing.py（去视频用例）与既有 usage 测试。
+#   · 已取 upstream 5ea1ff28cb（更新器 #595）：deploy/update.py 识别 OpenRC（WB_RUN_MODE
+#     openrc、rc-service 探测 token-farm/workbuddy-manager/workbuddy-web；显式服务名不回退）、
+#     systemd 默认名仅按 SERVICE_NAME（空自动）、宿主机重启失败不抛错而落 restart_required
+#     待手动重启；updater.py 读取状态时 _reconcile_restart 核对新进程加载版本、纠正旧 #595
+#     终态，read_status 增 upstream_self_managed，current_version 仅在磁盘 main.py 版本与
+#     运行一致时修复 .version，WB2API_MODE!=docker 拒更新上游，clear_status 在待重启时
+#     拒绝清除；autoupdate 对已安装同版本等待手动重启；system.py viewer 白名单加
+#     restart_required/version_mismatch/upstream_self_managed。本地保留 token-farm 服务名
+#     与发布仓库，测试适配服务名。
+#   · 已取 upstream 75a914e807（代理线路与配置重载 #594）：config.py 增
+#     WB2API_CONFIG_MOUNT(auto/file/directory) 与 RESERVED_PROXY_ROUTES（__direct__ /
+#     __pool__ / . / ..），proxy_route_enabled/pool_routes 过滤保留名；proxyroutes.py 加
+#     upstream_config_lock 锁完整读改写、删除/改名跨分组绑定检查与 bound_failed、写绑定前
+#     在账号文件锁内比对 uid/proxy 快照、权重/启用/线路名校验、导入单次落盘、保留 ***
+#     语义收紧；proxies.py 路由统一 asyncio.to_thread + reload.proxy_routes_changed()
+#     返回 reload_scheduled/reload_hint；settings 保存上游改 to_thread、仅 docker 模式查
+#     docker 能力、reload-state 对非管理员隐藏 last_message；reload.py 按 docker inspect
+#     挂载探测决定是否合并请求重启（单文件挂载才重启、目录热加载、未知给 manual/unknown）；
+#     wb2api save_upstream_config 用 upstream_config_lock，_docker_restart 60s 超时杀进程；
+#     docker-compose.yml/.env.example 增 WB2API_CONFIG_MOUNT 默认 auto。本地适配：
+#     test_compose_mount_defaults 只校验本仓单 compose 的 token-farm 服务；上游专属部署
+#     文档（docs/account-proxy-routes.md 等）不搬。
+#   · 已取 upstream 32b57c129e（UI 线路编辑与移动端价格/更新状态）：settings/layout、
+#     PricingPanel、ProxyPanel + 新增 ProxyRouteDialog、UpdatePanel、UpstreamReloadNotice、
+#     lib/{api,reload-state,types}.ts 与五语言 locale（新增 proxyWeightInvalid/proxyReload*/
+#     proxyDeletePartial/proxyNameInvalid/proxyKeepPassword/proxyRouteOff/proxyWeightUp|Down、
+#     updatePanel.restartNeeded*/selfManaged/versionMismatch/autoTargetManaged、pricing.fromDate/
+#     kimiHint/invalidStored 等；强重检绕过缓存与 restart_required 横幅）。本地保留
+#     ProxyPanel copyText 实现与 UpdatePanel logs 不 useMemo 的本地口径。
+#   · **未取** upstream d1489201a4（发版准备：main.py 2.13.1→2.13.2 与 CHANGELOG）：
+#     本仓版本线独立。
+#   · 已取 misakano 364e6672a7 / 06bc73efd7 / f3da05d581 / 4ea2c1644a（X-Device-Token
+#     社区方案，Go 侧）：
+#       - internal/upstream/device_token.go 按最终状态移植：解析优先级 按号推送 >
+#         device_token_file（目录模式 <dir>/<uid>.txt → <dir>/<uid>，缺号严格不回退；
+#         登录 uid 空用 default.txt）> 全局推送（含内置供给器）> 账号凭证 >
+#         upstream.device_token 静态兜底；文件 5s 热读缓存、DeviceTokenMaxLen=4096
+#         （trim 后判长、+64B 余量、拒绝目录）、ValidDeviceToken(0x21..0x7e)、
+#         cleanDeviceToken；realm=global 默认不发、device_token_intl=true 才发；
+#         SetDeviceTokenConfig / ConfigureDeviceTokenFeeder / InvalidateDeviceTokenCaches /
+#         DeviceTokenStatus / 内存推送解析与状态脱敏；旧 headers.go resolveDeviceToken
+#         移除并统一到新实现。
+#       - client.go 增 DeviceTokenIntl / dtCfgMu / dtPushMu / dtPushGlobal / dtPushByUID / dtFeed；
+#         device_token_feeder*.go 内置可选供给器（默认关，仅 upstream.device_token_sdk_dir
+#         配置时启动：4 分钟刷新、失败 1 分钟重试、15 分钟 TTL；支持 index.cjs 与仅
+#         native node；Windows CREATE_NO_WINDOW，非 Windows .exe 走 wine；不下载/分发 SDK）。
+#         scripts/device-token/generate.cjs + README 新增（README 注明本仓无
+#         /panel/api/device_token* 推接口）。
+#       - cmd/server/config.go 增 upstream.device_token_intl / device_token_sdk_dir /
+#         device_token_node 及 WB2A_DEVICE_TOKEN_INTL / SDK_DIR / NODE 环境变量；main.go
+#         启动用 SetDeviceTokenConfig / ConfigureDeviceTokenFeeder、启动 RunDeviceTokenFeeder(ctx)，
+#         并在现有 config.json 轮询热重载入口 reloadProxyConfig 热生效并清缓存（本仓无
+#         saveConfig / restartRequiredFields / EnvironmentManagedFields）。cmd/login/main.go
+#         按语义补 ValidDeviceToken / DeviceTokenMaxLen 校验及 auth/token、auth/state 的
+#         X-Device-Token（CN 或 WB2A_DEVICE_TOKEN_INTL=true；本仓 login 基线比参考旧、无
+#         loginsite，手工适配）。config.example.json 补三字段。测试：device_token_test.go /
+#         device_token_feeder_test.go / client_test.go 适配，cmd/login/device_token_test.go、
+#         cmd/server/device_token_config_test.go 新增；global 签到测试显式开
+#         DeviceTokenIntl 保留原 X-Device-Token 断言。
+#       - 未取/跳过：internal/panel/* 与 /panel/api/device_token*（本仓无 Go 内嵌面板）；
+#         52d33aba54（归档逻辑状态与 event outcome）因本仓 internal/server/logging.go 无
+#         requestTrace / reqlog.Event 结构跳过；Python 面板 settings 的 upstream 文本键
+#         白名单暂未扩 device_token_intl / sdk_dir / node（仅 Go config / 环境变量可配，
+#         如需面板可配后续补）。
+#   · 已取 misakano d221c721fc（issue #286）：/v1/models 组装后 disambiguatePromoNames，
+#     同域同名且有 promo_label 的优惠条目在 name 后加「（标签）」，名字唯一/跨域同名不改、
+#     id 不动；落点 upstream/internal/server/handler.go + model_name_dedupe_test.go（Python
+#     面板既有 _disambiguate_promo_names 保持）。
+#   · **未取** misakano 52d33aba54（internal/panel 归档逻辑状态 / internal/server requestTrace
+#     event outcome）：本仓 Go 无 internal/panel 且 logging.go 仍为旧 chatStat 结构，无
+#     requestTrace / reqlog.Event；若后续移植该观测层再取。

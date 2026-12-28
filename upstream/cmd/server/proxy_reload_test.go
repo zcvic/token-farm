@@ -25,8 +25,9 @@ func TestReloadProxyConfig(t *testing.T) {
 		}
 	}
 
+	up := &upstream.Client{}
 	write(`{"proxies":{"route-a":"socks5h://user:pass@a.example:1080"}}`)
-	if !reloadProxyConfig(path) {
+	if !reloadProxyConfig(path, up) {
 		t.Fatal("首次热重载失败")
 	}
 	if names := upstream.RouteNames(); len(names) != 1 || names[0] != "route-a" {
@@ -43,7 +44,7 @@ func TestReloadProxyConfig(t *testing.T) {
 
 	// 改地址：必须重建 transport，不能复用旧代理连接池。
 	write(`{"proxies":{"route-a":"http://b.example:8080"}}`)
-	if !reloadProxyConfig(path) {
+	if !reloadProxyConfig(path, up) {
 		t.Fatal("第二次热重载失败")
 	}
 	tr2, err := upstream.TransportFor("route-a")
@@ -57,11 +58,39 @@ func TestReloadProxyConfig(t *testing.T) {
 
 	// 坏配置：返回失败，旧线路仍在（不能把正在服务的表清空）。
 	write(`{"proxies":`)
-	if reloadProxyConfig(path) {
+	if reloadProxyConfig(path, up) {
 		t.Fatal("坏配置应返回 false")
 	}
 	if names := upstream.RouteNames(); len(names) != 1 || names[0] != "route-a" {
 		t.Fatalf("坏配置把旧线路表清空了：%v", names)
+	}
+}
+
+// 改 config.json 的设备令牌配置后，最接近的热重载入口（轮询 config.json）也要
+// 原子更新 Client 的设备令牌配置并重新装配供给器。
+func TestReloadConfigAppliesDeviceTokenConfig(t *testing.T) {
+	upstream.ConfigureProxies(nil)
+	t.Cleanup(func() { upstream.ConfigureProxies(nil) })
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	raw := `{"upstream":{"device_token":"v3:cfg","device_token_intl":true,"device_token_sdk_dir":"/opt/turing-sdk","device_token_node":"node"}}`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	up := &upstream.Client{}
+	if !reloadProxyConfig(path, up) {
+		t.Fatal("热重载失败")
+	}
+	if !up.DeviceTokenIntlEnabled() {
+		t.Error("device_token_intl 未热生效")
+	}
+	st := up.DeviceTokenStatus()
+	if st.Mode != "config" || st.TokenPrefix != "v3:c…" {
+		t.Errorf("device token status = %+v", st)
+	}
+	if st.Auto == nil || !st.Auto.Enabled || st.Auto.SDKDir != "/opt/turing-sdk" || st.Auto.Node != "node" {
+		t.Errorf("feeder 配置未热生效: %+v", st.Auto)
 	}
 }
 

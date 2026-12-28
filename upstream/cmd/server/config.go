@@ -135,13 +135,20 @@ type Config struct {
 		// 则随配置走。
 		CliVersion string `json:"cli_version"`
 
-		// DeviceToken 设备风控 Token（X-Device-Token 头）全局兜底。
-		// 容器内无桌面端 Turing SDK，这是把外部生成的 token 注入的入口；空 = 不注入。
-		// 每号覆盖优先级：auths 文件 device_token > 本全局值 > DeviceTokenFile（文件兜底）。
+		// DeviceToken 设备风控 Token（X-Device-Token 头）静态全局兜底；空 = 不注入。
+		// 解析优先级：按号推送 > device_token_file > 全局推送（含内置供给器）> 账号凭证 > 本项（见 internal/upstream/device_token.go）。
 		DeviceToken string `json:"device_token"`
-		// DeviceTokenFile 宿主落盘的 device token 文件路径（可选，空 = 不读文件）。
-		// 读取频率限 5 分钟一次缓存，>1KB 或读失败则忽略（优雅降级不注入）。
+		// DeviceTokenFile device token 文件或按号目录路径（5 秒热读缓存；目录模式按 <dir>/<uid>.txt，缺号不回退）。
 		DeviceTokenFile string `json:"device_token_file"`
+		// DeviceTokenIntl 国际版是否也发 X-Device-Token（默认 false：只发 CN，避免多号共用设备令牌被关联）。
+		DeviceTokenIntl bool `json:"device_token_intl"`
+		// DeviceTokenSDKDir 非空 = 启用内置供给器：由本进程周期拉起本机 WorkBuddy 桌面端
+		// 自带的 native/turing-sdk 目录生成真实令牌（4 分钟刷新，失败 1 分钟重试），写入
+		// 内存全局推送槽位。本仓不下载、不分发 SDK / Node / Wine，目录须用户自备。
+		DeviceTokenSDKDir string `json:"device_token_sdk_dir"`
+		// DeviceTokenNode 运行 SDK 用的可执行文件（WorkBuddy-app.exe / node / node.exe；
+		// 空 = PATH 里的 node）。非 Windows 上指向 .exe 时自动经 wine64/wine 执行。
+		DeviceTokenNode string `json:"device_token_node"`
 		// ClientName 用量归属头 X-Product/X-IDE-Name/X-IDE-Type 的取值。
 		// 空（缺省）= "WorkBuddy"：伪造官方桌面端指纹（X-IDE-* 四头 + X-Agent-Purpose，
 		// 上游用量归因不再出现 client/agentPurpose 为空的网关特征）。
@@ -406,6 +413,17 @@ func applyEnv(c *Config) {
 	}
 	if v := os.Getenv("WB2A_DEVICE_TOKEN_FILE"); v != "" {
 		c.Upstream.DeviceTokenFile = v
+	}
+	if v := os.Getenv("WB2A_DEVICE_TOKEN_INTL"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			c.Upstream.DeviceTokenIntl = b
+		}
+	}
+	if v := os.Getenv("WB2A_DEVICE_TOKEN_SDK_DIR"); v != "" {
+		c.Upstream.DeviceTokenSDKDir = v
+	}
+	if v := os.Getenv("WB2A_DEVICE_TOKEN_NODE"); v != "" {
+		c.Upstream.DeviceTokenNode = v
 	}
 	if v := os.Getenv("WB2A_CLIENT_NAME"); v != "" {
 		c.Upstream.ClientName = v

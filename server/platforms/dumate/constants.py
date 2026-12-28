@@ -49,6 +49,16 @@ ACTIVITY_MODULES_PATH = '/api/dumate/activity/growth-plan/modules'
 ACTIVITY_PAGE_STATUS_PATH = '/api/dumate/activity/growth-plan/page/status'
 ACTIVITY_STATUS_PATH = '/api/dumate/activity/status'
 RATE_LIMIT_CHECK_PATH = '/api/dumate/user/rate_limit/check'
+# 一次性积分福利活动（1.0.105 首页弹窗）：新人 5000 / 老客 5000，长期有效。
+# 状态是 POST `{activityIds: [...], activity_version: 2}`，按 available 条目选
+# old / new 任一活动，再 POST grant `{activityId}`；已领取时状态里的 granted=true。
+POINTS_ACTIVITY_STATUS_PATH = '/api/dumate/points/activity/status'
+POINTS_ACTIVITY_GRANT_PATH = '/api/dumate/points/activity/grant'
+POINTS_ACTIVITY_OLD_ID = 'old_n4k7p2'
+POINTS_ACTIVITY_NEW_ID = 'new_r8m3x9'
+POINTS_ACTIVITY_IDS = (POINTS_ACTIVITY_OLD_ID, POINTS_ACTIVITY_NEW_ID)
+POINTS_ACTIVITY_VERSION = 2
+POINTS_ACTIVITY_BONUS_POINTS = 5000
 
 # 「成长计划」当前活动 id / 版本（前端 bundle 与参考实现同口径）。
 ACTIVITY_ID = 'growth_plan_2026'
@@ -97,7 +107,7 @@ AUTO_DRAW_MAX_PER_ACCOUNT = 20
 AUTO_DRAW_INTERVAL_SECONDS = 0.8
 AUTO_DRAW_ACCOUNT_INTERVAL_SECONDS = 1.2
 
-# 积分概览要带 clientType/timezone；安装版 1.0.104 另外带
+# 积分概览要带 clientType/timezone；安装版 1.0.105 另外带
 # ignoreLoginBonus=true（桌面端按活跃积分显示，登录奖励包仍会出现在 packages）。
 QUOTA_QUERY = (
     '?timezone=Asia%2FShanghai&clientType=desktop&ignoreLoginBonus=true')
@@ -126,17 +136,24 @@ CLIENT_TYPE = 'desktop'
 # 部分新模型（BG-*）走更严的频控。这三项对旧接口无副作用，统一补齐。
 #
 # `APP_VERSION` 是应用版本（`DuMate.exe` 的 FileVersion），`APP_BUILD` 是构建号：
-# 官方出网 UA 写成 `DumateApp/1.0.104.678`。两段取自安装包
+# 官方出网 UA 写成 `DumateApp/1.0.105.704`。两段取自安装包
 # `resources/app.asar` 里的 `package.json`（`version` / `buildVersion`），并有
-# `Main.log`（`currentVersion="1.0.104.678"`）佐证，不是推测值。
-APP_VERSION = '1.0.104'
-APP_BUILD = '678'
+# `Main.log`（`currentVersion="1.0.105.704"`）佐证，不是推测值。
+APP_VERSION = '1.0.105'
+APP_BUILD = '704'
 CLIENT_CHANNEL = 'default'
+# `riskContext`（渲染器 1.0.105 `riskContext` 构造器）：网页写接口（签到 / 成长
+# 任务 / 抽奖 / 活动领取）带上的客户端环境信息。`jt` / `z` / `oz` 来自百度 Banti
+# 风控脚本，服务端拿不到时按渲染器的失败兜底发空串；`ver` / `ua` / `c` /
+# `baiduid` 可以稳定从客户端版本、UA、设备号与 Cookie 里拼出来。
+RISK_APP = 'universe'
+RISK_JS_ENV = 'h5'
+RISK_JS_TAG = '500d9b9f70'
 # 对话网关的 User-Agent。官方桌面客户端转发到 `dumate-svc` 时整串是
 # `<调用方 UA> DumateApp/<版本>.<构建>`（opencode 走 ai-sdk，出网日志里就是
 # 下面这串）；`DumateApp/...` 后缀是网关识别「官方客户端」的标记，缺了会落到
 # 更严的频控档位。网页接口用官方 Electron/Chromium 的 UA（见 `UA`）。
-# 1.0.104 仍内置 `@ai-sdk/openai-compatible@1.0.32` 搭配
+# 1.0.105 仍内置 `@ai-sdk/openai-compatible@1.0.32` 搭配
 # `@ai-sdk/provider-utils@3.0.21`，Bun 仍为 1.4.5。
 CHAT_UA = ('ai-sdk/openai-compatible/1.0.32 ai-sdk/provider-utils/3.0.21 '
            f'runtime/bun/1.4.5 DumateApp/{APP_VERSION}.{APP_BUILD}')
@@ -154,7 +171,7 @@ ACCOUNT_ID = 'global'
 # 带不带都能跑，统一发这一个值，与桌面客户端一致。
 PRD_SOURCE = 'personal'
 
-# 安装版 1.0.104 的 Electron 43 / Chromium 150 默认 UA（`Gateway.log` 样本）。
+# 安装版 1.0.105 的 Electron 43 / Chromium 150 默认 UA（`Gateway.log` 样本）。
 UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       f'(KHTML, like Gecko) DuMate/{APP_VERSION} Chrome/150.0.7871.114 '
       'Electron/43.1.1 Safari/537.36')
@@ -270,4 +287,4 @@ def _load_catalog() -> list[dict]:
 
 
 CATALOG = _load_catalog()
-CATALOG_AS_OF = '2026-12-25'
+CATALOG_AS_OF = '2026-12-28'

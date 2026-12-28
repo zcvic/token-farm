@@ -696,6 +696,7 @@ def _account_expected_after_error(exc: Exception) -> bool:
     return not isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
 
 
+@db.recording_usage()
 def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt: int, ct: int, latency: int, ua: str | None, error: str | None, stream: bool, *, credit: float | None = None, first_token: int | None = None, first_frame: int | None = None, usage: dict | None = None, effort: str | None = None, account: str | None = None, realm: str | None = None, count_requests: bool = False, account_expected: bool = True, combo_route: dict | None = None) -> None:
     """记录调用日志与用量。
 
@@ -861,7 +862,8 @@ def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt:
                 # 「整段输入按未命中价」，长对话会高估好几倍。
                 db.bump_usage(key['id'], model_clean, pt, ct, credit, realm=used_realm,
                               platform=platform_name,
-                              cache_hit=cache_hit, cache_miss=cache_miss, ts=log_ts)
+                              cache_hit=cache_hit, cache_miss=cache_miss, ts=log_ts,
+                              mapped_model=mapped_clean)
         except Exception as exc:  # noqa: BLE001
             # 高并发写锁竞争下用量会静默丢失：告警带上账号 / 平台与异常类型，
             # 排障时才能从日志区里认出 `database is locked` 之类的具体原因。

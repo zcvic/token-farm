@@ -31,6 +31,7 @@ import (
 	"time"
 
 	auth2 "workbuddy2api/internal/auth"
+	"workbuddy2api/internal/upstream"
 )
 
 // 上游常量：CN → copilot.tencent.com（Origin 为 codebuddy.cn）；global → www.workbuddy.ai
@@ -210,6 +211,14 @@ func validateRealmMatch(stateRealm, cliRealm string) error {
 // （可注入临时文件便于测试）。空 realm 视为缺省（调用方已归一）。
 func runURL(base, origin, realm, statePath string, client *http.Client, out io.Writer) {
 	headers := commonHeaders(origin)
+	// auth/state 也带 X-Device-Token（取不到就不发，不伪造）；与 auth/token 同源。
+	if tok := loginDeviceToken(); tok != "" {
+		baseHeaders := headers
+		headers = func(r *http.Request) {
+			baseHeaders(r)
+			r.Header.Set("X-Device-Token", tok)
+		}
+	}
 	data, _, err := doJSON(client, http.MethodPost, base+"/v2/plugin/auth/state?platform=CLI", headers, bytes.NewReader([]byte("{}")))
 	if err != nil {
 		fatal("auth state failed: %v", err)
@@ -226,6 +235,36 @@ func runURL(base, origin, realm, statePath string, client *http.Client, out io.W
 		fatal("write state: %v", err)
 	}
 	fmt.Fprintln(out, st.AuthURL)
+}
+
+// loginDeviceToken 设备风控 token（X-Device-Token）取值：auth/token 带令牌入盘用。
+// 来源：CODEBUDDY_LOGIN_DEVICE_TOKEN 环境变量，或 CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE。
+// 只接受单行可见 ASCII 且不超过 DeviceTokenMaxLen；取不到返回空串（调用方不发该头）。
+func loginDeviceToken() string {
+	if v := strings.TrimSpace(os.Getenv("CODEBUDDY_LOGIN_DEVICE_TOKEN")); upstream.ValidDeviceToken(v) && len(v) <= upstream.DeviceTokenMaxLen {
+		return v
+	}
+	if p := strings.TrimSpace(os.Getenv("CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE")); p != "" {
+		if b, err := os.ReadFile(p); err == nil {
+			if v := strings.TrimSpace(string(b)); upstream.ValidDeviceToken(v) && len(v) <= upstream.DeviceTokenMaxLen {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
+// loginTokenHeaders auth/token 端点的附加头：CN 站点（或显式打开国际版开关）带设备令牌；
+// 国际版默认不带（避免多号共用同一设备令牌被关联）。
+func loginTokenHeaders(realm string) map[string]string {
+	h := map[string]string{}
+	if tok := loginDeviceToken(); tok != "" {
+		intl := realm == realmGlobal
+		if !intl || strings.EqualFold(strings.TrimSpace(os.Getenv("WB2A_DEVICE_TOKEN_INTL")), "true") {
+			h["X-Device-Token"] = tok
+		}
+	}
+	return h
 }
 
 // runPoll 执行 poll 子命令：读 state 文件（realm 校验），向 upstreamBase 的 token 端点
@@ -245,9 +284,18 @@ func runPoll(base, origin, realm, statePath string, client *http.Client, out io.
 		fatal("%v", err)
 	}
 	headers := commonHeaders(origin)
+	tokenHeaders := headers
+	if extra := loginTokenHeaders(realm); len(extra) > 0 {
+		tokenHeaders = func(r *http.Request) {
+			headers(r)
+			for k, v := range extra {
+				r.Header.Set(k, v)
+			}
+		}
+	}
 	// handlePollLogin：auth/token 是权威登录状态端点，
 	// pending 时业务 code 非 0（"login ing"），完成时 code=0 + token bundle
-	tokRaw, status, errTok := doJSON(client, http.MethodGet, base+"/v2/plugin/auth/token?state="+ls.State, headers, nil)
+	tokRaw, status, errTok := doJSON(client, http.MethodGet, base+"/v2/plugin/auth/token?state="+ls.State, tokenHeaders, nil)
 	if errTok != nil {
 		if status == 0 || status >= 500 {
 			fatal("token endpoint error: %v", errTok)

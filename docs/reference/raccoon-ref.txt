@@ -1313,3 +1313,32 @@
 #   · d8c082029a（COD-340 cleanup_orphan_dim 脚本）：参考仓运维脚本，本仓无对应表 / 脚本，不取。
 #   · a78c0a4e3 发版提交与 raccoon2api c163a976d8 Add no-claude guard：
 #     版本线与仓库护栏维护，不取。
+
+# 2026-12-28 复核安装版 1.3.7
+#   · 版本取自 resources/app.asar 的 package.json（version=1.3.7，name=
+#     `@raccoon/office-desktop`、clientName=`raccoon-work`）；内置
+#     box-agent-runtime 1.0.10（manifest.json / VERSION），asar 构建时间
+#     2026-12-23。CLIENT_VERSION=v1.3.7 / CLIENT_VERSION_RAW=1.3.7；
+#     渲染器 / 对话 / grant / runtime hb 的头族与 1.3.6 相同，只跟版本号。
+#   · 模型目录请求（`hostedModels.js`）新增查询参数：
+#       GET /api/web/llm/v2/model_catalog?include_upgrade_model_previews=true
+#     仅目录请求带这个 query（其它接口不带）；超时 10s 重试一次 / 401 强制
+#     刷新一次 / 失败沿用上次快照等行为不变。
+#   · 目录响应 `chat` 分类新增 `upgrade_model_previews[]`（display_name /
+#     display_description / tags / required_membership_tier / upgrade_pricing，
+#     仅 access_status=='upgrade_required' 的条目会进客户端预览），模型条目
+#     新增 `upgrade_pricing` 与 `free_pricing`：
+#       {membership_tier:'pro'|'free', billing_multiplier,
+#        billing_effective_multiplier, billing_status, billing_status_note}
+#     `hostedModelPresentation.pricing` 只认 membership_tier 精确匹配、数字非负
+#     有限、状态 normal/discount/limited_free；`normalizeLocalAgentRoutingCatalog`
+#     的模型字段解析（params 优先 / max_tokens 只认 params / tags 归一 /
+#     visible / raccoon_thinking 等）与 1.3.6 一致，仍返回 defaultModel，
+#     客户端自动选模走 automaticModelId + abilityLevel/tags 打分（纯客户端
+#     路由策略，本仓沿用 DEFAULT_MODEL 运行策略）。本仓 `parse_catalog` /
+#     `catalog.normalize` 保留两个档位定价字段，不引入自动选模与预览列表。
+#   · 每日领取 / 签到接口（v2/daily-claim/prepare、v2/daily-claim、bills、
+#     setting_info、login/points/grant）路径与错误码 1000201~1000207 不变；
+#     1.3.7 未改签到文案与请求头。
+#   · IAM / auth.json / 设备身份 / runtime heartbeat / 模型对话头均与 1.3.6
+#     同口径（sessionPoints、runtimeId HMAC 算法不变）。

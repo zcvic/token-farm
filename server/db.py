@@ -8,6 +8,9 @@ import os
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
+from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -16,6 +19,7 @@ from . import config
 logger = logging.getLogger('workbuddy.db')
 
 _lock = threading.RLock()
+_usage_lock = threading.RLock()
 _conn: sqlite3.Connection | None = None
 
 #: 等锁上限（毫秒）。sqlite3 的连接默认 5 秒，本模块此前也没显式设置。
@@ -1422,6 +1426,16 @@ def move_account_added(uid: str, source: Path, target: Path) -> None:
 
 
 # ── 用量累计 ─────────────────────────────────────────────
+@contextmanager
+def recording_usage():
+    """让一笔请求的日志写入和用量累计处于同一记账范围，避免在两者之间重建。
+
+    仅供同步记账使用。先取记账锁，再由各条 SQL 短暂获取数据库锁。
+    """
+    with _usage_lock:
+        yield
+
+
 def bump_usage(
     key_id: int,
     model: str,
@@ -1433,6 +1447,7 @@ def bump_usage(
     cache_hit: int | None = None,
     cache_miss: int | None = None,
     ts: float | None = None,
+    mapped_model: str | None = None,
 ) -> None:
     """累计当日用量。credit 为本次真实扣费，缺省不计入（不按 0 记）。
 
@@ -1450,7 +1465,8 @@ def bump_usage(
     day = day_of(ts)
     r = realm if realm in ('cn', 'global') else realm_of_model(model)
     p = str(platform or '')
-    cost = _estimate_cost(model, prompt_tokens, completion_tokens, cache_hit, cache_miss, ts)
+    cost = _estimate_cost(mapped_model or model, prompt_tokens, completion_tokens,
+                          cache_hit, cache_miss, ts)
     hit = int(cache_hit or 0)
     miss = int(cache_miss or 0)
     execute(
@@ -2599,7 +2615,7 @@ _USAGE_PLATFORM_EXPR = "COALESCE(NULLIF(platform,''),'')"
 
 
 def _usage_expected_rows(bucket_expr: str,
-                         platforms: list[str] | None = None) -> list[dict]:
+                         platforms: list[str] | None = None) -> list[sqlite3.Row]:
     """按 `bucket_expr`（`day_sql('ts')` 或 `hour_sql('ts')`）聚合请求日志。
 
     返回的每一行是「这个桶 × 密钥 × 模型 × 版本 × 平台」应有的用量 —— 回填与
@@ -2620,134 +2636,83 @@ def _usage_expected_rows(bucket_expr: str,
         f"{_USAGE_PLATFORM_EXPR} AS platform, "
         "COUNT(*) AS requests, COALESCE(SUM(prompt_tokens),0) AS pt, "
         "COALESCE(SUM(completion_tokens),0) AS ct, COALESCE(SUM(credit),0) AS cr, "
-        # 缓存两列（issue #380）：重建用量时要把它们一起还原，否则重建之后
-        # 费用会退化成「整段输入按未命中价」——比重建前更贵，且看不出来。
+        # 仅汇总上游实际给出的缓存字段，不能从汇总值反推逐笔费用。
         "COALESCE(SUM(cache_hit_tokens),0) AS ch, "
-        "COALESCE(SUM(cache_miss_tokens),0) AS cm "
+        "COALESCE(SUM(cache_miss_tokens),0) AS cm, SUM(cost) AS cost "
         f"FROM request_logs WHERE {where} "
         f"GROUP BY {bucket_expr}, key_id, {_USAGE_MODEL_EXPR}, {_USAGE_REALM_EXPR}, "
         f"{_USAGE_PLATFORM_EXPR}",
         args,
     )
 
-def backfill_usage_from_logs() -> dict:
-    """把 request_logs 里尚未计入 usage_daily 的用量补进统计。
 
-    用途：修复历史缺陷（曾因统计函数缺失，导致部分调用的用量没有累计）。
-    以「已记录的调用」推算应有用量，再把差额写入 usage_daily，
-    因此可重复执行而不会重复计数。
-    """
-    # 应有用量（按天 × 密钥 × 模型）
-    # 必须与 bump_usage 用同一时区口径（本地），否则凌晨的调用会被算成两天
-    #
-    # 归一化表达式同样要**同时**用在 SELECT 与 GROUP BY，且空串也要折成默认值
-    # （原因见 rebuild_usage_from_logs 里的说明：GROUP BY 复用别名会绑定到源列；
-    #   SQL 的 COALESCE 不处理空串、Python 的 `or` 会 —— 两边规则必须一致）。
-    model_expr = _USAGE_MODEL_EXPR
-    realm_expr = _USAGE_REALM_EXPR
-    platform_expr = _USAGE_PLATFORM_EXPR
-    day_expr = day_sql('ts')
-    expected = query(
-        f"SELECT {day_expr} AS day, key_id, {model_expr} AS model, {realm_expr} AS realm, "
-        f"{platform_expr} AS platform, "
-        "COUNT(*) AS requests, COALESCE(SUM(prompt_tokens),0) AS pt, "
-        "COALESCE(SUM(completion_tokens),0) AS ct, COALESCE(SUM(credit),0) AS cr, "
-        "COALESCE(SUM(cache_hit_tokens),0) AS ch, "
-        "COALESCE(SUM(cache_miss_tokens),0) AS cm "
-        f"FROM request_logs WHERE key_id IS NOT NULL "
-        f"GROUP BY {day_expr}, key_id, {model_expr}, {realm_expr}, {platform_expr}"
-    )
-    # 键含 realm / platform：两个版本、两个平台下的同名模型是不同行，
-    # 否则回填会把它们并成一条（进而撞主键）。
+def _backfill_usage_buckets(*, hourly: bool) -> tuple[int, int, int]:
+    """按已有日志补缺口。只带回日志里实际记录的费用，保留管理员重估过的值。"""
+    table = 'usage_hourly' if hourly else 'usage_daily'
+    columns = (('day', 'hour', 'key_id', 'model', 'realm', 'platform') if hourly
+               else ('day', 'key_id', 'model', 'realm', 'platform'))
+    expected = _usage_expected_rows(hour_sql('ts') if hourly else day_sql('ts'))
     current = {
-        (r['day'], r['key_id'], r['model'], r['realm'] or 'cn', r['platform'] or ''): r
-        for r in query(
-            'SELECT day, key_id, model, realm, platform, requests, prompt_tokens, '
-            'completion_tokens, credit FROM usage_daily'
-        )
+        tuple(r[k] for k in columns): r
+        for r in query(f'SELECT * FROM {table}')
     }
-
-    fixed = 0
     added_requests = added_tokens = 0
+    changes = []
     for row in expected:
-        key = (row['day'], row['key_id'], row['model'], row['realm'] or 'cn',
-               row['platform'] or '')
-        cur = current.get(key)
-        cur_req = int(cur['requests']) if cur else 0
-        cur_pt = int(cur['prompt_tokens']) if cur else 0
-        cur_ct = int(cur['completion_tokens']) if cur else 0
-
-        d_req = int(row['requests']) - cur_req
-        d_pt = int(row['pt']) - cur_pt
-        d_ct = int(row['ct']) - cur_ct
-        if d_req <= 0 and d_pt <= 0 and d_ct <= 0:
+        bucket = str(row['bucket'] or '')
+        if len(bucket) < (13 if hourly else 10):
             continue
-        execute(
-            'INSERT INTO usage_daily(day, key_id, model, requests, prompt_tokens, completion_tokens, credit, realm, platform) '
-            'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?) '
-            'ON CONFLICT(day, key_id, model, realm, platform) DO UPDATE SET '
-            '  requests = MAX(requests, excluded.requests), '
-            '  prompt_tokens = MAX(prompt_tokens, excluded.prompt_tokens), '
-            '  completion_tokens = MAX(completion_tokens, excluded.completion_tokens), '
-            '  credit = MAX(credit, excluded.credit)',
-            (row['day'], row['key_id'], row['model'], int(row['requests']),
-             int(row['pt']), int(row['ct']), float(row['cr'] or 0),
-             str(row['realm'] or 'cn'), str(row['platform'] or '')),
-        )
-        fixed += 1
+        when = (bucket[:10], int(bucket[11:13])) if hourly else (bucket,)
+        key = (*when, row['key_id'], row['model'], row['realm'], row['platform'])
+        cur = current.get(key)
+        requests, pt, ct = int(row['requests']), int(row['pt']), int(row['ct'])
+        credit, hit, miss = float(row['cr']), int(row['ch']), int(row['cm'])
+        d_req = requests - (int(cur['requests']) if cur else 0)
+        d_pt = pt - (int(cur['prompt_tokens']) if cur else 0)
+        d_ct = ct - (int(cur['completion_tokens']) if cur else 0)
+        if (cur and d_req <= 0 and d_pt <= 0 and d_ct <= 0
+                and credit <= cur['credit'] and hit <= cur['cache_hit_tokens']
+                and miss <= cur['cache_miss_tokens']
+                and (cur['cost'] is not None or row['cost'] is None)):
+            continue
+        changes.append((*key, requests, pt, ct, credit, hit, miss, row['cost']))
         added_requests += max(0, d_req)
         added_tokens += max(0, d_pt) + max(0, d_ct)
 
-    # 小时维度用同一套规则再补一遍（「今日」趋势图读这张表）。与上面**同源同规则**：
-    # 请求日志 → 应有值 → 与现值比差额 → MAX 写入，所以重复执行不会重复计数。
-    fixed_h = _backfill_hourly_from_logs()
+    if changes:
+        keys = ', '.join(columns)
+        placeholders = ', '.join('?' for _ in changes[0])
+        executemany(
+            f'INSERT INTO {table}({keys}, requests, prompt_tokens, completion_tokens, '
+            'credit, cache_hit_tokens, cache_miss_tokens, cost) '
+            f'VALUES({placeholders}) ON CONFLICT({keys}) DO UPDATE SET '
+            'requests = MAX(requests, excluded.requests), '
+            'prompt_tokens = MAX(prompt_tokens, excluded.prompt_tokens), '
+            'completion_tokens = MAX(completion_tokens, excluded.completion_tokens), '
+            'credit = MAX(credit, excluded.credit), '
+            'cache_hit_tokens = MAX(cache_hit_tokens, excluded.cache_hit_tokens), '
+            'cache_miss_tokens = MAX(cache_miss_tokens, excluded.cache_miss_tokens), '
+            'cost = COALESCE(cost, excluded.cost)',
+            changes,
+        )
+    return len(changes), added_requests, added_tokens
 
+
+@recording_usage()
+def backfill_usage_from_logs() -> dict:
+    """按请求日志回填日、小时统计，重复执行不重复计数，也不按新价重算。"""
+    fixed, requests, tokens = _backfill_usage_buckets(hourly=False)
     return {
         'repaired': fixed,
-        'repaired_hourly': fixed_h,
-        'requests': added_requests,
-        'tokens': added_tokens,
+        'repaired_hourly': _backfill_hourly_from_logs(),
+        'requests': requests,
+        'tokens': tokens,
     }
 
 
 def _backfill_hourly_from_logs() -> int:
-    """按小时回填 usage_hourly（幂等，MAX 语义，与按天那条同一规则）。返回修复桶数。"""
-    expected = _usage_expected_rows(hour_sql('ts'))
-    current = {
-        (r['day'], r['hour'], r['key_id'], r['model'], r['realm'] or 'cn',
-         r['platform'] or ''): r
-        for r in query('SELECT day, hour, key_id, model, realm, platform, requests, '
-                       'prompt_tokens, completion_tokens FROM usage_hourly')
-    }
-    fixed = 0
-    for row in expected:
-        bucket = str(row['bucket'] or '')
-        if len(bucket) < 13:            # 'YYYY-MM-DD HH' —— 形态不对就跳过（不猜）
-            continue
-        day, hour = bucket[:10], int(bucket[11:13])
-        key = (day, hour, row['key_id'], row['model'], row['realm'] or 'cn',
-               row['platform'] or '')
-        cur = current.get(key)
-        cur_req = int(cur['requests']) if cur else 0
-        cur_pt = int(cur['prompt_tokens']) if cur else 0
-        cur_ct = int(cur['completion_tokens']) if cur else 0
-        if (int(row['requests']) <= cur_req and int(row['pt']) <= cur_pt
-                and int(row['ct']) <= cur_ct):
-            continue
-        execute(
-            'INSERT INTO usage_hourly(day, hour, key_id, model, requests, prompt_tokens, '
-            'completion_tokens, credit, realm, platform) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
-            'ON CONFLICT(day, hour, key_id, model, realm, platform) DO UPDATE SET '
-            '  requests = MAX(requests, excluded.requests), '
-            '  prompt_tokens = MAX(prompt_tokens, excluded.prompt_tokens), '
-            '  completion_tokens = MAX(completion_tokens, excluded.completion_tokens), '
-            '  credit = MAX(credit, excluded.credit)',
-            (day, hour, row['key_id'], row['model'], int(row['requests']),
-             int(row['pt']), int(row['ct']), float(row['cr'] or 0),
-             str(row['realm'] or 'cn'), str(row['platform'] or '')),
-        )
-        fixed += 1
-    return fixed
+    """升级兜底与手动修复沿用同一套小时回填规则。"""
+    return _backfill_usage_buckets(hourly=True)[0]
 
 
 def reassign_platform_realms(pairs: list[tuple[str, str, str]]) -> dict:
@@ -2891,107 +2856,144 @@ def hourly_rows(day: str, realm: str | None = None,
     )
 
 
+@dataclass
+class _HourUsage:
+    requests: int = 0
+    prompt: int = 0
+    completion: int = 0
+    credit: float = 0.0
+    hits: int = 0
+    misses: int = 0
+    cost: float | None = None
+
+
+class UsageRebuildBusy(RuntimeError):
+    """重建期间原始数据有变，不能用过时的扫描结果替换线上统计。"""
+
+
+def _rebuilt_hours(conn: sqlite3.Connection) -> dict[tuple, _HourUsage]:
+    """仅手动重建时，在同一次扫描中汇总用量并按调用时间重新估价。"""
+    from .services import pricing
+
+    # 价目按北京时间整点切换。用 UTC 整点复用相同的单价，不能用服务器
+    # 本地小时起点：在 UTC+05:30 等时区里，一个统计桶可能跨越两个价档。
+    @lru_cache(maxsize=4096)
+    def rates(model: str, hour: int) -> dict | None:
+        return pricing.unit_prices(model, hour * 3600)
+
+    # 同一请求名可能映射到不同的实际模型。逐笔计算也保持 NULL 与 0 的
+    # 区别，先 SUM 再按合计计价会漏掉缺少缓存字段的输入、改变逐笔舍入。
+    sql = (
+        f"SELECT {hour_sql('ts')}, key_id, {_USAGE_MODEL_EXPR}, {_USAGE_REALM_EXPR}, "
+        f"{_USAGE_PLATFORM_EXPR}, mapped_model, ts, prompt_tokens, completion_tokens, "
+        "cache_hit_tokens, cache_miss_tokens, credit "
+        "FROM request_logs WHERE key_id IS NOT NULL"
+    )
+    hours: dict[tuple, _HourUsage] = {}
+    # 避免一次性把每条日志都读入内存；查价可能读取设置，在数据库锁外处理。
+    with _lock:
+        if conn is not _conn:
+            raise UsageRebuildBusy
+        cur = conn.execute(sql)
+    try:
+        while True:
+            with _lock:
+                if conn is not _conn:
+                    raise UsageRebuildBusy
+                batch = cur.fetchmany(1024)
+            if not batch:
+                break
+            for (bucket, kid, model, realm, platform, mapped, ts, pt, ct,
+                 hit, miss, credit) in batch:
+                if not bucket:
+                    raise ValueError('请求日志时间戳无效，已中止重建')
+                key = (bucket, kid, model, realm, platform)
+                row = hours.get(key)
+                if row is None:
+                    row = hours[key] = _HourUsage()
+                row.requests += 1
+                row.prompt += int(pt or 0)
+                row.completion += int(ct or 0)
+                row.credit += float(credit or 0)
+                row.hits += int(hit or 0)
+                row.misses += int(miss or 0)
+                prices = rates(mapped or model, int(ts) // 3600)
+                if prices:
+                    cost = pricing.cost_with_prices(prices, pt, ct, hit, miss)
+                    row.cost = (row.cost or 0.0) + cost
+    finally:
+        with _lock:
+            if conn is _conn:
+                cur.close()
+    return hours
+
+
+def _db_revision(conn: sqlite3.Connection) -> tuple[int, int]:
+    # total_changes 仅看本连接，data_version 仅看其他连接的提交，二者需配合。
+    return conn.total_changes, conn.execute('PRAGMA data_version').fetchone()[0]
+
+
 def rebuild_usage_from_logs() -> dict:
-    """以请求日志为准**重建**用量统计（会替换 usage_daily 的内容）。
+    """以请求日志为准**重建**用量统计（会替换 usage_daily / usage_hourly 的内容）。
 
-    用途：修复历史时区口径不一致造成的污染——凌晨的调用曾被同时算进
-    本地日与 UTC 日两行，导致总量偏高。回填（MAX 语义）只能补缺口、
-    无法删除多出来的行，因此需要一次重建。
-
+    用途：修复历史时区口径不一致造成的污染，以及按日志重新估价。回填
+    （MAX 语义）只能补缺口，无法删除多出来的行，也不会按新价重算。
     注意：本操作以 request_logs 为唯一依据。若请求日志曾被清空，
     那部分历史汇总会随之丢失（接口上已明确标注）。
     """
-    # 归一化表达式必须**同时**用在 SELECT 与 GROUP BY 上，不能只在 SELECT 里写
-    # 别名、GROUP BY 里复用别名。
-    #
-    # 原因（线上 bug）：SQLite 解析 `GROUP BY realm` 时，因为 FROM 的表里**也有**
-    # 名为 realm 的列，该名字绑定到**源列**而不是输出别名 `COALESCE(realm,'cn')`。
-    # 于是 `realm IS NULL` 与 `realm='cn'` 被分成两组，但两组的输出值都是 'cn' ——
-    # 随后 INSERT 就撞上 usage_daily 的主键 (day,key_id,model,realm)，
-    # 报 `UNIQUE constraint failed`，接口 500（界面上是「Internal Server Error」）。
-    # model 列同理（`COALESCE(model,'')` vs 源列 model）。
-    #
-    # 历史日志里 realm 为 NULL 是常态（该列是后加的），所以这不是理论风险。
-    #
-    # 第二处必须对齐：**空串也要归一**。SQL 的 COALESCE 只处理 NULL，而 Python 的
-    # `x or 'cn'` 连空串一起兜住 —— 两边规则不同就会出现「SQL 分成两组、写库时
-    # 都变成 cn」的第二次撞键。所以 SQL 侧用 NULLIF 把空串也折成 NULL，
-    # 与 Python 的 `or 'cn'` 完全一致。
-    model_expr = _USAGE_MODEL_EXPR
-    realm_expr = _USAGE_REALM_EXPR
-    platform_expr = _USAGE_PLATFORM_EXPR
-    day_expr = day_sql('ts')
-    expected = query(
-        f"SELECT {day_expr} AS day, key_id, {model_expr} AS model, {realm_expr} AS realm, "
-        f"{platform_expr} AS platform, "
-        "COUNT(*) AS requests, COALESCE(SUM(prompt_tokens),0) AS pt, "
-        "COALESCE(SUM(completion_tokens),0) AS ct, COALESCE(SUM(credit),0) AS cr, "
-        "COALESCE(SUM(cache_hit_tokens),0) AS ch, "
-        "COALESCE(SUM(cache_miss_tokens),0) AS cm "
-        f"FROM request_logs WHERE key_id IS NOT NULL "
-        f"GROUP BY {day_expr}, key_id, {model_expr}, {realm_expr}, {platform_expr}"
+    # 记账锁让两次取样都不落在「已写日志、尚未累计」之间。全量扫描期间
+    # 不占用记账锁。发生并发写入就重试一次，持续繁忙时保留原表并提示稍后重试。
+    for _ in range(2):
+        with _usage_lock, _lock:
+            conn = connect()
+            revision = _db_revision(conn)
+        hours = _rebuilt_hours(conn)
+        with _usage_lock, _lock:
+            if conn is not _conn:
+                raise UsageRebuildBusy
+            # 先锁定其他写连接，检查版本与替换表之间不能再插入新记录。
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                if _db_revision(conn) != revision:
+                    conn.rollback()
+                    continue
+                result = _replace_usage(conn, hours)
+                conn.commit()
+                return result
+            except Exception:
+                conn.rollback()
+                raise
+    raise UsageRebuildBusy
+
+
+def _replace_usage(conn: sqlite3.Connection, hours: dict[tuple, _HourUsage]) -> dict:
+    """同一事务内替换两张表，并从同一快照计算前后差值。"""
+    totals = ('SELECT COUNT(*) AS c, COALESCE(SUM(requests),0) AS r, '
+              'COALESCE(SUM(prompt_tokens+completion_tokens),0) AS t FROM usage_daily')
+    before = conn.execute(totals).fetchone()
+    conn.execute('DELETE FROM usage_hourly')
+    conn.executemany(
+        'INSERT INTO usage_hourly(day, hour, key_id, model, requests, prompt_tokens, '
+        'completion_tokens, credit, cache_hit_tokens, cache_miss_tokens, cost, '
+        'realm, platform) '
+        'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        ((bucket[:10], int(bucket[11:13]), kid, model, row.requests, row.prompt,
+          row.completion, row.credit, row.hits, row.misses, row.cost, realm, platform)
+         for (bucket, kid, model, realm, platform), row in hours.items()),
     )
-    before = query_one('SELECT COUNT(*) AS c, COALESCE(SUM(requests),0) AS r, '
-                       'COALESCE(SUM(prompt_tokens+completion_tokens),0) AS t FROM usage_daily')
-    # 费用以**小时桶**重算（issue #380）：峰谷价按时段分档，按天聚合后
-    # 再算会把午休与夜间的空闲价摊成高峰价。所以先算每小时，再把同一天的加起来。
-    hourly_cost: list[tuple[dict, float | None]] = []
-    day_cost: dict[tuple, float] = {}
-    for row in _usage_expected_rows(hour_sql('ts')):
-        bucket = str(row['bucket'] or '')
-        if len(bucket) < 13:            # 'YYYY-MM-DD HH' —— 形态不对就跳过（不猜）
-            continue
-        cost = _estimate_cost(row['model'], int(row['pt']), int(row['ct']),
-                              int(row['ch']), int(row['cm']),
-                              hour_start_ts(bucket[:10], int(bucket[11:13])))
-        hourly_cost.append((row, cost))
-        if cost is not None:
-            key = (bucket[:10], row['key_id'], row['model'],
-                   str(row['realm'] or 'cn'), str(row['platform'] or ''))
-            day_cost[key] = day_cost.get(key, 0.0) + cost
-    # 删除与重建必须在**同一个事务**里。此前是「先 DELETE（已提交）再逐条 INSERT」，
-    # 一旦插入中途失败（就是上面那个归一化 bug），统计表已经被清空、只剩半份数据，
-    # 而 request_logs 完好 —— 用户看到的就是「今天有 N 次调用、统计却是 0」，
-    # 且**每次点重建都在继续破坏数据**。原子化之后，失败就整体回滚，
-    # 原有的统计原样保留（宁可暂时不准，也不能把仅有的数据弄丢）。
-    conn = connect()
-    with _lock:
-        try:
-            conn.execute('BEGIN')
-            conn.execute('DELETE FROM usage_daily')
-            conn.executemany(
-                'INSERT INTO usage_daily(day, key_id, model, requests, prompt_tokens, '
-                'completion_tokens, credit, cache_hit_tokens, cache_miss_tokens, cost, '
-                'realm, platform) '
-                'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-                [(row['day'], row['key_id'], row['model'], int(row['requests']),
-                  int(row['pt']), int(row['ct']), float(row['cr'] or 0),
-                  int(row['ch']), int(row['cm']),
-                  day_cost.get((str(row['day']), row['key_id'], row['model'],
-                                str(row['realm'] or 'cn'), str(row['platform'] or ''))),
-                  str(row['realm'] or 'cn'), str(row['platform'] or ''))
-                 for row in expected],
-            )
-            # 小时维度与按天**同一事务**重建：只重建一处会让「今日」图与卡片
-            # 在重建后对不上，而那正是分两张表要避免的事。
-            conn.execute('DELETE FROM usage_hourly')
-            conn.executemany(
-                'INSERT INTO usage_hourly(day, hour, key_id, model, requests, prompt_tokens, '
-                'completion_tokens, credit, cache_hit_tokens, cache_miss_tokens, cost, '
-                'realm, platform) '
-                'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-                [(str(row['bucket'])[:10], int(str(row['bucket'])[11:13]), row['key_id'],
-                  row['model'], int(row['requests']), int(row['pt']), int(row['ct']),
-                  float(row['cr'] or 0), int(row['ch']), int(row['cm']), cost,
-                  str(row['realm'] or 'cn'), str(row['platform'] or ''))
-                 for row, cost in hourly_cost],
-            )
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-    after = query_one('SELECT COUNT(*) AS c, COALESCE(SUM(requests),0) AS r, '
-                      'COALESCE(SUM(prompt_tokens+completion_tokens),0) AS t FROM usage_daily')
+    # 小时表已按本地时区和归一化后的模型、版本、平台分桶。SUM(cost) 在
+    # 整天都未计价时返回 NULL，与实时累计一致，不能兜底为零。
+    conn.execute('DELETE FROM usage_daily')
+    conn.execute(
+        'INSERT INTO usage_daily(day, key_id, model, requests, prompt_tokens, '
+        'completion_tokens, credit, cache_hit_tokens, cache_miss_tokens, cost, '
+        'realm, platform) '
+        'SELECT day, key_id, model, SUM(requests), SUM(prompt_tokens), '
+        'SUM(completion_tokens), SUM(credit), SUM(cache_hit_tokens), '
+        'SUM(cache_miss_tokens), SUM(cost), realm, platform FROM usage_hourly '
+        'GROUP BY day, key_id, model, realm, platform'
+    )
+    after = conn.execute(totals).fetchone()
     return {
         'rows_before': int(before['c']) if before else 0,
         'rows_after': int(after['c']) if after else 0,

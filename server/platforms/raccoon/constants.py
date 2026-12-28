@@ -50,6 +50,11 @@ OFFICE_BASE = f'{ORIGIN}/api/web/office/v3'
 DESKTOP_BASE = f'{ORIGIN}/api/web/desktop/v1'
 
 CATALOG_PATH = '/model_catalog'
+# 1.3.7 `hostedModels.js`：目录请求固定追加 `include_upgrade_model_previews=true`，
+# 响应 chat 分类额外带 `upgrade_model_previews[]`，模型条目也带 `upgrade_pricing`
+# / `free_pricing`（按会员档位拆的倍率）。本仓只把模型条目的档位定价保留进
+# 模型元数据，升级预览列表不进可调用目录，也不用它们改调用或选号。
+CATALOG_QUERY = '?include_upgrade_model_previews=true'
 CHAT_PATH = '/chat/completions'
 REFRESH_PATH = '/refresh'
 ENTITLEMENT_PATH = '/entitlement_info'
@@ -106,8 +111,9 @@ USER_AGENT = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
               'Chrome/131.0.0.0 Safari/537.36')
 
 # 桌面端「渲染器」接口（每日积分触发 / 显式领取等）会校验客户端头。安装版
-# 1.3.6（2026-12-18 构建）的 `runtimeAdapter.getClientInfo()` 按 UA 归一出
-# `desktop-windows`，版本号声明 `v1.3.6`；`X-Client-Device-ID` 优先用客户端
+# 1.3.7（2026-12-23 构建，内置 box-agent-runtime 1.0.10）的
+# `runtimeAdapter.getClientInfo()` 按 UA 归一出 `desktop-windows`，版本号声明
+# `v1.3.7`；`X-Client-Device-ID` 优先用客户端
 # 自己的 `clientDeviceId`（见 desktop.read_device_id）。版本号只是声明，上游
 # 不按它做严格校验。1.3.6 另外在主进程 `clientRequestHeaders` / 诊断接口里
 # 给 API 请求附 `X-Client-Name=package.json clientName（raccoon-work）` /
@@ -115,9 +121,9 @@ USER_AGENT = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
 # `X-Client-Page`，但渲染器 `fetchWithAuth` 的 `createHeaders` 没有这一族
 # （见 docs/reference/raccoon-ref.txt）。
 CLIENT_PLATFORM = 'desktop-windows'
-CLIENT_VERSION = 'v1.3.6'
+CLIENT_VERSION = 'v1.3.7'
 # 主进程诊断头 / `runtime/hb` 用的原始版本串与产品名（不含 `v` 前缀）。
-CLIENT_VERSION_RAW = '1.3.6'
+CLIENT_VERSION_RAW = '1.3.7'
 CLIENT_DIAGNOSTIC_NAME = 'raccoon-work'
 # 日志 / host_client_info 里的完整平台标识，仅作记录。
 CLIENT_HOST_PLATFORM = 'desktop-windows-x64'

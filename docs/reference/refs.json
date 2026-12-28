@@ -5,7 +5,7 @@
       "ref": "docs/reference/workbuddy-panel-ref.txt",
       "repo": "https://github.com/ithtelab/workbuddy-manager",
       "branch": "main",
-      "anchor": "9e841c49bc627dda550875ef71d0321443b0fb4d",
+      "anchor": "32b57c129ed5e9aab97805514ae9d2348611c59b",
       "checked": "9b6c8f0adc6b9e1ae125429c2858d4dcc6abbbc0",
       "adapter": "upstream",
       "tests": [
@@ -26,8 +26,8 @@
       "ref": "docs/reference/workbuddy-panel-ref.txt",
       "repo": "https://github.com/misakano7545/workbuddy2api-panel",
       "branch": "main",
-      "anchor": "06bc73efd76e1477ddd1b341690348155fe502e6",
-      "checked": "4ea2c1644a0938dd994af9d3f6b6001c4f4c001e",
+      "anchor": "d221c721fc0ace6cfab3f4562ebe2a6d7344d117",
+      "checked": "d221c721fc0ace6cfab3f4562ebe2a6d7344d117",
       "adapter": "upstream",
       "tests": [
         "server/tests/test_docs_packaging.py"
@@ -98,7 +98,7 @@
       "repo": "https://github.com/wearetheone777/dumate2api",
       "branch": "main",
       "anchor": "105b5049d9a70c627342f7a8ccc24860a8f19d03",
-      "checked": "91f4e9e323513a731b8cbf689a4481c6eb88c854",
+      "checked": "771031fef62e11dcce9d7a40df3f0846b0c1ddae",
       "adapter": "server/platforms/dumate",
       "tests": [
         "server/tests/test_platform_dumate_adapter.py"
@@ -124,7 +124,7 @@
       "repo": "https://github.com/Kilo-Org/kilocode",
       "branch": "main",
       "anchor": "bfdec5496922452222223c01b4cc6c89305b0279",
-      "checked": "da230f727fd91310c7393b5211de50640565dff3",
+      "checked": "330f3ba8146dfaa05e0887b8e2c8205690839c1f",
       "adapter": "server/platforms/kilo",
       "tests": [
         "server/tests/test_platform_kilo_adapter.py"
@@ -410,7 +410,7 @@
       "repo": "https://github.com/magpie-community/plugins",
       "branch": "main",
       "anchor": "b36fc0e343d1083a00b678dda592ff8a3962e19e",
-      "checked": "3d180bdb8f7b914c62e73e4f6c5d784c27836cfe",
+      "checked": "bab2d78ed4e94d31565ef9caf7a1a8e1387e3d4e",
       "adapter": "server/platforms/discovery",
       "tests": [
         "server/tests/test_platform_discovery_adapter.py"
@@ -427,7 +427,7 @@
       "repo": "https://github.com/magpie-community/plugins",
       "branch": "main",
       "anchor": "9338e8c484d3e572718dc0b8755f2596a5947537",
-      "checked": "3d180bdb8f7b914c62e73e4f6c5d784c27836cfe",
+      "checked": "bab2d78ed4e94d31565ef9caf7a1a8e1387e3d4e",
       "adapter": "server/platforms/bailu",
       "tests": [
         "server/tests/test_platform_bailu_adapter.py"
@@ -441,7 +441,7 @@
       "repo": "https://github.com/magpie-community/plugins",
       "branch": "main",
       "anchor": "323dbbecaab4423f8a6597571f26c5d7c1861aa0",
-      "checked": "3d180bdb8f7b914c62e73e4f6c5d784c27836cfe",
+      "checked": "bab2d78ed4e94d31565ef9caf7a1a8e1387e3d4e",
       "adapter": "server/platforms/mobook",
       "tests": [
         "server/tests/test_platform_mobook_adapter.py"
@@ -455,7 +455,7 @@
       "repo": "https://github.com/magpie-community/plugins",
       "branch": "main",
       "anchor": "9cd8120e8db1b77d874715b316819b59cf5948e3",
-      "checked": "3d180bdb8f7b914c62e73e4f6c5d784c27836cfe",
+      "checked": "bab2d78ed4e94d31565ef9caf7a1a8e1387e3d4e",
       "adapter": "server/platforms/tabbit",
       "tests": [
         "server/tests/test_platform_tabbit_adapter.py"
@@ -469,7 +469,7 @@
       "repo": "https://github.com/magpie-community/plugins",
       "branch": "main",
       "anchor": "6d55a4f819be3316361c606452fd4c3c18bd3f7d",
-      "checked": "3d180bdb8f7b914c62e73e4f6c5d784c27836cfe",
+      "checked": "bab2d78ed4e94d31565ef9caf7a1a8e1387e3d4e",
       "adapter": "server/platforms/astudio",
       "tests": [
         "server/tests/test_platform_astudio_adapter.py"
@@ -483,7 +483,7 @@
       "repo": "https://github.com/magpie-community/plugins",
       "branch": "main",
       "anchor": "9d9f656952d780990eaa4248921d7983f18b4415",
-      "checked": "3d180bdb8f7b914c62e73e4f6c5d784c27836cfe",
+      "checked": "bab2d78ed4e94d31565ef9caf7a1a8e1387e3d4e",
       "adapter": "server/platforms/meoo",
       "tests": [
         "server/tests/test_platform_meoo_adapter.py"

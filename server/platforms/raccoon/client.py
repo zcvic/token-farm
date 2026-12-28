@@ -971,6 +971,28 @@ def _thinking_of(raw: dict) -> dict:
     }
 
 
+def _tier_pricing_of(raw: dict, key: str, tier: str) -> dict | None:
+    """1.3.7 `hostedModelPresentation.pricing`：按会员档位拆的倍率块。
+
+    仅当 `membership_tier === tier` 时输出；数字只认非负有限值，状态只认
+    `normal / discount / limited_free`，说明文本 trim。缺字段返回 None
+    （不输出空壳，和官方 `...(raw?.upgrade_pricing ? {...} : {})` 同口径）。
+    """
+    value = raw.get(key)
+    if not isinstance(value, dict) or value.get('membership_tier') != tier:
+        return None
+    status_raw = value.get('billing_status')
+    return {
+        'membership_tier': tier,
+        'billing_multiplier': _nonneg_num(value.get('billing_multiplier')),
+        'billing_effective_multiplier': _nonneg_num(
+            value.get('billing_effective_multiplier')),
+        'billing_status': status_raw if status_raw in (
+            'normal', 'discount', 'limited_free') else '',
+        'billing_status_note': _text(value.get('billing_status_note')),
+    }
+
+
 def _modalities_of(model_id: str, tags: list[str]) -> list[str]:
     """文本之外是否是图片输入。
 
@@ -1005,6 +1027,9 @@ def parse_catalog(payload: object) -> list[dict]:
       · `billing_multiplier` / `billing_effective_multiplier` 只认非负有限数字，
         `billing_status` 只认 normal / discount / limited_free；另保留
         `billing_status_note`、`billing_discounts[]`、`points_multiplier`。
+      · 1.3.7 起保留按会员档位拆的 `upgrade_pricing`（pro）与 `free_pricing`
+        （free），口径见 `_tier_pricing_of`；chat 分类的
+        `upgrade_model_previews[]` 只服务客户端升级预览，不进可调用目录。
     """
     if not isinstance(payload, dict):
         return []
@@ -1086,6 +1111,10 @@ def parse_catalog(payload: object) -> list[dict]:
             'billing_status_note': _text(raw.get('billing_status_note')),
             'billing_discounts': _discounts_of(raw),
             'points_multiplier': _nonneg_num(raw.get('points_multiplier')),
+            # 1.3.7 按会员档位拆分的倍率：付费档 `upgrade_pricing`（pro）与
+            # 免费档 `free_pricing`（free），保留给模型列表展示 / 计费参考。
+            'upgrade_pricing': _tier_pricing_of(raw, 'upgrade_pricing', 'pro'),
+            'free_pricing': _tier_pricing_of(raw, 'free_pricing', 'free'),
             'free': (effective == 0) if effective is not None
             else bool(raw.get('free')),
             'thinking': thinking,
@@ -1097,12 +1126,13 @@ async def _request_catalog(token: str, *, proxy: str | None,
                            timeout: float) -> httpx.Response:
     """目录拉取：超时重试一次（等 500ms）；其它网络错误直接报。
 
-    对齐 1.3.3 `hostedModels.js`：只有模型目录请求在超时后重试一次（整次
-    请求共享一次超时重试），其它接口不重试。
+    对齐 1.3.7 `hostedModels.js`：只有模型目录请求在超时后重试一次（整次
+    请求共享一次超时重试），其它接口不重试；目录 URL 固定追加
+    `CATALOG_QUERY`（`include_upgrade_model_previews=true`）。
     """
     try:
         return await _request(
-            'GET', C.LLM_V2 + C.CATALOG_PATH,
+            'GET', C.LLM_V2 + C.CATALOG_PATH + C.CATALOG_QUERY,
             token=token, headers=_headers({}, token),
             proxy=proxy, timeout=timeout)
     except httpx.TimeoutException:
@@ -1112,7 +1142,7 @@ async def _request_catalog(token: str, *, proxy: str | None,
     await asyncio.sleep(C.CATALOG_RETRY_DELAY)
     try:
         return await _request(
-            'GET', C.LLM_V2 + C.CATALOG_PATH,
+            'GET', C.LLM_V2 + C.CATALOG_PATH + C.CATALOG_QUERY,
             token=token, headers=_headers({}, token),
             proxy=proxy, timeout=timeout)
     except httpx.HTTPError as exc:

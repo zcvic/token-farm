@@ -97,6 +97,8 @@ services:
       # Linux 没有这个转发 —— deploy/deploy.sh 会把 .env 里的 WB2API_BASE 改成
       # 宿主网桥地址（如 http://172.17.0.1:7863）并把上游端口绑在同一地址上。
       WB2API_BASE: ${WB2API_BASE:-http://host.docker.internal:7863}
+      # 上游容器对 config.json 的挂载方式。auto 自动探测，file 单文件，directory 整个目录。
+      WB2API_CONFIG_MOUNT: ${WB2API_CONFIG_MOUNT:-auto}
       # 可选：子路径部署前缀，必须与上面 build.args.BASE_PATH 完全一致（留空则都不填）。
       # 服务端用它补回响应里漏掉的站内地址，并在反代保留前缀时把前缀剥掉。
       # 详见 deploy/README.md 的「子路径部署」。

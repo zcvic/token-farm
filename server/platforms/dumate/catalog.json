@@ -1,6 +1,6 @@
 {
-  "asOf": "2026-12-25",
-  "source": "installed opencode.json QianfanPersonalQuota.models (client 1.0.104.678; 43 entries, 18 chat)",
+  "asOf": "2026-12-28",
+  "source": "installed opencode.json QianfanPersonalQuota.models (client 1.0.105.704; 43 entries, 18 chat)",
   "models": [
     {
       "id": "dm-auto-model/mm.L0",

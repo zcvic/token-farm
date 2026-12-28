@@ -149,7 +149,7 @@ class DumateCatalogTest(unittest.TestCase):
         self.assertTrue(all(m['type'] == 'chat' for m in models))
 
     def test_default_catalog_tracks_installed_app_models(self) -> None:
-        """内置快照按 2026-12-25 客户端目录刷新（1.0.104.678，43 条 → 18 个对话模型）。"""
+        """内置快照按 2026-12-28 客户端目录刷新（1.0.105.704，43 条 → 18 个对话模型）。"""
         ids = {m['id'] for m in catalog.default_models()}
         for model_id in ('dm-auto-model/mm.L0', 'dm-auto-model/text.L0',
                          'ernie-v55-flash-preview', 'kimi-k31', 'qwen4-max'):
@@ -165,7 +165,7 @@ class DumateCatalogTest(unittest.TestCase):
         self.assertNotIn('glm-5', ids)
         self.assertNotIn('tmp1-model-text', ids,
                          '临时重复条目不应进内置目录')
-        self.assertEqual(C.CATALOG_AS_OF, '2026-12-25')
+        self.assertEqual(C.CATALOG_AS_OF, '2026-12-28')
 
     def test_default_catalog_marks_thinking_models(self) -> None:
         """客户端 `thinking.mode != never` 的模型在快照里都要标 reasoning。"""
@@ -229,11 +229,11 @@ class DumateWebFallbackTest(unittest.TestCase):
         self.assertEqual(console['Referer'],
                          'https://console.bce.baidu.com/')
         self.assertEqual(console['Content-Type'], 'application/json')
-        self.assertIn('DuMate/1.0.104', console['User-Agent'])
+        self.assertIn('DuMate/1.0.105', console['User-Agent'])
 
-    def test_quota_and_tasks_follow_installed_10_0_104(self) -> None:
-        self.assertEqual(C.APP_VERSION, '1.0.104')
-        self.assertEqual(C.APP_BUILD, '678')
+    def test_quota_and_tasks_follow_installed_10_0_105(self) -> None:
+        self.assertEqual(C.APP_VERSION, '1.0.105')
+        self.assertEqual(C.APP_BUILD, '704')
         self.assertIn('ignoreLoginBonus=true', C.QUOTA_QUERY)
         self.assertEqual(C.TASKS_QUERY, '?device=pc')
         seen: list[dict] = []
@@ -243,11 +243,14 @@ class DumateWebFallbackTest(unittest.TestCase):
             return {'code': 0, 'result': {'groups': [], 'tasks': []}}
 
         with mock.patch.object(client, '_web_json', new=fake_web):
-            asyncio.run(client.tasks('cookie'))
+            asyncio.run(client.tasks(_COOKIE))
         self.assertEqual(seen[0]['method'], 'POST')
         self.assertEqual(seen[0]['path'], C.TASKS_PATH)
         self.assertEqual(seen[0]['body']['device'], 'pc')
         self.assertEqual(seen[0]['body']['version'], C.APP_VERSION)
+        self.assertEqual(seen[0]['body']['riskContext']['ver'], C.APP_VERSION)
+        self.assertEqual(seen[0]['body']['riskContext']['app'], 'universe')
+        self.assertEqual(seen[0]['body']['riskContext']['baiduid'], 'deadbeef')
 
     def test_redeem_invitation_uses_desktop_body(self) -> None:
         seen: dict = {}
@@ -261,6 +264,7 @@ class DumateWebFallbackTest(unittest.TestCase):
         self.assertEqual(seen['body']['source'], 'pc')
         self.assertEqual(seen['body']['redeemActivity'], 'invite_bonus')
         self.assertEqual(seen['body']['timezone'], C.INVITATION_TIMEZONE)
+        self.assertEqual(seen['body']['riskContext']['ver'], C.APP_VERSION)
 
     def test_console_auth_failure_is_login_expired(self) -> None:
         payload = {'success': False, 'message': {
@@ -303,6 +307,9 @@ class DumateWebFallbackTest(unittest.TestCase):
             self.assertEqual(request.url.path, C.LOGIN_BONUS_PATH)
             self.assertEqual(request.headers['X-Dumate-Client-Type'], 'desktop')
             self.assertEqual(request.headers['dumate-version'], C.APP_VERSION)
+            body = json.loads(request.content)
+            self.assertEqual(body['riskContext']['ver'], C.APP_VERSION)
+            self.assertEqual(body['riskContext']['app'], 'universe')
             return httpx.Response(200, json={'code': 0, 'result': True})
 
         def factory(timeout, **kwargs):
@@ -1422,7 +1429,7 @@ class DumateAdapterTest(unittest.TestCase):
         self.assertEqual(C.CHAT_UA,
                          'ai-sdk/openai-compatible/1.0.32 '
                          'ai-sdk/provider-utils/3.0.21 '
-                         'runtime/bun/1.4.5 DumateApp/1.0.104.678')
+                         'runtime/bun/1.4.5 DumateApp/1.0.105.704')
         self.assertTrue(headers['User-Agent'].endswith(
             f'DumateApp/{C.APP_VERSION}.{C.APP_BUILD}'))
         self.assertEqual(headers['Accept'], '*/*')
@@ -1530,8 +1537,14 @@ class DumateAdapterTest(unittest.TestCase):
         async def fail_claim(cookie, **kwargs):
             raise AssertionError('already issued should not claim')
 
+        async def no_activity(cookie, **kwargs):
+            return {'variant': 'ineligible', 'available': False,
+                    'activity_id': ''}
+
         with mock.patch.object(client, 'quota_overview', new=fake_quota), \
                 mock.patch.object(client, 'login_bonus_info', new=fake_info), \
+                mock.patch.object(client, 'points_activity_status',
+                                  new=no_activity), \
                 mock.patch.object(client, 'claim_login_bonus', new=fail_claim):
             result = asyncio.run(self.adapter.checkin('dm_1'))
         self.assertTrue(result['ok'])
@@ -1561,8 +1574,14 @@ class DumateAdapterTest(unittest.TestCase):
             claims['n'] += 1
             raise AssertionError('already issued should not claim')
 
+        async def no_activity(cookie, **kwargs):
+            return {'variant': 'ineligible', 'available': False,
+                    'activity_id': ''}
+
         with mock.patch.object(client, 'quota_overview', new=fake_quota), \
                 mock.patch.object(client, 'login_bonus_info', new=fake_info), \
+                mock.patch.object(client, 'points_activity_status',
+                                  new=no_activity), \
                 mock.patch.object(client, 'claim_login_bonus', new=fail_claim):
             first = asyncio.run(self.adapter.checkin('dm_1'))
             second = asyncio.run(self.adapter.checkin('dm_1'))
@@ -1596,8 +1615,14 @@ class DumateAdapterTest(unittest.TestCase):
             balances['left'] = 500
             return {}
 
+        async def no_activity(cookie, **kwargs):
+            return {'variant': 'ineligible', 'available': False,
+                    'activity_id': ''}
+
         with mock.patch.object(client, 'quota_overview', new=fake_quota), \
                 mock.patch.object(client, 'login_bonus_info', new=fake_info), \
+                mock.patch.object(client, 'points_activity_status',
+                                  new=no_activity), \
                 mock.patch.object(client, 'claim_login_bonus', new=fake_claim):
             out = asyncio.run(self.adapter.checkin('dm_1'))
 
@@ -1606,6 +1631,106 @@ class DumateAdapterTest(unittest.TestCase):
         stored = store.read_account('dm_1')['checkin']
         self.assertEqual(stored['earned_credit'], 400)
         self.assertGreater(stored['auto_grant_at'], 0)
+
+    def test_checkin_claims_points_activity_bonus_once(self) -> None:
+        """1.0.105 一次性积分福利：可领取时领 5000 并记账，已领后不再领。"""
+        self._seed()
+        grants: list[str] = []
+        state = {'granted': False}
+
+        async def fake_quota(cookie, **kwargs):
+            return {'left': 100, 'total': 100, 'used': 0, 'packages': []}
+
+        async def fake_info(cookie, **kwargs):
+            return {'has_issued': True, 'total_times': 1,
+                    'sign_in_days': [1], 'month_points': 0}
+
+        async def fake_activity(cookie, **kwargs):
+            if state['granted']:
+                return {'variant': 'granted', 'available': False,
+                        'activity_id': C.POINTS_ACTIVITY_NEW_ID}
+            return {'variant': 'new', 'available': True,
+                    'activity_id': C.POINTS_ACTIVITY_NEW_ID}
+
+        async def fake_grant(cookie, activity_id='', **kwargs):
+            grants.append(activity_id)
+            state['granted'] = True
+            return {'ok': True, 'success': True, 'skipped': False,
+                    'variant': 'new', 'activity_id': activity_id,
+                    'points': C.POINTS_ACTIVITY_BONUS_POINTS,
+                    'message': '已领取'}
+
+        with mock.patch.object(client, 'quota_overview', new=fake_quota), \
+                mock.patch.object(client, 'login_bonus_info', new=fake_info), \
+                mock.patch.object(client, 'points_activity_status',
+                                  new=fake_activity), \
+                mock.patch.object(client, 'points_activity_grant',
+                                  new=fake_grant):
+            first = asyncio.run(self.adapter.checkin('dm_1'))
+            second = asyncio.run(self.adapter.checkin('dm_1'))
+
+        self.assertTrue(first['ok'])
+        self.assertEqual(first['earned_credit'], 5000)
+        self.assertEqual(first['bonus_credit'], 5000)
+        self.assertEqual(first['credits'], 5100)
+        self.assertIn('5000', first['message'])
+        stored = store.read_account('dm_1')['checkin']
+        self.assertEqual(stored['earned_credit'], 5000)
+        self.assertEqual(stored['activity_grant']['points'], 5000)
+        self.assertEqual(stored['activity_grant']['variant'], 'granted')
+        self.assertEqual(second['earned_credit'], 0)
+        self.assertEqual(second['bonus_credit'], 0)
+        self.assertEqual(second['last_earned'], 5000)
+        self.assertEqual(grants, [C.POINTS_ACTIVITY_NEW_ID])
+
+    def test_points_activity_status_and_grant_protocol(self) -> None:
+        seen: list[dict] = []
+
+        async def fake_web(method, path, cookie, **kwargs):
+            seen.append({'method': method, 'path': path, **kwargs})
+            if path == C.POINTS_ACTIVITY_STATUS_PATH:
+                return {'code': 0, 'result': {'activityList': [
+                    {'activityId': C.POINTS_ACTIVITY_OLD_ID,
+                     'activityStatus': 'available', 'granted': False,
+                     'version': '1.0.105'},
+                ]}}
+            return {'code': 0,
+                    'result': {'success': True, 'message': '已领取'}}
+
+        with mock.patch.object(client, '_web_json', new=fake_web):
+            status = asyncio.run(client.points_activity_status(_COOKIE))
+            grant = asyncio.run(client.points_activity_grant(
+                _COOKIE, status['activity_id']))
+
+        self.assertEqual(status['variant'], 'old')
+        self.assertTrue(status['available'])
+        self.assertEqual(seen[0]['method'], 'POST')
+        self.assertEqual(seen[0]['body'], {
+            'activityIds': list(C.POINTS_ACTIVITY_IDS),
+            'activity_version': C.POINTS_ACTIVITY_VERSION,
+        })
+        self.assertEqual(seen[1]['path'], C.POINTS_ACTIVITY_GRANT_PATH)
+        self.assertEqual(seen[1]['body'], {
+            'activityId': C.POINTS_ACTIVITY_OLD_ID})
+        self.assertTrue(grant['ok'])
+        self.assertEqual(grant['points'], C.POINTS_ACTIVITY_BONUS_POINTS)
+
+    def test_client_risk_context_mirrors_renderer_fields(self) -> None:
+        device = '1|windows.' + 'a' * 64
+        context = client._risk_context(_COOKIE, device)
+        self.assertEqual(context['app'], 'universe')
+        self.assertEqual(context['js_env'], 'h5')
+        self.assertEqual(context['ver'], C.APP_VERSION)
+        self.assertEqual(context['ua'], C.UA)
+        self.assertEqual(context['c'], 'a' * 64)
+        self.assertEqual(context['baiduid'], 'deadbeef')
+        self.assertEqual(context['jt'], '')
+        self.assertEqual(context['z'], '')
+        self.assertEqual(context['oz'], '')
+        # 形状不符合的派生设备号不带 c；没有 BAIDUID 时不带 baiduid。
+        bare = client._risk_context('BDUSS=x', 'rc-123')
+        self.assertNotIn('c', bare)
+        self.assertNotIn('baiduid', bare)
 
     def test_client_usage_records_normalizes(self) -> None:
         captured: dict = {}

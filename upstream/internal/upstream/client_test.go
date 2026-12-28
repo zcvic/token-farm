@@ -844,6 +844,7 @@ func TestGlobalDailyCheckinUsesV2PathAndDesktopHeaders(t *testing.T) {
 		GlobalEnabled:     true,
 		ClientVersion:     "5.11.3", // 通用版本漂移；签到必须用成套 5.12.5 画像
 		DeviceToken:       "dt",
+		DeviceTokenIntl:   true, // 国际版默认不发 X-Device-Token；本用例验证显式开启后仍注入
 	}
 	a := &auth.Auth{UID: "g1", AccessToken: "at", Domain: "www.workbuddy.ai", DeviceToken: "dt"}
 	if err := c.DailyCheckin(a); err != nil {
