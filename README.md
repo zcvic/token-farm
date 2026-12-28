@@ -196,6 +196,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/zcvic/token-farm/main/deploy
 | `POST` | `/v1/messages` | 网关密钥 | Anthropic Messages API 兼容（Claude Code 等） |
 | `POST` | `/v1/messages/count_tokens` | 网关密钥 | 按字符数粗估输入 token |
 | `GET` | `/v1/models` | 网关密钥 | 模型列表 |
+| `GET` | `/v1/capacity?model=` | 网关密钥 | 该模型当前可服务的账号数（发请求前确认容量，不产生调用） |
 | `POST` | `/v1/tools/search` | 网关密钥 | Web 搜索透传（同一把密钥，见 [docs/web-search-passthrough.md](docs/web-search-passthrough.md)） |
 | `GET` | `/v1/usage` | 网关密钥 | 密钥自查：已用 / 剩余额度、有效期与模型范围（只读面板记录，不产生调用） |
 | `GET` | `/healthz` | 无 | 存活探测（含上游连通性） |

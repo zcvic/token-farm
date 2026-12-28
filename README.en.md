@@ -185,6 +185,7 @@ in [the usage guide](docs/usage.md).
 | `POST` | `/v1/messages` | gateway key | Anthropic Messages API compatible (Claude Code, etc.) |
 | `POST` | `/v1/messages/count_tokens` | gateway key | Rough input-token estimate (by character count) |
 | `GET` | `/v1/models` | gateway key | Model list |
+| `GET` | `/v1/capacity?model=` | gateway key | Accounts currently able to serve that model (capacity pre-check; makes no call) |
 | `POST` | `/v1/tools/search` | gateway key | Web search passthrough (same key, see [docs/web-search-passthrough.md](docs/web-search-passthrough.md)) |
 | `GET` | `/v1/usage` | gateway key | Self-check for one key: used / remaining quota, expiry, model scope (reads panel records; makes no call) |
 | `GET` | `/healthz` | none | Liveness probe (includes upstream connectivity) |
