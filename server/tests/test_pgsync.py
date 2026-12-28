@@ -736,6 +736,8 @@ class AutoExportBackoffTest(unittest.TestCase):
         workdir = _tmp.mkdtemp()
         env = dict(os.environ)
         env['WB_DATA_DIR'] = workdir
+        # 子进程只能使用这次测试的临时目录，不能继承宿主机另行设置的库路径。
+        env.pop('WB_DB', None)
         # 子进程用固定 UTF-8 写 stdout，父进程也按 UTF-8 读：默认走 locale，
         # Windows 上是 GBK，而调用方若设了 PYTHONIOENCODING=utf-8 就会读崩。
         env['PYTHONIOENCODING'] = 'utf-8'
