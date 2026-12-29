@@ -1523,9 +1523,17 @@ class TraeAdapter(PlatformAdapter):
                     # 失败换号 / 换通道前先把名额还回去，否则这个账号会永久少一个槽。
                     release()
                     last_error = exc
-                    # 4011 + access_rejected [U002] 是显式准入拒绝：与普通限流不同，
-                    # 不换号、不冷却、不切通道、不重试，直接把 403 交回客户端。
+                    # 4011 + access_rejected [U002] 是显式准入拒绝：普通情况下不换号、
+                    # 不冷却、不重试。但 Trae CN 自 2026-12-21 起会对
+                    # llm_utils_chat（solo 通道）整条通路返回它，而同账号的官方
+                    # agent-v3 任务通道仍可用，因此 solo 仍保留一次 agent-v3 兜底；
+                    # agent-v3 自己也明确拒绝时才终止。
                     if _is_access_rejected(exc):
+                        if (channel == 'solo' and v3_ok
+                                and 'agent_v3' not in channels):
+                            fallback_error = exc
+                            channels.insert(index, 'agent_v3')
+                            continue
                         if channel == 'agent_v3':
                             self._v3_hold.pop(uid, None)
                         raise

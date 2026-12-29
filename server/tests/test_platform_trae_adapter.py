@@ -670,16 +670,42 @@ class ChatRotationStopTest(_Base):
                          '端点级限流不是账号问题，不该冻结账号')
 
     def test_access_rejected_stops_rotation_without_cooling(self) -> None:
-        """4011 access_rejected [U002] 是显式准入拒绝：不换号、不冷却。"""
-        err, tried = self._chat(PlatformError(
-            'Trae 4011 access_rejected [U002]',
-            status=403, code='access_rejected'))
+        """4011 access_rejected [U002] 无法兜底时：不换号、不冷却。"""
+        with mock.patch.object(
+                self.adapter, '_agent_v3_eligible', return_value=False):
+            err, tried = self._chat(PlatformError(
+                'Trae 4011 access_rejected [U002]',
+                status=403, code='access_rejected'))
         self.assertEqual(err.status, 403)
         self.assertEqual(err.code, 'access_rejected')
         self.assertEqual(len(tried), 1, f'显式拒绝不该换号，实际打了 {tried}')
         account = store.read_account(tried[0])
         self.assertFalse(store.is_cooling(account),
                          '显式准入拒绝不是账号问题，不该冻结账号')
+
+    def test_solo_access_rejected_falls_back_to_agent_v3(self) -> None:
+        """solo 的 access_rejected [U002] 仍可用 agent-v3 兜底成功。"""
+        tried: list[str] = []
+
+        async def chat_once(account, model, body, wrapper_model, **kwargs):
+            channel = kwargs.get('channel')
+            tried.append(channel)
+            if channel == 'solo':
+                raise PlatformError(
+                    'Trae 4011 access_rejected [U002]',
+                    status=403, code='access_rejected')
+            return PlatformChat(payload={'ok': True, 'channel': channel})
+
+        with mock.patch.object(
+                self.adapter, '_ensure_token',
+                mock.AsyncMock(side_effect=lambda account: account)), \
+             mock.patch.object(
+                self.adapter, '_chat_once', mock.AsyncMock(side_effect=chat_once)):
+            result = asyncio.run(self.adapter._chat_accounts(
+                'glm-5.2', {'messages': [{'role': 'user', 'content': 'hi'}]}))
+        self.assertEqual(tried, ['solo', 'agent_v3'])
+        self.assertEqual(result.payload, {'ok': True, 'channel': 'agent_v3'})
+        self.assertIn('cn-1', self.adapter._v3_hold)
 
     def test_credential_error_still_rotates(self) -> None:
         """对照组：401 才该换号——把「停止轮转」限制在风控 / 额度两类。"""
