@@ -136,6 +136,27 @@ git merge wb2a/base
 
 四批累计后 `go build ./... && go vet ./... && go test ./... -count=1` 全绿（在 `wb2a/port`）。
 
+### 第 4b 批的发现：`client.go` 要「以基线为骨架、回贴本仓定制」
+
+把本仓 `client.go` 覆盖到基线后编译，基线新增的文件（`auth_policy.go`、`refresh_wait.go`、
+`refresh_backoff.go`、`agenttool_search.go` 等）立刻报缺本仓没有的东西：
+
+- 错误分类：`ErrTokenRevoked`、`ErrTokenExpired`、`ErrAccountRestricted`、`ErrRefreshSuperseded`、
+  `*upstream.Error.Code`
+- 刷新链：`SharedRefreshFailure`、`RefreshTokenWithFallback`、`RefreshTokenIfCurrent`、
+  `refreshTokenOnce`、`refreshTokenCore`、`credentialResponse`、`syncRefreshSession`、
+  `validRefreshCredential`
+- 请求构造：`prepareBody(body, realm, uid, conversationID)`（基线 5 参 vs 本仓 4 参）、
+  `checkAccountRealm`、`newV3Request`、`doModelRequest`、`classifyResponse`、`generationKind`
+- 资源/流式：`getUserResourceBody(a, soon)`、`CreditBuckets.addExpiry`、`ChatStreamOnce`、
+  `chatStreamContext`、`IsUpstreamRestriction`、`StreamOption`
+
+结论：**不能整文件二选一**。正确做法是先采用基线 `client.go` 的骨架（新错误分类 + 刷新链 +
+资源汇总新签名），再把本仓独有的 22 个函数与各处定制（设备令牌解析入口、5.13.x 出站头、
+缓存别名归一、reasoning 镜像 / 空文本补位 / 工具配对 / schema 纠偏的调用点）逐段回贴。
+之后按同样方式处理 `handler.go`、`scheduler.go`、`pick.go`、`state.go`、`config.go`，
+每合并一个文件跑一次 `go test ./...`。
+
 ## 6. 风险与取舍
 
 - 这是一次**大改动**（`upstream/` 461 个文件、约 +5.0 万/−2.6 万行），必须独立分支、
