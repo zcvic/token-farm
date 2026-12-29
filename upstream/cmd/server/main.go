@@ -175,7 +175,7 @@ func main() {
 		// 不必重启上游，聊天请求立刻按新线路出站。
 		stopProxyWatch := make(chan struct{})
 		defer close(stopProxyWatch)
-		go watchProxyConfig(*cfgPath, stopProxyWatch)
+		go watchProxyConfig(*cfgPath, stopProxyWatch, up)
 	}
 	if n := len(cfg.Features.SanitizeExtraFeatures); n > 0 {
 		log.Printf("净化额外特征词表已加载：%d 条（config.json features.sanitize_extra_features）", n)
@@ -189,10 +189,8 @@ func main() {
 	// 版本段（upstream.client_version / cli_version）：空 = 各走内置默认。
 	up.ClientVersion = cfg.Upstream.ClientVersion
 	up.CliVersion = cfg.Upstream.CliVersion
-	// 设备风控头（X-Device-Token）全局兜底 + 文件读取路径；空 = 不注入。
-	up.DeviceToken = cfg.Upstream.DeviceToken
-	up.DeviceTokenFile = cfg.Upstream.DeviceTokenFile
-	up.DeviceTokenIntl = cfg.Upstream.DeviceTokenIntl
+	// 设备风控头（X-Device-Token）：静态全局兜底 + 文件/按号目录 + intl 开关，原子替换。
+	up.SetDeviceTokenConfig(cfg.Upstream.DeviceToken, cfg.Upstream.DeviceTokenFile, cfg.Upstream.DeviceTokenIntl)
 	up.SetDeviceTokenMaxLen(cfg.Upstream.DeviceTokenMaxLen)
 	// 内置设备令牌供给器（仅配置 upstream.device_token_sdk_dir 时实际拉起子进程）。
 	up.ConfigureDeviceTokenFeeder(cfg.Upstream.DeviceTokenSDKDir, cfg.Upstream.DeviceTokenNode)
@@ -313,9 +311,10 @@ func main() {
 		Handler:           h,
 		ReadHeaderTimeout: 30 * time.Second,
 		// ReadTimeout 覆盖整个请求读取（含 body）：防慢速 body 拖死连接。
-		// max_body_mb 已移除（请求体无上限，交由上游自然响应），超大 body 成为
-		// 唯一的自然约束：60s 内传不完会得到连接错误（read timeout）而非 413。
-		ReadTimeout: 60 * time.Second,
+		// 可配（server.read_timeout，默认 300s，显式 "0" = 不限）：反代链上传大 body
+		// 超过旧硬编码的 60s 会被掐成 "read body: i/o timeout"，客户端看到的是
+		// 「请求没到」而不是「上传太慢」。
+		ReadTimeout: cfg.ReadTimeoutDur,
 		// IdleTimeout keep-alive 空闲连接回收：配合 ctx 传播（FIX-2）防连接泄漏堆积。
 		// 注意：SSE 流式响应期间连接非空闲，不受此项掐断；不设全局 WriteTimeout
 		// （长流式生成合法时长可达数分钟，全局 WriteTimeout 会误杀在途 SSE）。
@@ -330,9 +329,19 @@ func main() {
 		if cErr := store.Close(); cErr != nil {
 			log.Printf("WARN: [server] redisstore close: %v", cErr)
 		}
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeoutDur)
 		defer cancel()
-		_ = srv.Shutdown(shutdownCtx)
+		// 超时不再静默：旧写法 `_ = srv.Shutdown(...)` 把 DeadlineExceeded 完全吞掉，
+		// 日志里看不出「有请求没排干」。显式 "0" = 不等待，直接 Close（在途 SSE 会被
+		// 立刻掐断，只在确定无长连接时用）。
+		if cfg.ShutdownTimeoutDur <= 0 {
+			log.Printf("WARN: [server] shutdown_timeout=0：不等待在途请求，直接关闭连接")
+			_ = srv.Close()
+			return
+		}
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			log.Printf("WARN: [server] 优雅关机未排干（窗口 %s）: %v", cfg.ShutdownTimeoutDur, err)
+		}
 	}()
 
 	if cfg.Global.Enabled {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/url"
 	"os"
 	"strconv"
@@ -19,8 +20,8 @@ import (
 
 // Config 顶层配置。
 type Config struct {
-	Listen    string `json:"listen"`     // ":7863"
-	APIKey    string `json:"api_key"`    // 空 = 不鉴权
+	Listen    string `json:"listen"`     // "127.0.0.1:7863"（默认只绑回环）
+	APIKey    string `json:"api_key"`    // 空 = 不鉴权（非回环监听会拒绝）
 	AuthDir   string `json:"auth_dir"`   // ./auths
 	StateFile string `json:"state_file"` // ./data/state.json
 
@@ -41,7 +42,29 @@ type Config struct {
 	// WB2A_REASONING_AS_CONTENT=0。指针类型用于区分「没写」与「显式 false」。
 	ReasoningAsContent *bool `json:"reasoning_as_content"`
 
-	Server struct{} `json:"server"` // 已退役段：max_body_mb 移除后无字段；旧配置该段下任意键因 JSON 未知字段而自然忽略
+	// Server 入站服务端参数（此前是已退役的空段：max_body_mb 移除后无字段）。
+	//
+	// 三个键的共同点：都是「本进程与客户端/编排系统之间」的边界，不是上游策略，
+	// 因此都不该写死在代码里——不同部署（反代链、容器编排、Windows 原生）合理值不同。
+	Server struct {
+		// MaxPayloadBytes chat 入站请求体上限（字节）。默认 64 MiB，允许 8–512 MiB。
+		// 越界 fail fast 而不是静默钳：一个被悄悄改小的上限会在长会话上误杀正常请求，
+		// 且现象是「偶发 413」，极难归因。
+		//
+		// 与 Python 侧 WB_GATEWAY_MAX_BODY_MB（默认 32 MB）不要强行统一：Go 侧是最后
+		// 一道护栏，宜宽不宜窄；两边同时收紧会让长会话先撞 Python 再撞 Go。
+		MaxPayloadBytes int64 `json:"max_payload_bytes"`
+		// ReadTimeout 入站请求读 body 的总时长上限（如 "300s"）。空 = 默认 300s；
+		// 显式 "0" = 不限（慢连接可以长期占一个 goroutine，只在完全可信的内网用）。
+		ReadTimeout string `json:"read_timeout"`
+		// ShutdownTimeout 收到 SIGTERM / 更新重启时等在途请求排干的窗口（如 "30s"）。
+		// 空 = 默认 30s；显式 "0" = 不等待，直接 Close（在途 SSE 会被立刻掐断）。
+		ShutdownTimeout string `json:"shutdown_timeout"`
+		// HeadKeepalive 等上游首帧期间向客户端补 SSE 注释帧的间隔。
+		// 缺省 "1500ms"；"0" = 关闭（回到首帧否决窗口内零字节的旧行为）。
+		// 改动需重启进程。
+		HeadKeepalive string `json:"head_keepalive"`
+	} `json:"server"`
 
 	Cooldown struct {
 		// hard_credit / err_threshold / err_cooldown 三个历史键已退役：
@@ -142,6 +165,12 @@ type Config struct {
 		// HTTP2 出站启用 HTTP/2（issue #392）。默认 false：现行 HTTP/1.1 路径经过
 		// 长流/代理/WAF 验证；开启前请确认 SSE 长流与线路代理在目标网络可用。
 		HTTP2 bool `json:"http2"`
+		// RestrictionHoldSeconds 11140 风控连坐的全池暂停时长（秒），缺省 1800。
+		// 上游把「账号存在异常行为」判在设备/出口上：一个请求顺着换号打下去会把
+		// 一串账号送进风控。命中 11140 网关一律就地停手（不换号）；同一 15 分钟窗
+		// 内出现阈值个不同账号被限制时，再全池暂停这么久（期间 503 + Retry-After）。
+		// 0 = 关掉全池暂停，只保留「命中即停手」。改动需重启进程。
+		RestrictionHoldSeconds int `json:"restriction_hold_seconds"`
 		// DeviceHeaders 账号级稳定设备头开关（issue #516）："hub"（默认）注入
 		// X-Machine-ID / X-Session-ID；"off" 完全不注入，用于 A/B 排查风控。
 		DeviceHeaders string `json:"device_headers"`
@@ -233,12 +262,20 @@ type Config struct {
 	ExpiringSoonDur             time.Duration `json:"-"`
 	// CostExploreIntervalDur 解析后的 costTier 探索窗口（issue #136）；0 = 关停。
 	CostExploreIntervalDur time.Duration `json:"-"`
+	// Server 段解析后的时长（0 是合法值：ReadTimeout=不限 / ShutdownTimeout=立即退出，
+	// 所以用指针以外的额外布尔区分「显式 0」与「没写」，见 normalize）。
+	ReadTimeoutDur     time.Duration `json:"-"`
+	ShutdownTimeoutDur time.Duration `json:"-"`
+	// HeadKeepaliveDur 解析后的首帧心跳间隔（缺省 1.5s，0 = 关闭）。
+	HeadKeepaliveDur time.Duration `json:"-"`
 }
 
 // Default 默认配置。
 func Default() *Config {
 	c := &Config{
-		Listen:    ":7863",
+		// 默认只绑回环：日志 + 面板 + 空 api_key 同时暴露在公网是最危险的配置组合。
+		// 要对外先过反代（nginx/caddy），确需直连再显式改 0.0.0.0:7863。
+		Listen:    "127.0.0.1:7863",
 		APIKey:    "",
 		AuthDir:   "./auths",
 		StateFile: "./data/state.json",
@@ -249,6 +286,7 @@ func Default() *Config {
 	// 消除 issue #49 的默认值漂移）。
 	c.Schedule = config.DefaultSchedule()
 	c.Upstream.TimeoutSeconds = 120
+	c.Upstream.RestrictionHoldSeconds = 1800
 	// HeaderTimeoutSeconds/IdleTimeoutSeconds 默认 0（未设置态），回落见 normalize()。
 	c.Upstream.HeaderTimeoutSeconds = 0
 	c.Upstream.IdleTimeoutSeconds = 0
@@ -288,10 +326,20 @@ func Default() *Config {
 	c.SessionSticky.Enabled = true
 	c.SessionSticky.TTL = "30m"
 	c.SessionSticky.GCInterval = "5m"
+	// server 段默认值：64 MiB / 300s / 30s。
+	// ReadTimeout 从旧硬编码的 60s 放宽到 300s——反代链上传大 body 超过 60 秒会被
+	// 掐成 "read body: i/o timeout"，客户端看到的是「请求没到」而不是「上传太慢」。
+	// ShutdownTimeout 从旧硬编码的 5s 放宽到 30s——5 秒必然掐断在途 SSE，长流式
+	// 响应合法时长可达分钟级，容器每次重启都会留下「内容正常但连接被重置」。
+	c.Server.MaxPayloadBytes = 64 << 20
+	c.Server.ReadTimeout = "300s"
+	c.Server.ShutdownTimeout = "30s"
 	return c
 }
 
 // Load 从文件读，再用 WB2A_* env 覆盖。
+// UTF-8 BOM 在解析前剥掉：Windows 记事本「UTF-8 带 BOM」保存的 JSON 会让
+// json.Unmarshal 直接报 invalid character '\ufeff'，启动 Fatalf（hub#62 同款）。
 func Load(path string) (*Config, error) {
 	if path == "" {
 		return decodeConfig(nil)
@@ -307,6 +355,8 @@ func Load(path string) (*Config, error) {
 func decodeConfig(raw []byte) (*Config, error) {
 	c := Default()
 	if raw != nil {
+		// UTF-8 BOM 在解析前剥掉（见 Load 注释）；热加载路径也统一走这里。
+		raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 		if err := json.Unmarshal(raw, c); err != nil {
 			return nil, fmt.Errorf("parse config: %w", err)
 		}
@@ -319,6 +369,11 @@ func decodeConfig(raw []byte) (*Config, error) {
 	}
 	applyEnv(c)
 	if err := c.normalize(); err != nil {
+		return nil, err
+	}
+	// 非回环监听 + 空/样例占位 api_key = 对外无有效鉴权（issue #458）：直接拒绝启动，
+	// 而不是只打一条 WARN。放在 env 覆盖之后：WB2A_API_KEY / WB2A_LISTEN 都算数。
+	if err := insecureKeyError(c.Listen, c.APIKey); err != nil {
 		return nil, err
 	}
 	return c, nil
@@ -369,6 +424,11 @@ func applyEnv(c *Config) {
 	if v := os.Getenv("WB2A_IDLE_TIMEOUT_SECONDS"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
 			c.Upstream.IdleTimeoutSeconds = n
+		}
+	}
+	if v := os.Getenv("WB2A_RESTRICTION_HOLD_SECONDS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			c.Upstream.RestrictionHoldSeconds = n
 		}
 	}
 	if v := os.Getenv("WB2A_USER_AGENT"); v != "" {
@@ -443,11 +503,41 @@ func applyEnv(c *Config) {
 	if v := os.Getenv("WB2A_EXPIRING_SOON"); v != "" {
 		c.Pool.ExpiringSoon = v
 	}
+	if v := os.Getenv("WB2A_EXPIRING_FIRST"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			c.Pool.ExpiringFirst = b
+		}
+	}
 	if v := os.Getenv("WB2A_ADMIN_ENABLED"); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
 			c.Admin.Enabled = b
 		}
 	}
+}
+
+// insecureKeyError 非回环监听 + 空/样例占位 api_key 时返回错误（issue #458）。
+//
+// 空 api_key = 完全无鉴权（httpauth.VerifyBearer 对空 key 恒放行）；样例占位符
+// test_key 公开在仓库与镜像里。叠加非回环监听（0.0.0.0 / :: / 具体网卡）即把网关
+// 与面板 API 暴露给能访问该端口的所有人，所以直接拒绝加载，而不是启动时只打 WARN。
+func insecureKeyError(listen, apiKey string) error {
+	if apiKey != "" && apiKey != "test_key" {
+		return nil
+	}
+	host, _, err := net.SplitHostPort(listen)
+	if err != nil {
+		host = listen // 非 host:port 形态：按具名地址保守处理
+	}
+	switch {
+	case host == "127.0.0.1", host == "::1", strings.EqualFold(host, "localhost"):
+		return nil // 只听回环
+	}
+	what := "为空（网关与面板完全不鉴权）"
+	if apiKey != "" {
+		what = "为样例占位符 test_key（公开在仓库里）"
+	}
+	return fmt.Errorf("api_key %s，且监听 %s 非回环地址——对外无有效鉴权，拒绝启动。"+
+		"请设置 api_key 或环境变量 WB2A_API_KEY（如 openssl rand -hex 24），或把 listen 改回 127.0.0.1:7863", what, listen)
 }
 
 func (c *Config) normalize() error {
@@ -614,6 +704,10 @@ func (c *Config) normalize() error {
 	if c.Upstream.IdleTimeoutSeconds <= 0 {
 		c.Upstream.IdleTimeoutSeconds = 300
 	}
+	// 11140 连坐暂停时长：0 = 关闭（只保留命中即停手），负值无意义。
+	if c.Upstream.RestrictionHoldSeconds < 0 {
+		return fmt.Errorf("upstream.restriction_hold_seconds: 负值 %d 无意义（0 = 关闭）", c.Upstream.RestrictionHoldSeconds)
+	}
 	// UA 形态（issue #497）：缺省/desktop = 官方桌面端单段式；cli = 旧三段式。
 	// 与 prompt.mode 同样采用 fail-fast：拼错的值不静默回落，避免用户以为切到了
 	// CLI 形态却仍发桌面 UA。
@@ -628,6 +722,9 @@ func (c *Config) normalize() error {
 	if !strings.HasPrefix(c.Listen, ":") && !strings.Contains(c.Listen, ":") {
 		c.Listen = ":" + c.Listen
 	}
+	if err := c.normalizeServer(); err != nil {
+		return err
+	}
 	// fail-fast（设计 supplement §4.1）：admin.enabled=true 且 api_key 为空 = 未鉴权的
 	// mutation 端点（disable/revive 是可用性操作，风险高于 /status 读泄漏），拒绝启动。
 	// 校验放 applyEnv 之后：env 覆盖（WB2A_ADMIN_ENABLED / WB2A_API_KEY）与 config
@@ -641,6 +738,57 @@ func (c *Config) normalize() error {
 		return err
 	}
 	return c.normalizePrompt()
+}
+
+// normalizeServer 校验并解析 server 段。
+//
+// 三条边界各自 fail fast，不做静默钳制：
+//   - max_payload_bytes 允许 8–512 MiB。写错一个数量级（例如把 MiB 当字节填 64）
+//     会让所有长会话 413，而现象是「偶发拒绝」，极难归因；
+//   - read_timeout / shutdown_timeout 是时长字符串，显式 "0" 是合法值（不限 / 立即
+//     退出），空串才回落默认。两者的区别必须保留——把 "0" 当空处理会让「不限」
+//     变成 300s，语义反转且没人会发现。
+func (c *Config) normalizeServer() error {
+	const (
+		minPayload = 8 << 20
+		maxPayload = 512 << 20
+	)
+	if v := c.Server.MaxPayloadBytes; v != 0 {
+		if v < minPayload || v > maxPayload {
+			return fmt.Errorf("server.max_payload_bytes: %d 超出允许范围 %d–%d（字节）",
+				v, minPayload, maxPayload)
+		}
+	} else {
+		c.Server.MaxPayloadBytes = 64 << 20
+	}
+	var err error
+	if c.ReadTimeoutDur, err = parseServerDur("server.read_timeout", c.Server.ReadTimeout, 300*time.Second); err != nil {
+		return err
+	}
+	if c.ShutdownTimeoutDur, err = parseServerDur("server.shutdown_timeout", c.Server.ShutdownTimeout, 30*time.Second); err != nil {
+		return err
+	}
+	// 首帧心跳间隔：空回落 1.5s（等上游首帧期间补 SSE 注释帧，见 headkeepalive.go）；
+	// "0" 合法（关闭，回到零字节旧行为）；负值 fail fast。
+	if c.HeadKeepaliveDur, err = parseServerDur("server.head_keepalive", c.Server.HeadKeepalive, 1500*time.Millisecond); err != nil {
+		return err
+	}
+	return nil
+}
+
+// parseServerDur 解析 server 段的时长键：空串回落 def，显式 "0" 保留为 0。
+func parseServerDur(key, raw string, def time.Duration) (time.Duration, error) {
+	if strings.TrimSpace(raw) == "" {
+		return def, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", key, err)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("%s: 不能为负（%q），不限/立即退出请显式写 \"0\"", key, raw)
+	}
+	return d, nil
 }
 
 type promptConfig struct {
