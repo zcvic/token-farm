@@ -349,12 +349,18 @@ var sanitizeModelIdentityTagRe = regexp.MustCompile(`(?i)</?model_identity>`)
 
 // scrubInjectedIdentity 清洗注入身份指令的回流载体；不命中时原样返回。
 // 刻意不 TrimSpace：这是消息正文，两端的空白可能属于用户/客户端的格式。
+// 注入身份指令的两个探针（小写）。门控与正则都按 ASCII 忽略大小写。
+const (
+	injectedIdentityProbe = "identify yourself as"
+	modelIdentityTagProbe = "model_identity"
+)
+
 func scrubInjectedIdentity(text string) string {
 	lower := strings.ToLower(text)
-	if strings.Contains(lower, "identify yourself as") {
+	if strings.Contains(lower, injectedIdentityProbe) {
 		text = sanitizeInjectedIdentityRe.ReplaceAllString(text, sanitizeInjectedIdentityReplacement)
 	}
-	if strings.Contains(lower, "model_identity") {
+	if strings.Contains(lower, modelIdentityTagProbe) {
 		text = sanitizeModelIdentityTagRe.ReplaceAllString(text, "")
 	}
 	return text

@@ -37,6 +37,10 @@ var errTruncatedStream = errors.New("upstream stream ended before completion")
 // 告知客户端的义务由 StreamHint 在 [DONE] 之前插入的 error 帧承担。
 func IsTruncatedStreamError(err error) bool { return errors.Is(err, errTruncatedStream) }
 
+// TruncationFinishReason 上游没有给出正常收尾时（既无 finish_reason 也无
+// data: [DONE] 就 EOF = 断流）如实上报的截断终态取值。流式与非流式共用。
+const TruncationFinishReason = "length"
+
 // Aggregate 读取完整 SSE 流，聚合 delta.content 为单个 OpenAI chat.completion 响应。
 // 与流式共用 nextSSEFrame，在明确的业务错误上立即终止，不能合成空回复。
 // tool_calls 以流式 delta 到达（按 index 合并：首片带 id/type/name，后续只带 arguments 片段）。
@@ -53,6 +57,7 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 		gotAnyContent bool
 		validEvents   int
 		sawDone       bool // 上游显式发过 data: [DONE]（正常收尾）
+		sawFinish     bool // 上游显式给过非空 finish_reason（与默认值 "stop" 区分开）
 		toolCalls     = map[int]map[string]any{}
 		toolOrder     []int
 		// toolSeq 缺 index 的 tool_call 的分配序号源：跨帧延续「最近分配」槽位，
@@ -193,6 +198,7 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 				}
 				if fr, ok := c["finish_reason"].(string); ok && fr != "" {
 					finishReason = fr
+					sawFinish = true
 				}
 				if delta, ok := c["delta"].(map[string]any); ok {
 					if r2, ok := delta["role"].(string); ok && r2 != "" {
@@ -222,6 +228,12 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 		// 上游返回 200 但没有任何有效数据事件（空流/只有 [DONE]/只有注释行）：
 		// 不再合成空 content 的假成功响应，直接报错，由 handler 映射为 502 upstream_parse。
 		return nil, errEmptyStream
+	}
+	// 断流如实上报：既没给 finish_reason 也没给 data: [DONE] 就 EOF（上游连接中断），
+	// 此时 finishReason 还是初始默认值 "stop"——直接下发等于告诉客户端「模型正常
+	// 说完了」，而半截正文/残缺 tool_calls 会被当完整结果。
+	if !sawDone && !sawFinish {
+		finishReason = TruncationFinishReason
 	}
 	if id == "" {
 		id = fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
@@ -254,7 +266,7 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 		//   - 上游连接中断（EOF 收尾但未发 data: [DONE]，sawDone=false）。
 		// 完整参数原样保留（正例零改动）；空参数（无参工具）不是截断，同样保留。
 		// 此前只认 finish_reason=="length"，EOF 截断的 tool_calls 残缺参数被原样下发。
-		if finishReason == "length" || !sawDone {
+		if finishReason == TruncationFinishReason || !sawDone {
 			calls = dropTruncatedToolCalls(calls)
 		}
 		// 收尾补齐仍为空的 id/type（上游整条流都没给 ID 的形态）。
@@ -667,6 +679,35 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 		return nil
 	}
 
+	// writeFinishOnlyFrame 写一帧「只有 finish_reason、没有正文」的收尾帧（delta 为空）。
+	// 用于断流兜底：让只读 finish_reason 的客户端也知道这一轮是残缺的。
+	writeFinishOnlyFrame := func(id, finish string) error {
+		if id == "" {
+			id = "chatcmpl-wb2api"
+		}
+		frame := map[string]any{
+			"id":      id,
+			"object":  "chat.completion.chunk",
+			"created": time.Now().Unix(),
+			"choices": []any{map[string]any{
+				"index":         0,
+				"delta":         map[string]any{},
+				"finish_reason": finish,
+			}},
+		}
+		raw, merr := json.Marshal(frame)
+		if merr != nil {
+			return nil
+		}
+		if _, werr := io.WriteString(w, "data: "+string(raw)+"\n\n"); werr != nil {
+			return werr
+		}
+		if fl != nil {
+			fl.Flush()
+		}
+		return nil
+	}
+
 	// 只有 JSON 对象才计入有效帧，保留非 JSON 文本兼容。
 	writeFrame := func(frame chatEvent) (int, error) {
 		payload := frame.data
@@ -857,6 +898,11 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 	// 空流（validFrames == 0）走上方的 errEmptyStream 分支，不重复判定。
 	truncated := validFrames > 0 && !sawDone && !sawFinish
 	if truncated {
+		// 先补一帧截断终态 finish_reason=length（只读 finish_reason 的客户端才知残缺），
+		// 再补本地 error 帧给「优先识别 error」的客户端，最后统一 [DONE]。
+		if werr := writeFinishOnlyFrame(firstID, TruncationFinishReason); werr != nil {
+			return werr
+		}
 		if err := writeRaw(`{"error":{"message":"upstream stream ended before completion","type":"upstream_error","code":"upstream_truncated"}}`); err != nil {
 			return err
 		}
