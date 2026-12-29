@@ -129,7 +129,10 @@ git merge wb2a/base
 | 批次 | 内容 | 结论 |
 |---|---|---|
 | 第 1 批（`7af38736`） | `internal/cst`、`cmd/server/hidden_models.go`、`internal/upstream/usage_alias.go` | `cst`/`hidden_models` 直接可用；`usage_alias` 需把调用点接回上游 `sse.go` 的 `Aggregate` 与逐帧 `NormalizeFrame`；`proxies_json.go` **丢弃**（上游 `routes_file.go` 已有同名 `ProxyTable`） |
-| 第 2 批（尝试后回退） | 设备令牌供给器 | 与 `client.go`/`headers.go` 强耦合，按上面第 2 条并入同批处理，不单独提交 |
+| 第 2 批（`6ee9d119`） | 设备令牌子系统：Client 字段（`DeviceTokenIntl`/`dtCfgMu`/`dtPushMu`/`dtPushGlobal`/`dtPushByUID`/`dtFeed`）、`device_token.go` + `device_token_feeder*.go`、`config.go` 四个字段与环境变量、`main.go` 接线 | `headers.go` 的 `resolveDeviceToken` 删掉（我们的实现整份在 `device_token.go`）；`cmd/server` 的 `client_test.go` 里国际版签到用例补 `DeviceTokenIntl: true`（本仓口径：GL 默认不发设备令牌）；基线的 `reloadProxyConfig` 没有 `*upstream.Client` 参数，设备令牌配置的热重载与 `proxy_reload.go` 接线留到 core 批次 |
+| 第 3 批（`f2502f2b`） | 签到记账：`pool/checkin.go` + `entry.lastCheckinDay` + `stateAccount.LastCheckinDay` + `persist.go` 往返 | 与基线无冲突，直接可用 |
+
+三批累计后 `go build ./... && go vet ./... && go test ./... -count=1` 全绿（在 `wb2a/port`）。
 
 ## 6. 风险与取舍
 
