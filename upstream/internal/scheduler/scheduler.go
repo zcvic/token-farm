@@ -10,9 +10,11 @@ import (
 	"os"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"workbuddy2api/internal/auth"
+	"workbuddy2api/internal/cst"
 	"workbuddy2api/internal/logfmt"
 	"workbuddy2api/internal/pool"
 	"workbuddy2api/internal/upstream"
@@ -44,6 +46,11 @@ type Config struct {
 	// <=0 时禁用分桶（全部归长期，行为与引入前一致）。默认建议 7*24h。
 	ExpiringSoonWindow time.Duration
 
+	// KeepaliveRefreshWindow 周期保活只刷新「剩余有效期 <= 该窗口」或已过期的凭证
+	// （schedule.keepalive_refresh_window，默认 720h）。零值（未注入配置）在运行期
+	// 回落到 keepaliveRefreshWindow。
+	KeepaliveRefreshWindow time.Duration
+
 	// CheckinDisabled 显式关闭签到排程（对应 config 的 schedule.checkin_enabled=false）。
 	// 禁用后不再有任何签到时点。旅行不再搭签到便车（已剥离为独立排程）。
 	CheckinDisabled bool
@@ -68,6 +75,7 @@ type Scheduler struct {
 	travelWait   map[string]time.Time
 	activityMu   sync.Mutex
 	activityWait map[pool.ReplyScope]time.Time
+	waitMu       sync.Mutex
 	mu           sync.Mutex
 
 	// rewardClaimed 连登奖励按自然日（CST）领取标记：uid → 当日日期。已领/已尝试的账号
@@ -78,6 +86,24 @@ type Scheduler struct {
 
 	// checkinMu 串行化签到：定时入口与手动触发互斥，避免同一时刻重复打上游签到接口。
 	checkinMu sync.Mutex
+
+	// retryMu/retryPending 补签队列去重：手动与排程签到各自失败时会各排一次补签，
+	// 同一个 uid 不能被两条队列重复打。只在进程内，队列退出即出队。
+	retryMu      sync.Mutex
+	retryPending map[string]bool
+
+	// useMu/lastUse 同一账号最近一次被哪类任务批次开始处理（供 accountGate）。
+	// 只服务跨任务间隔，不参与选号 / 冷却 / 权重。
+	useMu   sync.Mutex
+	lastUse map[string]accountUse
+
+	// makeupPerRound 每轮连登管家最多用几张补签卡（0 = 不限，补到卡用光）。
+	// atomic 读写，面板保存配置后可热改（schedule.makeup_cards_per_round）。
+	makeupPerRound atomic.Int64
+
+	// benefitGuardMu/benefitGuard 福利领取「本期已试过」记账（key = "gift|" + uid + "|" + end_time）。
+	benefitGuardMu sync.Mutex
+	benefitGuard   map[string]bool
 }
 
 // New 构建。
@@ -107,6 +133,17 @@ func New(cfg Config) *Scheduler {
 	return &Scheduler{cfg: cfg, travelWait: make(map[string]time.Time), activityWait: make(map[pool.ReplyScope]time.Time), rewardClaimed: make(map[string]string)}
 }
 
+// SetMakeupCardsPerRound 热改每轮补签卡上限；<0 视为 0（不限）。
+func (s *Scheduler) SetMakeupCardsPerRound(n int) {
+	if n < 0 {
+		n = 0
+	}
+	s.makeupPerRound.Store(int64(n))
+}
+
+// MakeupCardsPerRound 当前每轮补签卡上限（0 = 不限）。
+func (s *Scheduler) MakeupCardsPerRound() int { return int(s.makeupPerRound.Load()) }
+
 // checkinRefreshSkew 签到前判定"token 是否临近过期"的时间窗口（10 分钟）。
 // 长时间停机/容器长期停跑后 access token 往往已过期，不先刷新则签到必然 401 白跑。
 const checkinRefreshSkew = auth.CheckinRefreshSkew
@@ -133,14 +170,14 @@ type CheckinOutcome struct {
 // ErrBusy 已有一次签到正在执行（手动入口与定时撞车）。
 var ErrBusy = errors.New("checkin already running")
 
-// nextFire 返回 now 之后最近的一个整点触发时间；hours 为本地小时（0-23）。
+// nextFire 返回 now 之后最近的一个 CST 整点触发时间；hours 为 CST 小时（0-23）。
+//
+// 钟点按 CST 解释：排程小时是上游自然日的小时，宿主时区一换（NAS / 海外 VPS），
+// 同一份配置就落到不同时刻。
 func nextFire(now time.Time, hours []int) time.Time {
 	var earliest time.Time
 	for _, h := range hours {
-		t := time.Date(now.Year(), now.Month(), now.Day(), h, 0, 0, 0, now.Location())
-		if !t.After(now) {
-			t = t.Add(24 * time.Hour)
-		}
+		t := cst.NextAt(now, h, 0, 0)
 		if earliest.IsZero() || t.Before(earliest) {
 			earliest = t
 		}
@@ -295,9 +332,11 @@ func (s *Scheduler) dueSlots(cursor, now time.Time) []dueSlot {
 	if !start.Before(now) {
 		return nil
 	}
-	loc := now.Location()
+	// 日界按 CST：day 只作为「哪一天」的载体传给 scheduledSlot，而 scheduledSlot
+	// 内部用 cst.At 重新解释小时。这里必须同样按 CST 取日起点，否则宿主时区不是
+	// UTC+8 时，枚举出的 day 序列与槽位实际所属的日期错位一天。
 	var out []dueSlot
-	for day := time.Date(start.Year(), start.Month(), start.Day(), 0, 0, 0, 0, loc); !day.After(now); day = day.AddDate(0, 0, 1) {
+	for day := cst.At(start, 0, 0, 0); !day.After(now); day = day.AddDate(0, 0, 1) {
 		for _, sch := range s.schedules() {
 			if sch.disabled {
 				continue
@@ -375,6 +414,49 @@ func (s *Scheduler) Run(ctx context.Context) {
 	}
 }
 
+// accountTaskGap 同一账号被**不同任务批次**处理时的最小开始间隔。
+//
+// 为什么需要：签到与猫猫旅行的默认时点相同（都是 9 / 21 点）。当
+// schedule.account_delay_max_seconds=0（默认）时，runBatch 把同刻的多类任务
+// **并行**派发；两个遍历都按 UID 排序取号，且首个账号都零延迟，于是排第一的
+// 账号会在同一秒被「签到 + 查余额」和「旅行 buddy-info/status/quota/open」两串
+// 请求同时打中，上游回 429。本闸门只约束**跨批次**：同一批次内部仍由各自的
+// accountGap 控节奏，不同账号之间也仍然并行（不把整批任务串行化）。
+var accountTaskGap = 3 * time.Second
+
+// checkinBalanceDelay 签到调用与随后余额查询之间的间隔。
+var checkinBalanceDelay = 1 * time.Second
+
+// accountUse 账号最近一次处理的预约（taskKind + 开始时刻），供 accountGate 用。
+type accountUse struct {
+	kind taskKind
+	at   time.Time
+}
+
+// accountGate 预约账号 uid 在 kind 这一批里的开始时刻：与上一次**其它批次**的
+// 处理至少隔 accountTaskGap；同一批次内直接放行。返回 false 表示 ctx 已取消。
+func (s *Scheduler) accountGate(ctx context.Context, uid string, kind taskKind) bool {
+	if accountTaskGap <= 0 {
+		return ctx.Err() == nil
+	}
+	s.useMu.Lock()
+	if s.lastUse == nil {
+		s.lastUse = make(map[string]accountUse)
+	}
+	now := time.Now()
+	prev, seen := s.lastUse[uid]
+	next := now
+	if seen && prev.kind != kind && prev.at.Add(accountTaskGap).After(now) {
+		next = prev.at.Add(accountTaskGap)
+	}
+	s.lastUse[uid] = accountUse{kind: kind, at: next}
+	s.useMu.Unlock()
+	if wait := time.Until(next); wait > 0 {
+		return sleepCtx(ctx, wait)
+	}
+	return ctx.Err() == nil
+}
+
 // runBatch 并行派发一批任务（同一唤醒时刻的多类任务），等全部完成返回。
 // 供 Run 主循环与测试使用；ctx 取消时由各任务内部的 sleepCtx 快速收尾。
 func (s *Scheduler) runBatch(ctx context.Context, kinds []taskKind) {
@@ -413,7 +495,8 @@ func (s *Scheduler) dispatch(ctx context.Context, k taskKind) {
 	case taskActivity:
 		s.runActivity(ctx)
 	case taskKeepalive:
-		s.runKeepalive(ctx)
+		// 排程路径 selective=true：只刷临期，避免每天全量轮换 refresh token。
+		s.runKeepalive(ctx, true, false)
 	case taskSchool:
 		s.runSchool(ctx)
 	case taskCat:
@@ -476,6 +559,22 @@ func checkinRetryable(err error) bool {
 	return !stopCheckin(err) && errors.As(err, &ue) && ue.Status >= 500 && ue.Status <= 599
 }
 
+// lateRetryable 报告是否应排进分钟级补签队列（HTTP 5xx，含 5xx+10001 软拒绝）。
+// 明确拒绝、等待、鉴权失败与业务错误不排。
+func lateRetryable(err error) bool {
+	if err == nil || upstream.IsAlreadyCheckin(err) || errors.Is(err, upstream.ErrCheckinInactive) {
+		return false
+	}
+	var ue *upstream.Error
+	if !errors.As(err, &ue) {
+		return false
+	}
+	if ue.Status == 429 || ue.RetryAfter > 0 || ue.StopsReplay() || upstream.IsAuthFailure(ue.Kind) {
+		return false
+	}
+	return ue.Status >= 500 && ue.Status <= 599
+}
+
 // dailyCheckinWithRetry 执行签到，仅遇到 HTTP 5xx 按 checkinRetryDelays 退避重试；
 // ctx 取消立即返回最后一次错误。业务码 10001 的软拒绝不追打。
 func (s *Scheduler) dailyCheckinWithRetry(ctx context.Context, a *auth.Auth, label string, current func() bool) error {
@@ -523,6 +622,58 @@ func (s *Scheduler) noteAuthFailure(a *auth.Auth, err error, refresh bool, curre
 	s.cfg.Pool.NoteAuthFailureFor(a, reason, current)
 }
 
+// BalanceOutcome 单个账号的余额刷新结果（供 POST /v1/balance/refresh 回执）。
+type BalanceOutcome struct {
+	UID      string `json:"uid"`
+	Nickname string `json:"nickname,omitempty"`
+	Credits  *int64 `json:"credits,omitempty"`
+	Expiring *int64 `json:"expiring,omitempty"`
+	Error    string `json:"error,omitempty"`
+}
+
+// RefreshBalances 对全池账号执行一次余额刷新（不签到、不改 token）。
+func (s *Scheduler) RefreshBalances() []BalanceOutcome {
+	statuses := s.cfg.Pool.List()
+	out := make([]BalanceOutcome, 0, len(statuses))
+	for _, st := range statuses {
+		if st.RealmUnavailable || st.Disabled || s.cfg.Pool.RiskPaused(st.UID) {
+			continue
+		}
+		a := s.cfg.Pool.AuthByUID(st.UID)
+		if a == nil || a.RefreshTokenValue() == "" || !s.cfg.Pool.TaskCurrent(a) {
+			continue
+		}
+		oc := BalanceOutcome{UID: st.UID, Nickname: st.Nickname}
+		current := a.AccessUnchanged()
+		scope := pool.ScopeOf(a)
+		balance, ok := s.cfg.Pool.BeginBalanceFor(a)
+		if !ok || !s.taskAccessReady(a) {
+			continue
+		}
+		remain, buckets, err := s.cfg.Upstream.UserResourceDetailed(a, s.cfg.ExpiringSoonWindow)
+		switch {
+		case errors.Is(err, upstream.ErrUnlimitedEnterprise):
+			if !s.cfg.Pool.NoteUnlimitedFor(a, current, balance) {
+				oc.Error = "account state changed"
+			}
+		case err != nil:
+			s.noteAuthFailure(a, err, false, current, scope)
+			oc.Error = err.Error()
+			log.Printf("balance-refresh %s: %v", logfmt.Label(st.UID, st.Nickname), err)
+		case !current() || !s.cfg.Pool.ApplyBalanceFor(a, remain, buckets.Expiring, current,
+			balance.WithExpiry(buckets.FirstExpiryAt, buckets.FirstDayAmount)):
+			oc.Error = "account state changed"
+		default:
+			r := remain
+			oc.Credits = &r
+			e := buckets.Expiring
+			oc.Expiring = &e
+		}
+		out = append(out, oc)
+	}
+	return out
+}
+
 func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
 	if !s.checkinMu.TryLock() {
 		return nil, ErrBusy
@@ -532,6 +683,9 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
 	statuses := s.cfg.Pool.List()
 	out := make([]CheckinOutcome, 0, len(statuses))
 	var okN, alreadyN, failCheckinN, failResourceN, skipN int
+	// lateRetry 收集本轮瞬时失败的账号，主批结束后交给 startCheckinLateRetry 补签。
+	var lateRetry []string
+	anySuccess := false
 	skipChanged := func(oc CheckinOutcome) {
 		oc.Status, oc.Detail = CheckinSkipped, "account state changed"
 		skipN++
@@ -584,6 +738,9 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
 			return out, ctx.Err()
 		}
 		if ctx.Err() != nil {
+			return out, ctx.Err()
+		}
+		if !s.accountGate(ctx, st.UID, taskCheckin) {
 			return out, ctx.Err()
 		}
 		// 排队期间可能重登、删除或出现安全暂停。旧快照不能再发起请求。
@@ -648,10 +805,14 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
 				// "今天已签到"是幂等成功，不是错误：不填 detail，免得回执里
 				// 出现一整段 400 报文、被误读成签到失败。
 				oc.Status = CheckinAlready
+				s.cfg.Pool.NoteCheckinDone(st.UID)
 			} else {
 				oc.Status = CheckinFail
 				oc.Detail = err.Error()
 				log.Printf("checkin %s: %v", logfmt.Label(st.UID, st.Nickname), err)
+				if lateRetryable(err) {
+					lateRetry = append(lateRetry, st.UID)
+				}
 				if stopCheckin(err) {
 					s.noteAuthFailure(a, err, false, current, scope)
 					failCheckinN++
@@ -661,6 +822,10 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
 			}
 		} else {
 			oc.Status = CheckinOK
+			s.cfg.Pool.NoteCheckinDone(st.UID)
+		}
+		if !sleepCtx(ctx, checkinBalanceDelay) {
+			return out, ctx.Err()
 		}
 		// 分桶查余额：快过期窗口内的积分单独标记，pool 优先消耗（issue:积分过期）。
 		// ExpiringSoonWindow<=0 时退化为纯总量（与引入前一致）。
@@ -699,8 +864,10 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
 		switch oc.Status {
 		case CheckinOK:
 			okN++
+			anySuccess = true
 		case CheckinAlready:
 			alreadyN++
+			anySuccess = true
 		default:
 			failCheckinN++
 		}
@@ -710,6 +877,13 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
 	// 末尾追加拆分字段，排障时能直接区分「上游限流」与「账号/余额异常」。
 	log.Printf("checkin done: total=%d ok=%d already=%d fail=%d skipped=%d fail_checkin=%d fail_resource=%d",
 		len(statuses), okN, alreadyN, failCheckinN+failResourceN, skipN, failCheckinN, failResourceN)
+	s.startCheckinLateRetry(ctx, lateRetry)
+	// 连登管家（streak.go）：签到排程末尾补签 → 礼包 → 全档兑换 → 抽完次数。
+	// 挂在这里而不是活跃上报之后：activity 关闭、上报失败时也能领。
+	// 仅本轮有签到成功/已签时触发；含 global 的礼包在直接 RunStreakBonusNow 调用中处理。
+	if anySuccess {
+		s.runStreakBonus(ctx, false)
+	}
 	return out, nil
 }
 
@@ -735,7 +909,9 @@ func (s *Scheduler) taskAccessReady(a *auth.Auth) bool {
 // 原流程不能再往下走。这里的错误只暂停活动，不累计通用登录失败。
 func (s *Scheduler) activityGuard(ctx context.Context, a *auth.Auth) func(error) bool {
 	unchanged, scope, day := a.AccessUnchanged(), pool.ScopeOf(a), travelDay(time.Now())
+	s.waitMu.Lock()
 	stopped := time.Now().Before(s.activityWait[scope])
+	s.waitMu.Unlock()
 	return func(err error) bool {
 		if err != nil {
 			var ue *upstream.Error
@@ -743,7 +919,12 @@ func (s *Scheduler) activityGuard(ctx context.Context, a *auth.Auth) func(error)
 				stopped = true
 			}
 			if ue != nil && (ue.Status == 429 || ue.Kind == upstream.ErrSoftRate || ue.RetryAfter > 0) {
+				s.waitMu.Lock()
+				if s.activityWait == nil {
+					s.activityWait = make(map[pool.ReplyScope]time.Time)
+				}
 				s.activityWait[scope] = time.Now().Add(max(5*time.Minute, ue.RetryAfter))
+				s.waitMu.Unlock()
 			}
 		}
 		return !stopped && ctx.Err() == nil && unchanged() && scope.Matches(a) &&
@@ -769,11 +950,13 @@ func (s *Scheduler) runActivity(ctx context.Context) {
 		return
 	}
 	defer s.activityMu.Unlock()
+	s.waitMu.Lock()
 	for scope, until := range s.activityWait {
 		if !time.Now().Before(until) {
 			delete(s.activityWait, scope)
 		}
 	}
+	s.waitMu.Unlock()
 	count := s.cfg.ActivityReportCount
 	first := true
 	for _, st := range s.cfg.Pool.List() {
@@ -797,6 +980,9 @@ func (s *Scheduler) runActivity(ctx context.Context) {
 			}
 		}
 		first = false
+		if !s.accountGate(ctx, st.UID, taskActivity) {
+			return
+		}
 		// N 条共用同一 conversationId（同会话），requestId 各自独立（每条一个）。
 		cid := fmt.Sprintf("wb2api-%d", time.Now().UnixMilli())
 		ok := 0
@@ -822,7 +1008,6 @@ func (s *Scheduler) runActivity(ctx context.Context) {
 		if ok < count || !active(nil) || s.readActivityStreak(a, active) {
 			continue // 上报未完成，跳过本账号后续任务
 		}
-		s.runGrowthRewards(a, active)
 	}
 }
 
@@ -848,96 +1033,46 @@ func (s *Scheduler) readActivityStreak(a *auth.Auth, active func(error) bool) bo
 	return false
 }
 
-// runGrowthRewards 领取连登奖励（里程碑兑换）+ 执行连登抽奖。
-// 在 runActivity 上报成功 + streak 自检之后调用：连登达标（days>=某档）才能领奖，
-// 领奖送的 chances 才是抽奖次数来源，故先领奖后抽奖。
+// checkActivityStreak 独立自检入口（带任务会话守卫）。
+func (s *Scheduler) checkActivityStreak(a *auth.Auth) bool {
+	return s.readActivityStreak(a, s.activityGuard(context.Background(), a))
+}
+
+// claimGrowthRewards 手动/兼容入口：对单账号执行一次连登管家全链。
 //
-// 全链（panel 连登管家吸收版）：礼包/补偿领取 → 读 reward-state → 补签保连登
-// （补签成功重读 state 吃恢复后的天数）→ 挑档 redeem → chances → draw。
-//
-// 幂等/风控语义（与现有 travel/travel 同口径：单号失败只该号 WARN，不影响其他账号）：
-//   - 按天幂等：每日每号最多领一轮（rewardClaimedToday 闸；自然日 CST 重置，进程重启清零——
-//     重启后当日重复 redeem 由上游 409 duplicate 正常态兜底，不刷 WARN）。
-//   - 服务端正常态识别为静默跳过：redeem 409 duplicate/403 天数不足；lottery 400 无次数/未开启——
-//     这些不是失败，不刷 WARN（见 upstream.IsRedeemAlreadyClaimed 等）。
-//   - 领奖只领「本次新达标」的档位：状态非 claimed 且 days>=档位天数。跨档连领（14d 未领而
-//     days 已到 28）是官方正常态（spa 按 byTier 逐档可兑），但每日一轮限一档，避免同日多写。
-//   - 礼包/补偿是「有则领」的幂等写，业务错误静默；补签只在「昨日漏签且有卡」时触发，
-//     无卡/无漏签不写。
-//
-// 日志每号一行可 grep：`activity %s: redeem tier=%s ...` / `activity %s: lottery ...`。
-func (s *Scheduler) runGrowthRewards(a *auth.Auth, active func(error) bool) {
-	if !active(nil) {
+// 主体已迁到 streak.go 的 streakBonusAccount（补签 → 礼包 → 全档兑换 → 抽完次数），
+// 这里只保留两件旧语义：
+//   - global 跳过（连登链只服务 CN；礼包另由 RunStreakBonusNow 的 global 分支处理）；
+//   - 当日幂等闸（同一账号当日只跑一轮，避免手动连点对上游重复写）。
+func (s *Scheduler) claimGrowthRewards(a *auth.Auth) {
+	if a == nil || a.AccessTokenValue() == "" {
 		return
 	}
-	// global 门控：连登奖励/抽奖链只服务 CN。国际版 /activity/growth/* 端点虽同构存在
-	// （/tmp/analysis-global-credit.md §1.1：lottery/streak/redeem 在国际版上线），但真实
-	// global 新账号 GET /activity/growth/streak 返回 500（实测 sliverkiss）——链上第一步就
-	// 拿不到 days，无法挑档；且 streak 500 会每趟刷 WARN 污染日志。结论：证据不足，跳过
-	// global（不发起任何领取类调用）。CN 账号无此问题（CN streak 200 days=N）。
-	if !a.RealmAllowed() || a.NativeRealm() != "cn" {
+	if a.IsGlobal() {
 		return
 	}
 	if s.rewardClaimedToday(a.UID) {
 		return // 当日已领过一轮，跳过（按天幂等）
 	}
-	// 0. 礼包/补偿领取（panel 连登管家口径）：每号一次 / 有则领的幂等写，
-	// 业务错误静默跳过（不刷 WARN），先于 redeem——到账积分不依赖连登状态。
-	if !s.claimGrowthBonus(a, active) {
-		return
-	}
-	state, err := s.cfg.Upstream.GrowthRewardState(a)
-	if err != nil {
-		active(err)
-		log.Printf("WARN: activity %s: reward-state: %v", logfmt.Label(a.UID, a.Nickname), err)
-		return
-	}
-	// 0.5 补签保连登（panel makeupYesterday 口径）：昨日漏签（heatmap score==0）且
-	// 有补签卡 → 补昨日。放在 reward-state 之后：若补签把 streak 恢复到新档位，
-	// 重读 state 让本日 redeem 直接吃到恢复后的天数（补签是保 7d/14d/28d 里程碑的关键）。
+	active := s.activityGuard(context.Background(), a)
 	if !active(nil) {
 		return
 	}
-	if s.makeupYesterday(a, active) {
-		state, err = s.cfg.Upstream.GrowthRewardState(a)
-		if !active(err) || err != nil {
-			return
-		}
-	}
-	if !active(nil) {
-		return
-	}
-	days := state.Days()
-	tier := growthEligibleTier(days, &state.Redemption)
-	if tier == "" {
-		// 无新达标档位：不动写接口（不刷 WARN，这是正常态——很多天没到 7d）。
-		return
-	}
-	res, err := s.cfg.Upstream.GrowthRedeem(a, tier, "")
-	switch {
-	case err == nil:
-		log.Printf("activity %s: redeem tier=%s ok (+%d credit, +%d energy, +%d chances)",
-			logfmt.Label(a.UID, a.Nickname), tier, res.CreditGranted, res.EnergyGranted, res.ChancesGranted)
-	case upstream.IsRedeemAlreadyClaimed(err) || upstream.IsRedeemNotEnoughDays(err):
-		log.Printf("activity %s: redeem tier=%s skip (already claimed or days not enough)", logfmt.Label(a.UID, a.Nickname), tier)
-	default:
-		log.Printf("activity %s: redeem tier=%s: %v", logfmt.Label(a.UID, a.Nickname), tier, err)
-	}
-	// 标记当日已处理（无论 redeem 是否成功都记一次：领取类各状态当日不再重试，
-	// 避免对上游重复写；成功→无需再领，失败→当日不轰炸，次日自然日重置/上游幂等兜底）。
-	s.markRewardClaimed(a.UID)
-	if active(err) && err == nil {
-		s.claimGrowthLottery(a, active)
+	// 只有真的发过写请求（补签/兑换/抽奖）才标记当日已处理。
+	if s.streakBonusAccount(a, active) {
+		s.markRewardClaimed(a.UID)
 	}
 }
 
 // growthEligibleTier 按当前连登天数挑选「尚未领取且达标」的最高档位。
 // 返回 "" 表示无可领档（未达标或全部已领），调用方据此跳过 redeem（正常态）。
+//
+// 注意：排程已不再用它（改成遍历 tiers 全档兑换，见 streakBonusAccount）。
+// 保留供面板/测试口径兼容。
 func growthEligibleTier(days int, rs *upstream.GrowthRedemptionStatus) string {
 	if rs == nil {
 		return ""
 	}
-	// 档位按 days 升序，从高到低挑最高的已达标未领档（一次领一份，每日一轮）。
 	for i := len(rs.Tiers) - 1; i >= 0; i-- {
 		sp := rs.Tiers[i]
 		if days >= sp.Days && !rs.Claimed(sp.Tier) {
@@ -945,85 +1080,6 @@ func growthEligibleTier(days int, rs *upstream.GrowthRedemptionStatus) string {
 		}
 	}
 	return ""
-}
-
-// claimGrowthBonus 新手礼包 + 活动补偿领取（panel 连登管家口径）。
-// 两者都是幂等写：礼包每号一次（已领业务错误静默）、补偿有则领（无则业务错误静默）。
-// 只在成功到账时打日志（每号一生一次的事件，不值得每日刷行）；失败静默——
-// 业务错误是常态（绝大多数号早已领过），无法与真错误可靠区分，不刷 WARN。
-func (s *Scheduler) claimGrowthBonus(a *auth.Auth, active func(error) bool) bool {
-	credit, err := s.cfg.Upstream.ClaimGift(a)
-	if !active(err) {
-		return false
-	}
-	if err == nil && credit > 0 {
-		log.Printf("activity %s: gift ok (+%d credit)", logfmt.Label(a.UID, a.Nickname), credit)
-	}
-	credit, err = s.cfg.Upstream.ClaimCompensation(a)
-	if err == nil && credit > 0 {
-		log.Printf("activity %s: compensation ok (+%d credit)", logfmt.Label(a.UID, a.Nickname), credit)
-	}
-	return active(err)
-}
-
-// makeupYesterday 昨日漏签且有补签卡时自动补签（保住连登连续天数，panel 口径）。
-// 连续天数一断就要重攒 7 天，一张卡代价远小——有漏签 + 有卡即补。
-// 判据链：heatmap 昨日格 score==0（漏签）→ streak.makeup_cards.balance>0（有卡）
-// → POST makeup-cards/use {"target_date":昨日}。
-// 无卡 / 无漏签 / 无该日格 / 查询失败均静默返回 false（不影响主流程）；
-// 补签成功打一行日志并返回 true（调用方重读 streak 天数挑档）。
-func (s *Scheduler) makeupYesterday(a *auth.Auth, active func(error) bool) bool {
-	cells, err := s.cfg.Upstream.GrowthHeatmap(a)
-	if !active(err) || err != nil {
-		return false // 只读判据失败：静默（每日重试，无写风险）
-	}
-	yesterday := upstream.GrowthYesterdayDate(time.Now())
-	score, ok := upstream.HeatmapDayScore(cells, yesterday)
-	if !ok || score != 0 {
-		return false // 昨日有分或无判据：无需补签
-	}
-	// 有漏签 → 查补签卡余额（streak 端点同一响应体）。
-	st, err := s.cfg.Upstream.GrowthStreakWithCards(a)
-	if !active(err) || err != nil || st.MakeupCards.Balance <= 0 {
-		return false // 无卡或查询失败：静默（次日再判）
-	}
-	err = s.cfg.Upstream.UseMakeupCard(a, yesterday)
-	if err != nil {
-		active(err)
-		log.Printf("activity %s: makeup %s: %v", logfmt.Label(a.UID, a.Nickname), yesterday, err)
-		return false
-	}
-	log.Printf("activity %s: makeup ok %s (+streak kept)", logfmt.Label(a.UID, a.Nickname), yesterday)
-	return active(nil)
-}
-
-// claimGrowthLottery 消耗连登奖励赠与的抽奖次数。仅抽 balance>0 的次数；无次数跳过
-// （400 insufficient 正常态静默）；抽奖未开启（400 lottery disabled）静默。
-// client_token 每次 draw 必须新键（security-relevant，见 upstream.GrowthLotteryDraw）。
-func (s *Scheduler) claimGrowthLottery(a *auth.Auth, active func(error) bool) {
-	chances, err := s.cfg.Upstream.GrowthLotteryChances(a)
-	if err != nil {
-		active(err)
-		log.Printf("WARN: activity %s: lottery-chances: %v", logfmt.Label(a.UID, a.Nickname), err)
-		return
-	}
-	if !active(nil) {
-		return
-	}
-	if chances <= 0 {
-		log.Printf("activity %s: lottery skip (no chances)", logfmt.Label(a.UID, a.Nickname))
-		return
-	}
-	res, err := s.cfg.Upstream.GrowthLotteryDraw(a, "") // 每次自动新 client_token
-	active(err)
-	switch {
-	case err == nil:
-		log.Printf("activity %s: lottery drawn prize=%s (%s)", logfmt.Label(a.UID, a.Nickname), res.PrizeName, res.PrizeType)
-	case upstream.IsLotteryNoChance(err) || upstream.IsLotteryDisabled(err):
-		log.Printf("activity %s: lottery skip (no chances or disabled)", logfmt.Label(a.UID, a.Nickname))
-	default:
-		log.Printf("activity %s: lottery draw: %v", logfmt.Label(a.UID, a.Nickname), err)
-	}
 }
 
 // rewardClaimedToday 该账号当日是否已处理过连登奖励领取（自然日 CST）。
@@ -1037,6 +1093,9 @@ func (s *Scheduler) rewardClaimedToday(uid string) bool {
 func (s *Scheduler) markRewardClaimed(uid string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.rewardClaimed == nil {
+		s.rewardClaimed = make(map[string]string)
+	}
 	s.rewardClaimed[uid] = travelDay(time.Now())
 }
 
@@ -1084,9 +1143,12 @@ func authLastWrite(a *auth.Auth) (time.Time, bool) {
 
 // keepaliveRefreshDue 先判断真实到期和提前窗口，再检查最长轮换间隔。
 // 文件时间只能为旧账号提供补充依据，不能推迟到期或替代明确的刷新成功时间。
-func keepaliveRefreshDue(a *auth.Auth, now time.Time) bool {
+func keepaliveRefreshDue(a *auth.Auth, window time.Duration, now time.Time) bool {
 	if a == nil {
 		return false
+	}
+	if window <= 0 {
+		window = keepaliveRefreshWindow
 	}
 	timing := a.RefreshTiming()
 	// 仅旧账号可能同时缺少到期时间和刷新记录。已记录的异常时间（如时钟回拨）
@@ -1095,7 +1157,7 @@ func keepaliveRefreshDue(a *auth.Auth, now time.Time) bool {
 		last, known := authLastWrite(a)
 		return !known || last.After(now) || now.Sub(last) >= keepaliveUnknownExpiryGap
 	}
-	if timing.Due(now, keepaliveRefreshWindow) {
+	if timing.Due(now, window) {
 		return true
 	}
 	last, known := timing.LastSuccess(now)
@@ -1105,23 +1167,30 @@ func keepaliveRefreshDue(a *auth.Auth, now time.Time) bool {
 	return known && now.Sub(last) >= keepaliveMaxRefreshAge
 }
 
-// RunKeepaliveNow 立即跑一轮按需 token 保活；刷新成功的号清 session 死亡计数。
-// 12153 禁用走 Pool.NoteSessionDead 的**连续计数**语义：一次刷新失败不再立即杀号，
-// 连续 sessionDeadThreshold 次（3 次）才禁用（P0-1：13 个 disabled 号全是历史误判）。
-// 刷新成功 → ClearSessionDead 清计数（错误判定的账号有复活路径）。
-//
-// 保活仍只处理到期或久未续期的账号。明确撤销、刷新凭证过期或账号受限时
-// 停止该账号的调度。普通 401 和刷新 12153 按连续失败计数。
-func (s *Scheduler) RunKeepaliveNow() { s.runKeepalive(context.Background()) }
+// manualKeepaliveHold 手动「全部保活」不重复刷新刚成功续期的令牌。
+const manualKeepaliveHold = time.Minute
 
-func (s *Scheduler) runKeepalive(ctx context.Context) {
-	checked, okN, failed, skipped := 0, 0, 0, 0
+// RunKeepaliveNow 立即跑一轮 token 保活（手动入口：全量刷新且覆盖禁用号）。
+// 刷新成功的号清 session 死亡计数；明确撤销、账号受限走统一失败处理。
+func (s *Scheduler) RunKeepaliveNow() { s.runKeepalive(context.Background(), false, true) }
+
+func (s *Scheduler) runKeepalive(ctx context.Context, opts ...bool) {
+	selective, force := true, false
+	if len(opts) > 0 {
+		selective = opts[0]
+	}
+	if len(opts) > 1 {
+		force = opts[1]
+	}
+	checked, okN, failed, skipped, fresh := 0, 0, 0, 0, 0
 	defer func() {
-		log.Printf("keepalive done: checked=%d ok=%d failed=%d skipped=%d", checked, okN, failed, skipped)
+		log.Printf("keepalive done: checked=%d ok=%d failed=%d skipped=%d not_due=%d",
+			checked, okN, failed, skipped, fresh)
 	}()
+	window := s.cfg.KeepaliveRefreshWindow
 	first := true
 	for _, st := range s.cfg.Pool.List() {
-		if st.RealmUnavailable || st.Disabled || s.cfg.Pool.RiskPaused(st.UID) {
+		if st.RealmUnavailable || (st.Disabled && !force) || s.cfg.Pool.RiskPaused(st.UID) {
 			skipped++
 			continue
 		}
@@ -1134,7 +1203,13 @@ func (s *Scheduler) runKeepalive(ctx context.Context) {
 		current := a.AccessUnchanged()
 		before := a.RefreshSnapshot()
 		before.FilePath = a.FilePath // 旧账号可能只有文件时间可供判断
-		if !keepaliveRefreshDue(before, time.Now()) {
+		if selective {
+			if !keepaliveRefreshDue(before, window, time.Now()) {
+				fresh++
+				continue
+			}
+		} else if t := before.RefreshTiming(); t.SucceededAt > 0 &&
+			time.Now().Sub(time.Unix(t.SucceededAt, 0)) < manualKeepaliveHold {
 			skipped++
 			continue
 		}
@@ -1144,8 +1219,11 @@ func (s *Scheduler) runKeepalive(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		if !s.accountGate(ctx, st.UID, taskKeepalive) {
+			return
+		}
 		first = false
-		if !current() || !s.cfg.Pool.TaskCurrent(a) {
+		if !current() || (!force && !s.cfg.Pool.TaskCurrent(a)) || s.cfg.Pool.AuthByUID(st.UID) != a {
 			skipped++
 			continue
 		}

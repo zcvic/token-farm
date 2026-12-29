@@ -47,7 +47,7 @@ func TestKeepaliveRefreshTimingSources(t *testing.T) {
 			if !tc.mtime.IsZero() {
 				_, a.FilePath = writeAuthFile(t, "timing", tc.expires, tc.mtime)
 			}
-			if got := keepaliveRefreshDue(a, now); got != tc.want {
+			if got := keepaliveRefreshDue(a, 0, now); got != tc.want {
 				t.Fatalf("due=%v want=%v at %v", got, tc.want, now)
 			}
 		})
@@ -71,7 +71,7 @@ func TestKeepaliveWeightEditDoesNotPostponeRotation(t *testing.T) {
 		if err != nil || len(accounts) != 1 || accounts[0].Weight != float64(weight) {
 			t.Fatalf("reloaded account count=%d err=%v", len(accounts), err)
 		}
-		if !keepaliveRefreshDue(accounts[0], now) {
+		if !keepaliveRefreshDue(accounts[0], 0, now) {
 			t.Fatalf("weight %d hid a due rotation", weight)
 		}
 	}
@@ -108,7 +108,7 @@ func TestSuccessfulKeepaliveDoesNotImmediatelyRenewAgain(t *testing.T) {
 				t.Fatal(err)
 			}
 			if restored.RefreshTiming() != a.RefreshTiming() || restored.NeedsRefresh(10*time.Minute) ||
-				keepaliveRefreshDue(restored, time.Now()) {
+				keepaliveRefreshDue(restored, 0, time.Now()) {
 				t.Fatal("refresh debounce lost on restart")
 			}
 		})
