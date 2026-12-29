@@ -6,10 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -73,6 +76,11 @@ type Auth struct {
 	// 本字段只在 Parse 时写入、之后不变（热加载整体替换 *Auth），读侧无需加锁。
 	SkipTasks bool
 
+	// expiresAtMillis 来源文件的 expiresAt 是**毫秒**（官方 CLI / 桌面端口径）。
+	// 内存里统一按秒，写回时换回毫秒 —— 否则刷新一次就把用户那份官方凭据改成
+	// 「公元 58800 年」，桌面端读回去直接当成永不过期。只在 Parse / AdoptNewer 里置位。
+	expiresAtMillis bool
+
 	// CreditReserve 顶层 credit_reserve，0/缺省关闭。热加载时随 *Auth 整体替换。
 	CreditReserve int64
 
@@ -121,6 +129,32 @@ func sanitizeWeight(w float64) float64 {
 	return w
 }
 
+// isMillisExpiresAt 判断原始 expiresAt JSON 值是否为毫秒口径（>=1e12）。
+// 数字或数字字符串都支持，与 aliasTime 的宽容口径保持一致。
+func isMillisExpiresAt(raw json.RawMessage) bool {
+	text := strings.TrimSpace(string(raw))
+	if len(text) > 2 && text[0] == '"' && text[len(text)-1] == '"' {
+		text = strings.TrimSpace(text[1 : len(text)-1])
+	}
+	n, err := strconv.ParseInt(text, 10, 64)
+	return err == nil && n >= 1_000_000_000_000
+}
+
+// persistedExpiresAt 写回磁盘用的 expiresAt：来源是毫秒的文件仍写毫秒。
+//
+// 为什么必须跟随来源单位：官方桌面端 / CLI 的凭据文件里 expiresAt 是毫秒，
+// 刷一次 token 后按秒写回等于把它的到期时间缩到 1970 年代（或者反过来放大到
+// 公元 58800 年），桌面端随后要么立刻判定过期、要么永不刷新。内存统一用秒，
+// 只在落盘这一处换算回去。
+//
+// 调用方持 a.mu（SaveAtomic / saveAtomicLocked 在锁内调用它）。
+func (a *Auth) persistedExpiresAt() int64 {
+	if a.expiresAtMillis && a.ExpiresAt > 0 {
+		return a.ExpiresAt * 1000
+	}
+	return a.ExpiresAt
+}
+
 // Lock 供同进程内其他包（upstream.RefreshToken）在改写 Auth 字段期间加锁。
 func (a *Auth) Lock() { a.mu.Lock() }
 
@@ -161,6 +195,21 @@ func (a *Auth) DomainValue() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.Domain
+}
+
+// FilePathValue 加锁读取来源文件路径。
+//
+// FilePath 原先只在 LoadDir 解析后写一次、之后只读，所以各处直接读字段；但
+// AdoptNewer 现在会在运行期把它补/换到胜出文件上（state.json 恢复的占位凭证需要
+// 拿到写回目标），热重载 goroutine 与调度器/开学季任务读取同一条目时会构成数据竞争。
+// 读侧（authLastWrite、school 的账号文件名）一律经此取值，勿直读字段。
+func (a *Auth) FilePathValue() string {
+	if a == nil {
+		return ""
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.FilePath
 }
 
 // RefreshTokenValue 加锁读取 RefreshToken（同 AccessTokenValue：RefreshToken 在锁内
@@ -439,12 +488,27 @@ func Parse(raw []byte) (*Auth, error) {
 			CreditReserve: f.Reserve.value,
 		}
 	}
+	// 毫秒来源的判断：aliasTime 已把 >=1e12 的值除以 1000，这里从嵌套/顶层原始
+	// expiresAt 区分「原本就是秒」与「原本是毫秒、已归一为秒」，只在后者置位，
+	// 写回时换回毫秒（官方桌面端 / CLI 的凭据文件口径）。阈值 1e12 与
+	// account_fields.aliasTime 同口径：作为秒已是公元 33658 年（不可能），作为毫秒是
+	// 2001 年，真实毫秒值 ~1.8e12 远在其上。
+	expiresRaw := probe["expiresAt"]
+	if _, nested := probe["auth"]; nested {
+		var inner map[string]json.RawMessage
+		if json.Unmarshal(probe["auth"], &inner) == nil {
+			expiresRaw = inner["expiresAt"]
+		}
+	}
 	a.realm = strings.ToLower(strings.TrimSpace(a.realm))
 	if a.ExpiresAt >= 1_000_000_000_000 {
 		a.ExpiresAt /= 1000
 	}
 	if a.ExpiresAt < 0 || a.ExpiresAt > 253402300799 {
 		a.ExpiresAt = 0 // unknown, not a date centuries into the future
+	}
+	if isMillisExpiresAt(expiresRaw) && a.ExpiresAt > 0 {
+		a.expiresAtMillis = true
 	}
 	if strings.TrimSpace(a.AccessToken) == "" {
 		return nil, fmt.Errorf("parse_error: missing accessToken")
@@ -521,7 +585,7 @@ func (a *Auth) saveAtomicLocked(refreshed bool, before *Auth) error {
 		"auth": map[string]any{
 			"accessToken":  a.AccessToken,
 			"refreshToken": a.RefreshToken,
-			"expiresAt":    a.ExpiresAt,
+			"expiresAt":    a.persistedExpiresAt(),
 			"domain":       a.Domain,
 			"realm":        a.realm,
 		},
@@ -559,6 +623,119 @@ func (a *Auth) saveAtomicLocked(refreshed bool, before *Auth) error {
 	return a.saveMerged(doc, before, os.Rename)
 }
 
+// AdoptNewer 用 src（同一账号从磁盘新读出的凭证）原地更新 a，返回是否有改动。
+//
+// 为什么原地改而不是换指针：池里的 *Auth 被在途请求与令牌刷新共享，刷新在 a.mu 内
+// 原地写新令牌。热重载若把条目换成从文件读出的新对象，有两种坏结果：扫描早于刷新
+// 写回时，新对象带的是已被轮换作废的 refresh token；刷新还在旧对象上进行时，结果
+// 写进了没人再用的对象。
+//
+// 分工：非令牌字段（昵称 / 企业号 / 出口线路 / 权重）以磁盘为准、随时跟上——面板改
+// 这些正是靠写文件 + 热重载生效；令牌字段只在磁盘上的**确实更新**时覆盖（过期时刻
+// 更晚，典型为外部重新登录），过期时刻都为 0 的静态 API Key 以令牌不同为准。
+// 与基线 AdoptNewerTokens 的区别：本方法同时跟随 FilePath / expiresAtMillis，
+// 供热重载与 state.json 占位凭证补写回目标使用；归属校验仍由调用方完成。
+func (a *Auth) AdoptNewer(src *Auth) bool {
+	if a == src || src == nil {
+		return false
+	}
+	src.mu.Lock()
+	in := Auth{
+		AccessToken: src.AccessToken, RefreshToken: src.RefreshToken, ExpiresAt: src.ExpiresAt,
+		Domain: src.Domain, realm: src.realm, EnterpriseID: src.EnterpriseID,
+		Nickname: src.Nickname, ProxyName: src.ProxyName, DeviceToken: src.DeviceToken,
+		Weight: src.Weight, expiresAtMillis: src.expiresAtMillis,
+		SkipTasks: src.SkipTasks, CreditReserve: src.CreditReserve,
+		FilePath: src.FilePath,
+	}
+	src.mu.Unlock()
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	changed := false
+	if a.EnterpriseID != in.EnterpriseID {
+		a.EnterpriseID = in.EnterpriseID
+		changed = true
+	}
+	if a.Nickname != in.Nickname {
+		a.Nickname = in.Nickname
+		changed = true
+	}
+	if a.ProxyName != in.ProxyName {
+		a.ProxyName = in.ProxyName
+		changed = true
+	}
+	if a.Weight != in.Weight {
+		a.Weight = in.Weight
+		changed = true
+	}
+	if a.SkipTasks != in.SkipTasks {
+		a.SkipTasks = in.SkipTasks
+		changed = true
+	}
+	if a.CreditReserve != in.CreditReserve {
+		a.CreditReserve = in.CreditReserve
+		changed = true
+	}
+	// 来源文件路径必须跟上：池启动时先用 state.json 建**占位凭证**（FilePath 为空），
+	// 随后 SyncToDir 用磁盘读出的完整凭证 AdoptNewer 进来。不补 FilePath 的话，
+	// 这类「重启后从 state.json 恢复」的账号会一直报 no FilePath set（SaveAtomic），
+	// 刷新成功的新令牌落不了盘——磁盘留着旧 refresh token，上游轮换后下次重启该号
+	// 直接刷新失败。空 src（纯内存构造）不回填，避免把有效路径清掉。
+	//
+	// 覆盖而非仅补空：同一 uid 出现在多个文件时 LoadAuthFiles 按 mtime 升序、
+	// 后载入者胜出，令牌与路径必须指向同一个胜出文件；只补空会让写入落到落败的旧文件，
+	// 文件 mtime 反而前移，下一轮胜负翻转。
+	if in.FilePath != "" && a.FilePath != in.FilePath {
+		a.FilePath = in.FilePath
+		changed = true
+	}
+	if in.AccessToken == "" || in.AccessToken == a.AccessToken {
+		return changed
+	}
+	// 过期时刻必须严格更晚才采纳；都为 0（静态 API Key）时以令牌不同为准。
+	if in.ExpiresAt <= a.ExpiresAt && !(in.ExpiresAt == 0 && a.ExpiresAt == 0) {
+		return changed
+	}
+	a.AccessToken, a.RefreshToken, a.ExpiresAt = in.AccessToken, in.RefreshToken, in.ExpiresAt
+	a.Domain, a.realm, a.DeviceToken = in.Domain, in.realm, in.DeviceToken
+	// 单位标志跟着新凭证走：磁盘上那份若改成毫秒制（用户换成官方 CLI 凭据），
+	// 后续刷新必须继续按毫秒写回，否则文件又被写回秒。
+	a.expiresAtMillis = in.expiresAtMillis
+	return true
+}
+
+// SessionGeneration 记录请求发出时看到的凭证代次，只用于判断「这次失败是否还属于
+// 当前会话」。
+//
+// 为什么需要（上游 #610「刚续期又提示登录失效」）：同一秒内续期换发凭证时，先前
+// 发出、仍带着旧 AT 的请求会在稍后收到 12153 / 401。旧逻辑不看凭证是否已经换过，
+// 直接给账号记一次会话失效——一个刚续期成功的号就这样被在途的旧请求打倒，用户
+// 看到的就是「刚续期又提示登录失效」，重登后还可能再被同一批旧请求打一次。
+//
+// 只保留用于比较的凭证副本：不落盘、不进日志、不做任何指纹输出。
+type SessionGeneration struct {
+	access    string
+	refresh   string
+	expiresAt int64
+}
+
+// SessionGeneration 取当前凭证代次。调用方在**发请求之前**取一次，失败时用它
+// 判断这次失败还能不能算到现在的账号头上。
+func (a *Auth) SessionGeneration() SessionGeneration {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return SessionGeneration{access: a.AccessToken, refresh: a.RefreshToken, expiresAt: a.ExpiresAt}
+}
+
+// SameSession 报告当前凭证是否仍是 g 记录的那一份：AT / RT / 到期时刻任一变化
+// （续期、重登、热重载采纳了更新的凭证）都算换会话。
+func (a *Auth) SameSession(g SessionGeneration) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.AccessToken == g.access && a.RefreshToken == g.refresh && a.ExpiresAt == g.expiresAt
+}
+
 // AuthFileGlob auth 文件的统一 glob 模式（宽侧：workbuddy*.json）。
 // 网关 LoadDir 与 cmd 运维工具（signin/credit/trial）共用此单一来源——
 // 此前 cmd 侧私用 workbuddy-*.json 窄模式，不带连字符的文件（如
@@ -569,31 +746,48 @@ const AuthFileGlob = "workbuddy*.json"
 // LoadAuthFiles 返回 dir 下按 AuthFileGlob 匹配的 auth 文件清单（已排序）。
 // 供 cmd 运维工具复用：只列文件、不解析不迁移（LoadDir 才做 backfill 等副作用），
 // 保持 signin/credit/trial 原有的「逐文件 Parse、损坏即跳过/报行错」流程不变。
+//
+// 排序口径是 **mtime 升序**（最旧的在前，最新的最后载入），而不是字典序。
+//
+// 为什么：同一 uid 可能出现在多个文件里——个人版与企业版 uid 相同、客户端还会写
+// `<name>.<ts>.<pid>.<uuid>.info` 轮转备份，而池里一个 uid 只有一个槽位，由
+// 「后载入者胜出」。字典序下陈旧备份可能恰好排在后面，把刚刷新的 token 覆盖掉，
+// 表现为那个账号突然「凭证失效」。按 mtime 升序载入保证最新凭证最后进池。
+// mtime 相同时退回字典序做 tie-break，保证结果稳定可测。
 func LoadAuthFiles(dir string) ([]string, error) {
-	return authFiles(dir, false)
+	files, _, err := authFiles(dir, false)
+	return files, err
 }
 
 // LoadAuthFilesStrict 供 watcher 复用相同的文件清单；保留目录错误以及
 // 所有匹配项，由 ReadAuthFile 统一拒绝非常规文件。停用文件只通知原名，不读取内容。
 func LoadAuthFilesStrict(dir string, onDisabled ...func(string)) ([]string, error) {
-	return authFiles(dir, true, onDisabled...)
+	files, _, err := authFiles(dir, true, onDisabled...)
+	return files, err
 }
 
-func authFiles(dir string, strict bool, onDisabled ...func(string)) ([]string, error) {
+func authFiles(dir string, strict bool, onDisabled ...func(string)) ([]string, map[string]bool, error) {
 	// 只对文件名做 glob，目录名中的 [ 等字符应按字面处理。
 	entries, err := os.ReadDir(dir)
 	if os.IsNotExist(err) && !strict {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var files []string
+	// 启用和停用两份同名文件并存时，不能靠遍历顺序决定是否发送。
+	var disabled map[string]bool
 	for _, e := range entries { // os.ReadDir 已按文件名排序。
 		if match, _ := filepath.Match(AuthFileGlob, e.Name()); match && (strict || e.Type().IsRegular()) {
 			files = append(files, filepath.Join(dir, e.Name()))
-		} else if len(onDisabled) != 0 && e.Type().IsRegular() {
+		} else if e.Type().IsRegular() {
 			if match, _ := filepath.Match(AuthFileGlob+".disabled", e.Name()); match {
+				if disabled == nil {
+					disabled = make(map[string]bool)
+				}
+				// 键用去掉 .disabled 的原名：调用方按 filepath.Base(f) 查「同名启用文件」。
+				disabled[strings.TrimSuffix(e.Name(), ".disabled")] = true
 				for _, visit := range onDisabled {
 					if visit != nil {
 						visit(strings.TrimSuffix(e.Name(), ".disabled"))
@@ -602,37 +796,80 @@ func authFiles(dir string, strict bool, onDisabled ...func(string)) ([]string, e
 			}
 		}
 	}
-	return files, nil
+	sortAuthFilesByModTime(files)
+	return files, disabled, nil
+}
+
+// sortAuthFilesByModTime 按 mtime 升序就地排序，mtime 相同或 stat 失败时退回字典序。
+//
+// stat 失败的条目（刚被删/无权限）当作 mtime=0：它们排在最前，随后被加载流程的
+// 读取失败分支跳过，不会因为「取不到时间」把一份新凭证排到旧凭证前面。
+func sortAuthFilesByModTime(files []string) {
+	type stamped struct {
+		path string
+		mod  int64
+	}
+	items := make([]stamped, 0, len(files))
+	for _, f := range files {
+		var mod int64
+		if fi, err := os.Stat(f); err == nil {
+			mod = fi.ModTime().UnixNano()
+		}
+		items = append(items, stamped{path: f, mod: mod})
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		if items[i].mod != items[j].mod {
+			return items[i].mod < items[j].mod
+		}
+		return items[i].path < items[j].path
+	})
+	for i := range items {
+		files[i] = items[i].path
+	}
 }
 
 // LoadDir 扫描并解析 dir 下 workbuddy*.json，跳过坏文件。非法保底配置会单独告警。
 // 顺带做 realm 标识存量迁移：对空 realm 的 auth 自动 backfill（原始 domain 推断）并 SaveAtomic
 // 落盘，一次性把旧文件补上 realm 键。单个文件写失败不阻断启动（log WARN 继续），
 // 避免历史 auth 目录个别文件不可写时整个服务起不来。
+//
+// 只给每个 uid **胜出**的那份做迁移落盘（mtime 最新、最后载入者胜出）：给落败的旧
+// 文件写盘会刷新它的 mtime，下次启动它就成了「最新」——同 uid 双 realm 文件的胜负
+// 来回翻，账号在两个域之间跳。
 func LoadDir(dir string) ([]*Auth, error) {
-	return LoadDirWithReader(dir, nil)
+	out, _, err := LoadDirReport(dir)
+	return out, err
+}
+
+// LoadDirReport 是 LoadDir 的带计数版本：额外回报本轮**解析/读取失败**的文件数。
+//
+// 热重载用它区分两种「本轮没看到某个 uid」：真被删了（文件不在），还是这份文件
+// 此刻读不出来（半写、掉电写坏、权限抖动）。后者若当成删除，会把这个账号从池里
+// 剔除并持久化——下次启动也不会自己复活，属于最典型的「热重载踢号」。
+// 文件在扫描后、读取前被删掉的 ErrNotExist 不计入失败：那本来就是一次删除，
+// 计入会让删除被无限推迟一轮。
+func LoadDirReport(dir string) ([]*Auth, int, error) {
+	failed := 0
+	out, err := loadDir(dir, nil, &failed)
+	return out, failed, err
 }
 
 // LoadDirWithReader 供 watcher 在读取同一份字节时计算指纹。非空 read 应封装
 // ReadAuthFile，并让临时 I/O 错误中止本轮同步，以免误删仍在使用的账号。
 func LoadDirWithReader(dir string, read func(string) ([]byte, error), onDisabled ...func(string)) ([]*Auth, error) {
-	strict := read != nil
-	if !strict {
+	return loadDir(dir, read, nil, onDisabled...)
+}
+
+// loadDir 是三条加载入口的公共实现。failed 非 nil 时按「计数不中断」处理
+// （LoadDirReport：热重载要拿失败数决定是否推迟删号）；否则沿用严格模式语义：
+// read 非空时任何读取错误都中止本轮。
+func loadDir(dir string, read func(string) ([]byte, error), failed *int, onDisabled ...func(string)) ([]*Auth, error) {
+	strict := read != nil && failed == nil
+	if read == nil {
 		read = ReadAuthFile
 	}
 	// 启用和停用两份同名文件并存时，不能靠遍历顺序决定是否发送。
-	var disabled map[string]bool
-	files, err := LoadAuthFilesStrict(dir, func(name string) {
-		if disabled == nil {
-			disabled = make(map[string]bool)
-		}
-		disabled[name] = true
-		for _, visit := range onDisabled {
-			if visit != nil {
-				visit(name)
-			}
-		}
-	})
+	files, disabled, err := authFiles(dir, true, onDisabled...)
 	if os.IsNotExist(err) && !strict {
 		return nil, nil
 	}
@@ -644,6 +881,7 @@ func LoadDirWithReader(dir string, read func(string) ([]byte, error), onDisabled
 	seenUID := make(map[string]*Auth, len(files))
 	conflicts := make(map[string]bool)
 	var out []*Auth
+	winner := make(map[string]*Auth, len(files))
 	for _, f := range files {
 		raw, err := read(f)
 		if err != nil {
@@ -651,6 +889,9 @@ func LoadDirWithReader(dir string, read func(string) ([]byte, error), onDisabled
 				log.Printf("WARN: [auth] 跳过 %q：%v", filepath.Base(f), ErrUnsafeAuthFile)
 			} else if strict {
 				return nil, err
+			} else if failed != nil && !errors.Is(err, fs.ErrNotExist) {
+				log.Printf("WARN: auth 文件不可用，跳过 %s: %v", f, err)
+				*failed++
 			}
 			continue
 		}
@@ -667,6 +908,11 @@ func LoadDirWithReader(dir string, read func(string) ([]byte, error), onDisabled
 				log.Printf("WARN: [auth] 账号身份或凭证字段重复、大小写不明确，已保留原文件并跳过加载")
 			case errors.Is(err, errAccountConflict):
 				log.Printf("WARN: [auth] 账号身份或凭证别名冲突，无法确认有效登录，已保留原文件并跳过加载")
+			case failed != nil:
+				log.Printf("WARN: auth 文件解析失败，跳过 %s: %v", f, err)
+			}
+			if failed != nil {
+				*failed++
 			}
 			continue
 		}
@@ -681,24 +927,30 @@ func LoadDirWithReader(dir string, read func(string) ([]byte, error), onDisabled
 			}
 		}
 		seenUID[a.UID] = a
-		if a.RealmStored() == "" {
-			if changed, r := a.BackfillRealm(); changed {
-				if err := a.saveRealmBackfill(); err != nil {
-					log.Printf("WARN: auth %s realm backfill save: %v", logfmt.Label(a.UID, a.Nickname), err)
-					if errors.Is(err, os.ErrNotExist) || errors.Is(err, errStorageChanged) {
-						continue // 来源被移除、停用或已替换，不让旧快照重新进池。
-					}
-				} else if r == "global" {
-					log.Printf("auth %s 存量迁移: 补 realm=global（domain=%s）", logfmt.Label(a.UID, a.Nickname), a.Domain)
-				}
-			}
-		}
+		winner[a.UID] = a
 		out = append(out, a)
 	}
-	if len(conflicts) > 0 {
+	// 只给胜出者做 realm 迁移落盘（见 LoadDir 注释）；冲突剔除与来源消失的账号都不写盘。
+	drop := make(map[*Auth]bool)
+	for _, a := range out {
+		if winner[a.UID] != a || conflicts[a.UID] || a.RealmStored() != "" {
+			continue
+		}
+		if changed, r := a.BackfillRealm(); changed {
+			if err := a.saveRealmBackfill(); err != nil {
+				log.Printf("WARN: auth %s realm backfill save: %v", logfmt.Label(a.UID, a.Nickname), err)
+				if errors.Is(err, os.ErrNotExist) || errors.Is(err, errStorageChanged) {
+					drop[a] = true // 来源被移除、停用或已替换，不让旧快照重新进池。
+				}
+			} else if r == "global" {
+				log.Printf("auth %s 存量迁移: 补 realm=global（domain=%s）", logfmt.Label(a.UID, a.Nickname), a.Domain)
+			}
+		}
+	}
+	if len(conflicts) > 0 || len(drop) > 0 {
 		unique := out[:0]
 		for _, a := range out {
-			if !conflicts[a.UID] {
+			if !conflicts[a.UID] && !drop[a] {
 				unique = append(unique, a)
 			}
 		}

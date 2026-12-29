@@ -75,6 +75,25 @@ func TestSaveAtomicPreservesSkipTasks(t *testing.T) {
 	}
 }
 
+// TestAdoptNewerPicksUpSkipTasks 面板切换开关只写文件、靠热加载生效；若
+// AdoptNewer 不带这个字段，运行中的池会一直按旧值跑，直到重启才生效。
+func TestAdoptNewerPicksUpSkipTasks(t *testing.T) {
+	a := &Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 10}
+	src := &Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 10, SkipTasks: true}
+	if !a.AdoptNewer(src) {
+		t.Fatal("AdoptNewer reported no change")
+	}
+	if !a.SkipTasks {
+		t.Error("SkipTasks 未被热加载采纳")
+	}
+	if !a.AdoptNewer(&Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 10}) {
+		t.Fatal("AdoptNewer reported no change when clearing")
+	}
+	if a.SkipTasks {
+		t.Error("SkipTasks 关闭后仍为 true")
+	}
+}
+
 // TestSaveAtomicOmitsFalseSkipTasks false/缺省不落键：老文件不该被加上噪音键，
 // 面板用「键不存在 = false」作默认值。
 func TestSaveAtomicOmitsFalseSkipTasks(t *testing.T) {

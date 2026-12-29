@@ -214,6 +214,7 @@ func (a *Auth) refreshSnapshotLocked() *Auth {
 		Nickname: a.Nickname, ProxyName: a.ProxyName, DeviceToken: a.DeviceToken,
 		AccessToken: a.AccessToken, RefreshToken: a.RefreshToken, ExpiresAt: a.ExpiresAt,
 		RefreshSucceededAt: a.RefreshSucceededAt, storedFile: a.storedFile,
+		expiresAtMillis: a.expiresAtMillis,
 	}
 }
 
@@ -240,6 +241,7 @@ func (a *Auth) AdoptNewerTokens(disk *Auth) bool {
 	}
 	a.AccessToken, a.RefreshToken, a.ExpiresAt = next.AccessToken, next.RefreshToken, next.ExpiresAt
 	a.RefreshSucceededAt = next.RefreshSucceededAt
+	a.expiresAtMillis = next.expiresAtMillis
 	a.refreshWriteFailed = false
 	// 归属已核验。同步实际落盘的域和版本，避免下一次换证带着旧路由写回。
 	a.Domain, a.realm = next.Domain, next.realm
@@ -372,7 +374,7 @@ func (a *Auth) mergeStored(before []byte, fresh map[string]any, expected *Auth) 
 				}
 			case "expiresAt":
 				if a.ExpiresAt != 0 || expected != nil {
-					fields[key] = a.ExpiresAt
+					fields[key] = a.persistedExpiresAt()
 				}
 			case "refresh_succeeded_at":
 				if refreshed {
