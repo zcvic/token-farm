@@ -1,7 +1,7 @@
 // hint.go 网关错误附加说明字段（error.gateway_hint）的单一事实来源。
 //
 // 纪律（任务书 gateway-hint）：
-//   - 普通错误保留上游说明，凭证与账号策略错误仅返回安全摘要。
+//   - error.message 永远是上游 body 原文透传（5755fe3 透传原则不动）；
 //     gateway_hint 只做与 message **并列**的网关视角补充说明，绝不替换/包装 message。
 //   - 文案集中在本文件（一张 Kind 表 + 11133/11135 形态判定），按 ErrKind + 上下文
 //     （请求带图/模型目录能力）映射，不散落 handler 的 if-else。
@@ -27,6 +27,12 @@ import (
 // ErrBadParams 皆有可能（Classify 词表不含 11133），hint 层自带判定（hint 是补充
 // 说明非权威分类，误判代价只是多一条中性补充说明）；其余走 Kind 一对一映射。
 func GatewayHint(kind ErrKind, msg string, ctx HintContext) string {
+	// 11103「Backend [x] is not supported」：该模型的上游后端没启用/配置不全。
+	// 上游自带的 displayMsg 就是「请切换其他模型」，但客户端常常只看到一句英文；
+	// 这里点名「换号无用」，省掉一轮全池轮转与「账号是不是挂了」的误判。
+	if isBackendUnsupported(msg) {
+		return "this model's backend is not enabled upstream (11103); switching accounts will not help, switch model"
+	}
 	// 11133 model_param_invalid 家族（图片回归实测：不支持图片的模型传图，或任意
 	// 参数被模型供应商拒绝）。只有请求确实带图、且目录能对该模型做出「不支持图片」
 	// 的判定时才给「换模型」指向，否则退中性参数形态（可能是任意参数问题，不点名图片）。
@@ -62,19 +68,44 @@ func GatewayHint(kind ErrKind, msg string, ctx HintContext) string {
 	case ErrAccountRestricted:
 		return "upstream account access is restricted by security policy; contact upstream support for review"
 	case ErrSessionDead:
-		return "account session expired at upstream. Check its status and sign in again in the manager"
+		return "account session expired at upstream; the account is disabled until re-login"
 	case ErrAuthRejected:
 		return "account credential rejected by upstream (401); the gateway disables this account after repeated hits"
 	case ErrAuthGateway:
 		return "check upstream gateway availability and try again later"
 	case ErrAuthRealm:
 		return "check the account's region and the upstream region settings"
-	case ErrUpstreamQueue:
-		return "upstream model is queueing (peak-hour wait list); switching accounts does not help, retry after the queue clears"
+	case ErrUpstreamBusy:
+		// 11134 供应商过载：同属容量信号，但不是排队——换个模型是有效出路，说「队列满」
+		// 会把人引去查排队。
+		if IsProviderOverloaded(msg) {
+			return "the upstream model provider is temporarily overloaded (not an account problem); retry after the Retry-After delay or switch to another model"
+		}
+		// 6021 queue.full：渠道级容量满载。措辞明确「不是账号问题、换号无意义」，
+		// 指引客户端短等待后重试（SDK 指数退避天然适配）。
+		return "upstream admission queue is full (channel-level capacity, not an account problem); retry after a short wait"
 	case ErrHardCredit:
-		return "account credits exhausted at upstream; waiting for daily check-in to restore"
+		// 不能说「等签到恢复」：国际版账号**没有签到活动**（本网关日志：国际版签到
+		// 活动未开启，跳过），积分只能靠充值/订阅恢复。旧文案对 global 号的持有者
+		// 是一个永远不会兑现的承诺（issue #191 的延伸）。
+		return "account credits exhausted at upstream; CN accounts recover via the next daily check-in, global accounts need a top-up"
+	case ErrModelMissing:
+		// 11102：模型 id 在上游不存在（id 大小写敏感，display name 也算不存在——实测
+		// "DeepSeek-V4.1-Flash" 全池 11102，id "deepseek-v4.1-flash" 立刻 200）。
+		// 点名「换号无用」，否则客户端会以为换个号能过。
+		return "model id does not exist upstream (ids are case-sensitive); copy the id from /v1/models — switching accounts will not help"
 	case ErrModelBlocked:
-		return "upstream has no such model on this backend; switch model or retry on another account"
+		// 11158「该账号类型无权使用该模型」：换到有权限的号（如 Pro）真能成功，所以
+		// 文案要区分于 11102 的「换号无用」。
+		return "this model is not allowed for the account type (11158); retry on an account with permission or switch model"
+	case ErrBadParams:
+		// 11129/11152：整颗工具定义被拒（schema 形态或工具名），换号重试必然复现。
+		// 上游原文只说「工具定义不合规」，客户端看不出该改哪儿，这里点名是 tools。
+		// 11101 请求体畸形与工具无关，不给这个指向（否则客户端会去翻自己的 schema）。
+		if isToolSchemaRejected(msg, strings.ToLower(msg)) {
+			return "the request's tool definitions were rejected by upstream (schema shape or tool name); fix or drop the offending tool — retrying as-is fails the same way"
+		}
+		return ""
 	case ErrContentBlocked:
 		// 措辞不含 "upstream"：content_blocked 响应有不含上游字样的既有口径
 		// （handler_test 的泄漏守卫），hint 遵守同一口径。
@@ -113,13 +144,19 @@ func FrameHintFunc(ctxFn func() HintContext) func(string) string {
 	}
 }
 
-// FrameKind evaluates the error envelope without scanning normal completion text.
+// FrameKind 从 SSE error 帧 payload 判定 ErrKind（复用 HTTPError 的信封解析与
+// 认证策略分类：6004 限流、6020 排队、11140 风控、请求级 400 等一并覆盖）。
 func FrameKind(payload string) ErrKind {
 	if ue := HTTPError(200, nil, payload); ue != nil {
 		return ue.Kind
 	}
 	return ErrNone
 }
+
+// IsModelParamInvalid 导出 11133 model_param_invalid 家族的 body 判定：11103（后端未启用）
+// 等也归请求级参数拒绝，但只有 11133 家族已知会偶发（见 server 的 11133 同号重试），
+// 调用方用本函数区分「偶发可重试」与「确定性参数拒绝」。
+func IsModelParamInvalid(body string) bool { return isModelParamInvalid(body) }
 
 // isModelParamInvalid 上游 11133 body 判定（code 11133 / extError.code=
 // model_param_invalid / msg 文案家族）。子串口径：hint 是补充说明非权威分类，
@@ -132,6 +169,26 @@ func isModelParamInvalid(body string) bool {
 		strings.Contains(lower, "request parameters do not meet the current model requirements")
 }
 
+// IsRequestParamRejected 报告 body 是否属于「请求参数被上游拒绝」的请求级形态：
+// 11133 model_param_invalid 家族，以及 11103「Backend [x] is not supported」。
+//
+// 两者都是同一 body 换任何账号都会被同一处拒绝的确定性错误（11103 的真机形态：
+// 5 个号轮转 25 次全是同一句，上游自带 retry_policy.retry=false）。调用方据此
+// fail-fast 400 透传，不轮转、不罚号——否则健康号会被白打一遍并各喂一笔连败。
+func IsRequestParamRejected(body string) bool {
+	lower := strings.ToLower(body)
+	return isModelParamInvalid(body) || isBackendUnsupported(body) ||
+		codeMarker(lower, "11133") || hasBusinessCode(body, "11133")
+}
+
+// isBackendUnsupported 上游 11103「Backend [x] is not supported」body 判定。
+// 与 11102/14401「模型 id 上游不存在」不同：11103 是模型侧配置问题，不是账号
+// 权限问题，换遍全池结果一样，因此也不能走 ErrModelBlocked 的 (账号,模型) 负缓存。
+func isBackendUnsupported(body string) bool {
+	lower := strings.ToLower(body)
+	return codeMarker(lower, "11103") || hasBusinessCode(body, "11103")
+}
+
 // isInvalidImageData 上游 11135 body 判定（code 11135 / invalid_image_data /
 // "replace the image" msg 家族）。
 func isInvalidImageData(body string) bool {
@@ -140,6 +197,11 @@ func isInvalidImageData(body string) bool {
 		strings.Contains(lower, "invalid_image_data") ||
 		strings.Contains(lower, "replace the image")
 }
+
+// HasCodeMarker 包外判据入口（server 侧 applyErrorPolicy 分野用）：按 codeMarker 的空白
+// 容差在原文里找业务码。同一条 msg 骑不同 code 的故障要靠它区分——例如 "request illegal"
+// 既是 11140 授权风控，也是 "11-128" 渠道校验拦截（见 handler 的 ErrAccountFault 分支）。
+func HasCodeMarker(body, code string) bool { return codeMarker(strings.ToLower(body), code) }
 
 // codeMarker JSON code 字段命中（`"code":N` / `"code": N` / `"code":"N"` 形态，
 // 与 IsModelBlocked 的 code 判定同容差口径）。lower 须为小写 body。

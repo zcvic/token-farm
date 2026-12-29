@@ -1234,6 +1234,20 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				st.status = http.StatusBadRequest
 				return
 			}
+			// 11102/14401「该模型 id 在上游不存在」：请求级确定性答复（同 body 换遍全池
+			// 同一句，issue #280），400 透传原文，不轮转、不罚号。
+			if kind == upstream.ErrModelMissing {
+				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr, origin.scope)
+				fail(acct.UID)
+				msg := string(respBody)
+				if strings.TrimSpace(msg) == "" {
+					msg = "upstream does not have this model id"
+				}
+				writeOpenAIErrorHint(w, http.StatusBadRequest, "model_unavailable", msg,
+					h.hintOf(kind, string(respBody), bareModel, reqHasImage, uerr))
+				st.status = http.StatusBadRequest
+				return
+			}
 			// 11148 is deterministic for this request body. Return immediately without
 			// rotating accounts or incrementing account failure counters.
 			if kind == upstream.ErrToolCallMismatch {
@@ -1447,6 +1461,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				code = "waf_ip_blocked"
 				msg = "waf ip-level block: upstream firewall is blocking the gateway IP, rotation stopped; retry after the block window expires"
 			}
+		case upstream.ErrModelMissing, upstream.ErrModelBlocked:
+			// 11102「该模型 id 上游不存在」（请求级）与 11158「该账号类型无权限」
+			// （轮转后末端）：原文透传 400 把不可重试讲清楚。
+			status = http.StatusBadRequest
+			code = "model_unavailable"
+			msg = "upstream does not have this model id"
 		}
 		if s := strings.TrimSpace(ue.Msg); s != "" {
 			// 上游原文优先：透传 code/msg/requestId，不拼接本地前缀。
@@ -1675,12 +1695,15 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		// 有问题（网关截断已由 413 消灭，剩余为客户端畸形 JSON）。换了账号照样 400，
 		// 不罚账号（无冷却/熔断/NoteError，同 ErrContentBlocked 待遇）；但**仍然轮转**
 		// ——不同账号可能有不同的模型权限，值得换号再试一次。
+	case upstream.ErrModelMissing:
+		// 11102/14401 请求级模型不存在：零动作（不冷却/不熔断/不 NoteError），
+		// chatCompletions 已 fail-fast 透传 400。
 	case upstream.ErrFallbackModelMissing:
 		// 保留旧错误码兼容性，当前聊天请求只走已声明的接口。
 	case upstream.ErrModelBlocked:
-		// 11102 表示此后端找不到模型。只记录该账号与模型的负缓存，
-		// 到期时间由账号池的退避参数决定，不修改 6004 的独立重置时间。
-		h.cfg.Pool.BlockModelBackoff(uid, model, upstream.ModelBlockReason, scope...)
+		// 11158「该账号类型无权使用该模型」：写 (账号,模型) 负缓存，换到有权限的号
+		// 仍可成功。11102/14401 已归请求级 ErrModelMissing，不再写负缓存。
+		h.cfg.Pool.BlockModelBackoff(uid, model, upstream.ModelBlockReasonFor(body), scope...)
 	default:
 		// 其余（ErrClient/ErrNone）：只换号不罚（防雪崩），不喂熔断。
 		// ErrClient（未知 4xx）喂连败计数（issue #114）：连续 N 次该形态失败 →

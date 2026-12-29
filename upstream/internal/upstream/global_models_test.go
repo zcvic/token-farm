@@ -247,9 +247,19 @@ func TestFetchGlobalModelsParseNarrowTable(t *testing.T) {
 	}
 }
 
-// TestGlobalModelsV3UsesCLIUA issue #502：global 模型探测的 /v3/config 主路也必须
-// 发三段式 CLI UA；默认桌面单段会被 UA 门禁 400，/v1/models 会缺模型甚至为空。
+// TestGlobalModelsV3UsesCLIUA 锁住上游 0071（issue #502）的 UA 门禁：global 模型目录
+// 探测的 /v3/config 主路必须发三段式 CLI UA，默认桌面单段 UA 会被上游 400 code 12403
+// 拒掉，模型少的账号 /v1/models 就只剩企业端点补缺（甚至为空）。
+//
+// 本仓无需照抄补丁：CommonHeaders 对所有 RPC 路径都用 rpcUAFor，默认就是三段式
+// CLI UA（显式配置 UserAgent 时尊重覆盖，与上游补丁的条件一致）。这里只钉住 v3
+// 这一条门禁，防止以后把某条路径改成桌面单段 UA 后静默回归。
+// 与上游的一处既有差异：企业端点（/v2、/console）在本仓也走 CLI UA，上游只在 v3
+// 覆写、企业端点保留桌面单段；两边都能解析，故不在本测试里约束。
 func TestGlobalModelsV3UsesCLIUA(t *testing.T) {
+	auth.SetGlobalEnabled(true)
+	t.Cleanup(func() { auth.SetGlobalEnabled(true) })
+
 	var mu sync.Mutex
 	uas := map[string]string{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -266,20 +276,14 @@ func TestGlobalModelsV3UsesCLIUA(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := globalModelsClient(t, srv)
-	c.ClientVersion = "6.0.0"
-	c.CliVersion = "9.9.9" // 默认 UAStyle=desktop
-	got := c.FetchGlobalModels(&auth.Auth{Domain: "www.workbuddy.ai"})
+	got := globalModelsClient(t, srv).FetchGlobalModels(globalAcct())
 	if len(got) != 1 || got[0] != "v3-only-model" {
 		t.Fatalf("FetchGlobalModels=%v want [v3-only-model]", got)
 	}
 
 	mu.Lock()
 	defer mu.Unlock()
-	if ua := uas[v3ConfigPath]; ua != "WorkBuddy/6.0.0 WorkBuddy AI/6.0.0 CLI/9.9.9" {
-		t.Errorf("/v3/config UA=%q want CLI 三段式", ua)
-	}
-	if ua := uas["/v2/enterprises/personal/models"]; ua != "WorkBuddy AI/6.0.0" {
-		t.Errorf("/v2 UA=%q want 默认桌面单段", ua)
+	if ua := uas[v3ConfigPath]; !strings.Contains(ua, " CLI/") {
+		t.Errorf("/v3/config UA=%q want 三段式 CLI UA", ua)
 	}
 }

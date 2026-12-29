@@ -527,10 +527,10 @@ func TestCurrentModelRejectionNeverClearsItself(t *testing.T) {
 	res := postWithReserve(h, policyChat, reserveChatBody)
 	st, _ := h.cfg.Pool.Status(a.UID)
 	var payload struct{ Error struct{ Code, Reason string } }
-	if err := json.Unmarshal(res.Body.Bytes(), &payload); err != nil || payload.Error.Code != "no_healthy_account" || payload.Error.Reason != "model_missing" {
-		t.Fatalf("unexpected model block: %s", res.Body)
+	if err := json.Unmarshal(res.Body.Bytes(), &payload); err != nil || payload.Error.Code != "model_unavailable" {
+		t.Fatalf("unexpected model missing response: %s", res.Body)
 	}
-	if res.Code != 503 || calls.Load() != 1 || len(st.RateLimitedModels) != 1 || res.Header().Get("Retry-After") != "" {
+	if res.Code != 400 || calls.Load() != 1 || len(st.RateLimitedModels) != 0 || res.Header().Get("Retry-After") != "" {
 		t.Fatalf("code=%d calls=%d wait=%s status=%+v", res.Code, calls.Load(), res.Header().Get("Retry-After"), st)
 	}
 }

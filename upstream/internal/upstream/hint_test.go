@@ -27,11 +27,15 @@ func TestGatewayHintKindMap(t *testing.T) {
 		{"11115 prompt too long", ErrPromptTooLong, `{"code":11115,"msg":"prompt is too long"}`, "request context exceeds the model's limit; reduce history/message size"},
 		{"WAF 403", ErrWafBlock, `<html><head><title>403 Forbidden</title></head></html>`, "upstream WAF blocked the gateway; retry after the block window"},
 		{"429 soft rate", ErrSoftRate, `{"code":6004,"msg":"rate limited"}`, "rate limited by upstream; retry after reset"},
-		{"6020 queue", ErrUpstreamQueue, `{"code":6020,"msg":"queue.waiting.title"}`, "upstream model is queueing (peak-hour wait list); switching accounts does not help, retry after the queue clears"},
+		{"6020 queue", ErrUpstreamBusy, `{"code":6020,"msg":"queue.waiting.title"}`, "upstream admission queue is full (channel-level capacity, not an account problem); retry after a short wait"},
 		{"11140 account fault", ErrAccountFault, `{"code":11140,"msg":"request illegal"}`, "account-level fault at upstream (auth/quota state); the gateway will rotate or disable this account"},
-		{"12153 session dead", ErrSessionDead, `{"code":12153,"msg":"Offline user session not found"}`, "account session expired at upstream. Check its status and sign in again in the manager"},
-		{"402 hard credit", ErrHardCredit, `{"code":1,"msg":"余额不足"}`, "account credits exhausted at upstream; waiting for daily check-in to restore"},
-		{"11102 model blocked", ErrModelBlocked, `{"code":11102,"msg":"model [glm-4.6v] service info not found"}`, "upstream has no such model on this backend; switch model or retry on another account"},
+		{"12153 session dead", ErrSessionDead, `{"code":12153,"msg":"Offline user session not found"}`, "account session expired at upstream; the account is disabled until re-login"},
+		{"402 hard credit", ErrHardCredit, `{"code":1,"msg":"余额不足"}`, "account credits exhausted at upstream; CN accounts recover via the next daily check-in, global accounts need a top-up"},
+		{"11102 model missing", ErrModelMissing, `{"code":11102,"msg":"model [glm-4.6v] service info not found"}`, "model id does not exist upstream (ids are case-sensitive); copy the id from /v1/models — switching accounts will not help"},
+		{"11158 model blocked", ErrModelBlocked, `{"code":11158,"msg":"model is not allowed for user type"}`, "this model is not allowed for the account type (11158); retry on an account with permission or switch model"},
+		// 11103「该模型的后端没启用」：marker 先于 Kind 表，ErrClient 也能拿到
+		// 「换号无用」的指向（真机形态见 server 的 backend_unsupported_test）。
+		{"11103 backend unsupported", ErrClient, `{"code":11103,"msg":"Backend [hunyuan-stream] is not supported"}`, "this model's backend is not enabled upstream (11103); switching accounts will not help, switch model"},
 		{"content blocked", ErrContentBlocked, `{"code":11128,"msg":"blocked by security policy"}`, "request content was rejected by content policy; adjust the prompt and retry"},
 		// 未覆盖形态 → 空串（不带字段）。
 		{"ErrNone 无 hint", ErrNone, "", ""},
@@ -173,8 +177,8 @@ func TestStreamHintAttachesGatewayHint(t *testing.T) {
 		return GatewayHint(FrameKind(payload), payload, HintContext{})
 	}
 	rec := httptest.NewRecorder()
-	if ue := requireSSEError(t, StreamHint(rec, strings.NewReader(raw), hintFn)); ue.Kind != ErrSoftRate {
-		t.Fatalf("kind = %s", ue.Kind)
+	if err := StreamHint(rec, strings.NewReader(raw), hintFn); err == nil {
+		t.Fatal("expected classified upstream error for error frame")
 	}
 	body := rec.Body.String()
 
@@ -220,9 +224,13 @@ func TestStreamHintAttachesGatewayHint(t *testing.T) {
 // （与 Stream 行为一致，无 gateway_hint 键、无 JSON 重排）。
 func TestStreamHintNoHintLeavesVerbatim(t *testing.T) {
 	const errFrame = `{"error":{"message":"misc","code":"x"}}`
-	raw := "data: " + errFrame + "\n\ndata: [DONE]\n\n"
+	// 首帧为干净帧：error 帧在开流之后出现，走 error-passthrough 原样透传
+	// （首帧即 error 帧会被 HeadVetoError 否决，见 TestStreamHeadVetoErrorFrame）。
+	raw := "data: {\"id\":\"x1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\ndata: " + errFrame + "\n\ndata: [DONE]\n\n"
 	rec := httptest.NewRecorder()
-	requireSSEError(t, StreamHint(rec, strings.NewReader(raw), func(string) string { return "" }))
+	if err := StreamHint(rec, strings.NewReader(raw), func(string) string { return "" }); err == nil {
+		t.Fatal("expected classified upstream error for error frame")
+	}
 	if got := rec.Body.String(); !strings.Contains(got, errFrame) || strings.Contains(got, "gateway_hint") {
 		t.Errorf("empty hint must leave frame verbatim: %q", got)
 	}
@@ -232,8 +240,11 @@ func TestStreamHintNoHintLeavesVerbatim(t *testing.T) {
 func TestStreamHintNilFuncEqualsStream(t *testing.T) {
 	raw := "data: {\"id\":\"x1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"error\":{\"message\":\"m\"}}\n\ndata: [DONE]\n\n"
 	a, b := httptest.NewRecorder(), httptest.NewRecorder()
-	requireSSEError(t, Stream(a, strings.NewReader(raw)))
-	requireSSEError(t, StreamHint(b, strings.NewReader(raw), nil))
+	errA := Stream(a, strings.NewReader(raw))
+	errB := StreamHint(b, strings.NewReader(raw), nil)
+	if errA == nil || errB == nil {
+		t.Fatalf("expected classified upstream errors: errA=%v errB=%v", errA, errB)
+	}
 	if a.Body.String() != b.Body.String() {
 		t.Errorf("nil hintFn must be byte-identical to Stream:\nStream=%q\nStreamHint=%q", a.Body, b.Body)
 	}

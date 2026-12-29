@@ -34,13 +34,20 @@ func PrepareBodyOptWithEfforts(src []byte, sanitize bool, efforts map[string][]s
 
 // PrepareBodyOptWithEffortsAndDefault 在 PrepareBodyOptWithEfforts 基础上按模型
 // reasoning.defaultEffort 补默认档（缺显式 effort 时优先用模型声明档，空串/未知回退硬编码）。
-// 无法安全转换的工具选择返回 nil，调用方必须中止本次请求。
 func PrepareBodyOptWithEffortsAndDefault(src []byte, sanitize bool, efforts map[string][]string, defaultEfforts map[string]string) []byte {
+	return prepareBodyOptWithExtras(src, sanitize, efforts, defaultEfforts,
+		"", "", "", false)
+}
+
+// prepareBodyOptWithExtras 是生产出站路径：injectExtras=true 时在归一化完成后补
+// 5.13.x 客户端形态字段（cache_retention / reasoning_summary / extra_vars）。
+// 公开的 PrepareBodyOpt* 封装保持既有语义（测试锚点），不注入这三项。
+func prepareBodyOptWithExtras(src []byte, sanitize bool, efforts map[string][]string, defaultEfforts map[string]string, cliVersion, conversationID, convReqID string, injectExtras bool) []byte {
 	if len(src) == 0 {
 		return src
 	}
 	var obj map[string]any
-	if err := json.Unmarshal(src, &obj); err != nil || obj == nil {
+	if err := json.Unmarshal(src, &obj); err != nil {
 		return src
 	}
 	obj["stream"] = true
@@ -65,18 +72,24 @@ func PrepareBodyOptWithEffortsAndDefault(src []byte, sanitize bool, efforts map[
 	if err := normalizeToolChoice(obj); err != nil {
 		return nil
 	}
-	normalizeToolPatterns(obj)
-	// Kimi 系模型对「只有 enum、没有 type」的工具属性做严格校验（上游 11133）：
-	// 在出站前补 type，属于「让请求通过」的安全网，与 normalizeToolPatterns 同口径。
+	// 工具参数 schema 的完整出站规整：pattern 转义、类型别名、nil 键、required、
+	// items、关键字取值类型、顶层 $ref、enum 补 type（见 schema_normalize.go）。
+	// 先补 enum 推断的 type（只有 enum 没有 type 的形态），再做 schema 归一化。
 	normalizeToolEnumTypes(obj)
+	normalizeToolPatterns(obj)
 	normalizeRoles(obj)
+	normalizeMessageContent(obj)
 	normalizeImageURL(obj)
-	// tool 配对两步（见 tool_pairing.go）：先重排再清理。所有模型一律执行（独立于
-	// deepseek-only 的 sanitize 开关）。这是「让请求通过」的安全网——不完整配对的
-	// tool_calls/tool 结果会让上游对之后每条消息都返 400，必须先行剔除；
-	// 插在结果中间的非 tool 消息（Codex image_resize_notice）同样判配对断裂，
-	// 先 repack 挪后，再 cleanup 删孤儿，两侧同口径。
+	// tool 配对四步（见 tool_pairing.go）：先并相邻调用批，再重排早到结果、再 repack、
+	// 最后清理。所有模型一律执行（独立于 deepseek-only 的 sanitize 开关）。这是「让请求
+	// 通过」的安全网——不完整配对的 tool_calls/tool 结果会让上游对之后每条消息都返 400，
+	// 必须先行剔除；插在结果中间的非 tool 消息（Codex image_resize_notice）同样判
+	// 配对断裂，先 repack 挪后，再 cleanup 删孤儿，两侧同口径。相邻两批 tool_calls
+	// （中间夹正文）是「前一批无结果调用」，不先并批，reorderEarly / repack 都把它当
+	// 两条独立 assistant 原样放过，出站即撞 11148。
 	if msgs, ok := obj["messages"].([]any); ok {
+		msgs, _ = mergeAdjacentToolCalls(msgs)
+		msgs, _ = reorderEarlyToolResults(msgs)
 		msgs, _ = repackToolResultBlocks(msgs)
 		msgs, _ = cleanupOrphanToolCalls(msgs)
 		// 无改动时两步都返回原 slice，这里回写等于零操作；任一步重排/删除
@@ -90,6 +103,9 @@ func PrepareBodyOptWithEffortsAndDefault(src []byte, sanitize bool, efforts map[
 	model, _ := obj["model"].(string)
 	injectThinking(obj, lookupDefaultEffort(defaultEfforts, model))
 	normalizeReasoningEffort(obj, efforts)
+	// 输出预算下限（见 output_budget.go）：档位已经定稿，再按「实际生效档位」抬
+	// 显式 max_tokens——高档位思考吃光额度、正文断在句子中间，只有网关能修。
+	applyMinOutputBudget(obj)
 	// DeepSeek 多轮一致性：assistant 消息带 reasoning 痕迹时回填 reasoning_content
 	// （requiresReasoningContentOnAssistantMessages，见 thinking.go）。
 	backfillReasoningContent(obj)
@@ -102,6 +118,23 @@ func PrepareBodyOptWithEffortsAndDefault(src []byte, sanitize bool, efforts map[
 		if tools, ok := obj["tools"].([]any); ok {
 			sanitizeTools(tools)
 		}
+	}
+	// 出站前最后一道形状检查，两条都是「不可自愈的 400」：
+	//   - 空 text 段（11151）：客户端重试只会重放同一段历史，换号也救不回来；
+	//   - reasoning 镜像：Kimi/GLM/MiniMax 等按 `reasoning` 读历史，只看
+	//     reasoning_content 的话它们的多轮一致性校验会挂。
+	// 位置必须在 repack/cleanup 之后：那两步会把字符串 content 挪到别的消息上，
+	// 先补位再挪动等于漏掉被挪过去的那一段。
+	//
+	// 与参考仓的差异：镜像放在 sanitize **之后**（参考仓在之前）。sanitize 只净化
+	// reasoning_content、不看 reasoning，先镜像会把未净化的原文抄进 reasoning，
+	// 等于绕过脱敏；后置则抄的是已净化值。
+	if msgs, ok := obj["messages"].([]any); ok {
+		guardEmptyTextParts(msgs)
+	}
+	mirrorUpstreamReasoning(obj)
+	if injectExtras {
+		injectClientExtras(obj, cliVersion, conversationID, convReqID)
 	}
 	out, err := json.Marshal(obj)
 	if err != nil {
@@ -144,8 +177,8 @@ func translateMaxCompletionTokens(obj map[string]any) {
 	}
 }
 
-// normalizeStopParameter 把 OpenAI 的 string|string[] stop 字段适配为上游 Go
-// 请求的 []string。空字符串会被当成空停止序列，因此删除该字段而不是发送 [""]；
+// normalizeStopParameter 把 OpenAI 的 string|string[] stop 字段适配成上游 Go
+// 请求体的 []string。空字符串会被当成空停止序列，因此删除该字段而不是发 [""]；
 // 数组与 null 原样保留，其他类型维持现状交给上游校验。
 func normalizeStopParameter(obj map[string]any) {
 	stop, exists := obj["stop"]
@@ -261,6 +294,36 @@ func normalizeRoles(obj map[string]any) {
 	}
 }
 
+// normalizeMessageContent 把「无内容」的 messages[].content 归一为空串。
+//
+// 上游只认 content:"" 这一种「无内容」写法：JSON null、缺字段、空数组 [] 一律
+// 400 code=4001 param is invalid，且报错看着像「模型坏了」——换号重试无效，
+// 客户端重放同一段历史永远 400。带 tool_calls 的 assistant 本可省 content
+// （上游放行），但补 "" 同样 200，因此不分角色一律归一。
+//
+// 非空数组（多模态 parts）、字符串与其他形态原样；messages 整体缺失/为空不在此兜。
+// 与 normalizeRoles 同口径：这是「协议兼容」而非「内容脱敏」，与 sanitize 开关解耦。
+func normalizeMessageContent(obj map[string]any) {
+	msgs, ok := obj["messages"].([]any)
+	if !ok {
+		return
+	}
+	for _, rawMsg := range msgs {
+		msg, ok := rawMsg.(map[string]any)
+		if !ok {
+			continue
+		}
+		c, has := msg["content"]
+		if !has || c == nil {
+			msg["content"] = ""
+			continue
+		}
+		if parts, ok := c.([]any); ok && len(parts) == 0 {
+			msg["content"] = ""
+		}
+	}
+}
+
 // normalizeImageURL 兼容 OpenAI chat 多模态内容的两种 image_url 写法。
 //
 // OpenAI Chat Completions 规范使用对象形态 {"url":"...","detail":"..."}，
@@ -328,39 +391,38 @@ func ensureConsoleSystem(body []byte) []byte {
 	return out
 }
 
-// normalizeToolPatterns 归一化工具声明里 pattern 的非标准转义 `\_`（→ `_`）。
+// normalizeToolPatterns 出站前规整 tools / functions 的参数 schema。
 //
-// 为什么需要：Codex 一类客户端会把正则里的下划线转义成 `\_`（如 `^agent\_run\_`），
-// 而上游那侧的 regexp 是 RE2 —— `\_` 属于**非法转义**，编译 pattern 时直接报错
-// （实案 code=11129）。症状是「聊天照常、工具调用一律失败」，且只在带这类 schema
-// 的工具上出现，自己很难归因（issue #112）。去掉转义后语义不变：`\_` 与 `_`
-// 在正则里都是下划线字面量。
-//
-// 只处理这一种转义：其余转义（`\d`、`\.`、`\`…）是合法且语义敏感的，动了会改
-// 用户 schema 的意思。声明形态两种都覆盖 —— 现行的 tools[].function.parameters
-// 与旧式 functions[].parameters（normalizeToolChoice 也是两种都认）。
+// 上游对 tools[].function.parameters 做严格 JSON Schema 校验：非标 pattern 转义
+// （`\_`）、nil 键、类型别名、重复 required、字符串形态的关键字取值、顶层 $ref 等
+// 都会整单 400 code=11129（displayMsg「工具定义不合规」）。schema 级拒绝换账号
+// 无用，只能在发送前修——见 schema_normalize.go。
 func normalizeToolPatterns(obj map[string]any) {
 	for _, key := range [...]string{"tools", "functions"} {
-		rawList, ok := obj[key].([]any)
+		list, ok := obj[key].([]any)
 		if !ok {
 			continue
 		}
-		for _, raw := range rawList {
-			item, ok := raw.(map[string]any)
+		for _, raw := range list {
+			tool, ok := raw.(map[string]any)
 			if !ok {
 				continue
 			}
-			// 现行形态把 parameters 包在 function 里；旧式形态直接挂在条目上。
-			if fn, ok := item["function"].(map[string]any); ok {
+			// OpenAI 形态 tools[].function.parameters；裸 tools[].parameters 兼容。
+			if fn, ok := tool["function"].(map[string]any); ok {
+				fn["parameters"] = normalizeToolParameters(fn["parameters"])
 				unescapePatternLiteralEscapes(fn["parameters"])
 			}
-			unescapePatternLiteralEscapes(item["parameters"])
+			if _, ok := tool["parameters"]; ok {
+				tool["parameters"] = normalizeToolParameters(tool["parameters"])
+				unescapePatternLiteralEscapes(tool["parameters"])
+			}
 		}
 	}
 }
 
-// unescapePatternLiteralEscapes 递归改写 schema 树里 pattern 值与 patternProperties
-// 键中的 `\_` → `_`（patternProperties 的键也是正则；map 键不可原地改，命中时重建该层）。
+// unescapePatternLiteralEscapes 递归改写 schema 里 pattern 值与 patternProperties
+// 键中的 `\_` → `_`（patternProperties 的键也要重建 map，不能边遍历边改）。
 func unescapePatternLiteralEscapes(node any) {
 	switch n := node.(type) {
 	case map[string]any:

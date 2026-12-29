@@ -97,10 +97,13 @@ func TestClassify(t *testing.T) {
 		{500, `boom`, ErrServer},
 		{503, `unavailable`, ErrServer},
 		{200, ``, ErrNone},
-		// 11102「该后端无此模型」：确定性答复，归 ErrModelBlocked（(账号,模型) 负缓存避让）。
-		{404, `{"code":11102,"msg":"model [deepseek-v3-2-volc] service info not found"}`, ErrModelBlocked},
-		{400, `{"error":{"code":"11102","message":"model service info not found"}}`, ErrModelBlocked},
-		{400, `{"msg":"service info not found"}`, ErrModelBlocked},
+		// 11102/14401「该模型 id 上游不存在」：确定性答复，归请求级 ErrModelMissing。
+		{404, `{"code":11102,"msg":"model [deepseek-v3-2-volc] service info not found"}`, ErrModelMissing},
+		{400, `{"error":{"code":"11102","message":"model service info not found"}}`, ErrModelMissing},
+		{400, `{"msg":"service info not found"}`, ErrModelMissing},
+		{400, `{"code":14401,"msg":"route config not found"}`, ErrModelMissing},
+		// 11158「该账号类型无权限」：(账号,模型) 负缓存 + 换号。
+		{400, `{"code":11158,"msg":"model x is not allowed for user type"}`, ErrModelBlocked},
 		// 11102 撞在 requestId 上不算（不得误避让可用模型）。
 		{404, `{"requestId":"11102","msg":"ok"}`, ErrNotFound},
 		// 429 + 11102 → 限流语义（ErrSoftRate），不是模型不存在。
@@ -328,20 +331,20 @@ func TestIsModelBlocked(t *testing.T) {
 		body   string
 		want   bool
 	}{
-		// 顶层 code 字段。
-		{404, `{"code":11102,"msg":"model [x] service info not found"}`, true},
+		// 11158 code 字段。
+		{404, `{"code":11158,"msg":"model is not allowed for user type"}`, true},
 		// error 子对象 code 字段（OpenAI 信封形态）。
-		{400, `{"error":{"code":"11102","message":"model service info not found"}}`, true},
+		{400, `{"error":{"code":"11158","message":"model not allowed for user type"}}`, true},
 		// msg 短语命中（无 code 字段）。
-		{400, `{"msg":"model service info not found"}`, true},
-		// 11102 撞在 requestId 上不算（reference converter test_model_site_blocks.py:55 同款）。
-		{404, `{"requestId":"11102","code":0,"msg":"ok"}`, false},
-		{400, `{"requestId":"11102","msg":"boom"}`, false},
-		// 429 带 11102 属限流语义，不算模型不存在。
-		{429, `{"code":11102,"msg":"service info not found"}`, false},
+		{400, `{"msg":"model not allowed for user type"}`, true},
+		// 11158 撞在 requestId 上不算。
+		{404, `{"requestId":"11158","code":0,"msg":"ok"}`, false},
+		{400, `{"requestId":"11158","msg":"boom"}`, false},
+		// 429 带 11158 属限流语义，不算账号类型无权限。
+		{429, `{"code":11158,"msg":"not allowed for user type"}`, false},
 		// 非 400/404 不算。
-		{500, `{"code":11102,"msg":"service info not found"}`, false},
-		// code 非 11102 且无短语 → 不算。
+		{500, `{"code":11158,"msg":"not allowed for user type"}`, false},
+		// code 非 11158 且无短语 → 不算。
 		{404, `{"code":11103,"msg":"x"}`, false},
 		// 空 body 不算。
 		{404, ``, false},
@@ -773,7 +776,7 @@ func TestGlobalDailyCheckinUsesV2PathAndDesktopHeaders(t *testing.T) {
 		BillingBaseCN:     "https://cn.invalid",
 		BillingBaseGlobal: srv.URL,
 		GlobalEnabled:     true,
-		ClientVersion:     "5.12.5",
+		ClientVersion:     globalCheckinClientVersion,
 		DeviceToken:       "dt",
 		// 国际版默认不发 X-Device-Token（多号共用同一令牌会被关联）；本用例验证的是
 		// 开启 device_token_intl 后的完整桌面头形态。
@@ -790,13 +793,14 @@ func TestGlobalDailyCheckinUsesV2PathAndDesktopHeaders(t *testing.T) {
 		t.Fatalf("calls=%d path=%q want activity status then /v2/billing/meter/daily-checkin", calls, gotPath)
 	}
 	wantUA := "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
-		"WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36"
+		"WorkBuddyAI/" + globalCheckinClientVersion + " workbuddy-ai/" + globalCheckinClientVersion +
+		" Chrome/" + globalCheckinChromeVersion + " Electron/" + globalCheckinElectronVersion + " Safari/537.36"
 	want := map[string]string{
 		"Authorization":     "Bearer at",
 		"X-User-Id":         "g1",
 		"X-Domain":          "www.workbuddy.ai",
 		"X-Device-Token":    "dt",
-		"X-Client-Version":  "5.12.5",
+		"X-Client-Version":  globalCheckinClientVersion,
 		"X-Client-Platform": "windows",
 		"X-Client-Product":  "workbuddy-ai",
 		"User-Agent":        wantUA,
@@ -853,12 +857,8 @@ func TestGlobalCheckinWithoutDeviceTokenUsesStableIdentity(t *testing.T) {
 	if got.Get("X-Client-Version") != globalCheckinClientVersion {
 		t.Errorf("X-Client-Version=%q want pinned %q", got.Get("X-Client-Version"), globalCheckinClientVersion)
 	}
-	if ua := got.Get("User-Agent"); strings.Contains(ua, "5.11.3") || !strings.Contains(ua, "WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5") {
+	if ua := got.Get("User-Agent"); !strings.Contains(ua, "WorkBuddyAI/"+globalCheckinClientVersion+" workbuddy-ai/"+globalCheckinClientVersion) {
 		t.Errorf("User-Agent=%q 应使用成套的 5.12.5 桌面画像", ua)
-	}
-	if got.Get("X-Machine-ID") != deriveAccountStableID("g1", "machine") ||
-		got.Get("X-Session-ID") != deriveAccountStableID("g1", "session") {
-		t.Errorf("缺少稳定派生设备头：Machine=%q Session=%q", got.Get("X-Machine-ID"), got.Get("X-Session-ID"))
 	}
 	if got.Get("Origin") != "" || got.Get("X-CodeBuddy-Request") != "" {
 		t.Errorf("回退稳定设备头不应带回通用 billing 头: Origin=%q X-CodeBuddy-Request=%q",

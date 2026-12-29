@@ -590,9 +590,23 @@ func Stream(w http.ResponseWriter, r io.Reader) error {
 	return StreamHint(w, r, nil)
 }
 
+// StreamOption 配置 StreamHint 的可选行为（见 headkeepalive.go 的 WithHeadKeepalive）。
+type StreamOption func(*streamOptions)
+
+type streamOptions struct {
+	headKeepalive time.Duration
+}
+
 // StreamHint 遇到上游错误时向客户端发一帧错误和一个 [DONE]，
 // 并返回 *Error 供调用方登记失败。hintFn 只接收经脱敏的错误帧。
-func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string) error {
+func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, opts ...StreamOption) error {
+	var o streamOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&o)
+		}
+	}
+	_ = o
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
 	h.Set("Cache-Control", "no-cache")

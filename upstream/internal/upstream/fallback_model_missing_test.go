@@ -63,7 +63,7 @@ func TestPrimaryPathModelMissingStaysModelBlocked(t *testing.T) {
 	if !ok {
 		t.Fatalf("应返回分类信封，got %T (%v)", err, err)
 	}
-	if ue.Kind != ErrModelBlocked {
-		t.Fatalf("主路径的 11102 应保持 ErrModelBlocked，got %v", ue.Kind)
+	if ue.Kind != ErrModelMissing {
+		t.Fatalf("主路径的 11102 应归请求级 ErrModelMissing，got %v", ue.Kind)
 	}
 }
