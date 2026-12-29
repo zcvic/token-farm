@@ -287,7 +287,7 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 		// completion_tokens（部分上游末帧缺 total），网关合成补齐——否则严格按
 		// schema 校验的客户端收不到 total_tokens。已有 total 或二者缺一不补
 		// （不臆造：单边有值无法合成可信的 total）。
-		resp["usage"] = ensureUsageTotal(usage)
+		resp["usage"] = normalizeUsageCacheAliases(ensureUsageTotal(usage))
 	}
 	return resp, nil
 }
@@ -568,7 +568,13 @@ func normalizeFrame(obj map[string]any) map[string]any {
 		out["choices"] = nchs
 	}
 	if u, ok := obj["usage"]; ok {
-		out["usage"] = u
+		// 逐帧 usage 也要补缓存命中别名：末帧 usage 是统计与流水成本的唯一来源，
+		// 只落了 details 或扁平别名之一时，另一处会读成 0（表现为整段缓存 miss）。
+		if um, ok := u.(map[string]any); ok {
+			out["usage"] = normalizeUsageCacheAliases(um)
+		} else {
+			out["usage"] = u
+		}
 	} else {
 		out["usage"] = nil
 	}
