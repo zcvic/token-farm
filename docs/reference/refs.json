@@ -5,8 +5,8 @@
       "ref": "docs/reference/workbuddy-panel-ref.txt",
       "repo": "https://github.com/ithtelab/workbuddy-manager",
       "branch": "main",
-      "anchor": "1cd722568292ae29b37620cfd3988ca6235e7c8f",
-      "checked": "12e443c679e6f71de07fb537eca9122e5118dfc4",
+      "anchor": "1b4d8a66318a3513dc30d80ab86d77deff5e16e9",
+      "checked": "1b4d8a66318a3513dc30d80ab86d77deff5e16e9",
       "adapter": "upstream",
       "tests": [
         "server/tests/test_docs_packaging.py",

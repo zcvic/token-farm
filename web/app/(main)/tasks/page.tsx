@@ -336,6 +336,14 @@ export default function TasksPage() {
       <PageHeader
         title={t('tasks.title')}
         description={t('tasks.description', {realm: realmName})}
+        actions={isAdmin && (
+          <Button asChild size="sm" variant="outline" className="rounded-full">
+            <a href="#daily-checkin">
+              <CalendarCheck aria-hidden="true" />
+              {t('tasks.checkinSetup')}
+            </a>
+          </Button>
+        )}
       />
       <PageSectionTabs />
     </>
@@ -346,7 +354,8 @@ export default function TasksPage() {
 
   // 计划任务（令牌刷新计划 + 每日任务）：到点自动跑的东西放「任务」这一页才对 ——
   // 它跟「这个账号是谁」无关，只跟「什么时候做什么」有关（用户反馈：原先挂在账号页）
-  const planCard = isAdmin ? <RefreshPlanCard /> : null;
+  // `onRan`：手动执行完只刷新本页的日志/状态，不重载卡片里未保存的草稿。
+  const planCard = isAdmin ? <RefreshPlanCard onRan={reload} /> : null;
 
   /**
    * 首屏守卫：一份数据都没到（还在加载，或两份全失败）时**不渲染内容区**。

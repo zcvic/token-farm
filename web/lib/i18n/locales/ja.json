@@ -1389,6 +1389,7 @@
     "runLogExpertUnregistered": "[task_runner] {uid} {code}: 未登録の専門家体験タスク、skip",
     "runLogExpertMarketFallback": "[task_runner] {uid} {code}: 専門家マーケットの照合に失敗({err})、表内の固定値を使用",
     "dailyHint": "指定時刻に自動実行；上流のスケジューラとは独立しています",
+    "checkinSetup": "自動チェックイン設定",
     "dailyRan": "本日実行済み",
     "dailyRunDone": "実行しました",
     "dailyRunFailed": "実行できませんでした",

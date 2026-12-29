@@ -86,8 +86,10 @@ export function RefreshPlanCard({
         <div className="text-sm font-medium">{t('tasks.planCardTitle')}</div>
       </div>
       <TokenPlanSection onRan={onRan} />
+      {/* `#daily-checkin` 锚点：任务页头部的「设置自动签到」直接跳到这里。
+          滚动留出 sticky 头部的高度，否则标题会被压在导航条下面。 */}
       {!tokenOnly && (
-        <div className="border-t border-border/60 pt-3">
+        <div id="daily-checkin" tabIndex={-1} className="scroll-mt-20 border-t border-border/60 pt-3">
           <DailyTasksSection onRan={onRan} />
         </div>
       )}

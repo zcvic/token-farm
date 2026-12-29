@@ -1416,6 +1416,7 @@
     "runLogExpertUnregistered": "[task_runner] {uid} {code}: expert trial task not registered, skip",
     "runLogExpertMarketFallback": "[task_runner] {uid} {code}: expert market lookup failed ({err}); using built-in values",
     "dailyHint": "Runs automatically at the set hour; independent of the upstream scheduler",
+    "checkinSetup": "Set up daily check-in",
     "dailyRan": "Ran today",
     "dailyRunDone": "Started",
     "dailyRunFailed": "Could not start",

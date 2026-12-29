@@ -1612,3 +1612,39 @@
 #     展示，日网格留给官方客户端。
 #   · 同版本其余事实（模型目录、UA/CLI、设备令牌 channel 109144）已在 2026-12-25
 #     与 2026-12-26 批次对齐，本轮只补签到活动与权威状态。
+
+# 2026-12-29 ithtelab/workbuddy-manager v2.17.0（1b4d8a66，工作提交 22cfd9d0）
+#   本批主题：账单汇总 / 冻结额度 / 到期回落、单号单日积分流水、定时签到口径。
+#
+#   · 已取（面板 UI 口径，落点都是本仓同名文件）：
+#       - 任务页页头「设置自动签到」直接跳到每日任务卡片；卡片里的每日任务容器
+#         带 `#daily-checkin` 锚点与 scroll-mt，避免被悬浮页头压住
+#         （上游 web/app/(main)/tasks/page.tsx 与 RefreshPlanCard.tsx）。
+#       - 停用提示按**本次操作的结果**给：`setDisabled` 回 `via=manual_disabled`
+#         时说「已暂停转发」（上游定时任务照常），其余（改名退池）说「已停用」。
+#         本仓 `run()` 的文案本来就取 `res.message`，所以只补接口返回类型与判断，
+#         提示原文用本仓自己的 key，不照抄上游新文案
+#         （上游 accounts page：旧写法按点按钮前的 `viaBit` 说，状态已变就说反了）。
+#
+#   · **未取（前置缺口，先记在这里，等前置批次落地再评估）**：
+#       - 网关 0111 补丁（billing summaries and credit expiry）无法原样 apply：本仓
+#         upstream/ 没有上游的 internal/upstream/credit_reserve.go、
+#         resource_summary.go、expiry_window_test.go，资源汇总仍写在 client.go 的
+#         UserResourceDetailed / ResourceSummary 里（typed struct，只认 `Accounts`
+#         形状）。上游这一批把解析换成 raw 字段校验 + 定点数 + `CycleFrozenCapacity`
+#         + `SlicePeriodUsageDetails` 单周期合并 + 到期时间多形态回落。要取必须先按
+#         上游 0100–0110 把资源汇总拆成模块，否则补丁上下文整体对不上。
+#       - 单号单日积分流水（AccountCreditFlowDialog + `GET /api/accounts/{file}/credit-flow`
+#         + db.account_credit_flow + 请求行 `account_upstream_id` 快照 + 分组
+#         `account_rebound_at`）：依赖 credits 的 ledger_scope/billing_scope 归因与
+#         wb2api.account_revision，本仓 credits.record_balance 还停在 issue #393 那版
+#         （没有 scope/owner，也没有快照多账单），账号侧没有 revision。流水的「收入」
+#         一旦按 uid 猜归属就会把多分组的同号算错，所以宁可不做。
+#       - 统计页积分收入按账单来源归属、快照 `partial_packages` 补差、企业账单
+#         `ownedBy(enterpriseID)`、tencent.py 积分解析加固：同样挂在 resourcesummary /
+#         spendbalance 两个本仓没有的模块上。
+#       - 到期角标按天合计 + 逐笔弹层（CreditCountdown 重写）：本仓这一版已扩成多平台
+#         （usd / credits 两种单位、Trae / Kilo 各自的提示 key），照搬会丢单位分支；
+#         要取得按单位重画，不能替换文件。
+#       - 定时任务卡片「签到执行方」偏好（CheckinExecutor / CHECKIN_SIDE_KEY）与
+#         手动执行后不重载草稿：本仓卡片是另一套合并入口，落点不同。

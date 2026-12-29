@@ -385,7 +385,9 @@ export const accountApi = {
   /** 临时禁用 / 启用账号（issue #21）：改文件名 + 触发上游重载。 */
   setDisabled: (file: string, disabled: boolean, upstreamId?: number | null) =>
     post<{ok: boolean; file: string; disabled: boolean; changed: boolean;
-          reload_triggered: boolean; message: string}>(
+          reload_triggered: boolean; message: string;
+          /** 实际用的机制：`manual_disabled` = 状态位暂停转发；`rename` = 改名退出号池 */
+          via?: string}>(
       `/api/accounts/${encodeURIComponent(file)}/disabled${groupQs(upstreamId)}`, {disabled}),
   /**
    * 批量临时停用 / 启用账号（issue #553）。

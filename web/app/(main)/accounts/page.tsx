@@ -1619,10 +1619,15 @@ function WorkbuddyAccountsPage() {
             a.file,
             // 传 `stopped` 的反面：自动禁用的号点这里会走「启用」，后端在启用路径上
             // 会一并解除系统禁用位（调上游的 revive）——这正是它此前缺的入口。
-            () => accountApi.setDisabled(a.file, !stopped, groupId),
-            // 文案如实反映用的是哪种机制：状态位停用后任务照常，改名停用则全停。
-            stopped ? t('accounts.enabled')
-                    : (viaBit ? t('accounts.manualDisabled') : t('accounts.disabled')),
+            async () => {
+              const result = await accountApi.setDisabled(a.file, !stopped, groupId);
+              // 提示文案跟着**这次操作实际用了哪种机制**，不跟着操作前的状态：
+              // 状态位停用后上游任务照常，改名停用才是全停，读完结果再说。
+              return result.ok && result.disabled && result.via === 'manual_disabled'
+                ? {...result, message: t('accounts.manualDisabled')}
+                : result;
+            },
+            stopped ? t('accounts.enabled') : t('accounts.disabled'),
           )}
         >
           {stopped ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}

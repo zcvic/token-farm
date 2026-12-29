@@ -1389,6 +1389,7 @@
     "runLogExpertUnregistered": "[task_runner] {uid} {code}: 未登记的专家体验任务，skip",
     "runLogExpertMarketFallback": "[task_runner] {uid} {code}: 专家市场校正失败({err})，用表内静态值",
     "dailyHint": "到点自动执行；与上游自带调度器相互独立",
+    "checkinSetup": "设置自动签到",
     "dailyRan": "今日已跑",
     "dailyRunDone": "已执行",
     "dailyRunFailed": "未能执行",
