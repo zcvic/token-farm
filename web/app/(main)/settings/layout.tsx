@@ -509,29 +509,36 @@ const POOL_FIELDS: Field[] = [
     key: 'large_request_bytes',
     kind: 'num',
     label: '大请求阈值',
-    // 256 KiB ≈ 6–8 万 token。长上下文编码客户端很容易越线，所以这个值不要按
+    // 2 MiB ≈ 50 万 token。长上下文编码客户端很容易越线，所以这个值不要按
     // 「600k token 的极端请求」来理解；调低会让更多正常多轮对话进入大请求策略。
-    desc: '请求体达到多少字节后按「大请求」处理。默认 262144（256 KiB，约 6–8 万 token）；'
-      + '填 0 = 关闭大请求策略。带工具/截图的长会话很容易越过这个值',
+    desc: '请求体达到多少字节后按「大请求」处理。默认 2097152（2 MiB，约 50 万 token）；'
+      + '填 0 = 用默认值，填 -1 = 关闭大请求策略。带工具/截图的长会话很容易越过这个值',
     unit: '字节',
-    min: 0,
+    min: -1,
     max: 16777216,
     step: 1024,
-    def: 262144,
+    def: 2097152,
   },
   {
-    key: 'large_request_mode',
-    kind: 'select',
-    label: '大请求选号',
-    desc: 'sticky（推荐）：同一会话固定走同一账号，上游提示词缓存能持续命中；'
-      + '只有新会话的第一次绑定会分散到不同账号。rotate：每个大请求都换号，'
-      + '把风险摊到更多账号上，但缓存命中率会明显下降。'
-      + '仅在上游频繁判定异常、且宁可牺牲缓存时选 rotate',
-    options: [
-      {value: 'sticky', label: 'sticky（缓存优先，默认）'},
-      {value: 'rotate', label: 'rotate（逐请求轮换，缓存命中率低）'},
-    ],
-    def: 'sticky',
+    key: 'large_request_budget',
+    kind: 'num',
+    label: '大请求预算',
+    // 预算与「逐请求轮换」的差别：轮换会把长上下文的缓存整段打掉，预算只让
+    // 单个号在窗口内承接有限条数大请求，缓存还能大部分命中。
+    desc: '滑动窗口内同一账号承接的大请求达到该条数后，下一条大请求改给别的账号，'
+      + '窗口滑过后自动恢复。默认 6；填 0 = 用默认值，填 -1 = 关闭预算机制',
+    unit: '条',
+    min: -1,
+    max: 100,
+    step: 1,
+    def: 6,
+  },
+  {
+    key: 'large_request_budget_window',
+    kind: 'duration',
+    label: '大请求预算窗口',
+    desc: '上面那条预算的滑动窗口长度（格式如 120s / 5m）。默认 120s；填 0 = 用默认值',
+    def: '120s',
   },
 ];
 
@@ -607,26 +614,25 @@ const PROMPT_FIELDS: Field[] = [
 ];
 
 /**
- * `server` 段（旧版上游的请求体上限）。
+ * `server` 段（入站请求体上限）。
  *
- * 上游 9d1a21b **移除了** `server.max_body_mb`（其 chat handler 不再预拦截请求体）。
- * 这里保留字段是为了**兼容仍跑旧版上游的部署**：那些部署的这个键依然生效，界面上
- * 还能调。新建部署在新上游上会看到它「未生效」的提示。
- *
- * 本端自己的请求体上限是另一个东西（`WB_GATEWAY_MAX_BODY_MB`，默认 32 MB）——
- * 那是本网关读进内存前必须有的保护，与上游无关，因此不在这里暴露（要改改环境变量）。
+ * 上游现用 `server.max_payload_bytes`（字节，允许 8–512 MiB，越界拒绝启动）。
+ * 本网关自身的入站上限读取同一个键：两边取同一个值，才不会出现「上游放行、
+ * 面板先 413」的隐性瓶颈。上游配置读不到时回落到环境变量
+ * `WB_GATEWAY_MAX_BODY_MB`（默认 32 MB）。
  */
 const SERVER_FIELDS: Field[] = [
   {
-    key: 'max_body_mb',
+    key: 'max_payload_bytes',
     kind: 'num',
-    label: '请求体上限（旧版上游）',
-    desc: '仅对**旧版**上游生效：上游 9d1a21b 起已移除该配置、不再限制请求体大小。'
-      + '本网关自身的入站上限由环境变量 WB_GATEWAY_MAX_BODY_MB 控制（默认 32 MB）',
-    unit: 'MB',
-    min: 1,
-    max: 256,
-    def: 8,
+    label: '请求体上限',
+    desc: '单个请求体最大体积，超过返回 413。区间 8–512 MiB；'
+      + '面板的入站限制读同一个值，调大后面板与上游一起放宽',
+    unit: '字节',
+    min: 8 * 1024 * 1024,
+    max: 512 * 1024 * 1024,
+    step: 1024 * 1024,
+    def: 64 * 1024 * 1024,
   },
 ];
 
@@ -831,8 +837,8 @@ const GROUPS: GroupDef[] = [
   {
     id: 'server',
     section: 'server',
-    title: '请求上限（旧版上游）',
-    desc: '仅当上游仍是 9d1a21b 之前的版本时生效',
+    title: '请求体上限',
+    desc: '单个入站请求体的最大体积，超过返回 413',
     fields: SERVER_FIELDS,
   },
   {

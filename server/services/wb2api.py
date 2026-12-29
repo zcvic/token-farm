@@ -2063,14 +2063,21 @@ _INT_RANGES: dict[str, tuple[int, int, str]] = {
     # 已被下面「按 _cooldown 后缀走时长格式校验」那条规则覆盖，无需单独登记。
     'degrade_threshold': (1, 100, '次'),
     'idle_weight_max': (0, 1000, ''),
-    'max_body_mb': (1, 256, 'MB'),
+    # 入站请求体上限（上游 server.max_payload_bytes，单位字节）。上游归一化时
+    # 只接受 8–512 MiB，越界是**启动报错**，所以区间必须与它完全一致。
+    'max_payload_bytes': (8 * 1024 * 1024, 512 * 1024 * 1024, '字节'),
     # 上游首帧等待上限（issue #505）：聊天 SSE 从发出到拿到腾讯响应头的最长时间。
     # 上游默认 120 秒；长上下文首帧常在 110–130 秒，卡在 120 会随机 502。
     # 区间与前端输入框保持一致（30–600）。
     'header_timeout_seconds': (30, 600, '秒'),
-    # 大请求策略（上游补丁 0044/0045）：0 = 关闭；上限 16 MiB，足够覆盖超大上下文，
-    # 又不至于让误填的 10 位数把比较逻辑带偏。与前端 POOL_FIELDS 的 max 保持一致。
-    'large_request_bytes': (0, 16777216, '字节'),
+    # 大请求策略：默认值见上游 normalize（0 会被归一成默认值 2 MiB，-1 才是关闭）；
+    # 上限 16 MiB，足够覆盖超大上下文，又不至于让误填的 10 位数把比较逻辑带偏。
+    # 与前端 POOL_FIELDS 的 min/max 保持一致。
+    'large_request_bytes': (-1, 16777216, '字节'),
+    # 大请求预算（替代已移除的 large_request_mode）：窗口内单号承接的大请求
+    # 达到该条数后让出下一条。上游把 0 归一成默认值 6，-1 才是关闭。
+    # 与前端 POOL_FIELDS 的 min/max 保持一致。
+    'large_request_budget': (-1, 100, '条'),
 }
 
 _FLOAT_RANGES: dict[str, tuple[float, float, str]] = {
@@ -2170,14 +2177,13 @@ def _sanitize_section(section: str, incoming: dict) -> dict:
             if val and val != '0' and not _DURATION_RE.match(val):
                 raise ValueError('cost_explore_interval 时长格式有误，应为 30m / 1h；0 = 关停')
             out[key] = val
-        elif section == 'pool' and key == 'large_request_mode':
-            # 大请求选号策略（上游补丁 0045）：sticky = 缓存优先（默认），
-            # rotate = 0044 旧行为。上游对非法值是**启动报错**（normalize 里
-            # 返回 pool.large_request_mode 错误），所以这里必须拦——否则就是
-            # 「保存成功、然后上游起不来」。
-            val = str(raw or '').strip().lower()
-            if val not in ('sticky', 'rotate'):
-                raise ValueError('large_request_mode 只能是 sticky（缓存优先）或 rotate（逐请求轮换）')
+        elif section == 'pool' and key == 'large_request_budget_window':
+            # 大请求预算的滑动窗口：上游对它是 `time.ParseDuration`，格式错是
+            # **启动报错**，所以这里必须拦。空串或 "0" = 用默认 120s（上游会把
+            # <=0 的窗口归一成 120s，关预算要改 large_request_budget 为负数）。
+            val = str(raw or '').strip()
+            if val and val != '0' and not _DURATION_RE.match(val):
+                raise ValueError('large_request_budget_window 时长格式有误，应为 120s / 5m；0 = 用默认值')
             out[key] = val
         elif section == 'pool' and key == 'expiring_soon':
             # 快过期积分窗口（上游 2026-09-14 新增）：选号时优先消耗窗口内到期的

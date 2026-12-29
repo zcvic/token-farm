@@ -165,20 +165,13 @@ def _bearer(request: Request) -> str:
 
 # 请求体上限。
 #
-# 上游 9d1a21b **移除了** `server.max_body_mb`，其 chat handler 也不再预拦截
-# （`io.ReadAll(r.Body)` 不设限，超限问题交给上游自然响应）。所以本端不能再拿
-# 那个键当上限来源 —— 读不到就回落默认值的话，本端会变成**隐性瓶颈**：
-# 用户发一个 20MB 的正常大上下文请求，上游能处理，我们却先 413 拦掉，而且
-# 报错里指的那个配置项在上游已经不存在了，按文档怎么调都没用。
+# 新版上游用 `server.max_payload_bytes`（字节，8–512 MiB，默认 64 MiB）在读取
+# 请求体时强制截断；本端要把完整 body 读进内存再 json.loads，所以也必须有自己的
+# 上限。取值顺序：上游 config.json 的 max_payload_bytes → 旧版上游遗留的
+# max_body_mb（MB）→ 本端默认值（WB_GATEWAY_MAX_BODY_MB，默认 32 MB）。
 #
-# 但**不能因此去掉上限**：上游是 Go，读的是流且能背压；本端要在内存里拼出完整
-# body 再 json.loads，几个并发的大请求就能把内存吃光（这正是当初加上限的原因）。
-# 所以做法是：上限改成**本端自己的**配置（`WB_GATEWAY_MAX_BODY_MB`），默认调到
-# 32 MB —— 足够容纳常见的长上下文与附件，又不会让单进程内存失控。
-#
-# 兼容：上游若仍是**旧版**（配置里还有 server.max_body_mb），继续尊重它的取值
-# （见 max_body_bytes），这样升级顺序不受限：先升哪边都不会出现「一边说 256MB
-# 另一边 413」的错配。
+# 为什么还要兼容 max_body_mb：旧版上游曾用它，后来一度移除；继续尊重旧键，
+# 升级顺序不受限：先升哪边都不会出现「一边说 256MB 另一边 413」的错配。
 _BODY_LIMIT_TTL = 10
 _body_limit_cache: dict[str, float | int] = {'at': 0.0, 'bytes': 0, 'source': ''}
 DEFAULT_MAX_BODY_MB = _env_int('WB_GATEWAY_MAX_BODY_MB', 32)
@@ -193,8 +186,9 @@ def max_body_bytes() -> int:
     """当前生效的请求体上限（字节）。
 
     取值顺序：
-      1. 上游 config.json 的 `server.max_body_mb`（**仅旧版上游还有这个键**）；
-      2. 否则用本端默认值（`WB_GATEWAY_MAX_BODY_MB`，默认 32 MB）。
+      1. 上游 config.json 的 `server.max_payload_bytes`（**字节**，新版上游）；
+      2. 旧版上游遗留的 `server.max_body_mb`（MB）；
+      3. 否则用本端默认值（`WB_GATEWAY_MAX_BODY_MB`，默认 32 MB）。
 
     每次读配置有 IO 成本，故做 10 秒缓存：改动很快生效，又不必每请求读文件。
     """
@@ -206,10 +200,17 @@ def max_body_bytes() -> int:
     source = 'env' if _env_set('WB_GATEWAY_MAX_BODY_MB') else ''
     try:
         cfg = json.loads(config.UPSTREAM_CONFIG.read_text(encoding='utf-8'))
-        mb = int((cfg.get('server') or {}).get('max_body_mb') or 0)
-        if mb > 0:
-            limit = mb * 1024 * 1024
+        server = cfg.get('server') if isinstance(cfg, dict) else None
+        server = server if isinstance(server, dict) else {}
+        n = int(server.get('max_payload_bytes') or 0)
+        if n > 0:
+            limit = n
             source = 'upstream'
+        else:
+            mb = int(server.get('max_body_mb') or 0)
+            if mb > 0:
+                limit = mb * 1024 * 1024
+                source = 'upstream'
     except Exception:  # noqa: BLE001
         # 配置读不到就沿用默认值：网关不能因为读不到配置而拒绝服务
         pass
@@ -276,9 +277,9 @@ def _payload_too_large(limit: int) -> JSONResponse:
     mb = limit // 1024 // 1024
     source = _BODY_LIMIT_SOURCE.get('value') or ''
     if source == 'upstream':
-        where = ('该上限来自**上游** config.json 的 server.max_body_mb（你的上游是旧版、'
-                 '还认这个键；面板优先听它，所以改环境变量不生效）：把那个值调大并重启上游，'
-                 '或者删掉该键，让面板改用环境变量 WB_GATEWAY_MAX_BODY_MB')
+        where = ('该上限来自**上游** config.json 的 server.max_payload_bytes'
+                 '（旧版上游是 server.max_body_mb）；面板优先听它，所以改环境变量不生效。'
+                 '把该值调大并重启上游，或删掉该键，让面板改用环境变量 WB_GATEWAY_MAX_BODY_MB')
     elif source == 'env':
         where = ('该上限来自环境变量 WB_GATEWAY_MAX_BODY_MB（改完要重启面板）')
     else:
@@ -286,7 +287,7 @@ def _payload_too_large(limit: int) -> JSONResponse:
                  '（改完要重启面板）')
     return _oai_error(
         f'请求体超过 {mb} MB 上限：请压缩内容（精简上下文或附件），或提高上限。'
-        f'{where}。上游自 9d1a21b 起已不再限制请求体大小',
+        f'{where}。',
         413, 'invalid_request_error', 'payload_too_large',
     )
 

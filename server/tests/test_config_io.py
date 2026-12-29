@@ -170,29 +170,43 @@ class UpstreamConfigRoundTrip(unittest.TestCase):
         # 被拒的写入不能改掉上一次的合法值
         self.assertIs(read_cfg(self.cfg_path)['pool']['expiring_first'], False)
 
-    # ── 大请求策略（上游补丁 0044/0045）────────────────────
-    def test_large_request_mode_round_trip_and_validation(self) -> None:
-        """sticky / rotate 是上游 0045 的白名单；写错会让上游启动报错。"""
-        write_cfg(self.cfg_path, {'pool': {'large_request_bytes': 262144}})
-        wb2api.save_upstream_config({'pool': {'large_request_mode': 'rotate'}})
-        self.assertEqual(read_cfg(self.cfg_path)['pool']['large_request_mode'], 'rotate')
-        # 大小写归一
-        wb2api.save_upstream_config({'pool': {'large_request_mode': 'Sticky'}})
-        self.assertEqual(read_cfg(self.cfg_path)['pool']['large_request_mode'], 'sticky')
-        for bad in ('rotate-everything', '', 1, None):
+    # ── 大请求策略（上游补丁 0044/0048）────────────────────
+    def test_large_request_budget_round_trip_and_validation(self) -> None:
+        """大请求预算取代了旧的 large_request_mode；区间与上游归一化对齐。"""
+        write_cfg(self.cfg_path, {'pool': {'large_request_bytes': 2097152}})
+        wb2api.save_upstream_config({'pool': {'large_request_budget': 12}})
+        self.assertEqual(read_cfg(self.cfg_path)['pool']['large_request_budget'], 12)
+        # -1 是关闭预算机制的哨兵值（上游对 0 会归一成默认 6）
+        wb2api.save_upstream_config({'pool': {'large_request_budget': -1}})
+        self.assertEqual(read_cfg(self.cfg_path)['pool']['large_request_budget'], -1)
+        for bad in (-2, 101, True, 1.5, '6'):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
-                wb2api.save_upstream_config({'pool': {'large_request_mode': bad}})
-            self.assertEqual(read_cfg(self.cfg_path)['pool']['large_request_mode'], 'sticky')
+                wb2api.save_upstream_config({'pool': {'large_request_budget': bad}})
+            self.assertEqual(read_cfg(self.cfg_path)['pool']['large_request_budget'], -1)
+
+    def test_large_request_budget_window_validation(self) -> None:
+        """窗口是时长字符串：格式错会让上游启动报错；空串/0 合法（0 = 用默认 120s）。"""
+        write_cfg(self.cfg_path, {'pool': {'large_request_bytes': 2097152}})
+        wb2api.save_upstream_config({'pool': {'large_request_budget_window': '5m'}})
+        self.assertEqual(read_cfg(self.cfg_path)['pool']['large_request_budget_window'], '5m')
+        wb2api.save_upstream_config({'pool': {'large_request_budget_window': '0'}})
+        self.assertEqual(read_cfg(self.cfg_path)['pool']['large_request_budget_window'], '0')
+        for bad in ('5d', 'abc', '120'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                wb2api.save_upstream_config({'pool': {'large_request_budget_window': bad}})
+            self.assertEqual(read_cfg(self.cfg_path)['pool']['large_request_budget_window'], '0')
 
     def test_large_request_bytes_range(self) -> None:
-        """0 = 关闭是合法值；负数/超大值/非整数必须在落盘前拒绝。"""
+        """-1 = 关闭、0 = 默认 2 MiB；超出区间/非整数必须在落盘前拒绝。"""
         write_cfg(self.cfg_path, {'pool': {'large_request_bytes': 262144}})
         wb2api.save_upstream_config({'pool': {'large_request_bytes': 0}})
         self.assertEqual(read_cfg(self.cfg_path)['pool']['large_request_bytes'], 0)
-        for bad in (-1, 16777217, True, 1.5, '262144'):
+        wb2api.save_upstream_config({'pool': {'large_request_bytes': -1}})
+        self.assertEqual(read_cfg(self.cfg_path)['pool']['large_request_bytes'], -1)
+        for bad in (-2, 16777217, True, 1.5, '262144'):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 wb2api.save_upstream_config({'pool': {'large_request_bytes': bad}})
-            self.assertEqual(read_cfg(self.cfg_path)['pool']['large_request_bytes'], 0)
+            self.assertEqual(read_cfg(self.cfg_path)['pool']['large_request_bytes'], -1)
 
     # ── 保底积分（上游补丁 0048，issue #364）────────────────
     def test_credit_floor_range(self) -> None:
@@ -337,14 +351,15 @@ class UpstreamConfigRoundTrip(unittest.TestCase):
         self.assertNotIn('prompt', cfg, '不该凭空写入 prompt 段')
         self.assertEqual(cfg['pool']['max_in_flight'], 5)
 
-    def test_server_max_body_mb_validation(self) -> None:
-        write_cfg(self.cfg_path, {'server': {'max_body_mb': 8}})
-        wb2api.save_upstream_config({'server': {'max_body_mb': 32}})
-        self.assertEqual(read_cfg(self.cfg_path)['server']['max_body_mb'], 32)
-        for bad in (0, -1, 257, 'many'):
+    def test_server_max_payload_bytes_validation(self) -> None:
+        """入站请求体上限是新键 server.max_payload_bytes（字节，8–512 MiB）。"""
+        write_cfg(self.cfg_path, {'server': {'max_payload_bytes': 64 << 20}})
+        wb2api.save_upstream_config({'server': {'max_payload_bytes': 128 << 20}})
+        self.assertEqual(read_cfg(self.cfg_path)['server']['max_payload_bytes'], 128 << 20)
+        for bad in (0, (8 << 20) - 1, (512 << 20) + 1, 'many', True):
             with self.assertRaises(ValueError):
-                wb2api.save_upstream_config({'server': {'max_body_mb': bad}})
-        self.assertEqual(read_cfg(self.cfg_path)['server']['max_body_mb'], 32)
+                wb2api.save_upstream_config({'server': {'max_payload_bytes': bad}})
+        self.assertEqual(read_cfg(self.cfg_path)['server']['max_payload_bytes'], 128 << 20)
 
     def test_upstream_user_agent_round_trip(self) -> None:
         write_cfg(self.cfg_path, {})

@@ -2276,7 +2276,6 @@
     "大请求选号": "Large-request account selection",
     "sticky（缓存优先，默认）": "sticky (cache-first, default)",
     "rotate（逐请求轮换，缓存命中率低）": "rotate (switch account per request, lower cache hit rate)",
-    "请求体达到多少字节后按「大请求」处理。默认 262144（256 KiB，约 6–8 万 token）；填 0 = 关闭大请求策略。带工具/截图的长会话很容易越过这个值": "How many bytes a request body must reach to be treated as a large request. Default 262144 (256 KiB, roughly 60–80k tokens); 0 disables the large-request policy. Long sessions with tools or screenshots easily cross this value",
     "sticky（推荐）：同一会话固定走同一账号，上游提示词缓存能持续命中；只有新会话的第一次绑定会分散到不同账号。rotate：每个大请求都换号，把风险摊到更多账号上，但缓存命中率会明显下降。仅在上游频繁判定异常、且宁可牺牲缓存时选 rotate": "sticky (recommended): one session keeps using the same account, so the upstream prompt cache keeps hitting; only a new session's first binding is spread across accounts. rotate: every large request switches accounts, spreading the risk over more accounts but noticeably lowering the cache hit rate. Choose rotate only when upstream frequently flags the traffic and you would rather give up caching",
     "出站请求指纹脱敏": "Outbound fingerprint sanitising",
     "对发往上游的请求做轻量脱敏，降低被判定异常的概率。除非在排查问题，否则建议保持开启": "Lightly sanitises outbound requests to reduce the chance of being flagged as anomalous. Keep it on unless you are debugging",
@@ -2412,7 +2411,14 @@
     "秒": "sec",
     "分钟": "min",
     "请求上限（旧版上游）": "Request limit (legacy upstream)",
-    "自定义密钥形态未启用：请设置环境变量 WB_KEY_CUSTOM_ENABLED=1 后重启": "Custom key format is disabled: set the WB_KEY_CUSTOM_ENABLED=1 environment variable and restart"
+    "自定义密钥形态未启用：请设置环境变量 WB_KEY_CUSTOM_ENABLED=1 后重启": "Custom key format is disabled: set the WB_KEY_CUSTOM_ENABLED=1 environment variable and restart",
+    "请求体达到多少字节后按「大请求」处理。默认 2097152（2 MiB，约 50 万 token）；填 0 = 用默认值，填 -1 = 关闭大请求策略。带工具/截图的长会话很容易越过这个值": "How many bytes a request body must reach to be treated as a large request. Default 2097152 (2 MiB, roughly 500k tokens); 0 uses the default, -1 disables the large-request policy. Long sessions with tools or screenshots easily cross this value",
+    "大请求预算": "Large-request budget",
+    "滑动窗口内同一账号承接的大请求达到该条数后，下一条大请求改给别的账号，窗口滑过后自动恢复。默认 6；填 0 = 用默认值，填 -1 = 关闭预算机制": "Once an account has taken this many large requests inside the sliding window, the next large request goes to another account; it recovers automatically after the window slides. Default 6; 0 uses the default, -1 disables the budget",
+    "大请求预算窗口": "Large-request budget window",
+    "上面那条预算的滑动窗口长度（格式如 120s / 5m）。默认 120s；填 0 = 用默认值": "Length of the sliding window for the budget above (format: 120s / 5m). Default 120s; 0 uses the default value",
+    "单个请求体最大体积，超过返回 413。区间 8–512 MiB；面板的入站限制读同一个值，调大后面板与上游一起放宽": "Largest single request body; anything above returns 413. Range 8–512 MiB; the panel's inbound limit reads the same value, so raising it widens both the panel and upstream together",
+    "单个入站请求体的最大体积，超过返回 413": "Maximum size of a single inbound request body; anything above returns 413"
   },
   "redPacket": {
     "title": "Red packets",

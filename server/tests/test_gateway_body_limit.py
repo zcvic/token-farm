@@ -85,6 +85,12 @@ class BodyLimitResolution(unittest.TestCase):
         self.assertEqual(self._mb({'server': {'max_body_mb': 32}}), 32)
         self.assertEqual(self._mb({'server': {'max_body_mb': 64}}), 64)
 
+    def test_follows_new_payload_key_and_prefers_it(self) -> None:
+        """新版上游的键是 server.max_payload_bytes（字节），且优先于旧键。"""
+        self.assertEqual(self._mb({'server': {'max_payload_bytes': 64 << 20}}), 64)
+        self.assertEqual(
+            self._mb({'server': {'max_payload_bytes': 48 << 20, 'max_body_mb': 8}}), 48)
+
     def test_missing_config_falls_back(self) -> None:
         """读不到配置不能导致拒绝服务，退回本端默认值。"""
         self.assertEqual(self._mb('missing'), gateway.DEFAULT_MAX_BODY_MB)
