@@ -1,0 +1,126 @@
+# 网关（`upstream/`）改成「上游基线 + 本地定制」的正规 fork
+
+> 维护者文档，不进发布包。目标是把 `upstream/` 从**一次性快照 + 手工移植**改成
+> **可合并的 fork**：上游每出一版只做一次三方合并，不再逐个补丁评估能不能 apply。
+>
+> 这是「方案 A」。截至 2026-12-29，已完成**基线建设与差异盘点**，剩下的是一次
+> 有计划的向前移植（见「下一步」）。
+
+## 1. 结论先说
+
+- 上游的 `workbuddy2api` 源码**没有公开 git 地址**，但维护者把它打成一个固定
+  Release 附件公开分发：<https://github.com/ithtelab/workbuddy-manager/releases/download/upstream-src/workbuddy2api-src.tar.gz>
+  （每次发版覆盖，内容 = 该版本 112 个顺序补丁后的完整源码）。
+- 本仓已把该附件落成基线分支 `wb2a/base`（本地分支，未推送），并且**校验过来源**：
+  下载文件的 sha256 = `be471c73172ef5b0eb2964d9b44f9fdeb972c21c297deaccbc7b64cc9703e8a1`，
+  与上游 `dev/upstream-source.json` 的 `sha256` 逐字节一致（对应 v2.17.0）。
+- 基线树 id：`a3afd4402d11a8bb8e36accf4d69bd07553d7a56`（`git rev-parse wb2a/base:upstream`）。
+  上游自己记的 `upstream_id` 是 `90e651e6…`；本地算不出同一个值只是因为 Windows
+  检出丢了可执行位（tree 哈希含 mode），**内容一致**，溯源以压缩包 sha256 为准。
+
+## 2. 分支布局
+
+```text
+main              日常开发；upstream/ 是「当前在用的网关源码」
+wb2a/base         只放**纯上游**源码（subtree = upstream/），一次一个版本
+wb2a/fork         基线 + 本仓定制（未来：main 的 upstream/ 从这里出）
+```
+
+当前状态（2026-12-29）：
+
+| 分支 | 提交 | 说明 |
+|---|---|---|
+| `wb2a/base` | `1bed03c4` | 纯上游 v2.17.0（`upstream-src` 附件解包） |
+| `main` | `0af7428f` | 本仓在用版本（v1.4.0） |
+
+## 3. 以后怎么用
+
+### 3.1 上游出新版（刷新基线）
+
+```bash
+# 1) 下载新附件并核对 sha256（必须与上游 dev/upstream-source.json 一致）
+curl -L -o wb2a-src.tar.gz \
+  https://github.com/ithtelab/workbuddy-manager/releases/download/upstream-src/workbuddy2api-src.tar.gz
+sha256sum wb2a-src.tar.gz
+
+# 2) 在基线工作树里换掉 upstream/，提交一次（历史按版本线性增长）
+cd <wb2a/base 工作树>
+rm -rf upstream && mkdir upstream
+tar -xzf wb2a-src.tar.gz --strip-components=1 -C upstream
+git add -A upstream && git commit -m "chore(wb2a-base): pristine workbuddy2api <版本> (sha256 ...)"
+
+# 3) 把新基线合进 fork（冲突 = 我们改过的地方，按模块解决）
+git switch wb2a/fork
+git merge wb2a/base
+
+# 4) 跑网关验收（见第 5 节），通过后把 wb2a/fork 的 upstream/ 同步回 main
+```
+
+### 3.2 为什么不是 `git subtree`
+
+本仓是单仓、`upstream/` 就在 `main` 里；用两个普通分支 + 目录级 diff 已经够用，
+且 `git archive HEAD:upstream` 的发版方式不变。引入 subtree 只会多一层命令负担。
+
+## 4. 当前差异盘点（`git diff main wb2a/base -- upstream/`）
+
+461 个文件：**205 个上游新增**（`A`）、**119 个本仓独有**（`D`）、**137 个两边都改**
+（`M`）。完整清单见 [upstream-fork-inventory.txt](upstream-fork-inventory.txt)。
+
+注意：这份 diff 同时包含「上游这几个月新增/改写的部分」与「本仓定制」，因为本仓
+快照落后上游若干版本；向前移植时要按下列三类分别处理，**不能整份当定制**。
+
+### 4.1 上游新增、本仓该直接采用（205 个，`A`）
+
+包括上游近半年拆出来的模块与工程配套，例如：
+
+- `internal/upstream/resource_summary.go`、`credit_reserve*.go`、`expiry_window*`：
+  资源汇总从 `client.go` 内联实现拆成模块并加了 raw 字段校验 / 定点数 / 冻结额度
+  ——这正是 0111 补丁的底座（本仓之前无法 apply 的根因）。
+- `internal/auth/storage.go`、`refresh_generation.go`：0105–0108 的底座。
+- `internal/pool/availability.go`、`cmd/server/single_account_reload.go`：0109 的底座。
+- `.github/**`、`docs/**`、`scripts/test_*`：上游工程配套，本仓发版不打包，**不影响
+  运行时**；移植时按本仓既有口径（en/doc 取舍见 upstream-sync.md）筛掉即可。
+
+### 4.2 本仓独有、需要保留并适配（119 个，`D`）
+
+多为本仓自己抽象出来的模块，上游没有同名文件，向前移植时**整文件带过去**，只需
+跟着上游改它们的调用点：`internal/cst/*`（CST 日界）、`internal/pool/checkin.go`、
+`cmd/server/hidden_models.go`、`internal/upstream/{device_token*,usage_alias,proxies_json}`
+等，以及本仓补的测试。
+
+### 4.3 两边都改（137 个，`M`）——主要工作量
+
+按模块聚合，冲突最密的是：`internal/server/handler.go`、`internal/pool/{pick,state,pool}.go`、
+`internal/upstream/client.go`、`cmd/server/{config,main}.go`、`internal/scheduler/scheduler.go`。
+这些文件本仓的改动多集中在：
+
+- 出站头集 / UA / 版本三元组（`headers.go`、`client.go` 的请求装配）
+- 工具配对与 schema 纠偏（`tool_pairing.go`、`schema_normalize.go`）
+- 内容抢救 / 脱敏 / reasoning 镜像（`sanitize*.go`、`content` 相关）
+- 选号权重（`weightOf` 的 `expiringWeight`、creditFloor）与本次新增的会话代次、
+  `expiring_first`
+
+## 5. 下一步（移植工作清单，按依赖顺序）
+
+1. **先落底座**：把 4.1 的上游新模块原样带入（`resource_summary.go`、`credit_reserve*.go`、
+   `auth/storage.go`、`refresh_generation.go`、`pool/availability.go`、
+   `cmd/server/single_account_reload.go`）。这些是上游其余改动的编译前提。
+2. **再切主文件**：`client.go` / `handler.go` / `pick.go` / `state.go` / `config.go` /
+   `scheduler.go` 以**上游版为底**，把 4.3 列出的本仓定制逐段回贴（我们的改动多集中在
+   固定几处，回贴成本可控）；每回贴一块就 `go build ./...`。
+3. **本仓独有模块**（4.2）跟随编译错误改引用点（例如 `cst` 与上游 `softRateResetLoc`
+   并存时只保留一套）。
+4. **丢掉重复实现**：上游已同构的能力（资源汇总、保活窗口、签到安全等）删掉本仓
+   旧写法，避免两套逻辑漂移——这一步会让 `wb2a/fork` 的 diff 显著变小。
+5. **验收**：`go build ./... && go vet ./... && go test ./... -count=1`（本仓与上游两套
+   测试都在），再做 CN/GL 双版本真机冒烟（登录/对话/签到/积分）。
+6. **收尾**：`main` 的 `upstream/` 换成 `wb2a/fork` 的树 → 发版；此后每批上游更新
+   只需 3.1 的三步。
+
+## 6. 风险与取舍
+
+- 这是一次**大改动**（`upstream/` 461 个文件、约 +5.0 万/−2.6 万行），必须独立分支、
+  全量 go test + 真机冒烟，不能与面板改动混在一次发版里。
+- 移植期间 `main` 继续按「逐批语义同步」（现有做法）走，不受影响；两者可以并行。
+- 若上游 `upstream-src` 附件停更或改为私有，基线刷新会断——届时应把每次的
+  `wb2a-src.tar.gz` 与 sha256 归档到本仓 `dev/` 或内部存储，作为不可变基线。
