@@ -118,6 +118,15 @@ type Config struct {
 		// DeviceTokenFile 宿主落盘的 device token 文件路径（可选，空 = 不读文件）。
 		// 读取频率限 5 分钟一次缓存，>1KB 或读失败则忽略（优雅降级不注入）。
 		DeviceTokenFile string `json:"device_token_file"`
+		// DeviceTokenIntl 是否给国际版账号也发 X-Device-Token（默认只在 CN 发）。
+		DeviceTokenIntl bool `json:"device_token_intl"`
+		// DeviceTokenMaxLen 令牌最大字节数（0 = 内置默认 64KiB；新客户端 v3 令牌可达 22KB）。
+		DeviceTokenMaxLen int `json:"device_token_max_len"`
+		// DeviceTokenSDKDir 非空 = 启用内置供给器：由本进程周期拉起本机 WorkBuddy
+		// 桌面端自带的 Turing SDK 生成令牌（见 device_token_feeder.go）。
+		DeviceTokenSDKDir string `json:"device_token_sdk_dir"`
+		// DeviceTokenNode 运行 SDK 用的可执行文件（WorkBuddy-app.exe / node / node.exe）。
+		DeviceTokenNode string `json:"device_token_node"`
 		// ClientName 用量归属头 X-Product/X-IDE-Name/X-IDE-Type 的取值。
 		// 空（缺省）= "WorkBuddy"：伪造官方桌面端指纹（X-IDE-* 四头 + X-Agent-Purpose，
 		// 上游用量归因不再出现 client/agentPurpose 为空的网关特征）。
@@ -373,6 +382,22 @@ func applyEnv(c *Config) {
 	}
 	if v := os.Getenv("WB2A_DEVICE_TOKEN_FILE"); v != "" {
 		c.Upstream.DeviceTokenFile = v
+	}
+	if v := os.Getenv("WB2A_DEVICE_TOKEN_INTL"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			c.Upstream.DeviceTokenIntl = b
+		}
+	}
+	if v := os.Getenv("WB2A_DEVICE_TOKEN_MAX_LEN"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			c.Upstream.DeviceTokenMaxLen = n
+		}
+	}
+	if v := os.Getenv("WB2A_DEVICE_TOKEN_SDK_DIR"); v != "" {
+		c.Upstream.DeviceTokenSDKDir = v
+	}
+	if v := os.Getenv("WB2A_DEVICE_TOKEN_NODE"); v != "" {
+		c.Upstream.DeviceTokenNode = v
 	}
 	if v := os.Getenv("WB2A_CLIENT_NAME"); v != "" {
 		c.Upstream.ClientName = v

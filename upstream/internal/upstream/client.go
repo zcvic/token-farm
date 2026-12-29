@@ -867,6 +867,22 @@ type Client struct {
 	// 解析优先级：auth.Auth.DeviceToken > DeviceToken（config）> DeviceTokenFile（文件）。
 	DeviceTokenFile string
 
+	// DeviceTokenIntl 是否给国际版账号也发 X-Device-Token（默认只在 CN 发）。
+	// 多号共用同一设备令牌在 GL 域会被关联，默认关闭；见 device_token.go。
+	DeviceTokenIntl bool
+
+	// dtCfgMu 保护上面三个配置字段（面板保存配置热生效，与请求路径并发读写）。
+	dtCfgMu sync.RWMutex
+
+	// dtPushMu/dtPushGlobal/dtPushByUID 面板 API 推送的内存设备令牌（跨进程），
+	// 见 device_token.go 的 SetPushedDeviceToken；快照读用 RLock，推送写用 Lock。
+	dtPushMu     sync.RWMutex
+	dtPushGlobal *pushedDeviceToken
+	dtPushByUID  map[string]*pushedDeviceToken
+
+	// dtFeed 内置 SDK 设备令牌供给器状态（见 device_token_feeder.go）。
+	dtFeed deviceTokenFeeder
+
 	// ClientName 用量归属头取值（X-Product / X-IDE-Name / X-IDE-Type / X-IDE-Version）。
 	// 空（默认）= "WorkBuddy"：伪造官方桌面端指纹（X-IDE-* 四头 + X-Agent-Purpose，
 	// 见 injectAttribution / attributionClientName）。显式配 "SaaS" 还原旧行为

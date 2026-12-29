@@ -192,6 +192,10 @@ func main() {
 	// 设备风控头（X-Device-Token）全局兜底 + 文件读取路径；空 = 不注入。
 	up.DeviceToken = cfg.Upstream.DeviceToken
 	up.DeviceTokenFile = cfg.Upstream.DeviceTokenFile
+	up.DeviceTokenIntl = cfg.Upstream.DeviceTokenIntl
+	up.SetDeviceTokenMaxLen(cfg.Upstream.DeviceTokenMaxLen)
+	// 内置设备令牌供给器（仅配置 upstream.device_token_sdk_dir 时实际拉起子进程）。
+	up.ConfigureDeviceTokenFeeder(cfg.Upstream.DeviceTokenSDKDir, cfg.Upstream.DeviceTokenNode)
 	// 用量归属头（X-Product/X-IDE-*）+ 客户端 IP 透传开关（见 ChatHeaders / handler）。
 	up.ClientName = cfg.Upstream.ClientName
 	up.PassthroughIP = cfg.Upstream.PassthroughIP
@@ -301,6 +305,8 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	go sch.Run(ctx)
+	// 内置设备令牌供给器后台循环（仅 upstream.device_token_sdk_dir 配置时实际拉子进程）。
+	go up.RunDeviceTokenFeeder(ctx)
 
 	srv := &http.Server{
 		Addr:              cfg.Listen,

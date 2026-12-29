@@ -775,6 +775,9 @@ func TestGlobalDailyCheckinUsesV2PathAndDesktopHeaders(t *testing.T) {
 		GlobalEnabled:     true,
 		ClientVersion:     "5.12.5",
 		DeviceToken:       "dt",
+		// 国际版默认不发 X-Device-Token（多号共用同一令牌会被关联）；本用例验证的是
+		// 开启 device_token_intl 后的完整桌面头形态。
+		DeviceTokenIntl: true,
 	}
 	a := &auth.Auth{
 		UID: "g1", AccessToken: "at", RefreshToken: "rt",
