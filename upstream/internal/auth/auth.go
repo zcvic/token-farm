@@ -564,6 +564,37 @@ func (a *Auth) AdoptNewer(src *Auth) bool {
 	return true
 }
 
+// SessionGeneration 记录请求发出时看到的凭证代次，只用于判断「这次失败是否还属于
+// 当前会话」。
+//
+// 为什么需要（上游 #610「刚续期又提示登录失效」）：同一秒内续期换发凭证时，先前
+// 发出、仍带着旧 AT 的请求会在稍后收到 12153 / 401。旧逻辑不看凭证是否已经换过，
+// 直接给账号记一次会话失效——一个刚续期成功的号就这样被在途的旧请求打倒，用户
+// 看到的就是「刚续期又提示登录失效」，重登后还可能再被同一批旧请求打一次。
+//
+// 只保留用于比较的凭证副本：不落盘、不进日志、不做任何指纹输出。
+type SessionGeneration struct {
+	access    string
+	refresh   string
+	expiresAt int64
+}
+
+// SessionGeneration 取当前凭证代次。调用方在**发请求之前**取一次，失败时用它
+// 判断这次失败还能不能算到现在的账号头上。
+func (a *Auth) SessionGeneration() SessionGeneration {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return SessionGeneration{access: a.AccessToken, refresh: a.RefreshToken, expiresAt: a.ExpiresAt}
+}
+
+// SameSession 报告当前凭证是否仍是 g 记录的那一份：AT / RT / 到期时刻任一变化
+// （续期、重登、热重载采纳了更新的凭证）都算换会话。
+func (a *Auth) SameSession(g SessionGeneration) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.AccessToken == g.access && a.RefreshToken == g.refresh && a.ExpiresAt == g.expiresAt
+}
+
 // AuthFileGlob auth 文件的统一 glob 模式（宽侧：workbuddy*.json）。
 // 网关 LoadDir 与 cmd 运维工具（signin/credit/trial）共用此单一来源——
 // 此前 cmd 侧私用 workbuddy-*.json 窄模式，不带连字符的文件（如

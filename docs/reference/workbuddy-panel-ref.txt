@@ -1666,6 +1666,28 @@
 #         而不是 failed；窗口过期后照常尝试。旧行为是下一个巡检周期照样拿同一枚 RT
 #         再刷，429 连着几轮就把临时限流累积成 session_dead——用户看到的就是
 #         「刚续期又提示登录失效」。回归：server/tests/test_renew_risk_wait.py。
+#   · 已取（网关侧，按语义原生实现，不是照搬补丁）：
+#       - 会话代次（旧会话的迟到失败不罚新会话）：`auth.SessionGeneration()` 在发请求
+#         前取一次凭证指纹（AT/RT/到期时刻），`pool.NoteAuthFailureFor` /
+#         `pool.DisableFor` 只在「发起这次请求的仍是当前会话、且池里还是同一个账号
+#         对象」时才计数 / 禁用；聊天路径在刷新之后、发上游之前取代次
+#         （`applyErrorPolicyFor`），旧的 401 / 12153 直接丢弃。
+#         有意偏离：scheduler / keepalive 路径仍用无条件计数（那里是本进程自己发起的
+#         刷新，不存在「两个请求并发、旧请求晚到」的场景）；上游把观察值也用于
+#         「同一秒换发」的严格判定（还需落盘与双令牌都轮换），本地只比对三元组，
+#         宁可少罚一次，不误伤新会话。回归：internal/pool/sessiongen_test.go、
+#         internal/server/sessiongen_test.go。
+#       - 临期积分优先（`pool.expiring_first`，默认关闭）：签到查余额时
+#         `CreditBuckets.FirstExpiryAt` 带回窗口内最早到期时刻，`SetExpiryFirstAt`
+#         写进池；开启后新会话只在「最早到期那一天」的候选里抽签（按 CST 自然日分组，
+#         组内仍走加权抽签与防撞号），LRU 兜底同样收窄。
+#         有意偏离：上游按「最早到期 + 当天剩余最多」排序且只作用于首次分配；本地不
+#         比较当天剩余（没有该口径），改为按天分组后交回加权抽签——避免把流量钉死在
+#         单个号上。依赖 `pool.expiring_soon`（窗口 0 = 整体不生效）；初始数据只在
+#         签到/查余额后才有，重启未查询前自动退回原加权口径。既有的 `expiringWeight`
+#         （按临期占比加权）保留且始终生效，两者正交。面板入口：设置 → 上游 →
+#         并发与熔断 →「临期积分优先」。回归：internal/pool/expiring_first_test.go、
+#         cmd/server/expiring_first_test.go、server/tests/test_config_io.py。
 #   · 未取（网关系列补丁 0105–0110 全部无法 apply，本仓 upstream/ 缺底座文件）：
 #       - 0105 login-and-credential-storage、0106 coordinated-refresh-and-session-state、
 #         0107 stop-replay-and-stale-task-results、0108 credential-aliases-and-shared-wait、
@@ -1675,15 +1697,10 @@
 #         cmd/server/single_account_reload.go 存在；本仓 upstream/ 一个都没有。这些是
 #         上游 0100–0107 一路拆出来的模块，跳着补对不上上下文（0108/0109/0110 单独
 #         试过 `git apply --check`，全部 hunk 失败）。
-#       - 所以「刚续期又提示登录失效」「旧会话的失败误停新会话」「模型不存在误报 503」
-#         「临期积分优先 expiring_first」的**网关侧**语义仍未落地。本地同一片区域是
-#         自己那套：internal/server/refresh_risk.go + internal/pool/refresh_risk.go
-#         （面板用 retry_after_sec 驱动）、pool 里按 creditsExpiring 占比加权的旧口径
-#         （TestExpiringCreditBoostsWeight）。语义相关，但不是这三批的实现：上游那版是
-#         「首次分配优先最早到期 + 当天剩余最多」的选号次序，且默认关闭。
+#       - 仍未落地的：「模型不存在误报 503」（0110 的 model_missing 分类与 reason
+#         字段）、供应商/模型级的条件优先级、`refreshwait.py`（面板与网关共享同一份
+#         续期等待截止时间，本地只做到「巡检读网关已登记的等待」）、stored account
+#         aliases（旧文件名 / 短 uid 的归属）、登录页「校验中 / 匿名」两态
+#         （web/lib/auth-context 只有 me/loading，跨标签页误跳登录的修复依赖这两态）。
 #       - b807a5c9 只是 #609 里 server/tests/test_account_disable.py 的断言调整
 #         （15+/7-），本地没有同名测试，无落点。
-#       - 面板侧仍缺的会话相关件：refreshwait.py（面板与网关共享续期等待截止时间）、
-#         stored account aliases（旧文件名 / 短 uid 的归属）、登录页「校验中 / 匿名」
-#         两态（web/lib/auth-context 只有 me/loading，跨标签页误跳登录的修复依赖
-#         匿名与校验中两个状态）。要取得先补这三样。

@@ -2313,6 +2313,10 @@ type CreditBuckets struct {
 	Expiring int64
 	// Stable 其余有效积分（到期时间更远或无到期时间）。
 	Stable int64
+	// FirstExpiryAt 窗口内最早一笔的到期时刻（Unix 秒）；0 = 窗口内没有可解析的到期时间。
+	// 「临期积分优先」（pool.expiring_first）用它把新会话收到最早到期的那一档账号上；
+	// 解析不出来时保持 0，调用方据此退回原有加权选号，不猜时间。
+	FirstExpiryAt int64
 }
 
 // Total 返回两桶合计可用积分（= UserResource 的 remain 口径）。
@@ -2349,6 +2353,7 @@ func (c *Client) UserResourceDetailed(a *auth.Auth, soon time.Duration) (remain 
 		if soon > 0 && eRemain > 0 && !eCycleEnd.IsZero() {
 			if !eCycleEnd.After(now.Add(soon)) {
 				buckets.Expiring += eRemain
+				buckets.FirstExpiryAt = eCycleEnd.Unix()
 				return eRemain, buckets, nil
 			}
 		}
@@ -2384,6 +2389,9 @@ func (c *Client) UserResourceDetailed(a *auth.Auth, soon time.Duration) (remain 
 			if end, perr := time.ParseInLocation(packageEndLayout, acct.CycleEndTime, softRateResetLoc); perr == nil {
 				if !end.After(now.Add(soon)) {
 					buckets.Expiring += r
+					if at := end.Unix(); buckets.FirstExpiryAt == 0 || at < buckets.FirstExpiryAt {
+						buckets.FirstExpiryAt = at
+					}
 					continue
 				}
 			}

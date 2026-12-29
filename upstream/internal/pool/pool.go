@@ -34,6 +34,12 @@ type Pool struct {
 	// 除非没有别的候选（否则阈值设高会直接 503）。`credits > 0` 才判断 —— 0 同时
 	// 表示「还没同步到余额」，启动时不能因此把整池排除。0 = 关闭（默认）。
 	creditFloor int64
+	// expiryWindow / expiringFirst 临期积分优先（参考仓 #610）：签到查余额时已经拿到
+	// 每笔套餐的到期时刻，开启后新会话只在「最早到期那一天」的候选里抽签，让即将
+	// 作废的积分先花掉。默认关闭；已绑定会话（粘性）不受影响，窗口为 0 时整体不生效。
+	// 与 weightOf 里既有的 expiringWeight（按临期占比加权）正交：那个始终生效。
+	expiryWindow  time.Duration
+	expiringFirst bool
 	// costExploreInterval costTier 条件探索窗口（issue #136 方案 a′，SetCostExploreInterval
 	// 注入；默认 defaultCostExploreInterval 30m）。tier 0 垄断 + tier 1 存在且距上次
 	// 探索 ≥ 窗口时，本次 pick 生效层切 tier 1-only（探索=搭车改道，零新增上游请求）。
@@ -156,6 +162,30 @@ func (p *Pool) creditFloorOKLocked(e *entry) bool {
 		return true
 	}
 	return e.credits >= p.creditFloor
+}
+
+// SetExpiryPolicy 注入临期积分优先策略（main 从 config 解析后调用）。
+// window 为 0（或负）时该功能整体不生效：没有窗口就没有「临期」的定义，
+// 也就没有可比较的最早到期日；enabled=false 时不改变既有选号行为。
+func (p *Pool) SetExpiryPolicy(window time.Duration, enabled bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if window < 0 {
+		window = 0
+	}
+	p.expiryWindow = window
+	p.expiringFirst = enabled && window > 0
+}
+
+// SetExpiryFirstAt 记录窗口内最早一笔临期积分的到期时刻（Unix 秒，0 = 未知）。
+// 由签到/余额查询路径写入（buckets.FirstExpiryAt）；重启后未重新查询前为 0，
+// 选号按「没有到期数据」处理，退回原有的加权抽签，不猜时间。
+func (p *Pool) SetExpiryFirstAt(uid string, at int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e, ok := p.byUID[uid]; ok {
+		e.creditsExpiringAt = at
+	}
 }
 
 // SetCostExploreInterval 注入 costTier 条件探索窗口（main 从 config 解析后调用，

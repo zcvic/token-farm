@@ -109,6 +109,7 @@ func main() {
 	}
 	p.SetCreditExhausted(cfg.CreditExhaustedDur) // 积分耗尽后的冷却时长（credit_exhausted，0 = 旧行为）               // 软冷却指数退避封顶（soft_rate_max，默认 2h）
 	p.SetWeights(cfg.Pool.IdleWeightPerHour, cfg.Pool.IdleWeightMax)
+	p.SetExpiryPolicy(cfg.ExpiringSoonDur, cfg.Pool.ExpiringFirst) // 临期积分优先（默认关闭）
 	p.SetCostExploreInterval(cfg.CostExploreIntervalDur) // costTier 探索窗口（issue #136，默认 30m；0 关停）
 
 	// 会话粘性路由（可配关闭）。

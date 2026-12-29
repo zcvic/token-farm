@@ -128,6 +128,10 @@ type entry struct {
 	// 签到之间第四因子（weightOf ×8）不应失忆——签到 09:00/21:00 定期刷新，
 	// 窗口外重启会丢快过期积分偏好，可能让奖励积分到期作废。
 	creditsExpiring int64
+	// creditsExpiringAt 窗口内最早一笔临期积分的到期时刻（Unix 秒）；0 = 未知。
+	// 只在签到/余额查询刷新（来自 upstream.CreditBuckets.FirstExpiryAt）。不落盘：
+	// 重启后到下次查询前为 0，选号退回加权抽签（不拿旧值赌时间）。
+	creditsExpiringAt int64
 	successCount    int64 // 累计成功
 	// errTotal 累计错误（终身累计，仅状态展示用；选号权重不消费——原「成功率」
 	// 因子已删，见 pick.weightOf 注释与 success-ema-review）。

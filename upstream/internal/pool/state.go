@@ -50,6 +50,45 @@ func (p *Pool) NoteAuthFailure(uid, reason string) bool {
 	if !ok {
 		return false
 	}
+	return p.noteAuthFailureLocked(e, reason)
+}
+
+// NoteAuthFailureFor 同 NoteAuthFailure，但只在「发起该请求的会话仍是当前会话」时
+// 计数。见 auth.SessionGeneration：凭证已经换过（续期成功 / 重登 / 热重载采纳新
+// 凭证）之后才到达的 401 / 12153 属于旧会话，不能记到新会话头上——否则刚续期成功
+// 的号会被在途旧请求打成「登录失效」。
+func (p *Pool) NoteAuthFailureFor(a *auth.Auth, gen auth.SessionGeneration, reason string) bool {
+	if a == nil || !a.SameSession(gen) {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byUID[a.UID]
+	if !ok || e.a != a {
+		// 池里已经是另一个账号对象（重登替换 / 热重载换指针），同样不罚。
+		return false
+	}
+	return p.noteAuthFailureLocked(e, reason)
+}
+
+// DisableFor 只在「发起该请求的会话仍是当前会话」时禁用。语义同 NoteAuthFailureFor：
+// 旧会话的迟到失败不能触发新会话的禁用。
+func (p *Pool) DisableFor(a *auth.Auth, gen auth.SessionGeneration, reason string) bool {
+	if a == nil || !a.SameSession(gen) {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byUID[a.UID]
+	if !ok || e.a != a {
+		return false
+	}
+	p.disableLocked(e, reason)
+	return true
+}
+
+// noteAuthFailureLocked 持锁版的连续会话失败计数（调用方已核对账号身份）。
+func (p *Pool) noteAuthFailureLocked(e *entry, reason string) bool {
 	e.sessionDeadFails++
 	if e.sessionDeadFails < sessionDeadThreshold {
 		p.dirty.Store(true)

@@ -236,6 +236,10 @@ type Config struct {
 		// ExpiringSoon 快过期积分窗口（如 "168h"=7天）：签到查余额时，到期时间在此窗口内
 		// 的积分被标记为"快过期"，选号优先消耗（issue:积分过期）。空/0 = 禁用分桶。
 		ExpiringSoon string `json:"expiring_soon"`
+		// ExpiringFirst 临期积分优先（参考仓 #610）：新会话只在「窗口内最早到期那一天」
+		// 的候选里抽签，让快作废的积分先花掉；已绑定会话不受影响。默认关闭。
+		// 依赖 expiring_soon 窗口（窗口为 0 时本项不生效），两者一起开才有意义。
+		ExpiringFirst bool `json:"expiring_first"`
 		// CostExploreInterval costTier 条件探索窗口（issue #136 方案 a′）：tier 0
 		// 垄断层存在且 tier 1 有成员时，距上次探索 ≥ 窗口则本次 pick 生效层切
 		// tier 1-only（探索=搭车改道，零新增上游请求；成功即毕业，失败走既有
@@ -479,6 +483,11 @@ func applyEnv(c *Config) {
 	}
 	if v := os.Getenv("WB2A_EXPIRING_SOON"); v != "" {
 		c.Pool.ExpiringSoon = v
+	}
+	if v := os.Getenv("WB2A_EXPIRING_FIRST"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			c.Pool.ExpiringFirst = b
+		}
 	}
 	if v := os.Getenv("WB2A_ADMIN_ENABLED"); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {

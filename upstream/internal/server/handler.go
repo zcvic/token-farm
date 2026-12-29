@@ -1175,13 +1175,17 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 		// token 临近过期 → 先 refresh（失败冷却换号）
 		if acct.NeedsRefresh(h.cfg.RefreshSkew) {
+			// 记下发刷新之前的凭证代次：这次刷新失败如果是旧会话的（并发续期已经把
+			// 凭证换掉了），不能记到现在的账号头上。
+			beforeRefresh := acct.SessionGeneration()
 			if err := h.cfg.Upstream.RefreshToken(acct); err != nil {
 				lastErr = err
 				var ue *upstream.Error
 				if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
 					// 12153 一次失败不杀号（临时触发会误杀）：与 scheduler keepalive/checkin
-					// 同口径走连续计数，达到 sessionDeadThreshold 才禁用。
-					h.cfg.Pool.NoteSessionDead(acct.UID)
+					// 同口径走连续计数，达到 sessionDeadThreshold 才禁用。旧会话的迟到
+					// 失败直接丢弃（凭证已换发，见 auth.SessionGeneration）。
+					h.cfg.Pool.NoteAuthFailureFor(acct, beforeRefresh, "12153 session dead")
 				} else {
 					h.cfg.Pool.NoteError(acct.UID)
 				}
@@ -1197,6 +1201,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				log.Printf("ERR: [server] chat refresh acct=%s: save auth failed: %v", logfmt.Label(acct.UID, acct.Nickname), err)
 			}
 		}
+
+		// 这次请求实际用的凭证代次。并发续期换发凭证后，在途旧请求的 401 / 12153
+		// 会在此刻变成「旧会话的迟到失败」——失败回调里按它丢弃，不罚新会话。
+		gen := acct.SessionGeneration()
 
 		// 客户端 IP 透传（仅 PassthroughIP 开启）：按请求取首段作为参数传入 ChatStream，
 		// 不再读写共享字段——并发请求各自携带独立 IP，互不串扰（issue：ClientIP 竞态）。
@@ -1290,7 +1298,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				}
 				// 形态不符（结尾是 assistant / 无 user）或修过仍被拒：确定性的请求级
 				// 参数错误，不轮转不罚号，400 透传上游原文。
-				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
+				h.applyErrorPolicyFor(acct, gen, kind, string(respBody), bareModel, uerr)
 				failKeepBinding()
 				msg := string(respBody)
 				if strings.TrimSpace(msg) == "" {
@@ -1317,7 +1325,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 审核，轮转纯属浪费时间。不罚账号（ErrContentBlocked 分支无冷却/熔断/NoteError）。
 				// error-passthrough：message 装上游 body 原文（code/msg/requestId 原样，
 				// 任务书授权上游错误码/账号语义对客户端可见），不再改写成网关固定文案。
-				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
+				h.applyErrorPolicyFor(acct, gen, kind, string(respBody), bareModel, uerr)
 				failKeepBinding()
 				msg := string(respBody)
 				if strings.TrimSpace(msg) == "" {
@@ -1337,7 +1345,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// （code/msg/requestId 原样，含真实 token 数与上限值——上游原文是最有价值
 			// 的错误信息，客户端必须看到，禁止固定词覆盖）。
 			if kind == upstream.ErrPromptTooLong {
-				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
+				h.applyErrorPolicyFor(acct, gen, kind, string(respBody), bareModel, uerr)
 				failKeepBinding()
 				writeOpenAIErrorHint(w, http.StatusBadRequest, "prompt_too_long", promptTooLongMessage(string(respBody)),
 					h.hintOf(upstream.ErrPromptTooLong, string(respBody), bareModel, reqHasImage, uerr))
@@ -1347,7 +1355,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 图片格式/数据无效：立即透传上游原文回客户端，不罚号不轮转。
 			// 同一 body 换账号仍是同样的解析结果，轮转只会放大无效请求。
 			if kind == upstream.ErrImageInvalid {
-				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
+				h.applyErrorPolicyFor(acct, gen, kind, string(respBody), bareModel, uerr)
 				failKeepBinding()
 				msg := string(respBody)
 				if strings.TrimSpace(msg) == "" {
@@ -1362,7 +1370,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 同 body 换任何账号都是同一个解析错误。首遇 400 透传原文，不轮转、不罚号
 			// （issue #530：此前按 ErrBadParams 轮完整池，最后把 400 包装成 503）。
 			if kind == upstream.ErrUnsupportedContent {
-				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
+				h.applyErrorPolicyFor(acct, gen, kind, string(respBody), bareModel, uerr)
 				failKeepBinding()
 				msg := string(respBody)
 				if strings.TrimSpace(msg) == "" {
@@ -1378,7 +1386,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 看到「服务暂时不可用」，而真实原因只是某条消息内容为空）。这里直接 400 +
 			// 上游原文（含 code/requestId，客户端按它自查），不罚号、不轮转。
 			if kind == upstream.ErrEmptyMessage {
-				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
+				h.applyErrorPolicyFor(acct, gen, kind, string(respBody), bareModel, uerr)
 				failKeepBinding()
 				msg := string(respBody)
 				if strings.TrimSpace(msg) == "" {
@@ -1395,7 +1403,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// (账号,模型) 负缓存，末端还回 no_healthy_account 把确定失败伪装成过载。
 			// applyErrorPolicy 对应分支零动作（见 ErrModelMissing）。
 			if kind == upstream.ErrModelMissing {
-				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
+				h.applyErrorPolicyFor(acct, gen, kind, string(respBody), bareModel, uerr)
 				failKeepBinding()
 				msg := string(respBody)
 				if strings.TrimSpace(msg) == "" {
@@ -1451,7 +1459,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 上游明确声明 retry_policy.retry=false 的参数错误：换账号不会改变
 			// 请求体，立即 400 透传原文，不轮转、不罚号（issue #577）。
 			if kind == upstream.ErrBadParams && upstream.RetryDisabled(respBody) {
-				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
+				h.applyErrorPolicyFor(acct, gen, kind, string(respBody), bareModel, uerr)
 				fail(acct.UID)
 				msg := string(respBody)
 				if strings.TrimSpace(msg) == "" {
@@ -1473,7 +1481,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 缓存仍热；换号会丢掉它（issue #188：同号命中 97–99%、换号 0–12%）。所以
 			// 只释放租约、保留绑定，客户端按 Retry-After 重试时仍回同一个号。
 			if kind == upstream.ErrUpstreamBusy {
-				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
+				h.applyErrorPolicyFor(acct, gen, kind, string(respBody), bareModel, uerr)
 				failKeepBinding()
 				lastErr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody), RetryAfter: uerr.RetryAfter}
 				// body 已给出「N 秒后重试」的通道级口径时不再换号：在这几毫秒内换号
@@ -1498,7 +1506,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// lastErr 携带完整 body（uerr.Msg 在 upstream 侧截断 200 字符，透传语义
 			// 5755fe3 要求原文全量）+ Kind/RetryAfter（末端映射与冷却时长共用）。
 			lastErr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody), RetryAfter: uerr.RetryAfter}
-			h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
+			h.applyErrorPolicyFor(acct, gen, kind, string(respBody), bareModel, uerr)
 			fail(acct.UID)
 			// 11140 风控连坐（restrict.go）：上游判的是设备/出口而不是单个账号，换号等于
 			// 把下一个号也送进去 → 就地停手，并把这次限制喂给所属域的暂停判定。
@@ -1556,7 +1564,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				} else {
 					// 帧内错误没有独立 HTTP 状态：末端映射只看 Kind，Status 仅作信封占位。
 					kind := upstream.FrameKind(hv.Payload)
-					h.applyErrorPolicy(acct.UID, kind, hv.Payload, bareModel, nil)
+					h.applyErrorPolicyFor(acct, gen, kind, hv.Payload, bareModel, nil)
 					lastErr = &upstream.Error{Kind: kind, Msg: hv.Payload}
 					log.Printf("WARN: [server] stream acct=%s model=%s: upstream error frame before first byte kind=%s payload=%s (rotating)",
 						logfmt.Label(acct.UID, acct.Nickname), bareModel, kind, logfmt.Truncate(hv.Payload, 200))
@@ -1841,6 +1849,23 @@ func upstreamCodeLabel(body string, uerr *upstream.Error) string {
 		return fmt.Sprintf("http %d", uerr.Status)
 	}
 	return "unknown code"
+}
+
+// applyErrorPolicyFor 是 applyErrorPolicy 的「带会话代次」版本：两种账号级授权失败
+// （12153 会话失效 / 无业务码的纯 401）只在**这次请求用的凭证仍是当前凭证**时才
+// 罚号。凭证已经换过（并发续期成功、重登、热重载采纳新凭证）之后才到达的失败属于
+// 旧会话——旧逻辑会把它记到新会话头上，表现就是「刚续期又提示登录失效」。
+// 其余错误类型与会话身份无关，直接沿用 applyErrorPolicy。
+func (h *Handler) applyErrorPolicyFor(acct *auth.Auth, gen auth.SessionGeneration,
+	kind upstream.ErrKind, body, model string, uerr *upstream.Error) {
+	switch kind {
+	case upstream.ErrSessionDead:
+		h.cfg.Pool.DisableFor(acct, gen, "12153 session dead")
+	case upstream.ErrAuthRejected:
+		h.cfg.Pool.NoteAuthFailureFor(acct, gen, "401 auth rejected")
+	default:
+		h.applyErrorPolicy(acct.UID, kind, body, model, uerr)
+	}
 }
 
 func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, model string, uerr *upstream.Error) {

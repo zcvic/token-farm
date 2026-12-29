@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"workbuddy2api/internal/auth"
+	"workbuddy2api/internal/cst"
 	"workbuddy2api/internal/logfmt"
 )
 
@@ -214,14 +215,26 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 			eligible = append(eligible, we)
 		}
 	}
+	// 临期积分优先（默认关闭）：只在**最早到期那一天**的候选里抽签，让快作废的积分
+	// 先花掉。只收窄候选集合，随即照旧走加权抽签与防撞号判断——不把流量钉到单个号
+	// 上；任何候选都没有到期数据时保持原样（不猜时间）。
+	if p.expiringFirst && p.expiryWindow > 0 && len(eligible) > 0 {
+		eligible = narrowToEarliestExpiry(eligible, now, p.expiryWindow, expiryOfWeighted)
+	}
 	var e *entry
 	if len(eligible) == 0 {
 		// top5 全部刚被用过：LRU 兜底，在**全候选 candsAll**（非仅 top5）里选最旧者。
 		// 用 usedSeq 单调序号而非 lastUsed 墙钟比较：Windows 等平台 time.Now() 精度
 		// ~0.5ms，快速连续选号时所有 lastUsed 完全相等，Before 全 false 会恒选
 		// candsAll[0] 导致集中。usedSeq 严格全序，与时间精度无关。
-		e = candsAll[0]
-		for _, c := range candsAll[1:] {
+		// 临期积分优先同样作用于兜底：否则「刚被用过」会把这个规则立刻绕过去，
+		// 高余额的长期号重新吃满流量。
+		pool := candsAll
+		if p.expiringFirst && p.expiryWindow > 0 {
+			pool = narrowToEarliestExpiry(candsAll, now, p.expiryWindow, expiryOfEntry)
+		}
+		e = pool[0]
+		for _, c := range pool[1:] {
 			if c.usedSeq < e.usedSeq {
 				e = c
 			}
@@ -246,6 +259,45 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 // 分级：disabled 永不参与；CoolHard（余额耗尽，等签到的号）同样排除——调了必 402，浪费轮换并产生噪音日志；
 // CoolSoft 与熔断号允许参与（可能已恢复，失败成本仅一轮换）。
 // 被 tried 排除、在途占满的账号同样跳过（维持请求级轮换 + 租约语义）。无任何可用返回 nil。
+// narrowToEarliestExpiry 把候选收窄到「窗口内最早到期的那一个自然日」。
+//
+// 为什么按天而不是按具体时刻：积分按套餐到期，同一天里常有多笔先后作废；
+// 只认最小时间戳等于每轮都把流量钉到同一个号上（与防集中/防惊群冲突）。
+// 按 CST 自然日分组后仍留给加权抽签决定具体账号，语义是「今天到期的先花」。
+// 没有候选带到期数据时原样返回。
+func narrowToEarliestExpiry[T any](items []T, now time.Time, window time.Duration, at func(T) int64) []T {
+	limit := now.Add(window).Unix()
+	earliest := int64(0)
+	for _, item := range items {
+		v := at(item)
+		if v <= 0 || v > limit {
+			continue // 不在窗口内（或未知）：不参与「最早」的定义
+		}
+		if earliest == 0 || v < earliest {
+			earliest = v
+		}
+	}
+	if earliest == 0 {
+		return items
+	}
+	day := cst.Day(time.Unix(earliest, 0))
+	out := make([]T, 0, len(items))
+	for _, item := range items {
+		v := at(item)
+		if v > 0 && v <= limit && cst.Day(time.Unix(v, 0)) == day {
+			out = append(out, item)
+		}
+	}
+	if len(out) == 0 {
+		return items
+	}
+	return out
+}
+
+func expiryOfWeighted(w weighted) int64 { return w.e.creditsExpiringAt }
+
+func expiryOfEntry(e *entry) int64 { return e.creditsExpiringAt }
+
 func (p *Pool) pickEarliestExpiryLocked(tried map[string]bool, now time.Time, realm string) *auth.Auth {
 	var best *entry
 	for uid, e := range p.byUID {

@@ -2187,6 +2187,14 @@ def _sanitize_section(section: str, incoming: dict) -> dict:
             if val and val != '0' and not _DURATION_RE.match(val):
                 raise ValueError('expiring_soon 时长格式有误，应为 168h / 1h；留空或 0 = 禁用')
             out[key] = val
+        elif section == 'pool' and key == 'expiring_first':
+            # 临期积分优先（上游 #610）：新会话只在「窗口内最早到期那一天」的候选里
+            # 抽签。默认关闭；依赖 expiring_soon 窗口（窗口为 0 时上游整体不生效），
+            # 所以这里只校验布尔，不强制两者联动——用户可以先开开关再调窗口。
+            # 上游对非布尔值（字符串 / 0 / null）是启动报错，必须在这里拦住。
+            if not isinstance(raw, bool):
+                raise ValueError('expiring_first 必须是布尔值（true / false）')
+            out[key] = raw
         elif section == 'cooldown' and key == 'credit_exhausted':
             # 积分耗尽冷却（issue #78，我们自己的上游补丁 0004）：空 = 旧行为
             # 「硬冷却到次日 04:00 等签到」，填了 = 只退出这一小段。

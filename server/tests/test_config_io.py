@@ -157,6 +157,19 @@ class UpstreamConfigRoundTrip(unittest.TestCase):
                 wb2api.save_upstream_config({'cooldown': {'credit_exhausted': bad}})
         self.assertEqual(read_cfg(self.cfg_path)['cooldown']['credit_exhausted'], '10m')
 
+    def test_expiring_first_is_strict_bool(self) -> None:
+        """临期积分优先（上游 #610）：只认布尔值，字符串会让上游启动报错。"""
+        write_cfg(self.cfg_path, {})
+        wb2api.save_upstream_config({'pool': {'expiring_first': True}})
+        self.assertIs(read_cfg(self.cfg_path)['pool']['expiring_first'], True)
+        wb2api.save_upstream_config({'pool': {'expiring_first': False}})
+        self.assertIs(read_cfg(self.cfg_path)['pool']['expiring_first'], False)
+        for bad in ('true', 1, 0, None, [], '1'):
+            with self.assertRaises(ValueError, msg=f'{bad!r} 应被拒'):
+                wb2api.save_upstream_config({'pool': {'expiring_first': bad}})
+        # 被拒的写入不能改掉上一次的合法值
+        self.assertIs(read_cfg(self.cfg_path)['pool']['expiring_first'], False)
+
     # ── 大请求策略（上游补丁 0044/0045）────────────────────
     def test_large_request_mode_round_trip_and_validation(self) -> None:
         """sticky / rotate 是上游 0045 的白名单；写错会让上游启动报错。"""

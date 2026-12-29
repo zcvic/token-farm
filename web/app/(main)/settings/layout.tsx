@@ -486,6 +486,15 @@ const POOL_FIELDS: Field[] = [
     def: '168h',
   },
   {
+    key: 'expiring_first',
+    kind: 'bool',
+    label: '临期积分优先',
+    // 与上面那条窗口的区别必须写清楚：窗口只影响「权重」，这条改的是「先选谁」。
+    desc: '开启后，新会话只在「最早到期那一天」的账号里挑，让快作废的积分先花掉；'
+      + '已绑定的会话不变，账号余额不足或窗口为 0 时不生效。默认关闭',
+    def: false,
+  },
+  {
     key: 'cost_explore_interval',
     kind: 'duration',
     label: '成本档位探索周期',

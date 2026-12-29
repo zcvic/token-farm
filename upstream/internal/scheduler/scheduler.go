@@ -620,6 +620,7 @@ func (s *Scheduler) RefreshBalances() []BalanceOutcome {
 		}
 		// 写回池状态：与签到路径同口径，保证 /status 与选号用的都是新值。
 		s.cfg.Pool.SetCreditsDetailed(st.UID, remain, buckets.Expiring)
+		s.cfg.Pool.SetExpiryFirstAt(st.UID, buckets.FirstExpiryAt)
 		r := remain
 		oc.Credits = &r
 		e := buckets.Expiring
@@ -709,6 +710,7 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
 			} else {
 				s.cfg.Pool.ReenableIfCredits(st.UID, remain)
 				s.cfg.Pool.SetCreditsDetailed(st.UID, remain, buckets.Expiring)
+				s.cfg.Pool.SetExpiryFirstAt(st.UID, buckets.FirstExpiryAt)
 				oc.Credits = &remain
 			}
 			out = append(out, oc)
@@ -781,6 +783,7 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
 		}
 		s.cfg.Pool.ReenableIfCredits(st.UID, remain)
 		s.cfg.Pool.SetCreditsDetailed(st.UID, remain, buckets.Expiring)
+		s.cfg.Pool.SetExpiryFirstAt(st.UID, buckets.FirstExpiryAt)
 		oc.Credits = &remain
 		switch oc.Status {
 		case CheckinOK:
