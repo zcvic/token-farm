@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"workbuddy2api/internal/upstream"
 )
 
 // TestLoginTokenHeadersDeviceToken auth/token 头：CN 带令牌；国际版默认不带，WB2A_DEVICE_TOKEN_INTL=true 才带。
@@ -22,7 +24,8 @@ func TestLoginTokenHeadersDeviceToken(t *testing.T) {
 	if got := loginTokenHeaders(realmGlobal)["X-Device-Token"]; got != "v3:tok-cn" {
 		t.Errorf("global token header (intl=true) = %q want v3:tok-cn", got)
 	}
-	t.Setenv("CODEBUDDY_LOGIN_DEVICE_TOKEN", "v3:"+strings.Repeat("a", 5000))
+	// #441：上限已可配（默认 64KiB）；按当前上限构造超长令牌，验证拒绝路径仍生效。
+	t.Setenv("CODEBUDDY_LOGIN_DEVICE_TOKEN", "v3:"+strings.Repeat("a", upstream.DeviceTokenMaxLen))
 	if got := loginTokenHeaders(realmCN)["X-Device-Token"]; got != "" {
 		t.Errorf("oversized token should be ignored, got len=%d", len(got))
 	}

@@ -38,6 +38,7 @@ func reloadProxyConfig(path string, up *upstream.Client) bool {
 	upstream.ConfigureProxies(cfg.Proxies)
 	if up != nil {
 		up.SetDeviceTokenConfig(cfg.Upstream.DeviceToken, cfg.Upstream.DeviceTokenFile, cfg.Upstream.DeviceTokenIntl)
+		up.SetDeviceTokenMaxLen(cfg.Upstream.DeviceTokenMaxLen)
 		up.ConfigureDeviceTokenFeeder(cfg.Upstream.DeviceTokenSDKDir, cfg.Upstream.DeviceTokenNode)
 		up.InvalidateDeviceTokenCaches()
 	}

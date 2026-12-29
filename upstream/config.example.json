@@ -1,5 +1,5 @@
 {
-  "listen": ":7863",
+  "listen": "127.0.0.1:7863",
   "api_key": "test_key",
   "auth_dir": "./auths",
   "state_file": "./data/state.json",
@@ -73,6 +73,7 @@
     "device_token_intl": false,
     "device_token_sdk_dir": "",
     "device_token_node": "",
+    "device_token_max_len": 0,
     "client_name": "WorkBuddy",
     "passthrough_ip": false,
     "gzip_body": true,

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/url"
 	"os"
 	"strconv"
@@ -19,8 +20,8 @@ import (
 
 // Config 顶层配置。
 type Config struct {
-	Listen    string `json:"listen"`     // ":7863"
-	APIKey    string `json:"api_key"`    // 空 = 不鉴权
+	Listen    string `json:"listen"`     // "127.0.0.1:7863"（默认只绑回环）
+	APIKey    string `json:"api_key"`    // 空 = 不鉴权（非回环监听会拒绝）
 	AuthDir   string `json:"auth_dir"`   // ./auths
 	StateFile string `json:"state_file"` // ./data/state.json
 
@@ -149,6 +150,10 @@ type Config struct {
 		// DeviceTokenNode 运行 SDK 用的可执行文件（WorkBuddy-app.exe / node / node.exe；
 		// 空 = PATH 里的 node）。非 Windows 上指向 .exe 时自动经 wine64/wine 执行。
 		DeviceTokenNode string `json:"device_token_node"`
+		// DeviceTokenMaxLen 设备令牌长度上限（字节）；0/未设 = 内置默认 64KiB。真机 5.13.x
+		// 令牌实测 22–30KB，旧 4096 上限会误拒真令牌（issue #441），可经本配置或 env
+		// WB2A_DEVICE_TOKEN_MAX_LEN 抬高。仅校验门槛，不预分配内存。
+		DeviceTokenMaxLen int `json:"device_token_max_len"`
 		// ClientName 用量归属头 X-Product/X-IDE-Name/X-IDE-Type 的取值。
 		// 空（缺省）= "WorkBuddy"：伪造官方桌面端指纹（X-IDE-* 四头 + X-Agent-Purpose，
 		// 上游用量归因不再出现 client/agentPurpose 为空的网关特征）。
@@ -272,7 +277,9 @@ type Config struct {
 // Default 默认配置。
 func Default() *Config {
 	c := &Config{
-		Listen:    ":7863",
+		// 默认只绑回环：日志 + 面板 + 空 api_key 同时暴露在公网是最危险的配置组合。
+		// 要对外先过反代（nginx/caddy），确需直连再显式改 0.0.0.0:7863。
+		Listen:    "127.0.0.1:7863",
 		APIKey:    "",
 		AuthDir:   "./auths",
 		StateFile: "./data/state.json",
@@ -350,6 +357,11 @@ func Load(path string) (*Config, error) {
 	if err := c.normalize(); err != nil {
 		return nil, err
 	}
+	// 非回环监听 + 空/样例占位 api_key = 对外无有效鉴权（issue #458）：直接拒绝启动，
+	// 而不是只打一条 WARN。放在 env 覆盖之后：WB2A_API_KEY / WB2A_LISTEN 都算数。
+	if err := insecureKeyError(c.Listen, c.APIKey); err != nil {
+		return nil, err
+	}
 	return c, nil
 }
 
@@ -425,6 +437,11 @@ func applyEnv(c *Config) {
 	if v := os.Getenv("WB2A_DEVICE_TOKEN_NODE"); v != "" {
 		c.Upstream.DeviceTokenNode = v
 	}
+	if v := os.Getenv("WB2A_DEVICE_TOKEN_MAX_LEN"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			c.Upstream.DeviceTokenMaxLen = n
+		}
+	}
 	if v := os.Getenv("WB2A_CLIENT_NAME"); v != "" {
 		c.Upstream.ClientName = v
 	}
@@ -468,6 +485,31 @@ func applyEnv(c *Config) {
 			c.Admin.Enabled = b
 		}
 	}
+}
+
+// insecureKeyError 非回环监听 + 空/样例占位 api_key 时返回错误（issue #458）。
+//
+// 空 api_key = 完全无鉴权（httpauth.VerifyBearer 对空 key 恒放行）；样例占位符
+// test_key 公开在仓库与镜像里。叠加非回环监听（0.0.0.0 / :: / 具体网卡）即把网关
+// 与面板 API 暴露给能访问该端口的所有人，所以直接拒绝加载，而不是启动时只打 WARN。
+func insecureKeyError(listen, apiKey string) error {
+	if apiKey != "" && apiKey != "test_key" {
+		return nil
+	}
+	host, _, err := net.SplitHostPort(listen)
+	if err != nil {
+		host = listen // 非 host:port 形态：按具名地址保守处理
+	}
+	switch {
+	case host == "127.0.0.1", host == "::1", strings.EqualFold(host, "localhost"):
+		return nil // 只听回环
+	}
+	what := "为空（网关与面板完全不鉴权）"
+	if apiKey != "" {
+		what = "为样例占位符 test_key（公开在仓库里）"
+	}
+	return fmt.Errorf("api_key %s，且监听 %s 非回环地址——对外无有效鉴权，拒绝启动。"+
+		"请设置 api_key 或环境变量 WB2A_API_KEY（如 openssl rand -hex 24），或把 listen 改回 127.0.0.1:7863", what, listen)
 }
 
 func (c *Config) normalize() error {

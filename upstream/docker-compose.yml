@@ -5,6 +5,10 @@ services:
     restart: unless-stopped
     environment:
       - TZ=Asia/Shanghai
+      # 容器内必须监听全部网卡，否则宿主端口映射进来的连接会被拒（默认只绑回环）。
+      - WB2A_LISTEN=0.0.0.0:7863
+      # 对外监听必须配强 api_key：config.json 若还是模板占位符 test_key 会被拒绝启动。
+      - WB2A_API_KEY=${WB2A_API_KEY:-}
     ports:
       - "7863:7863"
     volumes:

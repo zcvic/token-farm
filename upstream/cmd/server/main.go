@@ -184,6 +184,7 @@ func main() {
 	up.CliVersion = cfg.Upstream.CliVersion
 	// 设备风控头（X-Device-Token）：静态全局兜底 + 文件/按号目录 + intl 开关，原子替换。
 	up.SetDeviceTokenConfig(cfg.Upstream.DeviceToken, cfg.Upstream.DeviceTokenFile, cfg.Upstream.DeviceTokenIntl)
+	up.SetDeviceTokenMaxLen(cfg.Upstream.DeviceTokenMaxLen)
 	// 内置设备令牌供给器（仅配置 upstream.device_token_sdk_dir 才实际拉起子进程）。
 	up.ConfigureDeviceTokenFeeder(cfg.Upstream.DeviceTokenSDKDir, cfg.Upstream.DeviceTokenNode)
 	// 用量归属头（X-Product/X-IDE-*）+ 客户端 IP 透传开关（见 ChatHeaders / handler）。
