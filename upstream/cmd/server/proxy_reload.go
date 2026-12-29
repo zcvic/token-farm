@@ -22,17 +22,27 @@ import (
 )
 
 // proxyWatchInterval 线路表轮询间隔：面板保存后最多这么久生效。与 auths 热加载
-// （5s）同量级；这段时间旧表仍在服务，不会因为等待热加载而中断在途请求。
+// 面板保存后最多这么久生效。与 auths 热加载
+// （5s）同量级；这段时间旧表仍在服务，不会因为等待热重载而中断在途请求。
 const proxyWatchInterval = 5 * time.Second
 
 // reloadProxyConfig 读一次配置并注入线路表；返回是否成功。
-func reloadProxyConfig(path string) bool {
+// 同一份 config.json 里的设备令牌配置（device_token / _file / _intl / _sdk_dir / _node）
+// 也在这里热生效（本仓没有面板保存配置的进程内入口，轮询 config.json 是最接近的
+// 热重载入口）：重新装配后清空文件热读缓存，供给器配置变化会立即安排下一次尝试。
+func reloadProxyConfig(path string, up *upstream.Client) bool {
 	cfg, err := Load(path)
 	if err != nil {
 		log.Printf("WARN: 出口线路表热重载跳过（配置读取失败）：%v", err)
 		return false
 	}
 	upstream.ConfigureProxies(cfg.Proxies)
+	if up != nil {
+		up.SetDeviceTokenConfig(cfg.Upstream.DeviceToken, cfg.Upstream.DeviceTokenFile, cfg.Upstream.DeviceTokenIntl)
+		up.SetDeviceTokenMaxLen(cfg.Upstream.DeviceTokenMaxLen)
+		up.ConfigureDeviceTokenFeeder(cfg.Upstream.DeviceTokenSDKDir, cfg.Upstream.DeviceTokenNode)
+		up.InvalidateDeviceTokenCaches()
+	}
 	names := upstream.RouteNames()
 	if len(names) > 0 {
 		log.Printf("出口线路表已热重载：%d 条（%v）", len(names), names)
@@ -43,7 +53,7 @@ func reloadProxyConfig(path string) bool {
 }
 
 // watchProxyConfig 后台轮询配置文件；stop 关闭时退出。
-func watchProxyConfig(path string, stop <-chan struct{}) {
+func watchProxyConfig(path string, stop <-chan struct{}, up *upstream.Client) {
 	if path == "" {
 		return
 	}
@@ -70,7 +80,7 @@ func watchProxyConfig(path string, stop <-chan struct{}) {
 				continue
 			}
 			lastMod, lastSize = mod, size
-			reloadProxyConfig(path)
+			reloadProxyConfig(path, up)
 		}
 	}
 }
