@@ -668,6 +668,18 @@ class ChatRotationStopTest(_Base):
         self.assertFalse(store.is_cooling(account),
                          '端点级限流不是账号问题，不该冻结账号')
 
+    def test_access_rejected_stops_rotation_without_cooling(self) -> None:
+        """4011 access_rejected [U002] 是显式准入拒绝：不换号、不冷却。"""
+        err, tried = self._chat(PlatformError(
+            'Trae 4011 access_rejected [U002]',
+            status=403, code='access_rejected'))
+        self.assertEqual(err.status, 403)
+        self.assertEqual(err.code, 'access_rejected')
+        self.assertEqual(len(tried), 1, f'显式拒绝不该换号，实际打了 {tried}')
+        account = store.read_account(tried[0])
+        self.assertFalse(store.is_cooling(account),
+                         '显式准入拒绝不是账号问题，不该冻结账号')
+
     def test_credential_error_still_rotates(self) -> None:
         """对照组：401 才该换号——把「停止轮转」限制在风控 / 额度两类。"""
         err, tried = self._chat(PlatformError(

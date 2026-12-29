@@ -254,6 +254,11 @@ def _http_error(status: int, text: str) -> PlatformError:
                 code = raw_code
     except (ValueError, TypeError):
         parsed = None
+    # 4011 + access_rejected [U002] 是显式准入拒绝：不是限流、不是账号问题，
+    # 必须与普通 4011 端点限流分开，适配器据此停止重试/换号/冷却。
+    if chatmod.is_access_rejected_error({'code': code, 'message': message}):
+        return chatmod.error_from_event({'code': code, 'message': message},
+                                        payload=payload)
     # 4011（端点级限流）可能是 HTTP 4xx/5xx + 业务码：先改判成 503 +
     # endpoint_rate_limited，与流内 error 帧保持同一口径（适配器直接终止
     # 本次请求、不冷却账号也不换号）。

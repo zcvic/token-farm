@@ -117,6 +117,23 @@ class EndpointRateLimitTest(unittest.TestCase):
         self.assertFalse(chatmod.is_risk_error(data))
         self.assertFalse(chatmod.is_quota_error(data))
 
+    def test_u002_is_access_rejected_not_endpoint_limit(self) -> None:
+        data = {'code': 4011, 'message': 'access_rejected [U002]'}
+        self.assertTrue(chatmod.is_access_rejected_error(data))
+        self.assertFalse(chatmod.is_endpoint_error(data))
+        err = chatmod.error_from_event(data)
+        self.assertEqual((err.status, err.code), (403, 'access_rejected'))
+        self.assertIn('U002', err.message)
+        # 普通 4011 仍按端点级限流处理
+        self.assertFalse(chatmod.is_access_rejected_error(
+            {'code': 4011, 'message': 'rate limit'}))
+        self.assertFalse(chatmod.is_access_rejected_error(
+            {'code': 4011, 'message': 'access_rejected [U003]'}))
+        http_err = client._http_error(
+            403, '{"code":4011,"message":"access_rejected [U002]"}')
+        self.assertEqual((http_err.status, http_err.code),
+                         (403, 'access_rejected'))
+
 
 class AuthHeadersTest(unittest.TestCase):
     """设备头必须跟着账号走：网页登录绑定的设备不能被 uid 派生值替换。
@@ -258,7 +275,7 @@ class CheckinDeviceIdTest(unittest.TestCase):
 
 
 class ClientProtocolAlignTest(unittest.TestCase):
-    """对齐本机 Trae CN 3.4.42 的请求头 / 请求体 / 主机。"""
+    """对齐本机 Trae CN 3.4.45 的请求头 / 请求体 / 主机。"""
 
     def test_checkin_carries_client_device_headers(self) -> None:
         headers = client._checkin_device_headers()
@@ -364,7 +381,7 @@ class ClientProtocolAlignTest(unittest.TestCase):
 
     def test_solo_headers_use_cn_client_version_and_device(self) -> None:
         headers = client.solo_headers({'uid': '1839902393428953', 'token': 't'})
-        self.assertEqual(headers['User-Agent'], 'Trae CN/3.4.42')
+        self.assertEqual(headers['User-Agent'], 'Trae CN/3.4.45')
         self.assertEqual(headers['X-App-Version'], client.IDE_VERSION)
         self.assertEqual(headers['X-Ide-Version'], client.IDE_VERSION)
         self.assertEqual(headers['X-Ide-Version-Code'], client.IDE_VERSION_CODE)

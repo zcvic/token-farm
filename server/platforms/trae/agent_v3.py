@@ -56,7 +56,7 @@ DEFAULT_BASE_KEY_HEX = (
 # 参考实现抓包确认能拿到 200 的客户端版本；允许环境变量覆盖以跟上客户端升级。
 V3_CLIENT_VERSION = (os.environ.get('TF_TRAE_AGENT_V3_IDE_VERSION')
                       or os.environ.get('TRAE_AGENT_V3_IDE_VERSION')
-                      or '3.4.38').strip()
+                      or '3.4.45').strip()
 V3_CLIENT_VERSION_CODE = (os.environ.get('TF_TRAE_AGENT_V3_IDE_VERSION_CODE')
                           or os.environ.get('TRAE_AGENT_V3_IDE_VERSION_CODE')
                           or '20261124').strip()
@@ -393,6 +393,11 @@ def build_headers(account: dict, request_pin: str | None = None,
         'X-Flow-Traceparent': '04-%s-%s-01' % (trace, span),
         'X-Request-Id': 'req_' + str(uuid.uuid4()),
         'X-Trae-Request-Id': str(uuid.uuid4()),
+        # Trae CN 2026-12-26 起对 create_agent_task 做头校验：缺 X-Helios 或
+        # X-Medusa 直接 403 {"code":4011,"message":"access_rejected [U002]"}。
+        # 见 magpie-community/plugins#2998：两个头都带上（任意值）即恢复 200。
+        'X-Helios': '1:trae2api:agent',
+        'X-Medusa': 'm' + uuid.uuid4().hex[:16],
     }
     if request_pin is not None:
         headers['X-Request-Pin'] = str(request_pin)
@@ -1123,7 +1128,12 @@ async def build_task_body(account: dict, payload: dict, model_key: str, *,
         },
         'history_id_list': [],
         'missing_history': None,
-        'available_tool_list': [],
+        # Trae CN 2026-12-26 起要求 available_tool_list >= 10 项（官方 3.4.44
+        # 客户端带 113 个内置工具）。空数组会 403 4011 access_rejected [U002]。
+        # 真实工具仍走 mcp_tool_list / mcp_tool_name；这里补占位槽满足准入门槛。
+        # 见 misakano7545/traework2api-panel#44。
+        'available_tool_list': ['__trae_client_tool_slot_%d' % _i
+                                 for _i in range(16)],
         'mcp_tool_list': tool_servers,
         'mcp_tool_name': tool_names,
         'render_context': {
@@ -1426,14 +1436,37 @@ _FINISH_MAP = {
 }
 
 
+def error_fields(data: Any) -> tuple[Any, str]:
+    """从扁平或嵌套的 Trae 错误体里读业务码与消息。"""
+    if not isinstance(data, dict):
+        return None, str(data or '')
+    error = data.get('error')
+    nested = error if isinstance(error, dict) else {}
+    code = data.get('code')
+    if code in (None, ''):
+        code = data.get('Code')
+    if code in (None, ''):
+        code = nested.get('code')
+    if code in (None, ''):
+        code = nested.get('Code')
+    message = (data.get('message') or data.get('msg') or data.get('Message')
+               or nested.get('message') or nested.get('msg')
+               or (error if isinstance(error, str) else ''))
+    return code, str(message or '')
+
+
+def is_u002(code: Any, message: Any) -> bool:
+    """4011 也承载显式准入拒绝；只有 4011 + access_rejected [U002] 才算。"""
+    return (str(code) == '4011' and isinstance(message, str)
+            and bool(re.match(r'\s*access_rejected\s*\[U002\](?:\s|$)',
+                              message, re.I)))
+
+
 def _error_frame(data: Any, default: str = 'Trae agent 任务返回错误') -> dict:
     if isinstance(data, dict):
-        err = data.get('error') if isinstance(data.get('error'), dict) else {}
-        code = data.get('code')
-        if code is None:
-            code = err.get('code')
-        message = (data.get('message') or data.get('msg')
-                   or err.get('message') or default)
+        code, message = error_fields(data)
+        if not message:
+            message = default
     else:
         code = None
         message = str(data or default)

@@ -64,9 +64,9 @@ PATH_INTL_EXCHANGE_TOKEN = '/trae/api/v3/oauth/ExchangeToken'
 PATH_GET_USER_INFO = '/cloudide/api/v3/trae/GetUserInfo'
 
 # 网页登录 / GetUserInfo 里上报的客户端版本（与本机 Trae CN 安装包一致：
-# product.json appVersion 3.4.42 / tronBuildVersion 2.3.122315）。
-IDE_VERSION = '3.4.42'
-LOGIN_PLUGIN_VERSION = '2.3.122315'
+# product.json appVersion 3.4.45 / tronBuildVersion 2.3.125734）。
+IDE_VERSION = '3.4.45'
+LOGIN_PLUGIN_VERSION = '2.3.125734'
 # 国际版客户端版本（取自真实客户端授权 URL / storage.json）。
 INTL_IDE_VERSION = '3.6.4'
 INTL_LOGIN_PLUGIN_VERSION = '2.3.93439'
@@ -94,7 +94,7 @@ REALMS: dict[str, dict] = {
         # 签到 / 活动只在 api.trae.cn 注册
         'ug': 'https://api.trae.cn',
         'ug_fallbacks': (),
-        'ua': 'Trae CN/3.4.42',
+        'ua': 'Trae CN/3.4.45',
         'version_code': IDE_VERSION_CODE,
         'region': 'CN',
         'model_list_supported': True,

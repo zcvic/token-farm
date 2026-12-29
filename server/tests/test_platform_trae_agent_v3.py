@@ -72,6 +72,9 @@ class AgentV3BodyTest(unittest.TestCase):
         self.assertEqual(headers['X-Requested-At'], '1700000000')
         self.assertIn('X-Requested-At-Ms', headers)
         self.assertEqual(headers['Authorization'], 'Cloud-IDE-JWT tok')
+        # Trae CN 2026-12-26 起对 create_agent_task 校验这两个头，缺一即 4011
+        self.assertTrue(headers.get('X-Helios'))
+        self.assertTrue(headers.get('X-Medusa'))
 
     def test_body_flattens_conversation_tools_and_rules(self) -> None:
         payload = {
@@ -95,6 +98,10 @@ class AgentV3BodyTest(unittest.TestCase):
         self.assertEqual(body['function'], 'solo_agent')
         self.assertEqual(body['config_name'], 'glm-5.3')
         self.assertEqual(body['mcp_tool_name'], {'client': ['bash']})
+        # Trae CN 2026-12-26 起要求 available_tool_list >= 10 项；网关补 16 个占位槽
+        self.assertEqual(len(body['available_tool_list']), 16)
+        self.assertTrue(all(str(x).startswith('__trae_client_tool_slot_')
+                            for x in body['available_tool_list']))
         server = body['mcp_tool_list'][0]
         self.assertEqual(server['server_name'], 'client')
         tool = server['tools'][0]
@@ -323,7 +330,7 @@ class AdapterAgentV3FallbackTest(unittest.TestCase):
         error_resp = _FakeResponse([
             'event: task_created', 'data: {"id":"t1"}', '',
             'event: error',
-            'data: {"code":4011,"message":"access_rejected [U002]"}', '',
+            'data: {"code":4011,"message":"rate limit exceeded"}', '',
         ])
         ok_resp = _FakeResponse([
             'event: output', 'data: {"response":"ok"}', '',
@@ -352,6 +359,39 @@ class AdapterAgentV3FallbackTest(unittest.TestCase):
         self.assertNotEqual(seen_convs[0], seen_convs[1])
         self.assertEqual(result.payload['choices'][0]['message']['content'],
                          'ok')
+        self.assertTrue(error_resp.closed)
+
+    def test_agent_v3_u002_does_not_rotate_conversation(self) -> None:
+        agent_v3.clear_image_cache()
+        with agent_v3._CONV_LOCK:
+            agent_v3._CONV_SALTS.clear()
+        account = {'uid': 'cn-1', 'realm': 'cn', 'token': 't'}
+        error_resp = _FakeResponse([
+            'event: task_created', 'data: {"id":"t1"}', '',
+            'event: error',
+            'data: {"code":4011,"message":"access_rejected [U002]"}', '',
+        ])
+        calls = 0
+
+        async def open_task(acct, body_bytes, *, timeout=180):
+            nonlocal calls
+            calls += 1
+            return error_resp
+
+        with mock.patch.object(
+                self.adapter, '_meter_start',
+                mock.AsyncMock(return_value=None)), \
+             mock.patch.object(agent_v3, 'open_task', side_effect=open_task):
+            with self.assertRaises(PlatformError) as caught:
+                asyncio.run(self.adapter._chat_once(
+                    account, 'glm-5.3',
+                    {'messages': [{'role': 'user', 'content': 'hi'}],
+                     'stream': False},
+                    'trae/glm-5.3', channel='agent_v3',
+                    request_timeout=10, idle_timeout=10))
+        self.assertEqual(calls, 1, '显式拒绝不能换会话重试')
+        self.assertEqual((caught.exception.status, caught.exception.code),
+                         (403, 'access_rejected'))
         self.assertTrue(error_resp.closed)
 
 

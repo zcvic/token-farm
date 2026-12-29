@@ -19,6 +19,7 @@ Trae 的 `llm_raw_chat` **永远**返回 SSE，即使请求里 `stream=false`。
 from __future__ import annotations
 
 import json
+import re
 import time
 import uuid
 from typing import Any, AsyncIterator
@@ -746,6 +747,38 @@ _RISK_KEYWORDS = ('risk_control', 'risk control', 'unusual activity')
 # 不能按普通 5xx 给账号记冷却（raccoon/coding2api a643cdbffd，issue #205）。
 ENDPOINT_CODE = '4011'
 _ENDPOINT_KEYWORDS = ('your requests have exceeded the rate limit',)
+ACCESS_REJECTED_CODE = '4011'
+_ACCESS_REJECTED_RE = re.compile(
+    r'\s*access_rejected\s*\[U002\](?:\s|$)', re.IGNORECASE)
+
+
+def is_access_rejected_error(data: Any) -> bool:
+    """错误体是否表示 4011 显式准入拒绝（`access_rejected [U002]`）。
+
+    与普通 4011 端点限流不同：这是上游对请求准入字段（agent-v3 的
+    X-Helios / X-Medusa 头、available_tool_list 等）的明确拒绝，重试、
+    换号、换通道、冷却账号都不会改变结果。只认 4011 + 该消息形态。
+    """
+    if isinstance(data, dict):
+        code = data.get('code')
+        if code is None:
+            code = data.get('Code')
+        error = data.get('error')
+        nested = error if isinstance(error, dict) else {}
+        if code in (None, ''):
+            code = nested.get('code')
+        if code in (None, ''):
+            code = nested.get('Code')
+        message = (data.get('message') or data.get('msg')
+                   or data.get('Message') or nested.get('message')
+                   or nested.get('msg')
+                   or (error if isinstance(error, str) else ''))
+    else:
+        code = None
+        message = str(data or '')
+    if str(code if code is not None else '').strip() != ACCESS_REJECTED_CODE:
+        return False
+    return bool(_ACCESS_REJECTED_RE.match(str(message or '')))
 
 
 def is_risk_error(data: Any) -> bool:
@@ -786,7 +819,12 @@ def is_endpoint_error(data: Any) -> bool:
         code = data.get('code')
         if code is None:
             code = data.get('Code')
+        error = data.get('error')
+        if code in (None, '') and isinstance(error, dict):
+            code = error.get('code')
         if str(code if code is not None else '').strip() == ENDPOINT_CODE:
+            if is_access_rejected_error(data):
+                return False
             return True
         text = ' '.join(str(data.get(key) or '')
                         for key in ('message', 'msg', 'error', 'Message'))
@@ -830,6 +868,13 @@ def error_from_event(data: Any, *, payload: Any = None) -> PlatformError:
     适配器据此终止整次请求且不惩罚任何账号（换号只会让同一份拒绝在多个号上
     各撞一次）。
     """
+    if is_access_rejected_error(data):
+        return PlatformError(
+            'Trae 拒绝了本次请求（4011 access_rejected [U002]）：请求未通过'
+            '上游准入校验。网关已停止重试、换号与冷却；请升级网关或稍后重试。'
+            '上游详情：%s' % _error_text(data),
+            status=403, code='access_rejected',
+            payload=payload if payload is not None else data)
     if is_endpoint_error(data):
         return PlatformError(
             'Trae 拒绝了 llm_utils_chat 请求（4011）。Trae CN 自 2026-12-21 起'

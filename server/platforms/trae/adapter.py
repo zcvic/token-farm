@@ -161,6 +161,14 @@ def _is_quota_terminal(exc: PlatformError) -> bool:
     return chatmod.is_quota_error({'code': exc.code, 'message': exc.message})
 
 
+def _is_access_rejected(exc: PlatformError) -> bool:
+    """4011 显式准入拒绝（access_rejected [U002]）：停止重试/换号/冷却。"""
+    if str(exc.code or '').strip() == 'access_rejected':
+        return True
+    return chatmod.is_access_rejected_error(
+        {'code': exc.code, 'message': exc.message})
+
+
 def _is_endpoint_limited(exc: PlatformError) -> bool:
     """4011 端点级限流：整条通路对调用方限流，不是账号的问题。
 
@@ -1324,6 +1332,12 @@ class TraeAdapter(PlatformAdapter):
                     # 失败换号 / 换通道前先把名额还回去，否则这个账号会永久少一个槽。
                     release()
                     last_error = exc
+                    # 4011 + access_rejected [U002] 是显式准入拒绝：与普通限流不同，
+                    # 不换号、不冷却、不切通道、不重试，直接把 403 交回客户端。
+                    if _is_access_rejected(exc):
+                        if channel == 'agent_v3':
+                            self._v3_hold.pop(uid, None)
+                        raise
                     # 风控命中（4015/4019）是设备 / 出口维度，不是账号故障：只冻结命中的
                     # 这个号并终止本次请求。继续换号只会让下一个号得到同样的答案，还会
                     # 把整池逐个冷却（上游 4019 → 1800s），一次请求就能让池子半小时不可用。
@@ -1657,6 +1671,10 @@ class TraeAdapter(PlatformAdapter):
             try:
                 response = await agent_v3.open_task(
                     account, raw, timeout=request_timeout)
+            except PlatformError:
+                # open_task 已按上游错误体归一（如 4011 access_rejected），
+                # 保留状态码与业务码交给外层选路逻辑。
+                raise
             except agent_v3.AgentV3Error as exc:
                 raise PlatformError(str(exc), status=502,
                                     code='agent_v3_unreachable') from exc
@@ -1712,7 +1730,8 @@ class TraeAdapter(PlatformAdapter):
                     break
                 if first is not None and first[0] == 'error':
                     await response.aclose()
-                    if retry_v3 and chatmod.is_endpoint_error(first[1]):
+                    if (retry_v3 and chatmod.is_endpoint_error(first[1])
+                            and not chatmod.is_access_rejected_error(first[1])):
                         retry_v3 = False
                         agent_v3.rotate_conversation(
                             body.get('messages'),
