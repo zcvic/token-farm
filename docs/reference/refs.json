@@ -124,7 +124,7 @@
       "repo": "https://github.com/Kilo-Org/kilocode",
       "branch": "main",
       "anchor": "bfdec5496922452222223c01b4cc6c89305b0279",
-      "checked": "5cff73cbc021f7deeda73b72c6d5a166cd92d023",
+      "checked": "2778d774631cde17a72e335575750ff669c2deff",
       "adapter": "server/platforms/kilo",
       "tests": [
         "server/tests/test_platform_kilo_adapter.py"
@@ -244,7 +244,7 @@
       "repo": "https://github.com/RobbsLuo/Coding2API",
       "branch": "main",
       "anchor": "9fb1a1bbd4d70e3598ac9e8f1d70a239be39a341",
-      "checked": "856fc2b0f0ee08a4f1340ac45687a61f221fc5d1",
+      "checked": "6aa72077ef90ee4ac7c270ed898646a62788301d",
       "adapter": "server/platforms/raccoon",
       "tests": [
         "server/tests/test_platform_raccoon_adapter.py",

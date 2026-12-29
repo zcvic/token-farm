@@ -1348,3 +1348,8 @@
 #     6936abab95（COD-353 network_error 归因脚本与手册）、cb26d95bb8（COD-358
 #     content_rejected 明细永久保留不随保留期回收）：全部是参考仓失败归因脚本 / 统计
 #     收集器 / 测试与文档，本仓 raccoon 适配层无 failure stats/ledger 模块，无落点，0 取。
+
+# 未同步评估（raccoon/coding2api，2026-12-29，checked 6aa72077ef）
+#   · 6aa72077ef（COD-356 purge 支持按时间点清理历史误分类 #374）：参考仓
+#     scripts/purge_failure_stats.py 新增 `--before` 秒级切点隔离修复上线前的失败归因
+#     行；本仓 raccoon 适配层无 failure stats / 失败账本与 purge 运维脚本，无落点，0 取。

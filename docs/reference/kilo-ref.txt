@@ -188,4 +188,11 @@
 #     changeset，未触及 watch 的 `packages/kilo-gateway/**`，不改变
 #     `api.kilo.ai` / `ai-gateway` 协议形状，0 取。
 
+# 未同步评估（kilo，2026-12-29，checked 2778d77463）
+#   · `be63de8555`（fix(cli): resolve authorized Cloud history visibility #17732）、
+#     `2778d77463`（fix(jetbrains): present manual organization approvals #17733）：
+#     全部落在 packages/opencode 与 kilo-jetbrains（Cloud history 可见性 / 审批 UI），
+#     未触及 watch 的 `packages/kilo-gateway/**`，不改变 `api.kilo.ai` / `ai-gateway`
+#     协议形状，0 取。
+
 
