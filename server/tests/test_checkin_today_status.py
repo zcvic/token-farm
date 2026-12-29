@@ -191,11 +191,13 @@ class CheckinTodayStatusTest(unittest.TestCase):
     def test_single_checkin_hits_upstream_when_not_done(self) -> None:
         """回归保护：没签过的账号照常签到，且照常记一条日志。"""
         from server.services import tencent, wb2api
-        checkin = mock.AsyncMock(return_value=(0, 'ok'))
+        checkin = mock.AsyncMock(return_value=(0, 'ok', {}))
 
         with mock.patch.object(wb2api, 'read_account_file_any',
                               return_value=_raw(CN_UID)), \
-             mock.patch.object(tencent, 'checkin', checkin), \
+             mock.patch.object(tencent, 'fetch_checkin_activity',
+                               mock.AsyncMock(return_value=(False, {}, ''))), \
+             mock.patch.object(tencent, 'checkin_response', checkin), \
              mock.patch('server.routers.accounts.creditsvc.get_credits',
                         new=mock.AsyncMock(return_value=(True, 10, 'ok', False, None, []))):
             r = self.c.post('/api/accounts/workbuddy-a.json/checkin')
@@ -223,7 +225,10 @@ class CheckinTodayStatusTest(unittest.TestCase):
         with mock.patch.object(wb2api, 'get_status', return_value=status), \
              mock.patch.object(wb2api, '_session_dead_cached', return_value=set()), \
              mock.patch.object(wb2api, 'set_manual_disabled') as toggle, \
-             mock.patch.object(tencent, 'checkin', return_value=(0, '签到成功')) as checkin, \
+             mock.patch.object(tencent, 'fetch_checkin_activity',
+                               mock.AsyncMock(return_value=(False, {}, ''))), \
+             mock.patch.object(tencent, 'checkin_response',
+                               return_value=(0, '签到成功', {})) as checkin, \
              mock.patch('server.routers.accounts.creditsvc.get_credits',
                         return_value=(True, 10, 'ok', False, None, [])):
             accounts = {row['uid']: row for row in self.c.get('/api/accounts').json()['accounts']}
@@ -310,7 +315,10 @@ class CheckinTodayStatusTest(unittest.TestCase):
         from server.services import tencent, wb2api
         with mock.patch.object(wb2api, 'read_account_file_any', return_value=_raw(CN_UID)), \
              mock.patch.object(wb2api, 'get_status', return_value={}), \
-             mock.patch.object(tencent, 'checkin', return_value=(-3, '签到失败')):
+             mock.patch.object(tencent, 'fetch_checkin_activity',
+                               mock.AsyncMock(return_value=(False, {}, ''))), \
+             mock.patch.object(tencent, 'checkin_response',
+                               return_value=(-3, '签到失败', {})):
             out = self.c.post('/api/accounts/workbuddy-a.json/checkin').json()
         self.assertEqual(out['code'], -3)
         self.assertFalse(out['ok'])

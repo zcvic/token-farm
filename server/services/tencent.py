@@ -107,6 +107,11 @@ V3_CONFIG_PATH = '/v3/config'
 COMPENSATION_STATUS_PATH = '/billing/meter/compensation-status'
 COMPENSATION_CLAIM_PATH = '/billing/meter/claim-compensation'
 
+# 签到活动状态（只读）：POST {}，回应 active / today_checked_in / 连登与里程碑。
+# 契约来自 2026-12-16 打包的 WorkBuddy 5.13.2 `main/account.js::checkinStatus()`：
+# 桌面端固定走 `/v2` 前缀；国际版沿用 daily-checkin 的「先无前缀、404 再回落 /v2」。
+CHECKIN_ACTIVITY_PATH = '/billing/meter/checkin-activity-status'
+
 
 def _envelope(resp: httpx.Response) -> tuple[int, Any]:
     """腾讯接口统一信封 {code, msg, data}；HTTP 4xx 也可能是业务信封。"""
@@ -1057,8 +1062,21 @@ async def checkin(access_token: str | dict, realm: Realm = CN) -> tuple[int, str
     （10001「签到失败，请稍后重试」或 code=0 却带失败文案，均可退避重试）/
     -1 网络或解析异常。
     """
+    code, message, _ = await checkin_response(access_token, realm)
+    return code, message
+
+
+async def checkin_response(access_token: str | dict,
+                           realm: Realm = CN) -> tuple[int, str, dict]:
+    """同 `checkin()`，但把 5.13.2 的签到明细一并带回。
+
+    明细是 `daily-checkin` 成功回执里的平铺字段（`credit` / `daily_credit` /
+    `bonus_credit` / `cumulative_days` / `is_streak_day` / `credit_delayed`）。
+    客户端用 `credit_delayed` 区分「积分稍后到账」与「没发积分」；面板同步显示
+    时不能让延迟到账看起来像失败或 0 积分。
+    """
     if not supports_checkin(realm):
-        return -2, '该账号不支持签到，已跳过'
+        return -2, '该账号不支持签到，已跳过', {}
     try:
         async with _account_http_client(access_token if isinstance(access_token, dict) else {}) as client:
             resp = await client.post(
@@ -1066,29 +1084,162 @@ async def checkin(access_token: str | dict, realm: Realm = CN) -> tuple[int, str
                 json={},
                 headers=checkin_headers(realm, access_token),
             )
-        code, _ = _envelope(resp)
-        msg = ''
+        env: dict = {}
         try:
-            env = resp.json()
-            if isinstance(env, dict):
-                msg = str(env.get('msg') or '')
+            raw_env = resp.json()
+            if isinstance(raw_env, dict):
+                env = raw_env
         except Exception:  # noqa: BLE001
-            msg = ''
+            env = {}
+        code, data = _envelope(resp)
+        # daily-checkin 的成功回执有**平铺**形态（没有 {code,msg,data} 信封，
+        # 见 Go checkin_receipt.go 的实测记录）。`_envelope` 对这种形态会回落成
+        # HTTP 200，这里按「2xx 且没有 code 字段」归一为成功，避免把真签到记成
+        # `签到返回 code=200`。带 code 的信封仍以业务码为准。
+        if 'code' not in env and getattr(resp, 'status_code', 200) < 400:
+            code = 0
+        msg = str(env.get('msg') or '')
         if code == 0:
             # HTTP 200 + code=0 也可能带失败文案（上游实测有这种形态）。
             # 命中失败硬词时按「上游瞬时拒绝」返回 -3，否则会记成签到成功。
             if any(m in msg.strip().lower() for m in _CHECKIN_FAILURE_MARKERS):
-                return -3, msg or '签到失败，请稍后重试'
-            return 0, '签到成功'
+                return -3, msg or '签到失败，请稍后重试', {}
+            source = data if isinstance(data, dict) else env
+            detail: dict = {}
+            for key in ('credit', 'daily_credit', 'bonus_credit', 'streak_days',
+                        'cumulative_days', 'is_streak_day', 'credit_delayed',
+                        'tomorrow_credit'):
+                if key in source:
+                    detail[key] = source[key]
+            return 0, '签到成功', detail
         if code == 10001:
             if is_already_checkin_message(code, msg):
-                return 10001, '今日已签到'
+                return 10001, '今日已签到', {}
             # 同一个 10001 的瞬时拒绝语义（issue #256 实测批量签到偶发）：
             # 用 -3 与「已签到」区分，调用方才不会把失败记成成功。
-            return -3, msg or '签到失败，请稍后重试'
-        return code, f'签到返回 code={code}'
+            return -3, msg or '签到失败，请稍后重试', {}
+        return code, f'签到返回 code={code}', {}
     except Exception as exc:  # noqa: BLE001
-        return -1, f'签到异常: {err_text(exc)}'
+        return -1, f'签到异常: {err_text(exc)}', {}
+
+
+def _checkin_activity_paths(realm: Realm) -> list[str]:
+    """签到状态候选路径：国内版单 `/v2`；国际版先无前缀、404 再回落（同 Go）。"""
+    if realm == GLOBAL:
+        return [CHECKIN_ACTIVITY_PATH, f'/v2{CHECKIN_ACTIVITY_PATH}']
+    return [f'/v2{CHECKIN_ACTIVITY_PATH}']
+
+
+def _activity_int(value: object) -> int:
+    try:
+        return max(0, int(value))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0
+
+
+def _normalise_checkin_activity(data: dict) -> dict:
+    """把 `checkin-activity-status` 的 data 归一成面板用的稳定形状。
+
+    只搬运客户端真正读取的字段；`checkin_dates` / `week_progress` 这类按日期
+    铺开的数组不收（面板用里程碑 + 汇总值展示，逐日网格留给官方客户端）。
+    缺失字段一律按「未知」处理，不编造 0 以外的判定。
+    """
+    milestones: list[dict] = []
+    for item in data.get('milestones') or []:
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get('type') or 'cumulative').strip().lower()
+        milestones.append({
+            'days': _activity_int(item.get('days')),
+            'type': 'streak' if kind == 'streak' else 'cumulative',
+            'credit': _activity_int(item.get('credit')),
+            'claimed': item.get('claimed') is True,
+        })
+    milestones.sort(key=lambda m: (m['days'], m['type']))
+
+    tier_info: dict | None = None
+    raw_tier = data.get('tier_info')
+    if isinstance(raw_tier, dict):
+        cur = raw_tier.get('current') if isinstance(raw_tier.get('current'), dict) else {}
+        upgrades: list[dict] = []
+        for item in raw_tier.get('upgrades') or []:
+            if not isinstance(item, dict):
+                continue
+            upgrades.append({
+                'daily_credit': _activity_int(item.get('daily_credit')),
+                'max_credits': _activity_int(item.get('max_credits')),
+                'max_credits_diff': _activity_int(item.get('max_credits_diff')),
+            })
+        tier_info = {
+            'current': {
+                'daily_credit': _activity_int(cur.get('daily_credit')),
+                'max_credits': _activity_int(cur.get('max_credits')),
+            },
+            'upgrades': upgrades,
+        }
+
+    return {
+        'active': data.get('active') is True,
+        # `active` 缺省与明确的 false 不是一回事：缺字段时不能据此跳过签到。
+        'active_known': isinstance(data.get('active'), bool),
+        'today_checked_in': data.get('today_checked_in') is True,
+        'streak_days': _activity_int(data.get('streak_days')),
+        'cumulative_days': _activity_int(data.get('cumulative_days')),
+        'daily_credit': _activity_int(data.get('daily_credit')),
+        'today_credit': _activity_int(data.get('today_credit')),
+        'bonus_credit': _activity_int(data.get('bonus_credit')),
+        'tomorrow_credit': _activity_int(data.get('tomorrow_credit')),
+        'is_streak_day': data.get('is_streak_day') is True,
+        'next_streak_day': _activity_int(data.get('next_streak_day')),
+        'streak_bonus_days': _activity_int(data.get('streak_bonus_days')),
+        'streak_bonus_credit': _activity_int(data.get('streak_bonus_credit')),
+        'total_credits': _activity_int(data.get('total_credits')),
+        'start_time': str(data.get('start_time') or ''),
+        'end_time': str(data.get('end_time') or ''),
+        'theme_name': str(data.get('theme_name') or ''),
+        'season': str(data.get('season') or ''),
+        'activity_name': str(data.get('activity_name') or ''),
+        'claim_button_text': str(data.get('claim_button_text') or ''),
+        'milestones': milestones,
+        'tier_info': tier_info,
+    }
+
+
+async def fetch_checkin_activity(access_token: str | dict,
+                                 realm: Realm = CN) -> tuple[bool, dict, str]:
+    """查签到活动状态（只读）。返回 `(ok, activity, message)`。
+
+    这是「今天到底签没签」的权威口径：本端签到记录只记我们自己发起的签到，
+    用户在官方客户端 / 手机签过时看不到。单号签到前先读一次，可以避免把一次
+    幂等拒绝记成失败、也避免多做一次写调用。
+
+    失败**不抛异常**：签到本身仍要按原逻辑继续（fail-open），调用方拿到
+    `(False, {}, 原因)` 自行决定是否展示。
+    """
+    if not supports_checkin(realm):
+        return False, {}, '该账号不支持签到'
+    auth = access_token if isinstance(access_token, dict) else {}
+    try:
+        async with _account_http_client(auth) as client:
+            last_message = ''
+            for path in _checkin_activity_paths(realm):
+                resp = await client.post(
+                    f'{billing_base(realm)}{path}',
+                    json={},
+                    headers=checkin_headers(realm, access_token),
+                )
+                if resp.status_code == 404:
+                    last_message = '签到活动状态接口不存在'
+                    continue
+                code, data = _envelope(resp)
+                if code != 0:
+                    return False, {}, f'签到活动状态返回 code={code}'
+                if not isinstance(data, dict):
+                    return False, {}, '签到活动状态缺少 data'
+                return True, _normalise_checkin_activity(data), ''
+            return False, {}, last_message or '签到活动状态查询失败'
+    except Exception as exc:  # noqa: BLE001
+        return False, {}, f'签到活动状态查询异常: {err_text(exc)}'
 
 
 async def compensation_status(access_token: str | dict,

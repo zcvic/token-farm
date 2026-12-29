@@ -123,6 +123,26 @@ func TestCheckinReceiptCreditUnknown(t *testing.T) {
 	}
 }
 
+// 5.13.2 的 credit_delayed：积分延后到账时 credit 常缺省，但 daily/bonus/
+// cumulative 仍应解析出来，供日志说明「延迟」而不是「没发积分」。
+func TestCheckinReceiptDelayedCredit(t *testing.T) {
+	c := checkinResp(200, `{"credit_delayed":true,"daily_credit":100,"bonus_credit":0,`+
+		`"streak_days":4,"cumulative_days":9,"is_streak_day":true}`)
+	rec, err := c.CheckinReceipt(&auth.Auth{AccessToken: "at"})
+	if err != nil || rec.State != CheckinChecked {
+		t.Fatalf("state=%s err=%v", rec.State, err)
+	}
+	if !rec.CreditDelayed {
+		t.Error("credit_delayed 未解析")
+	}
+	if rec.CreditKnown {
+		t.Errorf("延迟到账时不应把 credit 报成已知: %d", rec.Credit)
+	}
+	if rec.DailyCredit != 100 || rec.CumulativeDays != 9 || !rec.IsStreakDay || rec.StreakDays != 4 {
+		t.Errorf("明细字段解析不符: %+v", rec)
+	}
+}
+
 // global 首选 /v2 路径 404 → 回落旧无前缀路径后成功。回执也要能走通这条候选链。
 func TestCheckinReceiptGlobalFallback(t *testing.T) {
 	var mu sync.Mutex

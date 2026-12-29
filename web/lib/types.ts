@@ -3568,3 +3568,54 @@ export interface PricingInfo {
   aliases: Record<string, string>;
   priced_models: string[];
 }
+
+
+/** 签到活动里程碑（WorkBuddy 5.13.2 `checkinStatus().milestones`）。
+ *  `type=streak` 按连续天数、`cumulative` 按累计天数；`claimed` 是上游回显，
+ *  领取由上游在签到时自动完成，面板只读展示。 */
+export interface CheckinMilestone {
+  days: number;
+  type: 'streak' | 'cumulative';
+  credit: number;
+  claimed: boolean;
+}
+
+/** 签到档位的每日额度（`tier_info.current` / `upgrades[]`）。 */
+export interface CheckinTier {
+  daily_credit: number;
+  max_credits: number;
+  max_credits_diff?: number;
+}
+
+export interface CheckinTierInfo {
+  current: CheckinTier;
+  upgrades: CheckinTier[];
+}
+
+/** 签到活动状态（WorkBuddy 5.13.2 `checkin-activity-status`）。
+ *  `today_checked_in` 是**权威事实**：本端签到记录只覆盖本端发起的签到。 */
+export interface CheckinActivity {
+  active: boolean;
+  /** active 字段是否存在；缺字段（未知）时不能据此跳过签到 */
+  active_known?: boolean;
+  today_checked_in: boolean;
+  streak_days: number;
+  cumulative_days: number;
+  daily_credit: number;
+  today_credit: number;
+  bonus_credit: number;
+  tomorrow_credit: number;
+  is_streak_day: boolean;
+  next_streak_day: number;
+  streak_bonus_days: number;
+  streak_bonus_credit: number;
+  total_credits: number;
+  start_time: string;
+  end_time: string;
+  theme_name: string;
+  season: string;
+  activity_name: string;
+  claim_button_text: string;
+  milestones: CheckinMilestone[];
+  tier_info: CheckinTierInfo | null;
+}

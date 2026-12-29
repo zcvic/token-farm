@@ -19,6 +19,7 @@ import type {
   AuditLogPage,
   Changelog,
   CheckinLogPage,
+  CheckinActivity,
   ClaimInfo,
   ProxyProbe,
   ProxyPool,
@@ -434,7 +435,22 @@ export const accountApi = {
       /** 今天已经签过：后端没打上游请求，直接就地返回。提示语要与「刚签上」分开 */
       already?: boolean;
       credits?: number | null;
+      /** 签到活动快照（签到后重读一次；上游查询失败时为 null） */
+      activity?: CheckinActivity | null;
+      /** 5.13.2 的 credit_delayed：积分稍后到账，不是「发了 0 分」 */
+      credit_delayed?: boolean;
+      /** 本次「已签到」是上游 today_checked_in 判定的（权威事实，本端可能没记录） */
+      upstream_today_checked_in?: boolean;
     }>(`/api/accounts/${encodeURIComponent(file)}/checkin${groupQs(upstreamId)}`),
+  /** 单个账号的签到活动状态（只读；today_checked_in 是上游权威口径） */
+  checkinActivity: (file: string, upstreamId?: number | null) =>
+    get<{
+      ok: boolean;
+      message: string;
+      activity: CheckinActivity | null;
+      upstream_today_checked_in?: boolean;
+    }>(`/api/accounts/${encodeURIComponent(file)}/checkin-activity`,
+       upstreamId == null ? undefined : {upstream_id: upstreamId}),
   /** 单个账号的实时积分（直接向腾讯查询） */
   credits: (file: string, upstreamId?: number | null) =>
     get<{

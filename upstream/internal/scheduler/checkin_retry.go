@@ -72,17 +72,49 @@ func (s *Scheduler) checkinOne(a *auth.Auth, uid string) (CheckinStatus, error) 
 	case upstream.CheckinPending:
 		// 上游明确「还在处理」：文案与 failed 区分开，但状态仍是可重试的失败，
 		// checkinRetryable 按 HTTP 状态 / code 10001 决定要不要等。
+		if s.authoritativeAlready(a, uid, label, "pending") {
+			return CheckinAlready, nil
+		}
 		log.Printf("checkin %s: 上游处理中，稍后重试: %v", label, err)
 		return CheckinFail, err
+	}
+	if s.authoritativeAlready(a, uid, label, "failed") {
+		return CheckinAlready, nil
 	}
 	return CheckinFail, err
 }
 
+// authoritativeAlready 写请求失败/待重试后用 `checkin-activity-status` 复核
+// 「今天是否已签到」。5.13.2 客户端把 `today_checked_in` 当权威事实：用户可能
+// 已在官方客户端签过，此时 daily-checkin 的 10001 只是幂等拒绝，不该记失败、
+// 也不该排分钟级补签（补签会对已签账号反复打写接口）。
+//
+// 复核失败保持原判定：网络抖动时不能因为一次只读失败就把失败改记成成功。
+func (s *Scheduler) authoritativeAlready(a *auth.Auth, uid, label, kind string) bool {
+	act, aerr := s.cfg.Upstream.GetCheckinActivityStatus(a)
+	if aerr != nil || !act.TodayCheckedIn {
+		return false
+	}
+	s.cfg.Pool.NoteCheckinDone(uid)
+	log.Printf("checkin %s: 上游 today_checked_in=true（连登 %d 天），本次 %s 判定改记已签到",
+		label, act.StreakDays, kind)
+	return true
+}
+
 // checkinCreditNote 回执里的积分说明：只有上游真带回 credit 才显示数字。
-// 没带回时不能补 0（会被读成「发了 0 分」），更不能硬编码 100。
+// 没带回时不能补 0（会被读成「发了 0 分」），更不能硬编码 100；5.13.2 的
+// credit_delayed 单独说明「延迟到账」，否则运维会把延迟当成没发积分。
 func checkinCreditNote(rec upstream.CheckinReceipt) string {
+	// 延迟到账优先于「0」：credit_delayed=true 时上游可能仍回 credit=0
+	//（尚未结算），照抄会把「稍后到账」写成「发了 0 分」。
+	if rec.CreditDelayed && (!rec.CreditKnown || rec.Credit == 0) {
+		return "（积分延迟到账）"
+	}
 	if rec.CreditKnown {
 		return fmt.Sprintf("（+%d 积分）", rec.Credit)
+	}
+	if rec.CreditDelayed {
+		return "（积分延迟到账）"
 	}
 	return ""
 }

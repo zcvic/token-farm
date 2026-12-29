@@ -1635,8 +1635,53 @@ async def account_checkin(filename: str, upstream_id: int | None = Query(None),
             'expiries': [],
         }
 
+    # 先读一次活动状态：`today_checked_in` 是权威事实（本端记录只覆盖本端发起的
+    # 签到）。用户在官方客户端 / 手机签过时，这里直接按「已签到」返回，不再发
+    # 一次写请求，也不把幂等拒绝记成失败。
+    #
+    # 状态查询失败**不阻断**签到（fail-open）：只读接口抖动不该让一次本可成功的
+    # 签到被跳过；仍然走下面的 daily-checkin。
+    activity: dict | None = None
+    act_ok, act, act_msg = await tencent.fetch_checkin_activity(
+        payload, realm_of(payload))
+    if act_ok:
+        activity = act
+        if act.get('today_checked_in'):
+            db.add_checkin_log(uid, nickname, 'manual', True, 10001,
+                               '上游显示今日已签到')
+            _invalidate_account_cache(group)
+            creditsvc.invalidate(uid)
+            return {
+                'ok': True,
+                'code': 10001,
+                'message': '上游显示今日已签到',
+                'already': True,
+                'checkin_today': db.checkin_done_since(_today_start()).get(uid),
+                'credits': None,
+                'expiries': [],
+                'activity': activity,
+                'upstream_today_checked_in': True,
+            }
+        if act.get('active') is False and act.get('active_known', True):
+            # 赛季间 / 活动停摆：官方客户端此时也不会把签到按钮点亮。返回 skipped
+            # 而不是失败，避免把「活动没开」记进签到失败记录。
+            return {
+                'ok': False,
+                'code': -2,
+                'message': '签到活动未开启或已结束，已跳过',
+                'skipped': True,
+                'activity': activity,
+                'upstream_today_checked_in': False,
+            }
+    elif act_msg:
+        logger.debug('fetch_checkin_activity %s: %s', uid, act_msg)
+
     # 与后续积分查询共用账号线路、设备及保护暂停检查。
-    code, message = await tencent.checkin(payload, realm_of(payload))
+    code, message, detail = await tencent.checkin_response(
+        payload, realm_of(payload))
+    if code == 0 and detail.get('credit_delayed'):
+        # 5.13.2 的延迟到账：不把「积分稍后到账」显示成普通成功或 0 积分。
+        message = '签到成功（积分延迟到账）'
     # 0 = 签到成功；10001 = 今日已签到，同样视为成功；
     # -2 = 该版本无签到体系（国际版），不是失败，也不该记成失败
     ok = code in (0, 10001)
@@ -1654,6 +1699,11 @@ async def account_checkin(filename: str, upstream_id: int | None = Query(None),
         _, credits, _, _, _, expiries = await creditsvc.get_credits(
             payload, nickname=nickname,
         )
+        # 再读一次活动状态：里程碑 / 连登 / 档位在签到后才有新值。
+        act_ok2, act2, _ = await tencent.fetch_checkin_activity(
+            payload, realm_of(payload))
+        if act_ok2:
+            activity = act2
 
     return {
         'ok': ok,
@@ -1664,6 +1714,41 @@ async def account_checkin(filename: str, upstream_id: int | None = Query(None),
         'already': code == 10001,
         'credits': credits,
         'expiries': expiries,
+        'activity': activity,
+        'credit_delayed': bool(detail.get('credit_delayed')),
+    }
+
+
+@router.get('/accounts/{filename}/checkin-activity')
+async def account_checkin_activity(
+    filename: str,
+    upstream_id: int | None = Query(None),
+    user: dict = Depends(security.require_admin),
+) -> dict:
+    """查询单个账号的签到活动状态（只读，直接向腾讯查询）。
+
+    返回的 `today_checked_in` 是**权威事实**：本端签到记录只包含本端发起的签到，
+    用户在官方客户端 / 手机签过时这里仍然能看到。`milestones` / `tier_info` /
+    `season` 等字段来自 5.13.2 桌面端 `checkinStatus()` 的同名契约，用于在面板
+    展示连登礼包与每日档位。
+    """
+    group = _group(upstream_id)
+    base_dir = _require_dir(group)
+    raw = _load(filename, base_dir)
+    payload = _auth_dict(raw, base_dir)
+    payload['realm'] = raw.get('realm') or payload['realm']
+    if str(payload.get('enterprise_id') or '').strip():
+        return {'ok': False, 'message': '该账号不支持签到', 'activity': None}
+    if not str(payload.get('access_token') or '').strip():
+        return {'ok': False, 'message': '账号凭证不完整，请重新登录', 'activity': None}
+    ok, activity, message = await tencent.fetch_checkin_activity(
+        payload, realm_of(payload))
+    return {
+        'ok': ok,
+        'message': message,
+        'activity': activity or None,
+        'upstream_today_checked_in': bool(
+            ok and activity.get('today_checked_in')),
     }
 
 

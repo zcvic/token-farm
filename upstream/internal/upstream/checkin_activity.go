@@ -30,7 +30,36 @@ const (
 	checkinActivityPathV2 = "/v2/billing/meter/checkin-activity-status"
 )
 
-// CheckinActivity 签到活动状态（只解析调用方要用的字段；数组字段刻意不收）。
+// CheckinMilestone 签到活动的里程碑奖励（5.13.2 客户端 `milestones[]`）。
+// type = `streak` 按连续天数计，`cumulative` 按累计天数计；领取由上游自动完成，
+// claimed 只是回显（客户端同样只读）。
+type CheckinMilestone struct {
+	Days    int64  `json:"days"`
+	Type    string `json:"type"`
+	Credit  int64  `json:"credit"`
+	Claimed bool   `json:"claimed"`
+}
+
+// CheckinTier 签到档位的每日额度（5.13.2 客户端 `tier_info.current` / `upgrades[]`）。
+type CheckinTier struct {
+	DailyCredit    int64 `json:"daily_credit"`
+	MaxCredits     int64 `json:"max_credits"`
+	MaxCreditsDiff int64 `json:"max_credits_diff,omitempty"`
+}
+
+// CheckinTierInfo 当前档位与可升级档位。
+type CheckinTierInfo struct {
+	Current  CheckinTier   `json:"current"`
+	Upgrades []CheckinTier `json:"upgrades"`
+}
+
+// CheckinActivity 签到活动状态（只解析调用方要用的字段；`checkin_dates` 这类
+// 按日期铺开的数组刻意不收——排程只需要汇总值与里程碑）。
+//
+// 字段来源：2026-12-16 打包的 WorkBuddy 5.13.2 `main/account.js` 的
+// `checkinStatus()`。它把 `milestones` / `tier_info` / `season` / `theme_name`
+// 直接交给签到弹窗，说明服务端已在返回这些字段；此前本结构只收了六个汇总
+// 字段，面板无从展示「连登礼包 / 档位 / 赛季」。
 type CheckinActivity struct {
 	Active          bool   `json:"active"`            // 活动是否生效（false = 已结束 / 未开始）
 	TodayCheckedIn  bool   `json:"today_checked_in"`  // 今天是否已签到（权威口径）
@@ -40,6 +69,23 @@ type CheckinActivity struct {
 	WeekCheckinDays int64  `json:"week_checkin_days"` // 本周已签天数
 	TotalCredits    int64  `json:"total_credits"`     // 活动累计积分
 	EndTime         string `json:"end_time"`          // 活动截止（"2006-01-02 15:04:05"，无时区）
+
+	// 5.13.2 客户端新增 / 此前未解析的汇总字段。
+	StartTime         string `json:"start_time"`
+	CumulativeDays    int64  `json:"cumulative_days"` // 活动累计签到天数（含断签）
+	IsStreakDay       bool   `json:"is_streak_day"`
+	NextStreakDay     int64  `json:"next_streak_day"`
+	StreakBonusDays   int64  `json:"streak_bonus_days"`
+	StreakBonusCredit int64  `json:"streak_bonus_credit"`
+	BonusCredit       int64  `json:"bonus_credit"`    // 今天额外到账（里程碑等）
+	TomorrowCredit    int64  `json:"tomorrow_credit"` // 明天签到的预计积分（含里程碑）
+	ThemeName         string `json:"theme_name"`
+	Season            string `json:"season"`
+	ActivityName      string `json:"activity_name"`
+	ClaimButtonText   string `json:"claim_button_text"`
+
+	Milestones []CheckinMilestone `json:"milestones"`
+	TierInfo   *CheckinTierInfo   `json:"tier_info"`
 }
 
 // checkinActivityPaths 与 checkinMeterPaths 同口径：global 先无 /v2 前缀、404 再回落；

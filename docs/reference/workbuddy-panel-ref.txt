@@ -1579,3 +1579,36 @@
 #     折算与用量/模型页 UI）、5caf181115（面板设备令牌推送 body 上限）：Go 内嵌面板 /
 #     用量模块能力，本仓面板为 Python + Next.js 独立实现，落点不同构，0 取。
 #   · b4ef84de10（文档）、38e4cd4f21（测试）：文档/测试提交。
+
+# 2026-12-29 本机客户端对照（D:\Program Files\WorkBuddy，CN 5.13.2，CLI 2.185.0，
+# 安装包 resources/install-manifest.json generatedAt 2026-12-16）
+#   · 已取 5.13.2 `main/account.js::checkinStatus()` 的签到活动协议事实：
+#       POST {billing}/v2/billing/meter/checkin-activity-status，body {}；
+#       响应 data 含 active / today_checked_in / streak_days / cumulative_days /
+#       daily_credit / today_credit / bonus_credit / tomorrow_credit / is_streak_day /
+#       next_streak_day / streak_bonus_days / streak_bonus_credit / total_credits /
+#       milestones[{days,type,credit,claimed}] / tier_info{current,upgrades[]} /
+#       start_time / end_time / theme_name / season / activity_name /
+#       claim_button_text。国际版仍是「先无 /v2 前缀、404 再回落」的老口径。
+#     `claimDailyCheckin()` 另回 credit_delayed（积分延后到账），此时 credit 可能缺省。
+#     落点：
+#       - Go `internal/upstream/checkin_activity.go`：补齐 milestones / tier_info /
+#         赛季与明日预计字段；`checkin_receipt.go` 补 daily/bonus/cumulative/
+#         is_streak_day/credit_delayed；
+#       - Go `internal/scheduler/checkin_retry.go`：写请求失败/待重试后用
+#         today_checked_in 复核，已签则改记 already 并落本机 checkin_done，不再排
+#         分钟级补签；credit_delayed 在日志里单独说明；
+#       - Python `server/services/tencent.py::fetch_checkin_activity` 与
+#         `checkin_response`；`server/routers/accounts.py` 单号签到先读权威状态，
+#         活动未开启时跳过而不是记失败，签到后重读一次活动并回传给面板；
+#       - 面板新增 `GET /api/accounts/{file}/checkin-activity` 与账号行「签到活动」
+#         弹窗（里程碑 / 档位 / 赛季 / 权威今日状态）。
+#     回归：upstream/internal/upstream/checkin_activity_test.go、
+#     checkin_receipt_test.go、internal/scheduler/checkin_retry_test.go、
+#     server/tests/test_workbuddy_checkin_activity.py、test_checkin_today_status.py。
+#   · **有意不跟**：官方 5.13.2 的 action_button / recommendation（活动运营位与升级
+#     引导）不在面板复刻——本仓面板没有购买 / 升级入口，照搬只会出现死按钮；
+#     逐日签到网格（checkin_dates / week_progress）也不收，面板用里程碑与汇总值
+#     展示，日网格留给官方客户端。
+#   · 同版本其余事实（模型目录、UA/CLI、设备令牌 channel 109144）已在 2026-12-25
+#     与 2026-12-26 批次对齐，本轮只补签到活动与权威状态。

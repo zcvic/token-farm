@@ -43,6 +43,59 @@ func TestGetCheckinActivityStatusParses(t *testing.T) {
 	}
 }
 
+// TestGetCheckinActivityStatusParses5132 解析 5.13.2 客户端实际使用的明细字段。
+//
+// 契约来自 2026-12-16 打包的 CN 5.13.2 `main/account.js`：`checkinStatus()`
+// 直接读取 milestones / tier_info / season / theme_name / cumulative_days /
+// next_streak_day / streak_bonus_*；此前本结构只保留六个汇总字段，面板也就
+// 无法展示连登礼包与档位，只能看到「今天签没签」。
+func TestGetCheckinActivityStatusParses5132(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"code":0,"msg":"OK","data":{` +
+			`"active":true,"today_checked_in":true,"streak_days":6,"daily_credit":100,` +
+			`"today_credit":150,"bonus_credit":50,"tomorrow_credit":350,` +
+			`"is_streak_day":false,"next_streak_day":7,` +
+			`"streak_bonus_days":7,"streak_bonus_credit":1000,` +
+			`"total_credits":650,"cumulative_days":6,` +
+			`"checkin_dates":["2026-12-20","2026-12-21"],` +
+			`"milestones":[{"days":7,"type":"streak","credit":200,"claimed":false},` +
+			`{"days":3,"type":"cumulative","credit":50,"claimed":true}],` +
+			`"tier_info":{"current":{"daily_credit":100,"max_credits":200},` +
+			`"upgrades":[{"daily_credit":150,"max_credits":300,"max_credits_diff":100}]},` +
+			`"start_time":"2026-12-01 00:00:00","end_time":"2026-12-31 23:59:59",` +
+			`"theme_name":"冬日签到","season":"2026冬","activity_name":"每日签到领积分",` +
+			`"claim_button_text":"签到"}}`))
+	}))
+	defer srv.Close()
+
+	c := &Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+	st, err := c.GetCheckinActivityStatus(&auth.Auth{UID: "u1", AccessToken: "at"})
+	if err != nil {
+		t.Fatalf("GetCheckinActivityStatus: %v", err)
+	}
+	if !st.Active || !st.TodayCheckedIn || st.StreakDays != 6 || st.CumulativeDays != 6 {
+		t.Errorf("汇总字段解析不符: %+v", st)
+	}
+	if st.BonusCredit != 50 || st.TomorrowCredit != 350 || st.NextStreakDay != 7 ||
+		st.StreakBonusDays != 7 || st.StreakBonusCredit != 1000 {
+		t.Errorf("5.13.2 汇总字段解析不符: %+v", st)
+	}
+	if st.Season != "2026冬" || st.ThemeName != "冬日签到" ||
+		st.ActivityName != "每日签到领积分" || st.StartTime != "2026-12-01 00:00:00" {
+		t.Errorf("活动文案字段解析不符: %+v", st)
+	}
+	if len(st.Milestones) != 2 || st.Milestones[0].Days != 7 || st.Milestones[0].Type != "streak" ||
+		st.Milestones[0].Credit != 200 || st.Milestones[0].Claimed ||
+		!st.Milestones[1].Claimed {
+		t.Errorf("milestones 解析不符: %+v", st.Milestones)
+	}
+	if st.TierInfo == nil || st.TierInfo.Current.DailyCredit != 100 ||
+		st.TierInfo.Current.MaxCredits != 200 || len(st.TierInfo.Upgrades) != 1 ||
+		st.TierInfo.Upgrades[0].MaxCreditsDiff != 100 {
+		t.Errorf("tier_info 解析不符: %+v", st.TierInfo)
+	}
+}
+
 // TestGetCheckinActivityStatusGlobalNoPrefixFirst global 先试无 /v2 前缀（R9 口径）。
 func TestGetCheckinActivityStatusGlobalNoPrefixFirst(t *testing.T) {
 	var hits atomic.Int32

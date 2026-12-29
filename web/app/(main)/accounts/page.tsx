@@ -84,6 +84,7 @@ import {AddAccountDialog} from '@/components/common/accounts/AddAccountDialog';
 import {UploadAccountsButton} from '@/components/common/accounts/UploadAccountsButton';
 import {CreditCountdown} from '@/components/common/accounts/CreditCountdown';
 import {AccountNoteDialog} from '@/components/common/accounts/AccountNoteDialog';
+import {CheckinActivityDialog} from '@/components/common/accounts/CheckinActivityDialog';
 import {AccountWeightDialog} from '@/components/common/accounts/AccountWeightDialog';
 import {MoveAccountDialog} from '@/components/common/accounts/MoveAccountDialog';
 import {UpstreamFormDialog} from '@/components/common/upstreams/UpstreamFormDialog';
@@ -183,6 +184,7 @@ function WorkbuddyAccountsPage() {
   // 备注编辑（issue #67）：记的是**哪个账号**而不是布尔——弹窗要以该账号当前的
   // 备注为初值，否则会拿上一个账号的内容去保存。
   const [noteTarget, setNoteTarget] = useState<Account | null>(null);
+  const [activityTarget, setActivityTarget] = useState<Account | null>(null);
   // 权重弹窗的目标账号（issue #187）：与备注分开两个弹窗 —— 备注存本端库，
   // 权重写上游账号文件，混在一起容易让人以为「改了不用重启」。
   const [weightTarget, setWeightTarget] = useState<Account | null>(null);
@@ -1417,8 +1419,8 @@ function WorkbuddyAccountsPage() {
       (a.manual_disabled === true &&
         Boolean(a.manual_reason && a.manual_reason.startsWith('手动冷却')));
     // 手机卡片宽度只有 260–300px，必须换行（否则最右侧的停用/删除被裁掉）；
-    // 桌面表格改为固定列宽（table-fixed）后，操作列拿到 330px 定宽 —— 10 个图标
-    // 按钮按 h-7 + 2px 间距正好排成一行（9×28+8×2 是常见形态，留了余量），
+    // 桌面表格改为固定列宽（table-fixed）后，操作列拿到 360px 定宽 —— 11 个图标
+    // 按钮按 h-7 + 2px 间距正好排成一行（11×28+10×2 是常见形态，留了余量），
     // 所以 md 以上既不需要换行，也不会再把表格推宽（issue #151 的后续反馈）。
     return (
       <div className="flex flex-wrap justify-end gap-1 md:flex-nowrap md:gap-0.5">
@@ -1494,6 +1496,21 @@ function WorkbuddyAccountsPage() {
                                t('accounts.opDone'))}
           >
             {checkinDone ? <Check className="h-3.5 w-3.5" /> : <Gift className="h-3.5 w-3.5" />}
+          </Button>
+        )}
+        {/* 签到活动详情（5.13.2）：列表的「今日已签到」只来自本端记录；这里按需
+            读上游 today_checked_in（权威事实）并展示连登礼包 / 档位 / 赛季。 */}
+        {a.checkin_supported !== false && (
+          <Button
+            variant="ghost"
+            size="icon"
+            className="h-7 w-7 rounded-md"
+            title={t('accounts.checkinActivity')}
+            aria-label={t('accounts.checkinActivity')}
+            disabled={busy}
+            onClick={() => setActivityTarget(a)}
+          >
+            <CalendarCheck className="h-3.5 w-3.5" />
           </Button>
         )}
         {/* 活动任务（单账号）：与「任务」页的一键执行是同一套（调用上游
@@ -2143,7 +2160,7 @@ function WorkbuddyAccountsPage() {
               <TableHead className="w-[13%] text-[11px] text-muted-foreground">{t('metric.credits')}</TableHead>
               <TableHead className="w-[12%] text-[11px] text-muted-foreground">{t('accounts.colExpiry')}</TableHead>
               {hasProxyUi && <TableHead className="w-[10%] text-[11px] text-muted-foreground">{t('accounts.proxyLine')}</TableHead>}
-              {isAdmin && <TableHead className="w-[330px] whitespace-nowrap pr-4 text-right text-[11px] text-muted-foreground">{t('accounts.colActions')}</TableHead>}
+              {isAdmin && <TableHead className="w-[360px] whitespace-nowrap pr-4 text-right text-[11px] text-muted-foreground">{t('accounts.colActions')}</TableHead>}
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -2339,6 +2356,12 @@ function WorkbuddyAccountsPage() {
         open={noteTarget !== null}
         onOpenChange={(open) => { if (!open) setNoteTarget(null); }}
         onSaved={reloadAll}
+        upstreamId={groupId}
+      />
+      <CheckinActivityDialog
+        account={activityTarget}
+        open={activityTarget !== null}
+        onOpenChange={(open) => { if (!open) setActivityTarget(null); }}
         upstreamId={groupId}
       />
       <AccountWeightDialog

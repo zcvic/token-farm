@@ -65,6 +65,15 @@ type CheckinReceipt struct {
 	StreakDays  int64
 	Code        int
 	Msg         string
+
+	// 5.13.2 客户端 `claimDailyCheckin()` 读取的明细字段。积分可能延后到账
+	// （credit_delayed=true），此时 credit 常缺省——日志要说明「延迟」而不是
+	// 静默当成没发积分。
+	DailyCredit    int64
+	BonusCredit    int64
+	CumulativeDays int64
+	IsStreakDay    bool
+	CreditDelayed  bool
 }
 
 // CheckinReceipt 执行签到并给出四态回执。
@@ -123,8 +132,13 @@ func classifyCheckin(data, raw []byte, err error) CheckinReceipt {
 // （daily-checkin 成功回执是平铺的，见文件头注释）。
 func parseCheckinCredit(rec *CheckinReceipt, data, raw []byte) {
 	type creditBody struct {
-		Credit     *int64 `json:"credit"`
-		StreakDays int64  `json:"streak_days"`
+		Credit         *int64 `json:"credit"`
+		StreakDays     int64  `json:"streak_days"`
+		DailyCredit    int64  `json:"daily_credit"`
+		BonusCredit    int64  `json:"bonus_credit"`
+		CumulativeDays int64  `json:"cumulative_days"`
+		IsStreakDay    bool   `json:"is_streak_day"`
+		CreditDelayed  bool   `json:"credit_delayed"`
 	}
 	try := func(b []byte) bool {
 		if len(b) == 0 {
@@ -139,6 +153,23 @@ func parseCheckinCredit(rec *CheckinReceipt, data, raw []byte) {
 		}
 		if v.StreakDays > 0 {
 			rec.StreakDays = v.StreakDays
+		}
+		// 明细字段独立于 credit：延迟到账时 credit 缺省，但 daily/bonus/cumulative
+		// 仍可能带回（客户端正是靠它们计算「明天预计」）。
+		if v.DailyCredit > 0 {
+			rec.DailyCredit = v.DailyCredit
+		}
+		if v.BonusCredit > 0 {
+			rec.BonusCredit = v.BonusCredit
+		}
+		if v.CumulativeDays > 0 {
+			rec.CumulativeDays = v.CumulativeDays
+		}
+		if v.IsStreakDay {
+			rec.IsStreakDay = true
+		}
+		if v.CreditDelayed {
+			rec.CreditDelayed = true
 		}
 		return rec.CreditKnown
 	}

@@ -350,3 +350,62 @@ func TestCheckinLateRetrySpacesAccounts(t *testing.T) {
 		t.Errorf("账号间隔=%v want >=40ms（补签也要按号错开）", got)
 	}
 }
+
+// TestCheckinOneAuthoritativeTodayCheckedIn 写请求失败后，上游 today_checked_in
+// 说今天已签（例如在官方客户端签过）时按 already 记账，不把账号记成失败。
+//
+// 契约来自 2026-12-16 打包的 WorkBuddy 5.13.2：`checkin-activity-status` 的
+// today_checked_in 是权威事实，本机 checkin_done 只记我们自己发起的签到。
+func TestCheckinOneAuthoritativeTodayCheckedIn(t *testing.T) {
+	var dailyCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/daily-checkin"):
+			dailyCalls.Add(1)
+			w.WriteHeader(500)
+			w.Write([]byte(`{"code":10001,"msg":"签到失败，请稍后重试"}`))
+		case strings.HasSuffix(r.URL.Path, "/checkin-activity-status"):
+			w.Write([]byte(`{"code":0,"msg":"OK","data":{"active":true,"today_checked_in":true,"streak_days":5,"daily_credit":100}}`))
+		default:
+			http.Error(w, "not found", 404)
+		}
+	}))
+	defer srv.Close()
+	p := pool.New("")
+	p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+	s := New(Config{Pool: p, Upstream: up})
+
+	st, err := s.checkinOne(p.AuthByUID("u1"), "u1")
+	if err != nil {
+		t.Fatalf("err=%v want nil（上游说已签，不是失败）", err)
+	}
+	if st != CheckinAlready {
+		t.Errorf("status=%q want already", st)
+	}
+	if !p.CheckinDoneToday("u1") {
+		t.Error("上游权威已签后应落本机 checkin_done，避免补签重复打写接口")
+	}
+	if dailyCalls.Load() == 0 {
+		t.Fatal("应先真实发起一次 daily-checkin（本用例覆盖失败后的权威复核）")
+	}
+}
+
+// TestCheckinCreditNoteDelay credit_delayed 不能显示成「发了 0 分」。
+func TestCheckinCreditNoteDelay(t *testing.T) {
+	cases := []struct {
+		rec  upstream.CheckinReceipt
+		want string
+	}{
+		{upstream.CheckinReceipt{CreditKnown: true, Credit: 100}, "（+100 积分）"},
+		{upstream.CheckinReceipt{CreditDelayed: true}, "（积分延迟到账）"},
+		{upstream.CheckinReceipt{CreditDelayed: true, CreditKnown: true, Credit: 0}, "（积分延迟到账）"},
+		{upstream.CheckinReceipt{CreditDelayed: true, CreditKnown: true, Credit: 50}, "（+50 积分）"},
+		{upstream.CheckinReceipt{}, ""},
+	}
+	for _, c := range cases {
+		if got := checkinCreditNote(c.rec); got != c.want {
+			t.Errorf("note(%+v)=%q want %q", c.rec, got, c.want)
+		}
+	}
+}
