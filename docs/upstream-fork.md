@@ -157,6 +157,38 @@ git merge wb2a/base
 之后按同样方式处理 `handler.go`、`scheduler.go`、`pick.go`、`state.go`、`config.go`，
 每合并一个文件跑一次 `go test ./...`。
 
+### 第 4b–6 批与并行合并（截至 2026-12-29）
+
+- 第 4b 批（`74148169`）：`client.go` 以基线骨架 + 回贴本仓定制（设备令牌字段、11102/14401
+  请求级 `ErrModelMissing`、11158 `ErrModelBlocked`、容量信号 `ErrUpstreamBusy` 兼容
+  `ErrUpstreamQueue`、restrict/promo/checkin 辅助、billingMeterJSON*、doJSONRaw、
+  FetchModelsFirstOK、prepareBody 五参、ChatStream 可选 timing）；`headers.go` 采用本仓
+  5.13.x 出站形态（移除基线重新引入的 X-Machine-ID/X-Session-ID）；`payload.go` 合并本仓
+  出站管线与基线 tool_choice 严格校验/enum 补 type；`tool_pairing.go` 采用本仓版本；
+  `hint.go` 合并 auth 类错误与自身文案；`report.go` 补 billingJSONRaw*；带入
+  restrict/promo/checkin_activity/checkin_receipt/headkeepalive 模块；`server/handler.go`
+  最小接线 `ErrModelMissing` 400 与 11158 reason。
+- 第 5 批（`fa70ff50`）：补齐 `travel.go`（基线 TravelSession + 本仓历史 API）、
+  `global_models.go`（基线缓存/媒体旁路 + 本仓多号顺延/失败回退快照/degradedWarnOnce/
+  promo）、`sanitize.go`（基线身份注入清洗 + 本仓 TraeCode/DSH 指导段）、
+  `agenttool_search.go`、`context_catalog.go`、`growth_bonus.go` 及基线安全加固文件；
+  `sse_reader/sse` 接入粘帧拆分与安全心跳透传；checkin_status 兼容平铺成功回执；
+  带入 20+ 本仓定制测试。
+- 并行合并：`internal/pool`（`dde182a7`，基线 availability/expiry_priority/reply_scope/
+  single_account + 本仓 nopick/Status 字段/RealmAuths/CST）、`internal/scheduler`
+  （`19b2b795`，基线任务会话守卫/旅行安全状态机 + 本仓签到四态/补签/连登/福利定制）、
+  `cmd/server`（`2ac3e1ff`/`9a7d617c`，基线配置骨架 + 本仓热重载/设备令牌/入站体限制/
+  restriction_hold/expiring_first 等）、`internal/auth`（`c2fb11dd`，基线 storage/刷新锁/
+  配额预留 + 本仓会话代际/毫秒到期/原地热重载/LoadDirReport）。
+- 第 6 批（`b9512971`）：`cmd/login` 设备令牌注入、`internal/session` 派生粘性键与
+  `ResolveExistingForModel`、`internal/config` 补签上限与保活窗口、`internal/prompt`
+  SplitSystemMessages；随后补 sse 截断终态 `TruncationFinishReason` 与身份清洗测试
+  （`82b05074`）。
+
+剩余：`internal/server`（非 handler 模块与 `handler.go` 本体、SSE 首帧否决/心跳在基线
+sse 框架上的接线）、`cmd/server` 对新 handler 配置字段的接线、最终清理重复实现、
+全量测试、CN/GL 冒烟，以及把 `main` 的 `upstream/` 换成 port 树发版。
+
 ## 6. 风险与取舍
 
 - 这是一次**大改动**（`upstream/` 461 个文件、约 +5.0 万/−2.6 万行），必须独立分支、
