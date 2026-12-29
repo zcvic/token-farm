@@ -911,6 +911,10 @@ class EntrypointPermissionsTest(unittest.TestCase):
         """探测到属主是 0 时必须回落 10001，绝不以 root 跑业务进程。"""
         self.assertRegex(self.body, r'PUID"\s*=\s*"0"',
                          '没有对 PUID=0 的处理 —— 会以 root 运行业务进程')
+        self.assertIn('case "$PUID" in *[1-9]*) ;; *) PUID=0 ;; esac', self.body,
+                      '没有把 PUID=00 这类前导零值归一为 0 —— 会绕过 root 保护')
+        self.assertIn('case "$PGID" in *[1-9]*) ;; *) PGID=0 ;; esac', self.body,
+                      '没有把 PGID=00 这类前导零值归一为 0 —— 会绕过 root 保护')
         self.assertIn('PUID=10001', self.body, 'PUID=0 时没有回落到 10001')
         self.assertIn('setpriv', self.body, '没有降权执行')
 

@@ -55,6 +55,10 @@ case "$PUID$PGID" in
         ;;
 esac
 
+# shadow 也接受前面补零的数字，不能让 00 绕过下面的 root 保护。
+case "$PUID" in *[1-9]*) ;; *) PUID=0 ;; esac
+case "$PGID" in *[1-9]*) ;; *) PGID=0 ;; esac
+
 if [ "$PUID" = "0" ] || [ "$PGID" = "0" ]; then
     echo "[entrypoint] 挂载目录归 root 所有，回落 10001 启动（不以 root 运行业务进程）。" >&2
     echo "[entrypoint] 若确实要以 root 运行，请设 WB_FIX_OWNERSHIP=0 并在 compose 里 user: \"0:0\"" >&2
