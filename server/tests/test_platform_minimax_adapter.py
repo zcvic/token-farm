@@ -490,6 +490,14 @@ class MinimaxAdapterTest(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
         self.adapter = MinimaxAdapter()
+        # 本类不联网：`list_models()` 首次调用会尝试探测在线目录，CI 上真的
+        # 能连通 MiniMax 时，线上目录会顶掉快照 —— 断言随上游增删模型而红
+        # （v1.4.0 的 CI：线上已去掉 MiniMax-M3，多出 DeepSeek-Flash）。
+        # 这里固定走离线快照，目录测试只验证「快照 → 公开模型」的映射。
+        offline = mock.patch.object(self.adapter, '_implicit_live_allowed',
+                                    return_value=False)
+        offline.start()
+        self.addCleanup(offline.stop)
 
     def tearDown(self) -> None:
         if db._conn is not None:
