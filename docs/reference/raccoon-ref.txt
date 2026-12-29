@@ -1342,3 +1342,9 @@
 #     1.3.7 未改签到文案与请求头。
 #   · IAM / auth.json / 设备身份 / runtime heartbeat / 模型对话头均与 1.3.6
 #     同口径（sessionPoints、runtimeId HMAC 算法不变）。
+
+# 未同步评估（raccoon/coding2api，2026-12-29，checked 856fc2b0f0）
+#   · 856fc2b0f0（COD-357 失败归因测试模型行清理）、76f859a53e（COD-352 docstring）、
+#     6936abab95（COD-353 network_error 归因脚本与手册）、cb26d95bb8（COD-358
+#     content_rejected 明细永久保留不随保留期回收）：全部是参考仓失败归因脚本 / 统计
+#     收集器 / 测试与文档，本仓 raccoon 适配层无 failure stats/ledger 模块，无落点，0 取。

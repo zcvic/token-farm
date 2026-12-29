@@ -1519,3 +1519,63 @@
 #   · **未取** misakano 52d33aba54（internal/panel 归档逻辑状态 / internal/server requestTrace
 #     event outcome）：本仓 Go 无 internal/panel 且 logging.go 仍为旧 chatStat 结构，无
 #     requestTrace / reqlog.Event；若后续移植该观测层再取。
+
+# 2026-12-29 同步（upstream 9b6c8f0adc..12e443c679；misakano 2ab3239bfb..bca97c33b9）
+#   · 已取 upstream 1cd7225682（Anthropic /v1/models）：Anthropic 客户端拿到的模型条目补
+#     context_length / max_output_tokens → max_input_tokens / max_tokens、modalities、
+#     reasoning_supported_efforts / reasoning_default_effort / supported_reasoning_levels
+#     与 capabilities（image_input / thinking / effort，low..max）；媒体模型不补聊天上限，
+#     显式 supports_reasoning=false 不吐档位，缺失不猜。落点 server/routers/gateway.py
+#     _anthropic_model_metadata，回归 test_anthropic_messages.ModelListShapeTest。
+#   · 已取 upstream ac1495747f（更新器）：包内带 .upstream-id 却缺 docker-compose.yml 时
+#     按「上游源码不完整」报错停重建；同步单文件失败立即中止（不再 warn 后继续并重建），
+#     同目录原子替换保留原文件与权限；docker-compose.yml 在写入前按最终端口收敛并保留
+#     本地定制；拒绝跟随目标符号链接/父目录解析越界；标记落盘也用原子替换。落点
+#     deploy/update.py，回归 test_issue526_update_lowmem.py / test_update_robustness.py。
+#   · 已取 upstream 8f4ae667f0 的入口脚本一小段：PUID/PGID 前导零（如 00）归一为 0，
+#     避免绕过 root 回落保护。落点 deploy/docker-entrypoint.sh，回归 test_docker_deploy.py。
+#     其余（Docker CLI/Compose 摘要钉死、release.yml 上游附件校验、Windows launcher 固定
+#     运行时、桌面切换改主动开启）属参考仓发布/桌面基础设施，本仓发布链已用
+#     git archive HEAD:upstream，不取。
+#   · 已取 misakano de46f14b9f（#441）：DeviceTokenMaxLen 4096 → 变量默认 65536，
+#     配置 upstream.device_token_max_len / 环境变量 WB2A_DEVICE_TOKEN_MAX_LEN 可覆盖，
+#     启动与配置热重载接线；真机 5.13.x 令牌 22–30KB 不再被误拒。落点
+#     upstream/internal/upstream/device_token.go、cmd/server/{config,main,proxy_reload}.go、
+#     config.example.json、scripts/device-token/{generate.cjs,README.md}，回归
+#     device_token_test.go / cmd/login/device_token_test.go / device_token_config_test.go。
+#   · 已取 misakano bca97c33b9（#458）：非回环监听 + 空或样例占位 api_key 直接拒绝启动；
+#     默认 listen 改 127.0.0.1:7863（config.example.json 同步），upstream/docker-compose.yml
+#     显式 WB2A_LISTEN=0.0.0.0:7863 并透传 WB2A_API_KEY。落点 upstream/cmd/server/config.go、
+#     insecure_key_test.go、upstream/config.example.json、upstream/docker-compose.yml。
+#   · 指针修正：上一轮 refs.json 误把 misakano anchor/checked 回退到 d221c721fc；本轮
+#     连同 2ab3239bfb..bca97c33b9 的既有评估一起推进到 bca97c33b9（12-28 已落地的
+#     364e6672a7 / 06bc73efd7 / f3da05d581 / 4ea2c1644a 不重复取）。
+#
+# 未同步评估（upstream，2026-12-29，checked 12e443c679）
+#   · 10609b075c / 3f8ea8d305 / eebfbe0a4b / 18dc9761e6 / 0433a267ad / b6a1ce2399 /
+#     fe6568a245：2.14.0 配套大版本批次（续期协调 / 账号版本隔离 / 分组池 / 消费保护 /
+#     官方用量 / refreshwait / 抓包审计 / 上游补丁 0087–0110 等），依赖本仓不存在的
+#     server/services/{grouppool,creditqueue,spendguard,spendbalance,creditreserve,
+#     officialusage,resourcesummary,refreshwait}.py 与 Go 侧配套补丁，整批移植会拆散
+#     运行时；本轮不取，留作候选。
+#   · 4c4901b89f / a49f0628d6（单账号接单开关）、67c5bbebf8（按模型系统提示词热更新）、
+#     265290f65e（账号保留积分弹窗）：新增配置/UI 能力，依赖上游 0095 补丁与未移植模块，
+#     本仓无对应后续需求，0 取。
+#   · 9fcb59bda9（发版文档/README/CHANGELOG）、b807a5c981（仅测试）：文档与测试提交。
+#   · 8f4ae667f0 未取部分见上（发布链与本仓不同构）。
+#
+# 未同步评估（misakano，2026-12-29，checked bca97c33b9）
+#   · 6557831393（实验性 client_platform Linux 5.11.8 身份）：仅 CN 号可选，默认仍
+#     Windows；本仓无 Linux 客户端抓包基线，标为候选不取。
+#   · 8ace50c9e5（积分包分布回写到期桶 #450）：本仓 Go pool 无 expiryBuckets/包分布
+#     字段（Python 面板计费另有实现），无落点。
+#   · 7ffbbff784（刷新结果先写回再唤醒等待方）：本仓 Go client 无 singleflight
+#     refreshing/renewed 表；Python 侧 renew.py 已有并发刷新合并，无对应缺陷。
+#   · b310969ce2（modelrules 换凭证重算快查表）：本仓 Go 无模型规则表（D-8 未落地），无落点。
+#   · 6613e340d0（到期积分两层选号 #435）：会改变选号分布、依赖 expiryBuckets 与
+#     面板配置新字段；属需灰度的新策略，留作候选，不随本轮取。
+#   · 06bb658c19（tokensPerSecond 可信度守卫）：本仓 Go 无 tokensPerSecond 统计。
+#   · 47a841377e / 88dbd22dda / c323a03a2b / 7f665202a7 / c19e3f8222（DeepSeek 官网价
+#     折算与用量/模型页 UI）、5caf181115（面板设备令牌推送 body 上限）：Go 内嵌面板 /
+#     用量模块能力，本仓面板为 Python + Next.js 独立实现，落点不同构，0 取。
+#   · b4ef84de10（文档）、38e4cd4f21（测试）：文档/测试提交。

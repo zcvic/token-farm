@@ -175,6 +175,13 @@
 #     独立，不跟。其余 21 条落在 JetBrains / VS Code / 文档 / 发布 changeset，
 #     自动跳过；不改变 `api.kilo.ai` / `ai-gateway` 协议形状，0 取。
 
+# 未同步评估（kilo，2026-12-29，checked 5cff73cbc0）
+#   · `5cff73cbc0`（TUI 组织审批）、`6eb7e8b62a`（CLI UTS 刷新/DPoP/Exa/ACP）、
+#     `60581194a4` / `9bd410b231` / `388f45342f` / `2fe7de0a98`（kilo-docs）与
+#     `7b65b3ed6f`（JetBrains v7.2.1）：全部落在 packages/tui、opencode、kilo-docs、
+#     JetBrains 与 changeset，未触及 watch 的 packages/kilo-gateway/**，不改变
+#     `api.kilo.ai` / `ai-gateway` 协议形状，0 取。
+
 # 未同步评估（kilo，2026-12-24，checked df6795e462）
 #   · `aa27ed15d3`（release v7.11.3）：版本号 / changeset / 依赖锁，本仓版本线
 #     独立，不跟。其余 31 条落在 `packages/opencode`、CLI、web UI、文档与发布

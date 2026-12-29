@@ -541,3 +541,16 @@
 #     ernie-v55-flash-preview / kimi-k31 / model-text / qwen2.5-vl-32b-instruct /
 #     qwen3.5-27b / qwen3.5-35b-a3b / qwen3.5-397b-a17b / qwen3.8-max /
 #     qwen38-flash / qwen4-max）；catalog.json 更新为 asOf=2026-12-28。
+
+# 未同步评估（dumate，2026-12-29，checked de4dd3b649）
+#   · 129a8341c3（v2.5.3 发版）/ 30765440eb（backlog 文档）/ 40172ee1bc（live 测试）：
+#     版本线 / 文档 / 测试提交，不取。
+#   · 2c318c86f7（P42 生图参考图 dataURL / BOS）、a00a746d15（P41 补 live 断言并修复
+#     9084 流式请求体）、84a5852a95（余额缓存 single-flight）、d2acf5821f（全账号打上游
+#     并发上限）、cd02613629（/map 校验）、2717cc9874（日志脱敏补裸 JWT/AWS AK）、
+#     92a2940863（登录锁定按 IP）、de51b01c06（qwenwork 探针/缓存）、2631a99130（/backup
+#     改 POST+脱敏）、846691762a（traework 回调 host 白名单）、d86e803948（批量上游调用
+#     并发闸）：全部是参考仓自己的媒体/管理端/qwenwork/traework 服务与面板实现；
+#     本仓只有 DuMate 协议适配层，无对应后台与媒体数据面，且改动未落在 watch 的
+#     src/dumate-* / src/qianfan-*，不取。9084 流式请求体修复属参考网关，不是 DuMate
+#     上游协议事实；如未来出现 DuMate 真机差异再评估。
