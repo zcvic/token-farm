@@ -29,9 +29,9 @@ upstream/
   .gitignore                    运行时数据的兜底忽略
 ```
 
-只保留构建、运行和测试需要的文件：上游自带的开发辅助（`dev.sh` 与
-`scripts/test_*.{py,sh}`）已移除；账号运维与签到仍可用 `acct.sh` / `checkin.sh`，
-面板里也有对应入口。
+上游自带的开发辅助与测试脚本（`dev.sh` 与
+`scripts/test_*.{py,sh}`）随 fork 基线保留、不影响运行；账号运维与签到仍可用
+`acct.sh` / `checkin.sh`，面板里也有对应入口。
 
 **永远不要提交**（根 `.gitignore` 与 `upstream/.gitignore` 都锚定了）：
 
