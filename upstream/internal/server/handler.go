@@ -79,6 +79,13 @@ type Config struct {
 	// AdminEnabled 运维管理端点开关（config admin.enabled，默认 false）。
 	// 关闭时 /admin/* 一律 404（而非 403——不向外暴露"这里存在管理面"）。
 	AdminEnabled bool
+
+	// 以下字段由本仓定制模块消费（bodylimit/restrict/headkeepalive/modelhidden），
+	// 主代理合并 handler.go 时接管接线；此处仅保留最小字段声明以通过编译。
+	MaxPayloadBytes int64
+	HiddenModels    func() []string
+	RestrictionHold time.Duration
+	HeadKeepalive   time.Duration
 }
 
 // notFoundCooldown 上游 404 的固定短冷却时长。
@@ -132,6 +139,10 @@ type Handler struct {
 	modelHidden    map[string]struct{}
 	modelAllowed   map[string]struct{}
 	modelAllowlist bool
+
+	// 本仓定制状态机（rescue.go / restrict.go）；字段由 handler.go 合并时接入调用点。
+	rescue   rescueMemory
+	restrict restrictionGate
 }
 
 // largeExclusions 返回「LargeRequestCooldown 窗口内已承接过大请求」的号集合，
@@ -245,6 +256,7 @@ func NewHandler(cfg Config) *Handler {
 	h.mux.HandleFunc("POST /v1/tools/search", h.withAuth(h.toolSearch))
 	h.mux.HandleFunc("POST /v1/tools/search/{realm}", h.withAuth(h.toolSearch))
 	h.mux.HandleFunc("GET /v1/models", h.withAuth(h.models))
+	h.mux.HandleFunc("GET /codex/models", h.withAuth(h.codexModels))
 	h.mux.HandleFunc("GET /status", h.withAuth(h.status))
 	h.mux.HandleFunc("GET /v1/stats", h.withAuth(h.stats))
 	h.mux.HandleFunc("POST /v1/stats/reset", h.withAuth(h.statsReset))
@@ -1736,7 +1748,19 @@ func writeOpenAIErrorHint(w http.ResponseWriter, status int, code, msg, hint str
 	writeOpenAIErrorReason(w, status, code, msg, hint, "")
 }
 
+// hiddenModels 返回当前全局隐藏名单（未接线时返回 nil，不隐藏）。
+func (h *Handler) hiddenModels() []string {
+	if h.cfg.HiddenModels == nil {
+		return nil
+	}
+	return h.cfg.HiddenModels()
+}
+
 func writeOpenAIErrorReason(w http.ResponseWriter, status int, code, msg, hint, reason string) {
+	if k, ok := w.(*sseCommitWriter); ok && k.Committed() {
+		k.writeErrorFrame(status, "api_error", code, msg, hint)
+		return
+	}
 	detail := map[string]string{"message": msg, "type": "api_error", "code": code}
 	if hint != "" {
 		detail["gateway_hint"] = hint

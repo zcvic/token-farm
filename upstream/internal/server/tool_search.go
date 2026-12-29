@@ -3,7 +3,6 @@ package server
 import (
 	"encoding/json"
 	"errors"
-	"io"
 	"log"
 	"net/http"
 	"strings"
@@ -55,10 +54,17 @@ func setSearchAccount(w http.ResponseWriter, r *http.Request, uid string) {
 
 func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
+	// 入站体护栏：与 chatCompletions 同一条 readBody，超限统一 413 payload_too_large。
+	raw, berr := h.readBody(w, r)
+	if berr != nil {
+		h.writeBodyError(w, berr)
+		return
+	}
 	var req toolSearchRequest
-	dec := json.NewDecoder(r.Body)
-	if err := dec.Decode(&req); err != nil || dec.Decode(new(any)) != io.EOF {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
+	if err := json.Unmarshal(raw, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error": "invalid request body: " + err.Error(),
+		})
 		return
 	}
 	route := r.PathValue("realm")
@@ -112,6 +118,7 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
 	var lastBody string
 	var lastStatus int
 	var lastErr *upstream.Error
+	quotaExhausted := 0 // 15001 计数：全部号配额耗尽时末端语义化
 
 	for i := 0; i < h.cfg.MaxRotate; i++ {
 		acct := h.cfg.Pool.PickExcludingForRealm(tried, "", req.Realm)
@@ -178,7 +185,9 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
 				lastBody = "Search service unavailable."
 			}
 			switch uerr.Kind {
-			case upstream.ErrServer, upstream.ErrNotFound:
+			case upstream.ErrServer, upstream.ErrNotFound, upstream.ErrSoftRate,
+				upstream.ErrAccountFault, upstream.ErrWafBlock:
+				// 账号级可轮转故障：走既有错误策略（冷却/计数）+ 换号。
 				h.applyErrorPolicy(acct.UID, uerr.Kind, uerr.Msg, "", uerr, origin.scope)
 				continue
 			default:
@@ -200,24 +209,26 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
 
 		// 上游 200 但业务码非 0（搜索域的业务信封，如 15001）。
 		if resp.Code != 0 {
+			lastBody = resp.Msg
+			lastStatus = http.StatusTooManyRequests
 			if resp.IsQuotaExhausted() {
-				// 上游为搜索日配额提供了明确的等待时间时，沿用它的截止时间。
-				// 没有明确指示时保留原有 10 分钟软冷却。
+				quotaExhausted++
+				// 15001 是账号级搜索日配额：软冷却该号（不熔断不禁用），换号重试。
+				// 上游给出明确等待时间时沿用它的截止时间；否则固定 10 分钟软冷却。
 				if resp.RetryAfter > 0 {
 					h.cfg.Pool.CooldownSoftRate(acct.UID, toolSearchQuotaCooldown, time.Now().Add(resp.RetryAfter), "15001 web search quota", origin.scope)
 				} else {
 					h.cfg.Pool.Cooldown(acct.UID, pool.CoolSoft, toolSearchQuotaCooldown, "15001 web search quota", origin.scope)
 				}
-				if h.availability(w, req.Realm, "", nil) == "" {
-					setRetryAfter(w, resp.RetryAfter)
-				}
 				if single || h.cfg.Pool.SingleAccountEnabled() {
-					writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "web search quota exhausted", "code": 15001})
-				} else {
-					// 保留旧版多账号调用方使用的字符串错误码。
-					writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "web search quota exhausted", "code": "quota_web_search", "tried": 1})
+					// 限定域/单次尝试/单账号模式：保留上游等待指示，不换号重发。
+					if h.availability(w, req.Realm, "", nil) == "" {
+						setRetryAfter(w, resp.RetryAfter)
+					}
+					break
 				}
-				return
+				log.Printf("INFO: [server] search quota exhausted acct=%s, rotating", logfmt.Label(acct.UID, acct.Nickname))
+				continue
 			}
 			// HTTP 200 携带非零业务码不属于成功，不返回部分结果。
 			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "web search failed", "code": resp.Code})
@@ -244,6 +255,15 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	if guard.denied > 0 && lastStatus == 0 && lastBody == "" {
 		reserveUnavailable(w)
+		return
+	}
+	if quotaExhausted > 0 {
+		// 全池搜索配额耗尽：429 + 语义化提示（DSH 插件按此提示用户）。
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"error": "web search quota exhausted on all available accounts (upstream code 15001); quota resets daily",
+			"code":  "quota_web_search",
+			"tried": quotaExhausted,
+		})
 		return
 	}
 	status := http.StatusServiceUnavailable
