@@ -132,7 +132,9 @@ git merge wb2a/base
 | 第 2 批（`6ee9d119`） | 设备令牌子系统：Client 字段（`DeviceTokenIntl`/`dtCfgMu`/`dtPushMu`/`dtPushGlobal`/`dtPushByUID`/`dtFeed`）、`device_token.go` + `device_token_feeder*.go`、`config.go` 四个字段与环境变量、`main.go` 接线 | `headers.go` 的 `resolveDeviceToken` 删掉（我们的实现整份在 `device_token.go`）；`cmd/server` 的 `client_test.go` 里国际版签到用例补 `DeviceTokenIntl: true`（本仓口径：GL 默认不发设备令牌）；基线的 `reloadProxyConfig` 没有 `*upstream.Client` 参数，设备令牌配置的热重载与 `proxy_reload.go` 接线留到 core 批次 |
 | 第 3 批（`f2502f2b`） | 签到记账：`pool/checkin.go` + `entry.lastCheckinDay` + `stateAccount.LastCheckinDay` + `persist.go` 往返 | 与基线无冲突，直接可用 |
 
-三批累计后 `go build ./... && go vet ./... && go test ./... -count=1` 全绿（在 `wb2a/port`）。
+| 第 4a 批（`b9f87111`） | 10 个可独立编译的 upstream 功能模块：`timing` / `sse_frame_split` / `schema_normalize` / `conv_fields` / `aftertools` / `empty_text_part` / `reasoning_mirror` / `output_budget` / `enterprise_usage` / `benefit` | 只搬源码（测试引用了本仓 `prepareBody` 的新签名，跟 core 批次一起进来）。同批的 `restrict`/`promo`/`checkin_activity`/`checkin_receipt`/`payload_extras`/`headkeepalive` 依赖本仓 `client.go` 的 `billingMeterJSON*`、`checkinMeterPaths`、`defaultCliVersionCN`、`StreamOption` 等，必须等 core 批次 |
+
+四批累计后 `go build ./... && go vet ./... && go test ./... -count=1` 全绿（在 `wb2a/port`）。
 
 ## 6. 风险与取舍
 
