@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"workbuddy2api/internal/session"
@@ -40,6 +41,68 @@ func IsTruncatedStreamError(err error) bool { return errors.Is(err, errTruncated
 // TruncationFinishReason 上游没有给出正常收尾时（既无 finish_reason 也无
 // data: [DONE] 就 EOF = 断流）如实上报的截断终态取值。流式与非流式共用。
 const TruncationFinishReason = "length"
+
+// keepaliveWriter 在首帧到达前按节拍写 SSE 注释帧；第一次真实 Write/Flush 前停止。
+type keepaliveWriter struct {
+	http.ResponseWriter
+	every  time.Duration
+	stopCh chan struct{}
+	doneCh chan struct{}
+	once   sync.Once
+	mu     sync.Mutex
+	closed bool
+}
+
+func (k *keepaliveWriter) start() {
+	k.stopCh = make(chan struct{})
+	k.doneCh = make(chan struct{})
+	go func() {
+		defer close(k.doneCh)
+		t := time.NewTicker(k.every)
+		defer t.Stop()
+		for {
+			select {
+			case <-k.stopCh:
+				return
+			case <-t.C:
+				k.mu.Lock()
+				if k.closed {
+					k.mu.Unlock()
+					return
+				}
+				_, _ = io.WriteString(k.ResponseWriter, ": keepalive\n\n")
+				if f, ok := k.ResponseWriter.(http.Flusher); ok {
+					f.Flush()
+				}
+				k.mu.Unlock()
+			}
+		}
+	}()
+}
+
+func (k *keepaliveWriter) stop() {
+	k.once.Do(func() {
+		k.mu.Lock()
+		k.closed = true
+		k.mu.Unlock()
+		close(k.stopCh)
+		<-k.doneCh
+	})
+}
+
+func (k *keepaliveWriter) Write(p []byte) (int, error) {
+	k.stop()
+	return k.ResponseWriter.Write(p)
+}
+
+func (k *keepaliveWriter) Flush() {
+	k.stop()
+	if f, ok := k.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (k *keepaliveWriter) Unwrap() http.ResponseWriter { return k.ResponseWriter }
 
 // Aggregate 读取完整 SSE 流，聚合 delta.content 为单个 OpenAI chat.completion 响应。
 // 与流式共用 nextSSEFrame，在明确的业务错误上立即终止，不能合成空回复。
@@ -626,6 +689,15 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 	h.Set("Connection", "keep-alive")
 	h.Set("X-Accel-Buffering", "no")
 	fl, _ := w.(http.Flusher)
+	// 首帧心跳（见 headkeepalive.go）：等首个 data 帧期间按节拍补 SSE 注释帧，
+	// 任何真实写入前先停掉心跳，保证没有两个协程并发写 ResponseWriter。
+	if o.headKeepalive > 0 {
+		kw := &keepaliveWriter{ResponseWriter: w, every: o.headKeepalive}
+		kw.start()
+		defer kw.stop()
+		w = kw
+		fl, _ = w.(http.Flusher)
+	}
 
 	// toolCallState 跨帧记录 delta.tool_calls 的身份字段（按 choice + tool index），
 	// 供逐 chunk 透传时生成/收敛 id、type 与 name（issue #547）。

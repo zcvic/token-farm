@@ -108,7 +108,6 @@ func TestReadBodyOverLimitDrains(t *testing.T) {
 // 是「收到的 body 第一个字节是 P」，却看不出是谁发坏的。这里钉住两件事：不打上游
 // （省一次真扣积分）、回包带上开头片段（报的人直接能认出自己的客户端发了什么）。
 func TestChatNonJSONBodyRejectedLocally(t *testing.T) {
-	t.Skip("待 handler.go 合并后启用：当前基线 handler 尚未接入 readBody 与非法 JSON 片段提示")
 	called := false
 	up := newFakeUpstream(t, func(string) (int, string, bool) {
 		called = true
@@ -147,7 +146,6 @@ func TestChatNonJSONBodyRejectedLocally(t *testing.T) {
 
 // TestChatBOMJSONStillForwarded 合法 JSON 带 BOM 时照旧转发（不误伤客户端）。
 func TestChatBOMJSONStillForwarded(t *testing.T) {
-	t.Skip("待 handler.go 合并后启用：当前基线 handler 尚未接入 readBody/BOM 归一")
 	called := false
 	up := newFakeUpstream(t, func(string) (int, string, bool) {
 		called = true

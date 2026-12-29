@@ -52,7 +52,6 @@ func TestRestrictionGate(t *testing.T) {
 
 // 不带 code 11140 的 "request illegal"：不是账号风控限制，照常换号，也不计入连坐。
 func TestChatRequestIllegalWithoutCodeKeepsRotating(t *testing.T) {
-	t.Skip("待 handler.go 合并后启用：当前基线 handler 尚未接入 11140 连坐停手/暂停")
 	calls := 0
 	up := newFakeUpstream(t, func(string) (int, string, bool) {
 		calls++
@@ -74,7 +73,6 @@ func TestChatRequestIllegalWithoutCodeKeepsRotating(t *testing.T) {
 
 // 流式首帧就是 11140 文书（HTTP 200 内嵌 {code,msg}）：首帧否决之后同样停手、禁用该号。
 func TestChatStreamHeadRestrictionStopsRotation(t *testing.T) {
-	t.Skip("待 handler.go 合并后启用：当前基线 handler 尚未接入 11140 连坐停手/暂停")
 	calls := 0
 	up := newFakeUpstream(t, func(string) (int, string, bool) {
 		calls++
@@ -100,7 +98,6 @@ func TestChatStreamHeadRestrictionStopsRotation(t *testing.T) {
 // 限制的号把该域推进暂停，之后该域请求直接 503、不打上游，另一个域照常放行。hold=0 时
 // 仍然命中即停手，只是不暂停。
 func TestChatStopsRotationOnRestrictedAccount(t *testing.T) {
-	t.Skip("待 handler.go 合并后启用：当前基线 handler 尚未接入 11140 连坐停手/暂停")
 	for _, hold := range []time.Duration{30 * time.Minute, 0} {
 		calls := 0
 		up := newFakeUpstream(t, func(string) (int, string, bool) {

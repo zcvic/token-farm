@@ -90,7 +90,7 @@ func TestRescueKeyIgnoresVolatileBillingHeader(t *testing.T) {
 // 同形态下一轮直接重放（一次出站即成功）；无关形态不被改写；记忆失效后立即
 // 退化为逐级试探。
 func TestRescueLearningReplayAndInvalidation(t *testing.T) {
-	t.Skip("待 handler.go 合并后启用：当前基线 handler 尚未接入内容抢救轮次")
+	t.Skip("基线 handler 已移除内容抢救重试策略（服务端拒绝不改写/重发请求），仅保留单元测试")
 	for _, stream := range []bool{false, true} {
 		t.Run(fmt.Sprint(stream), func(t *testing.T) {
 			var bodies []string
@@ -160,7 +160,7 @@ func TestRescueLearningReplayAndInvalidation(t *testing.T) {
 // MaxRotate=2 时，内容拦截的 3 次抢救不消耗名额；之后账号级 5xx 按轮转处理，
 // 总出站次数 = MaxRotate + 3，末端 503。
 func TestRescueBoundWithAccountFailures(t *testing.T) {
-	t.Skip("待 handler.go 合并后启用：当前基线 handler 尚未接入内容抢救轮次")
+	t.Skip("基线 handler 已移除内容抢救重试策略（服务端拒绝不改写/重发请求），仅保留单元测试")
 	calls := 0
 	up := &upstream.Client{ChatBaseCN: "https://fake.example", HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		calls++

@@ -61,8 +61,10 @@ func (h *Handler) hiddenModel(realm, bare string) bool {
 	if bare == "" {
 		return false
 	}
-	_, ok := h.modelHidden[modelAccessKey(realm, bare)]
-	return ok
+	if _, ok := h.modelHidden[modelAccessKey(realm, bare)]; ok {
+		return true
+	}
+	return modelHidden(modelAccessKey(realm, bare), h.hiddenModels())
 }
 
 func (h *Handler) allowedModel(realm, bare string) bool {

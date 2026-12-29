@@ -96,7 +96,6 @@ func slowStreamUpstream(t *testing.T, delay time.Duration, body string) *upstrea
 // TestChatHeadKeepaliveEndToEnd 端到端：首帧迟到 → 客户端先收到注释帧，首帧到达后停手；
 // 首帧快 → 一条注释都不写。
 func TestChatHeadKeepaliveEndToEnd(t *testing.T) {
-	t.Skip("待 handler.go 合并后启用：当前基线 handler 尚未接入 sseCommitWriter/WithHeadKeepalive")
 	const body = `{"model":"glm-5.2","stream":true,"messages":[{"role":"user","content":"hi"}]}`
 	t.Run("慢首帧补注释", func(t *testing.T) {
 		up := slowStreamUpstream(t, 60*time.Millisecond, sseOK)
@@ -128,7 +127,6 @@ func TestChatHeadKeepaliveEndToEnd(t *testing.T) {
 // TestChatHeadKeepaliveCommittedThenAllFail 心跳已提交 200 后首帧 error 且轮转全败：
 // 末端错误降级为协议内 SSE error 帧 + [DONE]，不再往已提交的流里塞裸 JSON。
 func TestChatHeadKeepaliveCommittedThenAllFail(t *testing.T) {
-	t.Skip("待 handler.go 合并后启用：当前基线 handler 尚未接入 sseCommitWriter/WithHeadKeepalive")
 	up := slowStreamUpstream(t, 50*time.Millisecond, `data: {"error":{"message":"busy","code":"6004"}}`+"\n\n")
 	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
 	h := NewHandler(Config{Pool: p, Upstream: up, HeadKeepalive: 10 * time.Millisecond})

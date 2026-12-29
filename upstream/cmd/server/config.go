@@ -260,6 +260,8 @@ type Config struct {
 	LargeRequestBudgetWindowDur time.Duration `json:"-"`
 	SessionGCInterval           time.Duration `json:"-"`
 	ExpiringSoonDur             time.Duration `json:"-"`
+	// KeepaliveRefreshWindowDur 解析后的 schedule.keepalive_refresh_window（config.Normalize 已校验 > 0）。
+	KeepaliveRefreshWindowDur time.Duration `json:"-"`
 	// CostExploreIntervalDur 解析后的 costTier 探索窗口（issue #136）；0 = 关停。
 	CostExploreIntervalDur time.Duration `json:"-"`
 	// Server 段解析后的时长（0 是合法值：ReadTimeout=不限 / ShutdownTimeout=立即退出，
@@ -736,6 +738,10 @@ func (c *Config) normalize() error {
 	// 由 internal/config 统一实现，cmd/server 与 cmd/activity 共用同一份语义。
 	if err := c.Schedule.Normalize(); err != nil {
 		return err
+	}
+	// 保活窗口：Normalize 已校验并归一为 > 0，这里只做解析。
+	if c.KeepaliveRefreshWindowDur, err = time.ParseDuration(c.Schedule.KeepaliveRefreshWindow); err != nil {
+		return fmt.Errorf("schedule.keepalive_refresh_window: %w", err)
 	}
 	return c.normalizePrompt()
 }

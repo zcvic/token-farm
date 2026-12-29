@@ -50,6 +50,9 @@ func main() {
 		}
 	}
 
+	// 全局隐藏名单热重载器（config.json models.hidden，10s 惰性读取）。
+	hidden := newHiddenProvider(*cfgPath)
+
 	// global realm 路由开关（config global.enabled，缺省 true）：注入 auth 包全局闸。
 	// Realm()/IsGlobal() 先过此闸——显式 false 时恒 cn（逃生门：纯 CN 锁定的第一道闸）。
 	auth.SetGlobalEnabled(cfg.Global.Enabled)
@@ -227,6 +230,7 @@ func main() {
 		SchoolHours:            cfg.Schedule.SchoolHours,
 		CatHours:               cfg.Schedule.CatHours,
 		ActivityReportCount:    cfg.Schedule.ActivityReportCount,
+		KeepaliveRefreshWindow: cfg.KeepaliveRefreshWindowDur,
 		ExpiringSoonWindow:     cfg.ExpiringSoonDur, // 快过期积分优先消耗（issue:积分过期）
 		CheckinDisabled:        !cfg.Schedule.CheckinEnabled,
 		TravelDisabled:         !cfg.Schedule.TravelEnabled,
@@ -235,6 +239,7 @@ func main() {
 		SchoolDisabled:         !cfg.Schedule.SchoolEnabled,
 		CatDisabled:            !cfg.Schedule.CatEnabled,
 	})
+	sch.SetMakeupCardsPerRound(cfg.Schedule.MakeupCardsPerRound)
 	switch {
 	case !cfg.Schedule.CheckinEnabled:
 		log.Printf("签到已禁用（schedule.checkin_enabled=false）")
@@ -292,8 +297,18 @@ func main() {
 		// 模型白名单/黑名单：聊天、模型列表与媒体入口共用同一判定。
 		ModelsHidden:  cfg.Models.Hidden,
 		ModelsAllowed: cfg.Models.Allowed,
+		// 全局隐藏名单热重载（config.json models.hidden，10s 惰性读取）。
+		HiddenModels: hidden.Hidden,
+		// 11140 风控连坐全池暂停时长（0 = 关闭暂停，只保留命中即停手）。
+		RestrictionHold: time.Duration(cfg.Upstream.RestrictionHoldSeconds) * time.Second,
+		// 首帧心跳间隔（server.head_keepalive，缺省 1.5s）。
+		HeadKeepalive: cfg.HeadKeepaliveDur,
+		// 入站 chat 请求体上限（server.max_payload_bytes）。
+		MaxPayloadBytes: cfg.Server.MaxPayloadBytes,
 		// 运维管理端点开关（config admin.enabled，默认 false）。
 		AdminEnabled: cfg.Admin.Enabled,
+		// 余额刷新端点（POST /v1/balance/refresh）。
+		Scheduler: sch,
 	})
 	handlerPtr.Store(h)
 	if cfg.Pool.CrossRealm != "off" {
