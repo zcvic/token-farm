@@ -15,15 +15,6 @@ import (
 	"workbuddy2api/internal/upstream"
 )
 
-// Existing unit tests invoke the individual operations without a dispatch context.
-func (s *Scheduler) checkActivityStreak(a *auth.Auth) bool {
-	return s.readActivityStreak(a, s.activityGuard(context.Background(), a))
-}
-
-func (s *Scheduler) claimGrowthRewards(a *auth.Auth) {
-	s.runGrowthRewards(a, s.activityGuard(context.Background(), a))
-}
-
 // 在 sleepCtx 开始等待的时刻模拟面板完成了第二个账号的续期。
 type renewDuringGap struct {
 	context.Context
@@ -48,7 +39,7 @@ func TestQueuedKeepaliveDoesNotRefreshNewGeneration(t *testing.T) {
 		b.RefreshSucceededAt = time.Now().Unix()
 		b.ExpiresAt = b.RefreshSucceededAt + 3600
 	}}
-	s.runKeepalive(ctx)
+	s.runKeepalive(ctx, true, false)
 	if calls.Load() != 1 || b.AccessTokenValue() != "fresh-b" {
 		t.Fatalf("queued renewal repeated: calls=%d", calls.Load())
 	}
@@ -211,6 +202,10 @@ func TestActivityStopsOnUnconfirmedStatusOrSessionChange(t *testing.T) {
 					w.WriteHeader(403)
 					return
 				}
+				if r.URL.Path == "/v2/report" {
+					w.Write([]byte(`{"code":0,"msg":"OK"}`))
+					return
+				}
 				if r.URL.Path == "/activity/growth/streak" {
 					switch tc {
 					case "expired":
@@ -262,6 +257,9 @@ func TestActivityStopsOnUnconfirmedStatusOrSessionChange(t *testing.T) {
 			s.runActivity(ctx)
 			if tc == "rate-limit" {
 				s.runActivity(ctx)
+			}
+			if tc == "gift-refused" || tc == "gift-no-retry" || tc == "redeem-refused" {
+				s.runStreakBonus(ctx, true)
 			}
 			if !refused.Load() || after.Load() {
 				t.Fatalf("reached guard=%v sent afterwards=%v", refused.Load(), after.Load())

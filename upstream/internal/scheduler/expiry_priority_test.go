@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,6 +15,18 @@ import (
 func TestCheckinExpiryFirstUsesExistingBillingResponse(t *testing.T) {
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/activity/growth/") {
+			if r.URL.Path == "/activity/growth/lottery/chances" {
+				fmt.Fprint(w, `{"code":0,"data":{"balance":0}}`)
+				return
+			}
+			fmt.Fprint(w, `{"code":0,"data":{}}`)
+			return
+		}
+		if r.URL.Path == "/billing/meter/check-gift-claimed" {
+			fmt.Fprint(w, `{"code":0,"data":{"active":false}}`)
+			return
+		}
 		calls.Add(1)
 		switch r.URL.Path {
 		case "/v2/billing/meter/checkin-activity-status":
