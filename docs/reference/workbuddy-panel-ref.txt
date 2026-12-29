@@ -1660,6 +1660,12 @@
 #         回归：server/tests/test_credit_query_merge.py。
 #         对应上游「余额反复查询」里**合并并发**那一半；「自动查询跳过已停用 /
 #         确认失效 / 等待中账号」本地本来就没有自动全量查账入口，未新增。
+#       - 续期巡检尊重风控等待窗口（renew.refresh_all 先看 accountrisk.is_risk_pause）：
+#         网关 `refresh_risk.until` 或本地 account_risk_events 记了「到点之前不要再刷」
+#         时，后台巡检与计划「立即执行」都直接跳过，不读文件、不发刷新，记 skipped
+#         而不是 failed；窗口过期后照常尝试。旧行为是下一个巡检周期照样拿同一枚 RT
+#         再刷，429 连着几轮就把临时限流累积成 session_dead——用户看到的就是
+#         「刚续期又提示登录失效」。回归：server/tests/test_renew_risk_wait.py。
 #   · 未取（网关系列补丁 0105–0110 全部无法 apply，本仓 upstream/ 缺底座文件）：
 #       - 0105 login-and-credential-storage、0106 coordinated-refresh-and-session-state、
 #         0107 stop-replay-and-stale-task-results、0108 credential-aliases-and-shared-wait、

@@ -92,6 +92,7 @@ from pathlib import Path
 from .. import config, db, upstreamsvc
 from . import credits as creditsvc
 from . import taskpacing
+from . import accountrisk
 from . import tencent, wb2api
 from .errtext import err_text
 
@@ -246,6 +247,14 @@ async def refresh_all(force: bool = False, now: int | None = None) -> dict:
         # 「只摘对话流量，凭证与积分保持活跃」（issue #45）。
         if acct.get('disabled_by_panel'):
             stats['skipped'] += 1
+            continue
+        # 风控等待窗口（上游 #610「共享续期等待」的本地落点）：网关或面板已经登记
+        # 「到点之前不要再刷」时，巡检不能在这里反复试。429 期间连刷既不会换到新
+        # 凭证，还会把一次临时限流累积成 session_dead，用户看到的就是「刚续期又
+        # 提示登录失效」。手动单号刷新在 accounts 路由里另判（那里会告诉用户还要等多久）。
+        if accountrisk.is_risk_pause(acct):
+            stats['skipped'] += 1
+            logger.info('续期命中风控等待窗口，跳过: %s', acct.get('file'))
             continue
         # `skip_tasks` 只跳过**成长任务**（签到 / 旅行 / 活跃等），**不跳过**
         # token 续期：只转发的账号也必须续期，否则 AT 到期后转发会 401
