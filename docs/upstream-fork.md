@@ -189,6 +189,28 @@ git merge wb2a/base
 sse 框架上的接线）、`cmd/server` 对新 handler 配置字段的接线、最终清理重复实现、
 全量测试、CN/GL 冒烟，以及把 `main` 的 `upstream/` 换成 port 树发版。
 
+### 第 7 批与收尾（2026-12-29 完成切换）
+
+- 并行合并 `internal/server` 非 handler 模块（`d95736af`：admin/backoff/logging/
+  metrics/tool_search/wafip 合并 + 带入 bodylimit/codexmodels/headkeepalive/
+  modelhidden/noselect/rescue/restrict 及测试）。
+- 第 7 批（`d7fdeccf`）：`handler.go` 合并（入站体上限/JSON 预检/BOM 容错、空 model
+  回落 auto、隐藏名单动态回调、promo 透出与重名消歧、首帧心跳 + sseCommitWriter、
+  11140 连坐暂停门、优先账号头、DeriveCacheKey、11133/11153 请求级重试、
+  ErrUpstreamQueue 分流与 429/Retry-After 映射、noPick hint、balance refresh 端点、
+  applyErrorPolicyFor 会话代次守卫）；`upstream/sse.go` 实现 keepaliveWriter 首帧
+  注释心跳；带入本仓 server 测试。`cmd/server` 接线 KeepaliveRefreshWindow/
+  MakeupCardsPerRound、hiddenProvider、RestrictionHold/HeadKeepalive/
+  MaxPayloadBytes/HiddenModels/Scheduler。
+- 收尾（`7a8ed1a6` 同步 config.example.json 覆盖全部配置键；`49da1646` 切换）：
+  `main` 的 `upstream/` 已整体替换为 `wb2a/port` 合并树；`upstream` 下
+  `go build/vet/test ./...` 全绿，相关 Python 网关/配置/部署测试通过（290 passed）。
+
+说明：基线 v2.17.0 明确移除的服务端拒绝后改写/重放（内容抢救 e2e、首帧否决
+HeadVetoError）按上游新策略保留基线语义，对应本仓 e2e 用例保留跳过与说明；
+`internal/upstream/headkeepalive_test.go` 中依赖 HeadVetoError 的用例已移除。
+此后上游出新版按 3.1 节流程：刷新 `wb2a/base` 后 merge 进 fork 分支即可。
+
 ## 6. 风险与取舍
 
 - 这是一次**大改动**（`upstream/` 461 个文件、约 +5.0 万/−2.6 万行），必须独立分支、
