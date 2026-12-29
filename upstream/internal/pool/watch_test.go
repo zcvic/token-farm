@@ -1,9 +1,13 @@
 package pool
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -49,8 +53,7 @@ func TestDirFingerprintDetectsChange(t *testing.T) {
 		t.Error("新增文件后指纹应变化")
 	}
 
-	// 内容修改（同名覆盖，模拟凭证刷新）：文件名不变，仅 mtime/size 变
-	time.Sleep(10 * time.Millisecond)
+	// 内容修改（同名覆盖，模拟凭证刷新）
 	writeAuthFile(t, dir, "u1", "一号改")
 	afterMod, _ := dirFingerprint(dir)
 	if afterMod == afterAdd {
@@ -73,8 +76,8 @@ func TestDirFingerprintUnreadable(t *testing.T) {
 	}
 }
 
-// TestStartAuthDirWatchNoopOnBadDir 目录不可读时返回可用的 no-op 停止函数，不 panic。
-func TestStartAuthDirWatchNoopOnBadDir(t *testing.T) {
+// TestStartAuthDirWatchStopOnBadDir 目录暂不可读也能安全停止监听。
+func TestStartAuthDirWatchStopOnBadDir(t *testing.T) {
 	p := New(filepath.Join(t.TempDir(), "state.json"))
 	defer p.Close()
 
@@ -183,151 +186,6 @@ func TestReloadAuthDirRemovesDeleted(t *testing.T) {
 	}
 }
 
-// TestReloadAuthDirKeepsRefreshedToken 热重载不能把在途刷新刚写回的新令牌盖回文件里的
-// 旧值：upsertLocked 以前换 *Auth 指针，刷新结果随之丢进没人用的对象，下一个请求拿
-// 旧令牌打上游，401 后再刷新一次。
-func TestReloadAuthDirKeepsRefreshedToken(t *testing.T) {
-	dir := t.TempDir()
-	writeAuthFile(t, dir, "u1", "一号")
-	auths, err := auth.LoadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p := New(filepath.Join(t.TempDir(), "state.json"))
-	defer p.Close()
-	p.SyncToDir(auths)
-
-	a := p.AuthByUID("u1")
-	if a == nil {
-		t.Fatal("u1 不在池中")
-	}
-	// 模拟 RefreshToken 原地写回：令牌更新、过期时刻更晚。
-	a.Lock()
-	a.AccessToken = "fresh-token"
-	a.ExpiresAt += 3600
-	a.Unlock()
-
-	p.reloadAuthDir(dir) // 文件里仍是旧令牌
-
-	got := p.AuthByUID("u1")
-	if got != a {
-		t.Fatal("*Auth 指针被换掉了：在途刷新的结果会写进没人再用的对象")
-	}
-	if tok := got.AccessTokenValue(); tok != "fresh-token" {
-		t.Errorf("token=%q want fresh-token（热重载把刚刷新的令牌盖回了旧值）", tok)
-	}
-}
-
-// TestReloadAuthDirEmptyDirKeepsPool 目录被清空 / 没挂上时不能删整池：SyncToDir 会把
-// 账号删光并落盘，重启也回不来，而这类形态几乎总是挂载问题。
-func TestReloadAuthDirEmptyDirKeepsPool(t *testing.T) {
-	dir := t.TempDir()
-	f1 := writeAuthFile(t, dir, "u1", "一号")
-	f2 := writeAuthFile(t, dir, "u2", "二号")
-	auths, err := auth.LoadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p := New(filepath.Join(t.TempDir(), "state.json"))
-	defer p.Close()
-	p.SyncToDir(auths)
-
-	if err := os.Remove(f1); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(f2); err != nil {
-		t.Fatal(err)
-	}
-	p.reloadAuthDir(dir)
-
-	if n := len(p.AvailableUIDs()); n != 2 {
-		t.Errorf("空目录不该清空整池，账号数=%d want 2", n)
-	}
-}
-
-// TestReloadAuthDirBadFileKeepsPool 本轮有文件解析失败时只增不删：
-// 半写文件（SaveAtomic 瞬间）会被当成「文件已删」，剔除结果还会持久化，
-// 下次启动也不复活——这是热重载最典型的踢号形态。
-func TestReloadAuthDirBadFileKeepsPool(t *testing.T) {
-	dir := t.TempDir()
-	writeAuthFile(t, dir, "u1", "一号")
-	f2 := writeAuthFile(t, dir, "u2", "二号")
-	auths, _ := auth.LoadDir(dir)
-	p := New(filepath.Join(t.TempDir(), "state.json"))
-	defer p.Close()
-	p.SyncToDir(auths)
-
-	// 一个坏文件在场 + 删掉 u2：本轮失败数 > 0 → u2 不能被剔除。
-	bad := filepath.Join(dir, "workbuddy-bad.json")
-	if err := os.WriteFile(bad, []byte(`{"auth":`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(f2); err != nil {
-		t.Fatal(err)
-	}
-	p.reloadAuthDir(dir)
-	if n := len(p.AvailableUIDs()); n != 2 {
-		t.Fatalf("坏文件在场时账号数=%d want 2（删号被误判成解析失败）", n)
-	}
-
-	// 坏文件消失后恢复正常对齐，u2 这才被真正剔除。
-	if err := os.Remove(bad); err != nil {
-		t.Fatal(err)
-	}
-	p.reloadAuthDir(dir)
-	if n := len(p.AvailableUIDs()); n != 1 {
-		t.Errorf("坏文件清掉后账号数=%d want 1（删除应恢复）", n)
-	}
-}
-
-// TestReloadAuthDirBadFileStillAdds 只增不删 ≠ 不加载：同一轮里新账号仍要进池。
-func TestReloadAuthDirBadFileStillAdds(t *testing.T) {
-	dir := t.TempDir()
-	writeAuthFile(t, dir, "u1", "一号")
-	auths, _ := auth.LoadDir(dir)
-	p := New(filepath.Join(t.TempDir(), "state.json"))
-	defer p.Close()
-	p.SyncToDir(auths)
-
-	writeAuthFile(t, dir, "u2", "二号")
-	if err := os.WriteFile(filepath.Join(dir, "workbuddy-bad.json"), []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	p.reloadAuthDir(dir)
-	if n := len(p.AvailableUIDs()); n != 2 {
-		t.Errorf("坏文件在场时新账号也应入池，账号数=%d want 2", n)
-	}
-}
-
-// TestReloadAuthDirKeepsInFlight 在途请求未结束不剔除：此时删 entry 会连同
-// 刚记上的 credits/冷却一起丢掉，请求结束后也无处记账。
-func TestReloadAuthDirKeepsInFlight(t *testing.T) {
-	dir := t.TempDir()
-	writeAuthFile(t, dir, "u1", "一号")
-	f2 := writeAuthFile(t, dir, "u2", "二号")
-	auths, _ := auth.LoadDir(dir)
-	p := New(filepath.Join(t.TempDir(), "state.json"))
-	defer p.Close()
-	p.SyncToDir(auths)
-
-	if !p.Acquire("u2") {
-		t.Fatal("前置：u2 应在池中")
-	}
-	if err := os.Remove(f2); err != nil {
-		t.Fatal(err)
-	}
-	p.reloadAuthDir(dir)
-	if n := len(p.AvailableUIDs()); n != 2 {
-		t.Errorf("在途请求期间账号数=%d want 2（不该剔除在途账号）", n)
-	}
-
-	p.Release("u2")
-	p.reloadAuthDir(dir)
-	if n := len(p.AvailableUIDs()); n != 1 {
-		t.Errorf("在途结束后账号数=%d want 1（删除应恢复）", n)
-	}
-}
-
 // statusByUID 从 List() 取指定账号状态（同包测试辅助）。
 func statusByUID(t *testing.T, p *Pool, uid string) Status {
 	t.Helper()
@@ -338,4 +196,213 @@ func statusByUID(t *testing.T, p *Pool, uid string) Status {
 	}
 	t.Fatalf("账号 %s 不在池中", uid)
 	return Status{}
+}
+
+func rewriteWatchWeight(t *testing.T, path string, weight int) {
+	t.Helper()
+	stamp := time.Unix(1700000000, 0)
+	raw := []byte(fmt.Sprintf(`{"uid":"u1","accessToken":"private-fixture-token","realm":"cn","weight":%d}`, weight))
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWatchContentFingerprint(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "workbuddy-u1.json")
+	rewriteWatchWeight(t, path, 1)
+	first, ok := dirFingerprint(dir)
+	if !ok || first == "" || strings.Contains(first, "private-fixture-token") || strings.Contains(first, "workbuddy-u1") {
+		t.Fatal("missing or sensitive fingerprint")
+	}
+	rewriteWatchWeight(t, path, 2)
+	second, ok := dirFingerprint(dir)
+	if !ok || first == second {
+		t.Fatal("same length and timestamp hid a changed weight")
+	}
+	if err := os.Chtimes(path, time.Now(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ignored.json"), []byte("unrelated"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if fp, ok := dirFingerprint(dir); !ok || fp != second {
+		t.Fatal("metadata-only change or unrelated JSON caused reload")
+	}
+}
+
+func TestWatchClosesStartupGap(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "workbuddy-u1.json")
+	rewriteWatchWeight(t, path, 1)
+	p := New("")
+	defer p.Close()
+	p.reloadAuthDir(dir)
+	p.Cooldown("u1", CoolSoft, time.Hour, "fixture")
+	rewriteWatchWeight(t, path, 2)
+	stop := p.StartAuthDirWatch(dir)
+	defer stop()
+	if a := p.AuthByUID("u1"); a == nil || a.Weight != 2 {
+		t.Fatal("credential changed before watcher startup was lost")
+	}
+	if !statusByUID(t, p, "u1").Cooling {
+		t.Fatal("watch disrupted cooldown")
+	}
+}
+
+func TestWatchRetriesUntilDirectoryRecovers(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "late-mount")
+	p := New("")
+	defer p.Close()
+	stop := p.startAuthDirWatch(dir, 10*time.Millisecond)
+	defer stop()
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "workbuddy-u1.json")
+	rewriteWatchWeight(t, path+".tmp", 3)
+	if err := os.Rename(path+".tmp", path); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if a := p.AuthByUID("u1"); a != nil && a.Weight == 3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("watch did not resume after startup I/O failure")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); stop() }()
+	}
+	wg.Wait()
+}
+
+func TestWatchDoesNotFollowAccountSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	outside := writeAuthFile(t, t.TempDir(), "outside", "outside")
+	if err := os.Symlink(outside, filepath.Join(dir, "workbuddy-link.json")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	p := New("")
+	defer p.Close()
+	p.reloadAuthDir(dir)
+	if p.AuthByUID("outside") != nil {
+		t.Fatal("watch loaded credentials through a symlink")
+	}
+}
+
+func TestWatchTransientReadFailure(t *testing.T) {
+	dir := t.TempDir()
+	writeAuthFile(t, dir, "u1", "one")
+	p := New("")
+	defer p.Close()
+	auths, err := auth.LoadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.SyncToDir(auths)
+	p.reloadAuthDir(filepath.Join(dir, "unmounted"))
+	if p.AuthByUID("u1") == nil {
+		t.Fatal("I/O failure treated as an empty directory")
+	}
+}
+
+func TestWatchAppliesOncePerContentChange(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "[group] 账号")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "workbuddy-u1.json")
+	rewriteWatchWeight(t, path, 1)
+	p := New("")
+	defer p.Close()
+	var state authWatch
+	state.poll(p, dir)
+	first := p.AuthByUID("u1")
+	if first == nil || first.Weight != 1 {
+		t.Fatal("initial account not loaded")
+	}
+	state.poll(p, dir)
+	if p.AuthByUID("u1") != first {
+		t.Fatal("unchanged credentials were replaced")
+	}
+	rewriteWatchWeight(t, path, 2)
+	state.poll(p, dir)
+	second := p.AuthByUID("u1")
+	if second == nil || second.Weight != 2 {
+		t.Fatal("fixed timestamp update was not loaded")
+	}
+	state.poll(p, filepath.Join(dir, "missing"))
+	if p.AuthByUID("u1") != second {
+		t.Fatal("temporary I/O error replaced active credentials")
+	}
+	state.poll(p, dir)
+	if p.AuthByUID("u1") != second {
+		t.Fatal("unchanged credentials were replaced on recovery")
+	}
+	if err := os.Rename(path, path+".disabled"); err != nil {
+		t.Fatal(err)
+	}
+	state.poll(p, dir)
+	if p.AuthByUID("u1") != nil {
+		t.Fatal("disabled account still loaded")
+	}
+}
+
+func TestWatchSkipsUnsafeFilesAndLoadsRepairs(t *testing.T) {
+	dir := t.TempDir()
+	writeAuthFile(t, dir, "valid", "one")
+	if err := os.Mkdir(filepath.Join(dir, "workbuddy-folder.json"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "workbuddy-u1.json")
+	huge := append([]byte(`{"uid":"u1","accessToken":"fixture","realm":"cn"}`), bytes.Repeat([]byte{' '}, auth.MaxAuthFileBytes)...)
+	if err := os.WriteFile(path, huge, 0600); err != nil {
+		t.Fatal(err)
+	}
+	p := New("")
+	defer p.Close()
+	var state authWatch
+	state.poll(p, dir)
+	valid := p.AuthByUID("valid")
+	if valid == nil || p.AuthByUID("u1") != nil {
+		t.Fatal("invalid file loaded or valid account blocked")
+	}
+	state.poll(p, dir)
+	if p.AuthByUID("valid") != valid {
+		t.Fatal("unchanged invalid file caused repeated reload")
+	}
+	rewriteWatchWeight(t, path, 1)
+	state.poll(p, dir)
+	if p.AuthByUID("u1") == nil {
+		t.Fatal("repaired file was not detected")
+	}
+}
+
+func TestWatchCatchesRealmBackfill(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "workbuddy-legacy.json")
+	if err := os.WriteFile(path, []byte(`{"uid":"legacy","accessToken":"fixture"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p := New("")
+	defer p.Close()
+	var state authWatch
+	state.poll(p, dir)
+	got := p.AuthByUID("legacy")
+	if got == nil || got.RealmStored() != "cn" {
+		t.Fatal("legacy realm not backfilled on first load")
+	}
+	state.poll(p, dir)
+	if p.AuthByUID("legacy") != got {
+		t.Fatal("stale fingerprint caused a redundant reload after realm backfill")
+	}
 }

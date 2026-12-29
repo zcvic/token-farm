@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"workbuddy2api/internal/auth"
-	"workbuddy2api/internal/cst"
 	"workbuddy2api/internal/pool"
 	"workbuddy2api/internal/upstream"
 )
@@ -186,10 +185,10 @@ func TestRunActivityNowSelfCheckDaysNormal(t *testing.T) {
 	s := New(Config{Pool: p, Upstream: up})
 
 	s.RunActivityNow()
-	// streak 命中 1 次 = streak 自检。奖励链已与 activity 解耦（A-5），不再读 reward-state。
-	// （days=3 未达 7d 档，奖励链在签到排程末尾才跑。）
-	if stub.reportCalls.Load() != 1 || stub.streakHits.Load() != 1 {
-		t.Errorf("report_calls=%d streak_hits=%d want 1/1（上报 + 自检，奖励链已移出 activity）", stub.reportCalls.Load(), stub.streakHits.Load())
+	// streak 命中 2 次 = streak 自检 1 次 + 连登奖励读取（GrowthRewardState）1 次
+	// （days=3 未达 7d 档，奖励链停在无达标档，不再发 redeem）。
+	if stub.reportCalls.Load() != 1 || stub.streakHits.Load() != 2 {
+		t.Errorf("report_calls=%d streak_hits=%d want 1/2（上报 + 自检 + 奖励状态读取）", stub.reportCalls.Load(), stub.streakHits.Load())
 	}
 	// days>=1：checkActivityStreak 返回 false（无可疑）。
 	if s.checkActivityStreak(p.AuthByUID("u1")) {
@@ -264,7 +263,7 @@ func TestRunActivityNowSkipsSelfCheckOnReportFail(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// 5 连发上报 + 领猫联动
+// 活跃上报和领养相互独立
 // ---------------------------------------------------------------------------
 
 // activityBurstStub 记录 /v2/report 的每条 requestId/conversationId，并模拟领猫路径
@@ -288,7 +287,6 @@ func (s *activityBurstStub) handler() http.Handler {
 			w.Write([]byte(`{"code":0,"msg":"OK"}`))
 		case "/activity/growth/buddy/info":
 			s.infoCalls.Add(1)
-			// 无猫 → 触发领养路径
 			w.Write([]byte(`{"code":0,"data":{"buddy":null}}`))
 		case "/activity/growth/buddy/agreement":
 			s.agreeCalls.Add(1)
@@ -343,9 +341,8 @@ func TestRunActivityNowBurstSharedCIDIndependentRID(t *testing.T) {
 	}
 }
 
-// TestRunActivityNowBurstTriggersAdopt 无猫账号 5 连发上报后立即重试领养：
-// buddy/first 被调用且返回 ok（豁免 adoptTriedToday 当日防抖）。
-func TestRunActivityNowBurstTriggersAdopt(t *testing.T) {
+// 无猫账号的上报也不能代用户确认协议或开通旅行。
+func TestRunActivityNowNeverAdoptsBuddy(t *testing.T) {
 	fastActivity(t)
 	stub := &activityBurstStub{}
 	srv := httptest.NewServer(stub.handler())
@@ -356,21 +353,13 @@ func TestRunActivityNowBurstTriggersAdopt(t *testing.T) {
 	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
 	s := New(Config{Pool: p, Upstream: up, ActivityReportCount: 5})
 
-	// 先标记当日已试过领养（模拟旅行 09 点已 skip），验证上报后豁免防抖放行。
-	s.markAdoptTried("u1")
 	s.RunActivityNow()
 
 	if n := len(stub.reportBodies); n != 5 {
 		t.Errorf("report bodies=%d want 5", n)
 	}
-	if n := stub.infoCalls.Load(); n != 1 {
-		t.Errorf("buddy/info calls=%d want 1（上报后查有无猫）", n)
-	}
-	if n := stub.firstCalls.Load(); n != 1 {
-		t.Errorf("buddy/first calls=%d want 1（5 连发补满对话量后应重试领养）", n)
-	}
-	if n := stub.agreeCalls.Load(); n != 1 {
-		t.Errorf("buddy/agreement calls=%d want 1", n)
+	if stub.infoCalls.Load() != 0 || stub.firstCalls.Load() != 0 || stub.agreeCalls.Load() != 0 {
+		t.Error("活跃上报不能查询 Buddy、代签协议或领养")
 	}
 }
 
@@ -494,8 +483,8 @@ func TestNextWakeTravelIndependent(t *testing.T) {
 		ActivityHours:  []int{10},
 		KeepaliveHours: []int{22},
 	})
-	at, kinds := s.nextWake(time.Date(2026, 9, 11, 8, 0, 0, 0, cst.Loc))
-	if want := time.Date(2026, 9, 11, 9, 0, 0, 0, cst.Loc); !at.Equal(want) {
+	at, kinds := s.nextWake(time.Date(2026, 9, 11, 8, 0, 0, 0, time.Local))
+	if want := time.Date(2026, 9, 11, 9, 0, 0, 0, time.Local); !at.Equal(want) {
 		t.Errorf("next=%v want %v（旅行 09:00 独立时点）", at, want)
 	}
 	if len(kinds) != 1 || kinds[0] != taskTravel {
@@ -511,8 +500,8 @@ func TestNextWakeActivityIndependent(t *testing.T) {
 		ActivityHours:  []int{10},
 		KeepaliveHours: []int{22},
 	})
-	at, kinds := s.nextWake(time.Date(2026, 9, 11, 9, 30, 0, 0, cst.Loc))
-	if want := time.Date(2026, 9, 11, 10, 0, 0, 0, cst.Loc); !at.Equal(want) {
+	at, kinds := s.nextWake(time.Date(2026, 9, 11, 9, 30, 0, 0, time.Local))
+	if want := time.Date(2026, 9, 11, 10, 0, 0, 0, time.Local); !at.Equal(want) {
 		t.Errorf("next=%v want %v（活跃 10:00 独立时点）", at, want)
 	}
 	if len(kinds) != 1 || kinds[0] != taskActivity {
@@ -528,9 +517,9 @@ func TestNextWakeTravelDisabled(t *testing.T) {
 		TravelDisabled: true,
 		KeepaliveHours: []int{22},
 	})
-	at, kinds := s.nextWake(time.Date(2026, 9, 11, 8, 0, 0, 0, cst.Loc))
+	at, kinds := s.nextWake(time.Date(2026, 9, 11, 8, 0, 0, 0, time.Local))
 	// 旅行禁用 → 09:00 旅行时点不应出现，最近的是 09:00 签到（同小时但签到未禁用）。
-	if want := time.Date(2026, 9, 11, 9, 0, 0, 0, cst.Loc); !at.Equal(want) {
+	if want := time.Date(2026, 9, 11, 9, 0, 0, 0, time.Local); !at.Equal(want) {
 		t.Errorf("next=%v want %v", at, want)
 	}
 	if !hasKind(kinds, taskCheckin) {
@@ -551,8 +540,8 @@ func TestNextWakeActivityDisabled(t *testing.T) {
 		SchoolDisabled:   true,
 		CatDisabled:      true,
 	})
-	at, kinds := s.nextWake(time.Date(2026, 9, 11, 9, 30, 0, 0, cst.Loc))
-	if want := time.Date(2026, 9, 11, 21, 0, 0, 0, cst.Loc); !at.Equal(want) {
+	at, kinds := s.nextWake(time.Date(2026, 9, 11, 9, 30, 0, 0, time.Local))
+	if want := time.Date(2026, 9, 11, 21, 0, 0, 0, time.Local); !at.Equal(want) {
 		t.Errorf("next=%v want %v（活跃禁用 → 跳过 10:00）", at, want)
 	}
 	if hasKind(kinds, taskActivity) {
@@ -569,8 +558,8 @@ func TestCheckinDisabledTravelStillRuns(t *testing.T) {
 		ActivityHours:   []int{10},
 		KeepaliveHours:  []int{22},
 	})
-	at, kinds := s.nextWake(time.Date(2026, 9, 11, 8, 0, 0, 0, cst.Loc))
-	if want := time.Date(2026, 9, 11, 9, 0, 0, 0, cst.Loc); !at.Equal(want) {
+	at, kinds := s.nextWake(time.Date(2026, 9, 11, 8, 0, 0, 0, time.Local))
+	if want := time.Date(2026, 9, 11, 9, 0, 0, 0, time.Local); !at.Equal(want) {
 		t.Errorf("next=%v want %v（签到禁用，旅行 09:00 照跑）", at, want)
 	}
 	if hasKind(kinds, taskCheckin) {
@@ -609,8 +598,8 @@ func TestNextWakeSameHourTravelAndCheckin(t *testing.T) {
 		ActivityHours:  []int{10},
 		KeepaliveHours: []int{22},
 	})
-	at, kinds := s.nextWake(time.Date(2026, 9, 11, 8, 0, 0, 0, cst.Loc))
-	if want := time.Date(2026, 9, 11, 9, 0, 0, 0, cst.Loc); !at.Equal(want) {
+	at, kinds := s.nextWake(time.Date(2026, 9, 11, 8, 0, 0, 0, time.Local))
+	if want := time.Date(2026, 9, 11, 9, 0, 0, 0, time.Local); !at.Equal(want) {
 		t.Errorf("next=%v want %v", at, want)
 	}
 	if !hasKind(kinds, taskCheckin) || !hasKind(kinds, taskTravel) {

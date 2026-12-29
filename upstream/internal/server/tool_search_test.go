@@ -45,6 +45,7 @@ func newSearchUpstream(t *testing.T, rec *searchRecorder, responses ...string) *
 		})},
 		ChatBaseCN:            "https://fake.example",
 		BillingBaseCN:         "https://fake.example",
+		GlobalEnabled:         true,
 		AgentToolBaseOverride: "https://fake.example",
 	}
 }
@@ -106,21 +107,6 @@ func TestToolSearchBadFreshness(t *testing.T) {
 	}
 }
 
-// TestToolSearchBodyTooLarge 入站体超过 server.max_payload_bytes 时回 413
-// payload_too_large（此前这里用 json.NewDecoder(r.Body) 直读，没有上限）。
-func TestToolSearchBodyTooLarge(t *testing.T) {
-	h := newSearchHandler(&upstream.Client{})
-	h.cfg.MaxPayloadBytes = 32
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, searchReq(`{"query":"`+strings.Repeat("x", 64)+`"}`))
-	if rec.Code != http.StatusRequestEntityTooLarge {
-		t.Fatalf("want 413, got %d body=%s", rec.Code, rec.Body.String())
-	}
-	if !strings.Contains(rec.Body.String(), "payload_too_large") {
-		t.Fatalf("body 缺少 payload_too_large: %s", rec.Body.String())
-	}
-}
-
 func TestToolSearchBlockedDomainsAppended(t *testing.T) {
 	rec := &searchRecorder{}
 	up := newSearchUpstream(t, rec, searchOK)
@@ -145,7 +131,7 @@ func TestToolSearchBlockedDomainsAppended(t *testing.T) {
 	}
 }
 
-func TestToolSearchRotatesOnQuota15001(t *testing.T) {
+func TestToolSearchStopsOnQuota15001(t *testing.T) {
 	rec := &searchRecorder{}
 	up := newSearchUpstream(t, rec,
 		`{"code":15001,"msg":"quota_web_search"}`,
@@ -155,27 +141,15 @@ func TestToolSearchRotatesOnQuota15001(t *testing.T) {
 		&auth.Auth{UID: "u2", AccessToken: "at2", ExpiresAt: 9999999999})
 	res := httptest.NewRecorder()
 	h.ServeHTTP(res, searchReq(`{"query":"q"}`))
-	if res.Code != http.StatusOK {
-		t.Fatalf("want 200 after rotate, got %d body=%s", res.Code, res.Body.String())
+	if res.Code != http.StatusTooManyRequests || rec.callCount() != 1 || !strings.Contains(res.Body.String(), "quota_web_search") {
+		t.Fatalf("quota refusal was replayed: status=%d calls=%d body=%s", res.Code, rec.callCount(), res.Body)
 	}
-	if rec.callCount() != 2 {
-		t.Fatalf("want 2 upstream calls (rotate), got %d", rec.callCount())
-	}
-	var out struct {
-		Code    int `json:"code"`
-		Results []struct {
-			URL string `json:"url"`
-		} `json:"results"`
-	}
-	if err := json.Unmarshal(res.Body.Bytes(), &out); err != nil {
-		t.Fatal(err)
-	}
-	if out.Code != 0 || len(out.Results) != 1 {
-		t.Fatalf("want code=0 with 1 result, got %+v", out)
+	if n := len(h.cfg.Pool.AvailableUIDsForRealm("")); n != 1 {
+		t.Fatalf("unrelated account affected: %d available", n)
 	}
 }
 
-func TestToolSearchQuotaAllExhausted429(t *testing.T) {
+func TestToolSearchQuotaErrorShape(t *testing.T) {
 	rec := &searchRecorder{}
 	up := newSearchUpstream(t, rec, `{"code":15001,"msg":"quota_web_search"}`)
 	h := newSearchHandler(up,
@@ -193,9 +167,8 @@ func TestToolSearchQuotaAllExhausted429(t *testing.T) {
 	if out["code"] != "quota_web_search" {
 		t.Fatalf("want quota_web_search, got %v", out["code"])
 	}
-	// MaxRotate=3：两个号都冷却后第三轮 pick nil 提前终止 → 上游最多 2 次调用。
-	if rec.callCount() != 2 {
-		t.Fatalf("want 2 upstream calls, got %d", rec.callCount())
+	if rec.callCount() != 1 || out["tried"] != float64(1) {
+		t.Fatalf("want one dispatch and one reported attempt: calls=%d body=%s", rec.callCount(), res.Body)
 	}
 }
 
@@ -216,18 +189,19 @@ func TestToolSearchQuotaCooldownApplied(t *testing.T) {
 	}
 }
 
-func TestToolSearchGlobalAccountSkipped(t *testing.T) {
+func TestToolSearchGlobalAccountSearched(t *testing.T) {
 	rec := &searchRecorder{}
 	up := newSearchUpstream(t, rec, searchOK)
-	// 池里只有 global 号：不试错，直接 503（agenttool global 域未验证）。
+	// global realm 已支持：agenttool 域按账号 realm 分域（global → workbuddy.ai，
+	// 两域端点均已探针验证存在）。global 号应正常搜索。
 	h := newSearchHandler(up, &auth.Auth{UID: "g1", AccessToken: "at1", ExpiresAt: 9999999999, Domain: "www.workbuddy.ai"})
 	res := httptest.NewRecorder()
 	h.ServeHTTP(res, searchReq(`{"query":"q"}`))
-	if res.Code != http.StatusServiceUnavailable {
-		t.Fatalf("want 503 for global-only pool, got %d body=%s", res.Code, res.Body.String())
+	if res.Code != http.StatusOK {
+		t.Fatalf("want 200 for global account, got %d body=%s", res.Code, res.Body.String())
 	}
-	if rec.callCount() != 0 {
-		t.Fatalf("global account must not be sent upstream, got %d calls", rec.callCount())
+	if rec.callCount() != 1 {
+		t.Fatalf("want 1 upstream call, got %d", rec.callCount())
 	}
 }
 

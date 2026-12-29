@@ -3,7 +3,7 @@
 package pool
 
 import (
-	"log"
+	"maps"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,10 +13,18 @@ import (
 )
 
 type Pool struct {
-	mu      sync.RWMutex
-	byUID   map[string]*entry
-	stateFp string
-	dirty   atomic.Bool // 内存有变更待落盘
+	// snapshotMu 仅串行化监听扫描和重登时的凭据复核，不阻塞普通选号。
+	snapshotMu sync.Mutex
+	// quarantined 保存损坏和改名停用文件的状态，不提供给请求或任务。
+	quarantined map[string]*entry
+	// 切到单账号模式或移除主号时，按版本等待原有请求结束。
+	draining      map[string]map[*entry]struct{}
+	mu            sync.RWMutex
+	byUID         map[string]*entry
+	singleAccount bool
+	primary       map[string]string // 按版本固定的 UID，与持久化状态一起恢复
+	stateFp       string
+	dirty         atomic.Bool // 内存有变更待落盘
 	// store 池状态快照镜像（redisstore.Store）；nil = 无需镜像（未配置 Redis / Noop 之外也可能 nil）。
 	// SaveState/LoadState 经它接线，与本地 state.json 并存作启动恢复备份。
 	store StoreSnapshotter
@@ -34,10 +42,7 @@ type Pool struct {
 	// 除非没有别的候选（否则阈值设高会直接 503）。`credits > 0` 才判断 —— 0 同时
 	// 表示「还没同步到余额」，启动时不能因此把整池排除。0 = 关闭（默认）。
 	creditFloor int64
-	// expiryWindow / expiringFirst 临期积分优先（参考仓 #610）：签到查余额时已经拿到
-	// 每笔套餐的到期时刻，开启后新会话只在「最早到期那一天」的候选里抽签，让即将
-	// 作废的积分先花掉。默认关闭；已绑定会话（粘性）不受影响，窗口为 0 时整体不生效。
-	// 与 weightOf 里既有的 expiringWeight（按临期占比加权）正交：那个始终生效。
+	// 临期窗口为零时连历史分桶的权重也关闭。强优先仅在显式开启时生效。
 	expiryWindow  time.Duration
 	expiringFirst bool
 	// costExploreInterval costTier 条件探索窗口（issue #136 方案 a′，SetCostExploreInterval
@@ -91,6 +96,7 @@ type Pool struct {
 func New(stateFp string) *Pool {
 	p := &Pool{
 		byUID:              map[string]*entry{},
+		expiryWindow:       168 * time.Hour,
 		stateFp:            stateFp,
 		breakerThreshold:   defaultBreakerThreshold,
 		breakerCooldown:    defaultBreakerCooldown,
@@ -162,30 +168,6 @@ func (p *Pool) creditFloorOKLocked(e *entry) bool {
 		return true
 	}
 	return e.credits >= p.creditFloor
-}
-
-// SetExpiryPolicy 注入临期积分优先策略（main 从 config 解析后调用）。
-// window 为 0（或负）时该功能整体不生效：没有窗口就没有「临期」的定义，
-// 也就没有可比较的最早到期日；enabled=false 时不改变既有选号行为。
-func (p *Pool) SetExpiryPolicy(window time.Duration, enabled bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if window < 0 {
-		window = 0
-	}
-	p.expiryWindow = window
-	p.expiringFirst = enabled && window > 0
-}
-
-// SetExpiryFirstAt 记录窗口内最早一笔临期积分的到期时刻（Unix 秒，0 = 未知）。
-// 由签到/余额查询路径写入（buckets.FirstExpiryAt）；重启后未重新查询前为 0，
-// 选号按「没有到期数据」处理，退回原有的加权抽签，不猜时间。
-func (p *Pool) SetExpiryFirstAt(uid string, at int64) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if e, ok := p.byUID[uid]; ok {
-		e.creditsExpiringAt = at
-	}
 }
 
 // SetCostExploreInterval 注入 costTier 条件探索窗口（main 从 config 解析后调用，
@@ -264,9 +246,14 @@ func (p *Pool) SetMaxInFlightGlobal(n int) {
 }
 
 // inFlightLimit 报告账号的生效在途上限（global 分档优先，回落 maxInFlight）；
-// 0 = 不限。调用方需已持 p.mu（或快照过 limit，见 Acquire 注释）。
+// 0 = 不限。调用方需已持 p.mu。启用保留积分的账号单独限制为 1。
 func (p *Pool) inFlightLimit(e *entry) int {
-	if p.maxInFlightGlobal > 0 && e.a.Realm() == "global" {
+	// Serialize protected generations within this process. A later request
+	// must not be admitted against the same concurrent balance check.
+	if e.a.CreditReserve > 0 {
+		return 1
+	}
+	if p.maxInFlightGlobal > 0 && e.a.NativeRealm() == "global" {
 		return p.maxInFlightGlobal
 	}
 	return p.maxInFlight
@@ -284,38 +271,103 @@ func (p *Pool) SetStore(s StoreSnapshotter) {
 // 名额用 entry.inFlight 原子自增，满额返回 false。上限按账号 realm 分档
 // （global 档 maxInFlightGlobal，P1-1；未设置回落 maxInFlight）。
 func (p *Pool) Acquire(uid string) bool {
+	return p.acquire(uid, nil) != nil
+}
+
+// Lease couples the reservation to the selected account and its actual entry.
+// Removing and re-adding a UID cannot charge the replacement for an old release.
+func (p *Pool) Lease(a *auth.Auth) func() {
+	if a == nil {
+		return nil
+	}
+	e := p.acquire(a.UID, a)
+	if e == nil {
+		return nil
+	}
+	return sync.OnceFunc(func() { p.release(e) })
+}
+
+func (p *Pool) acquire(uid string, selected *auth.Auth) *entry {
 	p.mu.RLock()
-	e, ok := p.byUID[uid]
-	if !ok {
-		p.mu.RUnlock()
-		return false
+	defer p.mu.RUnlock()
+	e := p.selectedLocked(uid, selected)
+	if e == nil || !e.a.RealmAllowed() {
+		return nil
+	}
+	if p.singleAccount && (p.primaryLocked(e.a.NativeRealm()) != e || !e.healthy(time.Now())) {
+		return nil
 	}
 	limit := p.inFlightLimit(e)
-	p.mu.RUnlock()
-	if limit <= 0 {
-		// 不限：计数仍累加（供状态观测），但永不拒绝。
-		e.inFlight.Add(1)
-		return true
-	}
 	for {
 		cur := e.inFlight.Load()
-		if cur >= int64(limit) {
-			return false
+		if limit > 0 && cur >= int64(limit) {
+			return nil
 		}
 		if e.inFlight.CompareAndSwap(cur, cur+1) {
-			return true
+			return e
 		}
 	}
+}
+
+// selectedLocked 在同一把锁内检查请求持有的对象是否仍属于此账号。
+// nil 供旧的 UID 管理入口使用。请求回写须传最初选号时使用的对象。
+// guard 仅接受 Auth.AccessUnchanged 的本地复核，不能在其中回调 Pool。
+func (p *Pool) selectedLocked(uid string, selected *auth.Auth, guard ...func() bool) *entry {
+	e := p.byUID[uid]
+	if e == nil || (selected != nil && e.a != selected) {
+		return nil
+	}
+	for _, current := range guard {
+		if current != nil && !current() {
+			return nil
+		}
+	}
+	return e
 }
 
 // Release 释放一个在途名额。幂等减到 0 为止（防重复释放扣成负数）。
 func (p *Pool) Release(uid string) {
 	p.mu.RLock()
-	e, ok := p.byUID[uid]
+	e := p.byUID[uid]
+find:
+	for _, pending := range p.draining {
+		for old := range pending {
+			if old.a.UID == uid {
+				e = old
+				break find
+			}
+		}
+	}
 	p.mu.RUnlock()
-	if !ok {
+	if e != nil {
+		p.release(e)
+	}
+}
+
+func (p *Pool) release(e *entry) {
+	// 排空标记和最后一个租约一并移除。不能先把计数减到零再删除标记，
+	// 否则同一条目刚接到的新租约也会被误判为旧主号的在途请求。
+	p.mu.RLock()
+	if len(p.draining) == 0 {
+		e.release()
+		p.mu.RUnlock()
 		return
 	}
+	p.mu.RUnlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e.release()
+	if e.inFlight.Load() == 0 {
+		for realm, pending := range p.draining {
+			delete(pending, e)
+			if len(pending) == 0 {
+				delete(p.draining, realm)
+			}
+		}
+	}
+}
+
+func (e *entry) release() {
 	for {
 		cur := e.inFlight.Load()
 		if cur <= 0 {
@@ -325,6 +377,39 @@ func (p *Pool) Release(uid string) {
 			return
 		}
 	}
+}
+
+// 已删除的账号不再参与任何查询，旧请求结束前也不能给本版本建立新主号。
+func (p *Pool) drainLocked(e *entry) {
+	if e.inFlight.Load() == 0 {
+		return
+	}
+	for _, pending := range p.draining {
+		if _, tracked := pending[e]; tracked {
+			return // 修复隔离文件时仍按原请求的版本等待
+		}
+	}
+	if p.draining == nil {
+		p.draining = make(map[string]map[*entry]struct{})
+	}
+	realm := e.a.NativeRealm()
+	if p.draining[realm] == nil {
+		p.draining[realm] = make(map[*entry]struct{})
+	}
+	p.draining[realm][e] = struct{}{}
+}
+
+func (p *Pool) heldStateLocked(realm string) string {
+	if !p.singleAccount {
+		return ""
+	}
+	if len(p.draining[realm]) > 0 {
+		return "busy"
+	}
+	if p.quarantined[p.primary[realm]] != nil {
+		return "unavailable"
+	}
+	return ""
 }
 
 // SetRandomSource 仅供测试注入确定性随机源；生产代码不应调用。
@@ -342,72 +427,140 @@ func (p *Pool) Add(a *auth.Auth) {
 	p.upsertLocked(a)
 }
 
-// SyncToDir 用最新扫描结果对齐池：新账号加入、消失的账号剔除（状态保留）。
-// 剔除结果持久化回 state.json，避免已删账号在下次启动时被 load() 复活。
+// stateEntriesLocked 隔离账号只进入持久化和目录核对，其他读写只使用 byUID。
+func (p *Pool) stateEntriesLocked() map[string]*entry {
+	if len(p.quarantined) == 0 {
+		return p.byUID
+	}
+	all := maps.Clone(p.byUID)
+	maps.Copy(all, p.quarantined)
+	return all
+}
+
+// SyncToDir 传入完整清单。监听侧另外提供损坏与临时停用的文件。
 func (p *Pool) SyncToDir(auths []*auth.Auth) {
-	p.syncToDir(auths, false)
+	p.syncToDir(auths, nil, nil)
 }
 
-// SyncToDirAddOnly 本轮只做 upsert，**不剔除任何账号**。
-//
-// 用于「本轮扫到了解析/读取失败的文件」：半写文件（SaveAtomic 瞬间）会被当成
-// 「文件已删」，而剔除结果会持久化，下次启动也不复活。失败的这一轮先按「只增
-// 不删」处理，下一轮扫干净了再走正常对齐。
-func (p *Pool) SyncToDirAddOnly(auths []*auth.Auth) {
-	p.syncToDir(auths, true)
-}
-
-// syncToDir 是 SyncToDir / SyncToDirAddOnly 的共同实现。
-//
-// addOnly=true 时跳过整个剔除阶段。false 时剔除前逐个检查在途请求：账号文件
-// 这一轮没扫到、但仍有请求在用这个 entry，先留着——此时删掉会丢掉刚记上的
-// credits/冷却状态，在途请求结束后也没有 entry 可记账。
-func (p *Pool) syncToDir(auths []*auth.Auth, addOnly bool) {
+func (p *Pool) syncToDir(auths []*auth.Auth, rejected, disabled map[string]bool) {
+	latest := make(map[string]*auth.Auth, len(auths))
+	for _, a := range auths {
+		latest[a.UID] = a
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	seen := make(map[string]bool, len(auths))
-	for _, a := range auths {
-		seen[a.UID] = true
-		p.upsertLocked(a)
-	}
-	if addOnly {
-		return
-	}
 	changed := false
-	for uid, e := range p.byUID {
-		if seen[uid] {
-			continue
+	for uid, e := range p.stateEntriesLocked() {
+		// 旧快照没有 file_id。对暂时找不到对应凭据的旧记录先保留状态，
+		// 全部文件可读后再核对，避免升级时误删冷却或停用标记。
+		unknown := e.fileID == "" && latest[uid] == nil
+		broken := rejected[e.fileID] || (unknown && len(rejected) > 0)
+		paused := disabled[e.fileID] || (unknown && len(disabled) > 0)
+		if broken || paused {
+			delete(latest, uid)
+			// 只有明确停用才交还主号名额。解析失败或两种文件并存时保持原绑定。
+			if paused && !broken {
+				for realm, primary := range p.primary {
+					if primary == uid {
+						delete(p.primary, realm)
+						changed = true
+					}
+				}
+			}
+			if p.quarantined[uid] != nil {
+				continue
+			}
+			p.quarantineLocked(e)
+			changed = true
+		} else if latest[uid] == nil {
+			p.drainLocked(e)
+			delete(p.byUID, uid)
+			delete(p.quarantined, uid)
+			for realm, primary := range p.primary {
+				if primary == uid {
+					delete(p.primary, realm)
+				}
+			}
+			changed = true
 		}
-		if e.inFlight.Load() > 0 {
-			log.Printf("WARN: [pool] %s 本轮未扫到但仍有在途请求，暂不剔除", uid)
-			continue
-		}
-		delete(p.byUID, uid)
-		changed = true
+	}
+	for _, a := range latest {
+		p.upsertLocked(a)
 	}
 	if changed {
 		p.saveLocked()
+	} else {
+		p.ensureInitialStateLocked()
 	}
 }
 
-// upsertLocked 更新或插入单个账号；已存在则原地采纳更新的凭证字段
-// （auth.AdoptNewer，令牌只向「更新」方向走），保留 credits/cooling 等运行状态。
+// upsertLocked 更新或插入单个账号；已存在则只换凭证、保留 credits/cooling 状态。
 // 调用方必须已持有 p.mu；Add 与 SyncToDir 共用此 upsert 逻辑。
 func (p *Pool) upsertLocked(a *auth.Auth) {
-	if e, ok := p.byUID[a.UID]; ok {
-		// 已在池：原地采纳磁盘上更新的字段，**不换 *Auth 指针**——在途请求与令牌刷新
-		// 共享这个对象，换指针会把刚刷新的令牌盖回文件里的旧值（热重载每 5s 一轮，
-		// 撞上刷新窗口的机会不小）。credits/cooling 等运行状态本就挂在 entry 上。
-		beforeAT := e.a.AccessTokenValue()
-		e.a.AdoptNewer(a)
-		// 换上更新凭证（典型为面板重登 / 外部重新登录后落盘）⇒ RT 链路重新被证明：
-		// 撤掉 12153 连坐计数。只清「令牌确实换了」这一种，昵称 / 线路 / 权重等
-		// 非令牌字段的采纳不算复活（issue #370）。不撤的话重登后的号还挂着连败计数，
-		// 再撞一次 12153 就被禁用，永远等不到那次能清它的 refresh。
-		if e.a.AccessTokenValue() != beforeAT {
-			p.clearSessionDeadLocked(e)
+	e := p.byUID[a.UID]
+	if e == nil {
+		e = p.quarantined[a.UID]
+	}
+	if e == nil {
+		e = &entry{}
+	}
+	now := time.Now()
+	if e.a != nil {
+		// 另一个进程已换发，同进程可能先在原对象上采纳了新令牌。
+		p.observeRefreshLocked(e, e.observeSession(e.a), now)
+		if e.a.SameLoadedFile(a) {
+			return // 无关账号文件变化不能让本账号在途的凭据复核失效
 		}
+	}
+	billingID := ScopeOf(a).billingID()
+	timing := e.observeSession(a)
+	if e.billingID == billingID && e.olderRefresh(timing.RefreshTiming, now) {
+		p.quarantineRollbackLocked(e, a.FilePath)
 		return
 	}
-	p.byUID[a.UID] = &entry{a: a}
+	delete(p.quarantined, a.UID)
+	p.byUID[a.UID] = e
+	if e.a != nil && (e.a.EnterpriseID != a.EnterpriseID || e.a.NativeRealm() != a.NativeRealm() ||
+		e.a.AccessTokenValue() != a.AccessTokenValue()) {
+		p.drainLocked(e)
+	}
+	for realm, uid := range p.primary {
+		if uid == a.UID && realm != a.NativeRealm() {
+			delete(p.primary, realm)
+			p.dirty.Store(true)
+		}
+	}
+	if e.creditExpiry != nil && e.a != a {
+		// 更换账号对象时不沿用绑定原会话的临期信息。
+		e.creditExpiry, e.creditsExpiring = nil, 0
+		p.dirty.Store(true)
+	}
+	if e.billingID != "" && e.billingID != billingID {
+		// 计费归属已经改变，不能继续展示之前的余额或使用旧的免费模型证据。
+		// 人工停用、明确限流、登录禁用和保护暂停均保持原状。
+		e.credits, e.creditsExpiring = 0, 0
+		e.balanceVersion++
+		e.modelCost = nil
+		if !e.disabled {
+			e.resetSessionFailures() // 另一版本或企业不会继承尚未达阈值的凭据失败。
+		}
+		e.refreshAt = nil
+		p.dirty.Store(true)
+	}
+	e.billingID = billingID
+	if e.refreshAt == nil && !e.disabled && e.sessionDeadFails > 0 {
+		// 旧快照没有记录失败对应的续期时间。首次只补齐基线，留下原有
+		// 计数，下一次启动才能区分是否在进程停止期间完成了续期。
+		p.dirty.Store(true)
+	}
+	p.observeRefreshLocked(e, timing, now)
+	if e.refreshAt == nil && timing.SucceededAt == 0 {
+		e.refreshAt = new(int64)
+	}
+	e.a = a
+	fileID := authFileID(a.FilePath)
+	if e.fileID != "" && e.fileID != fileID {
+		p.dirty.Store(true)
+	}
+	e.fileID = fileID
 }

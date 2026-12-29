@@ -1,10 +1,12 @@
 package main
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"workbuddy2api/internal/upstream"
@@ -13,6 +15,7 @@ import (
 // issue #379：面板改 config.json 的 proxies 段后，上游不重启也要能解析新线路；
 // 解析失败时保留旧表。
 func TestReloadProxyConfig(t *testing.T) {
+	t.Setenv("WB2A_PROXIES", "")
 	upstream.ConfigureProxies(nil)
 	t.Cleanup(func() { upstream.ConfigureProxies(nil) })
 
@@ -25,9 +28,8 @@ func TestReloadProxyConfig(t *testing.T) {
 		}
 	}
 
-	up := &upstream.Client{}
 	write(`{"proxies":{"route-a":"socks5h://user:pass@a.example:1080"}}`)
-	if !reloadProxyConfig(path, up) {
+	if !reloadProxyConfig(path) {
 		t.Fatal("首次热重载失败")
 	}
 	if names := upstream.RouteNames(); len(names) != 1 || names[0] != "route-a" {
@@ -44,7 +46,7 @@ func TestReloadProxyConfig(t *testing.T) {
 
 	// 改地址：必须重建 transport，不能复用旧代理连接池。
 	write(`{"proxies":{"route-a":"http://b.example:8080"}}`)
-	if !reloadProxyConfig(path, up) {
+	if !reloadProxyConfig(path) {
 		t.Fatal("第二次热重载失败")
 	}
 	tr2, err := upstream.TransportFor("route-a")
@@ -58,7 +60,7 @@ func TestReloadProxyConfig(t *testing.T) {
 
 	// 坏配置：返回失败，旧线路仍在（不能把正在服务的表清空）。
 	write(`{"proxies":`)
-	if reloadProxyConfig(path, up) {
+	if reloadProxyConfig(path) {
 		t.Fatal("坏配置应返回 false")
 	}
 	if names := upstream.RouteNames(); len(names) != 1 || names[0] != "route-a" {
@@ -66,47 +68,103 @@ func TestReloadProxyConfig(t *testing.T) {
 	}
 }
 
-// 改 config.json 的设备令牌配置后，最接近的热重载入口（轮询 config.json）也要
-// 原子更新 Client 的设备令牌配置并重新装配供给器。
-func TestReloadConfigAppliesDeviceTokenConfig(t *testing.T) {
-	upstream.ConfigureProxies(nil)
-	t.Cleanup(func() { upstream.ConfigureProxies(nil) })
-
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.json")
-	raw := `{"upstream":{"device_token":"v3:cfg","device_token_intl":true,"device_token_sdk_dir":"/opt/turing-sdk","device_token_node":"node"}}`
-	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
-		t.Fatal(err)
+// 面板在权重非 100 / 停用线路时会写对象形；上游必须也能读，否则整份配置解析失败。
+func TestProxyTableAcceptsObjectAndString(t *testing.T) {
+	var cfg struct {
+		Proxies ProxyTable `json:"proxies"`
 	}
-	up := &upstream.Client{}
-	if !reloadProxyConfig(path, up) {
-		t.Fatal("热重载失败")
+	raw := `{"proxies":{"a":"http://a.example:8080",` +
+		`"b":{"url":"socks5h://user:pass@b.example:1080","weight":30},` +
+		`"off":{"url":"http://off.example:8080","enabled":false}}}`
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		t.Fatalf("对象形线路表解析失败：%v", err)
 	}
-	if !up.DeviceTokenIntlEnabled() {
-		t.Error("device_token_intl 未热生效")
+	if got := cfg.Proxies["a"]; got != "http://a.example:8080" {
+		t.Errorf("字符串形地址不对：%q", got)
 	}
-	st := up.DeviceTokenStatus()
-	if st.Mode != "config" || st.TokenPrefix != "v3:c…" {
-		t.Errorf("device token status = %+v", st)
+	if got := cfg.Proxies["b"]; got != "socks5h://user:pass@b.example:1080" {
+		t.Error("对象形地址不对")
 	}
-	if st.Auto == nil || !st.Auto.Enabled || st.Auto.SDKDir != "/opt/turing-sdk" || st.Auto.Node != "node" {
-		t.Errorf("feeder 配置未热生效: %+v", st.Auto)
+	if _, ok := cfg.Proxies["off"]; ok {
+		t.Error("停用的线路仍被加载")
 	}
 }
 
-// 面板对象形线路表也要能通过 config 解析（与 internal/upstream 的兼容层同一口径）。
-func TestConfigAcceptsProxyObjectForm(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.json")
-	raw := `{"proxies":{"route-a":{"url":"http://a.example:8080","weight":30,"enabled":false}}}`
-	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+func TestReloadLastRouteDisabledAndRestored(t *testing.T) {
+	t.Setenv("WB2A_PROXIES", "")
+	t.Cleanup(func() { upstream.ConfigureProxies(nil) })
+	path := filepath.Join(t.TempDir(), "config.json")
+	load := func(value string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(`{"proxies":{"only":`+value+`}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if !reloadProxyConfig(path) {
+			t.Fatal("重载失败")
+		}
+	}
+	checkDisabled := func() {
+		t.Helper()
+		if len(upstream.RouteNames()) != 0 {
+			t.Fatal("最后一条线路已停用，应清空线路表")
+		}
+		if tr, err := upstream.TransportFor("only"); err == nil || tr != nil {
+			t.Fatal("绑定停用线路不得沿用旧连接或改为直连")
+		}
+	}
+	load(`"http://original.example:8080"`)
+	first, err := upstream.TransportFor("only")
+	if err != nil || first == nil {
+		t.Fatal("新线路不可用")
+	}
+	load(`{"url":"http://original.example:8080","enabled":false}`)
+	checkDisabled()
+	load(`{"url":"http://new.example:8080","enabled":true}`)
+	restored, err := upstream.TransportFor("only")
+	if err != nil || restored == nil || restored == first {
+		t.Fatal("重新启用时应创建新连接池")
+	}
+	t.Setenv("WB2A_PROXIES", `{"only":{"url":"http://env.example:8080","enabled":false}}`)
+	load(`"http://original.example:8080"`)
+	checkDisabled()
+}
+
+func TestInvalidProxyConfigHidesAddress(t *testing.T) {
+	t.Setenv("WB2A_PROXIES", "")
+	path := filepath.Join(t.TempDir(), "config.json")
+	for _, value := range []string{
+		`{"url":"http://user:secret@host:badport"}`,
+		`{"url":"http://user:secret@"}`,
+		`{"url":"http://user:secret@host","enabled":"false"}`,
+	} {
+		cfg := `{"proxies":{"ok":"http://ok.example:80","broken":` + value + `}}`
+		if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(path); err == nil || strings.Contains(err.Error(), "secret") {
+			t.Fatal("无效配置应返回不含代理凭据的错误")
+		}
+	}
+}
+
+func TestPanelProxyTemplatesDoNotPreventStartup(t *testing.T) {
+	t.Setenv("WB2A_PROXIES", "")
+	t.Cleanup(func() { upstream.ConfigureProxies(nil) })
+	path := filepath.Join(t.TempDir(), "config.json")
+	cfg := `{"proxies":{
+		"legacy":"socks5://demo_{account}:secret@gw.example:10000",
+		"encoded":{"url":"socks5://demo_%7baccount%7D:secret@gw.example:10000","weight":30},
+		"normal":"http://user:pw%7Baccount%7D@ok.example:80"
+	}}`
+	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := Load(path)
-	if err != nil {
-		t.Fatalf("对象形 proxies 解析失败：%v", err)
+	if !reloadProxyConfig(path) || strings.Join(upstream.RouteNames(), ",") != "normal" {
+		t.Fatal("模板不能影响普通线路加载，也不能误判密码里的字面值")
 	}
-	if got := cfg.Proxies["route-a"]; got != "http://a.example:8080" {
-		t.Errorf("proxies[route-a]=%q", got)
+	for _, name := range []string{"legacy", "encoded"} {
+		if tr, err := upstream.TransportFor(name); err == nil || tr != nil {
+			t.Fatalf("上游不能直接使用模板线路 %s 或回落直连", name)
+		}
 	}
 }

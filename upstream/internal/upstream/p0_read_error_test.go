@@ -53,7 +53,7 @@ func TestDoJSONReadErrorNotClassified(t *testing.T) {
 	})
 	a := &auth.Auth{AccessToken: "at"}
 	// 走一个真实 doJSON 调用链（billingJSON → doJSON）。
-	_, err := c.billingJSON(a, http.MethodGet, "/v2/billing/meter/get-user-resource", nil)
+	_, err := c.billingJSON(a, http.MethodPost, resourceSummaryPath, map[string]any{})
 	if err == nil {
 		t.Fatal("want error on body read failure, got nil")
 	}
@@ -75,7 +75,7 @@ func TestDoJSONReadErrorOnSuccessStatus(t *testing.T) {
 		return readErrResp(200, `{"code":0,"data":{"cre`), nil
 	})
 	a := &auth.Auth{AccessToken: "at"}
-	_, err := c.billingJSON(a, http.MethodGet, "/v2/billing/meter/get-user-resource", nil)
+	_, err := c.billingJSON(a, http.MethodPost, resourceSummaryPath, map[string]any{})
 	if err == nil {
 		t.Fatal("want error on body read failure at 200, got nil")
 	}
@@ -96,7 +96,7 @@ func TestChatStreamReadErrorNotClassified(t *testing.T) {
 		return readErrResp(500, `{"code":0,"msg":"rate limit quota`), nil
 	})
 	rc, status, respBody, terr := c.ChatStreamContext(context.Background(),
-		&auth.Auth{AccessToken: "at"}, []byte(`{"model":"m"}`), "", ChatMeta{ConversationRequestID: "req-read-err"}, nil)
+		&auth.Auth{AccessToken: "at"}, []byte(`{"model":"m"}`), "", ChatMeta{ConversationRequestID: "req-read-err"})
 	if terr == nil {
 		t.Fatalf("want transport error on mid-body read failure, got nil (status=%d body=%q)", status, respBody)
 	}
@@ -130,6 +130,8 @@ func TestGlobalModelsOnceReadError(t *testing.T) {
 	c := testClient(func(r *http.Request) (*http.Response, error) {
 		return readErrResp(200, `{"code":0,"data":{"models":[{"id":"m`), nil
 	})
+	c.GlobalEnabled = true
+	c.ChatBaseGlobal = "http://127.0.0.1"
 	_, _, _, _, err := c.globalModelsOnce(globalAuth(), "/v2/enterprises/personal/models")
 	if err == nil {
 		t.Fatal("want error on probe body read failure, got nil")
@@ -155,7 +157,7 @@ func TestChatStreamContextSinglePathNoPanic(t *testing.T) {
 		}, nil
 	})
 	rc, status, _, err := c.ChatStreamContext(context.Background(),
-		&auth.Auth{AccessToken: "at"}, []byte(`{"model":"m"}`), "", ChatMeta{ConversationRequestID: "req-p01-a"}, nil)
+		&auth.Auth{AccessToken: "at"}, []byte(`{"model":"m"}`), "", ChatMeta{ConversationRequestID: "req-p01-a"})
 	if err != nil || status != 200 {
 		t.Fatalf("status=%d err=%v", status, err)
 	}
@@ -187,7 +189,7 @@ func TestChatStreamContextFallbackCancelsEachAttempt(t *testing.T) {
 	c.IdleTimeout = time.Second
 
 	_, status, _, err := c.ChatStreamContext(context.Background(),
-		globalAuth(), []byte(`{"model":"m"}`), "", ChatMeta{ConversationRequestID: "req-p01-b"}, nil)
+		globalAuth(), []byte(`{"model":"m"}`), "", ChatMeta{ConversationRequestID: "req-p01-b"})
 	var ue *Error
 	if !errors.As(err, &ue) || ue.Kind != ErrNotFound || status != 404 {
 		t.Fatalf("chat 404: want status=404 + *Error{not_found}, got status=%d err=%v", status, err)
@@ -217,7 +219,7 @@ func TestChatStreamContextCompileGuarantee(t *testing.T) {
 	t.Cleanup(func() { auth.SetGlobalEnabled(true) })
 
 	_, status, _, err := c.ChatStreamContext(context.Background(),
-		globalAuth(), []byte(`{"model":"m"}`), "", ChatMeta{ConversationRequestID: "req-p01-c"}, nil)
+		globalAuth(), []byte(`{"model":"m"}`), "", ChatMeta{ConversationRequestID: "req-p01-c"})
 	// 404 错误路径现在返回已分类 *Error（Kind=ErrNotFound）；旧「不可达代码返回
 	// (nil,0,nil,nil) 吞错」的形态是 status=0 + err=nil，二者均不再出现。
 	var ue *Error

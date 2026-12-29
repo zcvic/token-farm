@@ -93,24 +93,14 @@ func TestClassify(t *testing.T) {
 		// 达阈值才禁用。空体与 HTML 是 APISIX 401 的真实形态，一并锁住。
 		{401, `{"code":9999,"msg":"bad token"}`, ErrAuthRejected},
 		{401, ``, ErrAuthRejected},
-		{401, `<html><body>401 Unauthorized</body></html>`, ErrAuthRejected},
+		{401, `<html><body>401 Unauthorized</body></html>`, ErrAuthGateway},
 		{500, `boom`, ErrServer},
 		{503, `unavailable`, ErrServer},
 		{200, ``, ErrNone},
-		// 11102「该模型 id 上游不存在」：模型级确定性答复（换遍全池同一句）→ 请求级
-		// ErrModelMissing：不轮转、不罚号（issue #280 实测三号一字不差）。
-		{404, `{"code":11102,"msg":"model [deepseek-v3-2-volc] service info not found"}`, ErrModelMissing},
-		{400, `{"error":{"code":"11102","message":"model service info not found"}}`, ErrModelMissing},
-		{400, `{"msg":"service info not found"}`, ErrModelMissing},
-		// 14401「route config not found」是图像模型的同族答复（该模型在本域没有
-		// 路由）：换号与重试同样不可能成功，一并归请求级。
-		{400, `{"code":14401,"msg":"route config not found"}`, ErrModelMissing},
-		{404, `{"msg":"route config not found"}`, ErrModelMissing},
-		// 11158 是账号类型级模型权限拒绝：同一模型换有权限的账号仍可能成功，
-		// 按 (账号, 模型) 避让；不能落入 ErrClient 轮转后误报 503。
-		{400, `{"code":11158,"msg":"model [gpt-5.6-sol] is not allowed for user type [personal_free_user]"}`, ErrModelBlocked},
-		{400, `{"error":{"code":"11158","message":"model is not allowed for user type"}}`, ErrModelBlocked},
-		{429, `{"code":11158,"msg":"model is not allowed for user type"}`, ErrSoftRate},
+		// 11102「该后端无此模型」：确定性答复，归 ErrModelBlocked（(账号,模型) 负缓存避让）。
+		{404, `{"code":11102,"msg":"model [deepseek-v3-2-volc] service info not found"}`, ErrModelBlocked},
+		{400, `{"error":{"code":"11102","message":"model service info not found"}}`, ErrModelBlocked},
+		{400, `{"msg":"service info not found"}`, ErrModelBlocked},
 		// 11102 撞在 requestId 上不算（不得误避让可用模型）。
 		{404, `{"requestId":"11102","msg":"ok"}`, ErrNotFound},
 		// 429 + 11102 → 限流语义（ErrSoftRate），不是模型不存在。
@@ -122,17 +112,9 @@ func TestClassify(t *testing.T) {
 		// 仍归 hardRule（上方 {200,"quota exceeded"} 语义不变）。
 		// 6020「排队等待」是全局队列，不是账号级限流（issue #416）：429 + queue.waiting
 		// 必须单独分类，账号不冷却；换号不会改变队列位置。
-		{429, `{"code":6020,"msg":"queue.waiting.title","data":{"queue_position":5580,"retry_after":40}}`, ErrUpstreamBusy},
-		{429, `{"code": 6020, "msg": "queue.waiting.title"}`, ErrUpstreamBusy},
+		{429, `{"code":6020,"msg":"queue.waiting.title","data":{"queue_position":5580,"retry_after":40}}`, ErrUpstreamQueue},
+		{429, `{"code": 6020, "msg": "queue.waiting.title"}`, ErrUpstreamQueue},
 		{200, `{"code":6020,"msg":"queue.waiting.title"}`, ErrNone},
-		// 11134「model provider is temporarily unavailable」：供应商侧过载，与账号无关。
-		// 落 ErrServer 会按 5xx 罚号 + 换号，而换号撞同一 provider 且打断账号级前缀缓存
-		// （issue #188）。认结构化 code；只有文案、没有 code 的仍是普通 5xx。
-		{500, `{"code":11134,"msg":"the model provider is temporarily unavailable, please retry later or switch to another model","requestId":"01a1b4d1b3f45f4b99c406eb04d68909","retry_policy":{"retry":true,"retry_after":8}}`, ErrUpstreamBusy},
-		{503, `{"code":11134,"msg":"the model provider is temporarily unavailable"}`, ErrUpstreamBusy},
-		{500, `{"msg":"the model provider is temporarily unavailable"}`, ErrServer},
-		// 6021「queue.full.title」：队列满（无等待口径），与 6020 同族。
-		{429, `{"code":6021,"msg":"queue.full.title","requestId":"b1bc87ea"}`, ErrUpstreamBusy},
 		{429, `quota exceeded`, ErrSoftRate},
 		{429, `{"code":1,"msg":"quota exceeded, please wait"}`, ErrSoftRate},
 		{429, `insufficient credits`, ErrSoftRate},
@@ -337,10 +319,10 @@ func TestIsModelRateLimit(t *testing.T) {
 	}
 }
 
-// TestIsModelMissing 11102「该模型 id 上游不存在」判定：只认 code 精确等于 11102 或
-// msg 命中窄短语 "service info not found"，且仅在 400/404 下判。覆盖 reference 报告
-// 「11102 撞在 ID 上」的坑——requestId 里的 11102 不得误判。
-func TestIsModelMissing(t *testing.T) {
+// TestIsModelBlocked 11102「该后端无此模型」判定：只认 code 精确等于 11102 或 msg 命中
+// 窄短语 "service info not found"，且仅在 400/404 下判。覆盖 reference 报告「11102 撞在
+// ID 上」的坑——requestId 里的 11102 不得误判。
+func TestIsModelBlocked(t *testing.T) {
 	cases := []struct {
 		status int
 		body   string
@@ -361,61 +343,7 @@ func TestIsModelMissing(t *testing.T) {
 		{500, `{"code":11102,"msg":"service info not found"}`, false},
 		// code 非 11102 且无短语 → 不算。
 		{404, `{"code":11103,"msg":"x"}`, false},
-		// 11158 是账号权限而非模型 id 不存在，不能混进来。
-		{400, `{"code":11158,"msg":"model is not allowed for user type"}`, false},
-		// 14401「route config not found」是图像模型的同族答复，算模型不存在。
-		{400, `{"code":14401,"msg":"route config not found"}`, true},
-		{404, `{"msg":"route config not found"}`, true},
-		// 宽泛的 "route ... not found" 不算：只认窄短语。
-		{404, `{"msg":"route [x] not found"}`, false},
 		// 空 body 不算。
-		{404, ``, false},
-	}
-	for _, c := range cases {
-		if got := IsModelMissing(c.status, c.body); got != c.want {
-			t.Errorf("IsModelMissing(%d,%q)=%v want %v", c.status, c.body, got, c.want)
-		}
-	}
-}
-
-// TestModelBlockReasonFor 11158 用独立 reason 前缀，便于 /status 台账区分
-// 「模型不存在」与「账号类型无权限」；其余确定性模型拒绝沿用 11102 前缀。
-func TestModelBlockReasonFor(t *testing.T) {
-	cases := []struct {
-		body string
-		want string
-	}{
-		{`{"code":11158,"msg":"model is not allowed for user type"}`, ModelForbiddenReason},
-		{`{"msg":"model is not allowed for user type"}`, ModelForbiddenReason},
-		{`{"code":11102,"msg":"service info not found"}`, ModelBlockReason},
-		{`{"code":14401,"msg":"route config not found"}`, ModelBlockReason},
-		{`{}`, ModelBlockReason},
-	}
-	for _, c := range cases {
-		if got := ModelBlockReasonFor(c.body); got != c.want {
-			t.Errorf("ModelBlockReasonFor(%q)=%q want %q", c.body, got, c.want)
-		}
-	}
-}
-
-// TestIsModelBlocked 11158「该账号类型无权使用该模型」判定：只认 code 精确等于 11158
-// 或 msg 命中窄短语 "not allowed for user type"，且仅在 400/404 下判。
-func TestIsModelBlocked(t *testing.T) {
-	cases := []struct {
-		status int
-		body   string
-		want   bool
-	}{
-		{400, `{"code":11158,"msg":"model [gpt-5.6-sol] is not allowed for user type [personal_free_user]"}`, true},
-		{400, `{"error":{"code":"11158","message":"model is not allowed for user type"}}`, true},
-		{400, `{"msg":"model is not allowed for user type"}`, true},
-		// 11102 是模型 id 不存在，不是账号权限。
-		{404, `{"code":11102,"msg":"service info not found"}`, false},
-		// 429 带 11158 属限流语义，不算权限拒绝。
-		{429, `{"code":11158,"msg":"model is not allowed for user type"}`, false},
-		// 非 400/404 不算。
-		{500, `{"code":11158,"msg":"model is not allowed for user type"}`, false},
-		{404, `{"code":11103,"msg":"x"}`, false},
 		{404, ``, false},
 	}
 	for _, c := range cases {
@@ -507,7 +435,7 @@ func TestRefreshSuccess(t *testing.T) {
 	}
 }
 
-func TestRefreshPreservesExpiryWhenOmitted(t *testing.T) {
+func TestRefreshRotatedTokenDoesNotInheritOldExpiry(t *testing.T) {
 	c := testClient(func(r *http.Request) (*http.Response, error) {
 		return jsonResp(200, `{"code":0,"data":{"accessToken":"newat"}}`), nil
 	})
@@ -515,8 +443,8 @@ func TestRefreshPreservesExpiryWhenOmitted(t *testing.T) {
 	if err := c.RefreshToken(a); err != nil {
 		t.Fatalf("refresh: %v", err)
 	}
-	if a.ExpiresAt != 1753600000 {
-		t.Errorf("expiresAt should be preserved, got %d", a.ExpiresAt)
+	if a.ExpiresAt != 0 || a.NeedsRefresh(time.Minute) {
+		t.Errorf("rotated token should have unknown expiry without immediately refreshing again, got %d", a.ExpiresAt)
 	}
 	if a.RefreshToken != "rt" {
 		t.Errorf("refreshToken should be preserved, got %s", a.RefreshToken)
@@ -693,7 +621,7 @@ func TestChatStreamReadsMultipleChunksOverRealTransport(t *testing.T) {
 // remain 取 Cycle 期剩余、size 取 CycleSize（TotalDosage 作 size 下限）、used 派生。
 func TestResourceSummaryAggregation(t *testing.T) {
 	c := testClient(func(r *http.Request) (*http.Response, error) {
-		if !strings.HasSuffix(r.URL.Path, "/v2/billing/meter/get-user-resource") {
+		if r.URL.Path != "/billing/meter/get-user-resource-summary" {
 			return nil, errors.New("wrong path: " + r.URL.Path)
 		}
 		return jsonResp(200, `{"code":0,"data":{"Response":{"Data":{"TotalDosage":3000,"Accounts":[
@@ -717,21 +645,15 @@ func TestResourceSummaryAggregation(t *testing.T) {
 	}
 }
 
-// TestResourceSummaryGlobalRealm 断言 global 账号走 global billing base + /billing/meter/*
-// （无 /v2 前缀），且 404 时 fallback /v2——realm 感知双路径，供 cmd/credit 复用。
+// 国际版使用自身 billing 基址，直接请求新版资源汇总。
 func TestResourceSummaryGlobalRealm(t *testing.T) {
 	var billingCalls []string
 	billSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		billingCalls = append(billingCalls, r.URL.Path)
-		if r.URL.Path == "/billing/meter/get-user-resource" {
-			w.WriteHeader(404)
-			_, _ = w.Write([]byte(`{"code":404,"msg":"nope"}`))
-			return
-		}
 		w.WriteHeader(200)
-		_, _ = w.Write([]byte(`{"code":0,"data":{"Response":{"Data":{"Accounts":[
-			{"PackageName":"g","CycleCapacitySize":500,"CycleCapacityRemain":200,"CycleCapacityUsed":300}
-		]}}}}`))
+		_, _ = w.Write([]byte(`{"code":0,"data":{"Packages":[
+			{"PackageCode":"g","CycleTotalCapacity":"500","CycleRemainCapacity":"200","CycleUsedCapacity":"300"}
+		]}}`))
 	}))
 	defer billSrv.Close()
 
@@ -751,15 +673,12 @@ func TestResourceSummaryGlobalRealm(t *testing.T) {
 	if remain != 200 || used != 300 || size != 500 || packs != 1 {
 		t.Errorf("global summary=%d/%d/%d/%d want 200/300/500/1", remain, used, size, packs)
 	}
-	if len(billingCalls) != 2 ||
-		billingCalls[0] != "/billing/meter/get-user-resource" ||
-		billingCalls[1] != "/v2/billing/meter/get-user-resource" {
-		t.Errorf("global billing fallback calls=%v", billingCalls)
+	if len(billingCalls) != 1 || billingCalls[0] != "/billing/meter/get-user-resource-summary" {
+		t.Errorf("global billing calls=%v", billingCalls)
 	}
 }
 
-// TestResourceSummaryCNUnchanged 零回归：CN 账号仍是 /v2/billing/meter/get-user-resource 单路径。
-func TestResourceSummaryCNUnchanged(t *testing.T) {
+func TestResourceSummaryCNSinglePath(t *testing.T) {
 	var calls []string
 	c := testClient(func(r *http.Request) (*http.Response, error) {
 		calls = append(calls, r.URL.Path)
@@ -769,22 +688,22 @@ func TestResourceSummaryCNUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cn summary: %v", err)
 	}
-	if len(calls) != 1 || calls[0] != "/v2/billing/meter/get-user-resource" {
-		t.Errorf("cn billing calls=%v want single /v2 path", calls)
+	if len(calls) != 1 || calls[0] != "/billing/meter/get-user-resource-summary" {
+		t.Errorf("cn billing calls=%v want single summary", calls)
 	}
 }
 
 func TestUserResourceAggregation(t *testing.T) {
 	c := testClient(func(r *http.Request) (*http.Response, error) {
-		if !strings.HasSuffix(r.URL.Path, "/v2/billing/meter/get-user-resource") {
+		if r.URL.Path != "/billing/meter/get-user-resource-summary" {
 			return nil, errors.New("wrong path: " + r.URL.Path)
 		}
 		if r.Method != http.MethodPost {
 			return nil, errors.New("want POST")
 		}
 		body, _ := io.ReadAll(r.Body)
-		if !bytes.Contains(body, []byte(`"ProductCode":"p_tcaca"`)) {
-			return nil, errors.New("missing ProductCode: " + string(body))
+		if string(body) != "{}" {
+			return nil, errors.New("unexpected summary body: " + string(body))
 		}
 		return jsonResp(200, `{"code":0,"data":{"Response":{"Data":{"TotalCount":2,"TotalDosage":3000,"Accounts":[
 			{"PackageName":"签到包","CapacitySize":2000,"CapacityRemain":1200,"CapacityUsed":800,"CycleCapacitySize":2000,"CycleCapacityRemain":1200,"CycleCapacityUsed":800},
@@ -815,6 +734,9 @@ func TestUserResourceNegativeClamped(t *testing.T) {
 
 func TestDailyCheckinAlready(t *testing.T) {
 	c := testClient(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/v2/billing/meter/checkin-activity-status" {
+			return jsonResp(200, openCheckinFixture), nil
+		}
 		if !strings.HasSuffix(r.URL.Path, "/v2/billing/meter/daily-checkin") {
 			return nil, errors.New("wrong path")
 		}
@@ -826,13 +748,22 @@ func TestDailyCheckinAlready(t *testing.T) {
 	}
 }
 
+// TestGlobalDailyCheckinUsesV2PathAndDesktopHeaders 锁定 2026-12-16 官方
+// WorkBuddy AI 5.12.5 国际版桌面端抓包形态：/v2 路径 + 完整桌面 UA + 客户端头 +
+// 每次独立的 X-Request-ID；不得先打旧的无 /v2 路径。
 func TestGlobalDailyCheckinUsesV2PathAndDesktopHeaders(t *testing.T) {
+	var calls int
 	var gotPath string
 	var got http.Header
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
 		gotPath = r.URL.Path
 		got = r.Header.Clone()
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/billing/meter/checkin-activity-status" {
+			_, _ = w.Write([]byte(openCheckinFixture))
+			return
+		}
 		_, _ = w.Write([]byte(`{"code":0,"msg":"OK","data":{"credit":25}}`))
 	}))
 	defer srv.Close()
@@ -842,25 +773,27 @@ func TestGlobalDailyCheckinUsesV2PathAndDesktopHeaders(t *testing.T) {
 		BillingBaseCN:     "https://cn.invalid",
 		BillingBaseGlobal: srv.URL,
 		GlobalEnabled:     true,
-		ClientVersion:     "5.11.3", // 通用版本漂移；签到必须用成套 5.12.5 画像
+		ClientVersion:     "5.12.5",
 		DeviceToken:       "dt",
-		DeviceTokenIntl:   true, // 国际版默认不发 X-Device-Token；本用例验证显式开启后仍注入
 	}
-	a := &auth.Auth{UID: "g1", AccessToken: "at", Domain: "www.workbuddy.ai", DeviceToken: "dt"}
+	a := &auth.Auth{
+		UID: "g1", AccessToken: "at", RefreshToken: "rt",
+		Domain: "www.workbuddy.ai", DeviceToken: "dt",
+	}
 	if err := c.DailyCheckin(a); err != nil {
 		t.Fatalf("global DailyCheckin: %v", err)
 	}
-	if gotPath != "/v2/billing/meter/daily-checkin" {
-		t.Fatalf("path=%q want /v2/billing/meter/daily-checkin", gotPath)
+	if calls != 2 || gotPath != "/v2/billing/meter/daily-checkin" {
+		t.Fatalf("calls=%d path=%q want activity status then /v2/billing/meter/daily-checkin", calls, gotPath)
 	}
 	wantUA := "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
-		"WorkBuddyAI/5.13.4 workbuddy-ai/5.13.4 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36"
+		"WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36"
 	want := map[string]string{
 		"Authorization":     "Bearer at",
 		"X-User-Id":         "g1",
 		"X-Domain":          "www.workbuddy.ai",
 		"X-Device-Token":    "dt",
-		"X-Client-Version":  "5.13.4",
+		"X-Client-Version":  "5.12.5",
 		"X-Client-Platform": "windows",
 		"X-Client-Product":  "workbuddy-ai",
 		"User-Agent":        wantUA,
@@ -871,19 +804,71 @@ func TestGlobalDailyCheckinUsesV2PathAndDesktopHeaders(t *testing.T) {
 		}
 	}
 	rid := got.Get("X-Request-ID")
-	if len(rid) != 32 || strings.Trim(rid, "0123456789abcdef") != "" {
+	if len(rid) != 32 {
 		t.Fatalf("X-Request-ID=%q want 32 hex chars", rid)
 	}
-	if got.Get("Origin") != "" || got.Get("X-CodeBuddy-Request") != "" ||
-		got.Get("X-Machine-ID") != "" || got.Get("X-Session-ID") != "" {
-		t.Errorf("global checkin 不应带通用/设备头：Origin=%q X-CodeBuddy-Request=%q Machine=%q Session=%q",
-			got.Get("Origin"), got.Get("X-CodeBuddy-Request"), got.Get("X-Machine-ID"), got.Get("X-Session-ID"))
+	for _, ch := range rid {
+		if !strings.ContainsRune("0123456789abcdef", ch) {
+			t.Errorf("X-Request-ID=%q contains non-hex char %q", rid, ch)
+		}
+	}
+	if got.Get("Origin") != "" || got.Get("X-CodeBuddy-Request") != "" {
+		t.Errorf("global checkin should follow captured desktop header set, got Origin=%q X-CodeBuddy-Request=%q",
+			got.Get("Origin"), got.Get("X-CodeBuddy-Request"))
+	}
+}
+
+// TestGlobalCheckinWithoutDeviceTokenUsesStableIdentity：真实 X-Device-Token
+// 来自桌面 SDK，拿不到时不能既没有它、又没有稳定设备头；同时版本与内核必须
+// 成套固定为官方 5.12.5 抓包画像，不能拿通用默认 5.11.3 去拼 Chrome 138/Electron 37。
+func TestGlobalCheckinWithoutDeviceTokenUsesStableIdentity(t *testing.T) {
+	var got http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/billing/meter/checkin-activity-status" {
+			_, _ = w.Write([]byte(openCheckinFixture))
+			return
+		}
+		got = r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":0,"msg":"OK","data":{"credit":25}}`))
+	}))
+	defer srv.Close()
+	c := &Client{
+		HTTP:              srv.Client(),
+		BillingBaseCN:     "https://cn.invalid",
+		BillingBaseGlobal: srv.URL,
+		GlobalEnabled:     true,
+		ClientVersion:     "5.11.3", // 通用出站默认；签到必须使用完整抓包画像
+	}
+	a := &auth.Auth{UID: "g1", AccessToken: "at", Domain: "www.workbuddy.ai"}
+	if err := c.DailyCheckin(a); err != nil {
+		t.Fatalf("global DailyCheckin: %v", err)
+	}
+	if got.Get("X-Device-Token") != "" {
+		t.Errorf("没有真实 device token 时不应伪造 X-Device-Token: %q", got.Get("X-Device-Token"))
+	}
+	if got.Get("X-Client-Version") != globalCheckinClientVersion {
+		t.Errorf("X-Client-Version=%q want pinned %q", got.Get("X-Client-Version"), globalCheckinClientVersion)
+	}
+	if ua := got.Get("User-Agent"); strings.Contains(ua, "5.11.3") || !strings.Contains(ua, "WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5") {
+		t.Errorf("User-Agent=%q 应使用成套的 5.12.5 桌面画像", ua)
+	}
+	if got.Get("X-Machine-ID") != deriveAccountStableID("g1", "machine") ||
+		got.Get("X-Session-ID") != deriveAccountStableID("g1", "session") {
+		t.Errorf("缺少稳定派生设备头：Machine=%q Session=%q", got.Get("X-Machine-ID"), got.Get("X-Session-ID"))
+	}
+	if got.Get("Origin") != "" || got.Get("X-CodeBuddy-Request") != "" {
+		t.Errorf("回退稳定设备头不应带回通用 billing 头: Origin=%q X-CodeBuddy-Request=%q",
+			got.Get("Origin"), got.Get("X-CodeBuddy-Request"))
 	}
 }
 
 // TestIsAlreadyCheckin "今天已签到"判定为幂等成功（中文/英文 markers 均命中）。
 func TestIsAlreadyCheckin(t *testing.T) {
 	c := testClient(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/v2/billing/meter/checkin-activity-status" {
+			return jsonResp(200, openCheckinFixture), nil
+		}
 		return jsonResp(200, `{"code":10001,"msg":"今天已签到"}`), nil
 	})
 	if !IsAlreadyCheckin(c.DailyCheckin(&auth.Auth{AccessToken: "at"})) {
@@ -891,6 +876,9 @@ func TestIsAlreadyCheckin(t *testing.T) {
 	}
 
 	c2 := testClient(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/v2/billing/meter/checkin-activity-status" {
+			return jsonResp(200, openCheckinFixture), nil
+		}
 		return jsonResp(200, `{"code":10001,"msg":"Already checked in today"}`), nil
 	})
 	if !IsAlreadyCheckin(c2.DailyCheckin(&auth.Auth{AccessToken: "at"})) {
@@ -909,6 +897,9 @@ func TestIsAlreadyCheckinRejectsNonUpstream(t *testing.T) {
 	}
 	// 非"已签到"语义的上游业务错误（如余额不足）也不得判为 already。
 	c := testClient(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/v2/billing/meter/checkin-activity-status" {
+			return jsonResp(200, openCheckinFixture), nil
+		}
 		return jsonResp(200, `{"code":10002,"msg":"积分不足，请充值"}`), nil
 	})
 	if IsAlreadyCheckin(c.DailyCheckin(&auth.Auth{AccessToken: "at"})) {
@@ -917,18 +908,6 @@ func TestIsAlreadyCheckinRejectsNonUpstream(t *testing.T) {
 	// nil 不判为 already。
 	if IsAlreadyCheckin(nil) {
 		t.Error("nil 不得判为 already")
-	}
-}
-
-// TestIsAlreadyCheckinRejectsFailureText 「失败」硬词压过「已签到」：上游用过
-// `签到失败，已签到天数不足 7 天` 这类同时含正反词的文案，判成幂等成功会让当天
-// 实际未签到的账号被记成正常。
-func TestIsAlreadyCheckinRejectsFailureText(t *testing.T) {
-	c := testClient(func(r *http.Request) (*http.Response, error) {
-		return jsonResp(200, `{"code":10001,"msg":"签到失败，已签到天数不足 7 天"}`), nil
-	})
-	if IsAlreadyCheckin(c.DailyCheckin(&auth.Auth{AccessToken: "at"})) {
-		t.Error("含「失败」硬词的文案不得判为 already")
 	}
 }
 
@@ -1158,7 +1137,7 @@ func TestChatHeadersRacesRefreshToken(t *testing.T) {
 // 99999999999 秒 ≈ 3170 年）不得把 ExpiresAt 推到荒谬未来（NeedsRefresh 永假
 // → token 永不刷新反而真过期失效）。依据 pr134-watchlist-analysis.md #4 可选加固：
 // 上限 10 年（实测 R-D 响应恒 expiresIn=5184000=60d，10 年是纯防御量级）。
-// 超限按脏值处理：保留旧 ExpiresAt（与缺省分支同语义）。
+// 超限按缺省处理：换发后有效期未知，不沿用旧令牌的到期时间。
 func TestRefreshTokenExpiresInSanityCap(t *testing.T) {
 	c := testClient(func(r *http.Request) (*http.Response, error) {
 		return jsonResp(200, `{"code":0,"data":{"accessToken":"newat","refreshToken":"newrt","expiresIn":99999999999}}`), nil
@@ -1168,8 +1147,8 @@ func TestRefreshTokenExpiresInSanityCap(t *testing.T) {
 	if err := c.RefreshToken(a); err != nil {
 		t.Fatalf("refresh: %v", err)
 	}
-	if a.ExpiresAt != oldExpiry {
-		t.Errorf("脏 expiresIn 应保留旧 ExpiresAt=%d, got %d（被推到荒谬未来）", oldExpiry, a.ExpiresAt)
+	if a.ExpiresAt != 0 {
+		t.Errorf("脏 expiresIn 不能给新令牌编造有效期, got %d", a.ExpiresAt)
 	}
 	// token 本身仍应写回（脏 expiresIn 只否决过期时间，不否决凭证）。
 	if a.AccessToken != "newat" || a.RefreshToken != "newrt" {
@@ -1194,28 +1173,23 @@ func TestRefreshTokenExpiresInWithinCapApplied(t *testing.T) {
 	}
 }
 
-// issue #296 后续：/console 优先只能用于 global。
-//
-// CN 的 /console 不提供 deepseek-v4.1-flash 等模型，账号一旦在 /v2 撞过 11128，
-// 提前换到 /console 会让它之后 10 分钟的每个请求都吃 11102，一个号被拦一次就能
-// 把整池打成 503。
-func TestChatPathsConsoleFirstOnlyForGlobal(t *testing.T) {
-	c := &Client{}
-	cn := &auth.Auth{UID: "cn1", Domain: "www.codebuddy.cn"}
-	global := &auth.Auth{UID: "g1", Domain: "www.workbuddy.ai"}
-
-	c.markChannelBlocked(cn.UID)
-	if got := c.chatPaths(cn); len(got) != 2 || got[0] != chatCompletionsPath {
-		t.Fatalf("CN 账号撞过渠道校验后仍应 /v2 优先，got %v", got)
-	}
-
-	c.markChannelBlocked(global.UID)
-	if got := c.chatPaths(global); len(got) != 2 || got[0] != chatConsolePath {
-		t.Fatalf("global 账号撞过渠道校验后应 /console 优先（issue #296），got %v", got)
-	}
-
-	fresh := &auth.Auth{UID: "new1", Domain: "www.workbuddy.ai"}
-	if got := c.chatPaths(fresh); got[0] != chatCompletionsPath {
-		t.Fatalf("未撞过渠道校验的账号应 /v2 优先，got %v", got)
+func TestChannelRefusalDoesNotRedirectLaterChats(t *testing.T) {
+	for _, domain := range []string{"www.codebuddy.cn", "www.workbuddy.ai"} {
+		calls := 0
+		c := testClient(func(r *http.Request) (*http.Response, error) {
+			calls++
+			if r.URL.Path != chatCompletionsPath {
+				t.Fatal("changed endpoint after channel rejection")
+			}
+			return jsonResp(400, channelBody), nil
+		})
+		c.GlobalEnabled = true
+		acct := &auth.Auth{UID: "id", Domain: domain, AccessToken: "fixture"}
+		for i := 1; i <= 2; i++ {
+			_, status, raw, err := c.ChatStream(acct, []byte(`{"model":"m","messages":[]}`), "", ChatMeta{})
+			if err == nil || status != 400 || string(raw) != channelBody || calls != i {
+				t.Fatalf("domain=%s calls=%d status=%d error=%v", domain, calls, status, err)
+			}
+		}
 	}
 }

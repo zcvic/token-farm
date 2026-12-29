@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"workbuddy2api/internal/logfmt"
+	"workbuddy2api/internal/upstream"
 )
 
 // chatSeq 进程级请求序号。
@@ -23,6 +24,7 @@ var chatLogEnabled = true
 
 // chatStat 单个 chat 请求的日志统计；handler 挂 defer，请求出口后落一行。
 type chatStat struct {
+	line   string
 	start  time.Time
 	model  string
 	mode   string // "stream" | "sync"
@@ -31,10 +33,6 @@ type chatStat struct {
 	ttfb   time.Duration
 	toks   int // <0 表示 usage 缺失 → 显示 "-"
 	status int
-
-	// 上游调用分段耗时（见 upstream.ChatTiming）：prep 本地准备、do 上游往返。
-	// 零值 = 未测量（非流式 / 还没走到上游），日志里不输出该段。
-	prep, do time.Duration
 
 	// metrics 采集字段（供 /v1/stats 聚合）：全部来自上游 usage，缺失时保持零值
 	// 并由 hasUsage 区分「缺观测」与「显式 0」——与成本账本同一纪律。
@@ -45,8 +43,14 @@ type chatStat struct {
 	cacheWr   int
 	credit    float64
 	hasCredit bool
+	// noMetricCredit 用于视频复查：日志可显示台账里的 credit，但 /v1/stats
+	// 不能把同一笔 completed 扣费重复累计。
+	noMetricCredit bool
+	// task 视频任务号；异步提交与后续轮询日志靠它串起来。
+	task string
 
-	logged bool
+	logged        bool
+	reserveDenied bool // no upstream operation to correlate with a panel request
 }
 
 // newChatStat 以请求进入 handler 的时刻为起点构造统计对象；toks 默认 -1（usage 缺失）。
@@ -68,7 +72,18 @@ func (s *chatStat) done() {
 	}
 	s.logged = true
 	total := time.Since(s.start)
-	logChatRow(s.ttfb, total, s.model, s.mode, s.uid, s.nick, s.status, s.toks, s.prep, s.do)
+	if s.reserveDenied {
+		// The panel records these rejections without deferred log matching.
+		// A row here could fill in another request of the same model/second.
+		recordChatMetric(s, total)
+		return
+	}
+	switch s.mode {
+	case "image", "edit", "video":
+		logMediaRow(total, s)
+	default:
+		logChatRow(s.ttfb, total, s.model, s.mode, s.uid, s.nick, s.status, s.toks)
+	}
 	recordChatMetric(s, total)
 }
 
@@ -89,9 +104,6 @@ type chatStatsReader struct {
 	cacheMiss int     // 末帧 usage.prompt_cache_miss_tokens
 	cacheWr   int     // 末帧 usage.prompt_cache_write_tokens
 	pend      []byte  // 已读未返回的行缓存
-	// errorFrame 本次流是否透传过上游 error 帧。内容抢救记忆只在「真成功」时
-	// 学习：200 + 首帧 error 对客户端是失败，不能拿它当抢救有效的证据。
-	errorFrame bool
 }
 
 // newChatStatsReaderSince 以 since 为 TTFB 计时起点（通常是请求进入 handler 的时刻）。
@@ -121,18 +133,14 @@ func (s *chatStatsReader) CacheTokens() (hit, miss, write int) {
 	return s.cacheHit, s.cacheMiss, s.cacheWr
 }
 
-// SawErrorFrame 本次流是否向客户端透传过上游 SSE error 帧。
-// 内容抢救记忆只认「无 error 帧的正常收尾」为成功（见 learnRescue）。
-func (s *chatStatsReader) SawErrorFrame() bool { return s.errorFrame }
-
 // parseSSELine 解析一行 "data: {...}"：首帧记 TTFB，含 usage 时采信精确 completion_tokens。
 func (s *chatStatsReader) parseSSELine(line string) {
-	line = strings.TrimRight(line, "\r\n")
-	if !strings.HasPrefix(line, "data: ") {
+	payload, data := strings.CutPrefix(strings.TrimPrefix(line, "\uFEFF"), "data:")
+	if !data {
 		return
 	}
-	payload := strings.TrimPrefix(line, "data: ")
-	if payload == "[DONE]" {
+	payload = strings.TrimSpace(payload)
+	if payload == "" || payload == "[DONE]" {
 		return
 	}
 	if !s.seen {
@@ -140,7 +148,6 @@ func (s *chatStatsReader) parseSSELine(line string) {
 		s.ttfb = time.Since(s.start)
 	}
 	var chunk struct {
-		Error json.RawMessage `json:"error"`
 		Usage *struct {
 			CompletionTokens int      `json:"completion_tokens"`
 			PromptTokens     int      `json:"prompt_tokens"`
@@ -151,14 +158,11 @@ func (s *chatStatsReader) parseSSELine(line string) {
 			PromptCacheWriteTokens int `json:"prompt_cache_write_tokens"`
 		} `json:"usage"`
 	}
-	if json.Unmarshal([]byte(payload), &chunk) != nil {
+	if json.Unmarshal([]byte(payload), &chunk) != nil || chunk.Usage == nil {
 		return
 	}
-	if len(chunk.Error) > 0 && string(chunk.Error) != "null" {
-		s.errorFrame = true
-	}
-	if chunk.Usage == nil {
-		return
+	if upstream.HTTPError(200, nil, payload) != nil {
+		return // 错误帧不能污染之前有效帧的用量。
 	}
 	s.hasUsage = true
 	s.tokens = chunk.Usage.CompletionTokens
@@ -166,20 +170,28 @@ func (s *chatStatsReader) parseSSELine(line string) {
 	s.cacheHit = chunk.Usage.PromptCacheHitTokens
 	s.cacheMiss = chunk.Usage.PromptCacheMissTokens
 	s.cacheWr = chunk.Usage.PromptCacheWriteTokens
-	if chunk.Usage.Credit != nil {
-		s.hasCredit = true
+	s.hasCredit = chunk.Usage.Credit != nil
+	if s.hasCredit {
 		s.credit = *chunk.Usage.Credit
+	} else {
+		s.credit = 0
 	}
 }
 
 // Read 返回原始数据，同时解析统计 TTFB/token。
 func (s *chatStatsReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
 	if len(s.pend) > 0 {
 		n := copy(p, s.pend)
 		s.pend = s.pend[n:]
 		return n, nil
 	}
-	line, err := s.br.ReadString('\n')
+	line, err := upstream.ReadSSELine(s.br)
+	if err != nil && err != io.EOF {
+		return 0, err
+	}
 	if line != "" {
 		s.parseSSELine(line)
 		s.pend = []byte(line)
@@ -262,9 +274,7 @@ const (
 //   - uid/nick：完整 uid 与账号昵称，经 logfmt.Label 拼成 "昵称(uid8)" 展示——只有
 //     uid8 时人眼无法判断是哪个号，要辨认必须再查 auths/，排障多一跳；
 //   - toks<0 表示 usage 缺失，显示 "-"。
-//   - prep/do 为上游调用分段耗时（见 upstream.ChatTiming）：两段都为 0 表示没测量
-//     （非流式 / 没走到上游），此时旧行格式逐字节不变。
-func logChatRow(ttfb, total time.Duration, model, mode, uid, nick string, status int, toks int, prep, do time.Duration) {
+func logChatRow(ttfb, total time.Duration, model, mode, uid, nick string, status int, toks int) {
 	if !chatLogEnabled {
 		return
 	}
@@ -286,12 +296,7 @@ func logChatRow(ttfb, total time.Duration, model, mode, uid, nick string, status
 	if ttfb > 0 {
 		ttfbMS = fmt.Sprintf("%dms", ttfb.Milliseconds())
 	}
-	// 分段耗时尾段：只在本跳真测量过时输出，非流式/未走到上游保持旧行格式。
-	split := ""
-	if prep > 0 || do > 0 {
-		split = fmt.Sprintf(" prep=%dms do=%dms", prep.Milliseconds(), do.Milliseconds())
-	}
-	fmt.Fprintf(os.Stdout, "| #%03d | %s | %s | %s | %d | %s | TTFB=%s | tok=%s | %s | total=%.1fs |%s\n",
+	fmt.Fprintf(os.Stdout, "| #%03d | %s | %s | %s | %d | %s | TTFB=%s | tok=%s | %s | total=%.1fs |\n",
 		seq,
 		time.Now().Format("15:04:05"),
 		model,
@@ -302,6 +307,39 @@ func logChatRow(ttfb, total time.Duration, model, mode, uid, nick string, status
 		logfmt.Pad(tokField, chatTokWidth),
 		logfmt.Pad(tokpsField, chatRateWidth),
 		total.Seconds(),
-		split,
+	)
+}
+
+// logMediaRow 媒体请求流水行：保留模型、账号、状态，并显式带积分与视频任务号。
+func logMediaRow(total time.Duration, s *chatStat) {
+	if !chatLogEnabled {
+		return
+	}
+	seq := chatSeq.Add(1)
+	model := logfmt.Pad(logfmt.Truncate(s.model, chatModelWidth), chatModelWidth)
+	acct := logfmt.Pad(logfmt.Label(s.uid, s.nick), chatAcctWidth)
+	credit := "-"
+	if s.hasCredit {
+		credit = fmt.Sprintf("%.2f", s.credit)
+	}
+	task := s.task
+	if task == "" {
+		task = "-"
+	}
+	line := s.line
+	if line == "" {
+		line = "-"
+	}
+	fmt.Fprintf(os.Stdout, "| #%03d | %s | %s | %s | %d | %s | credit=%s | task=%s | total=%.1fs | line=%s |\n",
+		seq,
+		time.Now().Format("15:04:05"),
+		model,
+		s.mode,
+		s.status,
+		acct,
+		credit,
+		task,
+		total.Seconds(),
+		line,
 	)
 }

@@ -2,7 +2,6 @@ package upstream
 
 import (
 	"encoding/json"
-	"errors"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -359,10 +358,10 @@ data: [DONE]
 	}
 }
 
-// TestNormalizeStreamToolCalls 直测跨帧身份字段收敛（issue #547）：首片补齐非空
-// id/type、后续分片删除 id 键，name 只出现一次；首片没 name 时后续可补上。
-func TestNormalizeStreamToolCalls(t *testing.T) {
-	mkFrame := func(idx float64, id, name, args string) map[string]any {
+// TestStripToolCallNames 直测跨帧 name 收敛：首片保留 name、同 index 后续分片删除
+// name 键（空串或重复非空串都删），不同 index 互不串扰，非 tool_calls 帧零影响。
+func TestStripToolCallNames(t *testing.T) {
+	mkFrame := func(idx float64, name, args string) map[string]any {
 		fn := map[string]any{}
 		if name != "" {
 			fn["name"] = name
@@ -370,42 +369,30 @@ func TestNormalizeStreamToolCalls(t *testing.T) {
 		if args != "" {
 			fn["arguments"] = args
 		}
-		tc := map[string]any{"index": idx, "function": fn}
-		if id != "" {
-			tc["id"] = id
-		}
 		return map[string]any{"choices": []any{
-			map[string]any{"index": 0, "delta": map[string]any{"tool_calls": []any{tc}}},
+			map[string]any{"delta": map[string]any{"tool_calls": []any{
+				map[string]any{"index": idx, "function": fn},
+			}}},
 		}}
 	}
-	getTC := func(f map[string]any) map[string]any {
-		return f["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any)["tool_calls"].([]any)[0].(map[string]any)
-	}
 	getFn := func(f map[string]any) map[string]any {
-		return getTC(f)["function"].(map[string]any)
+		return f["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any)["tool_calls"].([]any)[0].(map[string]any)["function"].(map[string]any)
 	}
-	state := map[streamToolKey]*streamToolState{}
+	seen := map[int]bool{}
 
-	// 首片带真实 id：保留，并补 type
-	f0 := mkFrame(0, "call_real", "lookup", "")
-	normalizeStreamToolCalls(f0, state)
-	if id, _ := getTC(f0)["id"].(string); id != "call_real" {
-		t.Errorf("首片 id=%v want call_real", getTC(f0)["id"])
-	}
-	if getTC(f0)["type"] != "function" {
-		t.Errorf("首片 type=%v want function", getTC(f0)["type"])
+	// 首片带 name：保留，seen 建立
+	f0 := mkFrame(0, "lookup", "")
+	stripToolCallNames(f0, seen)
+	if !seen[0] {
+		t.Fatal("index 0 should be marked seen after first chunk")
 	}
 	if getFn(f0)["name"] != "lookup" {
 		t.Errorf("first chunk name=%v want lookup", getFn(f0)["name"])
 	}
 
-	// 后续分片带空 id：删除 id 键（不能覆盖已发出的 call_id），name 也删
-	f1 := mkFrame(0, "", "", `{"term":"x"}`)
-	getTC(f1)["id"] = ""
-	normalizeStreamToolCalls(f1, state)
-	if _, ok := getTC(f1)["id"]; ok {
-		t.Errorf("后续分片不应再带 id: %#v", getTC(f1))
-	}
+	// 后续 chunk name 为空串：删除 name 键
+	f1 := mkFrame(0, "", `{"term":"x"}`)
+	stripToolCallNames(f1, seen)
 	if _, ok := getFn(f1)["name"]; ok {
 		t.Errorf("subsequent empty name should be stripped: %#v", getFn(f1))
 	}
@@ -413,90 +400,33 @@ func TestNormalizeStreamToolCalls(t *testing.T) {
 		t.Errorf("arguments altered: %#v", getFn(f1)["arguments"])
 	}
 
-	// 后续分片重复非空 name（上游噪声）：同样删除，arguments 原样
-	f2 := mkFrame(0, "", "lookup", "y")
-	normalizeStreamToolCalls(f2, state)
+	// 后续 chunk 重复非空 name（上游噪声）：同样删除，arguments 原样
+	f2 := mkFrame(0, "lookup", "y")
+	stripToolCallNames(f2, seen)
 	if _, ok := getFn(f2)["name"]; ok {
 		t.Errorf("subsequent duplicate non-empty name should be stripped: %#v", getFn(f2))
 	}
 	if getFn(f2)["arguments"] != "y" {
-		t.Errorf("arguments altered: %#v", getFn(f2))
+		t.Errorf("arguments altered: %#v", getFn(f2)["arguments"])
 	}
 
 	// 不同 index 互不串扰：index 1 首片保留 name
-	f3 := mkFrame(1, "call_other", "other", "")
-	normalizeStreamToolCalls(f3, state)
+	f3 := mkFrame(1, "other", "")
+	stripToolCallNames(f3, seen)
 	if getFn(f3)["name"] != "other" {
 		t.Errorf("index 1 first name=%v want other", getFn(f3)["name"])
 	}
-	if id, _ := getTC(f3)["id"].(string); id != "call_other" {
-		t.Errorf("index 1 id=%v want call_other", getTC(f3)["id"])
+	if !seen[1] {
+		t.Error("index 1 should be marked seen")
 	}
 
 	// 非 tool_calls 帧（content only）零影响
 	f4 := map[string]any{"choices": []any{
 		map[string]any{"delta": map[string]any{"content": "hi"}},
 	}}
-	normalizeStreamToolCalls(f4, state)
+	stripToolCallNames(f4, seen)
 	if got := f4["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any); len(got) != 1 || got["content"] != "hi" {
 		t.Errorf("content-only frame altered: %#v", got)
-	}
-}
-
-// TestNormalizeStreamToolCallsFillsBlankIDAndLateName 首片 id 是纯空白、且没有
-// name：id 现造一个非空值，name 允许后续分片补上（不能被「首片即 seen」吃掉）。
-func TestNormalizeStreamToolCallsFillsBlankIDAndLateName(t *testing.T) {
-	raw := "data: {\"id\":\"x1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"   \",\"function\":{\"arguments\":\"{\"}}]}}]}\n\n" +
-		"data: {\"id\":\"x1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"\",\"function\":{\"name\":\"lookup\",\"arguments\":\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n" +
-		"data: [DONE]\n\n"
-
-	frames, done := streamFrames(t, raw)
-	if done != 1 {
-		t.Fatalf("done=%d want 1", done)
-	}
-	first := frames[0]["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any)["tool_calls"].([]any)[0].(map[string]any)
-	id, _ := first["id"].(string)
-	if !strings.HasPrefix(id, "call_wb_") || len(id) <= len("call_wb_") {
-		t.Fatalf("空白首片 id 应补成 call_wb_xxx，got %q", id)
-	}
-	if first["type"] != "function" {
-		t.Fatalf("type=%v want function", first["type"])
-	}
-	second := frames[1]["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any)["tool_calls"].([]any)[0].(map[string]any)
-	if _, ok := second["id"]; ok {
-		t.Fatalf("后续分片不应再带 id: %#v", second)
-	}
-	if fn, _ := second["function"].(map[string]any); fn["name"] != "lookup" {
-		t.Fatalf("首片无 name 时后续补上的 name 不应被删: %#v", second)
-	}
-}
-
-// TestAggregateFillsMissingToolCallID 整条流都没给 id 时，聚合结果也要补非空 id。
-func TestAggregateFillsMissingToolCallID(t *testing.T) {
-	raw := "data: {\"id\":\"x1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\"}}]}}]}\n\n" +
-		"data: {\"id\":\"x1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"\",\"function\":{\"arguments\":\"}\"}}]}}]}\n\n" +
-		"data: {\"id\":\"x1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" +
-		"data: [DONE]\n\n"
-	resp, err := Aggregate(strings.NewReader(raw))
-	if err != nil {
-		t.Fatalf("Aggregate: %v", err)
-	}
-	chs, _ := resp["choices"].([]any)
-	c, _ := chs[0].(map[string]any)
-	msg, _ := c["message"].(map[string]any)
-	calls, _ := msg["tool_calls"].([]map[string]any)
-	if len(calls) != 1 {
-		t.Fatalf("calls=%d want 1", len(calls))
-	}
-	id, _ := calls[0]["id"].(string)
-	if !strings.HasPrefix(id, "call_wb_") {
-		t.Fatalf("Aggregate 应收尾补齐空 id，got %q", id)
-	}
-	if calls[0]["type"] != "function" {
-		t.Fatalf("type=%v want function", calls[0]["type"])
-	}
-	if fn, _ := calls[0]["function"].(map[string]any); fn["arguments"] != "{}" {
-		t.Fatalf("arguments=%v want {}", fn["arguments"])
 	}
 }
 
@@ -712,9 +642,6 @@ func TestNormalizeFrame(t *testing.T) {
 				map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"},
 			}},
 			`{"choices":[{"delta":{},"finish_reason":"stop","index":0}],"created":1,"id":"x","object":"chat.completion.chunk","usage":null}`},
-		{"empty choices gets one empty delta choice",
-			map[string]any{"id": "x", "choices": []any{}, "usage": map[string]any{"total_tokens": 7}},
-			`{"choices":[{"delta":{},"index":0}],"id":"x","object":"chat.completion.chunk","usage":{"total_tokens":7}}`},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -984,107 +911,49 @@ func TestAggregateEmptyStreamError(t *testing.T) {
 	}
 }
 
-// TestStreamEmptyFramesCase 覆盖流式空流检测：
-//   - 一个字节都没写就零有效帧（空流 / 只有 [DONE]）→ HeadVetoError，不写任何字节（上层换号）；
-//   - 先来了注释行（响应头已提交）才零有效帧 → 旧兜底：写 error 帧（error 字段存活）+
-//     恰好一个 [DONE]，并返回 errEmptyStream。
+// TestStreamEmptyFramesCase 覆盖流式空流检测：0 有效帧时写 error 帧（error 字段存活）,
+// 恰好一个 [DONE]，并返回非 nil error。
 func TestStreamEmptyFramesCase(t *testing.T) {
-	vetoCases := []struct {
+	cases := []struct {
 		name string
 		raw  string
 	}{
 		{"空流", ""},
+		{"只有注释行", ": comment\n\n"},
 		{"只有 DONE", "data: [DONE]\n\n"},
 	}
-	for _, c := range vetoCases {
+	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
 			err := Stream(rec, strings.NewReader(c.raw))
-			var hv *HeadVetoError
-			if !errors.As(err, &hv) {
-				t.Fatalf("expected HeadVetoError, got %v", err)
+			if err == nil {
+				t.Fatalf("expected error, got nil")
 			}
-			if hv.Payload != "" {
-				t.Errorf("empty stream veto payload=%q want empty", hv.Payload)
+			body := rec.Body.String()
+			if n := strings.Count(body, "data: [DONE]"); n != 1 {
+				t.Errorf("[DONE] count=%d want 1: %q", n, body)
 			}
-			if rec.Body.Len() != 0 {
-				t.Errorf("veto must not write any byte, got %q", rec.Body.String())
-			}
-		})
-	}
-
-	t.Run("只有注释行", func(t *testing.T) {
-		rec := httptest.NewRecorder()
-		err := Stream(rec, strings.NewReader(": comment\n\n"))
-		if !IsEmptyStreamError(err) {
-			t.Fatalf("expected empty-stream error after comment, got %v", err)
-		}
-		body := rec.Body.String()
-		if n := strings.Count(body, "data: [DONE]"); n != 1 {
-			t.Errorf("[DONE] count=%d want 1: %q", n, body)
-		}
-		// error 帧必须原样保留 error 字段（未被 normalizeFrame 白名单剥掉）
-		var e map[string]any
-		found := false
-		for _, ln := range strings.Split(body, "\n") {
-			ln = strings.TrimSpace(ln)
-			if strings.HasPrefix(ln, "data: ") {
-				payload := strings.TrimPrefix(ln, "data: ")
-				if payload == "[DONE]" {
-					continue
-				}
-				if json.Unmarshal([]byte(payload), &e) == nil {
-					if em, ok := e["error"].(map[string]any); ok && em["message"] == "upstream stream ended before completion (empty upstream stream)" && em["type"] == "upstream_error" && em["code"] == "upstream_parse" {
-						found = true
+			// error 帧必须原样保留 error 字段（未被 normalizeFrame 白名单剥掉）
+			var e map[string]any
+			found := false
+			for _, ln := range strings.Split(body, "\n") {
+				ln = strings.TrimSpace(ln)
+				if strings.HasPrefix(ln, "data: ") {
+					payload := strings.TrimPrefix(ln, "data: ")
+					if payload == "[DONE]" {
+						continue
+					}
+					if json.Unmarshal([]byte(payload), &e) == nil {
+						if em, ok := e["error"].(map[string]any); ok && em["message"] == "upstream stream ended before completion (empty upstream stream)" && em["type"] == "upstream_error" && em["code"] == "upstream_parse" {
+							found = true
+						}
 					}
 				}
 			}
-		}
-		if !found {
-			t.Errorf("error frame absent or error field stripped: %q", body)
-		}
-	})
-}
-
-// TestStreamHeadVetoErrorFrame 首帧即 error 帧：返回 HeadVetoError 带原文，不写任何字节。
-func TestStreamHeadVetoErrorFrame(t *testing.T) {
-	const errFrame = `{"error":{"message":"rate limited","code":"6004"}}`
-	raw := "data: " + errFrame + "\n\ndata: [DONE]\n\n"
-	rec := httptest.NewRecorder()
-	err := Stream(rec, strings.NewReader(raw))
-	var hv *HeadVetoError
-	if !errors.As(err, &hv) {
-		t.Fatalf("expected HeadVetoError, got %v", err)
-	}
-	if hv.Payload != errFrame {
-		t.Errorf("payload=%q want %q", hv.Payload, errFrame)
-	}
-	if rec.Body.Len() != 0 {
-		t.Errorf("veto must not write any byte, got %q", rec.Body.String())
-	}
-}
-
-// TestStreamHeadVetoEmbeddedCodeFrame 首帧为内嵌失败帧（顶层 {code,msg} 无 choices）：
-// 否决并带出改写成标准 error 帧的 payload（code/message/requestId 保留）。
-func TestStreamHeadVetoEmbeddedCodeFrame(t *testing.T) {
-	const frame = `{"code":11140,"msg":"request illegal","requestId":"r1","displayMsg":{"zh":"账号存在异常行为"}}`
-	raw := "data: " + frame + "\n\ndata: [DONE]\n\n"
-	rec := httptest.NewRecorder()
-	err := Stream(rec, strings.NewReader(raw))
-	var hv *HeadVetoError
-	if !errors.As(err, &hv) {
-		t.Fatalf("expected HeadVetoError, got %v", err)
-	}
-	if rec.Body.Len() != 0 {
-		t.Errorf("veto must not write any byte, got %q", rec.Body.String())
-	}
-	var obj map[string]any
-	if err := json.Unmarshal([]byte(hv.Payload), &obj); err != nil {
-		t.Fatalf("veto payload not JSON: %q", hv.Payload)
-	}
-	em, _ := obj["error"].(map[string]any)
-	if em["code"] != float64(11140) || em["message"] != "request illegal" || em["requestId"] != "r1" {
-		t.Errorf("unexpected veto payload: %v", em)
+			if !found {
+				t.Errorf("error frame absent or error field stripped: %q", body)
+			}
+		})
 	}
 }
 
@@ -1098,8 +967,8 @@ func TestStreamMidStreamErrorFramePassthrough(t *testing.T) {
 		"data: [DONE]\n\n"
 
 	rec := httptest.NewRecorder()
-	if err := Stream(rec, strings.NewReader(raw)); err != nil {
-		t.Fatal(err)
+	if ue := requireSSEError(t, Stream(rec, strings.NewReader(raw))); ue.Kind != ErrSoftRate {
+		t.Fatalf("kind = %s", ue.Kind)
 	}
 	body := rec.Body.String()
 	// 错误帧原文存续：message/code/requestId 都在。
@@ -1114,86 +983,6 @@ func TestStreamMidStreamErrorFramePassthrough(t *testing.T) {
 	// 干净帧仍被规范化透传（error 帧不计入规范化路径，不影响普通帧）。
 	if !strings.Contains(body, `"role":"assistant"`) || !strings.Contains(body, `"content":"hello"`) {
 		t.Errorf("clean frame missing or not normalized: %q", body)
-	}
-}
-
-// TestStreamErrorFrameNotFollowedByTruncation 正文之后上游给了 error 帧再断开：error 帧
-// 就是终态，不得再补 finish_reason=length。客户端按最后一个终态判结果，「截断」会盖掉
-// 「失败」，于是它去续写一条注定失败的回合。
-func TestStreamErrorFrameNotFollowedByTruncation(t *testing.T) {
-	raw := "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"半句\"}}]}\n\n" +
-		"data: {\"error\":{\"message\":\"upstream exploded\",\"type\":\"upstream_error\",\"code\":\"x\"}}\n\n"
-	rec := httptest.NewRecorder()
-	if err := Stream(rec, strings.NewReader(raw)); err != nil {
-		t.Fatalf("error 帧已是终态，不该再报截断: %v", err)
-	}
-	body := rec.Body.String()
-	if strings.Contains(body, `"finish_reason":"length"`) {
-		t.Fatalf("error 帧之后又补了截断终态: %q", body)
-	}
-	if strings.Contains(body, "upstream_truncated") {
-		t.Fatalf("error 帧之后又补了截断 error 帧: %q", body)
-	}
-	if n := strings.Count(body, "data: [DONE]"); n != 1 {
-		t.Errorf("[DONE] count=%d want 1: %q", n, body)
-	}
-	if !strings.Contains(body, "upstream exploded") {
-		t.Errorf("上游 error 原文被吞: %q", body)
-	}
-}
-
-// terminalCount 统计客户端可见的终态帧数：finish_reason 非空的帧 + error 帧。
-// 只用 Contains 查「有没有 length」抓不到重复终态——后一个会把前一个洗掉。
-func terminalCount(t *testing.T, body string) int {
-	t.Helper()
-	n := 0
-	for _, line := range strings.Split(body, "\n") {
-		payload, ok := strings.CutPrefix(line, "data: ")
-		if !ok || payload == "[DONE]" {
-			continue
-		}
-		var obj struct {
-			Error   any `json:"error"`
-			Choices []struct {
-				FinishReason string `json:"finish_reason"`
-			} `json:"choices"`
-		}
-		if json.Unmarshal([]byte(payload), &obj) != nil {
-			continue
-		}
-		if obj.Error != nil {
-			n++
-		}
-		for _, c := range obj.Choices {
-			if c.FinishReason != "" {
-				n++
-			}
-		}
-	}
-	return n
-}
-
-// TestStreamTerminalsExactlyOnce 每种收尾形态都必须「恰好一个终态 + 恰好一条 [DONE]」：
-// 多一个终态就会盖掉前面的语义（截断盖成功、成功盖失败）。
-func TestStreamTerminalsExactlyOnce(t *testing.T) {
-	head := "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"正文\"}}]}\n\n"
-	cases := map[string]string{
-		"stop+DONE":   head + "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
-		"stop 无 DONE": head + "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-		"error 后断开":   head + "data: {\"error\":{\"message\":\"boom\",\"type\":\"upstream_error\"}}\n\n",
-	}
-	for name, raw := range cases {
-		t.Run(name, func(t *testing.T) {
-			rec := httptest.NewRecorder()
-			_ = Stream(rec, strings.NewReader(raw))
-			body := rec.Body.String()
-			if n := strings.Count(body, "data: [DONE]"); n != 1 || !strings.HasSuffix(body, "data: [DONE]\n\n") {
-				t.Fatalf("[DONE] 应恰好一条且在末尾，got %d: %q", n, body)
-			}
-			if got := terminalCount(t, body); got != 1 {
-				t.Fatalf("终态（finish_reason 帧 + error 帧）应恰好一个，got %d: %q", got, body)
-			}
-		})
 	}
 }
 

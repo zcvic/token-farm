@@ -66,49 +66,6 @@ func TestResolveForModelNoAvailableReturnsFalse(t *testing.T) {
 	}
 }
 
-// TestResolveExistingForModelDoesNotAllocate 大请求 sticky 模式的关键前提：
-// 只复用**已有**绑定，绝不新建。否则「首绑分散」与「粘性命中」两条语义会互相
-// 覆盖——ResolveForModel 会先按哈希绑一个号，handler 再解绑重选，多一次镜像
-// 往返不算，还会让「新会话分散」形同虚设。
-func TestResolveExistingForModelDoesNotAllocate(t *testing.T) {
-	st := newCountingStore()
-	r := routerWith(st, []string{"a1", "a2"}, time.Minute)
-
-	if uid, ok := r.ResolveExistingForModel("c-new", "glm-5.2"); ok {
-		t.Fatalf("未绑定的会话不应返回账号，got %q", uid)
-	}
-	if len(st.binds) != 0 {
-		t.Errorf("ResolveExistingForModel 不应写入绑定，binds=%v", st.binds)
-	}
-
-	r.Bind("c-old", "a2")
-	got, ok := r.ResolveExistingForModel("c-old", "glm-5.2")
-	if !ok || got != "a2" {
-		t.Errorf("已绑定会话应命中 a2，got %q ok=%v", got, ok)
-	}
-}
-
-// TestResolveExistingForModelSkipsUnavailable 绑定号在目标模型不可用时返回
-// ok=false（交给 handler 用大请求排除集重新分散），且不会把绑定改到别的号上。
-func TestResolveExistingForModelSkipsUnavailable(t *testing.T) {
-	st := newCountingStore()
-	r := routerWith(st, []string{"a1", "a2"}, time.Minute)
-	r.cfg.AvailableForModel = func(model string) []string {
-		if model == "hy4-preview" {
-			return []string{"a2"}
-		}
-		return []string{"a1", "a2"}
-	}
-	r.Bind("c1", "a1")
-
-	if uid, ok := r.ResolveExistingForModel("c1", "hy4-preview"); ok {
-		t.Fatalf("a1 在 hy4-preview 上不可用，不应返回，got %q", uid)
-	}
-	if len(st.binds) != 1 || st.binds["c1"] != "a1" {
-		t.Errorf("不应改写已有绑定，binds=%v", st.binds)
-	}
-}
-
 // TestResolveKeepsOldBehavior Resolve() 保留无模型语义（等价于空模型名），
 // 保证既有调用方行为不变。
 func TestResolveKeepsOldBehavior(t *testing.T) {

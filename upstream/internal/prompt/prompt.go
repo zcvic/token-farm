@@ -12,10 +12,13 @@
 package prompt
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"strings"
+	"unicode/utf8"
 )
 
 // Degraded 降级提示词：误报处理用，刻意极简中性。
@@ -28,6 +31,8 @@ import (
 // 以前回落到内置的 15 KB 人设，既不中性、又随二进制分发）。
 const Degraded = "You are a helpful assistant. Respond in the user's language, follow the user's instructions, and be direct and concise."
 
+const maxPromptBytes = 1 << 20
+
 // Load 按 mode 与 file 加载系统提示词文本。
 //   - file 非空 → 读文件（不存在/读失败返回 error，调用方 fail fast）；
 //   - file 空 → 返回中性兜底 Degraded（不再有内置人设文本，issue #498）。
@@ -38,9 +43,36 @@ func Load(mode, file string) (string, error) {
 	if strings.TrimSpace(file) == "" {
 		return Degraded, nil
 	}
-	raw, err := os.ReadFile(file)
+	// ConfigMap 等部署会把路径链接到实际的文本文件。允许这类路径，
+	// 但必须在打开前、打开后与读完时均为同一个普通文件。
+	before, err := os.Stat(file)
 	if err != nil {
 		return "", fmt.Errorf("prompt file %s: %w", file, err)
+	}
+	if !before.Mode().IsRegular() || before.Size() <= 0 || before.Size() > maxPromptBytes {
+		return "", fmt.Errorf("prompt file %s: expected a non-empty regular file up to 1 MiB", file)
+	}
+	f, err := os.OpenFile(file, promptReadFlags, 0)
+	if err != nil {
+		return "", fmt.Errorf("prompt file %s: %w", file, err)
+	}
+	defer f.Close()
+	unchanged := func(info os.FileInfo) bool {
+		return info.Mode().IsRegular() && os.SameFile(before, info) &&
+			info.Size() == before.Size() && info.ModTime().Equal(before.ModTime())
+	}
+	if actual, err := f.Stat(); err != nil || !unchanged(actual) {
+		return "", fmt.Errorf("prompt file %s: changed while opening", file)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxPromptBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("prompt file %s: %w", file, err)
+	}
+	if after, err := os.Stat(file); err != nil || !unchanged(after) || int64(len(raw)) != before.Size() {
+		return "", fmt.Errorf("prompt file %s: changed while reading", file)
+	}
+	if !utf8.Valid(raw) || bytes.IndexByte(raw, 0) >= 0 || len(bytes.TrimSpace(bytes.TrimPrefix(raw, []byte("\ufeff")))) == 0 {
+		return "", fmt.Errorf("prompt file %s: expected non-blank UTF-8 text without NUL", file)
 	}
 	return string(raw), nil
 }
@@ -164,7 +196,7 @@ func Rewrite(body []byte, systemPrompt string) []byte {
 // **请求级**重试机会，而不是把账号判成故障。文本一字不改，只换承载通道。
 //
 // 保守返回 (nil,false)：无 system/developer 文本、没有 user 消息、或首条 user 的
-// content 既不是字符串也不是 content parts 数组（如 null）时，调用方按原错误处理。
+// content 不是纯文本（数组/多模态）时，调用方按原错误处理。
 func MoveSystemToUser(body []byte) ([]byte, bool) {
 	if len(body) == 0 {
 		return nil, false
@@ -187,8 +219,23 @@ func MoveSystemToUser(body []byte) ([]byte, bool) {
 		role, _ := mm["role"].(string)
 		switch role {
 		case "system", "developer":
-			if s, ok := mm["content"].(string); ok && s != "" {
-				sysTexts = append(sysTexts, s)
+			switch content := mm["content"].(type) {
+			case string:
+				if content != "" {
+					sysTexts = append(sysTexts, content)
+				}
+			case []any:
+				// system 也可能是 content parts 数组（部分客户端把 system 写成
+				// `[{type:"text"...}]`）：只取 text part，其它 part 忽略。
+				for _, part := range content {
+					pm, ok := part.(map[string]any)
+					if !ok || pm["type"] != "text" {
+						continue
+					}
+					if text, ok := pm["text"].(string); ok && text != "" {
+						sysTexts = append(sysTexts, text)
+					}
+				}
 			}
 		case "user":
 			if firstUser < 0 {
@@ -203,15 +250,14 @@ func MoveSystemToUser(body []byte) ([]byte, bool) {
 	if !ok {
 		return nil, false
 	}
-	// 系统文本放前、user 原有内容放后：语义顺序不变（设定先于用户输入）。
+	// system 文本放前、user 原有内容放后：语义顺序不变（设定先于用户输入）。
 	//
 	// 两种 content 形态都要支持（issue #479）：
 	//   - 字符串：直接拼在前面（原有行为）；
-	//   - 数组：Codex / 多模态客户端的 user content 是
-	//     `[{type:"text"...}, {type:"image_url"...}]`，以前这里 `.(string)`
-	//     失败就整条放弃——于是 11-128 的请求级抢救对这些请求从来不生效。
-	//     现在把 system 文本作为**第一个 text part** 插到数组最前，其余 part
-	//     （含图片）逐字不动；
+	//   - 数组：Codex / 多模态客户端的 user content 是 `[{type:"text"...}, {type:"image_url"...}]`，
+	//     以前这里 `.(string)` 失败就整条放弃——于是 11128 的请求级抢救对这些请求
+	//     从来不生效，只能把 400 原样透给客户端。现在把 system 文本作为**第一个
+	//     text part** 插到数组最前，其余 part（含图片）逐字不动。
 	//   - 其它类型（nil / 数字等）：仍保守放弃，不猜结构。
 	sysText := strings.Join(sysTexts, "\n\n")
 	var moved any
@@ -249,88 +295,4 @@ func MoveSystemToUser(body []byte) ([]byte, bool) {
 		return nil, false
 	}
 	return out, true
-}
-
-// SplitSystemMessages 把最长的那条 system/developer 消息按句界拆成多条 system 消息。
-//
-// 这是 11-128 的**首选**抢救：上游按「连续原文」匹配指纹，句界一断就失配，而文本
-// 一字不改、承载通道仍是 system（模型的指令优先级不变）。实测依据（2026-10-28，
-// CN 账号 deepseek-v4.1-flash）：原始整段 system → 400 11-128；同一段按句界拆成
-// 两条 system → 200；每句一条 system → 200。
-//
-// 只拆最长的一条：把多条 system 都拆开反而会把一句指令切成两半（实测人格句拆成
-// 两条就失效）。返回 false 的两种情况：没有任何一条 system 能切成 ≥2 段（单句
-// system 没法拆，交给调用方走后面的补救层）；body 不是合法 JSON 或没有 messages。
-func SplitSystemMessages(body []byte) ([]byte, bool) {
-	if len(body) == 0 {
-		return body, false
-	}
-	var obj map[string]any
-	if err := json.Unmarshal(body, &obj); err != nil {
-		return body, false
-	}
-	msgs, ok := obj["messages"].([]any)
-	if !ok || len(msgs) == 0 {
-		return body, false
-	}
-	best, bestLen := -1, 0
-	for i, m := range msgs {
-		mm, ok := m.(map[string]any)
-		if !ok {
-			continue
-		}
-		role, _ := mm["role"].(string)
-		if role != "system" && role != "developer" {
-			continue
-		}
-		txt, ok := mm["content"].(string)
-		if !ok || len(txt) <= bestLen {
-			continue
-		}
-		best, bestLen = i, len(txt)
-	}
-	if best < 0 {
-		return body, false
-	}
-	parts := splitSentences(msgs[best].(map[string]any)["content"].(string))
-	if len(parts) < 2 {
-		return body, false
-	}
-	rebuilt := make([]any, 0, len(msgs)+len(parts)-1)
-	rebuilt = append(rebuilt, msgs[:best]...)
-	for _, p := range parts {
-		rebuilt = append(rebuilt, map[string]any{"role": "system", "content": p})
-	}
-	rebuilt = append(rebuilt, msgs[best+1:]...)
-	obj["messages"] = rebuilt
-	out, err := json.Marshal(obj)
-	if err != nil {
-		return body, false
-	}
-	return out, true
-}
-
-// splitSentences 按句末标点切分并保留标点；句界后的空白丢掉（消息边界本身即分隔）。
-//
-// shortcut：只认 . ! ? 后的空白或换行，不处理列表/代码块里的「句号」。多切一段
-// 无害，少切一段才致命，所以宁可切碎。
-func splitSentences(text string) []string {
-	var out []string
-	start := 0
-	for i := 0; i < len(text); i++ {
-		switch text[i] {
-		case '.', '!', '?':
-			// 后面紧跟空白才算句界（"3.5" / "v1.2.3" / "example.com" 不切）。
-			if i+1 < len(text) && (text[i+1] == ' ' || text[i+1] == '\n' || text[i+1] == '\t') {
-				if seg := strings.TrimSpace(text[start : i+1]); seg != "" {
-					out = append(out, seg)
-				}
-				start = i + 1
-			}
-		}
-	}
-	if seg := strings.TrimSpace(text[start:]); seg != "" {
-		out = append(out, seg)
-	}
-	return out
 }

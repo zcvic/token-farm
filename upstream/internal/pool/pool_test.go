@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"workbuddy2api/internal/auth"
-	"workbuddy2api/internal/cst"
 )
 
 // withNoPickGap 临时关闭防并发撞号窗口（minPickGap=0），让纯加权分布测试不受影响。
@@ -442,8 +441,8 @@ func TestReenableClearsCoolingNotBreaker(t *testing.T) {
 	p.NoteError("u1") // 触发熔断（fails→阈值1→fails=0, retryCount=1, breakerUntil 非零）
 	p.ReenableIfCredits("u1", 500)
 	st, _ := p.Status("u1")
-	if st.Reason != "" || st.Credits != 500 {
-		t.Errorf("signin should clear reason + set credits=500: %+v", st)
+	if st.CoolKind != "breaker" || st.Reason != breakerReason || st.Credits != 500 {
+		t.Errorf("signin should clear the credit hold, expose the breaker and set credits=500: %+v", st)
 	}
 	if st.Until != (time.Time{}) {
 		t.Errorf("signin should clear hard-cooling until: %+v", st.Until)
@@ -640,8 +639,8 @@ func TestCooldownUntilTomorrow4AM(t *testing.T) {
 	if st.Until.Before(after) {
 		t.Errorf("until %v is in the past (call span %v..%v)", st.Until, before, after)
 	}
-	if st.Until.In(cst.Loc).Hour() != 4 {
-		t.Errorf("until CST hour=%d want 4", st.Until.In(cst.Loc).Hour())
+	if st.Until.Hour() != 4 {
+		t.Errorf("until hour=%d want 4", st.Until.Hour())
 	}
 	if d := st.Until.Sub(after); d > 24*time.Hour {
 		t.Errorf("until %v is more than 24h out: %v", st.Until, d)
@@ -662,7 +661,7 @@ func TestCooldownUntilTomorrow4AMPersists(t *testing.T) {
 	p2 := New(fp)
 	p2.Add(&auth.Auth{UID: "u1"})
 	st, ok := p2.Status("u1")
-	if !ok || st.Until.In(cst.Loc).Hour() != 4 || st.Reason != "余额不足" {
+	if !ok || st.Until.Hour() != 4 || st.Reason != "余额不足" {
 		t.Errorf("status after reload=%+v ok=%v", st, ok)
 	}
 }
@@ -848,6 +847,10 @@ func TestCooldownHardDoesNotAdvanceSoftStreak(t *testing.T) {
 		t.Fatalf("hard cooldown must not touch soft_streak, got %d", st.SoftStreak)
 	}
 	p.CooldownSoftRate("u1", 600*time.Second, time.Time{}, "x")
+	if st, _ := p.Status("u1"); st.CoolKind != "hard_credit" || st.SoftStreak != 1 {
+		t.Fatalf("late soft limit must not erase the credit hold: %+v", st)
+	}
+	p.ReenableIfCredits("u1", 500)
 	wantCoolSec(t, p, "u1", 600, 3)
 }
 

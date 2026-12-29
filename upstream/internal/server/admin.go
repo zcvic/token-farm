@@ -10,11 +10,25 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
+
+	"workbuddy2api/internal/pool"
 )
+
+func (h *Handler) accountStatuses() []pool.Status {
+	accounts := h.cfg.Pool.List()
+	if h.cfg.AdminEnabled {
+		for i := range accounts {
+			// 仅标识支持该操作。是否能确认当前凭据由 revive 时的文件复核决定。
+			accounts[i].SessionSync = true
+		}
+	}
+	return accounts
+}
 
 // adminState 管理端点的统一响应体：回显操作后的双位状态，面板据此直接更新 UI，
 // 不必再打一次 /status。
@@ -103,6 +117,40 @@ func (h *Handler) adminAccountEnable(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// 旧的人工操作不带 scope。登录后的自动恢复必须显式限定为 session，
+// 不认识的 scope 或损坏的请求不能退回范围更大的人工操作。
+func adminReviveScope(r *http.Request) (session, valid bool) {
+	if r.Body == nil {
+		return false, true
+	}
+	const limit = 4 << 10
+	raw, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+	if err != nil || len(raw) > limit {
+		return false, false
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return false, true
+	}
+	var options map[string]json.RawMessage
+	if json.Unmarshal(raw, &options) != nil || options == nil {
+		return false, false
+	}
+	for key, value := range options {
+		switch key {
+		case "scope":
+			var scope string
+			if json.Unmarshal(value, &scope) != nil || scope != "session" {
+				return false, false
+			}
+			session = true
+		case "reason": // 旧运维客户端可附带原因。
+		default:
+			return false, false
+		}
+	}
+	return session, true
+}
+
 // adminAccountRevive 解除系统自动禁用（清 disabled + reason + 连续 12153 计数）。
 // 不碰手动停用位：运维明确摘除的号不应被一次 revive 悄悄放回选号池。
 func (h *Handler) adminAccountRevive(w http.ResponseWriter, r *http.Request) {
@@ -114,7 +162,21 @@ func (h *Handler) adminAccountRevive(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusNotFound, "not_found", "account not found: "+uid)
 		return
 	}
-	changed := h.cfg.Pool.ReviveDisabled(uid)
+	session, valid := adminReviveScope(r)
+	if !valid {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "invalid revive scope")
+		return
+	}
+	var changed bool
+	if session {
+		changed, ok = h.cfg.Pool.ReviveSession(uid)
+		if !ok {
+			writeOpenAIError(w, http.StatusConflict, "session_changed", "cannot confirm the current account file")
+			return
+		}
+	} else {
+		changed = h.cfg.Pool.ReviveDisabled(uid)
+	}
 	stopped, reason, _ := h.cfg.Pool.ManualDisabledState(uid)
 	writeJSON(w, http.StatusOK, adminState{
 		UID: uid, ManualDisabled: stopped, ManualReason: reason,
@@ -122,9 +184,8 @@ func (h *Handler) adminAccountRevive(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// adminModelAvailable 接受管理端的成功探测，只解除该账号该模型的确定性模型拒绝
-// 负缓存（11102 / 11158）。小请求成功不能证明真实 6004 token 配额已恢复，因此
-// 不清除 6004 或账号级状态。
+// adminModelAvailable 接受管理端的成功探测，只解除该账号该模型的 11102 负缓存。
+// 小请求成功不能证明真实 6004 token 配额已恢复，因此不清除 6004 或账号级状态。
 func (h *Handler) adminModelAvailable(w http.ResponseWriter, r *http.Request) {
 	uid, ok := adminUID(w, r)
 	if !ok {

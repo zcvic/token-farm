@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"time"
@@ -36,30 +35,17 @@ type AgentToolSearchRequest struct {
 }
 
 // AgentToolSearchResult 单条搜索结果（官方响应 results[] 形态）。
-//
-// Date 用 any 接住上游字段：官方有时给字符串、有时缺失，个别实现还会给数字。
-// 出口统一归一成 string | null —— DeepSeek Harness 等消费者会校验
-// `typeof date === "string" || date === null`，缺字段（undefined）会被判
-// 非法响应。见 normalizeSearchDates。
 type AgentToolSearchResult struct {
 	Title   string `json:"title"`
 	URL     string `json:"url"`
 	Snippet string `json:"snippet"`
-	Date    any    `json:"date"`
-}
-
-// normalizeSearchDates 把 results[].date 收敛成 string | null。
-func normalizeSearchDates(results []AgentToolSearchResult) {
-	for i := range results {
-		if _, ok := results[i].Date.(string); !ok {
-			results[i].Date = nil
-		}
-	}
 }
 
 // AgentToolSearchResponse agenttool/v1/search 响应信封（原样透传给客户端，
 // 网关不做 filterUnsafeResults —— 客户端过滤与否由调用方决定）。
 type AgentToolSearchResponse struct {
+	// Quota metadata for the gateway. Never serialize it into successful results.
+	RetryAfter     time.Duration           `json:"-"`
 	Code           int                     `json:"code"`
 	Msg            string                  `json:"msg"`
 	Results        []AgentToolSearchResult `json:"results"`
@@ -76,17 +62,18 @@ func (r *AgentToolSearchResponse) IsQuotaExhausted() bool {
 	return r.Code == 15001
 }
 
-// agentToolSearchBase agenttool 域的 base：CN = product endpoint
-// www.workbuddy.cn（CLI product.json endpoint 字段；04 文档 §2）。
-// AgentToolBaseOverride 非空时优先（测试注入 / 部署侧端点覆盖）。
-// global realm 上游暂无公开 agenttool 域：调用方（handler）对 global 账号直接拒绝，
-// 不在本层猜测国际版端点（避免拿生产账号试错）。
+// agentToolSearchBase agenttool 域按账号 realm 分域（与 chatBase/billingBase
+// 同一分域约定）：CN = www.workbuddy.cn，global = www.workbuddy.ai——两个
+// product.json 的 endpoint 字段即各自域（CN app: workbuddy.cn；intl app:
+// workbuddy.ai），且 /agenttool/v1/search 在两域均已验证存在（未带凭证探针
+// 双双回 401，路由存在 + 要求鉴权）。AgentToolBaseOverride 非空时优先
+// （测试注入 / 部署侧端点覆盖，覆盖时 realm 分域失效——整池同域）。
 func (c *Client) agentToolSearchBase(a *auth.Auth) string {
 	if c.AgentToolBaseOverride != "" {
 		return c.AgentToolBaseOverride
 	}
-	if a != nil && a.IsGlobal() {
-		return c.globalProductBase()
+	if a != nil && a.NativeRealm() == "global" {
+		return AgentToolBaseGlobal
 	}
 	return AgentToolBaseCN
 }
@@ -96,9 +83,9 @@ func (c *Client) agentToolSearchBase(a *auth.Auth) string {
 // 15001 等由调用方按 IsQuotaExhausted 处置）。
 //
 // 头体系与官方 CLI WebSearchTool.performWebSearch 对齐（04 文档 §2 头表）：
-//   - CommonHeaders：UA 三段式 / Origin/Referer / X-Requested-With /
-//     X-CodeBuddy-Request / Accept-Language（客户端从不发 X-Machine-ID /
-//     X-Session-ID，见 CommonHeaders 注释）
+//   - CommonHeaders：UA（ua_style 默认桌面单段式）/ Origin/Referer /
+//     X-Requested-With / X-CodeBuddy-Request / Accept-Language /
+//     X-Machine-ID / X-Session-ID
 //   - injectAttribution：X-Agent-Purpose / X-Product / X-IDE-*（用量归因）
 //   - Authorization: Bearer accessToken（搜索是账号业务面，非匿名接口）
 //   - X-User-Id / 企业与域头：与 ChatHeaders 同款（账号维度必发）
@@ -121,12 +108,12 @@ func (c *Client) AgentToolSearch(ctx context.Context, a *auth.Auth, req AgentToo
 	defer cancel()
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.agentToolSearchBase(a)+AgentToolSearchPath, bytes.NewReader(body))
 	if err != nil {
-		return nil, &Error{Kind: ErrBadParams, Status: http.StatusBadRequest, Msg: "build search request: " + err.Error()}
+		return nil, &Error{Kind: ErrBadParams, Status: http.StatusBadRequest, Msg: "could not build search request"}
 	}
 
 	// 官方指纹头组（与 chat/billing 同管线，见 headers.go 注释）。
 	c.CommonHeaders(httpReq, a)
-	c.injectAttribution(httpReq, a)
+	c.injectAttribution(httpReq)
 	if at := a.AccessTokenValue(); at != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+at)
 	} else {
@@ -157,51 +144,65 @@ func (c *Client) AgentToolSearch(ctx context.Context, a *auth.Auth, req AgentToo
 
 	client, cerr := c.clientFor(a, false) // 非 chat：走账号代理出口 + 120s client 兜底超时
 	if cerr != nil {
-		return nil, wrapTransport(a, cerr)
+		if authError(cerr) {
+			return nil, cerr
+		}
+		return nil, searchTransportError()
 	}
-	resp, err := client.Do(httpReq)
+	resp, err := credentialClient(client).Do(httpReq)
 	if err != nil {
-		return nil, wrapTransport(a, err)
+		return nil, searchTransportError()
 	}
 	defer resp.Body.Close()
+	if ue := redirectError(resp.StatusCode); ue != nil {
+		return nil, ue
+	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return nil, wrapTransport(a, fmt.Errorf("read search body: %w", err))
-	}
-
-	// 非成功状态：走统一分类（与 doJSON 同口径），调用方按 Kind 处置。
-	if resp.StatusCode >= 400 {
-		kind := Classify(resp.StatusCode, string(raw))
-		if kind == ErrNone {
-			kind = ErrClient
+		if ue := incompleteRejection(resp); ue != nil {
+			return nil, ue
 		}
-		return nil, &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
+		return nil, searchTransportError()
 	}
 
-	var out AgentToolSearchResponse
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, &Error{Kind: ErrServer, Status: resp.StatusCode, Msg: "search response parse failed: " + truncate(string(raw), 160)}
+	// 15001 is the search API's own quota response, handled by the caller.
+	if ue := HTTPError(resp.StatusCode, resp.Header, string(raw)); ue != nil {
+		if resp.StatusCode >= 400 || ue.Code != "15001" || IsAuthFailure(ue.Kind) {
+			return nil, ue
+		}
+		// Numeric, quoted and nested business codes have identical semantics.
+		// An error envelope must never decode as a successful empty search.
+		out := AgentToolSearchResponse{Code: 15001, RetryAfter: ue.RetryAfter}
+		if SafeErrorBody(string(raw)) == string(raw) {
+			var quota struct {
+				Msg string `json:"msg"`
+			}
+			if json.Unmarshal(raw, &quota) == nil {
+				out.Msg = quota.Msg
+			}
+		}
+		return &out, nil
 	}
-	normalizeSearchDates(out.Results)
-	return &out, nil
-}
 
-// wrapTransport 把传输层错误包成 *Error（Kind=ErrServer 语义），日志带账号标签。
-func wrapTransport(a *auth.Auth, err error) *Error {
-	label := ""
-	if a != nil {
-		label = a.UID
+	// HTTPError has already rejected nonzero codes. Accept a normal empty
+	// result list or a success code but never count null/{} as a success.
+	var out struct {
+		AgentToolSearchResponse
+		Code *json.RawMessage `json:"code"`
 	}
-	_ = label // upstream client 已在更深处打日志；此处只包错误
-	return &Error{Kind: ErrServer, Status: 0, Msg: truncate(err.Error(), 200)}
+	if err := json.Unmarshal(raw, &out); err != nil || (out.Code == nil && out.Results == nil) {
+		return nil, &Error{Kind: ErrServer, Status: resp.StatusCode, Msg: "search response parse failed"}
+	}
+	return &out.AgentToolSearchResponse, nil
 }
 
-// globalProductBase international product endpoint（global realm 的 agenttool 兜底域）。
-// 上游 CLI 对 global 的 agenttool 域未见公开文档：返回国际版 product 域由调用方决策，
-// 本函数不发起网络请求。
-func (c *Client) globalProductBase() string {
-	return "https://www.workbuddy.ai"
+// The transport error may include a proxy URI or request credentials.
+func searchTransportError() *Error {
+	return &Error{Kind: ErrServer, Msg: "could not reach the search service"}
 }
 
-// AgentToolBaseCN CN agenttool 域（CLI product.json endpoint）。
-const AgentToolBaseCN = "https://www.workbuddy.cn"
+// agenttool 域常量（CLI product.json endpoint，两版 app 各自的域）。
+const (
+	AgentToolBaseCN     = "https://www.workbuddy.cn"
+	AgentToolBaseGlobal = "https://www.workbuddy.ai"
+)

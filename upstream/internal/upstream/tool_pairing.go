@@ -11,8 +11,6 @@
 // 的条目让会话自愈，宁可丢一轮工具上下文，也好过整条会话死亡。
 package upstream
 
-import "strings"
-
 // repackToolResultBlocks 把插在 assistant.tool_calls 与其 tool 结果之间的非 tool 消息
 // 挪到整组之后，保证同一批 tool_call 的结果在 wire 上连续。
 //
@@ -63,8 +61,8 @@ func repackToolResultBlocks(messages []any) ([]any, bool) {
 		out = append(out, messages[i])
 		i++
 		var results []any
-		var between []any
-		sawNonTool := false
+		var notices []any
+		noticeBeforeLaterResult := false
 		for i < len(messages) {
 			mm, ok := messages[i].(map[string]any)
 			if !ok {
@@ -74,242 +72,38 @@ func repackToolResultBlocks(messages []any) ([]any, bool) {
 			if role == "tool" {
 				id, _ := mm["tool_call_id"].(string)
 				if !want[id] {
-					// 孤儿结果（对不上本批任何调用）：暂存待后移，**不能 break** ——
-					// 它后面可能还有本批的合法结果，break 会让那些结果永久停在原位、
-					// 中间夹着插入物，照样 11148。孤儿本身稍后由
-					// cleanupOrphanToolCalls 整条删掉，这里只保证不遮挡后续结果。
-					between = append(between, messages[i])
-					sawNonTool = true
-					i++
-					continue
+					break
+				}
+				if len(notices) > 0 {
+					noticeBeforeLaterResult = true
 				}
 				results = append(results, messages[i])
-				if sawNonTool {
-					changed = true
-				}
 				i++
 				continue
 			}
-			if len(results) == 0 {
-				// 首条结果之前：只有 system/developer 视为本批插入物（Codex 的
-				// image_resize_notice 等）；user/assistant 是真正的轮次边界，
-				// 越过它去收集结果会改变会话语义，交给外层与 cleanup 处理。
-				if role == "system" || role == "developer" {
-					between = append(between, messages[i])
-					sawNonTool = true
-					i++
-					continue
-				}
-				break // assistant 后没有结果：交由 cleanupOrphanToolCalls 处理
+			// System/developer notices may precede the first result or split parallel results.
+			// Keep them in this block and never cross a user or assistant turn.
+			if role == "system" || role == "developer" {
+				notices = append(notices, messages[i])
+				i++
+				continue
 			}
-			// 下一组 assistant.tool_calls 是新的组头，绝不能当插入物吞掉：一旦被收进
-			// between，它永远不再被外层循环当作组头处理，它自己那批结果也就永远得不
-			// 到重排（真实会话 msg[181] 正是这样漏掉的）。必须 break 交还外层循环。
-			if role == "assistant" {
-				if next, _ := mm["tool_calls"].([]any); len(next) > 0 {
-					break
-				}
-			}
-			// 同批结果尚未收齐时，中间消息（system/developer/user 等）视为插入物，暂存待后移。
-			between = append(between, messages[i])
-			sawNonTool = true
-			i++
+			break
+		}
+		if len(results) == 0 {
+			out = append(out, notices...)
+			continue
+		}
+		if noticeBeforeLaterResult {
+			changed = true
 		}
 		out = append(out, results...)
-		out = append(out, between...)
+		out = append(out, notices...)
 	}
 	if !changed {
 		return messages, false
 	}
 	return out, true
-}
-
-// reorderEarlyToolResults 把「早于其 tool_call」出现的 role:tool 结果移到对应
-// assistant(tool_calls) 之后，保证 wire 上永远是「调用在前、结果在后」。
-//
-// 背景：OpenAI 兼容协议按位置配对——tool 结果必须出现在声明它的 assistant 之后。
-// 有些客户端会把这个顺序写反（Codex 经 cc-switch 类本地代理转发 /v1/responses 时，
-// input 里 function_call_output 排在 function_call 之前；responses 适配器按原始顺序
-// 拼接，于是出站就是 tool(c0) 在前、assistant(tool_calls c0) 在后），上游判 11148
-// tool_call_sequence_broken 顶死整条会话。
-//
-// 只调顺序、不改内容，工具语义与结果正文都原样保留。
-//
-// 目标位置是所属 assistant 之后、**其后连续 tool 结果之后**，因此用「延迟到结果区
-// 结束再落地」而不是插在 assistant 紧跟的位置：正常顺序的结果先出，早到的那几条补
-// 在同批末尾，同批内的原相对顺序保持不变。
-//
-// 归属判定：**id 会跨轮复用**——上游没给 id 时网关自己按轮内下标补 call_0 / toolu_0
-// （responses / messages 的 openTool），同一会话里每轮都可能有一个 call_0。所以不能
-// 「同 id 跟最后一次声明走」：那会把顺序本来正确的第一轮结果搬到最后一轮之后，反而
-// 制造 11148。这里正序扫描，记每个 id「已声明、未应答」的次数：
-//   - 结果命中未应答的声明 → 正常配对，原地不动；
-//   - 否则它不属于前面任何一次声明：后面有同 id 的声明就是早到结果，归**最近**那一次，
-//     并预先记作该次已应答（之后同 id 的结果不会再被它吸走）；
-//   - 前后都找不到声明者的孤儿结果不动，交给 cleanupOrphanToolCalls 删；
-//   - 本来顺序就对的请求零改动零分配（返回原 slice）。
-func reorderEarlyToolResults(messages []any) ([]any, bool) {
-	if len(messages) < 2 {
-		return messages, false
-	}
-	// 每个 id 的全部声明下标（正序遍历 → 升序）。
-	decls := map[string][]int{}
-	for i, raw := range messages {
-		for _, id := range declaredToolCallIDs(raw) {
-			decls[id] = append(decls[id], i)
-		}
-	}
-	if len(decls) == 0 {
-		return messages, false
-	}
-	open := map[string]int{} // id → 已声明未应答次数；早到结果先扣，可暂为负
-	group := map[int][]any{} // 声明下标 → 归它的早到结果（原相对顺序）
-	early := make([]bool, len(messages))
-	anyEarly := false
-	for i, raw := range messages {
-		for _, id := range declaredToolCallIDs(raw) {
-			open[id]++
-		}
-		m, ok := raw.(map[string]any)
-		if !ok || m["role"] != "tool" {
-			continue
-		}
-		id, _ := m["tool_call_id"].(string)
-		if open[id] > 0 {
-			open[id]--
-			continue
-		}
-		for _, j := range decls[id] {
-			if j > i {
-				early[i] = true
-				anyEarly = true
-				group[j] = append(group[j], raw)
-				open[id]--
-				break
-			}
-		}
-	}
-	if !anyEarly {
-		return messages, false
-	}
-
-	out := make([]any, 0, len(messages))
-	var pending []any
-	flush := func() {
-		if len(pending) == 0 {
-			return
-		}
-		out = append(out, pending...)
-		pending = nil
-	}
-	for i, raw := range messages {
-		if early[i] {
-			continue // 早到的结果不在此处落地
-		}
-		role := ""
-		if m, ok := raw.(map[string]any); ok {
-			role, _ = m["role"].(string)
-		}
-		// 结果区结束（来了一条非 tool 消息）：先把上一批待补的结果补上。
-		if len(pending) > 0 && role != "tool" {
-			flush()
-		}
-		out = append(out, raw)
-		if g, ok := group[i]; ok {
-			pending = g
-		}
-	}
-	flush()
-	return out, true
-}
-
-// mergeAdjacentToolCalls 把「前一条带 tool_calls 的 assistant」与紧随其后的 assistant
-// 合并成一条（正文拼接、tool_calls 并批）。中间没有 tool 结果的相邻 assistant 在 wire
-// 上就是同一轮：拆开会让前一批 tool_calls 变成「无结果调用」——上游判 11148。
-//
-// 真实成因（hub #26 同款）：Responses 回放里 call / output 交错出现时，正文消息会把
-// 前一批调用提前 flush 成独立一条，后续调用落进正文那条，出站就是相邻两批。
-// 纯文本相邻回复（前一条无 tool_calls）不动——那是两轮真实对话，合并反而制造
-// 「连续 assistant」的异常形状。
-//
-// 只合并字符串（或缺省）正文：content 是结构化 parts 时形状未知，宁可漏修也不改形状。
-func mergeAdjacentToolCalls(messages []any) ([]any, bool) {
-	if len(messages) < 2 {
-		return messages, false
-	}
-	out := make([]any, 0, len(messages))
-	changed := false
-	for _, raw := range messages {
-		m, ok := raw.(map[string]any)
-		if !ok || m["role"] != "assistant" || len(out) == 0 {
-			out = append(out, raw)
-			continue
-		}
-		prev, ok := out[len(out)-1].(map[string]any)
-		if !ok {
-			out = append(out, raw)
-			continue
-		}
-		ptc, _ := prev["tool_calls"].([]any)
-		tc, _ := m["tool_calls"].([]any)
-		if len(ptc) == 0 {
-			out = append(out, raw)
-			continue
-		}
-		// 正文：字符串或缺省才并；双方都空则只并 tool_calls。
-		pc, pOK := prev["content"].(string)
-		cc, cOK := m["content"].(string)
-		if (!pOK && prev["content"] != nil) || (!cOK && m["content"] != nil) {
-			out = append(out, raw)
-			continue
-		}
-		merged := map[string]any{}
-		for k, v := range prev {
-			merged[k] = v
-		}
-		if pc != "" || cc != "" {
-			merged["content"] = pc + cc
-		} else {
-			delete(merged, "content")
-		}
-		merged["tool_calls"] = append(append([]any{}, ptc...), tc...)
-		var rcs []string
-		if pr, ok := prev["reasoning_content"].(string); ok && pr != "" {
-			rcs = append(rcs, pr)
-		}
-		if cr, ok := m["reasoning_content"].(string); ok && cr != "" {
-			rcs = append(rcs, cr)
-		}
-		if len(rcs) > 0 {
-			merged["reasoning_content"] = strings.Join(rcs, "\n")
-		} else {
-			delete(merged, "reasoning_content")
-		}
-		out[len(out)-1] = merged
-		changed = true
-	}
-	if !changed {
-		return messages, false
-	}
-	return out, true
-}
-
-// declaredToolCallIDs 返回一条 assistant 消息 tool_calls 里的非空 id（其他消息为 nil）。
-func declaredToolCallIDs(raw any) []string {
-	m, ok := raw.(map[string]any)
-	if !ok || m["role"] != "assistant" {
-		return nil
-	}
-	tcs, _ := m["tool_calls"].([]any)
-	var ids []string
-	for _, tci := range tcs {
-		if tc, ok := tci.(map[string]any); ok {
-			if id, _ := tc["id"].(string); id != "" {
-				ids = append(ids, id)
-			}
-		}
-	}
-	return ids
 }
 
 // cleanupOrphanToolCalls 剔除无法配对的 tool_call 与 tool 结果（所有模型，独立于
@@ -407,10 +201,8 @@ func cleanupOrphanToolCalls(messages []any) ([]any, bool) {
 		}
 		msg["tool_calls"] = keptCalls
 	}
-	// 2) role:tool 结果：只有对应 tool_call 被保留才保留；孤儿结果整条删除；
-	// 同一 call_id 的重复结果只留第一条（上游一个调用只认一条结果，多出来的判 11148）。
+	// 2) role:tool 结果：只有对应 tool_call 被保留才保留；孤儿结果整条删除。
 	kept := make([]any, 0, len(messages))
-	seenResult := map[string]bool{}
 	for _, m := range messages {
 		msg, ok := m.(map[string]any)
 		if !ok {
@@ -419,11 +211,10 @@ func cleanupOrphanToolCalls(messages []any) ([]any, bool) {
 		}
 		if role, _ := msg["role"].(string); role == "tool" {
 			id, _ := msg["tool_call_id"].(string)
-			if !keepCalls[id] || seenResult[id] {
+			if !keepCalls[id] {
 				changed = true
 				continue
 			}
-			seenResult[id] = true
 		}
 		kept = append(kept, m)
 	}

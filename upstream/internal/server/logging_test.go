@@ -55,6 +55,24 @@ func TestChatStatsReaderTokensFromUsage(t *testing.T) {
 	}
 }
 
+func TestChatStatsReaderCompactDataAndError(t *testing.T) {
+	raw := "\uFEFFdata:{\"error\":null,\"usage\":{\"completion_tokens\":7,\"credit\":1}}\r\n\r\n" +
+		"data:{\"error\":{\"code\":12153},\"usage\":{\"completion_tokens\":999,\"credit\":99}}\r\n\r\n" +
+		"data:{\"code\":12153,\"usage\":{\"completion_tokens\":999,\"credit\":99}}\r\n\r\n" +
+		"data:[DONE]\r\n\r\n"
+	r := newChatStatsReaderSince(strings.NewReader(raw), time.Now().Add(-time.Second))
+	out, err := io.ReadAll(r)
+	if err != nil || string(out) != raw || r.TTFB() <= 0 {
+		t.Fatalf("stream altered: %q, %v, TTFB %v", out, err, r.TTFB())
+	}
+	if n, ok := r.Tokens(); !ok || n != 7 {
+		t.Fatalf("tokens = %d/%t", n, ok)
+	}
+	if n, ok := r.Credit(); !ok || n != 1 {
+		t.Fatalf("credit = %v/%t", n, ok)
+	}
+}
+
 func TestChatStatsReaderNoUsage(t *testing.T) {
 	sse := "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n"
 	r := newChatStatsReaderSince(strings.NewReader(sse), time.Now())
@@ -65,7 +83,7 @@ func TestChatStatsReaderNoUsage(t *testing.T) {
 }
 
 func TestChatStatsReaderLastFrameUsageWins(t *testing.T) {
-	sse := "data: {\"usage\":{\"completion_tokens\":5}}\n\n" +
+	sse := "data: {\"usage\":{\"completion_tokens\":5,\"credit\":1}}\n\n" +
 		"data: {\"usage\":{\"completion_tokens\":12}}\n\n" +
 		"data: [DONE]\n\n"
 	r := newChatStatsReaderSince(strings.NewReader(sse), time.Now())
@@ -73,6 +91,9 @@ func TestChatStatsReaderLastFrameUsageWins(t *testing.T) {
 	toks, ok := r.Tokens()
 	if !ok || toks != 12 {
 		t.Fatalf("tokens=%d ok=%v, want 12 (last frame wins)", toks, ok)
+	}
+	if credit, ok := r.Credit(); ok || credit != 0 {
+		t.Fatalf("last usage must not inherit older credit: %v/%v", credit, ok)
 	}
 }
 
@@ -199,7 +220,7 @@ func TestUIDPrefix(t *testing.T) {
 func TestLogChatRowFormat(t *testing.T) {
 	withChatLog(t)
 	out := captureStdout(t, func() {
-		logChatRow(412*time.Millisecond, 27100*time.Millisecond, "deepseek-v4.1-flash", "stream", "00e26541abcdef", "sample", http.StatusOK, 1234, 0, 0)
+		logChatRow(412*time.Millisecond, 27100*time.Millisecond, "deepseek-v4.1-flash", "stream", "00e26541abcdef", "sample", http.StatusOK, 1234)
 	})
 	for _, want := range []string{
 		"| #", "deepseek-v4.1-flash", "| stream |", "| 200 |", "sample(00e26541)", "TTFB=412ms", "tok=1234", "tok/s", "total=",
@@ -211,22 +232,6 @@ func TestLogChatRowFormat(t *testing.T) {
 	if strings.Contains(out, "00e26541abcdef") {
 		t.Errorf("full uid leaked: %s", out)
 	}
-	// 未测量分段耗时 → 不出现 prep/do 尾段（旧行格式不变）。
-	if strings.Contains(out, "prep=") || strings.Contains(out, "do=") {
-		t.Errorf("未测量却输出了分段耗时:\n%s", out)
-	}
-}
-
-// 分段耗时（见 upstream.ChatTiming）：测量过才追加，并把 TTFB 拆成两段。
-func TestLogChatRowShowsPrepDo(t *testing.T) {
-	withChatLog(t)
-	out := captureStdout(t, func() {
-		logChatRow(1200*time.Millisecond, 8*time.Second, "deepseek-v4.1-flash", "stream", "00e26541abcdef", "sample",
-			http.StatusOK, 1450, 15*time.Millisecond, 1400*time.Millisecond)
-	})
-	if !strings.Contains(out, "prep=15ms do=1400ms") {
-		t.Errorf("row missing prep/do split:\n%s", out)
-	}
 }
 
 // TestLogChatRowModelNotTruncated 守护模型名不再被截断。
@@ -236,7 +241,7 @@ func TestLogChatRowModelNotTruncated(t *testing.T) {
 	withChatLog(t)
 	for _, model := range []string{"cn:deepseek-v4.1-flash", "global:deepseek-v4.1-flash"} {
 		out := captureStdout(t, func() {
-			logChatRow(0, time.Second, model, "stream", "00e26541abcdef", "sample", http.StatusOK, 1, 0, 0)
+			logChatRow(0, time.Second, model, "stream", "00e26541abcdef", "sample", http.StatusOK, 1)
 		})
 		if !strings.Contains(out, model) {
 			t.Errorf("model %q truncated to something else:\n%s", model, out)
@@ -248,7 +253,7 @@ func TestLogChatRowModelNotTruncated(t *testing.T) {
 func TestLogChatRowNicknameFallback(t *testing.T) {
 	withChatLog(t)
 	out := captureStdout(t, func() {
-		logChatRow(0, time.Second, "glm-5.2", "sync", "00e26541abcdef", "", http.StatusOK, 1, 0, 0)
+		logChatRow(0, time.Second, "glm-5.2", "sync", "00e26541abcdef", "", http.StatusOK, 1)
 	})
 	if !strings.Contains(out, "00e26541 ") && !strings.Contains(out, "00e26541|") {
 		t.Errorf("want bare uid8 label without nickname:\n%s", out)
@@ -261,7 +266,7 @@ func TestLogChatRowNicknameFallback(t *testing.T) {
 func TestLogChatRowNoUsageShowsDash(t *testing.T) {
 	withChatLog(t)
 	out := captureStdout(t, func() {
-		logChatRow(0, time.Second, "glm-5.2", "sync", "s1", "", http.StatusServiceUnavailable, -1, 0, 0)
+		logChatRow(0, time.Second, "glm-5.2", "sync", "s1", "", http.StatusServiceUnavailable, -1)
 	})
 	for _, want := range []string{"TTFB=-", "tok=-", "| 503 |"} {
 		if !strings.Contains(out, want) {
@@ -277,8 +282,8 @@ func TestLogChatRowNoUsageShowsDash(t *testing.T) {
 func TestLogChatRowSeqIncrements(t *testing.T) {
 	withChatLog(t)
 	out := captureStdout(t, func() {
-		logChatRow(0, time.Second, "m", "sync", "u", "", 200, 1, 0, 0)
-		logChatRow(0, time.Second, "m", "sync", "u", "", 200, 1, 0, 0)
+		logChatRow(0, time.Second, "m", "sync", "u", "", 200, 1)
+		logChatRow(0, time.Second, "m", "sync", "u", "", 200, 1)
 	})
 	lines := strings.Split(strings.TrimSpace(out), "\n")
 	if len(lines) != 2 {
