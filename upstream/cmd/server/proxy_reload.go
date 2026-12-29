@@ -22,6 +22,7 @@ import (
 )
 
 // proxyWatchInterval 线路表轮询间隔：面板保存后最多这么久生效。与 auths 热加载
+// 面板保存后最多这么久生效。与 auths 热加载
 // （5s）同量级；这段时间旧表仍在服务，不会因为等待热重载而中断在途请求。
 const proxyWatchInterval = 5 * time.Second
 

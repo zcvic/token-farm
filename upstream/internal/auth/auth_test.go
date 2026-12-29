@@ -40,7 +40,6 @@ func TestParseMissingToken(t *testing.T) {
 	}
 }
 
-// TestSaveAtomicRoundtrip 秒制文件写回仍是秒制（毫秒归一不能把正常文件改成毫秒）。
 func TestSaveAtomicRoundtrip(t *testing.T) {
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "workbuddy-u1.json")
@@ -62,91 +61,6 @@ func TestSaveAtomicRoundtrip(t *testing.T) {
 	}
 	if b.AccessToken != "at" || b.UID != "u1" || b.EnterpriseID != "e1" {
 		t.Errorf("roundtrip: %+v", b)
-	}
-}
-
-// TestParseNormalizesMillisExpiresAt 官方 CLI 凭据的 expiresAt 是**毫秒**，解析入口
-// 必须归一到秒：不归一的话到期时间落到公元 58800 年，NeedsRefresh 恒 false，token
-// 永不刷新，到期后账号静默 401。
-//
-// 夹具**相对当前时间**构造，不写死毫秒串：写死具体值的用例会在那一天之后变成
-// 「已过期」，断言无故变红（参考仓 2026-11-21 就是这么挂的，与本轮改动无关）。
-func TestParseNormalizesMillisExpiresAt(t *testing.T) {
-	ms := time.Now().Add(28 * 24 * time.Hour).UnixMilli()
-	raw := []byte(fmt.Sprintf(
-		`{"auth":{"accessToken":"at","refreshToken":"rt","expiresAt":%d,`+
-			`"domain":"www.codebuddy.ai"},"account":{"uid":"u1"}}`, ms))
-	a, err := Parse(raw)
-	if err != nil {
-		t.Fatalf("parse: %v", err)
-	}
-	if want := ms / 1000; a.ExpiresAt != want {
-		t.Errorf("ExpiresAt=%d want %d（毫秒未归一）", a.ExpiresAt, want)
-	}
-	if a.NeedsRefresh(time.Hour) {
-		t.Error("28 天后的令牌不该被判定为需要刷新（毫秒被当成秒会恒 true/false）")
-	}
-	if !a.expiresAtMillis {
-		t.Error("来源是毫秒的文件应记住单位，写回时才不会改掉它的口径")
-	}
-}
-
-// TestSaveAtomicKeepsMillisUnit 毫秒来源的文件写回仍是毫秒。
-//
-// 反向代价最要紧：按秒写回会把官方桌面端 / CLI 的到期时间缩到 1970 年代，
-// 桌面端随后立刻判定过期并要求重新登录。
-func TestSaveAtomicKeepsMillisUnit(t *testing.T) {
-	dir := t.TempDir()
-	fp := filepath.Join(dir, "workbuddy-u1.json")
-	ms := time.Now().Add(28 * 24 * time.Hour).UnixMilli()
-	raw := []byte(fmt.Sprintf(
-		`{"auth":{"accessToken":"at","refreshToken":"rt","expiresAt":%d,`+
-			`"domain":"www.codebuddy.ai"},"account":{"uid":"u1"}}`, ms))
-	a, err := Parse(raw)
-	if err != nil {
-		t.Fatalf("parse: %v", err)
-	}
-	a.FilePath = fp
-	a.AccessToken = "at2" // 模拟刷新后写回
-	if err := a.SaveAtomic(); err != nil {
-		t.Fatalf("save: %v", err)
-	}
-	out, err := os.ReadFile(fp)
-	if err != nil {
-		t.Fatalf("read: %v", err)
-	}
-	var doc struct {
-		Auth struct {
-			ExpiresAt int64 `json:"expiresAt"`
-		} `json:"auth"`
-	}
-	if err := json.Unmarshal(out, &doc); err != nil {
-		t.Fatalf("unmarshal: %v", err)
-	}
-	if doc.Auth.ExpiresAt != ms {
-		// 秒是内存口径，毫秒里不足一秒的部分会被截掉（597ms 这类精度没人需要）；
-		// 关键是**量级**没变 —— 按秒写回会得到 1797916099（1970 年代）。
-		if got := doc.Auth.ExpiresAt / 1000; got != ms/1000 {
-			t.Errorf("写回 expiresAt=%d（秒值 %d）want 毫秒量级的 %d"+
-				"（毫秒来源必须仍写毫秒）", doc.Auth.ExpiresAt, got, ms)
-		}
-	}
-}
-
-// TestParseSecondUnitNotMisread 秒制文件不能被误判成毫秒（阈值两侧都要覆盖）。
-func TestParseSecondUnitNotMisread(t *testing.T) {
-	sec := time.Now().Add(28 * 24 * time.Hour).Unix()
-	raw := []byte(fmt.Sprintf(
-		`{"auth":{"accessToken":"at","expiresAt":%d},"account":{"uid":"u1"}}`, sec))
-	a, err := Parse(raw)
-	if err != nil {
-		t.Fatalf("parse: %v", err)
-	}
-	if a.ExpiresAt != sec {
-		t.Errorf("秒制被改动: %d want %d", a.ExpiresAt, sec)
-	}
-	if a.expiresAtMillis {
-		t.Error("秒制文件不该被标记成毫秒来源")
 	}
 }
 
@@ -172,30 +86,6 @@ func TestLoadDirLoadsAllValid(t *testing.T) {
 		if a.FilePath == "" {
 			t.Error("FilePath not set")
 		}
-	}
-}
-
-// TestLoadDirReportCountsBadFiles 热重载要靠失败数决定「本轮只增不删」：
-// 坏文件必须被计数，而「扫到后真被删了」的 ErrNotExist 不能计数（否则删除永远
-// 被推迟一轮）。
-func TestLoadDirReportCountsBadFiles(t *testing.T) {
-	dir := t.TempDir()
-	good := `{"auth":{"accessToken":"at1","refreshToken":"r","expiresAt":1},"account":{"uid":"u1"}}`
-	os.WriteFile(filepath.Join(dir, "workbuddy-u1.json"), []byte(good), 0o600)
-	os.WriteFile(filepath.Join(dir, "workbuddy-bad.json"), []byte(`{"auth":`), 0o600)
-
-	list, failed, err := LoadDirReport(dir)
-	if err != nil {
-		t.Fatalf("load: %v", err)
-	}
-	if len(list) != 1 || failed != 1 {
-		t.Fatalf("list=%d failed=%d want 1/1", len(list), failed)
-	}
-
-	// 只有好文件时失败数为 0（正常对齐可以删号）。
-	os.Remove(filepath.Join(dir, "workbuddy-bad.json"))
-	if _, failed, err := LoadDirReport(dir); err != nil || failed != 0 {
-		t.Fatalf("failed=%d err=%v want 0/nil", failed, err)
 	}
 }
 
@@ -298,8 +188,8 @@ func TestLoadDirBackfillsRealm(t *testing.T) {
 	}
 }
 
-// TestLoadDirBackfillWriteFailureDoesNotBlock 单个文件 backfill 落盘失败（tmp 预置目录
-// 使 WriteFile 失败）不阻断启动：其他文件照常迁移，LoadDir 不向上抛错。
+// TestLoadDirBackfillWriteFailureDoesNotBlock 单个文件在读取后被停用，backfill
+// 落盘失败不阻断启动：其他文件照常迁移，LoadDir 不向上抛错。
 // （历史纯 CN auth 目录一次性迁移时，个别文件不可写不应让整个服务起不来。）
 func TestLoadDirBackfillWriteFailureDoesNotBlock(t *testing.T) {
 	t.Parallel()
@@ -308,21 +198,26 @@ func TestLoadDirBackfillWriteFailureDoesNotBlock(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "workbuddy-g1.json"), []byte(good), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// 预置同名 .tmp 目录 → SaveAtomic 的 os.WriteFile(".tmp") 报 is a directory。
-	if err := os.Mkdir(filepath.Join(dir, "workbuddy-c1.json.tmp"), 0o700); err != nil {
-		t.Fatal(err)
-	}
 	bad := `{"auth":{"accessToken":"at","refreshToken":"r","expiresAt":1},"account":{"uid":"c1"}}`
 	if err := os.WriteFile(filepath.Join(dir, "workbuddy-c1.json"), []byte(bad), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	list, err := LoadDir(dir)
+	list, err := LoadDirWithReader(dir, func(path string) ([]byte, error) {
+		raw, err := ReadAuthFile(path)
+		if err == nil && filepath.Base(path) == "workbuddy-c1.json" {
+			err = os.Rename(path, path+".disabled")
+		}
+		return raw, err
+	})
 	if err != nil {
 		t.Fatalf("load err=%v want nil (write failure must not block startup)", err)
 	}
-	if len(list) != 2 {
-		t.Fatalf("want 2 accounts loaded, got %d", len(list))
+	if _, err := os.Stat(filepath.Join(dir, "workbuddy-c1.json")); !os.IsNotExist(err) {
+		t.Fatalf("backfill recreated a disabled account: %v", err)
+	}
+	if len(list) != 1 || list[0].UID != "g1" {
+		t.Fatalf("only the still-enabled account should load, got %d", len(list))
 	}
 	// 好文件迁移成功
 	raw, _ := os.ReadFile(filepath.Join(dir, "workbuddy-g1.json"))
@@ -378,37 +273,6 @@ func TestLoadDirDuplicateUIDWarning(t *testing.T) {
 	}
 }
 
-// TestLoadDirOnlyBackfillsWinnerRealm 同 uid 多文件时只给胜出者做 realm 迁移落盘：
-// 给落败的旧文件写盘会刷新它的 mtime，下次启动它就成了「最新」，胜负来回翻。
-func TestLoadDirOnlyBackfillsWinnerRealm(t *testing.T) {
-	dir := t.TempDir()
-	write := func(name, at, realm string, mt time.Time) {
-		body := fmt.Sprintf(`{"auth":{"accessToken":%q,"refreshToken":"r","expiresAt":1800000000,"domain":"www.codebuddy.cn","realm":%q},"account":{"uid":"u7"}}`, at, realm)
-		p := filepath.Join(dir, name)
-		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chtimes(p, mt, mt); err != nil {
-			t.Fatal(err)
-		}
-	}
-	// 字典序在后、但内容陈旧的那份故意命名 workbuddy-z-，mtime 设为 2020；
-	// 它缺 realm，正是「载入时补写会刷新 mtime」的那一份。
-	write("workbuddy-z-stale.json", "at-stale", "", time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC))
-	write("workbuddy-a-fresh.json", "at-fresh", "cn", time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
-
-	// 连续三次启动胜者不变：只给胜者做迁移落盘，落败的旧文件 mtime 不被刷新。
-	for run := 1; run <= 3; run++ {
-		list, err := LoadDir(dir)
-		if err != nil || len(list) != 2 {
-			t.Fatalf("第 %d 次 load err=%v n=%d", run, err, len(list))
-		}
-		if got := list[len(list)-1].AccessToken; got != "at-fresh" {
-			t.Fatalf("第 %d 次：最后一项应是 mtime 最新的凭证（pool 按后载入者胜出），实际 %q", run, got)
-		}
-	}
-}
-
 // TestAuthFileGlobUnification (P2-10, 发现 10)：网关 LoadDir 与 cmd 运维工具
 // （signin/credit/trial）此前用两套 glob——workbuddy*.json vs workbuddy-*.json，
 // 不带连字符的文件（如 workbuddy_new.json）被网关加载却被运维工具跳过。
@@ -443,11 +307,166 @@ func TestAuthFileGlobUnification(t *testing.T) {
 	}
 }
 
+// TestLoadDirLoadsNonHyphenFile 网关侧零回归锚点：不带连字符文件本就
+// 被宽侧 glob 加载，此测试锁死该行为不被"统一"改窄。
+func TestLoadDirLoadsNonHyphenFile(t *testing.T) {
+	dir := t.TempDir()
+	doc := `{"auth":{"accessToken":"at1","refreshToken":"r","expiresAt":1,"domain":""},"account":{"uid":"u1"}}`
+	os.WriteFile(filepath.Join(dir, "workbuddy_new.json"), []byte(doc), 0o600)
+
+	list, err := LoadDir(dir)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(list) != 1 || list[0].UID != "u1" {
+		t.Fatalf("list=%+v want 1 account (uid=u1)", list)
+	}
+}
+
+// TestParseNormalizesMillisExpiresAt 官方 CLI 凭据的 expiresAt 是**毫秒**，解析入口
+// 必须归一到秒：不归一的话到期时间落到公元 58800 年，NeedsRefresh 恒 false，token
+// 永不刷新，到期后账号静默 401。
+//
+// 夹具**相对当前时间**构造，不写死毫秒串：写死具体值的用例会在那一天之后变成
+// 「已过期」，断言无故变红。
+func TestParseNormalizesMillisExpiresAt(t *testing.T) {
+	ms := time.Now().Add(28 * 24 * time.Hour).UnixMilli()
+	raw := []byte(fmt.Sprintf(
+		`{"auth":{"accessToken":"at","refreshToken":"rt","expiresAt":%d,`+
+			`"domain":"www.codebuddy.ai"},"account":{"uid":"u1"}}`, ms))
+	a, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if want := ms / 1000; a.ExpiresAt != want {
+		t.Errorf("ExpiresAt=%d want %d（毫秒未归一）", a.ExpiresAt, want)
+	}
+	if a.NeedsRefresh(time.Hour) {
+		t.Error("28 天后的令牌不该被判定为需要刷新（毫秒被当成秒会恒 true/false）")
+	}
+	if !a.expiresAtMillis {
+		t.Error("来源是毫秒的文件应记住单位，写回时才不会改掉它的口径")
+	}
+}
+
+// TestSaveAtomicKeepsMillisUnit 毫秒来源的文件写回仍是毫秒。
+//
+// 反向代价最要紧：按秒写回会把官方桌面端 / CLI 的到期时间缩到 1970 年代，
+// 桌面端随后立刻判定过期并要求重新登录。
+func TestSaveAtomicKeepsMillisUnit(t *testing.T) {
+	dir := t.TempDir()
+	fp := filepath.Join(dir, "workbuddy-u1.json")
+	ms := time.Now().Add(28 * 24 * time.Hour).UnixMilli()
+	raw := []byte(fmt.Sprintf(
+		`{"auth":{"accessToken":"at","refreshToken":"rt","expiresAt":%d,`+
+			`"domain":"www.codebuddy.ai"},"account":{"uid":"u1"}}`, ms))
+	a, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	a.FilePath = fp
+	a.AccessToken = "at2" // 模拟刷新后写回
+	if err := a.SaveAtomic(); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	out, err := os.ReadFile(fp)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	var doc struct {
+		Auth struct {
+			ExpiresAt int64 `json:"expiresAt"`
+		} `json:"auth"`
+	}
+	if err := json.Unmarshal(out, &doc); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if doc.Auth.ExpiresAt != ms {
+		// 秒是内存口径，毫秒里不足一秒的部分会被截掉（597ms 这类精度没人需要）；
+		// 关键是**量级**没变 —— 按秒写回会得到 1797916099（1970 年代）。
+		if got := doc.Auth.ExpiresAt / 1000; got != ms/1000 {
+			t.Errorf("写回 expiresAt=%d（秒值 %d）want 毫秒量级的 %d"+
+				"（毫秒来源必须仍写毫秒）", doc.Auth.ExpiresAt, got, ms)
+		}
+	}
+}
+
+// TestParseSecondUnitNotMisread 秒制文件不能被误判成毫秒（阈值两侧都要覆盖）。
+func TestParseSecondUnitNotMisread(t *testing.T) {
+	sec := time.Now().Add(28 * 24 * time.Hour).Unix()
+	raw := []byte(fmt.Sprintf(
+		`{"auth":{"accessToken":"at","expiresAt":%d},"account":{"uid":"u1"}}`, sec))
+	a, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if a.ExpiresAt != sec {
+		t.Errorf("秒制被改动: %d want %d", a.ExpiresAt, sec)
+	}
+	if a.expiresAtMillis {
+		t.Error("秒制文件不该被标记成毫秒来源")
+	}
+}
+
+// TestLoadDirReportCountsBadFiles 热重载要靠失败数决定「本轮只增不删」：
+// 坏文件必须被计数，而「扫到后真被删了」的 ErrNotExist 不能计数（否则删除永远
+// 被推迟一轮）。
+func TestLoadDirReportCountsBadFiles(t *testing.T) {
+	dir := t.TempDir()
+	good := `{"auth":{"accessToken":"at1","refreshToken":"r","expiresAt":1},"account":{"uid":"u1"}}`
+	os.WriteFile(filepath.Join(dir, "workbuddy-u1.json"), []byte(good), 0o600)
+	os.WriteFile(filepath.Join(dir, "workbuddy-bad.json"), []byte(`{"auth":`), 0o600)
+
+	list, failed, err := LoadDirReport(dir)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(list) != 1 || failed != 1 {
+		t.Fatalf("list=%d failed=%d want 1/1", len(list), failed)
+	}
+
+	// 只有好文件时失败数为 0（正常对齐可以删号）。
+	os.Remove(filepath.Join(dir, "workbuddy-bad.json"))
+	if _, failed, err := LoadDirReport(dir); err != nil || failed != 0 {
+		t.Fatalf("failed=%d err=%v want 0/nil", failed, err)
+	}
+}
+
+// TestLoadDirOnlyBackfillsWinnerRealm 同 uid 多文件时只给胜出者做 realm 迁移落盘：
+// 给落败的旧文件写盘会刷新它的 mtime，下次启动它就成了「最新」，胜负来回翻。
+func TestLoadDirOnlyBackfillsWinnerRealm(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, at, realm string, mt time.Time) {
+		body := fmt.Sprintf(`{"auth":{"accessToken":%q,"refreshToken":"r","expiresAt":1800000000,"domain":"www.codebuddy.cn","realm":%q},"account":{"uid":"u7"}}`, at, realm)
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, mt, mt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 字典序在后、但内容陈旧的那份故意命名 workbuddy-z-，mtime 设为 2020；
+	// 它缺 realm，正是「载入时补写会刷新 mtime」的那一份。
+	write("workbuddy-z-stale.json", "at-stale", "", time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC))
+	write("workbuddy-a-fresh.json", "at-fresh", "cn", time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+
+	// 连续三次启动胜者不变：只给胜者做迁移落盘，落败的旧文件 mtime 不被刷新。
+	for run := 1; run <= 3; run++ {
+		list, err := LoadDir(dir)
+		if err != nil || len(list) != 2 {
+			t.Fatalf("第 %d 次 load err=%v n=%d", run, err, len(list))
+		}
+		if got := list[len(list)-1].AccessToken; got != "at-fresh" {
+			t.Fatalf("第 %d 次：最后一项应是 mtime 最新的凭证（pool 按后载入者胜出），实际 %q", run, got)
+		}
+	}
+}
+
 // TestLoadAuthFilesSortsByModTime 同 uid 多文件时按 mtime 升序载入（最新凭证最后
 // 进池）。字典序会给出相反结果，所以这条用例能区分两种排序口径。
 func TestLoadAuthFilesSortsByModTime(t *testing.T) {
 	dir := t.TempDir()
-	// 字典序：workbuddy-a-old.json < workbuddy-z-new.json，两边一致；
 	// 刻意让**字典序靠后**的文件是**更旧**的，这样字典序与 mtime 序必然相反。
 	older := filepath.Join(dir, "workbuddy-z-old.json")
 	newer := filepath.Join(dir, "workbuddy-a-new.json")
@@ -510,22 +529,6 @@ func TestLoadDirNewestCredentialWins(t *testing.T) {
 	last := list[len(list)-1]
 	if got := last.AccessTokenValue(); got != "NEW" {
 		t.Errorf("最后一个应是 mtime 最新的 NEW，实际 %q（陈旧备份胜出 = 本项要修的故障）", got)
-	}
-}
-
-// TestLoadDirLoadsNonHyphenFile 网关侧零回归锚点：不带连字符文件本就
-// 被宽侧 glob 加载，此测试锁死该行为不被"统一"改窄。
-func TestLoadDirLoadsNonHyphenFile(t *testing.T) {
-	dir := t.TempDir()
-	doc := `{"auth":{"accessToken":"at1","refreshToken":"r","expiresAt":1,"domain":""},"account":{"uid":"u1"}}`
-	os.WriteFile(filepath.Join(dir, "workbuddy_new.json"), []byte(doc), 0o600)
-
-	list, err := LoadDir(dir)
-	if err != nil {
-		t.Fatalf("load: %v", err)
-	}
-	if len(list) != 1 || list[0].UID != "u1" {
-		t.Fatalf("list=%+v want 1 account (uid=u1)", list)
 	}
 }
 

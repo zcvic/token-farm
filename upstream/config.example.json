@@ -1,23 +1,12 @@
 {
   "listen": "127.0.0.1:7863",
-  "api_key": "test_key",
+  "api_key": "sk-example",
   "auth_dir": "./auths",
   "state_file": "./data/state.json",
-  "proxies": {},
-  "reasoning_as_content": true,
   "cooldown": {
     "soft_rate": "600s",
     "soft_rate_max": "2h",
     "credit_exhausted": ""
-  },
-  "server": {
-    "max_payload_bytes": 67108864,
-    "read_timeout": "300s",
-    "shutdown_timeout": "30s",
-    "head_keepalive": "1500ms"
-  },
-  "models": {
-    "hidden": []
   },
   "schedule": {
     "checkin_hours": [
@@ -34,12 +23,6 @@
     "keepalive_hours": [
       22
     ],
-    "keepalive_refresh_window": "720h",
-    "makeup_cards_per_round": 0,
-    "account_delay_min_seconds": 0,
-    "account_delay_max_seconds": 0,
-    "random_delay_minutes": 0,
-    "activity_report_count": 0,
     "school_hours": [
       12
     ],
@@ -51,7 +34,13 @@
     "activity_enabled": true,
     "keepalive_enabled": true,
     "school_enabled": true,
-    "cat_enabled": true
+    "cat_enabled": true,
+    "keepalive_refresh_window": "720h",
+    "makeup_cards_per_round": 0,
+    "account_delay_min_seconds": 0,
+    "account_delay_max_seconds": 0,
+    "random_delay_minutes": 0,
+    "activity_report_count": 5
   },
   "admin": {
     "enabled": false
@@ -70,14 +59,16 @@
     "cli_version": "",
     "device_token": "",
     "device_token_file": "",
-    "device_token_intl": false,
-    "device_token_sdk_dir": "",
-    "device_token_node": "",
-    "device_token_max_len": 0,
     "client_name": "WorkBuddy",
     "passthrough_ip": false,
     "gzip_body": true,
     "http2": false,
+    "ua_style": "desktop",
+    "device_headers": "hub",
+    "device_token_intl": false,
+    "device_token_sdk_dir": "",
+    "device_token_node": "",
+    "device_token_max_len": 0,
     "restriction_hold_seconds": 1800
   },
   "features": {
@@ -94,12 +85,9 @@
     "token": ""
   },
   "pool": {
+    "single_account": false,
     "max_in_flight": 3,
     "max_in_flight_global": 2,
-    "large_request_bytes": 262144,
-    "large_request_cooldown": "90s",
-    "large_request_mode": "sticky",
-    "credit_floor": 0,
     "breaker_threshold": 3,
     "breaker_cooldown": "30m",
     "breaker_cooldown_max": "6h",
@@ -110,11 +98,29 @@
     "idle_weight_max": 5.0,
     "expiring_soon": "168h",
     "expiring_first": false,
-    "cost_explore_interval": "30m"
+    "cost_explore_interval": "30m",
+    "credit_floor": 0,
+    "cross_realm": "off",
+    "large_request_bytes": 2097152,
+    "large_request_cooldown": "0s",
+    "large_request_budget": 6,
+    "large_request_budget_window": "120s"
   },
   "session_sticky": {
     "enabled": true,
     "ttl": "30m",
     "gc_interval": "5m"
+  },
+  "proxies": {},
+  "reasoning_as_content": true,
+  "server": {
+    "max_payload_bytes": 67108864,
+    "read_timeout": "300s",
+    "shutdown_timeout": "30s",
+    "head_keepalive": "1500ms"
+  },
+  "models": {
+    "hidden": [],
+    "allowed": []
   }
 }

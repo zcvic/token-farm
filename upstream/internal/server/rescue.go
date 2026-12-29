@@ -180,11 +180,85 @@ func (m *rescueMemory) remember(key string, steps []int, now time.Time) {
 func applyRescueStep(body []byte, step int) ([]byte, bool) {
 	switch step {
 	case 1:
-		return prompt.SplitSystemMessages(body)
+		return splitSystemMessages(body)
 	case 2:
 		return prompt.MoveSystemToUser(body)
 	case 3:
 		return prompt.Rewrite(body, prompt.Degraded), true
 	}
 	return body, false
+}
+
+// splitSystemMessages 把最长的那条 system/developer 消息按句界拆成多条 system 消息。
+//
+// 本仓基线 prompt 包没有 SplitSystemMessages，这里在消费侧保留等价实现：只拆最长的
+// 一条 system/developer，按句末标点切分并保留标点；没有可拆的句子时返回 false。
+func splitSystemMessages(body []byte) ([]byte, bool) {
+	if len(body) == 0 {
+		return body, false
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return body, false
+	}
+	msgs, ok := obj["messages"].([]any)
+	if !ok || len(msgs) == 0 {
+		return body, false
+	}
+	best, bestLen := -1, 0
+	for i, m := range msgs {
+		mm, ok := m.(map[string]any)
+		if !ok {
+			continue
+		}
+		role, _ := mm["role"].(string)
+		if role != "system" && role != "developer" {
+			continue
+		}
+		txt, ok := mm["content"].(string)
+		if !ok || len(txt) <= bestLen {
+			continue
+		}
+		best, bestLen = i, len(txt)
+	}
+	if best < 0 {
+		return body, false
+	}
+	parts := splitSentences(msgs[best].(map[string]any)["content"].(string))
+	if len(parts) < 2 {
+		return body, false
+	}
+	rebuilt := make([]any, 0, len(msgs)+len(parts)-1)
+	rebuilt = append(rebuilt, msgs[:best]...)
+	for _, p := range parts {
+		rebuilt = append(rebuilt, map[string]any{"role": "system", "content": p})
+	}
+	rebuilt = append(rebuilt, msgs[best+1:]...)
+	obj["messages"] = rebuilt
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return body, false
+	}
+	return out, true
+}
+
+// splitSentences 按句末标点切分并保留标点；句界后的空白丢掉（消息边界本身即分隔）。
+func splitSentences(text string) []string {
+	var out []string
+	start := 0
+	for i := 0; i < len(text); i++ {
+		switch text[i] {
+		case '.', '!', '?':
+			if i+1 < len(text) && (text[i+1] == ' ' || text[i+1] == '\n' || text[i+1] == '\t') {
+				if seg := strings.TrimSpace(text[start : i+1]); seg != "" {
+					out = append(out, seg)
+				}
+				start = i + 1
+			}
+		}
+	}
+	if seg := strings.TrimSpace(text[start:]); seg != "" {
+		out = append(out, seg)
+	}
+	return out
 }

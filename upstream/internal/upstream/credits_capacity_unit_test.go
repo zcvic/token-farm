@@ -21,27 +21,31 @@ func TestResourceIgnoresPointPackages(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResourceSummary: %v", err)
 	}
-	if remain != 2100 || used != 0 || size != 2100 || packs != 3 {
-		t.Fatalf("remain/used/size/packs=%d/%d/%d/%d want 2100/0/2100/3",
-			remain, used, size, packs)
+	if remain != 2100 {
+		t.Errorf("remain=%d want 2100 (point 包不计入)", remain)
 	}
-	detailed, _, err := c.UserResourceDetailed(a, 0)
+	if size != 2100 || used != 0 {
+		t.Errorf("size/used=%d/%d want 2100/0", size, used)
+	}
+	if packs != 3 {
+		t.Errorf("packs=%d want 3", packs)
+	}
+	r2, buckets, err := c.UserResourceDetailed(a, 0)
 	if err != nil {
 		t.Fatalf("UserResourceDetailed: %v", err)
 	}
-	if detailed != 2100 {
-		t.Fatalf("detailed remain=%d want 2100（point 包不得计入）", detailed)
+	if r2 != 2100 || buckets.Stable != 2100 {
+		t.Errorf("detailed remain=%d stable=%d want 2100/2100", r2, buckets.Stable)
 	}
 }
 
-// 字段缺失/为空时按 credits 兼容旧响应。
+// 字段缺失时按 credits 兼容旧响应。
 func TestResourceMissingUnitStillCounted(t *testing.T) {
 	c := testClient(func(r *http.Request) (*http.Response, error) {
 		return mkDetailedResp(
-			`{"PackageName":"旧响应","CycleCapacitySize":42,"CycleCapacityRemain":42}`), nil
+			`{"PackageName":"旧包","CycleCapacitySize":100,"CycleCapacityRemain":42}`), nil
 	})
-	a := &auth.Auth{AccessToken: "at", UID: "u1"}
-	remain, _, _, packs, err := c.ResourceSummary(a)
+	remain, _, _, packs, err := c.ResourceSummary(&auth.Auth{AccessToken: "at"})
 	if err != nil {
 		t.Fatalf("ResourceSummary: %v", err)
 	}

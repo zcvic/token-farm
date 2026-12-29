@@ -38,9 +38,6 @@ func (s *Scheduler) accountScriptArgs(ctx context.Context, args []string) []stri
 // scheduledSlot derives a daily random offset from a stable private seed. The
 // same slot keeps its time after a restart, while each date, hour, task kind and
 // deployment gets its own draw. There is no mutable random state to lose.
-//
-// 钟点按 CST 解释（cst.At），不跟随 day.Location()：排程小时是上游自然日的小时，
-// 宿主时区一换，同一份配置就落到不同时刻。
 func (s *Scheduler) scheduledSlot(day time.Time, hour int, kind taskKind) time.Time {
 	at := cst.At(day, hour, 0, 0)
 	minutes := s.cfg.RandomDelayMinutes

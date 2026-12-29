@@ -177,8 +177,8 @@ func TestStreamHintAttachesGatewayHint(t *testing.T) {
 		return GatewayHint(FrameKind(payload), payload, HintContext{})
 	}
 	rec := httptest.NewRecorder()
-	if err := StreamHint(rec, strings.NewReader(raw), hintFn); err != nil {
-		t.Fatal(err)
+	if err := StreamHint(rec, strings.NewReader(raw), hintFn); err == nil {
+		t.Fatal("expected classified upstream error for error frame")
 	}
 	body := rec.Body.String()
 
@@ -228,8 +228,8 @@ func TestStreamHintNoHintLeavesVerbatim(t *testing.T) {
 	// （首帧即 error 帧会被 HeadVetoError 否决，见 TestStreamHeadVetoErrorFrame）。
 	raw := "data: {\"id\":\"x1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\ndata: " + errFrame + "\n\ndata: [DONE]\n\n"
 	rec := httptest.NewRecorder()
-	if err := StreamHint(rec, strings.NewReader(raw), func(string) string { return "" }); err != nil {
-		t.Fatal(err)
+	if err := StreamHint(rec, strings.NewReader(raw), func(string) string { return "" }); err == nil {
+		t.Fatal("expected classified upstream error for error frame")
 	}
 	if got := rec.Body.String(); !strings.Contains(got, errFrame) || strings.Contains(got, "gateway_hint") {
 		t.Errorf("empty hint must leave frame verbatim: %q", got)
@@ -240,11 +240,10 @@ func TestStreamHintNoHintLeavesVerbatim(t *testing.T) {
 func TestStreamHintNilFuncEqualsStream(t *testing.T) {
 	raw := "data: {\"id\":\"x1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"error\":{\"message\":\"m\"}}\n\ndata: [DONE]\n\n"
 	a, b := httptest.NewRecorder(), httptest.NewRecorder()
-	if err := Stream(a, strings.NewReader(raw)); err != nil {
-		t.Fatal(err)
-	}
-	if err := StreamHint(b, strings.NewReader(raw), nil); err != nil {
-		t.Fatal(err)
+	errA := Stream(a, strings.NewReader(raw))
+	errB := StreamHint(b, strings.NewReader(raw), nil)
+	if errA == nil || errB == nil {
+		t.Fatalf("expected classified upstream errors: errA=%v errB=%v", errA, errB)
 	}
 	if a.Body.String() != b.Body.String() {
 		t.Errorf("nil hintFn must be byte-identical to Stream:\nStream=%q\nStreamHint=%q", a.Body, b.Body)

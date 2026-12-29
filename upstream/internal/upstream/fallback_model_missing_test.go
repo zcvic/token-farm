@@ -9,15 +9,8 @@ import (
 	"workbuddy2api/internal/auth"
 )
 
-// issue #245：/v2 判渠道校验、回退 /console 之后拿到的 11102 不能升级成 model_blocked。
-//
-// 现场：15 个号跑几小时后全部软冷却、所有请求 503，日志里 11-128 与 11102 混在一起。
-// 11102 走 BlockModelBackoff（负缓存 TTL 2 分钟起、封顶 10 分钟），于是「换接口重试」
-// 这一步的净效果变成「把账号锁住」——几个号轮转过去，整池就红了。
-//
-// 回退路径上的 11102 只说明「这条路径没有这个模型」：我们是因为 /v2 判了渠道校验才
-// 换过去的，/console 本来就可能不提供这个模型，这不构成「该账号缺这个模型」的证据。
-func TestConsoleFallbackModelMissingIsRequestLevel(t *testing.T) {
+// 首次拒绝后不再探测可能缺少该模型的其它路径。
+func TestChannelRefusalDoesNotProbeAnAlternativeModelPath(t *testing.T) {
 	var paths []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		paths = append(paths, r.URL.Path)
@@ -46,15 +39,14 @@ func TestConsoleFallbackModelMissingIsRequestLevel(t *testing.T) {
 	if ue.Kind != ErrAccountFault || string(raw) != channelBody {
 		t.Fatalf("应保留主路径的渠道拒绝，不让备用路径缺模型覆盖原始原因，got %v raw=%s", ue.Kind, raw)
 	}
-	if len(paths) != 2 || !strings.Contains(paths[0], "/v2/") || !strings.Contains(paths[1], "/console/") {
-		t.Fatalf("应当先在 /v2 被拒再换 /console，实际路径=%v", paths)
+	if len(paths) != 1 || paths[0] != chatCompletionsPath {
+		t.Fatalf("unexpected retry: %v", paths)
 	}
 }
 
-// 主路径自己报 11102 是「模型 id 上游不存在」的请求级答复（issue #280）：不轮转、
-// 不写 (账号,模型) 负缓存。回退路径（/console）上的 11102 另按 ErrFallbackModelMissing
-// 处理，两者都不是「该账号缺这个模型」。
-func TestPrimaryPathModelMissingIsRequestLevel(t *testing.T) {
+// 主路径自己报 11102 仍是 (账号,模型) 负缓存：那是「该后端确实没有这个模型」的
+// 确定性答复，与回退路径的语义不同。这条用例防止把降级写宽了。
+func TestPrimaryPathModelMissingStaysModelBlocked(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)

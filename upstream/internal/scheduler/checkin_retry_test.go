@@ -32,6 +32,8 @@ func newLateRetrySGated(t *testing.T, failN int32, calls *atomic.Int32, gate <-c
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case strings.HasSuffix(r.URL.Path, "/checkin-activity-status"):
+			w.Write([]byte(openCheckinActivity))
 		case strings.HasSuffix(r.URL.Path, "/daily-checkin"):
 			if calls.Add(1) <= failN {
 				w.WriteHeader(500)
@@ -183,6 +185,8 @@ func TestCheckinLateRetrySkipsNonRetryable(t *testing.T) {
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case strings.HasSuffix(r.URL.Path, "/checkin-activity-status"):
+			w.Write([]byte(openCheckinActivity))
 		case strings.HasSuffix(r.URL.Path, "/daily-checkin"):
 			calls.Add(1)
 			w.WriteHeader(400)

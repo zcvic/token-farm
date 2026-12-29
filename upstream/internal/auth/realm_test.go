@@ -6,6 +6,27 @@ import (
 	"testing"
 )
 
+func TestParseAccountRegionAndLegacyMillisecondExpiry(t *testing.T) {
+	for _, tc := range []struct {
+		body, region string
+		expiry       int64
+	}{
+		{`{"account":{"uid":"u"},"auth":{"accessToken":"at","realm":"","expiresAt":1800000000999},"realm":" GLOBAL "}`, "global", 1800000000},
+		{`{"account":{"uid":"u"},"auth":{"accessToken":"at","realm":"global"},"realm":"global"}`, "global", 0},
+		{`{"uid":"u","accessToken":"at","realm":"CN","expiresAt":1800000000}`, "cn", 1800000000},
+		{`{"uid":"u","accessToken":"at","expiresAt":9223372036854775807}`, "", 0},
+		{`{"account":{"uid":"u"},"auth":{"accessToken":"at","realm":""}}`, "", 0},
+	} {
+		a, err := Parse([]byte(tc.body))
+		if err != nil || a.RealmStored() != tc.region || a.ExpiresAt != tc.expiry {
+			t.Fatalf("invalid parsed region or expiry: %v", err)
+		}
+	}
+	if _, err := Parse([]byte(`{"account":{"uid":"u"},"auth":{"accessToken":"at","realm":"cn"},"realm":"global"}`)); err == nil {
+		t.Fatal("ambiguous nested account region accepted")
+	}
+}
+
 // withGlobalEnabled 临时打开 global realm 开关（生产缺省即开，此辅助仅显式确保），
 // 测试结束复位为开启态（缺省）。
 func withGlobalEnabled(t *testing.T) {
@@ -187,6 +208,7 @@ func TestSaveAtomicWritesRealm(t *testing.T) {
 		t.Error("roundtrip global account IsGlobal()=false")
 	}
 }
+
 // TestBackfillRealmDomain CN/global 按原始 domain 推断（backfill 为导出空 realm 字段服务）。
 func TestBackfillRealmDomain(t *testing.T) {
 	t.Parallel() // 不触碰全局开关
@@ -259,12 +281,12 @@ func TestResolveRealm(t *testing.T) {
 	cases := []struct {
 		explicit, domain, want string
 	}{
-		{"global", "www.codebuddy.cn", "global"},   // 显式优先：cn domain 也写 global
-		{"cn", "www.workbuddy.ai", "cn"},           // 显式优先：global domain 也写 cn
-		{"", "www.workbuddy.ai", "global"},         // 缺省按 domain 推断
+		{"global", "www.codebuddy.cn", "global"}, // 显式优先：cn domain 也写 global
+		{"cn", "www.workbuddy.ai", "cn"},         // 显式优先：global domain 也写 cn
+		{"", "www.workbuddy.ai", "global"},       // 缺省按 domain 推断
 		{"", "workbuddy.ai", "global"},
 		{"", "codebuddy.cn", "cn"},
-		{"", "", "cn"},                             // 空 domain → cn（老 CN 凭证零回归）
+		{"", "", "cn"}, // 空 domain → cn（老 CN 凭证零回归）
 	}
 	for _, c := range cases {
 		if got := ResolveRealm(c.explicit, c.domain); got != c.want {

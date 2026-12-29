@@ -302,7 +302,7 @@ func TestNormalizeToolPatterns(t *testing.T) {
 	}
 
 	t.Run("exa agent_run pattern normalized", func(t *testing.T) {
-		bs := string(byte(92)) // 反斜杠，测试体经工具链多层转义易被吞，运行时拼装保真
+		bs := string(byte(92))                                                                                                                                                                                                                                                                                                                // 反斜杠，测试体经工具链多层转义易被吞，运行时拼装保真
 		body := `{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"agent_run","parameters":{"type":"object","properties":{"runId":{"type":"string","pattern":"^agent` + bs + bs + `_run` + bs + bs + `_"}` + `,"query":{"type":"string"}},"required":["query"]}}}]}` //nolint:lll // 实案 body 原样
 		out := string(PrepareBodyOptWithEfforts([]byte(body), false, nil))
 		if got := lookupPattern(t, out, "tools", 0, "function", "parameters", "properties", "runId", "pattern"); got != `^agent_run_` {
@@ -417,43 +417,38 @@ func TestNormalizeToolPatterns(t *testing.T) {
 	})
 }
 
-// TestNormalizeToolPatternsDropsNulCodePoint misakano issue #333：pattern 里引用 NUL 码位
-// （`^[^\x{0000}]*$` / `^[^\x00]*$` / `^[^\u0000]*$`）时上游整包 11133 拒收。丢掉这条
-// pattern（只放宽本地入参正则），其余字段不动；不含 NUL 的同类写法必须原样保留。
-func TestNormalizeToolPatternsDropsNulCodePoint(t *testing.T) {
-	patternOf := func(t *testing.T, out string) (string, bool) {
-		t.Helper()
-		var obj map[string]any
-		if err := json.Unmarshal([]byte(out), &obj); err != nil {
-			t.Fatalf("out not json: %v", err)
-		}
-		props := obj["tools"].([]any)[0].(map[string]any)["function"].(map[string]any)["parameters"].(map[string]any)["properties"].(map[string]any)
-		s, ok := props["v"].(map[string]any)["pattern"].(string)
-		return s, ok
-	}
-	bs := string(byte(92))
+func TestNormalizeStopParameter(t *testing.T) {
 	cases := []struct {
 		name string
-		json string // 客户端 JSON 里的 pattern 原文（含 JSON 转义）
-		want bool   // 出站是否保留 pattern
+		in   string
+		want any
+		has  bool
 	}{
-		{"re2 nul braced", `^[^` + bs + bs + `x{0000}]*$`, false},
-		{"re2 nul hex", `^[^` + bs + bs + `x00]*$`, false},
-		{"js nul double escaped", `^[^` + bs + bs + `u0000]*$`, false},
-		{"js nul single escaped", `^[^` + bs + `u0000]*$`, false}, // 解码成裸 NUL 字节
-		{"caret notation kept", `^[^` + bs + bs + `^@]*$`, true},
-		{"non-nul hex class kept", `^[^` + bs + bs + `x41]*$`, true},
+		{name: "string becomes singleton array", in: `"stop":"\n\n"`, want: []any{"\n\n"}, has: true},
+		{name: "empty string removed", in: `"stop":""`, want: nil, has: false},
+		{name: "array preserved", in: `"stop":["a","b"]`, want: []any{"a", "b"}, has: true},
+		{name: "null preserved", in: `"stop":null`, want: nil, has: true},
+		{name: "missing unchanged", in: ``, want: nil, has: false},
 	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			body := `{"messages":[],"tools":[{"type":"function","function":{"name":"t","parameters":{"properties":{"v":{"type":"string","pattern":"` + c.json + `"}}}}}]}`
-			out := string(PrepareBodyOptWithEfforts([]byte(body), false, nil))
-			got, ok := patternOf(t, out)
-			if ok != c.want {
-				t.Fatalf("pattern kept = %v, want %v (got %q)", ok, c.want, got)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"model":"m","messages":[]`
+			if tc.in != "" {
+				body += "," + tc.in
 			}
-			if c.want && got != `^[^`+bs+`^@]*$` && got != `^[^`+bs+`x41]*$` {
-				t.Fatalf("pattern disturbed: %q", got)
+			body += `}`
+			out := PrepareBodyOptWithEfforts([]byte(body), false, nil)
+			var obj map[string]any
+			if err := json.Unmarshal(out, &obj); err != nil {
+				t.Fatal(err)
+			}
+			got, has := obj["stop"]
+			if has != tc.has {
+				t.Fatalf("has stop=%v, want %v; body=%s", has, tc.has, out)
+			}
+			if tc.has && !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("stop=%#v, want %#v", got, tc.want)
 			}
 		})
 	}

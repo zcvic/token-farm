@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"workbuddy2api/internal/auth"
 )
@@ -254,20 +255,21 @@ func TestStatusDisabledReasonClearedByRevive(t *testing.T) {
 	}
 }
 
-// TestAdoptNewerTokenClearsSessionDead 热重载/重登换上新凭证 ⇒ 12153 连坐计数清零。
-// 语义与 refresh 成功一致：RT 链路重新被证明，「换上新凭证」不该再背着旧连败
-// （misakano eab03247fa，issue #370）。不清的话重登后的号再撞一次 12153 就被
-// 禁用，永远等不到那次能清它的 refresh。
+// TestAdoptNewerTokenClearsSessionDead 热重载/重登换上新凭证（已确认的新续期）⇒
+// 12153 连坐计数清零。语义与 refresh 成功一致：RT 链路重新被证明，「换上新凭证」
+// 不该再背着旧连败（misakano eab03247fa，issue #370）。基线新架构要求续期时间戳
+// 严格前进才算已确认的新会话，未确认的文件变更仍保留失败计数。
 func TestAdoptNewerTokenClearsSessionDead(t *testing.T) {
+	now := time.Now().Unix()
 	p := New("")
 	p.Add(&auth.Auth{UID: "u1", AccessToken: "old", RefreshToken: "old-r",
-		ExpiresAt: 1000})
+		ExpiresAt: now + 3600, RefreshSucceededAt: now - 60})
 	p.NoteSessionDead("u1")
 	p.NoteSessionDead("u1") // sessionDeadFails=2（未达阈值 3）
 
-	// 面板重登 / 外部重新登录后落盘：令牌更新、过期时刻更晚。
+	// 面板重登 / 外部重新登录后落盘：令牌更新、过期时刻更晚、续期时间前进。
 	p.Add(&auth.Auth{UID: "u1", AccessToken: "new", RefreshToken: "new-r",
-		ExpiresAt: 2000})
+		ExpiresAt: now + 7200, RefreshSucceededAt: now})
 
 	if fails, ok := p.sessionDeadFailsOf("u1"); !ok || fails != 0 {
 		t.Fatalf("换上新凭证后 sessionDeadFails=%d ok=%v want 0", fails, ok)
@@ -284,14 +286,15 @@ func TestAdoptNewerTokenClearsSessionDead(t *testing.T) {
 // TestAdoptNewerNonTokenKeepsSessionDead 反向断言：只采纳昵称 / 权重等非令牌
 // 字段不算「换上新凭证」，连坐计数必须保留（否则改个备注就能洗掉失败记录）。
 func TestAdoptNewerNonTokenKeepsSessionDead(t *testing.T) {
+	now := time.Now().Unix()
 	p := New("")
 	p.Add(&auth.Auth{UID: "u1", AccessToken: "same", RefreshToken: "r",
-		ExpiresAt: 1000})
+		ExpiresAt: now + 3600, RefreshSucceededAt: now - 60})
 	p.NoteSessionDead("u1")
 	p.NoteSessionDead("u1") // sessionDeadFails=2
 
 	p.Add(&auth.Auth{UID: "u1", AccessToken: "same", RefreshToken: "r",
-		ExpiresAt: 1000, Nickname: "n2", Weight: 2})
+		ExpiresAt: now + 3600, RefreshSucceededAt: now - 60, Nickname: "n2", Weight: 2})
 
 	if fails, _ := p.sessionDeadFailsOf("u1"); fails != 2 {
 		t.Fatalf("非令牌字段变更后 sessionDeadFails=%d want 2", fails)

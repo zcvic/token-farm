@@ -116,7 +116,7 @@ func TestUserAgentOverrideBilling(t *testing.T) {
 			if got := r.Header.Get("User-Agent"); got != "CustomAgent/1" {
 				t.Errorf("Billing UA = %q want CustomAgent/1", got)
 			}
-			return jsonResp(200, `{"code":0,"data":{"response":{"data":{"accounts":[{"PackageName":"x","CycleCapacitySize":100,"CycleCapacityUsed":0}]}}}}`), nil
+			return jsonResp(200, `{"code":0,"data":{"Packages":[{"PackageCode":"TCACA_code_038_OhvqZtiPKr","CycleRemainCapacity":"100","CapacityUnit":"credits"}]}}`), nil
 		})},
 		ChatBaseCN:    "https://chat.example",
 		BillingBaseCN: "https://billing.example",
@@ -253,7 +253,7 @@ func TestBillingUA_WhenClientNameSet(t *testing.T) {
 			if got := r.Header.Get("User-Agent"); got != billingUAWorkBuddy {
 				t.Errorf("billing UA = %q want %q (path=%s)", got, billingUAWorkBuddy, r.URL.Path)
 			}
-			return jsonResp(200, `{"code":0,"data":{"response":{"data":{"accounts":[{"PackageName":"x","CycleCapacitySize":100,"CycleCapacityUsed":0}]}}}}`), nil
+			return jsonResp(200, `{"code":0,"data":{"Packages":[{"PackageCode":"TCACA_code_038_OhvqZtiPKr","CycleRemainCapacity":"100","CapacityUnit":"credits"}]}}`), nil
 		})},
 		ChatBaseCN:    "https://chat.example",
 		BillingBaseCN: "https://billing.example",
@@ -268,7 +268,7 @@ func TestBillingUA_WhenClientNameSet(t *testing.T) {
 			if got := r.Header.Get("User-Agent"); got != billingUACustomVer {
 				t.Errorf("billing UA = %q want %q", got, billingUACustomVer)
 			}
-			return jsonResp(200, `{"code":0,"data":{"response":{"data":{"accounts":[{"PackageName":"x","CycleCapacitySize":100,"CycleCapacityUsed":0}]}}}}`), nil
+			return jsonResp(200, `{"code":0,"data":{"Packages":[{"PackageCode":"TCACA_code_038_OhvqZtiPKr","CycleRemainCapacity":"100","CapacityUnit":"credits"}]}}`), nil
 		})},
 		ChatBaseCN:    "https://chat.example",
 		BillingBaseCN: "https://billing.example",
@@ -284,7 +284,7 @@ func TestBillingUA_WhenClientNameSet(t *testing.T) {
 			if got := r.Header.Get("User-Agent"); got != billingUAAgentString {
 				t.Errorf("billing UA = %q want %q", got, billingUAAgentString)
 			}
-			return jsonResp(200, `{"code":0,"data":{"response":{"data":{"accounts":[{"PackageName":"x","CycleCapacitySize":100,"CycleCapacityUsed":0}]}}}}`), nil
+			return jsonResp(200, `{"code":0,"data":{"Packages":[{"PackageCode":"TCACA_code_038_OhvqZtiPKr","CycleRemainCapacity":"100","CapacityUnit":"credits"}]}}`), nil
 		})},
 		ChatBaseCN:    "https://chat.example",
 		BillingBaseCN: "https://billing.example",
@@ -301,7 +301,7 @@ func TestBillingUA_WhenClientNameSet(t *testing.T) {
 func TestBillingUA_WhenClientNameSaaS(t *testing.T) {
 	a := &auth.Auth{AccessToken: "at", UID: "u1"}
 	var ua string
-	const fullResp = `{"code":0,"data":{"response":{"data":{"accounts":[{"PackageName":"x","CycleCapacitySize":100,"CycleCapacityUsed":0}]}}}}`
+	const fullResp = `{"code":0,"data":{"Packages":[{"PackageCode":"TCACA_code_038_OhvqZtiPKr","CycleRemainCapacity":"100","CapacityUnit":"credits"}]}}`
 	c := &Client{
 		HTTP: &http.Client{Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
 			ua = r.Header.Get("User-Agent")

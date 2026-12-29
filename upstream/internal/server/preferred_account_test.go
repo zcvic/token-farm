@@ -95,7 +95,7 @@ func TestPreferredAccountNotRetriedAfterFailure(t *testing.T) {
 		used = append(used, authz)
 		mu.Unlock()
 		if authz == "Bearer at-bad" {
-			return 401, `{"error":{"message":"unauthorized"}}`, false
+			return 500, `{"msg":"server unavailable"}`, false
 		}
 		return 200, sseOK, true
 	})

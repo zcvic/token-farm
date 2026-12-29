@@ -608,3 +608,14 @@ func (c *Client) RefreshHeaders(req *http.Request, a *auth.Auth) {
 	// X-Auth-Refresh-Source 对齐官方客户端 refresh 渠道标识 "plugin"（D3）。
 	req.Header.Set("X-Auth-Refresh-Source", "plugin")
 }
+
+// legacyCLIUA 强制三段式 CLI UA（`WorkBuddy/<ver> <platform>/<ver> CLI/<cliVer>`）。
+// 只给有 UA 门禁的端点用（/v3/config 等，历史上只有三段式能过）。
+func (c *Client) legacyCLIUA(a *auth.Auth) string {
+	ver := c.clientVersion(a)
+	platform := "WorkBuddy"
+	if a != nil && a.IsGlobal() {
+		platform = "WorkBuddy AI"
+	}
+	return "WorkBuddy/" + ver + " " + platform + "/" + ver + " CLI/" + c.cliVersion(a)
+}

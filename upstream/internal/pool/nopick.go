@@ -40,7 +40,7 @@ func (p *Pool) NoPickForRealm(model, realm string, tried map[string]bool) NoPick
 	now := time.Now()
 	var n NoPick
 	for uid, e := range p.byUID {
-		if realm != "" && e.a.Realm() != realm {
+		if realm != "" && e.a.NativeRealm() != realm {
 			continue
 		}
 		n.Total++

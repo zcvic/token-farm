@@ -13,6 +13,9 @@ import (
 // checkinResp 固定返回一个签到响应。
 func checkinResp(status int, body string) *Client {
 	return testClient(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/v2/billing/meter/checkin-activity-status" {
+			return jsonResp(200, openCheckinFixture), nil
+		}
 		return jsonResp(status, body), nil
 	})
 }

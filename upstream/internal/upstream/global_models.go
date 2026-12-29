@@ -49,10 +49,11 @@ var GlobalModelNames = []string{
 // Mutex 内嵌，与 modelList 无并发读路径竞争（唯一读写点本文件内）。
 type fetchGlobalModelsCache struct {
 	sync.Mutex
-	names    []string    // 成功缓存：探测结果（已去重）；nil = 未探测/失败
-	infos    []ModelInfo // 成功缓存：探测对象形态的全字段条目（窄表/失败形态为 nil）
-	fetched  time.Time
-	lastFail time.Time
+	names      []string    // 成功缓存：探测结果（已去重）；nil = 未探测/失败
+	staleNames []string    // 最近一次成功结果，供热路径在过期/瞬时失败时非阻塞兜底
+	infos      []ModelInfo // 成功缓存：探测对象形态的全字段条目（窄表/失败形态为 nil）
+	fetched    time.Time
+	lastFail   time.Time
 }
 
 // globalModelsTTL / globalModelsFailCooldown 探测缓存时长：成功 1h，失败 5min 负缓存。
@@ -80,7 +81,7 @@ var globalModelsProbePaths = []string{
 // 调用方负责：仅在有 global 账号时调用（无则不探测）；GlobalEnabled 关闭时（逃生门）
 // 不得调用——本方法由 globalOn(a) 内部兜底，若账号因开关回落 cn 则返回 nil。
 func (c *Client) FetchGlobalModels(a *auth.Auth) []string {
-	names, _, _ := c.fetchGlobalModelsOnce([]*auth.Auth{a})
+	names, _ := c.fetchGlobalModelsOnce(a)
 	return names
 }
 
@@ -91,24 +92,8 @@ func (c *Client) FetchGlobalModels(a *auth.Auth) []string {
 // → nil（调用方按 ID 名单输出裸条目，不编造字段）。
 // 账号因 GlobalEnabled 开关回落 cn 时不探测（globalOn 兜底，零上游调用）。
 func (c *Client) FetchGlobalModelInfos(a *auth.Auth) []ModelInfo {
-	_, infos, _ := c.fetchGlobalModelsOnce([]*auth.Auth{a})
+	_, infos := c.fetchGlobalModelsOnce(a)
 	return infos
-}
-
-// FetchGlobalModelsAny 同 FetchGlobalModels，但按候选账号顺序顺延探测（首个成功即返回），
-// 返回实际用上的账号（全部失败时为最后尝试的账号，nil 仅出现在候选全被过滤）。
-//
-// 单号 401 让整份目录一直拉不到、池里其它号却从不被尝试，是生态同型缺陷；
-// 目录探测因此不再只认一个号。负缓存只在全部候选失败后落。
-func (c *Client) FetchGlobalModelsAny(accts []*auth.Auth) ([]string, *auth.Auth) {
-	names, _, used := c.fetchGlobalModelsOnce(accts)
-	return names, used
-}
-
-// FetchGlobalModelInfosAny 同 FetchGlobalModelInfos，多号顺延（见 FetchGlobalModelsAny）。
-func (c *Client) FetchGlobalModelInfosAny(accts []*auth.Auth) ([]ModelInfo, *auth.Auth) {
-	_, infos, used := c.fetchGlobalModelsOnce(accts)
-	return infos, used
 }
 
 // GlobalModelInfosSnapshot 只读 global 模型目录全字段缓存（TTL 内快照）；
@@ -124,12 +109,38 @@ func (c *Client) GlobalModelInfosSnapshot() []ModelInfo {
 	return c.globalModels.infos
 }
 
-// fetchGlobalModelsOnce 单次探测决策（缓存命中/负缓存/触发探测），返回 (names, infos, 所用账号)。
-// 纯动态：成功 = 探测结果去重（不与任何静态名单合并）；一切失败 = 沿用上次快照（无则 nil）。
+// GlobalModelNamesSnapshot 只读 global 模型名目录缓存；返回 (names, fresh)。
+// 过期或瞬时刷新失败时若曾拉取成功，仍返回旧快照且 fresh=false，供请求热路径零阻塞使用。
+func (c *Client) GlobalModelNamesSnapshot() ([]string, bool) {
+	c.globalModels.Lock()
+	defer c.globalModels.Unlock()
+	if len(c.globalModels.names) > 0 {
+		return c.globalModels.names, time.Since(c.globalModels.fetched) < globalModelsTTL
+	}
+	return c.globalModels.staleNames, false
+}
+
+// FetchGlobalModelsAny 同 FetchGlobalModels，但按候选账号顺序顺延探测（首个成功即返回）。
+// 返回实际用上的账号（全部失败时为最后尝试的账号，nil 仅出现在候选全被过滤）。
+// 单号 401 让整份目录一直拉不到、池里其它号却从不被尝试；目录探测因此不再只认一个号。
+// 负缓存只在全部候选失败后落地。
+func (c *Client) FetchGlobalModelsAny(accts []*auth.Auth) ([]string, *auth.Auth) {
+	names, _, used := c.fetchGlobalModelsAny(accts)
+	return names, used
+}
+
+// FetchGlobalModelInfosAny 同 FetchGlobalModelInfos，多号顺延（见 FetchGlobalModelsAny）。
+func (c *Client) FetchGlobalModelInfosAny(accts []*auth.Auth) ([]ModelInfo, *auth.Auth) {
+	_, infos, used := c.fetchGlobalModelsAny(accts)
+	return infos, used
+}
+
+// fetchGlobalModelsAny 单次探测决策（缓存命中/负缓存/触发探测），返回 (names, infos, 所用账号)。
+// 纯动态：成功 = 探测结果去重（不与任何静态名单合并）；失败时沿用上次成功快照（无则 nil）。
 // infos 仅对象形态成功探测时非 nil。候选里 globalOn 不成立的（GlobalEnabled 关或账号回落
-// cn）直接剔除，全被剔除 → 零上游调用。逐个候选探测，首个成功即停；负缓存只在全部候选
+// cn）直接剔除，全被剔除 -> 零上游调用。逐个候选探测，首个成功即停；负缓存只在全部候选
 // 失败后才落（单号 401 不该把整份目录判死）。
-func (c *Client) fetchGlobalModelsOnce(accts []*auth.Auth) (names []string, infos []ModelInfo, used *auth.Auth) {
+func (c *Client) fetchGlobalModelsAny(accts []*auth.Auth) (names []string, infos []ModelInfo, used *auth.Auth) {
 	cands := make([]*auth.Auth, 0, len(accts))
 	for _, a := range accts {
 		if c.globalOn(a) {
@@ -137,7 +148,6 @@ func (c *Client) fetchGlobalModelsOnce(accts []*auth.Auth) (names []string, info
 		}
 	}
 	if len(cands) == 0 {
-		// 逃生门兜底：账号都不路由 global 上游 → 不探测（零上游调用）。
 		return nil, nil, nil
 	}
 	used = cands[0]
@@ -149,7 +159,7 @@ func (c *Client) fetchGlobalModelsOnce(accts []*auth.Auth) (names []string, info
 		return names, infos, used
 	}
 	if !c.globalModels.lastFail.IsZero() && time.Since(c.globalModels.lastFail) < globalModelsFailCooldown {
-		// 负缓存冷却期内：不打上游；有上次成功快照就沿用（失败回退），没有才 nil。
+		// 负缓存冷却期内：避免反复打上游；有上次成功快照就沿用（失败回退）。
 		names, infos := c.globalModels.names, c.globalModels.infos
 		c.globalModels.Unlock()
 		return names, infos, used
@@ -173,8 +183,7 @@ func (c *Client) fetchGlobalModelsOnce(accts []*auth.Auth) (names []string, info
 		log.Printf("WARN: [upstream] fetch global models: acct=%s 探测失败（%v），尝试下一个账号", a.UID, err)
 	}
 	if !ok {
-		// 探测失败：负缓存；不清空上次成功快照（失败回退，别再让 global 模型表
-		// 整段消失），有快照就沿用。
+		// 探测失败：负缓存；不清空上次成功快照（失败回退）。
 		c.globalModels.Lock()
 		c.globalModels.lastFail = time.Now()
 		staleNames, staleInfos := c.globalModels.names, c.globalModels.infos
@@ -187,13 +196,22 @@ func (c *Client) fetchGlobalModelsOnce(accts []*auth.Auth) (names []string, info
 	if len(efforts) > 0 || len(defaults) > 0 {
 		c.storeEfforts("global", efforts, defaults)
 	}
+	// 媒体生成模型从对话名单剔除，并在旁路目录单独保留。
+	c.stashGenerationModels("global", infos)
 
 	// 成功：探测结果去重。names/infos 均落缓存；倍率等选号敏感字段只透出展示，
-	// 不注入 costTier（§3.D2 不变）。
+	// 不注入 costTier（§3.D2 不变）。对象目录里带媒体 tags 的条目不进对话名单。
+	infoByID := make(map[string]ModelInfo, len(infos))
+	for _, mi := range infos {
+		infoByID[mi.ID] = mi
+	}
 	seen := make(map[string]bool, len(names))
 	merged := make([]string, 0, len(names))
 	for _, id := range names {
 		if id == "" || seen[id] {
+			continue
+		}
+		if mi, ok := infoByID[id]; ok && nonChatModel(mi.ID, mi.MaxTokens, mi.Tags) {
 			continue
 		}
 		seen[id] = true
@@ -202,11 +220,18 @@ func (c *Client) fetchGlobalModelsOnce(accts []*auth.Auth) (names []string, info
 
 	c.globalModels.Lock()
 	c.globalModels.names = merged
+	c.globalModels.staleNames = merged
 	c.globalModels.infos = infos
 	c.globalModels.fetched = time.Now()
 	c.globalModels.lastFail = time.Time{}
 	c.globalModels.Unlock()
 	return merged, infos, used
+}
+
+// fetchGlobalModelsOnce 单账号探测决策（见 fetchGlobalModelsAny）。
+func (c *Client) fetchGlobalModelsOnce(a *auth.Auth) (names []string, infos []ModelInfo) {
+	names, infos, _ = c.fetchGlobalModelsAny([]*auth.Auth{a})
+	return names, infos
 }
 
 // probeGlobalModels 发起一次 global 模型目录探测（v3-config-merge）：
@@ -238,6 +263,9 @@ func (c *Client) probeGlobalModels(a *auth.Auth) (names []string, infos []ModelI
 			names, infos, efforts, defaults, perr := c.globalModelsOnce(a, path)
 			if perr != nil {
 				lastErr = perr
+				if authError(perr) {
+					break
+				}
 				continue
 			}
 			enterpriseCh <- probeResult{names, infos, efforts, defaults, nil}
@@ -250,7 +278,7 @@ func (c *Client) probeGlobalModels(a *auth.Auth) (names []string, infos []ModelI
 
 	if v3.err != nil && enterprise.err != nil {
 		// 两路全失败 → 负缓存语义（等价原家族端点全非 2xx）。
-		return nil, nil, nil, nil, v3.err
+		return nil, nil, nil, nil, catalogFailure(v3.err, enterprise.err)
 	}
 	if v3.err != nil {
 		// /v3 失败降级：不拖累企业端点结果（任务书实现要点：降级仅企业端点 + warn）。
@@ -258,7 +286,7 @@ func (c *Client) probeGlobalModels(a *auth.Auth) (names []string, infos []ModelI
 		return enterprise.names, enterprise.infos, enterprise.efforts, enterprise.defaults, nil
 	}
 	if enterprise.err != nil {
-		degradedWarnOnce("global-models/enterprise", "WARN: [upstream] global models: enterprise endpoint failed (degraded to v3/config, catalog served normally): %v", enterprise.err)
+		degradedWarnOnce("global-models/enterprise", "WARN: [upstream] global models: enterprise endpoint failed (v3/config only): %v", enterprise.err)
 		return v3.names, v3.infos, v3.efforts, v3.defaults, nil
 	}
 	// 两路皆成功：v3 为主、企业端点补缺合并。
@@ -268,13 +296,9 @@ func (c *Client) probeGlobalModels(a *auth.Auth) (names []string, infos []ModelI
 	return names, infos, efforts, defaults, nil
 }
 
-// degradedWarnOnce 只在一路模型目录探测**首次**降级时打一行 WARN。
-//
-// 为什么需要（issue #283）：企业端点是永续 500，而 /v3/config 每次都接住，功能正常；
-// 每轮 warm model rates 都重打一行 WARN，4 天 49 次，把真故障淹掉。同状态后续静默。
-//
-// shortcut: 不区分「恢复后再失败」，进程重启前每种降级只报一次；逐次可见性靠
-// warm model rates 那行（每轮都写，ok / failed 都能看出来）。
+// degradedWarnOnce 只在每一路模型目录探测首次降级时打一次 WARN。
+// 企业端点是永久 500 时每轮都重打 WARN 会把真故障淹掉（issue #283）。
+// shortcut: 不区分「恢复后再失败」，进程重启前每种降级只报一次。
 func degradedWarnOnce(key, format string, args ...any) {
 	degradedWarnMu.Lock()
 	defer degradedWarnMu.Unlock()
@@ -374,8 +398,14 @@ func (c *Client) globalModelsOnce(a *auth.Auth, path string) ([]string, []ModelI
 		return nil, nil, nil, nil, err
 	}
 	c.CommonHeaders(req, a) // 共享请求头（Origin/Referer/UA），与 FetchModels 同款
+	// /v3/config 的 UA 门禁只放行三段式 CLI UA（与 fetchV3Models 同因，issue #502）：
+	// 默认桌面单段 UA 会被 400 code 12403 拒，global 模型目录只剩企业端点补缺结果，
+	// 模型少的账号直接空列表。企业路径（/v2、/console）不需要覆写。
+	if path == v3ConfigPath && c.UserAgent == "" {
+		req.Header.Set("User-Agent", c.legacyCLIUA(a))
+	}
 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
-	resp, err := c.HTTP.Do(req)
+	resp, err := c.doModelRequest(a, req)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
@@ -385,8 +415,11 @@ func (c *Client) globalModelsOnce(a *auth.Auth, path string) ([]string, []ModelI
 		// 读失败 → 传输层错误：半截 body 不进解析（探测负缓存走 lastFail，不罚号）。
 		return nil, nil, nil, nil, fmt.Errorf("read body: %w", err)
 	}
+	if ue := HTTPError(resp.StatusCode, resp.Header, string(raw)); ue != nil {
+		return nil, nil, nil, nil, ue
+	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, nil, nil, nil, fmt.Errorf("global models status %d: %s", resp.StatusCode, truncate(string(raw), 120))
+		return nil, nil, nil, nil, fmt.Errorf("global models status %d", resp.StatusCode)
 	}
 	return parseGlobalModelNames(raw)
 }
@@ -452,6 +485,9 @@ func parseGlobalModelNames(raw []byte) (names []string, infos []ModelInfo, effor
 		mi := m.modelInfo()
 		mi.ID = id // name 兜底形态下 id 取自 name，对齐 names 输出
 		infos = append(infos, mi)
+		if mi.ReasoningDeclared && !mi.SupportsReasoning {
+			continue
+		}
 		// effort 桶：supportedEfforts 数组优先；缺数组但 reasoning.effort 单档非空 → 视作单档表。
 		if len(m.Reasoning.SupportedEfforts) > 0 {
 			if efforts == nil {
@@ -474,9 +510,7 @@ func parseGlobalModelNames(raw []byte) (names []string, infos []ModelInfo, effor
 	if len(out) == 0 {
 		return nil, nil, nil, nil, fmt.Errorf("global models empty list")
 	}
-	// 挂当前生效的限时优惠（data.modelPromotions，issue #203）：Credits 是牌价，
-	// promo_* 是此刻生效的折扣。放在这里而不是各调用方，是因为 CN FetchModels 与
-	// global 探测都走这条解析、响应同构——两处各写一遍必然漂移。
+	// 优惠表（data.modelPromotions）挂到当前生效的条目上：/v1/models 需要 promo_*。
 	applyPromotionsFromRaw(infos, raw)
 	return out, infos, efforts, defaults, nil
 }

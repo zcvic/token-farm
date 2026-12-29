@@ -75,24 +75,6 @@ func TestSaveAtomicPreservesSkipTasks(t *testing.T) {
 	}
 }
 
-// TestSaveAtomicOmitsFalseSkipTasks false/缺省不落键：老文件不该被加上噪音键，
-// 面板用「键不存在 = false」作默认值。
-func TestSaveAtomicOmitsFalseSkipTasks(t *testing.T) {
-	dir := t.TempDir()
-	fp := filepath.Join(dir, "workbuddy-u2.json")
-	a := &Auth{AccessToken: "at", RefreshToken: "rt", ExpiresAt: 1, UID: "u2", FilePath: fp}
-	if err := a.SaveAtomic(); err != nil {
-		t.Fatalf("save: %v", err)
-	}
-	raw, err := os.ReadFile(fp)
-	if err != nil {
-		t.Fatalf("read: %v", err)
-	}
-	if strings.Contains(string(raw), "skip_tasks") {
-		t.Fatalf("false 不应写键：\n%s", raw)
-	}
-}
-
 // TestAdoptNewerPicksUpSkipTasks 面板切换开关只写文件、靠热加载生效；若
 // AdoptNewer 不带这个字段，运行中的池会一直按旧值跑，直到重启才生效。
 func TestAdoptNewerPicksUpSkipTasks(t *testing.T) {
@@ -109,5 +91,23 @@ func TestAdoptNewerPicksUpSkipTasks(t *testing.T) {
 	}
 	if a.SkipTasks {
 		t.Error("SkipTasks 关闭后仍为 true")
+	}
+}
+
+// TestSaveAtomicOmitsFalseSkipTasks false/缺省不落键：老文件不该被加上噪音键，
+// 面板用「键不存在 = false」作默认值。
+func TestSaveAtomicOmitsFalseSkipTasks(t *testing.T) {
+	dir := t.TempDir()
+	fp := filepath.Join(dir, "workbuddy-u2.json")
+	a := &Auth{AccessToken: "at", RefreshToken: "rt", ExpiresAt: 1, UID: "u2", FilePath: fp}
+	if err := a.SaveAtomic(); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	raw, err := os.ReadFile(fp)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if strings.Contains(string(raw), "skip_tasks") {
+		t.Fatalf("false 不应写键：\n%s", raw)
 	}
 }

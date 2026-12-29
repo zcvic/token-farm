@@ -15,6 +15,7 @@ func TestRetryDisabled(t *testing.T) {
 		{"malformed json", `{bad`, false},
 		{"wrong type", `{"retry_policy":{"retry":"false"}}`, false},
 	}
+
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := RetryDisabled([]byte(tc.body)); got != tc.want {

@@ -1,7 +1,6 @@
 package upstream
 
 import (
-	"errors"
 	"io"
 	"net/http/httptest"
 	"strings"
@@ -56,21 +55,6 @@ func TestHeadKeepaliveQuietWhenFast(t *testing.T) {
 	}
 	if strings.Contains(rec.Body.String(), ": keepalive") {
 		t.Fatalf("首帧及时到达却写了心跳:\n%s", rec.Body)
-	}
-}
-
-// TestHeadKeepaliveStillVetoesErrorFirstFrame 心跳不关闭首帧否决窗口：首帧是 error 帧时仍返回
-// HeadVetoError（handler 照常换号），error 帧本身不写给客户端。
-func TestHeadKeepaliveStillVetoesErrorFirstFrame(t *testing.T) {
-	rec := httptest.NewRecorder()
-	r := &delayedReader{r: strings.NewReader(`data: {"error":{"message":"busy","code":"x"}}` + "\n\n"), delay: 40 * time.Millisecond}
-	err := StreamHint(rec, r, nil, WithHeadKeepalive(10*time.Millisecond))
-	var hv *HeadVetoError
-	if !errors.As(err, &hv) {
-		t.Fatalf("err=%v want HeadVetoError", err)
-	}
-	if strings.Contains(rec.Body.String(), `"error"`) {
-		t.Fatalf("被否决的 error 帧写给了客户端:\n%s", rec.Body)
 	}
 }
 

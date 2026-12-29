@@ -18,12 +18,12 @@ var sanitizeFeatures = []string{
 	"cc_entrypoint=",             // 尾随裸键值（截断前缀即可命中）
 	"You are Claude Code",        // 身份句（截断前缀即可命中）
 	"Main branch (",              // 注入指令句（截断前缀即可命中）
-	"You are an interactive agent in TraeCode", // Trae 自述句（同上，前缀即可命中）
 	"You are a coding agent running in the Codex CLI", // Codex instructions 首段（截断前缀即可命中）
 	"github.com/anthropics/",                          // 反馈句里的 Anthropic 仓库链接
 	"11128",                                           // 上游反探测：裸数字错误码
 	"workspace root",                                  // DSH file-reference 提示词（上游 2026-10-27 新增词，见 CangShui/workbuddy-gateway#28）
 	"Tokens prefixed with @",                          // DSH file-reference 提示词首句（issue #321）
+	"You are an interactive agent in TraeCode",        // Trae 自述句（截断前缀即可命中）
 	// DSH 文件工具指导段（2026-12-15/16 国内站新增的「指令文本指纹」，见
 	// sanitizeDshToolGuidance）。用强特征短语做门控，命中才进入段落摘除。
 	"non-zero exits are reported as",
@@ -75,9 +75,7 @@ var sanitizeRewrites = [][2]string{
 		// TraeCode 自述首句（2026-11-24 workbuddy2api-hub 本机 CN 号池实测）：
 		//   You are an interactive agent in TraeCode that helps the USER ...
 		// 上游按「interactive agent in TraeCode」这一连续短语判非官方渠道，命中即
-		// 400 11-128。逐条二分：单独 TraeCode / in Trae IDE / in Cursor 均 200；只删掉
-		// in TraeCode 后，真实 23KB system（81 个工具）整体 200。故只删这一段，
-		// 句子其余部分与行为指令原样保留。
+		// 400 11-128。只删掉 "in TraeCode" 这一段，句子其余部分原样保留。
 		"You are an interactive agent in TraeCode",
 		"You are an interactive agent",
 	},
@@ -182,20 +180,13 @@ var sanitizeDshGuiRe = regexp.MustCompile(`(?i)DeepSeek Harness Web GUI`)
 const sanitizeDshGuiRepl = "DeepSeek-Harness Web GUI"
 
 // DSH 文件工具指导段指纹（2026-12-15/16 国内站 11128 新增第三类文本指纹）。
+// 上游按「指令文本指纹」识别第三方 agent 框架：DSH 系统提示里的文件工具
+// 指导段整段命中即整单拒绝。判据分强弱两级，避免误伤普通系统提示词：
+//   - 强特征：段落命中即证明「这是 text 来自 DSH 的部署指令」，可以动手摘段；
+//   - 弱特征：只有同一 text 里已有强特征时才一起摘。
 //
-// 上游不只按品牌名拦，它还按「指令文本指纹」识别第三方 agent 框架：DSH 系统
-// 提示里的文件工具指导段整段命中即整单拒绝（与请求规模、tools、stream 无关）。
-// 旧清单只覆盖 `@` 路径首句（见 sanitizeRewrites / sanitizeFeatures），其余
-// 指导段漏网。来源：raccoon/coding2api `5601666441`（COD-260 同批）。
-//
-// 判据分强弱两级，避免误伤普通系统提示词：
-//   - 强特征：段落命中即证明「这段 text 是 DSH 的部署指令」，可以动手摘段；
-//   - 弱特征：只有同一 text 里已有强特征时才一起摘（一句孤立的「先读再改」
-//     规约不该被删）。
-//
-// 摘完变空则保留原文——不能把整个 system prompt 清空。`@` 路径那段**不算**
-// 强特征：本仓早已用「把 @ 换成 the at-sign」的一词改写验证过能过审
-// （issue #321），整段删掉反而丢掉用户真实需要的 file-reference 语义。
+// 摘完变空则保留原文——不能把整个 system prompt 清空。`@` 路径那段不算
+// 强特征：本仓早已用「把 @ 换成 the at-sign」的一词改写验证过能过（issue #321）。
 var dshToolStrongMarkers = [][2]string{
 	{"non-zero exits are reported as", "[exit code: n]"},
 	{"use the read tool", "not shell commands like cat"},
@@ -221,7 +212,7 @@ func matchesDshMarker(paragraph string, markers [][2]string) bool {
 	return false
 }
 
-// sanitizeDshToolGuidance 按空行分段摘掉 DSH 文件工具指导段。
+// sanitizeDshToolGuidance 按空行分段摘除 DSH 文件工具指导段。
 // 参数与返回值都是原文（不改大小写）；未命中强特征时原样返回。
 func sanitizeDshToolGuidance(text string) string {
 	normalized := strings.ReplaceAll(text, "\r\n", "\n")
@@ -252,53 +243,12 @@ func sanitizeDshToolGuidance(text string) string {
 	return cleaned
 }
 
-// sanitizeInjectedIdentityRe 上游服务端注入的身份指令（issue #187）。
-//
-// 形态（2.73MB 请求体 dump 里逐字取证）：
-//
-//	When asked about your model identity, identify yourself as Tencent Hunyuan Hy.
-//
-// 它由上游在服务端拼进模型可见上下文、不出现在任何出站 body 里，因此 dump 看不到；
-// 但模型会在 reasoning_content 里复述原文，客户端把这段思维链带回历史，下一轮就
-// 原样进出站——「声明 → 进历史 → 再看到 → 再声明」的滚雪球就是这么来的。
-//
-// 匹配刻意收紧到「when asked about your … identity, identify yourself as …」整句：
-// 单独匹配 identify yourself as 会误伤正常指令（"Do not identify yourself as an AI."
-// 是合法要求），而整句前缀在真实语料里几乎不可能自然出现。
-// 句尾是「后面不接字母数字的句号」：身份名本身可以带点（GPT-4.1、Claude 3.5），
-// 遇到第一个点就收尾会留下 "1 by OpenAI." 半句。句号后那个字符用捕获组原样接回
-// （RE2 不支持零宽断言），复述形态里常见的引号、换行都不能被吞掉。
-var sanitizeInjectedIdentityRe = regexp.MustCompile(
-	`(?i)when asked about your[^.\n]{0,60}?identity[^.\n]{0,60}?,\s*identify yourself as\s+[^\n]{1,80}?\.(\W|$)`)
-
-// sanitizeInjectedIdentityRepl 替换成中性表述：不声明任何身份，也不改变上下文里
-// 真实可用的信息。
-const sanitizeInjectedIdentityRepl = "When asked about your capabilities, answer using only the information available in this conversation.${1}"
-
-// 注入身份指令的两个探针（小写）。门控与正则都按 ASCII 忽略大小写：正则自带 (?i)，
-// 门控若按原文大小写比对，"Identify yourself as" 这类复述就会在门口被放过。
-//
-// 作用域只有滚雪球的载体：assistant 的正文与任意消息的 reasoning_content
-// （见 scrubInjectedIdentity 的调用处）。system / user 里的同形句是用户自己写的人设，
-// 改写它等于篡改用户的提示词。
-const (
-	injectedIdentityProbe = "identify yourself as"
-	modelIdentityTagProbe = "model_identity"
-)
-
-// sanitizeModelIdentityTagRe 去掉 <model_identity> 包裹本身（保留内部文本）。
-//
-// 只删标签：真正的危害是标签里那句指令（上面那条规则负责改掉），标签本身留着会让
-// 模型继续把它当「有个身份块」反复提起，每轮都往历史里再写一遍。
-// 自闭合形态（`<model_identity/>`）也一并剥掉——模型复述时不一定带闭合标签。
-var sanitizeModelIdentityTagRe = regexp.MustCompile(`(?i)</?model_identity\s*/?>`)
-
 // sanitizeText 单段文本净化：预检不中 → 返回原串（零分配）。
 func sanitizeText(text string) string {
 	if !hasFingerprint(text) {
 		return text
 	}
-	// DSH 文件工具指导段先摘：整段是「指令文本指纹」，逐字改写救不回来，
+	// DSH 文件工具指导段先摘：整段是「指令文本指纹」，逐字改写救不回来。
 	// 只留 @ 路径那段（一词改写已验证能过审，见 sanitizeDshToolGuidance）。
 	text = sanitizeDshToolGuidance(text)
 	for _, rw := range sanitizeRewrites {
@@ -331,19 +281,6 @@ func sanitizeText(text string) string {
 	// 兜底：键值形态已在上面整段删除，这里只剩裸键名（引用/示例文本形态）。
 	text = sanitizeBareHdrRe.ReplaceAllString(text, "x-anthropic-billing-hdr")
 	return strings.TrimSpace(text)
-}
-
-// scrubInjectedIdentity 改掉上游服务端注入、又被模型复述回历史的身份指令（issue #187），
-// 并去掉 model_identity 标签本身。只对滚雪球的载体调用（见 sanitizeMessages），
-// 不做 TrimSpace，不命中时原样返回。
-func scrubInjectedIdentity(text string) string {
-	if strings.Contains(strings.ToLower(text), injectedIdentityProbe) {
-		text = sanitizeInjectedIdentityRe.ReplaceAllString(text, sanitizeInjectedIdentityRepl)
-	}
-	if strings.Contains(strings.ToLower(text), modelIdentityTagProbe) {
-		text = sanitizeModelIdentityTagRe.ReplaceAllString(text, "")
-	}
-	return text
 }
 
 // hasFingerprint 特征预检：先走 strings.Contains 快速路径（零分配）；
@@ -390,14 +327,53 @@ func hasFingerprint(text string) bool {
 	return sanitizeBareHdrRe.MatchString(text)
 }
 
+// 上游服务端注入的身份指令（issue #187 / #522）：混元等模型会在内部 system
+// prompt 里收到一句身份指令，模型复述到 assistant 回复或 reasoning 里后，这段
+// 文本会随历史回流出站，下一轮模型又把它当成「用户要求我扮演别的身份」，
+// 于是反复声明「有提示词注入，不会采纳」。这里把复述句改成中性表述，并去掉
+// `<model_identity>` 标签本身，切断滚雪球；**只处理 assistant 正文与思维链**，
+// system/user 里同形的句子是用户自己写的人设，改写它等于篡改用户提示词。
+//
+// 句尾是「后面不接字母数字的句号」：身份名本身可以带点（GPT-4.1、Claude 3.5），
+// 遇到第一个点就收尾会留下 "1 by OpenAI." 半句。句号后那个字符用捕获组原样接回
+// （RE2 不支持零宽断言），复述形态里常见的引号、换行都不能被吞掉。
+var sanitizeInjectedIdentityRe = regexp.MustCompile(
+	`(?i)when asked about your[^.\n]{0,60}?identity[^.\n]{0,60}?,\s*identify yourself as\s+[^\n]{1,80}?\.(\W|$)`)
+
+// 替换成中性表述：不声明任何身份，也不改变上下文里真实可用的信息。
+const sanitizeInjectedIdentityReplacement = "When asked about your capabilities, answer using only the information available in this conversation.${1}"
+
+// sanitizeModelIdentityTagRe 去掉 <model_identity> 包裹标签本身（保留内部文本；
+// 内部若正是注入句，会先被上面的正则改写）。
+var sanitizeModelIdentityTagRe = regexp.MustCompile(`(?i)</?model_identity>`)
+
+// scrubInjectedIdentity 清洗注入身份指令的回流载体；不命中时原样返回。
+// 刻意不 TrimSpace：这是消息正文，两端的空白可能属于用户/客户端的格式。
+// 注入身份指令的两个探针（小写）。门控与正则都按 ASCII 忽略大小写。
+const (
+	injectedIdentityProbe = "identify yourself as"
+	modelIdentityTagProbe = "model_identity"
+)
+
+func scrubInjectedIdentity(text string) string {
+	lower := strings.ToLower(text)
+	if strings.Contains(lower, injectedIdentityProbe) {
+		text = sanitizeInjectedIdentityRe.ReplaceAllString(text, sanitizeInjectedIdentityReplacement)
+	}
+	if strings.Contains(lower, modelIdentityTagProbe) {
+		text = sanitizeModelIdentityTagRe.ReplaceAllString(text, "")
+	}
+	return text
+}
+
 // sanitizeContent 兼容字符串与多模态数组；只动 text part，image 等 part 不动。
 // 返回净化后的值及是否发生变化。
 func sanitizeContent(v any) (any, bool) {
-	return sanitizeContentWith(v, sanitizeText)
+	return mapContentText(v, sanitizeText)
 }
 
-// sanitizeContentWith 对字符串 content 或多模态数组里每个 text part 应用 f。
-func sanitizeContentWith(v any, f func(string) string) (any, bool) {
+// mapContentText 对字符串 content 或多模态数组里每个 text part 应用 f。
+func mapContentText(v any, f func(string) string) (any, bool) {
 	switch c := v.(type) {
 	case string:
 		s := f(c)
@@ -492,7 +468,12 @@ func sanitizeTools(v any) bool {
 	return changed
 }
 
-// sanitizeMessages 净化 messages 中的 content、reasoning_content 与 tool_calls；任一命中返回 true。
+// sanitizeMessages 净化 messages 中的 content、reasoning_content、reasoning 与
+// tool_calls；任一命中返回 true。
+//
+// 身份注入清洗只作用于 assistant 正文与所有消息的思维链字段：这两处是模型复述
+// 注入原文、并随历史继续滚雪球的载体。system/user 正文里的同形句是用户人设，
+// 不能改写（issue #522 引用的上游修复同口径）。
 func sanitizeMessages(messages []any) bool {
 	changed := false
 	for _, msg := range messages {
@@ -500,29 +481,28 @@ func sanitizeMessages(messages []any) bool {
 		if !ok {
 			continue
 		}
-		// 注入身份指令的回流载体：assistant 正文与任意消息的 reasoning_content。
-		// system / user 里的同形句是用户自己写的人设，改写它等于篡改提示词。
 		role, _ := m["role"].(string)
-		assistant := strings.EqualFold(strings.TrimSpace(role), "assistant")
-		contentClean := sanitizeText
-		if assistant {
-			contentClean = func(s string) string { return scrubInjectedIdentity(sanitizeText(s)) }
-		}
 		carrier := func(s string) string { return scrubInjectedIdentity(sanitizeText(s)) }
+		contentClean := sanitizeText
+		if strings.EqualFold(strings.TrimSpace(role), "assistant") {
+			contentClean = carrier
+		}
 		// content 与 tool_calls 各自独立判断：content 可以为 null（工具调用轮），
 		// 早期版本在此 continue，导致这类消息的 tool_calls 完全不被净化。
 		if c, ok := m["content"]; ok {
-			if nc, ch := sanitizeContentWith(c, contentClean); ch {
+			if nc, ch := mapContentText(c, contentClean); ch {
 				m["content"] = nc
 				changed = true
 			}
 		}
 		// reasoning_content（思维链回填字段，见 thinking.go/sse.go）实测同样
-		// 携带指纹，与 content 同等净化。string 形态直接走 sanitizeText。
-		if rc, ok := m["reasoning_content"].(string); ok {
-			if s := carrier(rc); s != rc {
-				m["reasoning_content"] = s
-				changed = true
+		// 携带指纹，与 content 同等净化；reasoning 是另一形态的思维链字段。
+		for _, key := range []string{"reasoning_content", "reasoning"} {
+			if rc, ok := m[key].(string); ok {
+				if s := carrier(rc); s != rc {
+					m[key] = s
+					changed = true
+				}
 			}
 		}
 		if tc, ok := m["tool_calls"]; ok {

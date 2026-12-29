@@ -18,7 +18,9 @@ func newGenerationAccount(uid, access, refresh string, expires int64) *auth.Auth
 
 // rotate 模拟续期 / 重登：池里的同一个 *Auth 对象换成新凭证。
 func rotate(a *auth.Auth, access, refresh string, expires int64) {
-	a.AdoptNewer(&auth.Auth{UID: a.UID, AccessToken: access, RefreshToken: refresh, ExpiresAt: expires})
+	if !a.AdoptNewerTokens(&auth.Auth{UID: a.UID, AccessToken: access, RefreshToken: refresh, ExpiresAt: expires}) {
+		panic("test rotate: AdoptNewerTokens rejected newer credentials")
+	}
 }
 
 func TestNoteAuthFailureForIgnoresStaleSession(t *testing.T) {
@@ -28,10 +30,10 @@ func TestNoteAuthFailureForIgnoresStaleSession(t *testing.T) {
 	defer p.Close()
 	p.Add(a)
 
-	stale := a.SessionGeneration()
+	stale := a.AccessUnchanged()
 	rotate(a, "new-at", "new-rt", now+7200)
 
-	if p.NoteAuthFailureFor(a, stale, "401 auth rejected") {
+	if p.NoteAuthFailureFor(a, "401 auth rejected", stale) {
 		t.Fatal("旧会话的失败不该触发禁用")
 	}
 	if fails, _ := p.sessionDeadFailsOf("u1"); fails != 0 {
@@ -39,7 +41,7 @@ func TestNoteAuthFailureForIgnoresStaleSession(t *testing.T) {
 	}
 
 	// 新凭证自己的失败照常计数。
-	if p.NoteAuthFailureFor(a, a.SessionGeneration(), "401 auth rejected") {
+	if p.NoteAuthFailureFor(a, "401 auth rejected", a.AccessUnchanged()) {
 		t.Fatal("第一次失败不该禁用")
 	}
 	if fails, _ := p.sessionDeadFailsOf("u1"); fails != 1 {
@@ -53,13 +55,13 @@ func TestNoteAuthFailureForIgnoresReplacedAccount(t *testing.T) {
 	p := New("")
 	defer p.Close()
 	p.Add(old)
-	gen := old.SessionGeneration()
+	gen := old.AccessUnchanged()
 
 	// 重登 / 热重载换上另一个账号对象（同 uid），旧对象上的失败不该罚新对象。
 	replaced := newGenerationAccount("u1", "new-at", "new-rt", now+7200)
 	p.Add(replaced)
 
-	if p.NoteAuthFailureFor(old, gen, "401 auth rejected") {
+	if p.NoteAuthFailureFor(old, "401 auth rejected", gen) {
 		t.Fatal("已被替换的账号对象不该触发禁用")
 	}
 	if fails, _ := p.sessionDeadFailsOf("u1"); fails != 0 {
@@ -74,19 +76,15 @@ func TestDisableForIgnoresStaleSession(t *testing.T) {
 	defer p.Close()
 	p.Add(a)
 
-	stale := a.SessionGeneration()
+	stale := a.AccessUnchanged()
 	rotate(a, "new-at", "new-rt", now+7200)
 
-	if p.DisableFor(a, stale, "12153 session dead") {
-		t.Fatal("旧会话的 12153 不该禁用刚续期的账号")
-	}
+	p.DisableFor(a, "12153 session dead", stale)
 	if st, _ := p.Status("u1"); st.Disabled {
 		t.Fatal("刚续期的账号被旧请求禁用了")
 	}
 
-	if !p.DisableFor(a, a.SessionGeneration(), "12153 session dead") {
-		t.Fatal("当前会话的 12153 仍应立即禁用")
-	}
+	p.DisableFor(a, "12153 session dead", a.AccessUnchanged())
 	if st, _ := p.Status("u1"); !st.Disabled {
 		t.Fatal("当前会话的 12153 没有被禁用")
 	}

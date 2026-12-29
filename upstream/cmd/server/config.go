@@ -12,10 +12,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"workbuddy2api/internal/config"
 	"workbuddy2api/internal/prompt"
-	"workbuddy2api/internal/upstream"
 )
 
 // Config 顶层配置。
@@ -30,7 +30,7 @@ type Config struct {
 	// 面板会给账号绑一条线路（auths/*.json 顶层 `proxy` 写的是**线路名**），这个名字
 	// 在这里解析成地址；线路名查不到时上游**明确报错、不静默直连**（静默直连等于
 	// 「以为隔离了其实没隔离」，见 upstream.TransportFor）。
-	Proxies upstream.ProxyTable `json:"proxies"`
+	Proxies ProxyTable `json:"proxies"`
 
 	// ReasoningAsContent 思考通道兜底（issue #135）：国际版 deepseek 思考模式下
 	// 答案只出现在 reasoning_content、content 恒空，只看 content 的客户端会看到
@@ -89,18 +89,6 @@ type Config struct {
 		Enabled bool `json:"enabled"` // 默认 false
 	} `json:"admin"`
 
-	// Models 模型策略段。
-	Models struct {
-		// Hidden 全局隐藏名单：裸名 = 两个域都藏，`cn:` / `global:` 前缀只藏对应域。
-		//
-		// 两份闸都要：列表过滤 + 点名调用直接拒绝。只藏列表等于没藏——客户端存下
-		// id 后照样能调。
-		//
-		// 这份配置是 Python 面板「模型可见性」设置的**单向镜像**：面板把名单写进
-		// config.json 的 models.hidden，Go 只读不写。两者不能各存一份——那必然漂移。
-		Hidden []string `json:"hidden"`
-	} `json:"models"`
-
 	Global struct {
 		// Enabled global realm 路由开关。缺省 true：Realm() 正常把 realm=global/
 		// domain=workbuddy.ai 的账号判为 global 并路由 global base/路径。
@@ -114,6 +102,12 @@ type Config struct {
 		BillingBase string `json:"billing_base"`
 	} `json:"global"`
 
+	// Models 模型访问控制。裸名作用于两域，cn:/global: 只作用于对应域。
+	Models struct {
+		Hidden  []string `json:"hidden"`  // 黑名单：列表隐藏 + 点名拒绝
+		Allowed []string `json:"allowed"` // 白名单：空=不启用；非空时仅允许列表内模型
+	} `json:"models"`
+
 	Upstream struct {
 		// TimeoutSeconds 短 RPC（refresh/checkin/balance/FetchModels）总时长上限，默认 120。
 		TimeoutSeconds int `json:"timeout_seconds"`
@@ -121,39 +115,41 @@ type Config struct {
 		HeaderTimeoutSeconds int `json:"header_timeout_seconds"`
 		// IdleTimeoutSeconds 聊天 SSE 流中空闲上限（活跃吐数据续命不掐）；<=0 回落默认 300。
 		IdleTimeoutSeconds int `json:"idle_timeout_seconds"`
-		// UserAgent 出站 User-Agent 显式覆盖（非空时全路径生效，优先于默认三段式）。
+		// UserAgent 出站 User-Agent 显式覆盖（非空时全路径生效，优先于 ua_style）。
 		// 全部出站请求生效：chat/refresh/checkin/balance/report/travel/FetchModels。
 		// issue #42 深挖：官网「使用端」列基于出站请求 UA 的服务端归因，官方 WorkBuddy
-		// 桌面 UA 为 `WorkBuddy/<version>`。默认值已对齐官方（A 段变更），用户仍可配完全
+		// 桌面 UA 为单段 `WorkBuddy/<version>`。默认值已对齐官方桌面端，用户仍可配完全
 		// 自定义值改写。
 		UserAgent string `json:"user_agent"`
+		// UAStyle 默认 UA 形态："desktop"（缺省）= 官方桌面端单段式
+		// `WorkBuddy/<ver>`（global 为 `WorkBuddy AI/<ver>`）；"cli" = 官方 CLI
+		// 三段式 `WorkBuddy/<ver> <platform>/<ver> CLI/<cliVer>`（issue #497）。
+		// 仅影响默认 UA；显式 user_agent 仍最高优先，billing/checkin 恒单段。
+		UAStyle string `json:"ua_style"`
 		// ClientVersion WorkBuddy 客户端版本段（出站 UA 的 `WorkBuddy/<ver>` 与白名单
-		// 头组 X-IDE-Version 的取值）。空 = 内置默认，**按 realm 分档**：国内 5.13.1 /
-		// 国际 5.12.5（两侧分发包不同档）；显式配置则两条链路都随配置走。
+		// 头组 X-IDE-Version 的取值）。空 = 内置默认（对齐官方 5.11.3 分发包）；
+		// 显式配置（如升级后的桌面包版本）则随配置走。
 		ClientVersion string `json:"client_version"`
-		// CliVersion 出站 UA 中 `CLI/<ver>` 段的版本。空 = 内置默认，按 realm 分档：
-		// 国内 2.185.0 / 国际 2.181.0（随各分发包内置的 @genie/agent-cli）；显式配置
-		// 则随配置走。
+		// CliVersion 出站 UA 中 `CLI/<ver>` 段的版本。空 = 内置默认（对齐官方内置 CLI
+		// 2.63.2）；仅在 ua_style=cli 时使用，显式配置则随配置走。
 		CliVersion string `json:"cli_version"`
 
-		// DeviceToken 设备风控 Token（X-Device-Token 头）静态全局兜底；空 = 不注入。
-		// 解析优先级：按号推送 > device_token_file > 全局推送（含内置供给器）> 账号凭证 > 本项（见 internal/upstream/device_token.go）。
+		// DeviceToken 设备风控 Token（X-Device-Token 头）全局兜底。
+		// 容器内无桌面端 Turing SDK，这是把外部生成的 token 注入的入口；空 = 不注入。
+		// 每号覆盖优先级：auths 文件 device_token > 本全局值 > DeviceTokenFile（文件兜底）。
 		DeviceToken string `json:"device_token"`
-		// DeviceTokenFile device token 文件或按号目录路径（5 秒热读缓存；目录模式按 <dir>/<uid>.txt，缺号不回退）。
+		// DeviceTokenFile 宿主落盘的 device token 文件路径（可选，空 = 不读文件）。
+		// 读取频率限 5 分钟一次缓存，>1KB 或读失败则忽略（优雅降级不注入）。
 		DeviceTokenFile string `json:"device_token_file"`
-		// DeviceTokenIntl 国际版是否也发 X-Device-Token（默认 false：只发 CN，避免多号共用设备令牌被关联）。
+		// DeviceTokenIntl 是否给国际版账号也发 X-Device-Token（默认只在 CN 发）。
 		DeviceTokenIntl bool `json:"device_token_intl"`
-		// DeviceTokenSDKDir 非空 = 启用内置供给器：由本进程周期拉起本机 WorkBuddy 桌面端
-		// 自带的 native/turing-sdk 目录生成真实令牌（4 分钟刷新，失败 1 分钟重试），写入
-		// 内存全局推送槽位。本仓不下载、不分发 SDK / Node / Wine，目录须用户自备。
-		DeviceTokenSDKDir string `json:"device_token_sdk_dir"`
-		// DeviceTokenNode 运行 SDK 用的可执行文件（WorkBuddy-app.exe / node / node.exe；
-		// 空 = PATH 里的 node）。非 Windows 上指向 .exe 时自动经 wine64/wine 执行。
-		DeviceTokenNode string `json:"device_token_node"`
-		// DeviceTokenMaxLen 设备令牌长度上限（字节）；0/未设 = 内置默认 64KiB。真机 5.13.x
-		// 令牌实测 22–30KB，旧 4096 上限会误拒真令牌（issue #441），可经本配置或 env
-		// WB2A_DEVICE_TOKEN_MAX_LEN 抬高。仅校验门槛，不预分配内存。
+		// DeviceTokenMaxLen 令牌最大字节数（0 = 内置默认 64KiB；新客户端 v3 令牌可达 22KB）。
 		DeviceTokenMaxLen int `json:"device_token_max_len"`
+		// DeviceTokenSDKDir 非空 = 启用内置供给器：由本进程周期拉起本机 WorkBuddy
+		// 桌面端自带的 Turing SDK 生成令牌（见 device_token_feeder.go）。
+		DeviceTokenSDKDir string `json:"device_token_sdk_dir"`
+		// DeviceTokenNode 运行 SDK 用的可执行文件（WorkBuddy-app.exe / node / node.exe）。
+		DeviceTokenNode string `json:"device_token_node"`
 		// ClientName 用量归属头 X-Product/X-IDE-Name/X-IDE-Type 的取值。
 		// 空（缺省）= "WorkBuddy"：伪造官方桌面端指纹（X-IDE-* 四头 + X-Agent-Purpose，
 		// 上游用量归因不再出现 client/agentPurpose 为空的网关特征）。
@@ -175,6 +171,9 @@ type Config struct {
 		// 内出现阈值个不同账号被限制时，再全池暂停这么久（期间 503 + Retry-After）。
 		// 0 = 关掉全池暂停，只保留「命中即停手」。改动需重启进程。
 		RestrictionHoldSeconds int `json:"restriction_hold_seconds"`
+		// DeviceHeaders 账号级稳定设备头开关（issue #516）："hub"（默认）注入
+		// X-Machine-ID / X-Session-ID；"off" 完全不注入，用于 A/B 排查风控。
+		DeviceHeaders string `json:"device_headers"`
 	} `json:"upstream"`
 
 	Features struct {
@@ -190,16 +189,7 @@ type Config struct {
 		SanitizeExtraRewrites [][2]string `json:"sanitize_extra_rewrites"`
 	} `json:"features"`
 
-	Prompt struct {
-		// Mode passthrough（默认）= 透传客户端原始 system（撞 11-128 时由内容抢救
-		// 逐级处理，最后一层才换 Degraded）；
-		// custom = 网关用自有系统提示词替换客户端 system/developer（显式配置仍可覆盖回替换）；
-		// append = 两者并用：开头连续 system/developer 块后插网关 system，既有消息逐字不动（issue #129）。
-		Mode string `json:"mode"` // "custom" / "append" / "passthrough"
-		// File 提示词文件路径；空 = 中性兜底 prompt.Degraded（issue #498 起不再内置人设）；
-		// 路径非空但不可读 → 启动报错（fail fast，避免静默回落到兜底文本）。
-		File string `json:"file"`
-	} `json:"prompt"`
+	Prompt promptConfig `json:"prompt"`
 
 	// PromptText 解析后的系统提示词文本（custom/append 模式使用）。
 	PromptText string `json:"-"`
@@ -210,21 +200,26 @@ type Config struct {
 	} `json:"upstash"`
 
 	Pool struct {
-		// 大上下文请求的选号策略（本地增强）：请求体 ≥ large_request_bytes 时生效。
-		//   sticky（默认）—— 保留会话粘性，首次绑定后整段会话固定走同一账号，
-		//     上游 prompt cache 可以持续命中；只有「首次绑定」会在窗口内分散到不同号。
-		//   rotate —— 0044 旧行为：放弃会话粘性、逐请求换号，并在
-		//     large_request_cooldown 窗口内不再复用同号。缓存命中率低，仅在上游
-		//     风控极严、宁可牺牲缓存也要把大请求摊开时使用。
-		LargeRequestBytes    int    `json:"large_request_bytes"`    // 默认 262144；<=0 关闭
-		LargeRequestCooldown string `json:"large_request_cooldown"` // 默认 "90s"
-		LargeRequestMode     string `json:"large_request_mode"`     // "sticky"（默认）/ "rotate"
-		CreditFloor          int64  `json:"credit_floor"`           // 保底积分（issue #364）：低于该值的账号只作最后候选，0 = 关闭
-		MaxInFlight          int    `json:"max_in_flight"`          // 单账号最大在途请求数，0 = 不限
-		MaxInFlightGlobal    int    `json:"max_in_flight_global"`   // global 域单账号在途上限（WAF 403 风控分档），0 = 回落 max_in_flight
-		BreakerThreshold     int    `json:"breaker_threshold"`      // 连续失败次数触发熔断，默认 3
-		BreakerCooldown      string `json:"breaker_cooldown"`       // 基础熔断时长，默认 "30m"
-		BreakerCooldownMax   string `json:"breaker_cooldown_max"`   // 指数退避封顶，默认 "6h"
+		// 大上下文请求的逐请求轮换（本地增强，默认关闭）：只有
+		// large_request_cooldown > 0 时才生效。请求体 ≥ large_request_bytes 时放弃
+		// 会话粘性、按请求换号，并在窗口内不再复用同号。前缀缓存按账号存放，轮换会让
+		// 长上下文的缓存整段失效，所以默认 "0s"（关闭），风控现场再显式打开。
+		LargeRequestBytes    int    `json:"large_request_bytes"`    // 默认 2097152（2 MiB）；<=0 关闭
+		LargeRequestCooldown string `json:"large_request_cooldown"` // 默认 "0s"（关闭）；>0 才启用轮换
+		// 大请求预算（推荐策略）：滑动窗口内某号承接的大请求达到该条数后，下一条大请求
+		// 不再给它（会话迁移到别的号），窗口滑过后自动恢复。默认 6；<=0 关闭预算机制。
+		// 与 large_request_cooldown 互斥：预算 > 0 时走预算，否则按 cooldown 走逐请求轮换。
+		LargeRequestBudget int `json:"large_request_budget"`
+		// LargeRequestBudgetWindow 预算的滑动窗口，默认 "120s"。
+		LargeRequestBudgetWindow string `json:"large_request_budget_window"`
+		SingleAccount            bool   `json:"single_account"`       // 每个版本固定一个接单账号，默认关，支持热加载
+		CrossRealm               string `json:"cross_realm"`          // 跨域负载均衡："off"（默认）/ "merge" / "cn_first"
+		CreditFloor              int64  `json:"credit_floor"`         // 保底积分（issue #364）：低于该值的账号只作最后候选，0 = 关闭
+		MaxInFlight              int    `json:"max_in_flight"`        // 单账号最大在途请求数，0 = 不限
+		MaxInFlightGlobal        int    `json:"max_in_flight_global"` // global 域单账号在途上限（WAF 403 风控分档），0 = 回落 max_in_flight
+		BreakerThreshold         int    `json:"breaker_threshold"`    // 连续失败次数触发熔断，默认 3
+		BreakerCooldown          string `json:"breaker_cooldown"`     // 基础熔断时长，默认 "30m"
+		BreakerCooldownMax       string `json:"breaker_cooldown_max"` // 指数退避封顶，默认 "6h"
 		// 连败降权（issue #114「累计错误率高/连续失败 N 次的账号移出候选池一段时间」）：
 		// ErrClient/传输层这类「不罚号」失败连续计数，达阈临时出池。与冷却/熔断
 		// 并存取更长者不叠加。默认 5 次 / 10m。
@@ -236,9 +231,7 @@ type Config struct {
 		// ExpiringSoon 快过期积分窗口（如 "168h"=7天）：签到查余额时，到期时间在此窗口内
 		// 的积分被标记为"快过期"，选号优先消耗（issue:积分过期）。空/0 = 禁用分桶。
 		ExpiringSoon string `json:"expiring_soon"`
-		// ExpiringFirst 临期积分优先（参考仓 #610）：新会话只在「窗口内最早到期那一天」
-		// 的候选里抽签，让快作废的积分先花掉；已绑定会话不受影响。默认关闭。
-		// 依赖 expiring_soon 窗口（窗口为 0 时本项不生效），两者一起开才有意义。
+		// ExpiringFirst 仅在首次分配时优先消耗最早到期的积分。默认关闭。
 		ExpiringFirst bool `json:"expiring_first"`
 		// CostExploreInterval costTier 条件探索窗口（issue #136 方案 a′）：tier 0
 		// 垄断层存在且 tier 1 有成员时，距上次探索 ≥ 窗口则本次 pick 生效层切
@@ -255,17 +248,18 @@ type Config struct {
 	} `json:"session_sticky"`
 
 	// 解析后
-	SoftRateDur             time.Duration `json:"-"`
-	SoftRateMaxDur          time.Duration `json:"-"`
-	CreditExhaustedDur      time.Duration `json:"-"`
-	BreakerCooldownDur      time.Duration `json:"-"`
-	BreakerCooldownMaxD     time.Duration `json:"-"`
-	DegradeCooldownDur      time.Duration `json:"-"`
-	DegradeCooldownMaxD     time.Duration `json:"-"`
-	SessionTTL              time.Duration `json:"-"`
-	LargeRequestCooldownDur time.Duration `json:"-"`
-	SessionGCInterval       time.Duration `json:"-"`
-	ExpiringSoonDur         time.Duration `json:"-"`
+	SoftRateDur                 time.Duration `json:"-"`
+	SoftRateMaxDur              time.Duration `json:"-"`
+	CreditExhaustedDur          time.Duration `json:"-"`
+	BreakerCooldownDur          time.Duration `json:"-"`
+	BreakerCooldownMaxD         time.Duration `json:"-"`
+	DegradeCooldownDur          time.Duration `json:"-"`
+	DegradeCooldownMaxD         time.Duration `json:"-"`
+	SessionTTL                  time.Duration `json:"-"`
+	LargeRequestCooldownDur     time.Duration `json:"-"`
+	LargeRequestBudgetWindowDur time.Duration `json:"-"`
+	SessionGCInterval           time.Duration `json:"-"`
+	ExpiringSoonDur             time.Duration `json:"-"`
 	// KeepaliveRefreshWindowDur 解析后的 schedule.keepalive_refresh_window（config.Normalize 已校验 > 0）。
 	KeepaliveRefreshWindowDur time.Duration `json:"-"`
 	// CostExploreIntervalDur 解析后的 costTier 探索窗口（issue #136）；0 = 关停。
@@ -301,12 +295,15 @@ func Default() *Config {
 	// Global.Enabled 缺省 true（纯 CN 行为不变：CN 账号恒判 cn，global base 不被使用）；
 	// ChatBase/BillingBase 缺省空（回落内置默认）。
 	c.Global.Enabled = true
-	// 出站指纹默认伪造官方 WorkBuddy 桌面端：UA 三段式 + X-IDE-* 头组
+	// 出站指纹默认伪造官方 WorkBuddy 桌面端：UA 单段式 + X-IDE-* 头组
 	// （upstream.Client 的 attributionClientName 空值也回落 WorkBuddy，双保险）；
 	// 显式 client_name="SaaS" 还原旧行为。
 	c.Upstream.ClientName = "WorkBuddy"
+	// UA 形态默认 desktop（官方桌面端单段式）；显式 "cli" 才回退三段式。
+	c.Upstream.UAStyle = "desktop"
 	// 大请求体压缩默认开：省的是本机出口带宽（issue #297 实测 1Mbps 出口下 3MB 差 20s+）。
 	c.Upstream.GzipBody = true
+	c.Upstream.DeviceHeaders = "hub"
 	c.Features.SanitizeBlacklistFingerprints = true
 	reasoningFallback := true
 	c.ReasoningAsContent = &reasoningFallback
@@ -346,15 +343,30 @@ func Default() *Config {
 // UTF-8 BOM 在解析前剥掉：Windows 记事本「UTF-8 带 BOM」保存的 JSON 会让
 // json.Unmarshal 直接报 invalid character '\ufeff'，启动 Fatalf（hub#62 同款）。
 func Load(path string) (*Config, error) {
+	if path == "" {
+		return decodeConfig(nil)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config: %w", err)
+	}
+	return decodeConfig(raw)
+}
+
+// decodeConfig 让启动和热加载验证同一份文件内容。nil 表示纯默认值加环境变量。
+func decodeConfig(raw []byte) (*Config, error) {
 	c := Default()
-	if path != "" {
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			return nil, fmt.Errorf("read config: %w", err)
-		}
+	if raw != nil {
+		// UTF-8 BOM 在解析前剥掉（见 Load 注释）；热加载路径也统一走这里。
 		raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 		if err := json.Unmarshal(raw, c); err != nil {
 			return nil, fmt.Errorf("parse config: %w", err)
+		}
+		if err := validatePoolFlags(raw); err != nil {
+			return nil, err
+		}
+		if err := validatePromptShape(raw, "config"); err != nil {
+			return nil, err
 		}
 	}
 	applyEnv(c)
@@ -396,7 +408,7 @@ func applyEnv(c *Config) {
 		c.ReasoningAsContent = &on
 	}
 	if v := strings.TrimSpace(os.Getenv("WB2A_PROXIES")); v != "" {
-		var table map[string]string
+		var table ProxyTable
 		if err := json.Unmarshal([]byte(v), &table); err == nil {
 			c.Proxies = table
 		}
@@ -424,6 +436,9 @@ func applyEnv(c *Config) {
 	if v := os.Getenv("WB2A_USER_AGENT"); v != "" {
 		c.Upstream.UserAgent = v
 	}
+	if v := os.Getenv("WB2A_UA_STYLE"); v != "" {
+		c.Upstream.UAStyle = v
+	}
 	if v := os.Getenv("WB2A_DEVICE_TOKEN"); v != "" {
 		c.Upstream.DeviceToken = v
 	}
@@ -435,16 +450,16 @@ func applyEnv(c *Config) {
 			c.Upstream.DeviceTokenIntl = b
 		}
 	}
+	if v := os.Getenv("WB2A_DEVICE_TOKEN_MAX_LEN"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			c.Upstream.DeviceTokenMaxLen = n
+		}
+	}
 	if v := os.Getenv("WB2A_DEVICE_TOKEN_SDK_DIR"); v != "" {
 		c.Upstream.DeviceTokenSDKDir = v
 	}
 	if v := os.Getenv("WB2A_DEVICE_TOKEN_NODE"); v != "" {
 		c.Upstream.DeviceTokenNode = v
-	}
-	if v := os.Getenv("WB2A_DEVICE_TOKEN_MAX_LEN"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
-			c.Upstream.DeviceTokenMaxLen = n
-		}
 	}
 	if v := os.Getenv("WB2A_CLIENT_NAME"); v != "" {
 		c.Upstream.ClientName = v
@@ -470,6 +485,9 @@ func applyEnv(c *Config) {
 			c.Upstream.HTTP2 = b
 		}
 	}
+	if v := strings.TrimSpace(os.Getenv("WB2A_DEVICE_HEADERS")); v != "" {
+		c.Upstream.DeviceHeaders = v
+	}
 	if v := os.Getenv("WB2A_SANITIZE_FINGERPRINTS"); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
 			c.Features.SanitizeBlacklistFingerprints = b
@@ -480,6 +498,9 @@ func applyEnv(c *Config) {
 	}
 	if v := os.Getenv("WB2A_PROMPT_FILE"); v != "" {
 		c.Prompt.File = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WB2A_CROSS_REALM")); v != "" {
+		c.Pool.CrossRealm = v
 	}
 	if v := os.Getenv("WB2A_EXPIRING_SOON"); v != "" {
 		c.Pool.ExpiringSoon = v
@@ -550,15 +571,16 @@ func (c *Config) normalize() error {
 			}
 			u, err := url.Parse(v)
 			if err != nil {
-				return fmt.Errorf("proxies[%s]: %w", n, err)
+				// url.Parse 的错误包含原始地址，可能带有认证信息。
+				return fmt.Errorf("proxies[%s]: 地址格式错误", n)
 			}
 			switch strings.ToLower(u.Scheme) {
 			case "http", "https", "socks5", "socks5h":
 			default:
 				return fmt.Errorf("proxies[%s]: 不支持的协议 %q（只能是 http/https/socks5/socks5h）", n, u.Scheme)
 			}
-			if u.Host == "" {
-				return fmt.Errorf("proxies[%s]: 地址缺少主机名（%q）", n, v)
+			if u.Hostname() == "" {
+				return fmt.Errorf("proxies[%s]: 地址缺少主机名", n)
 			}
 			clean[n] = v
 		}
@@ -592,28 +614,35 @@ func (c *Config) normalize() error {
 		return fmt.Errorf("pool.degrade_cooldown_max: %w", err)
 	}
 	if c.Pool.LargeRequestCooldown == "" {
-		c.Pool.LargeRequestCooldown = "90s"
+		c.Pool.LargeRequestCooldown = "0s" // 空 = 关闭逐请求轮换（默认）
 	}
 	if c.LargeRequestCooldownDur, err = time.ParseDuration(c.Pool.LargeRequestCooldown); err != nil {
 		return fmt.Errorf("pool.large_request_cooldown: %w", err)
 	}
-	if c.Pool.LargeRequestBytes == 0 {
-		c.Pool.LargeRequestBytes = 262144
+	if c.Pool.LargeRequestBudgetWindow == "" {
+		c.Pool.LargeRequestBudgetWindow = "120s"
 	}
-	// 保底积分（issue #364）：负数非法，归零等于关闭。
+	if c.LargeRequestBudgetWindowDur, err = time.ParseDuration(c.Pool.LargeRequestBudgetWindow); err != nil {
+		return fmt.Errorf("pool.large_request_budget_window: %w", err)
+	}
+	if c.Pool.LargeRequestBudget == 0 {
+		c.Pool.LargeRequestBudget = 6
+	}
+	if c.Pool.LargeRequestBytes == 0 {
+		c.Pool.LargeRequestBytes = 2 << 20
+	}
 	if c.Pool.CreditFloor < 0 {
 		c.Pool.CreditFloor = 0
 	}
-	// 大请求选号策略：缺省 sticky（保留会话粘性、缓存优先），rotate 才走 0044 的
-	// 逐请求轮换。写错不能静默回落——那会让人以为切换生效了，实际还在旧策略上。
-	// 空串 = 未设置（老配置文件），按 sticky 归一。
-	if c.Pool.LargeRequestMode == "" {
-		c.Pool.LargeRequestMode = "sticky"
-	}
-	switch c.Pool.LargeRequestMode {
-	case "sticky", "rotate":
+	switch strings.ToLower(strings.TrimSpace(c.Pool.CrossRealm)) {
+	case "", "off":
+		c.Pool.CrossRealm = "off"
+	case "merge":
+		c.Pool.CrossRealm = "merge"
+	case "cn_first":
+		c.Pool.CrossRealm = "cn_first"
 	default:
-		return fmt.Errorf("pool.large_request_mode: %q 不是合法值（sticky / rotate）", c.Pool.LargeRequestMode)
+		return fmt.Errorf("pool.cross_realm: 不支持的模式 %q（只能是 off/merge/cn_first）", c.Pool.CrossRealm)
 	}
 	if c.SessionTTL, err = time.ParseDuration(c.SessionSticky.TTL); err != nil {
 		return fmt.Errorf("session_sticky.ttl: %w", err)
@@ -644,9 +673,9 @@ func (c *Config) normalize() error {
 	if c.Pool.IdleWeightMax <= 0 {
 		c.Pool.IdleWeightMax = 5.0
 	}
-	// 快过期窗口：空值回落默认 168h（Default 已置；此兜底覆盖显式 ""）；显式 "0"/负值 = 禁用分桶。
+	// 缺省时 Default 已设置 168h。显式留空与 "0" 一样关闭临期分桶。
 	if c.Pool.ExpiringSoon == "" {
-		c.Pool.ExpiringSoon = "168h"
+		c.Pool.ExpiringSoon = "0"
 	}
 	if c.ExpiringSoonDur, err = time.ParseDuration(c.Pool.ExpiringSoon); err != nil {
 		return fmt.Errorf("pool.expiring_soon: %w", err)
@@ -681,6 +710,17 @@ func (c *Config) normalize() error {
 	if c.Upstream.RestrictionHoldSeconds < 0 {
 		return fmt.Errorf("upstream.restriction_hold_seconds: 负值 %d 无意义（0 = 关闭）", c.Upstream.RestrictionHoldSeconds)
 	}
+	// UA 形态（issue #497）：缺省/desktop = 官方桌面端单段式；cli = 旧三段式。
+	// 与 prompt.mode 同样采用 fail-fast：拼错的值不静默回落，避免用户以为切到了
+	// CLI 形态却仍发桌面 UA。
+	switch style := strings.ToLower(strings.TrimSpace(c.Upstream.UAStyle)); style {
+	case "", "desktop":
+		c.Upstream.UAStyle = "desktop"
+	case "cli":
+		c.Upstream.UAStyle = "cli"
+	default:
+		return fmt.Errorf("upstream.ua_style: %q 不是合法值（desktop / cli）", c.Upstream.UAStyle)
+	}
 	if !strings.HasPrefix(c.Listen, ":") && !strings.Contains(c.Listen, ":") {
 		c.Listen = ":" + c.Listen
 	}
@@ -700,8 +740,6 @@ func (c *Config) normalize() error {
 		return err
 	}
 	// 保活窗口：Normalize 已校验并归一为 > 0，这里只做解析。
-	// 不复制参考仓「运行期 0 = 不过滤 / 配置校验拒绝 0」的两套口径——两处各说一套
-	// 正是它的历史遗留，本地只保留「校验拒绝」这一种，要不过滤请配大值。
 	if c.KeepaliveRefreshWindowDur, err = time.ParseDuration(c.Schedule.KeepaliveRefreshWindow); err != nil {
 		return fmt.Errorf("schedule.keepalive_refresh_window: %w", err)
 	}
@@ -759,12 +797,86 @@ func parseServerDur(key, raw string, def time.Duration) (time.Duration, error) {
 	return d, nil
 }
 
+type promptConfig struct {
+	// passthrough（默认）保留客户端 system，custom 替换，append 追加。
+	Mode   string       `json:"mode"`
+	File   string       `json:"file"`
+	Models prompt.Rules `json:"models,omitempty"`
+}
+
+// encoding/json 会忽略字符串上的 null、按大小写折叠匹配结构体字段，
+// 并合并重复对象。启动和热重载都须在安装新规则前排除这些歧义。
+// 只展开提示词段，模型 ID 按原样区分大小写，旧配置的无关字段继续忽略。
+func validatePromptShape(raw []byte, section string) error {
+	if section == "prompt" && !utf8.Valid(raw) {
+		return fmt.Errorf("prompt: expected UTF-8")
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if open, err := dec.Token(); err != nil || open != json.Delim('{') {
+		return fmt.Errorf("%s: expected an object", section)
+	}
+	seen := make(map[string]bool)
+	for dec.More() {
+		token, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		key := token.(string) // 已通过完整 JSON 解析，此处是对象的键。
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return err
+		}
+		next := ""
+		switch section {
+		case "config":
+			if !strings.EqualFold(key, "prompt") {
+				continue
+			}
+			if key != "prompt" {
+				return fmt.Errorf("prompt: expected lowercase field name")
+			}
+			next = "prompt"
+		case "prompt":
+			switch key {
+			case "models":
+				next = "prompt.models"
+			case "mode", "file":
+			default:
+				if strings.EqualFold(key, "models") || strings.EqualFold(key, "mode") || strings.EqualFold(key, "file") {
+					return fmt.Errorf("prompt: expected lowercase field names")
+				}
+				continue
+			}
+		case "prompt.models":
+			next = "prompt.models.*"
+		case "prompt.models.*":
+			if key != "mode" && key != "text" {
+				return fmt.Errorf("prompt.models: expected only mode and text")
+			}
+		}
+		if seen[key] || bytes.Equal(value, []byte("null")) {
+			return fmt.Errorf("%s: duplicate or null prompt field", section)
+		}
+		seen[key] = true
+		if next != "" {
+			if err := validatePromptShape(value, next); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // normalizePrompt 校验 prompt.mode 并按 file 加载提示词文本（custom/append 模式）。
+//
 // mode 非法（非 custom/append/passthrough）启动报错，避免静默回落到某一分支；
 // custom/append 模式下 file 非空但不可读 → 报错（fail fast）；file 空 → 回落到
 // prompt.Degraded 中性兜底（issue #498：不再有随二进制分发的人设文本）。
-// passthrough 模式不加载文本（透传客户端原始 system；内容抢救的最后一层用 prompt.Degraded）。
+// passthrough 模式不加载文本（透传客户端原始 system，文本在降级时用 prompt.Degraded）。
 func (c *Config) normalizePrompt() error {
+	if err := c.Prompt.Models.Validate(); err != nil {
+		return err
+	}
 	switch m := strings.ToLower(strings.TrimSpace(c.Prompt.Mode)); m {
 	case "", "passthrough":
 		c.Prompt.Mode = "passthrough" // 缺省 passthrough：默认透传客户端原始 system

@@ -7,6 +7,7 @@ package upstream
 import (
 	"encoding/json"
 	"log"
+	"math"
 	"strings"
 )
 
@@ -68,9 +69,13 @@ func prepareBodyOptWithExtras(src []byte, sanitize bool, efforts map[string][]st
 	if _, has := obj["stream_options"]; !has {
 		obj["stream_options"] = map[string]any{"include_usage": true}
 	}
-	normalizeToolChoice(obj)
+	if err := normalizeToolChoice(obj); err != nil {
+		return nil
+	}
 	// 工具参数 schema 的完整出站规整：pattern 转义、类型别名、nil 键、required、
 	// items、关键字取值类型、顶层 $ref、enum 补 type（见 schema_normalize.go）。
+	// 先补 enum 推断的 type（只有 enum 没有 type 的形态），再做 schema 归一化。
+	normalizeToolEnumTypes(obj)
 	normalizeToolPatterns(obj)
 	normalizeRoles(obj)
 	normalizeMessageContent(obj)
@@ -386,57 +391,6 @@ func ensureConsoleSystem(body []byte) []byte {
 	return out
 }
 
-// normalizeToolChoice 按上游 Go struct（string 类型）改写 OpenAI tool_choice。
-//   - "none"            → 删 tool_choice + 删 tools/functions
-//   - {"type":"none"}   → 同上
-//   - {"type":"auto"/"required"} → 字符串 "auto"/"required"
-//   - {"type":"function","function":{"name":"x"}} → 字符串 "x"
-//   - 其他对象/非标量 → 删 tool_choice
-func normalizeToolChoice(obj map[string]any) {
-	suppress := func() {
-		delete(obj, "tools")
-		delete(obj, "functions")
-	}
-	tc, present := obj["tool_choice"]
-	if !present {
-		return
-	}
-	switch v := tc.(type) {
-	case string:
-		if strings.EqualFold(strings.TrimSpace(v), "none") {
-			delete(obj, "tool_choice")
-			suppress()
-		}
-	case map[string]any:
-		typ, _ := v["type"].(string)
-		typ = strings.ToLower(strings.TrimSpace(typ))
-		switch typ {
-		case "none":
-			delete(obj, "tool_choice")
-			suppress()
-		case "auto", "required":
-			obj["tool_choice"] = typ
-		case "function":
-			name := ""
-			if fn, ok := v["function"].(map[string]any); ok {
-				name, _ = fn["name"].(string)
-			}
-			if name == "" {
-				name, _ = v["name"].(string)
-			}
-			if name = strings.TrimSpace(name); name != "" {
-				obj["tool_choice"] = name
-			} else {
-				obj["tool_choice"] = "auto"
-			}
-		default:
-			delete(obj, "tool_choice")
-		}
-	default:
-		delete(obj, "tool_choice")
-	}
-}
-
 // normalizeToolPatterns 出站前规整 tools / functions 的参数 schema。
 //
 // 上游对 tools[].function.parameters 做严格 JSON Schema 校验：非标 pattern 转义
@@ -457,10 +411,156 @@ func normalizeToolPatterns(obj map[string]any) {
 			// OpenAI 形态 tools[].function.parameters；裸 tools[].parameters 兼容。
 			if fn, ok := tool["function"].(map[string]any); ok {
 				fn["parameters"] = normalizeToolParameters(fn["parameters"])
+				unescapePatternLiteralEscapes(fn["parameters"])
 			}
 			if _, ok := tool["parameters"]; ok {
 				tool["parameters"] = normalizeToolParameters(tool["parameters"])
+				unescapePatternLiteralEscapes(tool["parameters"])
 			}
 		}
 	}
+}
+
+// unescapePatternLiteralEscapes 递归改写 schema 里 pattern 值与 patternProperties
+// 键中的 `\_` → `_`（patternProperties 的键也要重建 map，不能边遍历边改）。
+func unescapePatternLiteralEscapes(node any) {
+	switch n := node.(type) {
+	case map[string]any:
+		if p, ok := n["pattern"].(string); ok && strings.Contains(p, `\_`) {
+			n["pattern"] = strings.ReplaceAll(p, `\_`, `_`)
+		}
+		if props, ok := n["patternProperties"].(map[string]any); ok {
+			rebuilt := false
+			fixed := make(map[string]any, len(props))
+			for k, v := range props {
+				if strings.Contains(k, `\_`) {
+					k = strings.ReplaceAll(k, `\_`, `_`)
+					rebuilt = true
+				}
+				fixed[k] = v
+			}
+			if rebuilt {
+				n["patternProperties"] = fixed
+			}
+		}
+		for _, v := range n {
+			unescapePatternLiteralEscapes(v)
+		}
+	case []any:
+		for _, v := range n {
+			unescapePatternLiteralEscapes(v)
+		}
+	}
+}
+
+// normalizeToolEnumTypes 给「只有 enum、没有 type」的工具属性补上推断出的 type。
+//
+// 背景（现场实测 2026-10-24）：Kimi 系模型（k3.1-pro / k3-1 / k2.5）对
+// tools[].function.parameters 做严格 schema 校验 —— 属性只写 {"enum":[...]} 而不写
+// "type" 时整单 400：
+//
+//	{"code":11133,"msg":"Invalid request parameters",
+//	 "extError":{"code":"400001","message":"the request parameters were rejected by the model provider"}}
+//
+// 同一份 schema 在 DeepSeek / GLM / MiniMax 上照常 200，所以这是「按模型严格程度
+// 而异」的请求侧问题：不补 type，Kimi 用户等于该模型全废（每条请求都撞同一个 400）。
+//
+// 推断规则（只增补、不改 enum 取值，语义不变）：
+//   - 全部字符串 → string
+//   - 全部整数 → integer；整数与小数混合 → number
+//   - 全部布尔 → boolean
+//   - 混合标量/含 null → 不改写（无法无损推断），交由上游原样报错
+//
+// 作用域仅 tools/functions 的 parameters（与 normalizeToolPatterns 同口径），
+// 不动 response_format 等其它位置的 schema。
+func normalizeToolEnumTypes(obj map[string]any) {
+	for _, key := range []string{"tools", "functions"} {
+		list, ok := obj[key].([]any)
+		if !ok {
+			continue
+		}
+		for _, item := range list {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			// 现行形态把 parameters 包在 function 里；旧式形态直接挂在条目上。
+			if fn, ok := m["function"].(map[string]any); ok {
+				inferEnumTypes(fn["parameters"])
+			}
+			inferEnumTypes(m["parameters"])
+		}
+	}
+}
+
+// inferEnumTypes 递归处理 schema 树：补 type 并按常见关键字下钻。
+func inferEnumTypes(node any) {
+	switch n := node.(type) {
+	case map[string]any:
+		if enum, ok := n["enum"].([]any); ok {
+			if _, hasType := n["type"]; !hasType {
+				if t := enumScalarType(enum); t != "" {
+					n["type"] = t
+				}
+			}
+		}
+		for k, v := range n {
+			switch k {
+			case "properties", "patternProperties", "definitions", "$defs":
+				if props, ok := v.(map[string]any); ok {
+					for _, pv := range props {
+						inferEnumTypes(pv)
+					}
+				}
+			case "items", "additionalProperties", "not", "contains":
+				inferEnumTypes(v)
+			case "anyOf", "oneOf", "allOf", "prefixItems":
+				if list, ok := v.([]any); ok {
+					for _, x := range list {
+						inferEnumTypes(x)
+					}
+				}
+			}
+		}
+	case []any:
+		for _, v := range n {
+			inferEnumTypes(v)
+		}
+	}
+}
+
+// enumScalarType 由 enum 取值推断 JSON Schema type；无法无损推断时返回空串。
+func enumScalarType(vals []any) string {
+	if len(vals) == 0 {
+		return ""
+	}
+	typ := ""
+	for _, v := range vals {
+		var cur string
+		switch x := v.(type) {
+		case string:
+			cur = "string"
+		case bool:
+			cur = "boolean"
+		case float64:
+			if math.Trunc(x) == x {
+				cur = "integer"
+			} else {
+				cur = "number"
+			}
+		default:
+			return ""
+		}
+		switch {
+		case typ == "":
+			typ = cur
+		case typ == cur:
+			// 同型，继续
+		case (typ == "integer" && cur == "number") || (typ == "number" && cur == "integer"):
+			typ = "number"
+		default:
+			return ""
+		}
+	}
+	return typ
 }

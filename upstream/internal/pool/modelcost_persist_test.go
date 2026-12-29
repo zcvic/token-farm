@@ -218,10 +218,11 @@ func TestModelCostRestoreDropsInvalid(t *testing.T) {
 	}
 }
 
-// TestModelCostRestoreLegacyPer1kNotZeroed 迁移（issue #491）：老 state.json 只有
-// cost_per_1k、没有累计量（TotalRequests==0）。CostPerReq 必须沿用旧 CostPer1k，
-// 不能置 0——否则升级后全池瞬间按 0 成本挤进 tier 0。
-func TestModelCostRestoreLegacyPer1kNotZeroed(t *testing.T) {
+// TestModelCostRestoreLegacyPer1kIsUnknown 迁移（issue #491 + 2026-11-28 审查）：
+// 老 state.json 只有 cost_per_1k、没有累计量（TotalRequests==0）。旧值是「每千
+// token 单价」，与 per-request 量纲不同，不能直接参与选号排序；迁移期按未知
+// （tier 1）处理，等第一笔新观测写入。
+func TestModelCostRestoreLegacyPer1kIsUnknown(t *testing.T) {
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "state.json")
 	now := time.Now().Format(time.RFC3339Nano)
@@ -250,11 +251,11 @@ func TestModelCostRestoreLegacyPer1kNotZeroed(t *testing.T) {
 	if paid.TotalRequests != 0 || paid.TotalCredit != 0 || paid.TotalTokens != 0 {
 		t.Fatalf("老格式不应伪造累计量: %+v", paid)
 	}
-	if got := paid.costPerReq(); got != 2.5 {
-		t.Errorf("迁移 CostPerReq=%v want 2.5（沿用旧 CostPer1k，不能置 0）", got)
+	if got := paid.costPerReq(); got != 0 {
+		t.Errorf("迁移 CostPerReq=%v want 0（旧 per-1k 不能当 per-request 用）", got)
 	}
-	if got := paid.costTier(); got != 2 {
-		t.Errorf("迁移收费条目 tier=%d want 2（不能因累计量为 0 判免费）", got)
+	if got := paid.costTier(); got != 1 {
+		t.Errorf("迁移收费条目 tier=%d want 1（单位不可比，按未知处理）", got)
 	}
 	free, _ := modelCostSnapshot(p, "u1", "free")
 	if got := free.costTier(); got != 0 {
@@ -274,8 +275,8 @@ func TestModelCostRestoreLegacyPer1kNotZeroed(t *testing.T) {
 	if paidRow == nil {
 		t.Fatal("/status 缺少迁移条目")
 	}
-	if paidRow.CostPerReq != 2.5 {
-		t.Errorf("/status cost_per_req=%v want 2.5（不能是 0）", paidRow.CostPerReq)
+	if paidRow.CostPerReq != 0 {
+		t.Errorf("/status cost_per_req=%v want 0（未知，不是旧 per-1k 原值）", paidRow.CostPerReq)
 	}
 	if paidRow.CostPer1k != 2.5 {
 		t.Errorf("/status cost_per_1k=%v want 2.5（诊断值沿用旧值）", paidRow.CostPer1k)

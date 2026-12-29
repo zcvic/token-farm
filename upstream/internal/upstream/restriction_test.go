@@ -39,8 +39,8 @@ func TestFrameKindRestrictedFrame(t *testing.T) {
 		payload string
 		want    ErrKind
 	}{
-		{`{"error":{"code":11140,"message":"账号存在异常行为，已被限制使用"}}`, ErrAccountFault},
-		{`{"error":{"code":"11140","message":"Your account shows unusual activity"}}`, ErrAccountFault},
+		{`{"error":{"code":11140,"message":"账号存在异常行为，已被限制使用"}}`, ErrAccountRestricted},
+		{`{"error":{"code":"11140","message":"Your account shows unusual activity"}}`, ErrAccountRestricted},
 		{`{"error":{"code":11140,"message":"该模型已被限制使用"}}`, ErrClient},
 	}
 	for _, c := range cases {
@@ -68,7 +68,7 @@ func TestIsAccountRestrictionAndClassify(t *testing.T) {
 		restricted bool
 		kind       ErrKind
 	}{
-		{403, `{"code":11140,"msg":"账号存在异常行为，已被限制使用"}`, true, ErrAccountFault},
+		{403, `{"code":11140,"msg":"账号存在异常行为，已被限制使用"}`, true, ErrAccountRestricted},
 		{403, `{"code":11140,"msg":"request illegal"}`, true, ErrAccountFault},
 		// 11-128 渠道校验：同一句 request illegal，但属于请求级可自愈拦截。
 		{403, `{"code":"11-128","msg":"request illegal"}`, false, ErrAccountFault},

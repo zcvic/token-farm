@@ -12,10 +12,13 @@
 package prompt
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"strings"
+	"unicode/utf8"
 )
 
 // Degraded 降级提示词：误报处理用，刻意极简中性。
@@ -28,6 +31,8 @@ import (
 // 以前回落到内置的 15 KB 人设，既不中性、又随二进制分发）。
 const Degraded = "You are a helpful assistant. Respond in the user's language, follow the user's instructions, and be direct and concise."
 
+const maxPromptBytes = 1 << 20
+
 // Load 按 mode 与 file 加载系统提示词文本。
 //   - file 非空 → 读文件（不存在/读失败返回 error，调用方 fail fast）；
 //   - file 空 → 返回中性兜底 Degraded（不再有内置人设文本，issue #498）。
@@ -38,9 +43,36 @@ func Load(mode, file string) (string, error) {
 	if strings.TrimSpace(file) == "" {
 		return Degraded, nil
 	}
-	raw, err := os.ReadFile(file)
+	// ConfigMap 等部署会把路径链接到实际的文本文件。允许这类路径，
+	// 但必须在打开前、打开后与读完时均为同一个普通文件。
+	before, err := os.Stat(file)
 	if err != nil {
 		return "", fmt.Errorf("prompt file %s: %w", file, err)
+	}
+	if !before.Mode().IsRegular() || before.Size() <= 0 || before.Size() > maxPromptBytes {
+		return "", fmt.Errorf("prompt file %s: expected a non-empty regular file up to 1 MiB", file)
+	}
+	f, err := os.OpenFile(file, promptReadFlags, 0)
+	if err != nil {
+		return "", fmt.Errorf("prompt file %s: %w", file, err)
+	}
+	defer f.Close()
+	unchanged := func(info os.FileInfo) bool {
+		return info.Mode().IsRegular() && os.SameFile(before, info) &&
+			info.Size() == before.Size() && info.ModTime().Equal(before.ModTime())
+	}
+	if actual, err := f.Stat(); err != nil || !unchanged(actual) {
+		return "", fmt.Errorf("prompt file %s: changed while opening", file)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxPromptBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("prompt file %s: %w", file, err)
+	}
+	if after, err := os.Stat(file); err != nil || !unchanged(after) || int64(len(raw)) != before.Size() {
+		return "", fmt.Errorf("prompt file %s: changed while reading", file)
+	}
+	if !utf8.Valid(raw) || bytes.IndexByte(raw, 0) >= 0 || len(bytes.TrimSpace(bytes.TrimPrefix(raw, []byte("\ufeff")))) == 0 {
+		return "", fmt.Errorf("prompt file %s: expected non-blank UTF-8 text without NUL", file)
 	}
 	return string(raw), nil
 }
@@ -164,7 +196,7 @@ func Rewrite(body []byte, systemPrompt string) []byte {
 // **请求级**重试机会，而不是把账号判成故障。文本一字不改，只换承载通道。
 //
 // 保守返回 (nil,false)：无 system/developer 文本、没有 user 消息、或首条 user 的
-// content 既不是字符串也不是 content parts 数组（如 null）时，调用方按原错误处理。
+// content 不是纯文本（数组/多模态）时，调用方按原错误处理。
 func MoveSystemToUser(body []byte) ([]byte, bool) {
 	if len(body) == 0 {
 		return nil, false
@@ -187,8 +219,23 @@ func MoveSystemToUser(body []byte) ([]byte, bool) {
 		role, _ := mm["role"].(string)
 		switch role {
 		case "system", "developer":
-			if s, ok := mm["content"].(string); ok && s != "" {
-				sysTexts = append(sysTexts, s)
+			switch content := mm["content"].(type) {
+			case string:
+				if content != "" {
+					sysTexts = append(sysTexts, content)
+				}
+			case []any:
+				// system 也可能是 content parts 数组（部分客户端把 system 写成
+				// `[{type:"text"...}]`）：只取 text part，其它 part 忽略。
+				for _, part := range content {
+					pm, ok := part.(map[string]any)
+					if !ok || pm["type"] != "text" {
+						continue
+					}
+					if text, ok := pm["text"].(string); ok && text != "" {
+						sysTexts = append(sysTexts, text)
+					}
+				}
 			}
 		case "user":
 			if firstUser < 0 {
@@ -203,15 +250,14 @@ func MoveSystemToUser(body []byte) ([]byte, bool) {
 	if !ok {
 		return nil, false
 	}
-	// 系统文本放前、user 原有内容放后：语义顺序不变（设定先于用户输入）。
+	// system 文本放前、user 原有内容放后：语义顺序不变（设定先于用户输入）。
 	//
 	// 两种 content 形态都要支持（issue #479）：
 	//   - 字符串：直接拼在前面（原有行为）；
-	//   - 数组：Codex / 多模态客户端的 user content 是
-	//     `[{type:"text"...}, {type:"image_url"...}]`，以前这里 `.(string)`
-	//     失败就整条放弃——于是 11-128 的请求级抢救对这些请求从来不生效。
-	//     现在把 system 文本作为**第一个 text part** 插到数组最前，其余 part
-	//     （含图片）逐字不动；
+	//   - 数组：Codex / 多模态客户端的 user content 是 `[{type:"text"...}, {type:"image_url"...}]`，
+	//     以前这里 `.(string)` 失败就整条放弃——于是 11128 的请求级抢救对这些请求
+	//     从来不生效，只能把 400 原样透给客户端。现在把 system 文本作为**第一个
+	//     text part** 插到数组最前，其余 part（含图片）逐字不动。
 	//   - 其它类型（nil / 数字等）：仍保守放弃，不猜结构。
 	sysText := strings.Join(sysTexts, "\n\n")
 	var moved any

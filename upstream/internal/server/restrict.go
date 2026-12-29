@@ -150,7 +150,10 @@ func (g *restrictionGate) remaining(realm string) time.Duration {
 // noteRestriction 账号处置之后调用：本次失败若是 11140 账号限制（任一形态），计入所属域的
 // 连坐判定并返回 true，调用方据此停止换号——换下一个号等于把它也送进风控。
 func (h *Handler) noteRestriction(acct *auth.Auth, kind upstream.ErrKind, body string) bool {
-	if kind != upstream.ErrAccountFault || !upstream.IsAccountRestriction(body) {
+	if kind != upstream.ErrAccountFault && kind != upstream.ErrAccountRestricted {
+		return false
+	}
+	if !upstream.IsAccountRestriction(body) && !upstream.IsUpstreamRestriction(body) && !upstream.IsRestricted(body) {
 		return false
 	}
 	h.restrict.note(acct.Realm(), acct.UID, h.cfg.RestrictionHold, h.realmHealthy(acct.Realm()))

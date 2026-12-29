@@ -45,6 +45,7 @@ func newSearchUpstream(t *testing.T, rec *searchRecorder, responses ...string) *
 		})},
 		ChatBaseCN:            "https://fake.example",
 		BillingBaseCN:         "https://fake.example",
+		GlobalEnabled:         true,
 		AgentToolBaseOverride: "https://fake.example",
 	}
 }
@@ -216,18 +217,19 @@ func TestToolSearchQuotaCooldownApplied(t *testing.T) {
 	}
 }
 
-func TestToolSearchGlobalAccountSkipped(t *testing.T) {
+func TestToolSearchGlobalAccountSearched(t *testing.T) {
 	rec := &searchRecorder{}
 	up := newSearchUpstream(t, rec, searchOK)
-	// 池里只有 global 号：不试错，直接 503（agenttool global 域未验证）。
+	// global realm 已支持：agenttool 域按账号 realm 分域（global → workbuddy.ai，
+	// 两域端点均已探针验证存在）。global 号应正常搜索。
 	h := newSearchHandler(up, &auth.Auth{UID: "g1", AccessToken: "at1", ExpiresAt: 9999999999, Domain: "www.workbuddy.ai"})
 	res := httptest.NewRecorder()
 	h.ServeHTTP(res, searchReq(`{"query":"q"}`))
-	if res.Code != http.StatusServiceUnavailable {
-		t.Fatalf("want 503 for global-only pool, got %d body=%s", res.Code, res.Body.String())
+	if res.Code != http.StatusOK {
+		t.Fatalf("want 200 for global account, got %d body=%s", res.Code, res.Body.String())
 	}
-	if rec.callCount() != 0 {
-		t.Fatalf("global account must not be sent upstream, got %d calls", rec.callCount())
+	if rec.callCount() != 1 {
+		t.Fatalf("want 1 upstream call, got %d", rec.callCount())
 	}
 }
 

@@ -20,10 +20,10 @@ func globalTestClient(t *testing.T, chatSrv, billingSrv *httptest.Server) *Clien
 	auth.SetGlobalEnabled(true)
 	t.Cleanup(func() { auth.SetGlobalEnabled(true) })
 	return &Client{
-		HTTP:             &http.Client{}, // DefaultTransport → 走 httptest 服务器真实地址
-		ChatBaseCN:       "https://chat.example",
-		BillingBaseCN:    "https://billing.example",
-		ChatBaseGlobal:   strings.TrimSuffix(chatSrv.URL, "/"),
+		HTTP:              &http.Client{}, // DefaultTransport → 走 httptest 服务器真实地址
+		ChatBaseCN:        "https://chat.example",
+		BillingBaseCN:     "https://billing.example",
+		ChatBaseGlobal:    strings.TrimSuffix(chatSrv.URL, "/"),
 		BillingBaseGlobal: strings.TrimSuffix(billingSrv.URL, "/"),
 		GlobalEnabled:     true,
 	}
@@ -123,13 +123,11 @@ func TestGlobalChatNoFallbackOn404(t *testing.T) {
 	}
 }
 
-// TestGlobalBillingUsesBillingMeterThenV2Fallback 断言 global billing 先打 /billing/meter/*
-// 404 时 fallback /v2/billing/meter/*；CN billing 直接 /v2/billing/meter/*（现状逐字）。
-func TestGlobalBillingUsesBillingMeterThenV2Fallback(t *testing.T) {
+func TestGlobalBillingDoesNotRetryMissingSummary(t *testing.T) {
 	var billingCalls []string
 	billSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		billingCalls = append(billingCalls, r.URL.Path)
-		if r.URL.Path == "/billing/meter/get-user-resource" {
+		if r.URL.Path == "/billing/meter/get-user-resource-summary" {
 			w.WriteHeader(404)
 			_, _ = w.Write([]byte(`{"code":404,"msg":"nope"}`))
 			return
@@ -145,17 +143,13 @@ func TestGlobalBillingUsesBillingMeterThenV2Fallback(t *testing.T) {
 	defer chatSrv.Close()
 
 	c := globalTestClient(t, chatSrv, billSrv)
-	remain, err := c.UserResource(globalAcct())
-	if err != nil {
-		t.Fatalf("global billing: %v", err)
+	_, err := c.UserResource(globalAcct())
+	var failure *Error
+	if !errors.As(err, &failure) || failure.Status != 404 {
+		t.Fatalf("missing summary must be unknown: %v", err)
 	}
-	if remain != 0 {
-		t.Errorf("remain=%d want 0", remain)
-	}
-	if len(billingCalls) != 2 ||
-		billingCalls[0] != "/billing/meter/get-user-resource" ||
-		billingCalls[1] != "/v2/billing/meter/get-user-resource" {
-		t.Errorf("global billing fallback calls=%v want [/billing/meter/get-user-resource, /v2/billing/meter/get-user-resource]", billingCalls)
+	if len(billingCalls) != 1 || billingCalls[0] != "/billing/meter/get-user-resource-summary" {
+		t.Errorf("global billing must not switch endpoints: %v", billingCalls)
 	}
 }
 
@@ -249,6 +243,7 @@ func TestGlobalChatServerFallbackErrorCode(t *testing.T) {
 		t.Errorf("500 calls=%v want exactly [/v2/chat/completions] (no retry)", calls)
 	}
 }
+
 // TestEffortsKeyedByRealm efforts 缓存按 realm 隔离：CN 探测写入的 supportedEfforts
 // 不得被 global 同模型名请求复用（C-2）。global 侧无 efforts 探测 → 原样透传不降级；
 // 同 Client 上 CN 请求仍按 CN 探测结果降级。
@@ -287,11 +282,11 @@ func TestEffortsKeyedByRealm(t *testing.T) {
 
 	base := strings.TrimSuffix(srv.URL, "/")
 	c := &Client{
-		HTTP:               http.DefaultClient,
-		ChatBaseCN:         base,
-		BillingBaseCN:      "https://billing.example",
-		ChatBaseGlobal:     base,
-		GlobalEnabled:      true,
+		HTTP:                 http.DefaultClient,
+		ChatBaseCN:           base,
+		BillingBaseCN:        "https://billing.example",
+		ChatBaseGlobal:       base,
+		GlobalEnabled:        true,
 		SanitizeFingerprints: true,
 	}
 	cn := &auth.Auth{AccessToken: "at", UID: "cn1", Domain: "www.codebuddy.cn"}

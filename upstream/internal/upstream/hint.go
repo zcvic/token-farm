@@ -10,9 +10,6 @@
 package upstream
 
 import (
-	"encoding/json"
-	"fmt"
-	"net/http"
 	"strings"
 )
 
@@ -64,10 +61,20 @@ func GatewayHint(kind ErrKind, msg string, ctx HintContext) string {
 		return "rate limited by upstream; retry after reset"
 	case ErrAccountFault:
 		return "account-level fault at upstream (auth/quota state); the gateway will rotate or disable this account"
+	case ErrTokenRevoked:
+		return "the upstream token was revoked; sign in again in the manager"
+	case ErrTokenExpired:
+		return "the upstream token expired; check the account login in the manager"
+	case ErrAccountRestricted:
+		return "upstream account access is restricted by security policy; contact upstream support for review"
 	case ErrSessionDead:
 		return "account session expired at upstream; the account is disabled until re-login"
 	case ErrAuthRejected:
 		return "account credential rejected by upstream (401); the gateway disables this account after repeated hits"
+	case ErrAuthGateway:
+		return "check upstream gateway availability and try again later"
+	case ErrAuthRealm:
+		return "check the account's region and the upstream region settings"
 	case ErrUpstreamBusy:
 		// 11134 供应商过载：同属容量信号，但不是排队——换个模型是有效出路，说「队列满」
 		// 会把人引去查排队。
@@ -137,56 +144,13 @@ func FrameHintFunc(ctxFn func() HintContext) func(string) string {
 	}
 }
 
-// frameRequestCodes 首帧 error 帧里按 error.code 直接定类的请求级错误。
-// 帧里的 code 在 error.code 上、不在 message 里：只拿 message 去 Classify 会把
-// 「只有码没有已知文案」的帧判成普通 4xx（11129/11152 的 message 不保证带文案，
-// 11151 在 Classify 里只认结构化 code）。11101 不在内：它与图片文案共用 code，
-// 须交给 Classify 的文案优先序。
-var frameRequestCodes = []struct {
-	code string
-	kind ErrKind
-}{
-	{"11115", ErrPromptTooLong},
-	{"11129", ErrBadParams},
-	{"11135", ErrImageInvalid},
-	{"11148", ErrToolCallMismatch},
-	{"11151", ErrEmptyMessage},
-	{"11152", ErrBadParams},
-}
-
-// FrameKind 从 SSE error 帧 payload 判定 ErrKind：6004 模型级限流的流式形态
-// （IsModelRateLimit 对帧 JSON 直接命中）优先；请求级错误按 error.code 定类，
-// 判不出再取 error.message 走 Classify（请求级 400 口径）。判不出 → ErrNone。
+// FrameKind 从 SSE error 帧 payload 判定 ErrKind（复用 HTTPError 的信封解析与
+// 认证策略分类：6004 限流、6020 排队、11140 风控、请求级 400 等一并覆盖）。
 func FrameKind(payload string) ErrKind {
-	if IsModelRateLimit(payload) {
-		return ErrSoftRate
+	if ue := HTTPError(200, nil, payload); ue != nil {
+		return ue.Kind
 	}
-	// 11140 账号风控限制文书要 code + 文案同时成立，而 code 在帧的 error.code 上、不在
-	// message 里：只拿 message 去 Classify 会把它判成普通 4xx，首帧否决后照样换号。
-	if IsRestricted(payload) {
-		return ErrAccountFault
-	}
-	var f struct {
-		Error struct {
-			Code    any    `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	if json.Unmarshal([]byte(payload), &f) != nil {
-		return ErrNone
-	}
-	if f.Error.Code != nil {
-		code := strings.TrimSpace(fmt.Sprint(f.Error.Code))
-		for _, c := range frameRequestCodes {
-			if code == c.code {
-				return c.kind
-			}
-		}
-	}
-	if f.Error.Message == "" {
-		return ErrNone
-	}
-	return Classify(http.StatusBadRequest, f.Error.Message)
+	return ErrNone
 }
 
 // IsModelParamInvalid 导出 11133 model_param_invalid 家族的 body 判定：11103（后端未启用）

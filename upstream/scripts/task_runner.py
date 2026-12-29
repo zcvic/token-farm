@@ -29,16 +29,16 @@
     automation_1         automated_task_create_suc          1  （rrule 虚拟对象）
     playbook_prompt      playbook_prompt_send               1  （案例 id: static registry.json）
     Expert_lighthouse    expert_actual_use                  1  （轻量云 ex_ id: 关键词过滤）
+    expert_use_*         专家真实使用链（召唤→真实对话→LOCAL） 1  （固定 ex_ id，issue #429）
+    skill_share          skill_share_channel_action          1  （市场技能→Open Platform 分享渠道）
     Hp_Appearance        appearance_skin_apply              1  （theme resourceKey: appearance/resources）
     chat_5               chat_request_send                  5  （5 条独立 conversation）
     Model_chat_GLM5.2    chat_request_send(glm-5.2)         1
     black_cat            chat_request_send(glm-5.2)         3  （★夜猫窗口 23-08 CST，窗口内最多补 1 次）
-  领养链路（fork adoptBuddy：report 前置解锁 → agreement → buddy/first → claim）：
-    first_buddy         领养第一只 Buddy                       1  （+300c+8e，buddy/first 直给积分）
+  first_buddy 的协议确认和领养仅限本人在官方服务完成。
   桌面指纹事件链（fork autotask.go 实测吸收：POST {chat}/v2/report + desktopFingerprint 注入）：
     RichMeow_Chat       桌面对话链 6 连事件组                   1  （agent_task_created→…→chat_request_response）
     Buddy_App/_QQ       buddyapp 五连（discover→…→bind_skip）  1  （application_id: open-platform search）
-    skill_share         桌面「技能详情 → 分享 → 复制链接」双事件 1  （market 技能 id+name）
   web 域行为（fork ReportWebEvent 实测：POST www.workbuddy.cn/v2/report + web 指纹）：
     Library_read        web_element_click(library_doc_intro_click) 1  （space 文档 URL）
   小程序开学季任务（/portal/activity/school/*，模块 school_open_day_2026.py；accept=viewed 激活）：
@@ -62,24 +62,15 @@
                         chat_request_send + requestModelId=glm-5.2——比 Tasks_1 多
                         模型上下文这一条判据；营地上线 2026-09-25 00:00 CST 前
                         locked，accept 被服务端拒绝）                          100c+5e
-    Sequential_Tasks_6 在小程序内完成 10 次有效对话（判据与 Tasks_3 同形状，
-                        target=10；链式解锁，每日零点放一环）                  500c+5e
-    Sequential_Tasks_7 在小程序内体验「灵感」功能（mp 灵感双事件组：
-                        playbook_cta_click + playbook_prompt_send）            500c+5e
-  专家体验类活动任务（判据与 Expert_lighthouse 同源：召唤三连 + 带 has_expert 的
-  六连 + expert_actual_use(LOCAL)，专家参数见 EXPERT_EXPERIENCE）：
-    WorkBuddy_Valorant  体验「无畏契约拼豆专家」（活动截止 2026-11-15）        100c+5e
-    expert_use_maidehao / douyinyin / shangjia_xuanchuan / bowangwang
-                        在专家页搜索并召唤指定专家完成一次对话（截止 2026-11-20）50c+5e
-  仍不可伪造：
-    Expert_Philanthropy   真实捐款动作(M8)
+  仍不可伪造 / 暂无可用接口（日志会显式写 unsupported / 需人工，不混进「跳过」）：
+    Expert_Philanthropy          真实捐款动作(M8)，需人工
+    wb_wechat_oa_subscribe_task  微信内关注公众号（真人扫码，24h 才计），需人工
+    WorkBuddy_Valorant           专家召唤参数未在本仓验证，需抓包确认后再接入
 
 领奖端点（M15 突破，勿用旧端点）
   POST {chat}/activity/growth/tasks/{task_code}/claim   —— 路径含 task_code、无 body（M15 实测）。
   旧 /v2/activity/growth/tasks/reward/claim 是 404 错端点。
-  chat 域 400 时自动降级 web 域：POST https://www.workbuddy.cn/activity/growth/tasks/{code}/claim，
-  带 Origin/Referer/x-client-platform: web 头（fork ClaimReward 同款，web_claim_fallback）。
-  accept: POST {chat}/activity/growth/tasks/accept  body {"task_codes":[...]}（复数数组）。
+  领奖失败后不切换域名重发。accept: POST {chat}/v2/activity/growth/tasks/accept。
 
 来源：scripts/task_*.py 实测沉淀 + 各里程碑报告（M1-M15）+ 参考实现。
 linguo2625469/workbuddy2api-panel（autotask.go/desktop.go/report.go/tasks.go 三账号实测）。
@@ -89,14 +80,14 @@ linguo2625469/workbuddy2api-panel（autotask.go/desktop.go/report.go/tasks.go �
 注意
   - 不修改 task_common.py（保持纯 HTTP 工具层）；本次映射逻辑全部留在本文件。
   - claim 用真实端点验证过幂等：已领任务返回 already_claimed，不重复入账。
-  - first_buddy 走领养链路：report（前置解锁）→ agreement → buddy/first；buddy/first
-    直接发 +300c+8e，任务变 completed 后再 claim（已是 already_claimed，幂等）。
   - richmeow/buddy 走 chat 域 /v2/report + 桌面指纹（ideName=WorkBuddy/extName=workbuddy-desktop，
     machineId/sessionId 由 uid+盐 md5 稳定派生，勿每次随机）；library 走 web 域 web 指纹。
   - 日志前缀 [task_runner]，行为 action ∈ query/accept/report/claim，汇总行 task_runner done: ...
 """
-import sys, os, json, time, argparse, glob, re, random, urllib.request, urllib.error
+import sys, os, json, time, argparse, glob, re, urllib.request, urllib.error
 import urllib.parse
+
+WB_ACTIVITY_API = 2
 
 # Windows 中文区域的 stdout 默认按 ANSI 代码页（cp936）编码：账号昵称里带 emoji
 # （🏅）时，打印昵称的那一行会抛 UnicodeEncodeError，整个脚本就死在那儿
@@ -118,6 +109,61 @@ import task_common as tc
 import school_open_day_2026 as school
 
 # --------------------------------------------------------------------------
+# 活动专家任务（issue #429）：与 Expert_lighthouse 同一条「固定专家 + 真实对话」链，
+# 判据也相同（召唤三连 → 真实对话 → 带 has_expert 的桌面六连 →
+# expert_actual_use(LOCAL)），只是专家 id/版本不同。静态 id 来自多份公开实现的
+# 交叉核对（L0NE-6/WorkBuddy-Daily、niyouqianma/workbuddy2api-hub、
+# maiphucgiang/codebuddy2api 等同一组 ex_ id 一致）；任务列表 jump_url 里带
+# 专家 id 时以 jump_url 为准（见 expert_local_spec）。
+# --------------------------------------------------------------------------
+EXPERT_LOCAL_SPECS = {
+    "expert_use_maidehao": {
+        "id": "ex_GDl31WahyIH0", "name": "卖得好",
+        "profession": "中国电商运营专家", "version": "1.0.1"},
+    "expert_use_douyinyin": {
+        "id": "ex_FbY5nlWTqDod", "name": "斗音音",
+        "profession": "抖音策略师", "version": "1.0.2"},
+    "expert_use_shangjia_xuanchuan": {
+        "id": "ex_Weo3x2EZuSDm", "name": "商家宣传设计师",
+        "profession": "商家宣传页与海报设计师", "version": "1.6.0"},
+    "expert_use_bowangwang": {
+        "id": "ex_WZY136wV5aMt", "name": "播旺旺",
+        "profession": "直播电商教练", "version": "1.0.2"},
+}
+_EXPERT_ID_RE = re.compile(r"^ex_[A-Za-z0-9]{6,64}$")
+_TRUSTED_JUMP_HOST_SUFFIXES = ("workbuddy.cn", "codebuddy.cn", "tencent.com")
+
+# 已知但当前不能自动完成的任务码（与「脚本不认识」严格区分）：
+#   manual  —— 必须真人完成（微信关注 / 学生认证）
+#   capture —— 参数或接口尚未在本仓验证：不盲发请求，等抓包确认
+UNSUPPORTED_TASKS = {
+    "first_buddy": {
+        "reason_kind": "manual",
+        "reason": "需人工完成，请在官方服务中自行确认协议并领养 Buddy",
+    },
+    "wb_wechat_oa_subscribe_task": {
+        "reason_kind": "manual",
+        "reason": "需人工完成：在微信内关注公众号（真人扫码，关注满 24h 才计）",
+    },
+    "WorkBuddy_Valorant": {
+        "reason_kind": "capture",
+        "reason": "暂无已确认的专家召唤参数，需抓包确认后再接入",
+    },
+    "task_student_verify": {
+        "reason_kind": "manual",
+        "reason": "需人工完成：学生身份认证",
+    },
+}
+
+# skill_share：在 Open Platform 创建真实分享渠道，再上报渠道动作事件（issue #429）。
+# asset_ref 必须是 JSON 字符串且键名为 asset_id（snake_case）；对象形式会被上游
+# 拒为「请求参数不合法」。字段形状照 5.9.3 客户端与多份公开实现交叉核对
+# （L0NE-6/WorkBuddy-Daily、deltrivx/Auto2API、xu20060420fan-cell/...-panel 一致）。
+SKILL_SHARE_BASE = "https://open.workbuddy.cn"
+SKILL_SHARE_CHANNEL_PATH = "/api/v2/open-platform/asset-shares/c2c/channels"
+SKILL_SHARE_PREFERRED_ID = "skill_2096525080079265792"
+
+# --------------------------------------------------------------------------
 # 任务映射表（task_code -> 完成定义）
 #   kind     事件构建器类型（build_event/ids_for 分派）
 #   target   兜底次数（优先读服务端 progress.target）
@@ -126,10 +172,19 @@ import school_open_day_2026 as school
 # --------------------------------------------------------------------------
 MAPPING = {
     "create_canvas":          {"kind": "canvas",     "target": 1, "src": "自造 wb-<ms>"},
+    # 活动专家任务（issue #429）：与 Expert_lighthouse 同链路，专家 id 见 EXPERT_LOCAL_SPECS；
+    # 未列出的 expert_use_* 由 resolve_task_spec 按 jump_url 动态解析。
+    "expert_use_maidehao":    {"kind": "expertlocal", "target": 1, "src": "卖得好 ex_GDl31WahyIH0"},
+    "expert_use_douyinyin":   {"kind": "expertlocal", "target": 1, "src": "斗音音 ex_FbY5nlWTqDod"},
+    "expert_use_shangjia_xuanchuan": {"kind": "expertlocal", "target": 1,
+                                      "src": "商家宣传设计师 ex_Weo3x2EZuSDm"},
+    "expert_use_bowangwang":  {"kind": "expertlocal", "target": 1, "src": "播旺旺 ex_WZY136wV5aMt"},
     "template_5":             {"kind": "template",   "target": 5, "src": "scenes 场景 id"},
     "expert_5":               {"kind": "expert",     "target": 5, "src": "专家市场 ex_ id"},
     "Expert_team_use_3":      {"kind": "team",       "target": 3, "src": "团队 id"},
     "skill_1":                {"kind": "skill",      "target": 1, "src": "skillId"},
+    # 分享技能（issue #429）：市场技能 → Open Platform 创建真实分享渠道 → 渠道事件
+    "skill_share":            {"kind": "skillshare", "target": 1, "src": "市场技能+分享渠道"},
     "automation_1":           {"kind": "automation", "target": 1, "src": "rrule 虚拟对象"},
     "playbook_prompt":        {"kind": "playbook",   "target": 1, "src": "playbook 案例 id"},
     "Expert_lighthouse":      {"kind": "lighthouse", "target": 1, "src": "轻量云专家 id"},
@@ -140,17 +195,10 @@ MAPPING = {
     "Model_chat_GLM5.2":      {"kind": "glmchat",    "target": 1, "src": "无(glm-5.2)"},
     # 特殊：时段敏感（夜猫窗口 23-08 CST），窗口内最多补 1 次
     "black_cat":              {"kind": "cat",        "target": 3, "src": "无(glm-5.2 夜猫)"},
-    # 领养链路（fork adoptBuddy：report 前置解锁 → agreement → buddy/first → claim）
-    "first_buddy":            {"kind": "buddyfirst", "target": 1, "src": "无(report→agreement→first)"},
     # 桌面指纹 6 连对话事件链（fork DesktopChatSequence，三账号实测点亮）
     "RichMeow_Chat":          {"kind": "richmeow",   "target": 1, "src": "无(桌面指纹对话链)"},
     # web 域 web_element_click（fork ReportWebEvent，三账号实测点亮）
     "Library_read":           {"kind": "library",    "target": 1, "src": "无(资料库介绍点击)"},
-    # 分享技能给好友（每日 50 积分）：桌面「技能详情 → 分享 → 复制链接」双事件。
-    # 只认 skill_share_channel_action（action=link / panelAction=success /
-    # panelType=clipboard / isSuccessful=true），技能身份取真实市场技能；
-    # 单独建开放平台分享渠道并 resolve 链接进度不动（社区 7 账号实测）。
-    "skill_share":            {"kind": "skillshare", "target": 1, "src": "market 技能 id+name"},
     # 小程序开学季任务（school_open_day_2026.py 同款判据，accept=viewed 激活）
     "chat_3_times":           {"kind": "school", "target": 3, "src": "无(mini_chat×3+activityId)"},
     "expert_use":             {"kind": "school", "target": 1, "src": "BackToSchool 专家 id"},
@@ -177,76 +225,8 @@ MAPPING = {
     # 注意本任务营地上线时间为 2026-09-25 00:00 CST，解锁前 accept 被服务端拒绝
     # （task locked until 2026-09-25），届时才可实测。
     "Sequential_Tasks_5":     {"kind": "miniglmchat", "target": 1, "src": "无(glm-5.2 模型上下文)"},
-    # Sequential_Tasks_6 = 小程序内完成 10 次有效对话：判据与 Tasks_3 完全同形状
-    # （mp 指纹 chat_request_send 无 activityId），只是 target=10。链式解锁
-    # （Tasks_4..7 每日零点放一环，accept 未解锁时返回 prerequisite not met）。
-    "Sequential_Tasks_6":     {"kind": "minichat", "target": 10, "src": "无(mini 对话×10 无activityId)"},
-    # Sequential_Tasks_7 = 小程序内体验「灵感」功能（+500c+5e，判据待解锁验证）。
-    # 小程序侧发射点是灵感页的两个事件（playbook_cta_click + playbook_prompt_send），
-    # 与桌面 playbook_prompt 任务同源不同域：这里走 mp 指纹双事件组。
-    "Sequential_Tasks_7":     {"kind": "miniplybook", "target": 1, "src": "无(mp 灵感双事件)"},
-    # 关注「腾讯 WorkBuddy」公众号满 24h：进度由服务端计时发放，客户端**没有**可上报
-    # 的动作，只能 accept → 等服务端达标 → claim。判据在 mp 口径下发（成长域小程序
-    # 限定），accept/claim 都要带 X-Client-Platform: miniprogram（issue #243）。
-    "wb_wechat_oa_subscribe_task": {"kind": "claimonly", "target": 1,
-                                     "src": "无(服务端计时 24h)"},
-    # 「在专家页搜索并召唤『X』，完成一次对话」类活动任务（判据与 Expert_lighthouse
-    # 同源：召唤三连 + 带 has_expert 的六连 + expert_actual_use(mode=LOCAL)）。
-    # 专家 id 全部取自任务自身的 jump_url（与专家市场真实条目一一对应），
-    # 详情见 EXPERT_EXPERIENCE 表。
-    "WorkBuddy_Valorant":     {"kind": "expertx", "target": 1, "src": "固定专家(无畏契约拼豆专家)"},
-    "expert_use_maidehao":    {"kind": "expertx", "target": 1, "src": "固定专家(卖得好)"},
-    "expert_use_douyinyin":   {"kind": "expertx", "target": 1, "src": "固定专家(斗音音)"},
-    "expert_use_shangjia_xuanchuan": {"kind": "expertx", "target": 1,
-                                      "src": "固定专家(商家宣传设计师)"},
-    "expert_use_bowangwang":  {"kind": "expertx", "target": 1, "src": "固定专家(播旺旺)"},
     # 不可伪造（真实业务副作用）
     "Expert_Philanthropy":    {"unforgeable": True, "reason": "真实捐款动作(M8)"},
-}
-
-# 「体验某个专家」类活动任务的固定参数（kind=expertx）。
-#
-# 专家 id 取自任务自身的 jump_url（PC deeplink `experts?expertId=ex_…`、小程序
-# `expert-center/detail?id=ex_…`），与专家市场真实条目一一对应。`name` 是专家的
-# **昵称**（卖得好 / 斗音音 / 播旺旺），`profession` 才是任务标题里的职业名——
-# 判据事件里 name 取昵称、expertTitle 取职业名，两者都参与服务端校验，不能互换。
-#
-# 截止时间（2026-11 活动）：WorkBuddy_Valorant 2026-11-15、其余四项 2026-11-20。
-# 过期后服务端不再下发该任务，脚本按「任务不存在 / locked」如实标注，无需改代码。
-EXPERT_EXPERIENCE = {
-    "WorkBuddy_Valorant": ("ex_xQHHD1u5Jkua", {
-        "name": "无畏契约拼豆专家", "profession": "无畏契约拼豆专家",
-        "expertType": "agent", "version": "1.2.1", "category": "expert-all"}),
-    "expert_use_maidehao": ("ex_GDl31WahyIH0", {
-        "name": "卖得好", "profession": "中国电商运营专家",
-        "expertType": "agent", "version": "1.0.1", "category": "expert-all"}),
-    "expert_use_douyinyin": ("ex_FbY5nlWTqDod", {
-        "name": "斗音音", "profession": "抖音策略师",
-        "expertType": "agent", "version": "1.0.2", "category": "expert-all"}),
-    "expert_use_shangjia_xuanchuan": ("ex_Weo3x2EZuSDm", {
-        "name": "商家宣传设计师", "profession": "商家宣传页与海报设计师",
-        "expertType": "agent", "version": "1.6.0", "category": "expert-all"}),
-    "expert_use_bowangwang": ("ex_WZY136wV5aMt", {
-        "name": "播旺旺", "profession": "直播电商教练",
-        "expertType": "agent", "version": "1.0.2", "category": "expert-all"}),
-}
-
-# expert_use_* 未登记的新 slug：从任务 jump_url 的 deeplink 里动态解析专家 id
-# （上游 0061 / issue #429）。只接受 workbuddy://experts?expertId=ex_... 这一种深链，
-# 外层 URL 必须是可信域名——不把任意 URL 里的 ex_ 片段当专家 id。
-_EXPERT_ID_RE = re.compile(r"^ex_[A-Za-z0-9]{6,64}$")
-_TRUSTED_JUMP_HOST_SUFFIXES = ("workbuddy.cn", "codebuddy.cn", "tencent.com")
-
-# 已知但当前不能自动完成的任务码（与「脚本不认识」严格区分）：
-#   manual  —— 必须真人完成
-#   capture —— 参数或接口尚未在本仓验证：不盲发请求，等抓包确认
-# 注意：wb_wechat_oa_subscribe_task 本仓已按 claimonly 处理（用户手动关注后只领奖），
-# 不能列进来；WorkBuddy_Valorant 也已在 EXPERT_EXPERIENCE 实现，不能退回「需抓包」。
-UNSUPPORTED_TASKS = {
-    "task_student_verify": {
-        "reason_kind": "manual",
-        "reason": "需人工完成：学生身份认证",
-    },
 }
 
 
@@ -303,54 +283,55 @@ def _expert_id_from_jump_url(jump_url):
         return ""
 
 
-def expert_experience(code, task=None):
-    """expertx 任务 -> 固定专家 (eid, meta)；返回 None 表示「不知道用哪个专家」。
+def expert_local_spec(code, task=None):
+    """expert_use_* 任务 -> 固定专家定义（纯函数）。
 
-    已登记 slug（EXPERT_EXPERIENCE）直接返回静态表；未登记的 expert_use_* 只在
-    任务 jump_url 带合法专家 id 时动态构造。调用方拿到 None 应明确报 unsupported，
-    不要拿市场第一个专家盲发（服务端按 (eventCode, id) 归账，发错不会点亮）。
+    静态表命中的四个任务直接返回；未列出的新 slug 只在任务 jump_url 带合法
+    专家 id 时才返回。返回 None 表示「不知道用哪个专家」——调用方应明确报
+    unsupported(capture)，不要拿市场第一个专家盲发（服务端按 (eventCode, id)
+    归账，发错专家不会点亮还可能污染风控面）。
     """
-    base = EXPERT_EXPERIENCE.get(code)
+    base = EXPERT_LOCAL_SPECS.get(code)
     if base is None and not str(code).startswith("expert_use_"):
         return None
-    eid, meta = base if base else ("", {})
-    meta = dict(meta)
+    spec = dict(base or {})
     dynamic_id = _expert_id_from_jump_url((task or {}).get("jump_url"))
     if dynamic_id:
-        eid = dynamic_id
-    if not eid:
+        spec["id"] = dynamic_id
+    if not spec.get("id"):
         return None
-    meta.setdefault("name", meta.get("profession") or code)
-    meta.setdefault("profession", meta.get("name") or code)
-    meta.setdefault("version", "")
-    meta.setdefault("expertType", "agent")
-    meta.setdefault("category", "expert-all")
-    return (eid, meta)
+    spec.setdefault("name", spec.get("profession") or code)
+    spec.setdefault("profession", spec.get("name") or code)
+    spec.setdefault("version", "")
+    spec.setdefault("expertType", "agent")
+    spec.setdefault("category", spec.get("profession") or "")
+    return spec
 
 
 def resolve_task_spec(code, task=None):
     """任务码 -> 动作 spec（纯函数；单测与运行期共用同一个判定入口）。
 
-    - MAPPING 精确命中：返回副本（旧任务码行为不变）；expertx 额外挂上专家定义。
+    - MAPPING 精确命中：返回副本（旧任务码行为不变）；expertlocal 额外挂上
+      `expert` 专家定义。
     - expert_use_* 家族：未列入 MAPPING 的新 slug 也尝试从 jump_url 解析，
-      解析成功按 expertx 处理。
+      解析成功按 expertlocal 处理。
     - UNSUPPORTED_TASKS：返回带 `unsupported` + `reason` 的 spec。
     - 其余：None —— 脚本不认识这个任务码（能力缺口，不是「这次没得做」）。
     """
     spec = MAPPING.get(code)
     if spec is not None:
         out = dict(spec)
-        if out.get("kind") == "expertx":
-            out["expert"] = expert_experience(code, task)
+        if out.get("kind") == "expertlocal":
+            out["expert"] = expert_local_spec(code, task)
         return out
     if code in UNSUPPORTED_TASKS:
         return dict(UNSUPPORTED_TASKS[code], unsupported=True)
     if str(code).startswith("expert_use_"):
-        picked = expert_experience(code, task)
-        if picked:
-            return {"kind": "expertx", "target": 1,
-                    "src": "专家 %s" % picked[0], "expert": picked}
-        return {"kind": "expertx", "target": 1, "expert": None,
+        expert = expert_local_spec(code, task)
+        if expert:
+            return {"kind": "expertlocal", "target": 1,
+                    "src": "专家 %s" % expert["id"], "expert": expert}
+        return {"kind": "expertlocal", "target": 1, "expert": None,
                 "unsupported": True, "reason_kind": "capture",
                 "reason": "未知 expert_use 任务码，且任务未下发专家 id，需抓包确认"}
     return None
@@ -382,15 +363,6 @@ def describe_missing_task(code, spec):
             "本次无动作）" % code)
 
 
-# mp 对话事件（chat_request_send）的**真人节奏**间隔（秒）。
-#
-# 上游对「N 次有效对话」类任务有反作弊校验：数秒级连发的事件会先被计入进度
-# （回读甚至短暂 completed），随后判定无效整体回滚（进度回落、claim 返回 400
-# "task not completed"）。实测 2s 连发 4 条全灭，45s 间隔逐条上报全存活。
-# 因此 minichat / miniglmchat / miniplybook 三种 mp 事件的上报间隔取
-# max(opts.gap, MINI_CHAT_GAP)，并加 0~10s 抖动（固定周期本身就很好识别）。
-MINI_CHAT_GAP = 45.0
-
 # 夜猫时段（CST）23:00 - 次日 08:00
 def within_night_window():
     try:
@@ -421,11 +393,11 @@ def desktop_fingerprint(auth):
         "timezone": "Asia/Shanghai", "reportDelay": 2000,
         "userId": auth["uid"],
         "username": auth.get("nick", ""), "userNickname": auth.get("nick", ""),
-        "product": "SaaS", "releaseDate": 1794502169764,
-        "commit": "ecace0f7028166695994300182295329b8b95449",
-        "ideName": "WorkBuddy", "ideType": "WorkBuddy", "ideVersion": "5.11.3",
+        "product": "SaaS", "releaseDate": 1789036585355,
+        "commit": "5f9692923c93033111c51ad7b003eb80204a9b75",
+        "ideName": "WorkBuddy", "ideType": "WorkBuddy", "ideVersion": "5.5.6",
         "machineId": derive_id(auth, "machine"), "sessionId": derive_id(auth, "session"),
-        "extName": "workbuddy-desktop", "extVersion": "5.11.3",
+        "extName": "workbuddy-desktop", "extVersion": "5.5.6",
         "os": "win32", "arch": "x64", "osVersion": "10.0.26220",
         "cpuCores": 20, "memorySize": 24,
         "timestamp": now, "presentAt": now,
@@ -442,10 +414,6 @@ def _desktop_headers(auth):
         "X-Product": "SaaS",
         "X-Request-ID": derive_id(auth, "req") + str(time.time_ns() % 1000000),
         "X-User-Id": auth["uid"],
-        # 5.11.3 桌面端新增的 X-Client-* 三头（国内版恒同现）。
-        "X-Client-Version": tc.CLIENT_VERSION,
-        "X-Client-Platform": "windows",
-        "X-Client-Product": "WorkBuddy",
     }
 
 
@@ -461,21 +429,6 @@ def _web_event_headers(auth, page_url):
         "x-client-platform": "web",
         "Origin": WEB_BASE,
         "Referer": page_url,
-        "User-Agent": WEB_UA,
-        "X-User-Id": auth["uid"],
-        "X-Domain": WEB_BASE,
-    }
-
-
-def _web_claim_headers(auth):
-    """web 域领奖头（fork ClaimReward 同款，web_claim_fallback 用）。"""
-    return {
-        "Authorization": "Bearer " + auth["token"],
-        "Accept": "application/json, text/plain, */*",
-        "Content-Type": "application/json",
-        "Origin": WEB_BASE,
-        "Referer": f"{WEB_BASE}/profile/growth-center",
-        "x-client-platform": "web",
         "User-Agent": WEB_UA,
         "X-User-Id": auth["uid"],
         "X-Domain": WEB_BASE,
@@ -505,10 +458,6 @@ DEFAULT_SKILL_IDS = [
     ("skill_2070033533400236032", "qqmusic"),
     ("skill_2095322904487550976", "pdf"),
 ]
-# 分享技能任务（skill_share）的兜底技能身份：市场列表不可用时用它上报。
-# 该 id 来自上游实测（频道动作事件 accepted 0/1 -> completed 1/1，约 10s），
-# 服务端只校验「技能身份形状」，不校验具体是哪个技能。
-SKILL_SHARE_FALLBACK = ("skill_2097350077599879168", "润泽小馆·日报撰写")
 DEFAULT_CASES = [("worker-ledger-freedom-dashboard", {"title": "打工人小账本",
                   "artifact_type": "other", "categories": [""], "skills": [],
                   "experts": [], "prompt": ""})]
@@ -533,7 +482,7 @@ MARKET_LIST_PATH = "/v2/operation-platform/market/expert/list"
 WEB_BASE = "https://www.workbuddy.cn"
 
 # fork 桌面指纹（desktop.go）/ web 域（report.go）吸收常量
-DESKTOP_UA = tc.CLIENT_UA
+DESKTOP_UA = "WorkBuddy/5.5.6 WorkBuddy/5.5.6 CLI/2.137.1"
 WEB_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
           "(KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36")
 # Library_read 空间文档 URL（fork autotask.go:438 实测三账号点亮）
@@ -592,7 +541,7 @@ def _fetch_market_experts(auth, team_only=False, keyword=None):
     # M4 实测 COS 有 52 个 team，作为 team_only 的主/补来源；普通专家用市场 ex_ id。
     try:
         req = urllib.request.Request(COS_EXPERT_URL, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=20) as rr:
+        with tc.open_task_request(req, timeout=20, auth=auth) as rr:
             data = json.loads(rr.read().decode("utf-8", "replace"))
         seen = {i for i, _ in out}
         for e in (data.get("experts") or []):
@@ -616,12 +565,8 @@ def _fetch_market_experts(auth, team_only=False, keyword=None):
     return out
 
 
-def _fetch_skills(auth, fallback=None):
-    """POST market/skill/list -> [(skill_id, name)]（只读）。
-
-    `fallback` 是市场不可用时使用的内置表：默认用 `DEFAULT_SKILL_IDS`
-    （skill_1 用），分享任务传入它自己实测可点亮的兜底技能。
-    """
+def _fetch_skills(auth):
+    """POST market/skill/list -> [(skill_id, name)]（只读）。"""
     out = []
     try:
         st, r = tc.do_post(auth, tc.chat_base(auth),
@@ -629,33 +574,121 @@ def _fetch_skills(auth, fallback=None):
                            {"page": 1, "page_size": 8})
         if st == 200:
             for s in (r.get("data") or {}).get("skills") or []:
-                # 上游不同版本把技能 id 放在 skill_id 或 id（社区参考实现用 id）；
-                # 两种都认，避免市场列表命中却整表回落内置表。
-                sid = s.get("skill_id") or s.get("id")
-                if sid:
-                    out.append((str(sid), s.get("name") or ""))
+                if s.get("skill_id"):
+                    out.append((s["skill_id"], s.get("name") or ""))
     except Exception as ex:
         print(f"  [warn] 技能市场拉取失败({ex})，回落内置表")
     if not out:
-        out = list(fallback) if fallback is not None else DEFAULT_SKILL_IDS
+        out = DEFAULT_SKILL_IDS
     return out
 
 
-def _skill_share_identity(auth):
-    """取一条真实市场技能身份 ``(skillId, skillName)`` 供分享任务上报。
+def _fetch_share_skill(auth):
+    """从市场技能列表取一个可分享技能 -> {"id","name","description"}；失败 None。
 
-    市场列表不可用时用 ``SKILL_SHARE_FALLBACK``（上游实测可点亮），而不是
-    skill_1 用的那组内置技能。成长系统的技能类任务只校验「技能身份形状」，
-    不校验具体是哪个技能，但仍优先用市场里的真实条目，与官方客户端分享时
-    上报的一致。
+    skill_share 的判据是「真实创建过分享渠道」，所以这里**不回落内置技能表**：
+    市场列表拿不到时宁可本轮不动作，也不拿旧快照里的 id 去换一个无法确认的渠道。
     """
     try:
-        skills = _fetch_skills(auth, fallback=[SKILL_SHARE_FALLBACK])
-        if skills:
-            return skills[0]
-    except Exception as ex:  # noqa: BLE001
-        print(f"  [warn] 技能市场拉取失败({ex})，回落分享任务兜底技能")
-    return SKILL_SHARE_FALLBACK
+        st, r = tc.do_post(auth, tc.chat_base(auth),
+                           "/v2/operation-platform/market/skill/list",
+                           {"page": 1, "page_size": 20})
+    except Exception as ex:
+        print(f"  [warn] 技能市场拉取失败({ex})")
+        return None
+    if st != 200 or not isinstance(r, dict) or r.get("code") not in (0, 200, "0", "200"):
+        return None
+    cands = []
+    for s in ((r.get("data") or {}).get("skills") or []):
+        if not isinstance(s, dict):
+            continue
+        sid = str(s.get("skill_id") or s.get("id") or "").strip()
+        name = str(s.get("display_name_zh") or s.get("name")
+                   or s.get("display_name_en") or "").strip()
+        if not sid or not name:
+            continue
+        desc = str(s.get("description_zh") or s.get("description")
+                   or s.get("description_en") or "").strip()[:60]
+        cands.append({"id": sid, "name": name, "description": desc})
+    if not cands:
+        return None
+    return next((c for c in cands if c["id"] == SKILL_SHARE_PREFERRED_ID), cands[0])
+
+
+def build_skill_share_channel_body(skill):
+    """构造 Open Platform 创建分享渠道的请求体（纯函数，单测钉字段形状）。
+
+    asset_ref 必须是 JSON **字符串**且键名是 asset_id（snake_case）——对象形式
+    或 assetId 会被上游拒为「请求参数不合法」。
+    """
+    sid = str(skill.get("id") or "").strip()
+    return {
+        "asset_kind": "skill",
+        "asset_source": "market",
+        "asset_ref": json.dumps({"asset_id": sid}, separators=(",", ":")),
+        "ways": ["link", "wxacode", "wxapath"],
+        "extra": {
+            "name": skill.get("name") or "技能",
+            "description": skill.get("description") or "",
+            "shareKey": sid,
+            "marketplaceSource": "builtin-market",
+        },
+    }
+
+
+def _create_skill_share_channel(auth, skill):
+    """创建真实技能分享渠道；返回 {ok, channel_id, share_code, ...}。"""
+    body = build_skill_share_channel_body(skill)
+    headers = {
+        "Accept": "application/json, text/plain, */*",
+        "User-Agent": DESKTOP_UA,
+        "X-User-Id": auth["uid"],
+        "X-Domain": tc.chat_base(auth),
+        "X-Product": "SaaS",
+        # tc._headers 默认带 codebuddy 的 Origin/Referer；分享接口在 open 域，
+        # 覆盖成同域，避免跨域来源被判异常。
+        "Origin": SKILL_SHARE_BASE,
+        "Referer": SKILL_SHARE_BASE + "/",
+    }
+    try:
+        st, r = tc.do_post(auth, SKILL_SHARE_BASE, SKILL_SHARE_CHANNEL_PATH, body,
+                           headers=headers)
+    except Exception as ex:
+        return {"ok": False, "status": -1, "msg": type(ex).__name__}
+    code = r.get("code") if isinstance(r, dict) else None
+    if (st != 200 or type(code) not in (int, str) or code not in (0, 200, "0", "200")
+            or not isinstance(r.get("data"), dict)):
+        return {"ok": False, "status": st, "msg": "服务端未确认创建成功"}
+    data = r["data"]
+    channel_id = str(data.get("channel_id") or "").strip()
+    share_code = str(data.get("share_code") or "").strip()
+    link = ""
+    for way in data.get("ways") or []:
+        if isinstance(way, dict) and way.get("share_way") == "link":
+            link = str(way.get("resource_ref") or "").strip()
+            break
+    if not channel_id or not share_code or not link:
+        return {"ok": False, "status": st, "code": code,
+                "msg": "分享接口缺少 channel_id/share_code/link"}
+    return {"ok": True, "channel_id": channel_id, "share_code": share_code}
+
+
+def build_skill_share_event(skill, channel_id):
+    """构造 skill_share 判据事件（纯函数）。
+
+    实测只认 action=wechat + panelAction=success；panelAction=click 不计分。
+    id 必须是分享接口返回的 channel_id。
+    """
+    return {
+        "eventCode": "skill_share_channel_action",
+        "skillId": str(skill.get("id") or ""),
+        "skillName": skill.get("name") or "",
+        "skillType": "market", "skillSource": "market",
+        "action": "wechat", "panelAction": "success",
+        "panelType": "mini_program_card", "isSuccessful": True, "cost": 0,
+        "id": channel_id, "actionAt": int(time.time() * 1000),
+        "entry": "skill_detail", "status": "safe", "actionSuccessful": True,
+    }
 
 
 def _fetch_playbook_cases():
@@ -664,7 +697,7 @@ def _fetch_playbook_cases():
     try:
         req = urllib.request.Request(f"{PLAYBOOK_BASE}/registry.json",
                                      headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=20) as r:
+        with tc.open_task_request(req, timeout=20) as r:
             data = json.loads(r.read().decode("utf-8", "replace"))
         for c in (data.get("cases") or []):
             if c.get("id"):
@@ -702,7 +735,7 @@ def _fetch_pe_theme(auth):
         st, r = tc.do_post(auth, tc.billing_base(auth),
                            "/v2/operation-platform/appearance/resources",
                            {"platform": "client", "kind": "theme",
-                            "version": tc.CLIENT_VERSION, "lang": "zh-CN"})
+                            "version": tc.CLIENT_UA.split("/")[-1], "lang": "zh-CN"})
         if st == 200:
             for x in (r.get("data") or {}).get("resources") or []:
                 nm = x.get("name") or ""
@@ -743,8 +776,14 @@ SCHOOL_REPORT_KIND = {
 MP_PLATFORM_HEADER = {"X-Client-Platform": "miniprogram"}
 
 
-def ids_for(kind, auth, need, offset=0):
-    """返回需要上报的对象 id 列表 [(obj_id, meta)]（按源顺序，偏移 cur 避免复用）。"""
+def ids_for(spec, auth, need, offset=0):
+    """返回需要上报的对象 id 列表 [(obj_id, meta)]（按源顺序，偏移 cur 避免复用）。
+
+    spec 可以是 kind 字符串（旧调用）或 resolve_task_spec() 返回的 dict：
+    只有 dict 才能带上 expertlocal 的固定专家定义（静态 id / jump_url 解析结果）。
+    """
+    kind = spec if isinstance(spec, str) else (spec or {}).get("kind")
+    expert = spec.get("expert") if isinstance(spec, dict) else None
     if need <= 0:
         return []
     if kind == "canvas":
@@ -758,14 +797,19 @@ def ids_for(kind, auth, need, offset=0):
         return _dedup_slice(_fetch_market_experts(auth, team_only=True), offset, need)
     if kind == "skill":
         return _dedup_slice(_fetch_skills(auth), offset, need)
-    if kind == "skillshare":
-        # 分享任务只用一条真实技能身份（target 恒为 1），不参与偏移/轮换。
-        skill = _skill_share_identity(auth)
-        return [skill for _ in range(need)]
     if kind == "playbook":
         return _dedup_slice(_fetch_playbook_cases(), offset, need)
     if kind == "lighthouse":
         return _dedup_slice(_fetch_lighthouse(auth), offset, need)
+    if kind == "expertlocal":
+        # 固定专家任务：进度语义是「用这个专家一次」，没有可轮换的对象池；
+        # 解析不到专家定义时返回空（调用方按 unsupported 明确报错，不盲发）。
+        if offset > 0 or not expert or not expert.get("id"):
+            return []
+        return [(expert["id"], expert)]
+    if kind == "skillshare":
+        # 分享任务每次创建一条新渠道，对象 id 在 light_up 内生成（channel_id）。
+        return [("", {}) for _ in range(need)]
     if kind == "skin":
         return _dedup_slice(_fetch_pe_theme(auth), offset, need)
     if kind in ("chat", "glmchat", "automation", "cat"):
@@ -775,13 +819,9 @@ def ids_for(kind, auth, need, offset=0):
     if kind == "miniexpert":
         # 专家 id 取自小程序自身的专家市场端点（mp 口径，与 school 段的 school 分类不同源）
         return _dedup_slice(_fetch_market_experts(auth), offset, need)
-    if kind == "expertx":
-        # 「体验某专家」类活动任务：专家 id 是任务自带的固定值（jump_url 里那一个），
-        # 不参与偏移/轮换——同一个专家重复上报多次也不会多计（target 恒为 1）。
-        return [("", {}) for _ in range(need)]
-    if kind in ("buddy5", "library", "buddyfirst", "minichat", "schoolseason",
-                "miniautomation", "miniglmchat", "miniplybook"):
-        # history/current 不是顺序语义：buddy5/library/buddyfirst 是固定事件组按需补 1 次（offset 无意义）
+    if kind in ("buddy5", "library", "minichat", "schoolseason",
+                "miniautomation", "miniglmchat"):
+        # history/current 不是顺序语义，固定事件组无需 offset
         return [("", {}) for _ in range(need)]
     if kind == "school":
         # school 任务的进度语义同上（每次事件独立 +1，无对象 id）；school 域进度不在 growth 任务里
@@ -897,16 +937,14 @@ def _lighthouse_real_chat(auth, expert_id):
         "X-User-Id": auth["uid"], "X-Conversation-ID": conv,
         "X-Request-ID": str(now_ns), "X-Agent-Intent": "craft",
         "X-Agent-Type": "main", "X-IDE-Name": "WorkBuddy",
-        "X-IDE-Type": "WorkBuddy", "X-IDE-Version": tc.CLIENT_VERSION,
-        "X-Client-Version": tc.CLIENT_VERSION, "X-Client-Platform": "windows",
-        "X-Client-Product": "WorkBuddy",
+        "X-IDE-Type": "WorkBuddy", "X-IDE-Version": "5.5.6",
         "x-codebuddy-request": "1", "X-Expert-Id": expert_id,
     })
     req = urllib.request.Request(
         tc.chat_base(auth) + tc.PATH_CHAT,
         data=json.dumps(body).encode(), headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=90) as resp:
+        with tc.open_task_request(req, timeout=90, auth=auth) as resp:
             if resp.status != 200:
                 return conv, "", f"chat http {resp.status}"
             for raw in resp:
@@ -925,9 +963,12 @@ def _lighthouse_real_chat(auth, expert_id):
                     return conv, rid, ""
             return conv, "", "SSE 中未找到服务端 requestId"
     except urllib.error.HTTPError as exc:
+        exc.close()
         return conv, "", f"chat http {exc.code}"
-    except Exception as exc:  # noqa: BLE001 —— 网络/解析失败统一交给调用方记日志
-        return conv, "", repr(exc)[:200]
+    except tc.TaskStopped:
+        raise
+    except Exception as exc:
+        return conv, "", type(exc).__name__
 
 
 def desktop_expert_summon_sequence(expert):
@@ -966,43 +1007,6 @@ def desktop_expert_actual_use_local(expert, conversation_id, request_id):
 
 
 
-def desktop_skill_share_events(auth, skill):
-    """桌面「技能详情 → 分享 → 复制链接」双事件（点亮 skill_share）。
-
-    上游实测（2026-11-12，单账号 accepted 0/1 → completed 1/1，约 10s）：
-    计数只认 ``skill_share_channel_action``，形状为
-    action=link / panelAction=success / panelType=clipboard / isSuccessful=true，
-    技能身份用 market 技能（skillId + skillName + skillType=market）即算一条；
-    ``skill_share_entry_click`` 是打开分享面板的真实前置事件，一并补上更贴近客户端。
-    任务描述里的「升级 5.9.0、技能列表 → 详情 → 分享」只是引导文案，服务端不校验
-    客户端版本，也不校验是否真有好友打开过链接（建开放平台渠道并 resolve 进度不动）。
-    """
-    sid, sname = skill
-    now = int(time.time() * 1000)
-    return [
-        {"eventCode": "skill_share_entry_click", "skillId": sid, "skillName": sname,
-         "skillType": "market", "skillSource": "market", "entry": "skill_detail",
-         "status": "safe", "actionSuccessful": True, "tooltip": "", "clickAt": now},
-        {"eventCode": "skill_share_channel_action", "skillId": sid, "skillName": sname,
-         "skillType": "market", "action": "link", "panelAction": "success",
-         "panelType": "clipboard", "isSuccessful": True, "cost": 0,
-         "id": derive_id(auth, "share"), "actionAt": now},
-    ]
-
-
-def desktop_buddy_enter_single(buddy_id, buddy_name, uid, now):
-    """buddy5 五连上报失败时的降级单发事件（旧形状兜底）。
-
-    isFirstPage 必须是**布尔**，理由同 desktop_buddy5_sequence：上游 /v2/report 的
-    格式校验会丢弃字符串形态的整条事件，响应仍是 2xx，只在 body 里回
-    {"code":10001,"msg":"partial success: ... dropped=1 ..."}。
-    """
-    return {"eventCode": "buddyapp_enter_click", "timestamp": now,
-            "reportDelay": 0, "elementId": buddy_id,
-            "elementName": buddy_name, "position": 1,
-            "isFirstPage": False, "userId": uid}
-
-
 def desktop_buddy5_sequence(auth, buddy_id, buddy_name):
     """fork DesktopBuddyAppSequence 同款五连「进入 Buddy 应用」事件（点亮 Buddy_App/_QQ）。
 
@@ -1019,14 +1023,8 @@ def desktop_buddy5_sequence(auth, buddy_id, buddy_name):
 
     mk("buddyapp_discover_click", {})
     mk("buddyapp_show", {"elementId": buddy_id, "elementName": buddy_name, "position": 2})
-    # isFirstPage 必须是**布尔**。上游 /v2/report 的格式校验会丢弃字符串 "1" 的整条
-    # 事件，但响应仍是 2xx，只在 body 里回 {"code":10001,"msg":"partial success:
-    # kept=4 events, dropped=1 ...","data":{"dropped":1,"invalidIndices":[2]}} ——
-    # invalidIndices=[2] 正是五连里的第三条（discover → show → enter_click）。
-    # 任务判据吃不到这条，Buddy_App / Buddy_App_QQ 就永远停在 0/1，日志里只有一行
-    # WARN，看起来像「上报过了但没点亮」。
     mk("buddyapp_enter_click",
-       {"elementId": buddy_id, "elementName": buddy_name, "position": 2, "isFirstPage": True})
+       {"elementId": buddy_id, "elementName": buddy_name, "position": 2, "isFirstPage": "1"})
     mk("buddyapp_auth_confirm_click", {"elementId": buddy_id, "elementName": buddy_name})
     mk("buddyapp_bindaccount_skip_click", {"elementId": buddy_id, "elementName": buddy_name})
     return ev
@@ -1035,11 +1033,10 @@ def desktop_buddy5_sequence(auth, buddy_id, buddy_name):
 # --------------------------------------------------------------------------
 # 上报通道（fork ReportDesktopEvent / ReportWebEvent 同款）
 # --------------------------------------------------------------------------
-def report_desktop_events(auth, events, base=None):
-    """以桌面指纹向 ``base or {chat}`` 的 /v2/report 批量上报；返回 (st, code)。
+def report_desktop_events(auth, events):
+    """以桌面指纹向 {chat}/v2/report 批量上报；返回业务信封 (st, code)。
 
     fork ReportDesktopEvent：每个事件（列表）注入 desktopFingerprint 公共字段覆盖同名键。
-    ``base`` 用于个别任务需要换域上报（skill_share 的社区实测路径是 www.workbuddy.cn）。
     """
     fp = desktop_fingerprint(auth)
     arr = []
@@ -1047,7 +1044,7 @@ def report_desktop_events(auth, events, base=None):
         m = dict(e)
         m.update(fp)
         arr.append(m)
-    st, r = tc.do_post(auth, base or tc.chat_base(auth), tc.PATH_REPORT, arr,
+    st, r = tc.do_post(auth, tc.chat_base(auth), tc.PATH_REPORT, arr,
                        headers=_desktop_headers(auth))
     sc = r.get("code") if isinstance(r, dict) else r
     return st, sc
@@ -1309,174 +1306,36 @@ def build_event(auth, kind, obj_id, meta, idx):
         # 构造器保证字段与 school 段单一事实源（勿在此手抄第二份形状）。
         return school.mini_chat_event(auth, f"wb-run-{now}-{idx}")
 
-    if kind == "miniplybook":
-        # Sequential_Tasks_7「在小程序内体验灵感功能」的判据事件：
-        # 灵感页点击 CTA → 发送案例 Prompt 两个事件（小程序源码同源发射点，
-        # 与桌面 playbook_prompt 的 web_element_click + playbook_cta_click +
-        # playbook_prompt_send 三连**不同域**：mp 侧没有 web_element_click）。
-        # 一次调用返回两条，由 light_up 的 miniplybook 分支一起上报。
-        case = DEFAULT_CASES[0]
-        cid = f"wb-run-pb-{now}-{idx}"
-        base = {"id": case[0], "name": case[1].get("title") or case[0],
-                "type": "document", "categoryId": "", "categoryName": "",
-                "skills": "", "skillNames": ""}
-        cta = {"eventCode": "playbook_cta_click", "timestamp": now,
-               "reportDelay": 0, "source": "discover", "position": 1,
-               "userId": uid}
-        send = {"eventCode": "playbook_prompt_send", "timestamp": now,
-                "reportDelay": 0, "source": "discover", "promptLength": 96,
-                "isOfficial": 1, "conversationId": cid, "requestId": cid,
-                "userId": uid}
-        for ev in (cta, send):
-            ev.update(base)
-            ev.update(mp_device_fingerprint(auth))
-        return [cta, send]
-
-    if kind == "expertx":
-        # 「体验某专家」类任务（WorkBuddy_Valorant / expert_use_*）：一次调用返回
-        # **整组**事件（召唤三连 + 六连对话 + expert_actual_use），由 light_up 的
-        # expertx 分支走桌面通道一起上报。这里只负责按任务码取专家参数，
-        # 事件形状复用既有 desktop_* 构造器（与 Expert_lighthouse 同一份实现）。
-        raise ValueError("expertx 由 light_up 的专用分支处理，不走 build_event")
-
     raise ValueError(f"unknown kind: {kind}")
 
 
 # --------------------------------------------------------------------------
 # 领奖（M15 真实端点：POST {chat}/activity/growth/tasks/{code}/claim，无 body）
-# 400 自动降级 web 域：POST https://www.workbuddy.cn/activity/growth/tasks/{code}/claim，
-# 带 Origin/Referer/x-client-platform: web（fork ClaimReward 同款，web_claim_fallback）。
 # --------------------------------------------------------------------------
-def _claim_has_value(value):
-    """回执字段是否代表真实到账：0 / 空串 / 占位字面量都不算。"""
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        return value > 0
-    if isinstance(value, (list, tuple, dict, set)):
-        return bool(value)
-    if isinstance(value, str):
-        value = value.strip()
-        if not value or value in ("{}", "[]", "null", "None", "false", "False"):
-            return False
-        try:
-            return float(value) > 0
-        except ValueError:
-            return True
-    return value is not None
-
-
-def _claim_receipt_confirmed(data):
-    """领奖回执是否足以证明到账：实际奖励字段 >0 或 claimed=true。
-
-    `reward_credit` / `reward_energy` 在**任务行**里是配置值，但在 claim 回执里
-    是实际发放额（上游两种形态都出现过），所以回执侧认、回读任务行侧不认。
-    """
-    if not isinstance(data, dict):
-        return False
-    claimed = data.get("claimed")
-    if claimed is True or str(claimed).strip().lower() == "true":
-        return True
-    return any(_claim_has_value(data.get(k)) for k in
-               ("credit", "energy", "reward_credit", "reward_energy", "reward", "rewards"))
-
-
-def _claim_readback(auth, code, mp=False):
-    """领奖后回读任务：只认 claimed / claimed=true / 实际奖励字段。
-
-    回执 200 + code=0 但没有奖励字段时，上游可能只是静默成功、也可能根本没入账；
-    回读一次是唯一能区分的证据。读不到（列表失败 / 任务不在列表 / 仍未完成）返回
-    None——调用方不得把它记成新入账。
-    """
-    uid8 = str(auth.get("uid") or "")[:8]
-    try:
-        t = _mp_task_status(auth, code) if mp else tc.task_status(auth, code)
-    except Exception as e:
-        print(f"[task_runner] {uid8} {code}: claim 回读失败: {e}")
-        return None
-    if not isinstance(t, dict):
-        return None
-    status = str(t.get("accept_status") or t.get("status") or "").lower()
-    claimed = t.get("claimed")
-    claimed_true = claimed is True or str(claimed).strip().lower() == "true"
-    # 任务行里的 reward_credit/reward_energy 是配置值，不是到账凭据；只认
-    # actual_ / credited_ / granted_ 前缀的实际发放字段。
-    actual_reward = any(_claim_has_value(t.get(k)) for k in (
-        "actual_credit", "credited_credit", "granted_credit",
-        "actual_energy", "credited_energy", "granted_energy"))
-    if status == "claimed" or claimed_true or actual_reward:
-        return t
-    return None
-
-
-def _claim_parse(auth, code, uid8, stats, gap, st, r, via_web=False, mp=False):
-    """解析 claim 响应信封；业务判定成功/已领/失败。via_web 仅用于日志标注。
-
-    回执没有实际奖励字段时回读一次任务列表（有界：一次请求，失败即停）。读不到
-    claimed 就不记新入账——上游存在 200 + code=0 但静默丢弃的形态。
-    """
-    tag = " web" if via_web else ""
-    if st != 200 or not isinstance(r, dict) or r.get("code") != 0:
-        msg = r.get("msg") if isinstance(r, dict) else r
-        print(f"[task_runner] {uid8} {code}: claim{tag} {st} {msg} -> ERR")
+def claim_one(auth, code, uid8, stats, gap, mp=False):
+    """仅对已完成任务领取一次，不切换域名重发。"""
+    st, r = tc.claim_reward(auth, code, headers=MP_PLATFORM_HEADER if mp else None)
+    data = r.get("data") if isinstance(r, dict) else None
+    if (st != 200 or not isinstance(data, dict) or not tc.success(r)
+            or not any(key in data for key in ("credit", "energy", "already_claimed"))
+            or type(data.get("already_claimed", False)) is not bool
+            or any(type(data.get(k, 0)) is not int or data.get(k, 0) < 0 for k in ("credit", "energy"))):
+        print(f"[task_runner] {uid8} {code}: claim {st} -> ERR，未确认入账")
         stats["fail"] += 1
         return 0
-    data = r.get("data") or {}
-    credit = data.get("credit") or 0
-    energy = data.get("energy") or 0
+    credit = data.get("credit", 0)
+    energy = data.get("energy", 0)
     if data.get("already_claimed"):
-        print(f"[task_runner] {uid8} {code}: claim{tag} 200 already_claimed(credit=+{credit} energy=+{energy})")
+        print(f"[task_runner] {uid8} {code}: claim 200 already_claimed(credit=+{credit} energy=+{energy})")
         stats["already"] += 1
         time.sleep(gap)
         return 2
-    if _claim_receipt_confirmed(data):
-        print(f"[task_runner] {uid8} {code}: claim{tag} 200 ok(credit=+{credit} energy=+{energy})")
-        stats["ok"] += 1
-        stats["credit"] += credit
-        stats["energy"] += energy
-        time.sleep(gap)
-        return 1
-    time.sleep(1.0)  # 服务端归账留时（回执未给奖励字段时才需要回读）
-    task = _claim_readback(auth, code, mp=mp)
-    if task is None:
-        print(f"[task_runner] {uid8} {code}: claim{tag} 200 未确认到账 -> 失败（回读未确认领取），不计入账")
-        stats["fail"] += 1
-        time.sleep(gap)
-        return 0
-    print(f"[task_runner] {uid8} {code}: claim{tag} 200 回读确认已领（回执未给到账额）")
+    print(f"[task_runner] {uid8} {code}: claim 200 ok(credit=+{credit} energy=+{energy})")
     stats["ok"] += 1
+    stats["credit"] += credit
+    stats["energy"] += energy
     time.sleep(gap)
     return 1
-
-
-def _claim_via_web(auth, code, uid8, stats, gap):
-    """web 域领奖（fork ClaimReward 同款头：Origin/Referer/x-client-platform: web）。"""
-    st, r = tc.do_post(auth, WEB_BASE,
-                       f"/activity/growth/tasks/{code}/claim", None,
-                       headers=_web_claim_headers(auth))
-    return _claim_parse(auth, code, uid8, stats, gap, st, r, via_web=True)
-
-
-def claim_one(auth, code, uid8, stats, gap, mp=False):
-    """领单个任务。返回 1=新入账 2=already_claimed 0=失败。
-
-    chat 域（M15 实测成功）先行；400 则自动降级 web 域带完整头（web_claim_fallback）。
-    幂等语义保持：already_claimed 不算失败（返回 2）。
-    mp=True 时带 X-Client-Platform: miniprogram（小程序限定任务 claim 必需）。
-    """
-    st, r = tc.do_post(auth, tc.chat_base(auth),
-                       f"/activity/growth/tasks/{code}/claim", None,
-                       headers=MP_PLATFORM_HEADER if mp else None)
-    if st != 200 or not isinstance(r, dict) or r.get("code") != 0:
-        msg = r.get("msg") if isinstance(r, dict) else r
-        # 400 降级到 web 域（fork 实测 Web 成长中心端点）：chat 域路径对部分任务 400
-        if st == 400:
-            print(f"[task_runner] {uid8} {code}: claim 400 {msg} -> 降级 web 域")
-            return _claim_via_web(auth, code, uid8, stats, gap)
-        print(f"[task_runner] {uid8} {code}: claim {st} {msg} -> ERR")
-        stats["fail"] += 1
-        return 0
-    return _claim_parse(auth, code, uid8, stats, gap, st, r, mp=mp)
 
 
 # --------------------------------------------------------------------------
@@ -1505,12 +1364,16 @@ def process_school_task(auth, code, t, st_tasks, uid8, opts, stats):
     """
     def refetch():
         try:
-            ts, _ = school_fetch_tasks(auth)
-            return _school_find(ts, code)
+            ts, in_period = school_fetch_tasks(auth)
+            return _school_find(ts, code) if in_period is True else None
         except Exception:
             return None
 
-    status = (t.get("status") or "?").lower()
+    status = school.task_state(t)
+    if not status:
+        print(f"[task_runner] {uid8} {code}: 校园任务状态未知，跳过")
+        stats["skip"] += 1
+        return
     cur = t.get("progress") or 0
     target = t.get("target_count") or 1
     reward = t.get("reward_credit") or 0
@@ -1572,12 +1435,13 @@ def process_school_task(auth, code, t, st_tasks, uid8, opts, stats):
         except Exception as e:
             print(f"[task_runner] {uid8} {code}: report 失败 #{ri + 1}: {e}")
             stats["fail"] += 1
-            break
+            return
         time.sleep(opts.gap)
         t2 = refetch()
-        if t2 is None:
-            continue
-        after = (t2.get("status") or "?").lower()
+        after = school.task_state(t2)
+        if not after:
+            stats["skip"] += 1
+            return
         after_prog = t2.get("progress") or 0
         if after_prog > cur:
             cur, progressed = after_prog, True
@@ -1585,14 +1449,17 @@ def process_school_task(auth, code, t, st_tasks, uid8, opts, stats):
             break
 
     # 3) 回读 + claim（school 域端点，发抽奖机会/积分）
-    t2 = refetch() or t
-    after = (t2.get("status") or "?").lower()
+    t2 = refetch()
+    after = school.task_state(t2)
+    if not after:
+        stats["skip"] += 1
+        return
     after_prog = t2.get("progress") or 0
     if after == "claimed":
         print(f"[task_runner] {uid8} {code}: {status}/{cur} -> claimed（本轮已入账）")
         stats["already"] += 1
         return
-    if after == "completed" or after_prog >= target:
+    if after == "completed":
         print(f"[task_runner] {uid8} {code}: {status} -> {after}/{after_prog}（点亮）")
         try:
             stc, rc = school.post_claim(auth["token"], code)
@@ -1620,7 +1487,7 @@ def process_school_tasks(auth, opts, stats, uid8):
         print(f"[task_runner] {uid8} school/tasks 拉取失败: {e}")
         stats["fail"] += 1
         return
-    if not in_period:
+    if in_period is not True:
         print(f"[task_runner] {uid8} school 活动非进行期（in_period=false），school 段跳过")
         return
     print(f"[task_runner] {uid8} school/tasks in_period={in_period} tasks={len(tasks)}")
@@ -1638,25 +1505,15 @@ def process_school_tasks(auth, opts, stats, uid8):
 # --------------------------------------------------------------------------
 def _mp_list_tasks(auth):
     """带 X-Client-Platform: miniprogram 拉任务列表（小程序限定任务仅在该口径下发）。"""
-    st, r = tc.do_get(auth, tc.chat_base(auth), tc.PATH_LIST_TASKS,
-                      headers=MP_PLATFORM_HEADER)
-    if st != 200 or not isinstance(r, dict):
-        raise RuntimeError(f"mp list_tasks http={st}")
-    return (r.get("data") or {}).get("tasks") or []
+    return tc.list_tasks(auth, headers=MP_PLATFORM_HEADER)
 
 
-def _mp_task_status(auth, code, tasks=None):
-    """mp 口径查单任务；无此任务返回 None。
-
-    `tasks` 可传入已拉取的 mp 列表快照（`process_account` 一个账号只拉一次，
-    见那里的注释）；不传则现拉，供写完之后的回读用（必须看到最新状态）。
-    """
-    if tasks is None:
-        tasks = _mp_list_tasks(auth)
-    return next((t for t in tasks if t.get("task_code") == code), None)
+def _mp_task_status(auth, code):
+    """mp 口径查单任务；无此任务返回 None。"""
+    return next((t for t in _mp_list_tasks(auth) if t.get("task_code") == code), None)
 
 
-def process_minichat_task(auth, code, opts, stats, uid8, known=None):
+def process_minichat_task(auth, code, opts, stats, uid8):
     """小程序成长任务：mp 口径查询 → accept → mini 对话上报 → 回读 → claim。
 
     与 process_task 的 growth 主循环分开处理：该任务在默认（无 mp 头）列表里不存在，
@@ -1666,18 +1523,12 @@ def process_minichat_task(auth, code, opts, stats, uid8, known=None):
     Sequential_Tasks_4（判据 kind=miniautomation，mp automated_task_create_suc）与
     Sequential_Tasks_5（判据 kind=miniglmchat，mini chat + glm-5.2 模型上下文）——
     仅上报事件形状不同，链路（accept/claim/回读）完全一致。
-    kind=claimonly（wb_wechat_oa_subscribe_task）是特例：进度由服务端计时，没有可
-    上报的客户端动作，只走 accept → 回读 → claim，不构造事件。
     spec 由 MAPPING 提供，未映射的 mp 任务保守跳过。
     """
     spec = MAPPING.get(code) or {}
     kind = spec.get("kind") or "minichat"
     try:
-        # known：`process_account` 已拉取的 mp 列表快照。一个账号只拉一次列表，
-        # 否则每个 mp 任务各拉一次，一个账号就是十几次请求 —— 这正是撞 429 的
-        # 主因。写入之后的回读仍然现拉（见下方 t2），保证看到最新状态。
-        t = (_mp_task_status(auth, code, tasks=known) if known is not None
-             else _mp_task_status(auth, code))
+        t = _mp_task_status(auth, code)
     except Exception as e:
         print(f"[task_runner] {uid8} {code}: mp list_tasks 失败: {e}")
         stats["fail"] += 1
@@ -1687,7 +1538,10 @@ def process_minichat_task(auth, code, opts, stats, uid8, known=None):
         stats["skip"] += 1
         return
 
-    ast = t.get("accept_status")
+    ast = task_state(t)
+    if not ast:
+        stats["skip"] += 1
+        return
     prog = t.get("progress") or {}
     cur = prog.get("current") or 0
     # 未 accept 的 mp 任务 progress 为 null（实测 Sequential_Tasks_3 未激活时全空），
@@ -1699,15 +1553,7 @@ def process_minichat_task(auth, code, opts, stats, uid8, known=None):
         print(f"[task_runner] {uid8} {code}: query claimed({cur}/{target}) -> 已领，跳过")
         stats["already"] += 1
         return
-    # 未到上线时间（服务端 locked + unlock_at，如 Sequential_Tasks_5 的 2026-09-25）：
-    # accept 实测被拒（"task locked until 2026-09-25"），此时上报/claim 均无意义。
-    # 按日期自终止——解锁后同一命令无需改参数即自然开始执行；解锁前记 pending
-    # （可做但条件未到），不记 fail（既非错误也非死任务）。
-    if t.get("locked"):
-        print(f"[task_runner] {uid8} {code}: query locked（解锁 {t.get('unlock_at') or '?'}）-> 未到上线时间，跳过")
-        stats["pending"] += 1
-        return
-    if ast == "completed" or cur >= target:
+    if ast == "completed":
         if not opts.yes:
             print(f"[task_runner] {uid8} {code}: query completed({cur}/{target}) -> 可领(claim)，dry-run 跳过")
             stats["pending"] += 1
@@ -1720,31 +1566,7 @@ def process_minichat_task(auth, code, opts, stats, uid8, known=None):
         stats["pending"] += 1
         return
 
-    # claimonly：服务端计时类任务（wb_wechat_oa_subscribe_task，关注公众号满 24h）：
-    # 客户端没有可上报的动作，只能 accept → 回读 → 达标就 claim，未达标记 pending
-    # 等下一轮。刻意不走 ids_for/build_event —— 编一个不存在的动作上报会被服务端
-    # 判无效，白留一条脏进度。
-    if kind == "claimonly":
-        if ast == "not_accepted":
-            st, r = tc.do_post(auth, tc.chat_base(auth), tc.PATH_ACCEPT_TASKS,
-                               {"task_codes": [code]}, headers=MP_PLATFORM_HEADER)
-            res = (((r.get("data") or {}).get("results") or [{}])[0].get("status")
-                   if isinstance(r, dict) else r)
-            print(f"[task_runner] {uid8} {code}: accept {st} {res} (claimonly)")
-            time.sleep(opts.gap)
-            if st != 200 or res not in ("accepted", "already_accepted"):
-                stats["fail"] += 1
-                return
-            # accept 之前 progress 可能为空，回读一次拿真实 target/current。
-            t = _mp_task_status(auth, code) or t
-            ast = t.get("accept_status")
-            prog = t.get("progress") or {}
-            cur = prog.get("current") or 0
-            target = prog.get("target") or spec.get("target") or 1
-        if ast == "completed" or cur >= target:
-            claim_one(auth, code, uid8, stats, opts.gap, mp=True)
-            return
-        print(f"[task_runner] {uid8} {code}: {ast}({cur}/{target}) -> 服务端计时未到，pending")
+    if opts.only_claim or cur >= target or (ast != "not_accepted" and not prog):
         stats["pending"] += 1
         return
 
@@ -1759,60 +1581,40 @@ def process_minichat_task(auth, code, opts, stats, uid8, known=None):
         print(f"[task_runner] {uid8} {code}: {kind} 无可用对象 id，WARN 跳过点亮")
         stats["pending"] += 1
         return
-
-    # 1) accept（mp 头；缺头实测 task not found）
-    if ast == "not_accepted":
-        st, r = tc.do_post(auth, tc.chat_base(auth), tc.PATH_ACCEPT_TASKS,
-                           {"task_codes": [code]}, headers=MP_PLATFORM_HEADER)
-        res = (((r.get("data") or {}).get("results") or [{}])[0].get("status")
-               if isinstance(r, dict) else r)
-        print(f"[task_runner] {uid8} {code}: accept {st} {res}")
-        time.sleep(opts.gap)
-        if st != 200 or res not in ("accepted", "already_accepted"):
-            stats["fail"] += 1
-            return
-        # accept 之前的 progress 是空的（target 下发 0），兜底 target 会让多元任务少报：
-        # Sequential_Tasks_6 首轮实测「accept 后真实 target=10」，只补 1 条就去领奖，
-        # claim 返回 400 task not completed。接受后回读一次拿真实 target/current。
-        t = _mp_task_status(auth, code) or t
-        prog = t.get("progress") or {}
-        cur = prog.get("current") or 0
-        target = prog.get("target") or spec.get("target") or 1
-        need = max(1, target - cur)
-
     if len(ids) < need:
         # 对象池不够本轮目标（如专家市场返回数少于 need）：按可用数上报，剩余下次补
         # （回读会如实报出缺口并记 pending，不伪造 id 凑数）。
         print(f"[task_runner] {uid8} {code}: 可用对象 id {len(ids)} < 需 {need}，本轮按可用数上报")
 
+    # 1) accept（mp 头；缺头实测 task not found）
+    if ast == "not_accepted":
+        st, r = tc.do_post(auth, tc.chat_base(auth), tc.PATH_ACCEPT_TASKS,
+                           {"task_codes": [code]}, headers=MP_PLATFORM_HEADER)
+        if st != 200 or not tc.accepted(r, code):
+            print(f"[task_runner] {uid8} {code}: accept {st} 未获确认，停止")
+            stats["fail"] += 1
+            return
+
     # 2) 判据上报：mini 指纹事件（minichat/miniglmchat 无 activityId /
-    #    schoolseason 带 activityId；miniexpert/miniautomation/miniplybook 各自事件码），
+    #    schoolseason 带 activityId；miniexpert/miniautomation 各自事件码），
     #    走 codebuddy.cn 域（report_mp_event → school.report_events 通道）
-    #
-    # 节奏：对话类事件必须按**真人节奏**发（见 MINI_CHAT_GAP）。数秒连发会先被计入
-    # 进度、随后整批被反作弊回滚，claim 400 —— 白跑一轮还留下脏进度。
-    gap = opts.gap
-    if kind in ("minichat", "miniglmchat", "miniplybook"):
-        gap = max(gap, MINI_CHAT_GAP)
     for i, (obj_id, meta) in enumerate(ids):
-        if kind in ("minichat", "miniglmchat") and i > 0:
-            # 首条也等：上一轮残留进度被回滚后立即重报同样无效（实测）。
-            # 抖动 0~10s：固定周期本身就是可识别的机器节奏。
-            time.sleep(gap + random.uniform(0, 10))
         ev = build_event(auth, kind, obj_id, meta, i)
-        # 少数 kind 一次返回事件组（miniplybook：点击 + 发送两条）
-        evs = ev if isinstance(ev, list) else [ev]
-        for one in evs:
-            st, sc = report_mp_event(auth, one)
-            print(f"[task_runner] {uid8} {code}: report {i + 1}/{need} {st} code={sc} (mini growth)")
-        if kind == "miniplybook" or i < len(ids) - 1:
-            time.sleep(gap)
+        st, sc = report_mp_event(auth, ev)
+        print(f"[task_runner] {uid8} {code}: report {i + 1}/{need} {st} code={sc} (mini growth)")
+        if st != 200 or type(sc) is not int or sc != 0:
+            stats["fail"] += 1
+            return
+        time.sleep(opts.gap)
 
     time.sleep(2.0)  # 服务端归账留时
 
     # 3) 回读 + claim（mp 头）
-    t2 = _mp_task_status(auth, code) or t
-    ast2 = t2.get("accept_status")
+    t2 = _mp_task_status(auth, code)
+    ast2 = task_state(t2)
+    if not ast2:
+        stats["skip"] += 1
+        return
     prog2 = t2.get("progress") or {}
     cur2 = prog2.get("current", 0)
     # 回读同样要防 progress: null（键存在但值为 None 时 dict.get 的默认值不生效，
@@ -1823,7 +1625,7 @@ def process_minichat_task(auth, code, opts, stats, uid8, known=None):
         print(f"[task_runner] {uid8} {code}: {ast} -> claimed（本轮已入账）")
         stats["already"] += 1
         return
-    if ast2 == "completed" or cur2 >= target2:
+    if ast2 == "completed":
         claim_one(auth, code, uid8, stats, opts.gap, mp=True)
         return
     print(f"[task_runner] {uid8} {code}: report 未达 target（{cur2}/{target2}），WARN 待下次")
@@ -1833,6 +1635,23 @@ def process_minichat_task(auth, code, opts, stats, uid8, known=None):
 # --------------------------------------------------------------------------
 # 单任务处理
 # --------------------------------------------------------------------------
+def task_state(task):
+    """锁定、停用或状态不明时，不根据猜测的进度触发写操作。"""
+    if (not isinstance(task, dict) or task.get("locked", False) is not False
+            or task.get("enabled", True) is not True or task.get("in_period", True) is not True):
+        return None
+    state = task.get("accept_status")
+    if state not in ("not_accepted", "accepted", "in_progress", "completed", "claimed"):
+        return None
+    progress = task.get("progress")
+    if progress is not None:
+        if (not isinstance(progress, dict) or type(progress.get("current")) is not int
+                or type(progress.get("target")) is not int or progress["current"] < 0
+                or progress["target"] <= 0):
+            return None
+    return state
+
+
 def process_task(auth, code, t, opts, stats):
     uid8 = auth["uid"][:8]
     spec = resolve_task_spec(code, t)
@@ -1842,48 +1661,38 @@ def process_task(auth, code, t, opts, stats):
         stats["total"] += 1
         stats["skip"] += 1
         return
-    ast = t.get("accept_status")
+    ast = task_state(t)
+    if not ast:
+        print(f"[task_runner] {uid8} {code}: query 任务未开放或状态未知，skip")
+        stats["total"] += 1
+        stats["skip"] += 1
+        return
     prog = t.get("progress") or {}
     cur = prog.get("current") or 0
     target = prog.get("target") or spec.get("target") or 1
     stats["total"] += 1
 
-    # 不可伪造任务：跳过并如实标注为「需人工」，不再用「不可伪造」这种含糊措辞
+    # 不可伪造任务：跳过并如实标注为「需人工」，不再用「非映射」这种含糊措辞
     if spec.get("unforgeable"):
         print(f"[task_runner] {uid8} {code}: query {ast}({cur}/{target}) -> "
               f"需人工完成（{spec['reason']}；脚本不可伪造），skip")
         stats["skip"] += 1
         return
 
-    # 只领奖 模式：对已满足/已领任务执行 claim（已领->already_claimed 幂等），
-    # 未满足任务跳过（服务端对未完成任务返回 task not completed，不强行）。
-    if opts.only_claim:
-        if ast != "claimed" and (cur < target and ast != "completed"):
-            print(f"[task_runner] {uid8} {code}: query {ast}({cur}/{target}) -> 未 completed，only_claim 跳过")
-            stats["pending"] += 1
-            return
-        if not opts.yes:
-            print(f"[task_runner] {uid8} {code}: query {ast}({cur}/{target}) -> only_claim dry-run 跳过")
-            stats["pending"] += 1
-            return
-        claim_one(auth, code, uid8, stats, opts.gap)
-        return
-
-    # 已领：跳过（除 only_claim 外不重复领）
     if ast == "claimed":
         print(f"[task_runner] {uid8} {code}: query claimed({cur}/{target}) -> 已领，跳过")
         stats["already"] += 1
         return
-
-    claimed_or_done = (cur >= target or ast == "completed")
-
-    # 已满足：走 claim
-    if claimed_or_done:
+    if ast == "completed":
         if not opts.yes:
             print(f"[task_runner] {uid8} {code}: query completed({cur}/{target}) -> 可领(claim)，dry-run 跳过")
             stats["pending"] += 1
             return
         claim_one(auth, code, uid8, stats, opts.gap)
+        return
+    if opts.only_claim or cur >= target:
+        print(f"[task_runner] {uid8} {code}: query {ast}({cur}/{target}) -> 未确认完成，跳过")
+        stats["pending"] += 1
         return
 
     # black_cat 特殊：时段敏感
@@ -1897,111 +1706,59 @@ def process_task(auth, code, t, opts, stats):
             print(f"[task_runner] {uid8} {code}: query in_progress({cur}/{target}) -> 夜猫窗口内，可补 1 次，dry-run 跳过")
             stats["pending"] += 1
             return
-        light_up(auth, code, spec, cur, target, uid8, opts, stats, cap=1, known=t)
+        light_up(auth, code, spec, cur, target, uid8, opts, stats, cap=1)
         return
 
     # 可点亮：计算需要上报次数（按 target 补齐）
     need = max(0, target - cur)
-    if need <= 0:
-        if not opts.yes:
-            print(f"[task_runner] {uid8} {code}: query {ast}({cur}/{target}) -> 可领(claim)，dry-run 跳过")
-            stats["already"] += 1
-            return
-        claim_one(auth, code, uid8, stats, opts.gap)
-        return
-
     if not opts.yes:
-        ids = ids_for(spec["kind"], auth, need, offset=cur)
+        ids = ids_for(spec, auth, need, offset=cur)
         shown = [i for i, _ in ids][:6]
         print(f"[task_runner] {uid8} {code}: query {ast}({cur}/{target}) -> 可点亮 need={need} "
               f"id源={spec['src']} ids={shown}，dry-run 跳过")
         stats["pending"] += 1
         return
 
-    light_up(auth, code, spec, cur, target, uid8, opts, stats, known=t)
+    light_up(auth, code, spec, cur, target, uid8, opts, stats)
 
 
-def _accept_with_verify(auth, code, uid8, gap) -> bool:
-    """accept 并验证登记生效：读 results[].status（而非只看 HTTP 200/msg——
-    实测上游存在 200 + msg=OK 但 status 非 accepted、accept 未真正登记的形态，
-    此时上报事件全部不归账，任务永远点不亮）。
-
-    返回 True=accept 已生效（本轮或此前）；False=重试后仍未生效。
-    判定以回读 accept_status 为准（响应 status 只是初筛）。`already_accepted`
-    是幂等成功态：此前已接过、本轮无需再登记，不能当成失败反复重试。
-    """
-    for attempt in (1, 2):
-        st, r = tc.accept_tasks(auth, [code])
-        status = ""
-        if isinstance(r, dict):
-            results = ((r.get("data") or {}).get("results") or [])
-            status = (results[0].get("status") or "") if results else (r.get("msg") or "")
-        else:
-            status = str(r)
-        # 回读确认登记生效（响应可能说 accepted 但服务端未落账）
-        t = tc.task_status(auth, code) or {}
-        ast = t.get("accept_status") or "not_accepted"
-        ok = (st == 200 and status in ("accepted", "already_accepted")
-              and ast in ("accepted", "completed", "claimed"))
-        print(f"[task_runner] {uid8} {code}: accept 尝试{attempt} {st} status={status} "
-              f"回读={ast}{' -> 生效' if ok else ''}")
-        if ok:
-            return True
-        time.sleep(gap)
-    return False
+def _accept_with_verify(auth, code, uid8) -> bool:
+    """服务端明确接受后只读确认一次，不重试写入。"""
+    st, r = tc.accept_tasks(auth, [code])
+    if st != 200 or not tc.accepted(r, code):
+        print(f"[task_runner] {uid8} {code}: accept {st} 未获确认，停止")
+        return False
+    return task_state(tc.task_status(auth, code)) in ("accepted", "in_progress")
 
 
-def light_up(auth, code, spec, cur, target, uid8, opts, stats, cap=0, known=None):
-    """accept(若未接，带登记验证与重试) → 按 target 补齐上报 → 回读 → 已满则 claim。
-
-    `known` 是调用方刚查到的任务行（`process_task` 手里那份）。有它就不再多打一次
-    列表接口——列表读是这个脚本里最频繁的请求（每个任务 2~3 次），批量跑账号时
-    429 主要就出在这里。写入之后的回读仍然现拉，保证看到最新状态。
-    """
-    if isinstance(known, dict):
-        ast = known.get("accept_status")
-    else:
-        row = tc.task_status(auth, code)
-        ast = row.get("accept_status") if row else "not_accepted"
+def light_up(auth, code, spec, cur, target, uid8, opts, stats, cap=0):
+    """只有当前任务明确开放，且仍处于已接取状态时才执行原计划。"""
+    if code == "first_buddy" or spec.get("unsupported"):
+        print(f"[task_runner] {uid8} {code}: 需人工完成，请在官方服务中自行确认")
+        stats["skip"] += 1
+        return
+    ast = task_state(tc.task_status(auth, code))
+    if ast not in ("not_accepted", "accepted", "in_progress"):
+        stats["skip"] += 1
+        return
     if ast == "not_accepted":
-        if not _accept_with_verify(auth, code, uid8, opts.gap):
+        if not _accept_with_verify(auth, code, uid8):
             print(f"[task_runner] {uid8} {code}: accept 未登记生效，本轮跳过待下次")
             stats["fail"] += 1
             return
-        # accept 之后必须现读一次：登记的瞬间 progress 才下发（未 accept 时是 null）。
-        t_now = tc.task_status(auth, code) or {}
-    else:
-        t_now = known if isinstance(known, dict) else (tc.task_status(auth, code) or {})
-    prog = t_now.get("progress") or {}
-    cur = prog.get("current") or cur
-    tgt = prog.get("target") or target
+
+    t_now = tc.task_status(auth, code)
+    if task_state(t_now) not in ("accepted", "in_progress") or not t_now.get("progress"):
+        print(f"[task_runner] {uid8} {code}: 任务状态或进度无法确认，跳过")
+        stats["skip"] += 1
+        return
+    prog = t_now["progress"]
+    cur, tgt = prog["current"], prog["target"]
     need = max(0, tgt - cur)
     if cap > 0:
         need = min(need, cap)
     if need <= 0:
         print(f"[task_runner] {uid8} {code}: report 无需上报（{cur}/{tgt}）")
-    elif spec["kind"] == "buddyfirst":
-        # 领养第一只 Buddy：report（前置解锁）→ agreement → buddy/first
-        # （fork adoptBuddy。buddy/first 直接发积分 +300c+8e，任务状态随之 completed；
-        #   门槛未达时服务端返回 HTTP 400 "first_buddy task not completed yet"，如实标注）。
-        st_r, sc = tc.report_activity(auth, count=1, gap=opts.gap)[0]
-        print(f"[task_runner] {uid8} {code}: report {st_r} code={sc} 前置解锁")
-        time.sleep(2.0)  # 服务端事件归账留时
-        st_a, ag = tc.do_post(auth, tc.chat_base(auth), tc.PATH_BUDDY_AGREEMENT, {"agree": True})
-        print(f"[task_runner] {uid8} {code}: buddy/agreement -> {st_a} code={(ag.get('code') if isinstance(ag, dict) else ag)}")
-        time.sleep(opts.gap)
-        st_b, bf = tc.do_post(auth, tc.chat_base(auth), tc.PATH_BUDDY_FIRST, {})
-        msg = bf.get("msg") if isinstance(bf, dict) else bf
-        data = bf.get("data") or {} if isinstance(bf, dict) else {}
-        cred = data.get("credit") or 0 if isinstance(data, dict) else 0
-        energy = data.get("energy") or 0
-        print(f"[task_runner] {uid8} {code}: buddy/first -> {st_b} {msg} credit=+{cred} energy=+{energy}")
-        # 领养直给积分即任务完成：直接计入入账汇总（后续 claim 为 already_claimed）
-        if st_b == 200 and (isinstance(bf, dict) and bf.get("code") in (0, None)):
-            stats["ok"] += 1
-            stats["credit"] += cred
-            stats["energy"] += energy
-        time.sleep(2.0)
     elif spec["kind"] == "richmeow":
         # 桌面指纹 6 连对话事件链（fork DesktopChatSequence），单组即一次完整对话
         for i in range(need):
@@ -2011,16 +1768,17 @@ def light_up(auth, code, spec, cur, target, uid8, opts, stats, cap=0, known=None
             msg = f"req-{ms}-{i}-user"
             events = desktop_chat_sequence(auth, conv, req, msg, "fast-model", "fast-model")
             st_r, sc = report_desktop_events(auth, events)
-            print(f"[task_runner] {uid8} {code}: report {i + 1}/{need} {st_r} code={sc} "
-                  f"deskchain conv={conv}")
+            print(f"[task_runner] {uid8} {code}: report {i + 1}/{need} {st_r} code={sc}")
             if i < need - 1:
                 time.sleep(opts.gap)
         time.sleep(2.0)  # 服务端归账可能异步
-    elif spec["kind"] == "lighthouse":
-        # 轻量云专家：召唤三连 → 真实桌面对话（取服务端 requestId）→ 带
-        # has_expert 的六连 → expert_actual_use(LOCAL)。不能沿用通用分支：
-        # 自造 requestId 服务端不计数（issue #221，进度恒 0/1）。
-        ids = ids_for("lighthouse", auth, need, offset=cur)
+    elif spec["kind"] in ("lighthouse", "expertlocal"):
+        # 固定专家任务（Expert_lighthouse 与 issue #429 的活动专家）：召唤三连 →
+        # 真实桌面对话（取服务端 requestId）→ 带 has_expert 的六连 →
+        # expert_actual_use(LOCAL)。不能沿用通用分支：自造 requestId 服务端不计数
+        # （issue #221，进度恒 0/1）。expertlocal 的专家定义由 resolve_task_spec
+        # 从静态表或任务 jump_url 解析，不发市场第一个专家。
+        ids = ids_for(spec, auth, need, offset=cur)
         if not ids:
             print(f"[task_runner] {uid8} {code}: report 无可用对象 id，skip")
             stats["fail"] += 1
@@ -2034,7 +1792,7 @@ def light_up(auth, code, spec, cur, target, uid8, opts, stats, cap=0, known=None
             if err:
                 print(f"[task_runner] {uid8} {code}: 真实对话失败({err})，本轮跳过")
                 stats["fail"] += 1
-                continue
+                return
             events = desktop_chat_sequence(auth, conv, req_id,
                                            "msg-" + req_id[-8:], "fast-model", "fast-model")
             for ev in events:
@@ -2045,75 +1803,40 @@ def light_up(auth, code, spec, cur, target, uid8, opts, stats, cap=0, known=None
                     ev["expert_industry_id"] = ""
             events.append(desktop_expert_actual_use_local(expert, conv, req_id))
             st_r, sc = report_desktop_events(auth, events)
-            print(f"[task_runner] {uid8} {code}: report {i + 1}/{need} {st_r} "
-                  f"code={sc} lighthouse req={req_id}")
+            print(f"[task_runner] {uid8} {code}: report {i + 1}/{need} {st_r} code={sc}")
             if i < len(ids) - 1:
                 time.sleep(opts.gap)
         time.sleep(2.0)  # 服务端归账可能异步
-    elif spec["kind"] == "expertx":
-        # 「体验某专家」类活动任务（WorkBuddy_Valorant / expert_use_*）：判据与
-        # Expert_lighthouse 同源，复用同一条事件链，只按任务码换专家参数：
-        #   召唤三连 → 真实桌面对话（服务端 requestId）→ 带 has_expert 的六连
-        #   → expert_actual_use(mode=LOCAL, type 空, cost=0)。
-        # 为什么不能用通用上报分支：自造 requestId 服务端不计数（issue #221，
-        # 轻量云实测进度恒 0/1），这条任务吃的是同一份判据。
-        # 专家参数来自 spec（resolve_task_spec 注入：静态表或 jump_url 动态解析）。
-        picked = spec.get("expert") or EXPERT_EXPERIENCE.get(code)
-        if picked is None:
-            print(f"[task_runner] {uid8} {code}: 未登记的专家体验任务（未能解析专家 id），skip")
-            stats["fail"] += 1
-            return
-        eid, emeta = picked
-        expert = (eid, dict(emeta))
-        # 市场列表若命中真实条目就用它的信息（version/分类以服务端为准）——
-        # 召唤链本身不依赖搜索成功，搜不到继续用表内静态值。
-        try:
-            for cid, cmeta in _fetch_market_experts(auth):
-                if cid == eid:
-                    expert = (eid, {**emeta, **{k: v for k, v in cmeta.items() if v}})
-                    break
-        except Exception as ex:  # noqa: BLE001 —— 仅用于校正元数据
-            print(f"[task_runner] {uid8} {code}: 专家市场校正失败({ex})，用表内静态值")
+    elif spec["kind"] == "skillshare":
+        # 分享技能：市场真实技能 → Open Platform 创建分享渠道 → 渠道动作事件。
+        # 只有 channel_id/share_code/link 齐全才上报；任何一步失败都不伪造、不领奖。
         for i in range(need):
-            st_s, sc_s = report_desktop_events(auth, desktop_expert_summon_sequence(expert))
-            print(f"[task_runner] {uid8} {code}: report summon {i + 1}/{need} "
-                  f"{st_s} code={sc_s} id={eid}")
-            conv, req_id, err = _lighthouse_real_chat(auth, eid)
-            if err:
-                print(f"[task_runner] {uid8} {code}: 真实对话失败({err})，本轮跳过")
+            skill = _fetch_share_skill(auth)
+            if skill is None:
+                print(f"[task_runner] {uid8} {code}: 市场未返回可分享技能，本轮不伪造分享")
                 stats["fail"] += 1
-                continue
-            events = desktop_chat_sequence(auth, conv, req_id,
-                                           "msg-" + req_id[-8:], "fast-model", "fast-model")
-            for ev in events:
-                if ev.get("eventCode") == "agent_task_created":
-                    ev["has_expert"] = True
-                    ev["expert_id"] = eid
-                    ev["expert_name"] = expert[1].get("name") or eid
-                    ev["expert_industry_id"] = ""
-            events.append(desktop_expert_actual_use_local(expert, conv, req_id))
-            st_r, sc = report_desktop_events(auth, events)
-            print(f"[task_runner] {uid8} {code}: report {i + 1}/{need} {st_r} "
-                  f"code={sc} expert req={req_id}")
+                return
+            channel = _create_skill_share_channel(auth, skill)
+            if not channel.get("ok"):
+                print(f"[task_runner] {uid8} {code}: 创建分享渠道失败 "
+                      f"HTTP={channel.get('status', '?')} code={channel.get('code', '?')} "
+                      f"{channel.get('msg', '')}")
+                stats["fail"] += 1
+                return
+            ev = build_skill_share_event(skill, channel["channel_id"])
+            st_r, sc = report_desktop_events(auth, [ev])
+            print(f"[task_runner] {uid8} {code}: report {i + 1}/{need} {st_r} code={sc}")
             if i < need - 1:
                 time.sleep(opts.gap)
         time.sleep(2.0)  # 服务端归账可能异步
     elif spec["kind"] == "buddy5":
-        # 五连「进入 Buddy 应用」事件（fork DesktopBuddyAppSequence，两账号实测点亮）；
-        # 上报失败（非 200 / code!=0）降级为单发 buddyapp_enter_click（旧形状兜底）。
+        # 报告未获确认时停止，不能改成另一种事件重发。
         buddy_id, buddy_name = BUDDY_APPS.get(code, ("", "Buddy"))
         for i in range(need):
             events = desktop_buddy5_sequence(auth, buddy_id, buddy_name)
             st_r, sc = report_desktop_events(auth, events)
-            if st_r != 200 or sc != 0:
-                now = int(time.time() * 1000)
-                single = desktop_buddy_enter_single(buddy_id, buddy_name, auth["uid"], now)
-                st2, sc2 = report_desktop_events(auth, [single])
-                print(f"[task_runner] {uid8} {code}: report {i + 1}/{need} {st_r} code={sc} "
-                      f"buddy5 失败 -> 降级单发 {st2} code={sc2}")
-            else:
-                print(f"[task_runner] {uid8} {code}: report {i + 1}/{need} {st_r} code={sc} "
-                      f"buddy5 id={buddy_id}")
+            tc.report_ok(st_r, sc)
+            print(f"[task_runner] {uid8} {code}: report {i + 1}/{need} {st_r} code={sc}")
             if i < need - 1:
                 time.sleep(opts.gap)
         time.sleep(2.0)  # 服务端归账可能异步
@@ -2127,29 +1850,8 @@ def light_up(auth, code, spec, cur, target, uid8, opts, stats, cap=0, known=None
             if i < need - 1:
                 time.sleep(opts.gap)
         time.sleep(2.0)  # 服务端归账可能异步
-    elif spec["kind"] == "skillshare":
-        # 桌面「技能详情 → 分享 → 复制链接」双事件（社区 7 账号 0/1 → 1/1，约 10s）。
-        # 与 generic 分支不同源：generic 的 skill_info 是「使用技能」，不点亮分享任务。
-        # 先走本项目的桌面事件域（chat）；社区实测路径是 www.workbuddy.cn，chat 域
-        # 拒绝时按同一份事件换域重试一次，避免通道差异把这条任务卡死。
-        skill = _skill_share_identity(auth)
-        for i in range(need):
-            events = desktop_skill_share_events(auth, skill)
-            st_r, sc = report_desktop_events(auth, events)
-            if st_r != 200 or sc not in (0, None):
-                st2, sc2 = report_desktop_events(auth, events, base=WEB_BASE)
-                print(f"[task_runner] {uid8} {code}: report {i + 1}/{need} {st_r} code={sc} "
-                      f"share id={skill[0]} -> 换域重试 {st2} code={sc2}")
-            else:
-                print(f"[task_runner] {uid8} {code}: report {i + 1}/{need} {st_r} code={sc} "
-                      f"share id={skill[0]}")
-            if i < need - 1:
-                time.sleep(opts.gap)
-        # 社区实测归账约 10s；采样太早会读到 0/1 而错过本轮领奖（下次仍能补领，
-        # 但手动单跑会显示「未达 target」）。这里比通用分支多等几秒。
-        time.sleep(6.0)
     else:
-        ids = ids_for(spec["kind"], auth, need, offset=cur)
+        ids = ids_for(spec, auth, need, offset=cur)
         if not ids:
             print(f"[task_runner] {uid8} {code}: report 无可用对象 id，skip")
             stats["fail"] += 1
@@ -2165,11 +1867,14 @@ def light_up(auth, code, spec, cur, target, uid8, opts, stats, cap=0, known=None
 
     # 回读确认
     t2 = tc.task_status(auth, code)
-    prog2 = (t2.get("progress") or {}) if t2 else {}
+    ast2 = task_state(t2)
+    if not ast2:
+        stats["skip"] += 1
+        return
+    prog2 = t2.get("progress") or {}
     cur2 = prog2.get("current", 0)
-    ast2 = t2.get("accept_status") if t2 else "?"
     print(f"[task_runner] {uid8} {code}: query re-read {cur2}/{prog2.get('target', tgt)} accept_status={ast2}")
-    if ast2 != "claimed" and cur2 >= prog2.get("target", tgt):
+    if ast2 == "completed":
         claim_one(auth, code, uid8, stats, opts.gap)
     elif ast2 != "claimed":
         # 未点亮：如实标注，不强行刷
@@ -2181,13 +1886,22 @@ def light_up(auth, code, spec, cur, target, uid8, opts, stats, cap=0, known=None
 # --------------------------------------------------------------------------
 def process_account(auth, opts, stats):
     uid8 = auth["uid"][:8]
+    tc.check_account(auth)
+    if opts.only_codes and set(opts.only_codes) == {"first_buddy"}:
+        print(f"[task_runner] {uid8} first_buddy: {UNSUPPORTED_TASKS['first_buddy']['reason']}，skip")
+        stats["total"] += 1
+        stats["skip"] += 1
+        return
     print(f"== {uid8} ({auth['nick']}) ==")
     # 只读 oracle：能量余额（上下文参考，dry-run/REAL 都显示）
     try:
         st_e, r_e = tc.do_get(auth, tc.chat_base(auth), PATH_ENERGY)
-        if st_e == 200 and isinstance(r_e, dict) and r_e.get("code") == 0:
-            bal = (r_e.get("data") or {}).get("balance", "?")
-            print(f"[task_runner] {uid8} query energy balance={bal}")
+        if st_e == 200 and tc.success(r_e) and isinstance(r_e.get("data"), dict):
+            bal = r_e["data"].get("balance")
+            if type(bal) is int and bal >= 0:
+                print(f"[task_runner] {uid8} query energy balance={bal}")
+    except tc.TaskStopped:
+        raise
     except Exception:
         pass
     try:
@@ -2198,52 +1912,13 @@ def process_account(auth, opts, stats):
         return
 
     by_code = {t.get("task_code"): t for t in tasks}
-
-    # mp 口径列表的**每账号一次**快照（懒加载）。
-    #
-    # 为什么必须缓存：默认列表 miss 时每个 code 都要回落查一次 mp，一个账号
-    # 二十来条映射就是二十来次 `GET /v2/activity/growth/tasks`。上游频控按接口
-    # 计数，实测跑几个任务之后整批 429（本次故障的现场）。一个账号的**查询**
-    # 只需要一份快照；写入之后的回读（claim 回读、mp 段 t2）仍然现拉。
-    #
-    # 用 loaded 标志而不是「列表非空」判断：真的没有 mp 任务时（空列表）也要
-    # 记住「已经拉过了」，否则每条 code 又会各拉一次，缓存等于没做。失败同样要
-    # 记住：否则 429 之下每条 code 都会重新撞一次，等于把频控延长一整轮。
-    mp_snapshot: dict = {"loaded": False, "tasks": [], "error": None, "noted": False}
-
-    def mp_tasks():
-        if not mp_snapshot["loaded"]:
-            try:
-                mp_snapshot["tasks"] = _mp_list_tasks(auth)
-            except Exception as e:  # noqa: BLE001
-                mp_snapshot["error"] = e
-            finally:
-                mp_snapshot["loaded"] = True
-        if mp_snapshot["error"] is not None:
-            raise mp_snapshot["error"]
-        return mp_snapshot["tasks"]
-
-    def mp_row(code):
-        return _mp_task_status(auth, code, tasks=mp_tasks())
-
-    def mp_unavailable(e):
-        """mp 列表本轮不可用：只在第一次说一句，别每条 code 各刷一行。
-
-        行首是 `mp/list_tasks`（不是任务码），与 school 段同属**账号级**消息；
-        `task_summary` 里登记为账号级，不会在任务摘要里冒出一条假任务。
-        """
-        if not mp_snapshot["noted"]:
-            mp_snapshot["noted"] = True
-            print(f"[task_runner] {uid8} mp/list_tasks: 列表不可用（{e}），本轮不再逐条查询")
-
     # growth 映射里带 school 段的 codes：growth 任务列表无此 code（school 域独立任务空间），
     # 由 process_school_tasks 专段处理，不进 process_task（growth claim 端点对 school 任务 400）。
     # minichat 同理：mp 限定任务在默认口径列表不出现，由 process_minichat_task 专段处理。
     school_in_map = [c for c in MAPPING if MAPPING[c].get("kind") == "school"]
     minichat_in_map = [c for c in MAPPING
                       if MAPPING[c].get("kind") in ("minichat", "schoolseason", "miniexpert",
-                                                    "miniautomation", "miniglmchat",
-                                                    "miniplybook", "claimonly")]
+                                                    "miniautomation", "miniglmchat")]
     special = set(school_in_map) | set(minichat_in_map)
     # 任务列表里出现、但不在 MAPPING 的码：先按 resolve_task_spec 分类一次。
     # expert_use_* 且能从静态表/jump_url 解析到专家 id 的，加入本轮 codes；
@@ -2261,13 +1936,13 @@ def process_account(auth, opts, stats):
         codes = [c for c in MAPPING
                  if MAPPING[c].get("kind") not in ("school", "minichat", "schoolseason",
                                                    "miniexpert", "miniautomation",
-                                                   "miniglmchat", "miniplybook", "claimonly")]
-        process_school = True
-        process_minichat = True
+                                                   "miniglmchat")]
         # expert_use_* 家族的新 slug（不在 MAPPING）走 process_task，用同一套专家链
         for c, spec in dynamic_specs.items():
             if spec is not None and not spec.get("unsupported") and c not in codes:
                 codes.append(c)
+        process_school = True
+        process_minichat = True
         # 其余未映射任务：按分类给出明确结论（不认识 / 需人工 / 需抓包），
         # 不再统一写成「非映射任务」——那会把能力缺口伪装成「这次没什么可做」。
         for c, spec in dynamic_specs.items():
@@ -2287,38 +1962,12 @@ def process_account(auth, opts, stats):
     for code in codes:
         t = by_code.get(code)
         if t is None:
-            # 默认列表未命中时回落 mp 口径再查一次：任务中心改版后常规任务也可能只在
-            # mp 列表下发（issue #243 的 Library_read），不回落会把存在的任务判成
-            # 「该账号没有此任务」。命中后仍按默认头继续（只有列表口径需要 mp 头，
-            # 与上游 taskByCode 的回落口径一致）；mp 专属 code 已由 special 挡在上面。
-            if mp_snapshot["error"] is None:
-                try:
-                    t = mp_row(code)
-                except Exception as e:
-                    mp_unavailable(e)
-                    t = None
-            if t is None:
-                if mp_snapshot["error"] is not None:
-                    # 列表本轮取不到（典型是 429）：**不能**断言「任务不存在」——
-                    # 记 pending（可做、本轮没做成），也不再逐条重试把频控拖长。
-                    # 逐条只打一行「待确认」，让任务摘要里仍能看到这些任务。
-                    print(f"[task_runner] {uid8} {code}: query 待确认（任务列表暂不可用，下次再查）")
-                    stats["total"] += 1
-                    stats["pending"] += 1
-                    continue
-                print(f"[task_runner] {uid8} {code}: query -> "
-                      f"{describe_missing_task(code, resolve_task_spec(code, by_code.get(code)))}")
-                stats["total"] += 1
-                stats["skip"] += 1
-                continue
-            print(f"[task_runner] {uid8} {code}: 默认列表无此任务，mp 口径命中")
-        try:
-            process_task(auth, code, t, opts, stats)
-        except Exception as e:  # noqa: BLE001
-            # 单个任务的读失败（典型是回读时列表接口 429）不该带走整批：后面的
-            # 任务还能做、已点亮的也还要领奖。这里记 fail 并继续下一个任务。
-            print(f"[task_runner] {uid8} {code}: 执行失败（已跳过，下次补）: {e}")
-            stats["fail"] += 1
+            spec = resolve_task_spec(code)
+            print(f"[task_runner] {uid8} {code}: query -> {describe_missing_task(code, spec)}")
+            stats["total"] += 1
+            stats["skip"] += 1
+            continue
+        process_task(auth, code, t, opts, stats)
 
     # 小程序成长任务段（mp 口径）：已完成/可领状态下 only_claim 模式仍可入账（claim 幂等）；
     # 未完成则点亮判据属写操作，与 school 段同规则只在非 only_claim 模式触发。
@@ -2329,24 +1978,15 @@ def process_account(auth, opts, stats):
             # --only 语义：指定了 mp code 时只跑指定的（与 growth/school 段一致）
             mp_codes = ([c for c in opts.only_codes if c in minichat_in_map]
                         if opts.only_codes else minichat_in_map)
-            try:
-                mp_tasks()
-            except Exception as e:  # noqa: BLE001
-                # 列表整体拿不到（典型是 429）：这一段一个都判不了，只记一次 fail。
-                # 逐条再试只会把频控延长一整轮，且会刷出七行同样的失败。
-                mp_unavailable(e)
-                stats["fail"] += 1
-                mp_codes = []
             for mp_code in mp_codes:
                 try:
-                    t = mp_row(mp_code)
+                    t = _mp_task_status(auth, mp_code)
                     ast = (t or {}).get("accept_status")
                     if opts.only_claim and ast not in ("completed", "claimed"):
                         # only_claim 只入账已完成任务；未完成不点亮
                         print(f"[task_runner] {uid8} {mp_code}: only_claim 跳过（未 completed）")
                     else:
-                        process_minichat_task(auth, mp_code, opts, stats, uid8,
-                                              known=mp_tasks())
+                        process_minichat_task(auth, mp_code, opts, stats, uid8)
                 except Exception as e:
                     print(f"[task_runner] {uid8} {mp_code}: mp 查询失败: {e}")
                     stats["fail"] += 1
@@ -2375,7 +2015,7 @@ def main():
     ap.add_argument("--only", action="append", default=None, dest="only_codes",
                     help="只处理指定 task_code（可多次）")
     ap.add_argument("--only-claim", action="store_true",
-                    help="只领奖不点亮（已完成任务直接 claim，已领幂等）")
+                    help="只对服务端确认已完成且未领取的任务发起一次领取")
     ap.add_argument("--gap", type=float, default=1.0, help="动作间隔秒数（默认 1.0）")
     tc.add_account_spacing_arguments(ap)
     a = ap.parse_args()
@@ -2390,7 +2030,7 @@ def main():
     prefixes = []
     for acc in a.accounts:
         if acc.upper() == "ALL":
-            prefixes += [os.path.basename(p)[10:18]
+            prefixes += [os.path.basename(p)
                          for p in sorted(glob.glob(tc.AUTHS + "/workbuddy-*.json"))]
         else:
             prefixes.append(acc)
@@ -2402,16 +2042,15 @@ def main():
             prefixes2.append(p)
 
     mode = "REAL" if a.yes else "DRY-RUN"
-    print(f"mode={mode} accounts={prefixes2} only={a.only_codes or 'all'} "
+    print(f"mode={mode} accounts={len(prefixes2)} only={a.only_codes or 'all'} "
           f"only_claim={a.only_claim} gap={a.gap}")
-    if a.yes and len(prefixes2) > 2 and not a.only_codes and not a.only_claim:
-        print("WARN: 全量批量 + --yes 未限定 --only，注意 54 号批量——请确认 Hermes 决策后再跑")
 
     for p in prefixes2:
         try:
             c = tc.load_auth(p)
         except SystemExit as e:
-            print(f"ERR: {e}")
+            print(f"[skip] {e}")
+            stats["skip"] += 1
             continue
         stats["accounts"] += 1
         # global realm 不适用 CN 任务中心：明确跳过、不发起任何请求（P2 门控结论）。
@@ -2422,13 +2061,10 @@ def main():
             continue
         account_spacing.wait()
         try:
-            process_account(c, a, stats)
-        except Exception as e:  # noqa: BLE001
-            # 账号级兜底：一个账号的意外异常不该让后面的账号一个都不跑。上面已经把
-            # 「单任务失败」收在任务循环里，这里是最后一层——真走到这里说明是没预料
-            # 到的读失败（比如账号级列表接口）。记 fail、打一行，继续下一个账号。
-            uid8 = (c.get("uid") or "")[:8] or "?"
-            print(f"ERR: [task_runner] {uid8} 账号处理中断: {e}")
+            with tc.task_scope(c):
+                process_account(c, a, stats)
+        except RuntimeError as e:
+            print(f"[task_runner] 本账号已停止: {e}")
             stats["fail"] += 1
 
     print_summary(stats)

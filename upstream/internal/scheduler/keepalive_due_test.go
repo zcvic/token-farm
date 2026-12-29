@@ -138,6 +138,7 @@ func TestKeepaliveRateLimitDoesNotCountSessionDead(t *testing.T) {
 		runKeepaliveScheduled(s)
 	}
 
+	// 429 在客户端退避窗口内不再重复请求，因此计 1 次；连续多轮都不得推进 session_dead。
 	st, ok := s.cfg.Pool.Status("rate-limited")
 	if !ok {
 		t.Fatal("账号不在池里")
@@ -145,8 +146,8 @@ func TestKeepaliveRateLimitDoesNotCountSessionDead(t *testing.T) {
 	if st.Disabled {
 		t.Fatalf("429 不该累计 session_dead（%d 轮后账号被禁用）", pool.SessionDeadThreshold())
 	}
-	if got, want := calls.Load(), int32(pool.SessionDeadThreshold()); got != want {
-		t.Fatalf("每轮都应尝试刷新：实际 %d 次，期望 %d 次", got, want)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("429 等待期间应只尝试一次：实际 %d 次", got)
 	}
 }
 
@@ -219,5 +220,33 @@ func TestKeepaliveDueWithoutFileOnlyUsesExpiry(t *testing.T) {
 	near := &auth.Auth{UID: "near", ExpiresAt: now.Add(time.Hour).Unix()}
 	if !keepaliveRefreshDue(near, 168*time.Hour, now) {
 		t.Fatal("无 FilePath 的临期账号仍应按到期判据刷新")
+	}
+}
+
+// TestManualKeepaliveCoversDisabledAccount 手动「全部保活」覆盖禁用号（#296）：
+// 排程路径不碰 disabled，手动入口仍要尝试续期，否则运维无法验证能否救回。
+func TestManualKeepaliveCoversDisabledAccount(t *testing.T) {
+	f := &fakeUpstream{}
+	srv := f.server()
+	defer srv.Close()
+
+	p := pool.New("")
+	a := &auth.Auth{UID: "u1", AccessToken: "old", RefreshToken: "rt", ExpiresAt: 1}
+	p.Add(a)
+	p.Disable("u1", "12153 session dead")
+
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+	s := New(Config{Pool: p, Upstream: up})
+
+	s.runKeepalive(context.Background(), true, false)
+	if f.refreshCalls.Load() != 0 {
+		t.Fatalf("排程保活不应刷新禁用号: refresh=%d", f.refreshCalls.Load())
+	}
+	s.RunKeepaliveNow()
+	if f.refreshCalls.Load() != 1 {
+		t.Fatalf("手动保活应覆盖禁用号: refresh=%d", f.refreshCalls.Load())
+	}
+	if a.AccessToken != "new" {
+		t.Fatalf("禁用号 refresh 成功后 token 应更新: %q", a.AccessToken)
 	}
 }
