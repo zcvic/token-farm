@@ -47,11 +47,14 @@ class CookieImportCapabilityTest(unittest.TestCase):
                                 name)
 
     def test_other_platforms_do_not_advertise_cookie_import(self) -> None:
-        for name in ('trae', 'qoder', 'loomy', 'minimax', 'discovery',
+        for name in ('qoder', 'loomy', 'minimax', 'discovery',
                      'kilo', 'cline', 'ccode'):
             with self.subTest(platform=name):
                 self.assertFalse(self.items[name].get('supports_cookie_import'),
                                  name)
+        # Trae 国内版也接受共享的 Coze / TRAE 网页 Cookie（Cookie 模式），
+        # 整段 Cookie 直接粘贴即按 `{cookie: ...}` 提交。
+        self.assertTrue(self.items['trae'].get('supports_cookie_import'))
 
     def test_dual_credential_platforms_advertise_cookie_import(self) -> None:
         # 白鹿 / 墨宝 / Tabbit / AStudio / Meoo 的网页 Cookie 是可选第二凭据，

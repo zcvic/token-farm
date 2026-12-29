@@ -63,6 +63,62 @@ def _pick(raw: dict, *keys: str) -> str:
     return ''
 
 
+def _run_sync(coro):
+    """同步导入路径里跑一次异步协议调用（路由器已在线程池里调用导入）。
+
+    若当前线程本来就有事件循环（例如测试里直接同步调用），换一条线程跑，
+    避免 `asyncio.run() cannot be called from a running event loop`。
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    import threading  # noqa: PLC0415 —— 只有极少数同步导入路径会走到这里
+    box: dict[str, object] = {}
+
+    def runner() -> None:
+        try:
+            box['value'] = asyncio.run(coro)
+        except BaseException as exc:  # noqa: BLE001 —— 原样抛回调用线程
+            box['error'] = exc
+
+    worker = threading.Thread(target=runner, name='trae-cookie-probe',
+                              daemon=True)
+    worker.start()
+    worker.join()
+    if 'error' in box:
+        raise box['error']  # type: ignore[misc]
+    return box.get('value')
+
+
+def _cookie_profile(payload: object) -> dict[str, str]:
+    """从 `GetUserInfo` 响应提取 Cookie 账号需要的身份字段（兼容锚点层级）。"""
+    root = payload if isinstance(payload, dict) else {}
+    if isinstance(root.get('Result'), dict):
+        root = root['Result']
+    elif isinstance(root.get('Data'), dict) and isinstance(
+            root['Data'].get('UserInfo'), dict):
+        root = root['Data']['UserInfo']
+    fusion = root.get('UIDFusionInfo') if isinstance(
+        root.get('UIDFusionInfo'), dict) else (
+        root.get('uidFusionInfo') if isinstance(root.get('uidFusionInfo'), dict)
+        else {})
+    business_uid = str(
+        fusion.get('BusinessUID') or fusion.get('businessUid')
+        or fusion.get('NewUID') or fusion.get('newUid') or root.get('UserID')
+        or root.get('userId') or '').strip()
+    old_uid = str(fusion.get('OldUID') or fusion.get('oldUid') or '').strip()
+    return {
+        'uid': str(root.get('UserID') or root.get('userId') or '').strip(),
+        'business_uid': business_uid,
+        'old_uid': old_uid,
+        'nickname': str(root.get('ScreenName') or root.get('username')
+                        or root.get('name') or '').strip(),
+        'email': str(root.get('NonPlainTextEmail') or root.get('email')
+                     or '').strip(),
+    }
+
+
 def _num(value: object) -> float:
     """上游金额字段可能是字符串 / None / 浮点；非数字一律当 0。"""
     try:
@@ -340,6 +396,10 @@ class TraeAdapter(PlatformAdapter):
     label = 'Trae'
     supports_checkin = True
     supports_web_login = True
+    # 国内版接受整段 Coze / TRAE 网页 Cookie（`{"cookie": "..."}` 或直接粘贴
+    # 整段 Cookie）：它和 Trae IDE JWT 是同一 ByteDance 账号的两种凭据，共用
+    # 同一积分池；带了 Cookie 就不再需要 refreshToken 轮换。
+    supports_cookie_import = True
     # 账号按 realm（cn / intl）分池，前端据此显示版本切换并按版本过滤。
     realm_aware = True
     # 导入弹窗的「打开官网」按钮：国内 / 国际两站域名不同。
@@ -412,6 +472,10 @@ class TraeAdapter(PlatformAdapter):
           · **刷新后**把新凭据写回客户端（`desktop.sync`）。轮换是单向的：
             不写回，用户下次打开 IDE 就会被登出。
         """
+        if client.uses_cookie_auth(account):
+            # 共享 Coze Cookie 的账号没有 refreshToken：鉴权完全靠 Cookie，
+            # 不需要（也不应该）去调 ExchangeToken 刷新。
+            return account
         uid = str(account.get('uid') or '')
         if not force and not store.expired(account):
             return account
@@ -475,7 +539,52 @@ class TraeAdapter(PlatformAdapter):
         enterprise.ensure_personal_account(payload)
         raw = payload.get('account') if isinstance(payload.get('account'), dict) else payload
         token = _pick(raw, 'token', 'accessToken', 'access_token')
+        refresh = _pick(raw, 'refreshToken', 'refresh_token')
+        cookie_raw = _pick(raw, 'cookie', 'cookies')
+        cookie = ''
+        if cookie_raw:
+            from ..coze.store import has_session_cookie, normalize_cookie  # noqa: PLC0415
+            cookie = normalize_cookie(cookie_raw)
+            if not has_session_cookie(cookie):
+                if not token and not refresh:
+                    raise PlatformError(
+                        '共享 Cookie 需要至少包含 sessionid / sessionid_ss / sid_tt',
+                        status=400, code='invalid_account')
+                # 已给 token 时把非会话 Cookie 当作无关输入丢掉，保持旧导入口径。
+                cookie = ''
+        cookie_mode = bool(cookie) and not token and not refresh
         uid = _pick(raw, 'uid', 'user_id', 'userId')
+        fusion_in = raw.get('uidFusionInfo') if isinstance(
+            raw.get('uidFusionInfo'), dict) else {}
+        business_uid = _pick(raw, 'businessUid', 'sharedUid', 'newUid') \
+            or str(fusion_in.get('businessUid') or fusion_in.get('BusinessUID')
+                   or fusion_in.get('newUid') or fusion_in.get('NewUID') or '')
+        old_uid = _pick(raw, 'oldUid') or str(
+            fusion_in.get('oldUid') or fusion_in.get('OldUID') or '')
+        nickname = _pick(raw, 'nickname', 'name', 'displayName')
+        email = _pick(raw, 'email')
+        if cookie_mode:
+            realm_hint = _normalize_realm_value(raw.get('realm'))
+            if realm_hint != 'cn':
+                raise PlatformError('共享 Coze Cookie 仅支持 Trae 国内版',
+                                    status=400, code='invalid_account')
+            if not uid:
+                # GetUserInfo 的 Result.UserID 就是融合后的 business uid，
+                # 与 Coze 的 user_id_str 一致；同时带回昵称与旧 uid 映射。
+                try:
+                    info = _run_sync(client.fetch_user_info_from_cookie(
+                        {'cookie': cookie, 'realm': 'cn'}, realm='cn'))
+                except PlatformError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    raise PlatformError(f'共享 Cookie 验证失败：{exc}', status=502,
+                                        code='cookie_probe_failed') from exc
+                profile = _cookie_profile(info)
+                uid = profile['uid']
+                nickname = nickname or profile['nickname']
+                email = email or profile['email']
+                business_uid = business_uid or profile['business_uid'] or uid
+                old_uid = old_uid or profile['old_uid']
         if not uid:
             # 只给 token 的导入（临时 token / WorkBuddy 导出）：UP 的刷新接口会
             # 核对 uid 与 token 里的账号 ID，哈希合成 uid 会被拒
@@ -486,10 +595,13 @@ class TraeAdapter(PlatformAdapter):
                     'tok-' + hashlib.sha256(token.encode('utf-8')).hexdigest()[:20])
         if not uid:
             raise PlatformError('缺少 uid', status=400, code='invalid_account')
-        refresh = _pick(raw, 'refreshToken', 'refresh_token')
-        if not token and not refresh:
+        if not token and not refresh and not cookie:
             raise PlatformError('缺少 token 或 refreshToken', status=400,
                                 code='invalid_account')
+        if cookie_mode and uid and not business_uid:
+            # 直接给 uid 的共享导入（例如 Coze 同步过来的 user_id_str）默认
+            # 就是融合后的 business uid。
+            business_uid = uid
 
         old = store.read_account(uid) or {}
         expired_raw = raw.get('expiredAt', raw.get('expiresAt', raw.get('expired_at')))
@@ -507,13 +619,20 @@ class TraeAdapter(PlatformAdapter):
             'realm': _normalize_realm_value(raw.get('realm') or old.get('realm')),
             'token': token or old.get('token') or '',
             'refreshToken': refresh or old.get('refreshToken') or '',
+            # 共享 Coze 登录态的 Cookie：没有 JWT 时 `client.auth_headers`
+            # 自动切到 Cookie 鉴权，不参与 refreshToken 轮换（也就不会和
+            # 本机 Trae IDE 互踢登录）。明文落盘、对外只露尾四位。
+            'cookie': cookie or old.get('cookie', ''),
             'expiredAt': expired_at or '',
             'refreshExpiredAt': str(
                 client.iso_from_ms(raw.get('refreshExpiredAt'))
                 if isinstance(raw.get('refreshExpiredAt'), (int, float))
                 else (raw.get('refreshExpiredAt') or old.get('refreshExpiredAt') or '')),
-            'nickname': _pick(raw, 'nickname', 'name', 'displayName') or old.get('nickname', ''),
-            'email': _pick(raw, 'email') or old.get('email', ''),
+            'nickname': nickname or old.get('nickname', ''),
+            'email': email or old.get('email', ''),
+            # 字节账号融合信息：businessUid == Coze userId，用于两边认账号。
+            'businessUid': business_uid or old.get('businessUid', ''),
+            'oldUid': old_uid or old.get('oldUid', ''),
             # 国际版的地域与主机提示：决定用量接口走 api-us-east 还是
             # api-sg-central（`region` 来自登录 / 客户端导入，可能为空）。
             'region': _pick(raw, 'region', 'aiRegion', 'AIRegion', 'Region')
@@ -521,9 +640,10 @@ class TraeAdapter(PlatformAdapter):
             'api': _pick(raw, 'api', 'host') or old.get('api', ''),
             'proxy': _pick(raw, 'proxy', 'egress') or old.get('proxy', ''),
             # 来源由调用方显式标注（web 登录 / 本机导入 / 手工粘贴）；
-            # 缺省时按 desktopPath 推断，兼容既有导入路径。
+            # 缺省时按 desktopPath / 共享 Cookie 推断，兼容既有导入路径。
             'source': _pick(raw, 'source')
-            or ('desktop' if _pick(raw, 'desktopPath') else 'manual'),
+            or ('desktop' if _pick(raw, 'desktopPath') else (
+                'coze' if cookie_mode else 'manual')),
             # 来自本机客户端的账号才做「回写」；手工粘贴的 token 不该去改 IDE 的
             # storage.json（路径可能根本不属于这个账号）。
             'desktopPath': _pick(raw, 'desktopPath') or old.get('desktopPath', ''),
@@ -553,6 +673,45 @@ class TraeAdapter(PlatformAdapter):
             account[key] = value
         self._credits.pop(uid, None)
         return store.public_account(store.save_account(account))
+
+    def sync_shared_cookie(self, cookie: str, *, uid: str = '',
+                           nickname: str = '', email: str = '') -> dict:
+        """把 Coze 登录态共享成 Trae CN 账号（已有同一账号则复用，不重复建号）。
+
+        由 Coze 适配器在拿到 `user_id_str`（融合后的 business uid）后调用：
+        同一个 Cookie 既是 Coze 登录态，也是 Trae 国内版的登录态；两条路花
+        的是同一个积分池。已导入过 Trae 桌面端账号（其 `businessUid` 或
+        `uid` 与 Coze userId 相同）时只把缺失的 `businessUid` 补上，不新建
+        重复账号，也不改动原有 JWT / refreshToken。
+        """
+        from ..coze.store import has_session_cookie, normalize_cookie  # noqa: PLC0415
+        cookie = normalize_cookie(cookie)
+        uid = str(uid or '').strip()
+        if not cookie or not has_session_cookie(cookie) or not uid:
+            raise PlatformError('共享 Cookie 与账号 ID 缺一不可', status=400,
+                                code='invalid_account')
+        for account in store.list_accounts():
+            existing_uid = str(account.get('uid') or '')
+            business_uid = str(account.get('businessUid') or '')
+            if uid not in (existing_uid, business_uid):
+                continue
+            patched = account
+            if business_uid != uid:
+                patched = store.save_account({**account, 'businessUid': uid})
+            public = store.public_account(patched)
+            return {'uid': public['uid'], 'created': False, 'linked': True,
+                    'account': public}
+        payload = {
+            'uid': uid,
+            'realm': 'cn',
+            'cookie': cookie,
+            'source': 'coze',
+            'nickname': nickname or '',
+            'email': email or '',
+        }
+        public = self.import_account(payload)
+        return {'uid': public['uid'], 'created': True, 'linked': True,
+                'account': public}
 
     def import_from_desktop(self, *, realm: str | None = None) -> dict:
         """一键导入本机 Trae 客户端里已登录的账号。
@@ -645,6 +804,32 @@ class TraeAdapter(PlatformAdapter):
 
     async def refresh_account(self, account_id: str, *, force: bool = False) -> dict:
         account = self._require(account_id)
+        if client.uses_cookie_auth(account):
+            # Cookie 账号没有 token 到期时间，刷新按钮 = 向上游探活 + 补昵称。
+            # 探活失败不改 Cookie，只把错误留在账号上；401 时直接抛给调用方。
+            try:
+                info = await client.fetch_user_info_from_cookie(account)
+            except PlatformError as exc:
+                try:
+                    store.save_account({**account,
+                                        'lastRefreshError': exc.message[:200]})
+                except (OSError, ValueError):
+                    pass
+                raise
+            profile = _cookie_profile(info)
+            patch: dict[str, Any] = {
+                'lastRefreshError': '',
+                'refreshedAt': client.now_iso(),
+            }
+            for key, source in (('nickname', 'nickname'), ('email', 'email'),
+                                ('businessUid', 'business_uid'),
+                                ('oldUid', 'old_uid')):
+                value = profile.get(source)
+                if value:
+                    patch[key] = value
+            saved = store.save_account({**account, **patch})
+            self._credits.pop(str(account.get('uid') or ''), None)
+            return store.public_account(saved)
         if not force and not store.expired(account):
             return store.public_account(account)
         fresh = await self._ensure_token(account, force=True)
@@ -803,6 +988,10 @@ class TraeAdapter(PlatformAdapter):
             'checked_in': checked_in,
             'expires': expires,
             'next_expire_at': expires[0]['expire_at'] if expires else None,
+            # 与 Coze 共享登录态时等于 Coze 的 user_id_str（同一账号 / 积分池）
+            'shared_uid': str(account.get('businessUid')
+                              or account.get('sharedUid')
+                              or (uid if client.uses_cookie_auth(account) else '')),
             'source': 'entitlement+checkin' if has_quota and checkin_credits is not None
                       else ('entitlement' if has_quota else 'checkin'),
         }
@@ -1147,7 +1336,8 @@ class TraeAdapter(PlatformAdapter):
             return False
         if enterprise.is_enterprise_account(account):
             return False
-        return bool(str(account.get('token') or '').strip())
+        return bool(str(account.get('token') or '').strip()
+                    or client.cookie_of(account))
 
     def _agent_v3_held(self, uid: str) -> bool:
         at = self._v3_hold.get(uid)
@@ -1173,7 +1363,8 @@ class TraeAdapter(PlatformAdapter):
         """
         accounts = [a for a in store.list_accounts()
                     if str(a.get('uid') or '').strip()
-                    and (a.get('token') or a.get('refreshToken'))
+                    and (a.get('token') or a.get('refreshToken')
+                         or client.cookie_of(a))
                     and not store.is_disabled(a)
                     and not store.is_checkin_only(a)
                     and not store.is_cooling(a)]

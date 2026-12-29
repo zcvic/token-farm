@@ -73,12 +73,15 @@ class CozeStoreTest(unittest.TestCase):
         self.assertIn('sessionid=abc1234567890', cookie)
 
     def test_public_account_masks_cookie(self) -> None:
-        saved = store.save_account({'uid': 'co_1', 'cookie': _COOKIE})
+        saved = store.save_account({'uid': 'co_1', 'cookie': _COOKIE,
+                                    'userId': '1607956949108364'})
         public = store.public_account(saved)
         self.assertTrue(public['has_token'])
         self.assertTrue(public['has_cookie'])
         self.assertNotIn('abc1234567890', json.dumps(public, ensure_ascii=False))
         self.assertEqual(public['realm'], 'cn')
+        self.assertEqual(public['auth_mode'], 'cookie')
+        self.assertEqual(public['shared_uid'], '1607956949108364')
 
 
 class CozeAesGcmTest(unittest.TestCase):
@@ -630,6 +633,31 @@ class CozeAdapterTest(unittest.TestCase):
             again = asyncio.run(adapter.credits(uid))
         self.assertEqual(again['credits'], 18)
         self.assertEqual(len(calls), 1)
+
+    def test_credits_syncs_shared_cookie_to_trae_cn(self) -> None:
+        adapter = CozeAdapter()
+        uid = adapter.import_account({'cookie': _COOKIE})['uid']
+        fake = {
+            'account_id': '1607956949108364', 'total': 20.0,
+            'remaining': 18.0, 'used': 2.0, 'status': 'normal',
+            'expires': [],
+        }
+
+        async def fake_balance(auth, **kwargs):
+            return fake
+
+        from server.platforms.trae import store as trae_store
+        with mock.patch.object(client, 'fetch_credit_balance',
+                               side_effect=fake_balance):
+            asyncio.run(adapter.credits(uid))
+        linked = trae_store.read_account('1607956949108364')
+        self.assertIsNotNone(linked)
+        self.assertEqual(linked['realm'], 'cn')
+        self.assertIn('sessionid=abc1234567890', linked['cookie'])
+        self.assertEqual(linked['source'], 'coze')
+        public = trae_store.public_account(linked)
+        self.assertEqual(public['shared_uid'], '1607956949108364')
+        self.assertEqual(public['auth_mode'], 'cookie')
 
     def test_checkin_claims_daily_reward_and_drops_cache(self) -> None:
         adapter = CozeAdapter()

@@ -321,9 +321,11 @@ def decrypt_payload(body_b64: str, request_pin: str, requested_at: object,
 def _account_token(account: dict) -> str:
     token = str(account.get('token') or account.get('access_token')
                 or account.get('accessToken') or '').strip()
-    if not token:
-        raise AgentV3Error('account access token is empty')
     return token
+
+
+def _account_cookie(account: dict) -> str:
+    return str(account.get('cookie') or '').strip()
 
 
 def _device_identity(account: dict) -> tuple[str, str, str]:
@@ -346,6 +348,9 @@ def build_headers(account: dict, request_pin: str | None = None,
                   accept: str = 'text/event-stream',
                   json_body: bool = True) -> dict[str, str]:
     token = _account_token(account)
+    cookie = _account_cookie(account)
+    if not token and not cookie:
+        raise AgentV3Error('account access token is empty')
     uid, dev, mid = _device_identity(account)
     version = (os.environ.get('TF_TRAE_AGENT_V3_IDE_VERSION')
                or os.environ.get('TRAE_AGENT_V3_IDE_VERSION')
@@ -363,9 +368,6 @@ def build_headers(account: dict, request_pin: str | None = None,
         'Content-Type': 'application/json' if json_body else 'application/octet-stream',
         'Accept': accept,
         'User-Agent': 'TraeClient/TTNet',
-        'Authorization': 'Cloud-IDE-JWT ' + token,
-        'X-Cloudide-Token': token,
-        'X-Ide-Token': token,
         'X-Uid': uid,
         'X-App-Id': APP_ID,
         'App-Version': version,
@@ -399,6 +401,12 @@ def build_headers(account: dict, request_pin: str | None = None,
         'X-Helios': '1:trae2api:agent',
         'X-Medusa': 'm' + uuid.uuid4().hex[:16],
     }
+    if token:
+        headers['Authorization'] = 'Cloud-IDE-JWT ' + token
+        headers['X-Cloudide-Token'] = token
+        headers['X-Ide-Token'] = token
+    else:
+        headers['Cookie'] = cookie
     if request_pin is not None:
         headers['X-Request-Pin'] = str(request_pin)
     if requested_at is not None:
@@ -1065,6 +1073,8 @@ async def build_task_body(account: dict, payload: dict, model_key: str, *,
     if not isinstance(payload, dict):
         raise AgentV3Error('payload must be an object')
     token = _account_token(account)
+    if not token and not _account_cookie(account):
+        raise AgentV3Error('account access token is empty')
     uid, device_id, _ = _device_identity(account)
     prompt, images, system_prompt = flatten_messages(payload.get('messages'))
     image_ids: list[str] = []

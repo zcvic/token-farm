@@ -111,6 +111,11 @@ def _extra_public(account: dict) -> dict:
         'has_console_token': bool(cookie),
         'console_token_preview': AccountStore.mask(cookie),
         'claw_id': str(account.get('clawId') or ''),
+        'auth_mode': 'cookie',
+        # Coze 的 user_id_str（= 字节账号新的 business uid）。和 Trae 桌面端
+        # 的 uidFusionInfo.newUid / GetUserInfo.UserID 是同一个 ID，面板/脚本
+        # 可以拿它把两边的账号认成「同一账号、同一积分池」。
+        'shared_uid': str(account.get('userId') or ''),
     }
 
 

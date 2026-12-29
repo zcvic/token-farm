@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import tempfile
 import time
 import unittest
@@ -686,6 +687,121 @@ class ChatRotationStopTest(_Base):
             '令牌失效', status=401, code='unauthorized'))
         self.assertEqual(err.status, 401)
         self.assertEqual(len(tried), 2, f'401 应换到下一个号，实际 {tried}')
+
+
+class CookieSharedAccountTest(_Base):
+    """Coze 共享 Cookie 账号：导入、选号、刷新与鉴权不走 refreshToken。"""
+
+    COOKIE = ('sessionid=abc123; sessionid_ss=abc123; uid_tt=deadbeef; '
+              'odin_tt=cafe')
+
+    def test_import_cookie_with_uid(self) -> None:
+        pub = self.adapter.import_account({
+            'uid': '1607956949108364', 'realm': 'cn',
+            'cookie': self.COOKIE, 'nickname': '共享号'})
+        self.assertEqual(pub['uid'], '1607956949108364')
+        self.assertEqual(pub['realm'], 'cn')
+        self.assertTrue(pub['has_cookie'])
+        self.assertEqual(pub['auth_mode'], 'cookie')
+        self.assertEqual(pub['shared_uid'], '1607956949108364')
+        self.assertEqual(pub['source'], 'coze')
+        self.assertNotIn('abc123', json.dumps(pub, ensure_ascii=False))
+        raw = store.read_account('1607956949108364')
+        self.assertIn('sessionid=abc123', raw['cookie'])
+        self.assertEqual(raw['token'], '')
+
+    def test_import_cookie_without_uid_probes_user_info(self) -> None:
+        fake = {'Result': {
+            'UserID': '1607956949108364',
+            'UIDFusionInfo': {'OldUID': '362158766174009',
+                              'NewUID': '1607956949108364'},
+            'ScreenName': '阿黎',
+        }}
+        with mock.patch.object(client, 'fetch_user_info_from_cookie',
+                               mock.AsyncMock(return_value=fake)) as probe:
+            pub = self.adapter.import_account({'realm': 'cn',
+                                               'cookie': self.COOKIE})
+        probe.assert_awaited_once()
+        self.assertEqual(pub['uid'], '1607956949108364')
+        self.assertEqual(pub['business_uid'], '1607956949108364')
+        self.assertEqual(pub['old_uid'], '362158766174009')
+        self.assertEqual(pub['nickname'], '阿黎')
+
+    def test_import_cookie_requires_session_and_cn_realm(self) -> None:
+        with self.assertRaises(PlatformError):
+            self.adapter.import_account({'realm': 'cn', 'cookie': 'foo=bar'})
+        with self.assertRaises(PlatformError):
+            self.adapter.import_account({'realm': 'intl', 'uid': 'u1',
+                                         'cookie': self.COOKIE})
+
+    def test_cookie_account_is_candidate(self) -> None:
+        self.adapter.import_account({'uid': '1607956949108364', 'realm': 'cn',
+                                     'cookie': self.COOKIE})
+        picked = self.adapter._candidates('glm-5.2', 'cn')
+        self.assertEqual([a['uid'] for a in picked], ['1607956949108364'])
+
+    def test_ensure_token_never_exchanges_cookie_account(self) -> None:
+        self.adapter.import_account({'uid': '1607956949108364', 'realm': 'cn',
+                                     'cookie': self.COOKIE})
+        account = store.read_account('1607956949108364')
+        with mock.patch.object(client, 'exchange_token',
+                               mock.AsyncMock(side_effect=AssertionError('不应刷新'))):
+            out = asyncio.run(self.adapter._ensure_token(account, force=True))
+        self.assertEqual(out['uid'], '1607956949108364')
+
+    def test_refresh_cookie_account_probes_and_updates(self) -> None:
+        self.adapter.import_account({'uid': '1607956949108364', 'realm': 'cn',
+                                     'cookie': self.COOKIE})
+        fake = {'Result': {'UserID': '1607956949108364', 'ScreenName': '阿黎',
+                           'NonPlainTextEmail': 'a***@example.com'}}
+        with mock.patch.object(client, 'fetch_user_info_from_cookie',
+                               mock.AsyncMock(return_value=fake)), \
+             mock.patch.object(client, 'exchange_token',
+                               mock.AsyncMock(side_effect=AssertionError('不应刷新'))):
+            pub = asyncio.run(self.adapter.refresh_account(
+                '1607956949108364', force=True))
+        self.assertEqual(pub['nickname'], '阿黎')
+        self.assertEqual(pub['email'], 'a***@example.com')
+        self.assertEqual(pub['lastRefreshError'], '')
+
+    def test_refresh_cookie_account_marks_error(self) -> None:
+        self.adapter.import_account({'uid': '1607956949108364', 'realm': 'cn',
+                                     'cookie': self.COOKIE})
+        with mock.patch.object(client, 'fetch_user_info_from_cookie',
+                               mock.AsyncMock(side_effect=PlatformError(
+                                   'not logged in', status=401,
+                                   code='unauthorized'))):
+            with self.assertRaises(PlatformError):
+                asyncio.run(self.adapter.refresh_account(
+                    '1607956949108364', force=True))
+        raw = store.read_account('1607956949108364')
+        self.assertEqual(raw['lastRefreshError'], 'not logged in')
+
+    def test_sync_shared_cookie_creates_account_without_network(self) -> None:
+        with mock.patch.object(client, 'fetch_user_info_from_cookie',
+                               mock.AsyncMock(side_effect=AssertionError(
+                                   '提供了 uid 不应再探活'))):
+            result = self.adapter.sync_shared_cookie(
+                self.COOKIE, uid='1607956949108364', nickname='阿黎')
+        self.assertTrue(result['created'])
+        self.assertEqual(result['uid'], '1607956949108364')
+        public = result['account']
+        self.assertEqual(public['auth_mode'], 'cookie')
+        self.assertEqual(public['shared_uid'], '1607956949108364')
+        self.assertEqual(public['nickname'], '阿黎')
+
+    def test_sync_shared_cookie_reuses_business_uid_account(self) -> None:
+        self.adapter.import_account({
+            'uid': '362158766174009', 'realm': 'cn', 'token': 'jwt-1',
+            'refreshToken': 'rt-1', 'businessUid': '1607956949108364'})
+        result = self.adapter.sync_shared_cookie(
+            self.COOKIE, uid='1607956949108364')
+        self.assertFalse(result['created'])
+        self.assertEqual(result['uid'], '362158766174009')
+        self.assertEqual(len(store.list_accounts()), 1)
+        raw = store.read_account('362158766174009')
+        self.assertEqual(raw['token'], 'jwt-1', '已有 JWT 账号不该被改写')
+        self.assertFalse(raw.get('cookie'))
 
 
 if __name__ == '__main__':

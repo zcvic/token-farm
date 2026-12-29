@@ -77,10 +77,11 @@ runable.com 的**网页会话 token**（手工粘贴，没有 refresh、没有�
 - **秒悟 Meoo**（`meoo/` 前缀，§25）：个人 AK 管身份 / 积分，项目 AK 走 OpenAI
   兼容网关（可现场开通），网页 Cookie 管每日登录积分；网关单请求体 1 MiB 上限，
   客户端按字节预算裁剪。
-- **Coze**（`coze/` 前缀，§26）：火山引擎 coze.cn 桌面端 Coze Claw，凭证是整段
-  `.coze.cn` 网页 Cookie（可手工粘贴，也可从本机客户端只读解密导入）；对话走
-  `select_model` → `message/chat` → 轮询 `message/list` 三步链路，额度是
-  `GET /agent/quota` 的剩余次数；没有签到端点，流式由整段回复切成 chunk。
+- **Coze**（`coze/` 前缀，§26）：火山引擎 Coze Claw / TRAE轻量版，凭证是整段
+  `.coze.cn` / `.trae.cn` 网页 Cookie（可手工粘贴，也可从本机客户端只读解密导入）；
+  对话走 `select_model` → `message/chat` → 轮询 `message/list` 三步链路，积分走
+  marketplace `credit/balance`（与 Trae 国内版同一账号 / 积分池互通），支持每日
+  登录积分签到，流式由整段回复切成 chunk。
 - **华为 DevEco Code**（`deveco/` 前缀，§27）：DevEco Studio 内置 AI 编码后端，
   凭证是 `accessToken`（Bearer）与 `jwtToken`（约 30 天，用于换发），也可从
   本机官方 CLI（`devecocli auth login`）只读导入；华为账号 OAuth 回环回调登录，
@@ -4036,6 +4037,43 @@ function calling）。
 
 模型目录 `POST /api/coze_claw/resource/get_model_list` `{claw_id}`
 给 `data.models[]`，`name` 就是线上模型名；拉不到时用内置 10 个模型兜底。
+
+### 26.4 Coze ↔ Trae 国内版：共享登录态与积分互通
+
+两代客户端（Coze 桌面端 = TRAE轻量版、Trae CN IDE）登的是同一字节账号：
+Coze `/passport/account/info/v2/` 的 `user_id_str`（如 `1607956949108364`）
+就是 Trae `uidFusionInfo.newUid` / `GetUserInfo.UserID`，Trae JWT 里的老
+`userId` 在 `uidFusionInfo.oldUid` 里。两边积分余额也是同一个钱包——实测
+Coze `credit/balance` 的 `total_remain_normalized` 与 Trae
+`ide_user_ent_usage` 的 `total_amount - consumed_amount` 完全一致；每日奖励
+则是两个入口（Coze `activity/reward` 与 Trae `checkin_credits/claim`），都
+计到同一余额。
+
+凭据不通用的是**形式**而不是账号：Trae CN 的 `iCubeAuthInfo` JWT /
+`refreshToken` 不能调 `coze.cn` / `lite.trae.cn` 接口；反过来，Coze 桌面端
+整段 Cookie（`.coze.cn` 或 1.1.55 新登录写的 `.trae.cn`）可以当 Trae 国内版
+凭据用（实测 `api.trae.cn` 的 `GetUserInfo`、签到状态、权益、`llm_raw_chat`、
+`create_agent_task` 以及 `trae-api-cn.mchost.guru` 的会话接口都认）。
+
+因此 token-farm 的 Trae 适配器支持 **Cookie 模式**（`realm=cn`）：
+
+- 导入：`POST /api/platforms/trae/accounts/import` 接受
+  `{"cookie": "sessionid=...; ...", "realm": "cn"}`，也支持整段 Cookie 直接
+  粘贴（`supports_cookie_import=true`）；没有 `uid` 时用 Cookie 调一次
+  `GetUserInfo` 取 `UserID`（融合后的 business uid）并落盘 `businessUid` /
+  `oldUid`。`GET /api/platforms/coze/accounts` 与 Trae 账号都会回
+  `shared_uid`：两边相等即同一账号、同一积分池。
+- 互通：Coze 适配器首次刷新或查积分拿到 `user_id_str` 后，会把同一份 Cookie
+  自动同步成 Trae CN 账号（`TraeAdapter.sync_shared_cookie`）；Trae 已有
+  `businessUid` / `uid` 相同的账号（比如从 Trae IDE 导入的 JWT 账号）时只复用
+  并补 `businessUid`，不重复建号、也不改原有 JWT / refreshToken。于是只导入
+  Coze 桌面端就能直接用 `traecn/<模型>`，两边积分与每日奖励共用同一账号。
+- 鉴权：没有 `token` 时 `auth_headers` / `chat_headers` / `solo_headers` /
+  agent-v3 统一发 `Cookie: ...`，不发明文 token 头；`_ensure_token` 直接跳过
+  `ExchangeToken`（不轮换 refreshToken，也就不会把本机 Trae IDE 蹬下线）；
+  「刷新」按钮变成向上游探活并补昵称。
+- 积分 / 签到 / 对话 / 目录全部复用现有 Trae 协议端点；`credits()` 与 Coze
+  返回同一余额，两个平台的每日奖励各自可领。
 
 ## 27. DevEco Code（华为 DevEco Studio 内置 AI 编码）
 

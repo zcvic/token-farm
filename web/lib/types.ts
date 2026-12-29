@@ -2483,8 +2483,16 @@ export interface PlatformAccount {
   has_project_ak?: boolean;
   /** 项目 AK 的脱敏预览（与 `token_preview` 同一口径） */
   project_ak_preview?: string;
-  /** desktop = 一键导入自本机客户端（刷新后会回写 IDE）；web = 网页登录；manual = 手工粘贴 */
-  source: 'desktop' | 'web' | 'manual';
+  /**
+   * desktop = 一键导入自本机客户端（刷新后会回写 IDE）；web = 网页登录；manual = 手工粘贴；
+   * coze = 复用 Coze 桌面端的共享登录态（Cookie 模式，无 refreshToken）。
+   */
+  source: 'desktop' | 'web' | 'manual' | 'coze';
+  /** 字节融合账号 ID（Trae businessUid == Coze user_id_str），相等即同一账号 / 积分池。 */
+  shared_uid?: string;
+  business_uid?: string;
+  old_uid?: string;
+  auth_mode?: 'token' | 'cookie';
   /**
    * 上游应用 id（豆包）：`1044603` = 桌面客户端当前 aid（旧版 `582478` 同为桌面），
    * `497858` = 网页版。

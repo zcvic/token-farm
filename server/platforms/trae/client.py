@@ -133,27 +133,48 @@ def now_iso() -> str:
 
 
 # ── 请求头 ──────────────────────────────────────────────────
+def cookie_of(account: object) -> str:
+    """账号上保存的网页 Cookie（Coze 桌面端 / TRAE 轻量版共用登录态）。"""
+    return str((account or {}).get('cookie') or '').strip()
+
+
+def uses_cookie_auth(account: object) -> bool:
+    """是否用 Cookie 鉴权（没有 access token，只有共享来的 Coze Cookie）。
+
+    这类账号没有 refreshToken、不需要刷新：上游 api.trae.cn / core 主机都
+    接受字节 Passport 会话 Cookie（实测与 JWT 等价）。带 token 的账号即使
+    同时存了 cookie，也仍走 token，保持既有行为。
+    """
+    return bool(cookie_of(account)) and not str(
+        (account or {}).get('token') or '').strip()
+
+
 def auth_headers(account: dict, realm: str | None = None) -> dict[str, str]:
     """IDE 数据面鉴权头 + 设备头。
 
     `x-ide-token` 与 `Authorization` 携带**同一个** access token（实测结论，
-    不要"顺手"换成两种 token）。
+    不要"顺手"换成两种 token）。应用 Cookie 模式（`uses_cookie_auth`）时不发
+    空的 token 头，只带 `Cookie: ...`，其余设备头完全一致。
     """
     realm = normalize_realm(realm or account.get('realm'))
     token = str(account.get('token') or '').strip()
-    if not token:
+    cookie = cookie_of(account)
+    if not token and not cookie:
         raise PlatformError('账号缺少 access token（先导入或刷新）',
                             status=401, code='no_token')
     headers = {
         'X-App-Id': APP_ID,
         'x-plugin-channel': PLUGIN_CHANNEL,
         'x-ide-version-code': REALMS[realm]['version_code'],
-        'x-ide-token': token,
-        'Authorization': f'Cloud-IDE-JWT {token}',
         'Content-Type': 'application/json',
         'Accept': 'application/json',
         'User-Agent': REALMS[realm]['ua'],
     }
+    if token:
+        headers['x-ide-token'] = token
+        headers['Authorization'] = f'Cloud-IDE-JWT {token}'
+    else:
+        headers['Cookie'] = cookie
     headers.update(fingerprint.device_headers(str(account.get('uid') or '')))
     # 网页登录（浏览器 OAuth）把令牌绑定在**授权时的设备**上：设备号 / 机器号
     # 随账号一起落盘，后续请求必须继续用它。默认的按 uid 派生值只适用于没有
@@ -191,7 +212,8 @@ def chat_headers(account: dict, realm: str | None = None) -> dict[str, str]:
     headers['Cache-Control'] = 'no-cache'
     if realm == 'intl':
         token = str(account.get('token') or '')
-        headers['Authorization'] = f'Bearer {token}'
+        if token:
+            headers['Authorization'] = f'Bearer {token}'
         headers.update(INTL_CHAT_HEADERS)
         headers['User-Agent'] = INTL_CHAT_UA
     return headers
@@ -866,6 +888,31 @@ async def fetch_user_info(account: dict, token: str, *, realm: str | None = None
         'x-cloudide-token': str(token or ''),
     }
     # 国际版客户端上报的是当前版本（3.6.x）；国内版保持历史值。
+    ide_version = INTL_IDE_VERSION if realm == 'intl' else IDE_VERSION
+    body = {'ReqSource': 'IDE', 'IDEVersion': ide_version,
+            'GetUIDFusionInfo': True}
+    parsed = await _request_hosts(account, realm, realm_hosts(realm, 'ug'),
+                                  PATH_GET_USER_INFO, body, timeout, headers,
+                                  auth=False)
+    return parsed if isinstance(parsed, dict) else {}
+
+
+async def fetch_user_info_from_cookie(account: dict, *, realm: str | None = None,
+                                     timeout: float = 30) -> dict:
+    """Cookie 模式的 GetUserInfo：用 Coze 桌面端 Cookie 取账号资料与融合 UID。
+
+    与 `fetch_user_info` 同一端点，只是把鉴权从 `x-cloudide-token` 换成
+    `Cookie`。返回值里 `Result.UserID` 是融合后的 business uid（与 Coze 的
+    `user_id_str` 相同），`Result.UIDFusionInfo` 给出 old/new uid 映射。
+    """
+    realm = normalize_realm(realm or account.get('realm'))
+    cookie = cookie_of(account)
+    if not cookie:
+        raise PlatformError('账号缺少共享 Cookie', status=401, code='no_token')
+    headers = {
+        'Content-Type': 'application/json',
+        'Cookie': cookie,
+    }
     ide_version = INTL_IDE_VERSION if realm == 'intl' else IDE_VERSION
     body = {'ReqSource': 'IDE', 'IDEVersion': ide_version,
             'GetUIDFusionInfo': True}
@@ -1675,7 +1722,8 @@ def solo_headers(account: dict) -> dict[str, str]:
     `fingerprint.normalize_device_id` 归一，保持同一账号稳定。
     """
     token = str(account.get('token') or '').strip()
-    if not token:
+    cookie = cookie_of(account)
+    if not token and not cookie:
         raise PlatformError('账号缺少 access token（先导入或刷新）',
                             status=401, code='no_token')
     uid = str(account.get('uid') or '')
@@ -1687,9 +1735,6 @@ def solo_headers(account: dict) -> dict[str, str]:
         'Accept': 'text/event-stream',
         'Content-Type': 'application/json',
         'User-Agent': REALMS['cn']['ua'],
-        'Authorization': f'Cloud-IDE-JWT {token}',
-        'X-Cloudide-Token': token,
-        'X-Ide-Token': token,
         'X-Uid': uid,
         'X-Machine-Id': device_headers['X-Machine-Id'],
         'X-App-Id': APP_ID,
@@ -1706,6 +1751,12 @@ def solo_headers(account: dict) -> dict[str, str]:
         'X-Device-Cpu': fingerprint.cpu_brand(),
         'Request-Traffic-Type': 'prod',
     }
+    if token:
+        headers['Authorization'] = f'Cloud-IDE-JWT {token}'
+        headers['X-Cloudide-Token'] = token
+        headers['X-Ide-Token'] = token
+    else:
+        headers['Cookie'] = cookie
     if device_id:
         headers['X-Device-Id'] = device_id
     return headers

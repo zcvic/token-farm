@@ -435,8 +435,13 @@ def public_account(account: dict) -> dict:
     # 来源：三类写入路径各自显式标注，老文件没有该字段时按 desktopPath 推断。
     # `web` = 网页登录（浏览器授权后兑换落盘）。
     source = str(account.get('source') or '')
-    if source not in ('desktop', 'manual', 'web'):
+    if source not in ('desktop', 'manual', 'web', 'coze'):
         source = 'desktop' if account.get('desktopPath') else 'manual'
+    token = str(account.get('token') or '')
+    cookie = str(account.get('cookie') or '')
+    uses_cookie = bool(cookie) and not token
+    shared_uid = str(account.get('businessUid') or account.get('sharedUid')
+                     or (uid if uses_cookie else ''))
     return {
         'platform': 'trae',
         'uid': uid,
@@ -463,11 +468,19 @@ def public_account(account: dict) -> dict:
         'cooling_reason': str(account.get('coolingReason') or '') if cool_until else '',
         'expiredAt': expired_at,
         'refreshExpiredAt': str(account.get('refreshExpiredAt') or ''),
-        'has_token': bool(account.get('token')),
+        'has_token': bool(token or cookie),
         'has_refresh_token': bool(account.get('refreshToken')),
+        # 共享 Coze 登录态的账号：没有 JWT / refreshToken，只带网页 Cookie。
+        # `has_token` 仍为真（前端把「有凭据」统一按这个位渲染），真实鉴权方式
+        # 看 `auth_mode`；Cookie 明文永不出现在这里（`token_preview` 只给尾四位）。
+        'has_cookie': bool(cookie),
+        'auth_mode': 'cookie' if uses_cookie else 'token',
+        'shared_uid': shared_uid,
+        'business_uid': str(account.get('businessUid') or ''),
+        'old_uid': str(account.get('oldUid') or ''),
         # 设备私钥只报「有没有」，不给任何形状（长度/前缀都会成为指纹）。
         'has_device_key': bool(account.get('deviceKeyPEM')),
-        'token_preview': mask_token(account.get('token')),
+        'token_preview': mask_token(token or cookie),
         # 来源：三类写入路径各自显式标注，老文件没有该字段时按 desktopPath 推断。
         # `web` = 网页登录（浏览器授权后兑换落盘）。
         'source': source,

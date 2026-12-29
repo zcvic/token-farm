@@ -2009,7 +2009,9 @@ export function PlatformAccountsPanel({
                             ? t('platforms.sourceDesktop')
                             : a.source === 'web'
                               ? t('platforms.sourceWeb')
-                              : t('platforms.sourceManual')}
+                              : a.source === 'coze'
+                                ? t('platforms.sourceCoze')
+                                : t('platforms.sourceManual')}
                         </Badge>
                       </TableCell>
                       <TableCell className="pr-4">

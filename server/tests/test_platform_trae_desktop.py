@@ -111,6 +111,25 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(account['email'], 'a@example.com')
         self.assertEqual(account['desktopPath'], str(self.storage))
 
+    def test_read_accounts_captures_uid_fusion(self) -> None:
+        # 字节账号融合信息：oldUid 是 JWT 里的老 uid，newUid == Coze 的
+        # user_id_str；留给面板识别 Coze / Trae 同一账号、同一积分池。
+        self._write_storage({
+            'iCubeAuthInfo://icube.cloudide': icube.encode(_body(
+                uidFusionInfo={
+                    'businessUid': '1607956949108364',
+                    'oldUid': '1839902393428953',
+                    'newUid': '1607956949108364',
+                    'businessStatus': 3,
+                }))})
+        account = desktop.read_accounts()[0]
+        self.assertEqual(account['businessUid'], '1607956949108364')
+        self.assertEqual(account['oldUid'], '1839902393428953')
+        public = store.public_account(account)
+        self.assertEqual(public['shared_uid'], '1607956949108364')
+        self.assertEqual(public['business_uid'], '1607956949108364')
+        self.assertEqual(public['old_uid'], '1839902393428953')
+
     def test_read_devices_include_storage_uid(self) -> None:
         self._write_storage({
             'iCubeAuthInfo://icube.cloudide': icube.encode(_body(

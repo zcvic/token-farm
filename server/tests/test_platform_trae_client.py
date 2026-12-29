@@ -3153,5 +3153,74 @@ class CheckinPackTest(unittest.TestCase):
         self.assertEqual(client._beijing_day_key(when.timestamp()), '20261118')
 
 
+class CookieAuthHeaderTest(unittest.TestCase):
+    """Coze 共享 Cookie 模式的请求头：只带 Cookie，不发空 token 头。"""
+
+    COOKIE = 'sessionid=abc123; sessionid_ss=abc123; uid_tt=def456'
+
+    def test_cookie_only_auth_headers(self) -> None:
+        account = {'uid': '1607956949108364', 'realm': 'cn',
+                   'cookie': self.COOKIE}
+        self.assertTrue(client.uses_cookie_auth(account))
+        headers = client.auth_headers(account, 'cn')
+        self.assertEqual(headers['Cookie'], self.COOKIE)
+        self.assertNotIn('Authorization', headers)
+        self.assertNotIn('x-ide-token', headers)
+        self.assertEqual(headers['X-App-Id'], '6eefa01c-1036-4c7e-9ca5'
+                                               '-d891f63bfcd8')
+
+    def test_token_still_wins_when_both_present(self) -> None:
+        account = {'uid': 'u1', 'realm': 'cn', 'token': 'tok-123',
+                   'cookie': self.COOKIE}
+        self.assertFalse(client.uses_cookie_auth(account))
+        headers = client.auth_headers(account, 'cn')
+        self.assertEqual(headers['x-ide-token'], 'tok-123')
+        self.assertEqual(headers['Authorization'], 'Cloud-IDE-JWT tok-123')
+        self.assertNotIn('Cookie', headers)
+
+    def test_missing_both_raises(self) -> None:
+        with self.assertRaises(PlatformError) as ctx:
+            client.auth_headers({'uid': 'u1', 'realm': 'cn'}, 'cn')
+        self.assertEqual(ctx.exception.code, 'no_token')
+
+    def test_chat_and_solo_headers_accept_cookie(self) -> None:
+        account = {'uid': '1607956949108364', 'realm': 'cn',
+                   'cookie': self.COOKIE}
+        chat = client.chat_headers(account, 'cn')
+        self.assertEqual(chat['Cookie'], self.COOKIE)
+        self.assertNotIn('Authorization', chat)
+        solo = client.solo_headers(account)
+        self.assertEqual(solo['Cookie'], self.COOKIE)
+        self.assertNotIn('Authorization', solo)
+        self.assertEqual(solo['X-Uid'], '1607956949108364')
+
+    def test_agent_v3_headers_accept_cookie(self) -> None:
+        from server.platforms.trae import agent_v3
+        account = {'uid': '1607956949108364', 'realm': 'cn',
+                   'cookie': self.COOKIE}
+        headers = agent_v3.build_headers(account)
+        self.assertEqual(headers['Cookie'], self.COOKIE)
+        self.assertNotIn('Authorization', headers)
+        self.assertNotIn('X-Ide-Token', headers)
+        # 带 token 的旧账号保持原样。
+        tok = agent_v3.build_headers({
+            'uid': 'u1', 'realm': 'cn', 'token': 'tok-1'})
+        self.assertEqual(tok['Authorization'], 'Cloud-IDE-JWT tok-1')
+        self.assertNotIn('Cookie', tok)
+
+    def test_fetch_user_info_from_cookie_sends_cookie(self) -> None:
+        account = {'uid': 'u1', 'realm': 'cn', 'cookie': self.COOKIE}
+        fake = {'Result': {'UserID': '1607956949108364',
+                           'UIDFusionInfo': {'OldUID': '362158766174009'}}}
+        with mock.patch.object(client, '_request_hosts',
+                               mock.AsyncMock(return_value=fake)) as sent:
+            out = _run(client.fetch_user_info_from_cookie(account))
+        self.assertEqual(out, fake)
+        headers = sent.call_args.args[6]
+        self.assertEqual(headers['Cookie'], self.COOKIE)
+        self.assertNotIn('x-cloudide-token', headers)
+        self.assertFalse(sent.call_args.kwargs.get('auth', True))
+
+
 if __name__ == '__main__':
     unittest.main()

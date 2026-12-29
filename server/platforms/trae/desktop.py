@@ -208,6 +208,14 @@ def _account_from_body(body: dict, hint: str) -> dict:
     inner = body.get('account') if isinstance(body.get('account'), dict) else {}
     uid = str(body.get('userId') or body.get('uid')
               or inner.get('userId') or inner.get('uid') or '').strip()
+    fusion = body.get('uidFusionInfo') if isinstance(
+        body.get('uidFusionInfo'), dict) else {}
+    # 字节账号融合：Trae 老 uid (`oldUid`, 同时出现在 JWT 载荷里) 与融合后的
+    # business uid (`newUid` / `businessUid`, 等于 Coze 的 user_id_str) 是同一
+    # 个账号。留着它，面板就能把 Coze / Trae 两边认成同一账号、同一积分池。
+    business_uid = str(fusion.get('businessUid') or fusion.get('BusinessUID')
+                       or fusion.get('newUid') or fusion.get('NewUID') or '')
+    old_uid = str(fusion.get('oldUid') or fusion.get('OldUID') or '')
     region = body.get('userRegion') if isinstance(body.get('userRegion'), dict) else {}
     region_code = str(region.get('region') or region.get('_aiRegion') or '').upper()
     host = str(body.get('host') or '')
@@ -227,6 +235,8 @@ def _account_from_body(body: dict, hint: str) -> dict:
         'realm': realm,
         'region': region_code,
         'api': host,
+        'businessUid': business_uid,
+        'oldUid': old_uid,
         'token': str(body.get('token') or ''),
         'refreshToken': str(body.get('refreshToken') or ''),
         'expiredAt': str(body.get('expiredAt') or ''),
