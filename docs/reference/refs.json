@@ -405,6 +405,18 @@
       ],
       "note": "协议事实来自两个 MIT 社区实现：Practice019/magpie-quwork（登录 / 续期 / 签到 / 积分三桶 / 模型目录最全）与 Haruka06317/dsh-connect-quwork（本机 sqlite / DSH 凭据读取与自动签到实测）。两者都是 OpenCode / DSH 插件形态，本仓只取协议事实并原生重写，不 vendor 源码。未 pin 远端提交号，故登记为 local；升级时按 docs/reference 约定重取核对。"
     },
+    "ccode": {
+      "kind": "local",
+      "ref": "docs/reference/ccode-ref.txt",
+      "source": "community-protocol-notes",
+      "version": "2026-12-03",
+      "checked": "2026-12-28",
+      "adapter": "server/platforms/ccode",
+      "tests": [
+        "server/tests/test_platform_ccode_adapter.py"
+      ],
+      "note": "协议事实来自两个 MIT 社区实现 aqiu817/magpie-ccode（chat 门槛、目录 / 额度 / 用量映射与 free key 真机 fixture）与 top728272-oss/magpie-ccode（地址、限流默认值、含 -free 孪生的静态兜底目录），并以 dawn1115/opencode-ccode-auth 与 serein772/dsh-ccode 交叉核对 API key 登录口径。四者都是插件形态，本仓只取协议事实并原生重写，不 vendor 源码。未 pin 远端提交号，故登记为 local；升级时按 docs/reference 约定重取核对。"
+    },
     "inkstone": {
       "ref": "docs/reference/inkstone-ref.txt",
       "repo": "https://github.com/magpie-community/plugins",
@@ -591,6 +603,36 @@
         "server/tests/test_platform_officeace_adapter.py"
       ],
       "note": "AK/SK 形态（SDK-HMAC-SHA256）的交叉核对，用于确认 CLAW 域两个端点（权限校验 / 接入模型）的签名与请求头"
+    },
+    "dtmaas/magpie": {
+      "ref": "docs/reference/dtmaas-ref.txt",
+      "repo": "https://github.com/ikashana/magpie-dtmaas-auth",
+      "branch": "main",
+      "anchor": "58d190eb18d8ba4595b8360dcd8809ac699af729",
+      "checked": "58d190eb18d8ba4595b8360dcd8809ac699af729",
+      "adapter": "server/platforms/dtmaas",
+      "tests": [
+        "server/tests/test_platform_dtmaas_adapter.py"
+      ],
+      "watch": [
+        "index.mjs"
+      ],
+      "note": "主参考：API Key 对话、分页模型目录与公开目录富化（限时免费 / 读图 / 非对话过滤）、Ling SSE 缺 [DONE] 修复、控制台 Cookie 查 Credits。有意不跟：浏览器 CDP 自动登录、Set-Cookie 会话轮换写回、跨进程磁盘用量缓存。"
+    },
+    "dtmaas/credits": {
+      "ref": "docs/reference/dtmaas-ref.txt",
+      "repo": "https://github.com/LxxfyHcc/dsh-antdigital-credits",
+      "branch": "main",
+      "anchor": "9845c0ac578ac582730f29476f5c94dba8531c2d",
+      "checked": "9845c0ac578ac582730f29476f5c94dba8531c2d",
+      "adapter": "server/platforms/dtmaas",
+      "tests": [
+        "server/tests/test_platform_dtmaas_adapter.py"
+      ],
+      "watch": [
+        "index.js"
+      ],
+      "note": "控制台会话协议：Cookie 归一化（逐行非回溯）、userInfo 递归找 tenantId、credit/plan/overview 字段口径与缺失推导、会话失效判定（401/403/3xx/HTML/10002/Forbidden/verifyUserSession）、activePackages 与 nearestExpireDays 到期口径。"
     }
   }
 }

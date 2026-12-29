@@ -338,7 +338,7 @@ export function AddAccountDialog({
       setMessage(errText(e));
     }
   }, [onOpenChange, onSuccess, stopPoll, realm, region, proxy, t, upstreamId,
-      target?.uid]);
+      target?.uid, target?.nickname]);
 
   useEffect(() => {
     if (open && routesReady) {
