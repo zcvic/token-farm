@@ -143,7 +143,7 @@ class GitAttributesTest(unittest.TestCase):
         for path in _ROOT.rglob('*.ps1'):
             parts = set(path.parts)
             if parts & {'.git', 'node_modules', '.next', '.tools', '.runtime', 'dist',
-                        '.venv', 'venv'}:
+                        '.venv', '.venv-ci', 'venv'}:
                 continue
             if not path.read_bytes().startswith(bytes([0xEF, 0xBB, 0xBF])):
                 offenders.append(str(path.relative_to(_ROOT)))

@@ -209,6 +209,11 @@ sse 框架上的接线）、`cmd/server` 对新 handler 配置字段的接线、
 说明：基线 v2.17.0 明确移除的服务端拒绝后改写/重放（内容抢救 e2e、首帧否决
 HeadVetoError）按上游新策略保留基线语义，对应本仓 e2e 用例保留跳过与说明；
 `internal/upstream/headkeepalive_test.go` 中依赖 HeadVetoError 的用例已移除。
+补充：`upstream/scripts/` 的 Python 任务脚本（`task_common.py`、`task_runner.py`、
+`school_open_day_2026.py`、`scripts/device-token/` 等）沿用本仓版本，未采用基线的
+重写版——基线版删除了本仓面板测试依赖的 429 重试、领奖回读、mp 口径回落、技能分享
+等行为；后续合并基线脚本改动时需按本仓语义回贴。
+
 此后上游出新版按 3.1 节流程：刷新 `wb2a/base` 后 merge 进 fork 分支即可。
 
 ## 6. 风险与取舍

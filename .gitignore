@@ -4,6 +4,7 @@ out/
 __pycache__/
 *.py[cod]
 .venv/
+.venv-ci/
 venv/
 
 # 敏感数据与运行时数据
