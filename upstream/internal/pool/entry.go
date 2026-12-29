@@ -34,18 +34,22 @@ const breakerReason = "upstream circuit breaker open"
 
 // Status 单个账号对外暴露的状态（脱敏）。
 type Status struct {
-	RefreshRisk   *RefreshRiskStatus `json:"refresh_risk,omitempty"`
-	UID           string             `json:"uid"`
-	Realm         string             `json:"realm,omitempty"`
-	Nickname      string             `json:"nickname,omitempty"`
-	Credits       int64              `json:"credits"`
-	CreditReserve int64              `json:"credit_reserve"`
-	Cooling       bool               `json:"cooling"`
-	CoolKind      string             `json:"cool_kind,omitempty"`
-	CoolRemaining int64              `json:"cool_remaining_sec,omitempty"`
-	Until         time.Time          `json:"until,omitempty"`
-	Reason        string             `json:"reason,omitempty"`
-	SoftStreak    int                `json:"soft_streak,omitempty"` // 连续软冷却次数（指数退避指数，见 entry.softStreak）
+	RefreshRisk *RefreshRiskStatus `json:"refresh_risk,omitempty"`
+	UID         string             `json:"uid"`
+	Realm       string             `json:"realm,omitempty"`
+	// Domain 凭证签发主机（auth 文件里的 domain 原值，如 www.codebuddy.cn /
+	// www.workbuddy.cn / www.workbuddy.ai）。同一 realm 下可能混着多个签发方，
+	// 上游清退按签发方整批扫；状态接口只有 realm 时分不出「哪一批没了」。
+	Domain        string    `json:"domain,omitempty"`
+	Nickname      string    `json:"nickname,omitempty"`
+	Credits       int64     `json:"credits"`
+	CreditReserve int64     `json:"credit_reserve"`
+	Cooling       bool      `json:"cooling"`
+	CoolKind      string    `json:"cool_kind,omitempty"`
+	CoolRemaining int64     `json:"cool_remaining_sec,omitempty"`
+	Until         time.Time `json:"until,omitempty"`
+	Reason        string    `json:"reason,omitempty"`
+	SoftStreak    int       `json:"soft_streak,omitempty"` // 连续软冷却次数（指数退避指数，见 entry.softStreak）
 	// 版本配置暂不可路由，独立于账号停用和冷却。
 	RealmUnavailable bool `json:"realm_unavailable,omitempty"`
 	// RateLimitedModels 当前仍在限额的模型列表（issue #36 限额台账）。
@@ -82,7 +86,11 @@ type Status struct {
 	ConsecutiveFails int       `json:"consecutive_fails"`
 	DegradeUntil     time.Time `json:"degrade_until,omitempty"` // 连败降权截止（非零且未过 = 降权中）
 	// 运行态（不持久化）：在途请求数 + 熔断器状态。
-	InFlight     int       `json:"in_flight"`
+	InFlight int `json:"in_flight"`
+	// InFlightMax 单账号在途上限（按 realm 分档，见 inFlightLimit）。
+	// 0/负 = 不限。透出给面板是为了让「在途 3」有意义——光看 3 不知道离满还有多远，
+	// 也不明白「为什么这个号突然分不到流量」（撞满被 selectable 排除）。
+	InFlightMax  int       `json:"in_flight_max"`
 	BreakerFails int       `json:"breaker_fails"`
 	BreakerUntil time.Time `json:"breaker_until,omitempty"`
 }

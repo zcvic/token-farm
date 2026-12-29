@@ -75,3 +75,15 @@ func TestCreditFloorReleasesStickyBelowFloor(t *testing.T) {
 		t.Fatal("达到保底后粘性应恢复")
 	}
 }
+
+// 负数与 0 等价 = 关闭：调用方传负值不应把账号挡在池外。
+func TestCreditFloorNegativeDisables(t *testing.T) {
+	p := New("")
+	defer p.Close()
+	p.Add(&auth.Auth{UID: "low"})
+	p.SetCredits("low", 1)
+	p.SetCreditFloor(-5)
+	if got := p.Pick(""); got == nil || got.UID != "low" {
+		t.Fatalf("负值应等同关闭，got %+v", got)
+	}
+}

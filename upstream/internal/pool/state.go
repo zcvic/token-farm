@@ -653,6 +653,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		// 条目），运维据此自查「为什么总选它」；只读遍历零风险，过期即消失。
 		ModelCosts:       p.modelCostsStatusLocked(e, now),
 		Realm:            e.a.NativeRealm(),
+		Domain:           e.a.DomainValue(),
 		RealmUnavailable: !e.a.RealmAllowed(),
 		Nickname:         e.a.Nickname,
 		Credits:          e.credits,
@@ -673,6 +674,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		Until:            e.accountUntil(),
 		SoftStreak:       e.softStreak,
 		InFlight:         int(e.inFlight.Load()),
+		InFlightMax:      p.inFlightLimit(e),
 		BreakerFails:     e.fails,
 		BreakerUntil:     e.breakerUntil,
 	}
