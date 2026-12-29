@@ -105,17 +105,31 @@ git merge wb2a/base
 1. **先落底座**：把 4.1 的上游新模块原样带入（`resource_summary.go`、`credit_reserve*.go`、
    `auth/storage.go`、`refresh_generation.go`、`pool/availability.go`、
    `cmd/server/single_account_reload.go`）。这些是上游其余改动的编译前提。
-2. **再切主文件**：`client.go` / `handler.go` / `pick.go` / `state.go` / `config.go` /
-   `scheduler.go` 以**上游版为底**，把 4.3 列出的本仓定制逐段回贴（我们的改动多集中在
-   固定几处，回贴成本可控）；每回贴一块就 `go build ./...`。
-3. **本仓独有模块**（4.2）跟随编译错误改引用点（例如 `cst` 与上游 `softRateResetLoc`
+2. **先切 `client.go` + `headers.go`（含设备令牌子系统）**：本仓的 `device_token.go`
+   是上游的**超集**（多出 `intl` 开关、`device_token_max_len`、内置 SDK 供给器与推送
+   槽位），它依赖 `client.go` 里的 `dtPushMu` / `dtPushByUID` / `dtPushGlobal` / `dtFeed`
+   字段，而 `headers.go` 在基线里也有一份 `resolveDeviceToken`。所以「设备令牌」不能
+   单独成批，必须和这两个文件一起合：先并 `resolveDeviceToken`，再补 Client 字段与
+   feeder，最后接 `config.go`（`device_token_intl` / `_max_len` / `_sdk_dir` / `_node`）
+   与 `main.go` / `proxy_reload.go` 的 `SetDeviceTokenConfig` / `ConfigureDeviceTokenFeeder`
+   / `RunDeviceTokenFeeder`。
+3. **其余核心文件**：`handler.go` / `pick.go` / `state.go` / `config.go` / `scheduler.go`
+   以**上游版为底**，把 4.3 列出的本仓定制逐段回贴；每回贴一块就 `go build ./...`。
+4. **本仓独有模块**（4.2）跟随编译错误改引用点（例如 `cst` 与上游 `softRateResetLoc`
    并存时只保留一套）。
-4. **丢掉重复实现**：上游已同构的能力（资源汇总、保活窗口、签到安全等）删掉本仓
+5. **丢掉重复实现**：上游已同构的能力（资源汇总、保活窗口、签到安全等）删掉本仓
    旧写法，避免两套逻辑漂移——这一步会让 `wb2a/fork` 的 diff 显著变小。
-5. **验收**：`go build ./... && go vet ./... && go test ./... -count=1`（本仓与上游两套
+6. **验收**：`go build ./... && go vet ./... && go test ./... -count=1`（本仓与上游两套
    测试都在），再做 CN/GL 双版本真机冒烟（登录/对话/签到/积分）。
-6. **收尾**：`main` 的 `upstream/` 换成 `wb2a/fork` 的树 → 发版；此后每批上游更新
+7. **收尾**：`main` 的 `upstream/` 换成 `wb2a/fork` 的树 → 发版；此后每批上游更新
    只需 3.1 的三步。
+
+### 已落地的批次（`wb2a/port` 分支）
+
+| 批次 | 内容 | 结论 |
+|---|---|---|
+| 第 1 批（`7af38736`） | `internal/cst`、`cmd/server/hidden_models.go`、`internal/upstream/usage_alias.go` | `cst`/`hidden_models` 直接可用；`usage_alias` 需把调用点接回上游 `sse.go` 的 `Aggregate` 与逐帧 `NormalizeFrame`；`proxies_json.go` **丢弃**（上游 `routes_file.go` 已有同名 `ProxyTable`） |
+| 第 2 批（尝试后回退） | 设备令牌供给器 | 与 `client.go`/`headers.go` 强耦合，按上面第 2 条并入同批处理，不单独提交 |
 
 ## 6. 风险与取舍
 
