@@ -39,6 +39,8 @@ type chatEvent struct {
 	obj     map[string]any
 	failure *Error
 	comment bool
+	raw     string      // 注释行原文（心跳透传用；已做脱敏判断）
+	rest    []chatEvent // 粘帧拆分后的后续事件
 }
 
 // nextSSEFrame 对两种输出使用同一协议边界。常见单行 JSON 读到即返回，
@@ -74,7 +76,7 @@ func nextSSEFrame(r *bufio.Reader) (chatEvent, error) {
 			continue
 		}
 		if strings.HasPrefix(line, ":") && parts.Len() == 0 && !namedError {
-			return chatEvent{comment: true}, nil
+			return chatEvent{comment: true, raw: line}, nil
 		}
 		data, ok := strings.CutPrefix(line, "data:")
 		if !ok {
@@ -108,6 +110,25 @@ func nextSSEFrame(r *bufio.Reader) (chatEvent, error) {
 		if json.Unmarshal([]byte(data), &obj) == nil && obj != nil {
 			return classifySSEFrame(data, obj, namedError), nil
 		}
+		// 粘帧（issue #197）：一个 data 行塞了多个 JSON 对象。拆开后逐个作为
+		// 独立事件处理，后续事件通过 rest 队列交给调用方。
+		if looksLikeJSON(data) {
+			if parts := splitConcatenatedJSON(data); len(parts) > 1 {
+				events := make([]chatEvent, 0, len(parts))
+				for _, one := range parts {
+					var o map[string]any
+					if json.Unmarshal([]byte(one), &o) != nil || o == nil {
+						events = nil
+						break
+					}
+					events = append(events, classifySSEFrame(one, o, namedError))
+				}
+				if len(events) > 0 {
+					events[0].rest = events[1:]
+					return events[0], nil
+				}
+			}
+		}
 		if strings.HasPrefix(data, "{") {
 			parts.WriteString(data)
 			continue
@@ -117,6 +138,21 @@ func nextSSEFrame(r *bufio.Reader) (chatEvent, error) {
 		}
 		return chatEvent{data: data}, nil
 	}
+}
+
+// nextQueuedFrame 取出下一个事件：优先消费粘帧拆分留下的后续事件。
+func nextQueuedFrame(queue *[]chatEvent, r *bufio.Reader) (chatEvent, error) {
+	if len(*queue) > 0 {
+		ev := (*queue)[0]
+		*queue = (*queue)[1:]
+		return ev, nil
+	}
+	ev, err := nextSSEFrame(r)
+	if err == nil && len(ev.rest) > 0 {
+		*queue = append(*queue, ev.rest...)
+		ev.rest = nil
+	}
+	return ev, err
 }
 
 // 只检查顶层明确的错误信封，正常 choices（含用户文本和工具参数）绝不参与判定。

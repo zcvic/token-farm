@@ -53,10 +53,10 @@ var contextCapFallback = map[string]contextCap{
 	"kimi-k2.8-preview": {context: 1048576, maxOutput: 0},      // models.dev（Kimi K2.8 Preview 1M；输出上限未收录，省略）
 
 	// ---- MiniMax / 混元（tencent）----
-	"minimax-m3":   {context: 512000, maxOutput: 512000},  // 实测（CN 512K）；输出 models.dev 共识 512000
-	"hy3":          {context: 192000, maxOutput: 64000},   // 实测（CN 192K/64K，repo hy3 抓取样本同值）
-	"hy3-preview":  {context: 262144, maxOutput: 64000},   // models.dev（共识 262144/64000）
-	"hy4-preview":  {context: 1000000, maxOutput: 64000},  // 实测外推 + models.dev（~1M/64000）
+	"minimax-m3":    {context: 512000, maxOutput: 512000}, // 实测（CN 512K）；输出 models.dev 共识 512000
+	"hy3":           {context: 192000, maxOutput: 64000},  // 实测（CN 192K/64K，repo hy3 抓取样本同值）
+	"hy3-preview":   {context: 262144, maxOutput: 64000},  // models.dev（共识 262144/64000）
+	"hy4-preview":   {context: 1000000, maxOutput: 64000}, // 实测外推 + models.dev（~1M/64000）
 	"hy4-preview-x": {context: 1000000, maxOutput: 64000}, // 实测外推（1M）；输出同族 hy4-preview 估算
 
 	// ---- DeepSeek 家族 ----
@@ -76,6 +76,40 @@ var contextCapFallback = map[string]contextCap{
 
 	// ---- global 域路由别名/别名模型 ----
 	"auto": {context: 168000, maxOutput: 0}, // 实测外推（fork global 静态表 168K）；输出上限未知，省略
+
+	// ---- WorkBuddy 5.11.3 product.json 在售 chat 模型补全（2026-12 复核安装包）----
+	// 以下模型在 5.11.3 的 cli/product.json 里在售（supportsToolCall=true），但本表原先
+	// 未收录，远端零值时会错误落到 1M 兜底。context 取 product.json 的 maxInputTokens，
+	// 与既有 fork 实测 / models.dev 值口径一致。
+	//
+	// maxOutput 一律留 0（省略）：product.json 的 maxOutputTokens 是客户端单次请求上限，
+	// 不是模型真实最大输出（例：kimi-k2.6 标 32000，实际 262144；glm-5.3 标 64000，实际
+	// 131072），据此写死会低估输出能力，违反本文件「输出上限未知即省略」的口径。
+	"default":                {context: 200000, maxOutput: 0},  // Default
+	"default-1.1":            {context: 200000, maxOutput: 0},  // Claude-3.7-Sonnet 别名
+	"default-1.2":            {context: 200000, maxOutput: 0},  // Claude-4.0-Sonnet 别名
+	"deepseek-v3-2-volc":     {context: 96000, maxOutput: 0},   // DeepSeek-V3.2
+	"deepseek-v3-1-volc":     {context: 96000, maxOutput: 0},   // DeepSeek-V3-1-Terminus
+	"deepseek-v3-1-lkeap":    {context: 96000, maxOutput: 0},   // DeepSeek-V3-1
+	"deepseek-v3-1":          {context: 96000, maxOutput: 0},   // DeepSeek-V3.1
+	"deepseek-v3-0324-lkeap": {context: 112000, maxOutput: 0},  // DeepSeek-V3-0324
+	"deepseek-r1-0528-lkeap": {context: 96000, maxOutput: 0},   // DeepSeek-R1-0528
+	"minimax-m2.5":           {context: 200000, maxOutput: 0},  // MiniMax-M2.5
+	"minimax-m2.7":           {context: 200000, maxOutput: 0},  // MiniMax-M2.7
+	"minimax-m3-pay":         {context: 512000, maxOutput: 0},  // MiniMax-M3
+	"glm-5.3-flashx":         {context: 1000000, maxOutput: 0}, // GLM-5.3-FlashX
+	"glm-5.0":                {context: 200000, maxOutput: 0},  // GLM-5.0
+	"glm-5.0-turbo":          {context: 200000, maxOutput: 0},  // GLM-5.0-Turbo
+	"glm-4.7":                {context: 200000, maxOutput: 0},  // GLM-4.7
+	"glm-4.6":                {context: 168000, maxOutput: 0},  // GLM-4.6
+	"glm-4.6v":               {context: 128000, maxOutput: 0},  // GLM-4.6V
+	"kimi-k3-2":              {context: 1000000, maxOutput: 0}, // Kimi-K3
+	"kimi-k2-thinking":       {context: 256000, maxOutput: 0},  // Kimi-K2-Thinking
+	"kimi-k2-instruct-taiji": {context: 31000, maxOutput: 0},   // Kimi-K2
+	"hy3-x":                  {context: 192000, maxOutput: 0},  // Hy3
+	"hunyuan-chat":           {context: 128000, maxOutput: 0},  // Hunyuan-Turbos
+	"hunyuan-2.0-thinking":   {context: 128000, maxOutput: 0},  // Hunyuan-2.0-Thinking
+	"hunyuan-2.0-instruct":   {context: 128000, maxOutput: 0},  // Hunyuan-2.0-Instruct
 }
 
 // ContextWindowListing 模型在 /v1/models 的 context_length（三级查找）：

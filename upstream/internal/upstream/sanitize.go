@@ -23,6 +23,14 @@ var sanitizeFeatures = []string{
 	"11128",                                           // 上游反探测：裸数字错误码
 	"workspace root",                                  // DSH file-reference 提示词（上游 2026-10-27 新增词，见 CangShui/workbuddy-gateway#28）
 	"Tokens prefixed with @",                          // DSH file-reference 提示词首句（issue #321）
+	"You are an interactive agent in TraeCode",        // Trae 自述句（截断前缀即可命中）
+	// DSH 文件工具指导段（2026-12-15/16 国内站新增的「指令文本指纹」，见
+	// sanitizeDshToolGuidance）。用强特征短语做门控，命中才进入段落摘除。
+	"non-zero exits are reported as",
+	"not shell commands like cat",
+	"prefer apply_patch over separate edit calls",
+	"not shell find",
+	"not shell grep",
 }
 
 // sanitizeExtraFeatures 运行期从 config 追加的特征（features.sanitize_extra_features）。
@@ -63,6 +71,14 @@ var sanitizeKvRe = regexp.MustCompile(`(?i)\bcc_[a-z0-9_]+=[^;\n]*;?\s*`)
 // 注意仍要求 "You are Claude Code, " 前缀，不做更宽的子串替换，
 // 以免误伤 TestExactMatchOnlyVariantNotTouched 所保护的零散文本。
 var sanitizeRewrites = [][2]string{
+	{
+		// TraeCode 自述首句（2026-11-24 workbuddy2api-hub 本机 CN 号池实测）：
+		//   You are an interactive agent in TraeCode that helps the USER ...
+		// 上游按「interactive agent in TraeCode」这一连续短语判非官方渠道，命中即
+		// 400 11-128。只删掉 "in TraeCode" 这一段，句子其余部分原样保留。
+		"You are an interactive agent in TraeCode",
+		"You are an interactive agent",
+	},
 	{
 		"You are Claude Code, Anthropic's official CLI for Claude",
 		"You are Claude Code, Anthropic's official CLI tool for Claude",
@@ -163,11 +179,78 @@ var sanitizeDshGuiRe = regexp.MustCompile(`(?i)DeepSeek Harness Web GUI`)
 // sanitizeDshGuiRepl 替换串：保留品牌可读性，仅插入一个连字符。
 const sanitizeDshGuiRepl = "DeepSeek-Harness Web GUI"
 
+// DSH 文件工具指导段指纹（2026-12-15/16 国内站 11128 新增第三类文本指纹）。
+// 上游按「指令文本指纹」识别第三方 agent 框架：DSH 系统提示里的文件工具
+// 指导段整段命中即整单拒绝。判据分强弱两级，避免误伤普通系统提示词：
+//   - 强特征：段落命中即证明「这是 text 来自 DSH 的部署指令」，可以动手摘段；
+//   - 弱特征：只有同一 text 里已有强特征时才一起摘。
+//
+// 摘完变空则保留原文——不能把整个 system prompt 清空。`@` 路径那段不算
+// 强特征：本仓早已用「把 @ 换成 the at-sign」的一词改写验证过能过（issue #321）。
+var dshToolStrongMarkers = [][2]string{
+	{"non-zero exits are reported as", "[exit code: n]"},
+	{"use the read tool", "not shell commands like cat"},
+	{"prefer apply_patch over separate edit calls", ""},
+	{"use the glob tool", "not shell find"},
+	{"use the grep tool", "not shell grep"},
+}
+
+var dshToolWeakMarkers = [][2]string{
+	{"read an existing file before overwriting it with write", ""},
+	{"read a file before editing it unless you just created", ""},
+}
+
+// matchesDshMarker 判断段落（已小写）是否命中 (anchor, extra) 短语对；
+// extra 为空只看 anchor。
+func matchesDshMarker(paragraph string, markers [][2]string) bool {
+	for _, m := range markers {
+		if strings.Contains(paragraph, m[0]) &&
+			(m[1] == "" || strings.Contains(paragraph, m[1])) {
+			return true
+		}
+	}
+	return false
+}
+
+// sanitizeDshToolGuidance 按空行分段摘除 DSH 文件工具指导段。
+// 参数与返回值都是原文（不改大小写）；未命中强特征时原样返回。
+func sanitizeDshToolGuidance(text string) string {
+	normalized := strings.ReplaceAll(text, "\r\n", "\n")
+	paragraphs := strings.Split(normalized, "\n\n")
+	strong := false
+	for _, p := range paragraphs {
+		if matchesDshMarker(strings.ToLower(p), dshToolStrongMarkers) {
+			strong = true
+			break
+		}
+	}
+	if !strong {
+		return text
+	}
+	kept := make([]string, 0, len(paragraphs))
+	for _, p := range paragraphs {
+		lower := strings.ToLower(p)
+		if matchesDshMarker(lower, dshToolStrongMarkers) ||
+			matchesDshMarker(lower, dshToolWeakMarkers) {
+			continue
+		}
+		kept = append(kept, p)
+	}
+	cleaned := strings.TrimSpace(strings.Join(kept, "\n\n"))
+	if cleaned == "" {
+		return text
+	}
+	return cleaned
+}
+
 // sanitizeText 单段文本净化：预检不中 → 返回原串（零分配）。
 func sanitizeText(text string) string {
 	if !hasFingerprint(text) {
 		return text
 	}
+	// DSH 文件工具指导段先摘：整段是「指令文本指纹」，逐字改写救不回来。
+	// 只留 @ 路径那段（一词改写已验证能过审，见 sanitizeDshToolGuidance）。
+	text = sanitizeDshToolGuidance(text)
 	for _, rw := range sanitizeRewrites {
 		text = strings.ReplaceAll(text, rw[0], rw[1])
 	}

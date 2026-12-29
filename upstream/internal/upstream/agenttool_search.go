@@ -39,6 +39,20 @@ type AgentToolSearchResult struct {
 	Title   string `json:"title"`
 	URL     string `json:"url"`
 	Snippet string `json:"snippet"`
+	// Date 用 any 接住上游字段：官方有时给字符串、有时缺失，个别实现还会给数字。
+	// 出口统一归一为 string | null —— DeepSeek Harness 等消费者会校验
+	// `typeof date === "string" || date === null`，缺字段（undefined）会被判
+	// 非法响应。见 normalizeSearchDates。
+	Date any `json:"date"`
+}
+
+// normalizeSearchDates 把 results[].date 收敛为 string | null。
+func normalizeSearchDates(results []AgentToolSearchResult) {
+	for i := range results {
+		if _, ok := results[i].Date.(string); !ok {
+			results[i].Date = nil
+		}
+	}
 }
 
 // AgentToolSearchResponse agenttool/v1/search 响应信封（原样透传给客户端，
@@ -193,6 +207,7 @@ func (c *Client) AgentToolSearch(ctx context.Context, a *auth.Auth, req AgentToo
 	if err := json.Unmarshal(raw, &out); err != nil || (out.Code == nil && out.Results == nil) {
 		return nil, &Error{Kind: ErrServer, Status: resp.StatusCode, Msg: "search response parse failed"}
 	}
+	normalizeSearchDates(out.AgentToolSearchResponse.Results)
 	return &out.AgentToolSearchResponse, nil
 }
 

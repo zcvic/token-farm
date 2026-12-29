@@ -435,6 +435,12 @@ func TestSanitizeLiteralByteExact(t *testing.T) {
 		"11128",                                           // 上游反探测：裸数字错误码
 		"workspace root",                                  // DSH file-reference 提示词（2026-10-27 新增词）
 		"Tokens prefixed with @",                          // DSH file-reference 提示词首句（issue #321）
+		"You are an interactive agent in TraeCode",        // Trae 自述句（截断前缀即可命中）
+		"non-zero exits are reported as",                  // DSH 文件工具指导段强特征（门控）
+		"not shell commands like cat",                     // DSH 文件工具指导段强特征
+		"prefer apply_patch over separate edit calls",     // DSH 文件工具指导段强特征
+		"not shell find",                                  // DSH 文件工具指导段强特征
+		"not shell grep",                                  // DSH 文件工具指导段强特征
 	}
 	if len(sanitizeFeatures) != len(features) {
 		t.Fatalf("sanitizeFeatures 项数=%d want %d（快照与实现不同步，见测试头注释的验证步骤）", len(sanitizeFeatures), len(features))
@@ -446,6 +452,10 @@ func TestSanitizeLiteralByteExact(t *testing.T) {
 	}
 
 	rewrites := [][2]string{
+		{
+			"You are an interactive agent in TraeCode",
+			"You are an interactive agent",
+		},
 		{
 			"You are Claude Code, Anthropic's official CLI for Claude",
 			"You are Claude Code, Anthropic's official CLI tool for Claude",

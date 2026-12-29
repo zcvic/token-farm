@@ -15,13 +15,20 @@ import (
 
 // growth 域路径（实测）。
 const (
-	travelStatusPath = "/activity/growth/buddy/travel/status"
-	travelDepartPath = "/activity/growth/buddy/travel/depart"
-	travelClaimPath  = "/activity/growth/buddy/travel/claim"
-	buddyInfoPath    = "/activity/growth/buddy/info"
-	travelConfigPath = "/activity/growth/buddy/travel/config"
-	streakPath       = "/activity/growth/streak"
+	travelStatusPath   = "/activity/growth/buddy/travel/status"
+	travelDepartPath   = "/activity/growth/buddy/travel/depart"
+	travelClaimPath    = "/activity/growth/buddy/travel/claim"
+	buddyInfoPath      = "/activity/growth/buddy/info"
+	buddyFirstPath     = "/activity/growth/buddy/first"
+	buddyAgreementPath = "/activity/growth/buddy/agreement"
+	buddyQuotaPath     = "/activity/growth/buddy/quota"
+	buddyOpenPath      = "/activity/growth/buddy/open"
+	travelConfigPath   = "/activity/growth/buddy/travel/config"
+	streakPath         = "/activity/growth/streak"
 )
+
+// buddyTaskIncompleteMarker 领养门槛未达标的业务错误关键词（HTTP 400 时出现）。
+const buddyTaskIncompleteMarker = "first_buddy task not completed yet"
 
 // Buddy 账号当前猫档案；nil（data.buddy 为 null）表示无猫。
 type Buddy struct {
@@ -340,4 +347,151 @@ func (c *Client) GrowthStreak(a *auth.Auth) (int, error) {
 		return 0, err
 	}
 	return resp.Streak.Days, nil
+}
+
+// ---- 本仓历史 API（供 scheduler/活动巡检与测试使用；与 TravelSession 并存）----
+
+// TravelStatus 查询猫猫旅行状态。
+func (c *Client) TravelStatus(a *auth.Auth) (*TravelState, error) {
+	data, err := c.growthJSON(a, http.MethodGet, travelStatusPath, nil)
+	if err != nil {
+		return nil, err
+	}
+	var st TravelState
+	if err := json.Unmarshal(data, &st); err != nil {
+		return nil, err
+	}
+	return &st, nil
+}
+
+// TravelDepart 派出猫旅行；locationID 实测 1~4。
+func (c *Client) TravelDepart(a *auth.Auth, locationID int) error {
+	_, err := c.growthJSON(a, http.MethodPost, travelDepartPath, map[string]any{"location_id": locationID})
+	return err
+}
+
+// TravelClaim 领取到站奖励，返回 reward_credit。
+func (c *Client) TravelClaim(a *auth.Auth, recordID int64) (int64, error) {
+	data, err := c.growthJSON(a, http.MethodPost, travelClaimPath, map[string]any{"record_id": recordID})
+	if err != nil {
+		return 0, err
+	}
+	var resp struct {
+		RewardCredit int64 `json:"reward_credit"`
+	}
+	if len(data) > 0 {
+		// 奖励字段缺失不视为失败：调用方按 0 记日志即可。
+		_ = json.Unmarshal(data, &resp)
+	}
+	return resp.RewardCredit, nil
+}
+
+// BuddyQuota 盲盒可开配额（GET /activity/growth/buddy/quota -> data）。
+// Affordable 是「当前能量能开几次」，MaxOpenCount 是上游允许的单次上限。
+type BuddyQuota struct {
+	Affordable   int `json:"affordable"`
+	MaxOpenCount int `json:"max_open_count"`
+}
+
+// BuddyQuota 查询盲盒配额。只读；无猫/无活动时上游返回业务错误，调用方静默跳过。
+func (c *Client) BuddyQuota(a *auth.Auth) (*BuddyQuota, error) {
+	data, err := c.growthJSON(a, http.MethodGet, buddyQuotaPath, nil)
+	if err != nil {
+		return nil, err
+	}
+	var q BuddyQuota
+	if err := json.Unmarshal(data, &q); err != nil {
+		return nil, err
+	}
+	return &q, nil
+}
+
+// BuddyOpen 开盲盒（POST /activity/growth/buddy/open，body {count, client_token}）。
+// 返回开出物品名（取 data.results[].instance.name，缺失回退 template.name）；
+// 名称缺失不算失败——上游只保证 code==0，日志按调用方请求的 count 记即可。
+func (c *Client) BuddyOpen(a *auth.Auth, count int) ([]string, error) {
+	if count < 1 {
+		count = 1
+	}
+	data, err := c.growthJSON(a, http.MethodPost, buddyOpenPath, map[string]any{
+		"count":        count,
+		"client_token": growthClientToken("buddy-open"),
+	})
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Results []struct {
+			Instance struct {
+				Name string `json:"name"`
+			} `json:"instance"`
+			Template struct {
+				Name string `json:"name"`
+			} `json:"template"`
+		} `json:"results"`
+	}
+	if len(data) > 0 {
+		_ = json.Unmarshal(data, &resp) // 回执形状随活动版本变化，解析失败不视为开盒失败。
+	}
+	names := make([]string, 0, len(resp.Results))
+	for _, r := range resp.Results {
+		if r.Instance.Name != "" {
+			names = append(names, r.Instance.Name)
+			continue
+		}
+		if r.Template.Name != "" {
+			names = append(names, r.Template.Name)
+		}
+	}
+	return names, nil
+}
+
+// BuddyInfo 查询当前猫档案；返回 (nil, nil) 表示无猫（data.buddy 为 null）。
+func (c *Client) BuddyInfo(a *auth.Auth) (*Buddy, error) {
+	data, err := c.growthJSON(a, http.MethodGet, buddyInfoPath, nil)
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Buddy json.RawMessage `json:"buddy"`
+	}
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return nil, err
+	}
+	// null / 缺字段 / 空对象都按无猫处理。
+	trimmed := strings.TrimSpace(string(resp.Buddy))
+	if trimmed == "" || trimmed == "null" {
+		return nil, nil
+	}
+	var b Buddy
+	if err := json.Unmarshal(resp.Buddy, &b); err != nil {
+		return nil, err
+	}
+	return &b, nil
+}
+
+// BuddyFirst 领养第一只猫。无猫且已过 conversation 门槛时领 300 分。
+// 门槛未达标返回 HTTP 400（见 IsBuddyTaskIncomplete），属预期行为，调用方静默跳过。
+func (c *Client) BuddyFirst(a *auth.Auth) error {
+	_, err := c.growthJSON(a, http.MethodPost, buddyFirstPath, map[string]any{})
+	return err
+}
+
+// BuddyAgreement 同意协议（幂等，重复调用无副作用）。
+func (c *Client) BuddyAgreement(a *auth.Auth) error {
+	_, err := c.growthJSON(a, http.MethodPost, buddyAgreementPath, map[string]any{"agree": true})
+	return err
+}
+
+// IsBuddyTaskIncomplete 判定「领养门槛未达标」：HTTP 400 + first_buddy 关键词。
+// 该错误当日不应重试（避免对上游重试轰炸）。
+func IsBuddyTaskIncomplete(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ue *Error
+	if !errors.As(err, &ue) || ue.Status != http.StatusBadRequest {
+		return false
+	}
+	return strings.Contains(strings.ToLower(ue.Msg), buddyTaskIncompleteMarker)
 }

@@ -152,8 +152,9 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 			mergeToolCallsChunk(tcs)
 		}
 	}
+	var sseQueue []chatEvent
 	for {
-		frame, err := nextSSEFrame(br)
+		frame, err := nextQueuedFrame(&sseQueue, br)
 		if err == io.EOF {
 			break
 		}
@@ -747,8 +748,9 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 
 	br := bufio.NewReaderSize(r, 64*1024)
 	validFrames := 0
+	var sseQueue []chatEvent
 	for {
-		frame, err := nextSSEFrame(br)
+		frame, err := nextQueuedFrame(&sseQueue, br)
 		if err == io.EOF {
 			break
 		}
@@ -769,8 +771,12 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 			break
 		}
 		if frame.comment {
-			// 保留心跳，不回传上游注释中可能出现的凭据。
-			if _, werr := io.WriteString(w, ": ping\n\n"); werr != nil {
+			// 保留心跳；注释行原文透传，但带凭据特征时换成固定的 ": ping"。
+			line := ": ping"
+			if frame.raw != "" && SafeErrorBody(frame.raw) == frame.raw {
+				line = frame.raw
+			}
+			if _, werr := io.WriteString(w, line+"\n\n"); werr != nil {
 				return werr
 			}
 			if fl != nil {

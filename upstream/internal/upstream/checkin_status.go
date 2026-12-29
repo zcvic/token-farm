@@ -212,9 +212,21 @@ func (c *Client) checkinRequest(a *auth.Auth, path string, current func() bool) 
 	switch string(env["code"]) {
 	case "0", "200", "\"0\"", "\"200\"":
 	default:
-		return nil, errCheckinReply
+		// 平铺成功回执（daily-checkin 实测无 {code,msg} 信封，如
+		// {"credit":100,"streak_days":44}）：HTTPError 已确认不含错误信封，接受。
+		if path != dailyCheckinPathV2 || env["code"] != nil {
+			return nil, errCheckinReply
+		}
 	}
 	if path == dailyCheckinPathV2 {
+		// HTTP 200 + code=0 却带失败文案（如「签到失败，已签到天数不足 7 天」）：
+		// 不能当成签到成功，按无效回执返回错误。
+		lower := strings.ToLower(string(body))
+		for _, m := range checkinFailureMarkers {
+			if strings.Contains(lower, m) {
+				return nil, errCheckinReply
+			}
+		}
 		return nil, nil
 	}
 	data, ok := refreshObject(env["data"])
