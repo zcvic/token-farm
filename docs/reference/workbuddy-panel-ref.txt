@@ -1648,3 +1648,36 @@
 #         要取得按单位重画，不能替换文件。
 #       - 定时任务卡片「签到执行方」偏好（CheckinExecutor / CHECKIN_SIDE_KEY）与
 #         手动执行后不重载草稿：本仓卡片是另一套合并入口，落点不同。
+
+# 2026-12-28 v2.16.1 与同期账号生命周期批次（3f8ea8d3 / b807a5c9 / 10609b07）
+#   本批主题：续期后会话被旧请求误停、余额反复查询、临期积分优先、模型不存在误报 503。
+#
+#   · 已取（面板侧）：
+#       - 同一凭证的并发查账只打一次上游（credits.get_credits 的 `_inflight` 合并）：
+#         后到的调用等第一笔结果，不再各自查一遍账单。合并键 = uid + AT 的 sha256
+#         前缀，换证（重登 / 续期）后不复用旧结果；force=True 不搭车也不登记；
+#         发起方不漏痕而本次要求留痕时各查各的（否则会漏记一笔收入）。
+#         回归：server/tests/test_credit_query_merge.py。
+#         对应上游「余额反复查询」里**合并并发**那一半；「自动查询跳过已停用 /
+#         确认失效 / 等待中账号」本地本来就没有自动全量查账入口，未新增。
+#   · 未取（网关系列补丁 0105–0110 全部无法 apply，本仓 upstream/ 缺底座文件）：
+#       - 0105 login-and-credential-storage、0106 coordinated-refresh-and-session-state、
+#         0107 stop-replay-and-stale-task-results、0108 credential-aliases-and-shared-wait、
+#         0109 pool-session-and-expiry-priority、0110 model-diagnosis-and-conditional-priority
+#         都要求 internal/auth/storage.go、internal/auth/refresh_generation.go、
+#         internal/upstream/refresh_backoff.go、internal/pool/availability.go、
+#         cmd/server/single_account_reload.go 存在；本仓 upstream/ 一个都没有。这些是
+#         上游 0100–0107 一路拆出来的模块，跳着补对不上上下文（0108/0109/0110 单独
+#         试过 `git apply --check`，全部 hunk 失败）。
+#       - 所以「刚续期又提示登录失效」「旧会话的失败误停新会话」「模型不存在误报 503」
+#         「临期积分优先 expiring_first」的**网关侧**语义仍未落地。本地同一片区域是
+#         自己那套：internal/server/refresh_risk.go + internal/pool/refresh_risk.go
+#         （面板用 retry_after_sec 驱动）、pool 里按 creditsExpiring 占比加权的旧口径
+#         （TestExpiringCreditBoostsWeight）。语义相关，但不是这三批的实现：上游那版是
+#         「首次分配优先最早到期 + 当天剩余最多」的选号次序，且默认关闭。
+#       - b807a5c9 只是 #609 里 server/tests/test_account_disable.py 的断言调整
+#         （15+/7-），本地没有同名测试，无落点。
+#       - 面板侧仍缺的会话相关件：refreshwait.py（面板与网关共享续期等待截止时间）、
+#         stored account aliases（旧文件名 / 短 uid 的归属）、登录页「校验中 / 匿名」
+#         两态（web/lib/auth-context 只有 me/loading，跨标签页误跳登录的修复依赖
+#         匿名与校验中两个状态）。要取得先补这三样。

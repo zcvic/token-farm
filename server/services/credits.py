@@ -15,7 +15,9 @@
 """
 from __future__ import annotations
 
+import asyncio
 import datetime
+import hashlib
 import json
 import re
 import threading
@@ -33,6 +35,26 @@ TTL_SECONDS = 60
 # 只让最后发起的查询修改登录标记和快照。重登/续期后忽略旧凭证的迟到结果，
 # 避免并发打开多个页面的一批 401 被当成多次独立确认。
 _pending_checks: dict[str, object] = {}
+
+# 同一凭证的并发查账只打一次上游（上游 #610「余额反复查询」）。键是
+# (uid, 凭证摘要)：重登 / 续期换了 AT 之后不能复用旧凭证的查询结果，否则会把
+# 旧会话的余额和到期倒计时喂给新会话。值里的 bool 记发起方要不要留痕。
+_inflight: dict[tuple[str, str], tuple[asyncio.Task, bool]] = {}
+
+
+def _inflight_key(auth: dict) -> tuple[str, str] | None:
+    """并发合并的键。拿不到 uid 或凭证时返回 None（各查各的）。"""
+    uid = str(auth.get('uid') or '')
+    token = str(auth.get('access_token') or '')
+    if not uid or not token:
+        return None
+    return uid, hashlib.sha256(token.encode('utf-8')).hexdigest()[:16]
+
+
+def _release_inflight(key: tuple[str, str], task: asyncio.Task) -> None:
+    entry = _inflight.get(key)
+    if entry is not None and entry[0] is task:
+        _inflight.pop(key, None)
 
 # 余额快照持久化在 settings 表，重启后仍能继续比对
 _SNAP_KEY = 'credits_snapshot'
@@ -384,6 +406,11 @@ async def get_credits(
     返回 (是否成功, 积分, 消息, 是否来自缓存, 缓存已存在秒数, 到期列表)。
     到期列表见 tencent.fetch_credits 的说明。
     真实查询成功且 record=True 时，顺带比对余额并记录积分变动流水。
+
+    **同一凭证的并发查询只打一次上游**（参考仓 #610「余额反复查询」）：多个页面
+    同时刷新同一账号时，后到的请求等第一笔的结果，而不是各自再查一遍账单。合并
+    只在 uid 与 AT 都相同时成立——重登 / 续期换了凭证就必须重新查，旧会话的结果
+    不能喂给新会话。force=True（手动刷新）既不搭车也不登记，就是要打一次上游。
     """
     uid = str(auth.get('uid') or '')
     if uid and not force:
@@ -392,40 +419,58 @@ async def get_credits(
             ok, credits, message, expiries = hit
             return ok, credits, f'{message}（缓存）', True, cache_age(uid), expiries
 
-    ticket = object()
-    if uid:
-        _pending_checks[uid] = ticket
-    try:
-        ok, credits, message, expiries = await tencent.fetch_credits(auth)
-    finally:
-        current = _pending_checks.get(uid) is ticket
-        if current:
-            _pending_checks.pop(uid, None)
-    if uid and not current:
-        return ok, credits, message, False, None, expiries
-    if uid:
-        # 登录态失效标记：明确的 401 / 12153 连续达到阈值才算数。
-        # 其他临时失败（超时 / 5xx / 代理错误）什么都不做 —— 不能把已有的
-        # 有效标记清掉，否则一次网络抖动就抹掉告警。
-        if ok:
-            clear_session_dead(uid)
-        elif _is_upstream_401(message):
-            # 本地令牌已过期时，401 是「还没刷新」的预期结果，不记「被上游作废」。
-            if not _locally_expired(auth):
-                note_session_failure(uid)
-        # 仅缓存成功结果：失败往往是临时网络问题，不该被缓存住
-        if ok:
-            _cache[uid] = (time.time(), ok, credits, message, expiries)
-        else:
-            _cache.pop(uid, None)
+    key = None if force else _inflight_key(auth)
+    if key is not None:
+        entry = _inflight.get(key)
+        if entry is not None:
+            task, records = entry
+            # 发起方不留痕、本次要求留痕时不能搭车：否则这一笔收入会漏记。
+            if not task.done() and (records or not record):
+                return await asyncio.shield(task)
 
-    if ok and record:
+    async def _run() -> tuple[bool, int | float | None, str, bool, int | None, list[dict]]:
+        ticket = object()
+        if uid:
+            _pending_checks[uid] = ticket
         try:
-            record_balance(uid, nickname, credits, expiries)
-        except Exception:  # noqa: BLE001
-            pass
+            ok, credits, message, expiries = await tencent.fetch_credits(auth)
+        finally:
+            current = _pending_checks.get(uid) is ticket
+            if current:
+                _pending_checks.pop(uid, None)
+        if uid and not current:
+            return ok, credits, message, False, None, expiries
+        if uid:
+            # 登录态失效标记：明确的 401 / 12153 连续达到阈值才算数。
+            # 其他临时失败（超时 / 5xx / 代理错误）什么都不做 —— 不能把已有的
+            # 有效标记清掉，否则一次网络抖动就抹掉告警。
+            if ok:
+                clear_session_dead(uid)
+            elif _is_upstream_401(message):
+                # 本地令牌已过期时，401 是「还没刷新」的预期结果，不记「被上游作废」。
+                if not _locally_expired(auth):
+                    note_session_failure(uid)
+            # 仅缓存成功结果：失败往往是临时网络问题，不该被缓存住
+            if ok:
+                _cache[uid] = (time.time(), ok, credits, message, expiries)
+            else:
+                _cache.pop(uid, None)
 
-    return ok, credits, message, False, None, expiries
+        if ok and record:
+            try:
+                record_balance(uid, nickname, credits, expiries)
+            except Exception:  # noqa: BLE001
+                pass
+
+        return ok, credits, message, False, None, expiries
+
+    if key is None:
+        return await _run()
+    # 先登记再 await：同一事件循环里后到的调用才能看到这笔在途查询。
+    task = asyncio.ensure_future(_run())
+    _inflight[key] = (task, record)
+    task.add_done_callback(lambda done: _release_inflight(key, done))
+    return await asyncio.shield(task)
 
 
 def forget(uid: str) -> None:
