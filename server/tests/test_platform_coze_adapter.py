@@ -130,6 +130,77 @@ class CozeDesktopTest(unittest.TestCase):
         self.assertEqual(chromium.decrypt_value(b'v20' + b'\x00'*20,
                                                 '.coze.cn', b'\x00'*32), '')
 
+    def _fake_cookie_db(self, hosts: list[tuple[str, str]]):
+        """建一个空的 Cookies 文件，cookie_rows / value_of 用假行替换。"""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        (base / 'Network').mkdir(parents=True)
+        (base / 'Network' / 'Cookies').write_bytes(b'')
+        rows = [(host, name, b'', None) for host, name in hosts]
+        return base, rows
+
+    def test_read_accounts_returns_session_group(self) -> None:
+        # 回归：此前 `read_accounts` 少写 append/return，导入永远返回 None。
+        base, rows = self._fake_cookie_db([
+            ('.coze.cn', 'sessionid'), ('.coze.cn', 'uid_tt'),
+            ('.coze.cn', 'odin_tt'), ('other.example', 'sessionid'),
+        ])
+        with mock.patch.object(desktop, 'user_data_dir', return_value=base), \
+             mock.patch.object(chromium, 'master_key', return_value=b'k' * 32), \
+             mock.patch.object(chromium, 'cookie_rows', return_value=rows), \
+             mock.patch.object(chromium, 'value_of',
+                               side_effect=lambda host, name, *_a: f'{name}-v'):
+            out = desktop.read_accounts()
+        self.assertEqual(len(out), 1)
+        self.assertIn('sessionid=sessionid-v', out[0]['cookie'])
+        self.assertIn('.coze.cn', out[0]['name'])
+        self.assertEqual(out[0]['source'], 'desktop')
+
+    def test_read_accounts_prefers_trae_cn_session(self) -> None:
+        # Coze 1.1.55 主站迁到 lite.trae.cn：两套会话同时存在时只取 trae.cn，
+        # 不把新旧 Cookie 混在一起（桌面端自己也是二选一）。
+        base, rows = self._fake_cookie_db([
+            ('.coze.cn', 'sessionid'), ('.coze.cn', 'uid_tt'),
+            ('.trae.cn', 'sessionid'), ('.trae.cn', 'uid_tt'),
+        ])
+        with mock.patch.object(desktop, 'user_data_dir', return_value=base), \
+             mock.patch.object(chromium, 'master_key', return_value=b'k' * 32), \
+             mock.patch.object(chromium, 'cookie_rows', return_value=rows), \
+             mock.patch.object(chromium, 'value_of',
+                               side_effect=lambda host, name, *_a: f'{host}:{name}'):
+            out = desktop.read_accounts()
+        self.assertEqual(len(out), 1)
+        self.assertIn('.trae.cn', out[0]['name'])
+        self.assertIn('sessionid=.trae.cn:sessionid', out[0]['cookie'])
+        self.assertNotIn('coze.cn', out[0]['cookie'])
+
+    def test_read_accounts_falls_back_when_trae_is_only_device_cookie(self) -> None:
+        # 实机 1.1.55 常见状态：.trae.cn 只有 odin_tt（设备号），会话还在
+        # .coze.cn —— 应回退旧 Coze 分组。
+        base, rows = self._fake_cookie_db([
+            ('.coze.cn', 'sessionid'), ('.trae.cn', 'odin_tt'),
+        ])
+        with mock.patch.object(desktop, 'user_data_dir', return_value=base), \
+             mock.patch.object(chromium, 'master_key', return_value=b'k' * 32), \
+             mock.patch.object(chromium, 'cookie_rows', return_value=rows), \
+             mock.patch.object(chromium, 'value_of',
+                               side_effect=lambda host, name, *_a: f'{name}-v'):
+            out = desktop.read_accounts()
+        self.assertEqual(len(out), 1)
+        self.assertIn('.coze.cn', out[0]['name'])
+
+    def test_read_bundle_accepts_trae_and_coze_domains(self) -> None:
+        rows = [('.trae.cn', 'sessionid', b'', None)]
+        fake_blobs = {'Cookies': [b'x'], 'master-key': [b'k' * 32]}
+        with mock.patch('server.platforms.bundle.read', return_value=fake_blobs), \
+             mock.patch.object(desktop, '_rows_from_bytes', return_value=rows), \
+             mock.patch.object(chromium, 'value_of',
+                               side_effect=lambda host, name, *_a: f'{name}-v'):
+            out = desktop.read_bundle({})
+        self.assertEqual(len(out), 1)
+        self.assertIn('.trae.cn', out[0]['name'])
+
 
 class CozeCatalogTest(unittest.TestCase):
     def test_seed_models_present(self) -> None:

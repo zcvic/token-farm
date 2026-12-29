@@ -25,9 +25,14 @@
 """
 from __future__ import annotations
 
-BASE = 'https://www.coze.cn'
+# 1.1.55 起桌面端主站迁到 lite.trae.cn（TRAE轻量版）；旧的 www.coze.cn 与
+# lite.trae.cn 对 coze_claw / marketplace / passport 接口是同一套后端，实测
+# 旧 .coze.cn Cookie 在 lite.trae.cn 同样可用；新登录写的 .trae.cn Cookie 则
+# 只应打 lite.trae.cn。统一走 lite.trae.cn，两代登录态都能工作。
+BASE = 'https://lite.trae.cn'
+LEGACY_BASE = 'https://www.coze.cn'
 UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-      '(KHTML, like Gecko) Coze/1.1.53 Chrome/130.0.0.0 Electron/33.0.0 '
+      '(KHTML, like Gecko) Coze/1.1.55 Chrome/130.0.0.0 Electron/33.0.0 '
       'Safari/537.36')
 
 # ── 端点 ────────────────────────────────────────────────────

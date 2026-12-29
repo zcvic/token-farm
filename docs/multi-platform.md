@@ -1231,7 +1231,7 @@ Discovery / 豆包），而「定位 User Data 目录、共享读复制 Cookie �
 | 平台 | 读什么 | 认哪些 Cookie |
 | --- | --- | --- |
 | Tabbit | `%LOCALAPPDATA%\Tabbit Browser\User Data` | `web.tabbit.com` / `web.tabbit.ai` 的 `token` / `next-auth.session-token` |
-| Coze | `%APPDATA%\Coze` | `.coze.cn` 的会话字段 |
+| Coze | `%APPDATA%\Coze` | `.coze.cn` / `.trae.cn` 的会话字段（有 `.trae.cn` 会话优先） |
 | Discovery | 本机 Chrome / Edge / Brave / Chromium | 控制台域的 `uaa-token`，按 `creation_utc` 取最新 |
 | 豆包 | `%LOCALAPPDATA%\DoubaoWork\User Data` | `doubao.com` 子域的 `sessionid` / `sid_tt`（合并多 host 成一条） |
 
@@ -3978,15 +3978,20 @@ AStudio 的 Responses 通道只翻文本、不转发 `tools`，DeepSeek 系模�
 
 ### 26.1 单区域与凭证
 
-模型名前缀 `coze/`，单区域（coze.cn）。凭证是**整段 `.coze.cn` 网页 Cookie**：
+模型名前缀 `coze/`，单区域（coze.cn 体系）。凭证是**整段网页 Cookie**：
 `sessionid` / `sessionid_ss` / `sid_tt` / `uid_tt` / `odin_tt` 等
 （桌面端 `AUTH_COOKIE_NAMES` 全集），至少要有一个 session 类 Cookie 才算有效；
-不是开放平台 API Key。两种导入方式：
+不是开放平台 API Key。请求统一走 `https://lite.trae.cn`（1.1.55 起桌面端
+主站；与 `www.coze.cn` 是同一套后端，旧 `.coze.cn` Cookie 实测同样可用）。
+两种导入方式：
 
 - 手工导入：整段 Cookie 原样粘贴，或 `{"cookie": "...", "claw_id": "..."}`；
 - 本机导入：从 `%APPDATA%\Coze\Network\Cookies`（Chromium v10/v11 AES-GCM，
   master key 在 `Local State` 的 `os_crypt.encrypted_key`，Windows 下由 DPAPI
   保护）只读解密，Chromium >= 130 需剥掉明文前 32 字节的域哈希。
+  1.1.55 起会话可能写在 `.trae.cn`（`lite.trae.cn`）而不是 `.coze.cn`：
+  两域都有 session 时只取 `.trae.cn`，只有 `.trae.cn` 设备 Cookie 时回退
+  `.coze.cn`——与客户端自己的「二选一、不混回放」一致。
 
 ### 26.2 对话（三步轮询）
 
