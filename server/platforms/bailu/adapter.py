@@ -188,13 +188,24 @@ class BailuAdapter(GatewayAdapter):
         before = client.credits_from_state(state)
 
         claims = state.get('claims')
+        if not isinstance(claims, list):
+            # 钱包里根本没有 claims 字段：页面结构变了，不能当成「今日已签」。
+            message = '门户没有给出今日可领项'
+            self._write_checkin(uid, ok=False, reward=0, message=message)
+            return {
+                'ok': False, 'checked_in': False, 'already': False,
+                'credits': int(before['credits']), 'earned_credit': 0,
+                'reward': 0, 'message': message, 'uid': uid,
+                'realm': store.STORE.realm, 'claims': [],
+            }
         targets = [c for c in claims if isinstance(c, dict)
                    and not c.get('claimed')
-                   and str(c.get('id') or '') in C.CLAIM_ACTIONS] \
-            if isinstance(claims, list) else []
+                   and str(c.get('id') or '') in C.CLAIM_ACTIONS]
 
         if not targets:
-            message = '今日已签到'
+            # 门户明确给了空清单 = 今天没有可领项目（活动不在 / 已领完），属于完成；
+            # 非空但都领过了，也同样是已完成，而不是失败。
+            message = '门户今天没有可领取的项目' if not claims else '今日已签到'
             self._write_checkin(uid, ok=True, reward=0, message=message)
             return {
                 'ok': True, 'checked_in': True, 'already': True,

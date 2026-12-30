@@ -773,7 +773,8 @@
     "reloginQueueWaitingCount": "Queue ({count})",
     "reloginQueueListHint": "Click a row to switch · Re-login jumps straight in",
     "badgeNeedsRelogin": "● Re-login",
-    "badgeNeedsReloginTitle": "This account's session was rejected upstream by Tencent (billing queries kept returning 401); it is not your panel login expiring. Try Refresh token on this account first: if the refresh token is still valid it will recover and clear this flag automatically; if refreshing fails (e.g. 12153 revoked), use Re-login to scan again."
+    "badgeNeedsReloginTitle": "This account's session was rejected upstream by Tencent (billing queries kept returning 401); it is not your panel login expiring. Try Refresh token on this account first: if the refresh token is still valid it will recover and clear this flag automatically; if refreshing fails (e.g. 12153 revoked), use Re-login to scan again.",
+    "coolingDeadline": "On manual cooldown until {time}. You can view credits while requests are paused."
   },
   "whatsNew": {
     "title": "What's new in v{version}",
@@ -1082,7 +1083,7 @@
     "hintBusy": "The concurrency limit has been reached. Wait for active requests to finish before retrying.",
     "hintExpired": "The upstream token has expired. Refresh it first. If renewal fails, sign in again.",
     "hintAccountChanged": "The account credentials changed during this request. Check the account status and try again later.",
-    "hintReserve": "The credit reserve blocked this request. Check the available balance and the reserve amount.",
+    "hintReserve": "No specific reason was recorded. Check the account’s available general credits and reserve setting.",
     "hintPaused": "The account is paused. Check the Accounts page for the reason, recovery time or required review.",
     "hintRateGateway": "The gateway reached its overall request limit. Wait for the rate window to reset.",
     "hintEmpty": "No accounts are loaded for this edition. Check the key’s group, the model edition and the account list.",
@@ -1098,7 +1099,28 @@
     "hintRefreshBusy": "The account is refreshing its credentials. Wait for it to finish. You don’t need to scan the code again.",
     "hintAuthRealm": "Check that the account’s edition is enabled and matches the upstream settings.",
     "hintAuthGateway": "The upstream authentication service is unavailable. Check the sign-in status again later.",
-    "hintRestricted": "The upstream service restricted this account. Signing in again cannot lift the restriction. Contact the provider."
+    "hintRestricted": "The upstream service restricted this account. Signing in again cannot lift the restriction. Contact the provider.",
+    "hintChannel": "The upstream service rejected this request during channel verification. Use an officially supported client.",
+    "hintContentBlocked": "The upstream security policy blocked this request. Review the content or contact the provider.",
+    "hintRejected": "The upstream service rejected this request without giving a specific reason. Review the request or contact the provider.",
+    "reserveSource": {
+      "panel": "Account credit reserve · Blocked by the panel",
+      "gateway": "Account credit reserve · Blocked by the gateway",
+      "unknown": "Account credit reserve · Source not recorded"
+    },
+    "reserveReason": {
+      "schema": "The billing format was not recognized. Check that both the panel and gateway are up to date.",
+      "group_mismatch": "The credit groups could not be verified. Compare the group breakdown with the package totals.",
+      "identity": "The billing owner could not be verified. Check the account and its organization.",
+      "incomplete": "The billing data is incomplete or expired. Refresh credits and try again.",
+      "amount": "The bill contains invalid credit amounts. Check the balance, usage and frozen credits for each package.",
+      "unverified": "The available credits could not be verified. Refresh credits and try again.",
+      "timeout": "Balance verification timed out. Try again later.",
+      "unavailable": "Billing data is unavailable. Check the connection to the upstream service.",
+      "stale": "Account details changed during verification. Refresh the account list and try again.",
+      "insufficient": "Available general credits are at or below the reserve. Check the account balance and reserve setting.",
+      "busy": "The account is handling another request. Wait for it to finish before trying again."
+    }
   },
   "security": {
     "title": "Security & IP control",

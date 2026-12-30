@@ -96,4 +96,12 @@
 #     无 Node 运行时 / 浏览器侧车，0 取。其余 72 条为浏览器运行时与注册表 / 文档，
 #     自动跳过。
 
-
+# 2026-12-30 同步（magpie-community/plugins a5b84653b1..5ecd00641d）
+#   · 已取 `884b46df80`（bailucode 0.6.13）：签到门户钱包的 `claims` 明确为空数组表示
+#     今天没有可领取项目（活动不在 / 已领完），按完成记录（ok/already，不再记失败）；
+#     钱包根本没有 `claims` 字段说明页面结构变了，按失败记录（ok=False，last_result=error）。
+#     原实现把两者都当「今日已签到」成功。落点 server/platforms/bailu/adapter.py，
+#     回归 test_platform_bailu_adapter.py（补两条）。
+#   · **未取** `b17c77766f`（opencode2 2.x 经 session http.request 转发 chat.headers）：
+#     参考仓 OpenCode 插件运行时的通用改动，本仓无 opencode2.mjs / Node 插件运行时，0 取；
+#     同批其余 23 条自动跳过（不在 watch 路径）。

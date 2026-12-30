@@ -56,6 +56,7 @@ import {
   needsRelogin,
   disabledReasonText,
   isDegraded,
+  manualCoolingUntil,
   mergePoolStatus,
   rateLimitedModels,
 } from '@/lib/account-status';
@@ -1106,8 +1107,10 @@ function WorkbuddyAccountsPage() {
     if (tier === 'cooling') {
       // 带上「还要等多久」：只写「冷却中」的话用户不知道是几秒还是几小时，
       // 只能反复刷新碰运气。剩余时间是上游状态机给的权威值。
-      const secs = a.cool_remaining_sec;
-      const left = typeof secs === 'number' && secs > 0 ? fmtRemain(secs) : '';
+      const timedUntil = manualCoolingUntil(a);
+      const secs = Math.max(a.cool_remaining_sec ?? 0,
+        timedUntil ? Math.ceil((timedUntil - Date.now()) / 1000) : 0);
+      const left = secs > 0 ? fmtRemain(secs) : '';
       // 按**原因**分组展示：上游两类条目的含义完全不同，混在一起会误导——
       //   6004  → 这个模型被限流了（等一会儿就好）
       //   11102 → 这个账号根本没有这个模型（等多久都不会好，该换模型）
@@ -1121,6 +1124,7 @@ function WorkbuddyAccountsPage() {
         (r.startsWith('11102') ? missing : limited).push(m.model);
       }
       const tip = [
+        timedUntil ? t('accounts.coolingDeadline', {time: fmtDateTime(timedUntil)}) : '',
         // 降权要**排在剩余时间前面**：它是「为什么在冷却」的答案，而剩余时间
         // 只是「还要等多久」。先给原因，用户才知道该等还是该去查这个号。
         isDegraded(a)
@@ -1402,6 +1406,7 @@ function WorkbuddyAccountsPage() {
     // 测试 / 刷新 Token 这些操作仍然可用、也必须仍然可见——否则用户会以为
     // 「停用把签到也停了」，正好把这条路与改名那条的区别抹掉了。
     const viaBit = a.manual_disabled === true;
+    const timedHold = manualCoolingUntil(a) !== null;
     // 上游**系统自动禁用**（12153 连败 / 11140 被封）：也不在选号池里
     // （`healthy()` 直接 false），但 `manual_disabled` 是 false。
     const autoDisabled = a.disabled === true;
@@ -1416,8 +1421,7 @@ function WorkbuddyAccountsPage() {
     const hasClearableState =
       a.cooling === true ||
       rateLimitedModels(a).length > 0 ||
-      (a.manual_disabled === true &&
-        Boolean(a.manual_reason && a.manual_reason.startsWith('手动冷却')));
+      timedHold;
     // 手机卡片宽度只有 260–300px，必须换行（否则最右侧的停用/删除被裁掉）；
     // 桌面表格改为固定列宽（table-fixed）后，操作列拿到 360px 定宽 —— 11 个图标
     // 按钮按 h-7 + 2px 间距正好排成一行（11×28+10×2 是常见形态，留了余量），
@@ -1582,9 +1586,9 @@ function WorkbuddyAccountsPage() {
             size="icon"
             className={
               'h-7 w-7 rounded-md ' +
-              (a.cooling ? 'text-sky-600 hover:text-sky-700 dark:text-sky-400' : 'text-sky-500 hover:text-sky-600')
+              (a.cooling || timedHold ? 'text-sky-600 hover:text-sky-700 dark:text-sky-400' : 'text-sky-500 hover:text-sky-600')
             }
-            title={a.cooling ? t('accounts.adjustCooling') : t('accounts.forceCooling')}
+            title={a.cooling || timedHold ? t('accounts.adjustCooling') : t('accounts.forceCooling')}
             disabled={busy}
             onClick={() => setCoolingTarget(a)}
           >
@@ -1606,7 +1610,8 @@ function WorkbuddyAccountsPage() {
             <FolderInput className="h-3.5 w-3.5" />
           </Button>
         )}
-        <Button
+        {/* 手动冷却由专用的调整、解除操作管理，普通启用会同时操作独立的系统停用位。 */}
+        {!timedHold && <Button
           variant="ghost"
           size="icon"
           className={
@@ -1631,7 +1636,7 @@ function WorkbuddyAccountsPage() {
           )}
         >
           {stopped ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
-        </Button>
+        </Button>}
         {/* 账号名放说明里而不是标题：名称可能很长，18px 标题在 380px 弹窗里一折行就挤乱。
             窄屏用 min() 保住两侧 1rem 留白，单写 380px 会在 <412px 的手机上贴满屏幕边缘。 */}
         <ConfirmDialog

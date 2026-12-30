@@ -1791,3 +1791,28 @@
 #         x/net 依赖，0 取；
 #       - `02e2d1ee23`（macOS 官方客户端 Inspector 取令牌脚本）：参考仓手动取证
 #         工具与 README，非运行时代码，0 取。
+
+# ── 2026-12-30 晚（upstream 74e03a26..5cfaa64a56）────────────────────────────
+#   · 已取 upstream `0039eaf51d` 中不依赖缺失底座的面板/适配器修补（#630）：
+#       - server/services/wb2api.py：快照积分保留小数并拒绝非有限/越界值；手动冷却改为严格
+#         解析 manual_reason 里的带时区时间戳（_manual_cooling / manual_cooling_active），
+#         到期清理按最终落盘状态重核标记、只撤销本次人工写入的硬冷却，不再调用
+#         clear_account_cooling_state 顺带清掉模型限流/熔断/降权/计数；清理前核对状态文件
+#         路径并在写盘前重新读取；回归 test_force_cooling.py、test_account_status_fields.py。
+#       - web/lib/account-status.ts：新增 manualCoolingUntil，手动冷却在展示层归入「冷却中」，
+#         不解除 manual_disabled / 批量任务保护；poolTotals 把已确认的手动冷却行从 disabled
+#         移到 cooling；accounts/page.tsx 冷却徽章带冷却截止时间并隐藏普通启用/停用按钮；
+#         五语言补 accounts.coolingDeadline；回归 account-status.test.mjs、test_manual_disabled.py。
+#       - web/lib/request-log-hint.ts + logs/page.tsx：渠道校验 / 内容审核 / 请求拒绝提示，
+#         credit_reserve 按显式白名单记录拦截位（panel/gateway）与原因；五语言补
+#         logs.hintChannel/hintContentBlocked/hintRejected/reserveSource/reserveReason；
+#         回归 request-log-hint.test.mjs（本仓无 creditQueue，去掉该两行校验）。
+#   · **未取** 同提交的积分核验 / 按额度排队 / 渠道拒绝 / 积分明细主体（#627/#628/#629）：
+#       - 网关补丁 0117 的上下文与本仓 v2.17.0 fork 树不一致（credit_reserve /
+#         resource_summary / sse_reader 等 hunk 全部对不上，git apply --check 失败）；
+#       - Python 侧依赖本仓不存在的 server/services/{spendbalance,spendguard,creditqueue,
+#         grouppool,resourcesummary,streamdecode,upstreamerrors}.py 与 server/logsafe.py，
+#         且 accounts.py / credits.py / tencent.py 仍是旧基线（无 credit_reserve / strict
+#         核验 / cached_display），整段照搬会拆散运行时；留作候选，待补 0100..0117 底座再评估；
+#       - 前端 CreditBalanceDetails / credit_breakdown / creditQueue.unknownReason 等依赖
+#         后端新字段与 creditQueue 页面，本仓无对应运行时，0 取。

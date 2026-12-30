@@ -245,6 +245,19 @@ export function canCheckin(a: Account, mode: 'single' | 'batch'): boolean {
   return mode === 'single' || !(a.skip_tasks || a.disabled_by_panel || a.manual_disabled);
 }
 
+/** 手动冷却借用 manual_disabled 防止签到提前恢复接单。仅在展示层区分这两种状态。
+ *  原因由面板写入，不能用 cooling / until 推断：签到后它们可能已提前清空。 */
+export function manualCoolingUntil(a: {manual_disabled?: unknown; manual_reason?: unknown}): number | null {
+  if (a.manual_disabled !== true || typeof a.manual_reason !== 'string') return null;
+  const match = /^手动冷却（到期 (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,6}))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)）：/.exec(a.manual_reason);
+  if (!match) return null;
+  // Date.parse 可能把 2 月 31 日归到 3 月，拒绝这种无效标记。
+  const wallTime = Date.parse(match[1] + 'Z');
+  if (!Number.isFinite(wallTime) || new Date(wallTime).toISOString().slice(0, 19) !== match[1]) return null;
+  const until = Date.parse(match[1] + match[3]) + Number(('0.' + (match[2] ?? '0'))) * 1000;
+  return Number.isFinite(until) && until > Date.now() ? until : null;
+}
+
 /** 该账号的可用性分档（顺序即优先级，见模块注释）。 */
 export function availabilityOf(a: Account): AvailabilityTier {
   // 面板主动停用要**先于**其它判定：这类账号必然不在池里（上游不加载它），
@@ -254,16 +267,17 @@ export function availabilityOf(a: Account): AvailabilityTier {
   // 登录态被上游作废：这是**能直接修**的故障（重新扫码），比「上游手动停用」
   // 更该优先提示。积分快照也不可信，后端已经把它置空并写了 invalid_reason。
   if (a.needs_relogin === true) return 'needsRelogin';
+  const timedHold = manualCoolingUntil(a);
   // 上游的手动停用位（issue #45）。也先于 disabled/cooling 判定：它是运维的
   // 明确意图，与上面那条同源（都是「我主动摘的」），只是机制不同——这条账号
   // **还在池里**，签到与保活照常，所以文案必须与改名那条区分开。
-  if (a.manual_disabled === true) return 'manualDisabled';
+  if (a.manual_disabled === true && !timedHold) return 'manualDisabled';
   if (a.disabled === true) return 'disabled';
   // 「看不到上游」必须早于「不在池里」：否则会把正常账号说成文件损坏
   if (a.poolUnknown) return 'unknown';
   if (a.refresh_risk?.needs_review || (a.refresh_risk?.until ?? 0) * 1000 > Date.now()) return 'riskPaused';
   if (a.is_expired) return 'expired';
-  if (a.cooling) return 'cooling';
+  if (a.cooling || timedHold) return 'cooling';
   // 判据用 success_count 而不是 last_success：后者是 Go 的 time.Time 配
   // omitempty，而 omitempty 对结构体类型**不生效**——从未成功过的账号会序列化成
   // "0001-01-01T00:00:00Z"，在 JS 里是**真值**，判空永远不命中（实测确认）。
@@ -577,12 +591,27 @@ export interface PoolTotals {
  */
 export function poolTotals(upstream: UpstreamStatus | null, realm: string): PoolTotals {
   const perRealm = upstream?.realm_totals?.[realm];
+  // 配套网关在汇总中先计 manual_disabled。仅移动已确认的对应行，保持总数与健康数不变。
+  const rows = upstream?.accounts;
+  const complete = upstream?.connected && Array.isArray(rows)
+    && (typeof upstream.total !== 'number' || upstream.total === rows.length);
+  const holds = complete && rows
+    ? rows.filter(row => {
+        const uid = String((row as Record<string, unknown>).uid ?? (row as Record<string, unknown>).UID ?? '').trim();
+        const rowRealm = (row as Record<string, unknown>).realm ?? (row as Record<string, unknown>).Realm;
+        return uid && (!perRealm || rowRealm === realm)
+          && !(row as Record<string, unknown>).disabled
+          && !(row as Record<string, unknown>).realm_unavailable
+          && manualCoolingUntil(row) !== null;
+      }).length
+    : 0;
+  const timed = Math.min(holds, perRealm?.disabled ?? upstream?.disabled ?? 0);
   if (perRealm) {
     return {
       total: perRealm.total,
       healthy: perRealm.healthy,
-      cooling: perRealm.cooling,
-      disabled: perRealm.disabled,
+      cooling: perRealm.cooling + timed,
+      disabled: perRealm.disabled - timed,
       known: true,
       globalOnly: false,
     };
@@ -591,8 +620,8 @@ export function poolTotals(upstream: UpstreamStatus | null, realm: string): Pool
   return {
     total: upstream?.total ?? 0,
     healthy: upstream?.healthy ?? 0,
-    cooling: upstream?.cooling ?? 0,
-    disabled: upstream?.disabled ?? 0,
+    cooling: (upstream?.cooling ?? 0) + timed,
+    disabled: (upstream?.disabled ?? 0) - timed,
     known: hasTop,
     globalOnly: hasTop,
   };

@@ -746,7 +746,8 @@
     "reloginQueueWaitingCount": "列表（共 {count} 个）",
     "reloginQueueListHint": "点击行跳转 · 点重登直达",
     "badgeNeedsRelogin": "● 需重登",
-    "badgeNeedsReloginTitle": "该账号在腾讯侧的登录会话被拒绝（积分查询连续返回 401），不是面板登录过期。可先对该账号点「刷新 Token」：refreshToken 仍有效时会直接恢复并自动清除标记；刷新失败（如 12153 revoked）再点「重登」重新扫码。"
+    "badgeNeedsReloginTitle": "该账号在腾讯侧的登录会话被拒绝（积分查询连续返回 401），不是面板登录过期。可先对该账号点「刷新 Token」：refreshToken 仍有效时会直接恢复并自动清除标记；刷新失败（如 12153 revoked）再点「重登」重新扫码。",
+    "coolingDeadline": "手动冷却至 {time}，期间不接单，可查看积分。"
   },
   "whatsNew": {
     "title": "本次更新：v{version}",
@@ -1055,7 +1056,7 @@
     "hintBusy": "已达到并发上限。请等待在途请求完成后再试。",
     "hintExpired": "上游报告令牌已过期。请先刷新令牌，续期失败时重新登录。",
     "hintAccountChanged": "请求期间账号凭证已更新。请确认账号当前状态，稍后再试。",
-    "hintReserve": "积分保留保护已拦截本次请求。请核对可用余额和保留值。",
+    "hintReserve": "这条记录没有具体原因。请核对账号的通用可用积分和保留值。",
     "hintPaused": "账号已暂停。请在账号页核对暂停原因、恢复时间或复核要求。",
     "hintRateGateway": "网关总请求数已达到上限，请等待限流窗口结束。",
     "hintEmpty": "此版本没有已加载的账号。请核对密钥绑定的分组、模型版本和账号加载状态。",
@@ -1071,7 +1072,28 @@
     "hintRefreshBusy": "账号正在续期，请等待本次续期完成，无需重复扫码。",
     "hintAuthRealm": "请检查账号所属版本是否启用，确认账号和上游的版本设置一致。",
     "hintAuthGateway": "上游认证服务暂时不可用，无法确认登录状态。请稍后再检查。",
-    "hintRestricted": "上游已限制此账号。重新登录无法解除限制，请联系服务方核实。"
+    "hintRestricted": "上游已限制此账号。重新登录无法解除限制，请联系服务方核实。",
+    "hintChannel": "本次请求未通过上游渠道校验。请使用官方支持的客户端。",
+    "hintContentBlocked": "上游的安全策略拦截了这次请求。请核对请求内容，若有疑问可向服务方反馈。",
+    "hintRejected": "上游拒绝了这次请求，未说明具体原因。请核对请求，或向服务方反馈。",
+    "reserveSource": {
+      "panel": "账号保留积分 · 面板拦截",
+      "gateway": "账号保留积分 · 网关拦截",
+      "unknown": "账号保留积分 · 未记录拦截位置"
+    },
+    "reserveReason": {
+      "schema": "无法识别账单格式。请检查面板和网关是否都已更新。",
+      "group_mismatch": "积分分组核验失败。请核对分组与套餐合计。",
+      "identity": "无法确认账单归属。请核对当前账号和所属组织。",
+      "incomplete": "账单不完整或已过期。请刷新积分后重试。",
+      "amount": "账单中的积分数值异常。请核对套餐余额、用量和冻结额。",
+      "unverified": "无法核实当前可用积分。请刷新积分后重试。",
+      "timeout": "余额核验超时。请稍后重试。",
+      "unavailable": "暂时无法查询账单。请检查上游连接。",
+      "stale": "核验期间账号信息发生变化。请刷新账号列表后重试。",
+      "insufficient": "通用可用积分未超过保留值。请核对账号余额与保留积分设置。",
+      "busy": "账号正在处理其他请求。请等请求结束后再试。"
+    }
   },
   "security": {
     "title": "安全与 IP 管控",

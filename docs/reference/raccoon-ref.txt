@@ -1419,3 +1419,10 @@
 #     `schemaVersion=1` / `%APPDATA%\office-raccoon`、对话 max_tokens 常量
 #     （80000 / 63999 / lightweight 名单）。→ 本轮代码只跟目录字段、版本号与
 #     IAM 会话提示；其余保持原口径。
+
+# 未同步评估（raccoon/coding2api，2026-12-30 晚，checked 6ca6a2cdf8）
+#   · `6ca6a2cdf8`（minimax_code 签到 gateway query 改 client=desktop，#364）：本仓
+#     server/platforms/minimax/client.py 的 web_request 已固定 `client=desktop`
+#     （签到/积分明细经 CHECKIN_QUERY 走 web_request），test_platform_minimax_adapter.py
+#     已有断言；协议事实一致，0 取。
+#   · `13b3bd34e9` / `33688681eb`：参考仓 web/pnpm 与 Python uv 依赖升级，本仓依赖线独立，0 取。

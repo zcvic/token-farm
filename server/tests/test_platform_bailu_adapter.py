@@ -247,6 +247,36 @@ class BailuAdapterTest(unittest.TestCase):
         self.assertTrue(out['ok'])
         self.assertTrue(out['already'])
 
+    def test_checkin_empty_claims_is_done_not_failed(self) -> None:
+        self._seed()
+        state = _state(claims=[])
+
+        async def fake_state(cookie, **kwargs):
+            return state
+
+        with mock.patch.object(client, 'portal_state', new=fake_state):
+            out = asyncio.run(self.adapter.checkin('bl_1'))
+        self.assertTrue(out['ok'])
+        self.assertTrue(out['already'])
+        self.assertIn('没有可领取', out['message'])
+        raw = store.read_account('bl_1')
+        self.assertEqual(raw['checkin']['last_result'], 'ok')
+
+    def test_checkin_missing_claims_field_fails(self) -> None:
+        self._seed()
+        state = _state()
+        state.pop('claims')
+
+        async def fake_state(cookie, **kwargs):
+            return state
+
+        with mock.patch.object(client, 'portal_state', new=fake_state):
+            out = asyncio.run(self.adapter.checkin('bl_1'))
+        self.assertFalse(out['ok'])
+        self.assertIn('没有给出今日可领项', out['message'])
+        raw = store.read_account('bl_1')
+        self.assertEqual(raw['checkin']['last_result'], 'error')
+
     def test_checkin_success_records_earned(self) -> None:
         self._seed()
         before = _state(plan_remain=10, addon_tokens=0,
