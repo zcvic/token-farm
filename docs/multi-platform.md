@@ -944,7 +944,10 @@ DuMate 的每日签到奖励由服务端 00:00 自动发放，手动签到时 `h
 刷新按下面的顺序合并（同一 id 大小写不敏感、先出现者胜出，见 `catalog.py`）：
 
 1. 面板导入的目录（显式覆盖）
-2. 本机客户端快照的聊天分组（`chat_v3`，3.4.46 起在 `solo_agent` / `solo_agent_remote`）
+2. 本机客户端快照的聊天分组（`chat_v3`，3.4.46 起在 `solo_agent` / `solo_agent_remote`；
+   其它可调用分组 `solo_coder`（代码模型）与 `agent`（`Seed-2.1-Pro` / `Qwen3.7-Plus`）
+   里的模型会作为补充追加在后，各自带上 `group` 以便按分组选 `llm_utils_chat` 的
+   `function`）
 3. 线上 `model_list`
 4. 仓库内置的 `model_catalog.json`
 
@@ -1463,11 +1466,13 @@ Cline 的免费档有两处硬约束，都写在 `client.py` 里：`deepseek/` /
   风控命中后只冷却命中的那个账号并**终止本次请求**，不再轮换整池——风控是设备 /
   出口维度，换号只会拿到同一个答复，还会把每个号逐个推进 1800 秒冷却
   （来源 `683a3385`）。
-- 模型通道：`llm_utils_chat` 的 `solo_work_remote` 与 `solo_agent_remote` 两组
-  模型集合不通用，`Doubao-Seed-Code` / `qwen3.8-flash` 只在 agent 组。网关按模型
-  选 `function`（`server/platforms/trae/catalog.py` 的 `solo_function_for`），
-  选错时上游回的是 `4001 the param is invalid` 而不是「模型不存在」
-  （来源 `32961736` / `93d24a14`）。
+- 模型通道：`llm_utils_chat` 按 `function` 分组，各组模型集合不通用。网关按模型
+  所属客户端分组选 `function`（`server/platforms/trae/catalog.py` 的
+  `solo_function_for`）：`solo_agent` 主分组按 `SOLO_AGENT_ONLY` 落到
+  `solo_work_lite` / `solo_agent_remote`；`solo_coder`（代码模型）与 `agent`
+  （`Seed-2.1-Pro` / `Qwen3.7-Plus`）分组则直接用分组名当 `function`。选错时上游
+  回的是 `4001 the param is invalid` 而不是「模型不存在」（来源 `32961736` /
+  `93d24a14`）。
 - 模型列表：`POST /api/ide/v1/model_list`（仅国内版；国际版 403，用本地目录）。
 
 ### 流结束判据（不要静默截断）

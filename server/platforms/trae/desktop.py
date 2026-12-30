@@ -527,6 +527,11 @@ MODEL_KEY_SUFFIX = '_AI.agent.model.model_list_map'
 # `solo_agent` 与 `solo_agent_remote`（两者条目一致）。按顺序取第一个
 # 非空分组，老客户端仍优先 `chat_v3`。
 MODEL_GROUPS = ('chat_v3', 'solo_agent', 'solo_agent_remote')
+# 主分组之外、同样可以调用的分组。它们各自有独立的一批模型（`solo_coder` 的
+# 代码模型、`agent` 场景的 Seed-2.1-Pro / Qwen3.7-Plus），此前只读主分组会让
+# 这些模型在网关里「看不见」。合并时主分组优先，重复 id 不再重复列出；
+# 每条带上 `group`，适配器据此选 `llm_utils_chat` 的 `function`。
+EXTRA_MODEL_GROUPS = ('solo_coder', 'agent')
 
 
 def _state_db(realm: str) -> Path | None:
@@ -575,8 +580,13 @@ def _consumption_rate(raw: dict) -> float | None:
     return float(rate)
 
 
-def _client_model(raw: dict, realm: str) -> dict | None:
-    """客户端原始条目 → 我们目录的形状（只取渲染需要的字段）。"""
+def _client_model(raw: dict, realm: str, group: str | None = None) -> dict | None:
+    """客户端原始条目 → 我们目录的形状（只取渲染需要的字段）。
+
+    `group` 是这份条目来自哪个分组；非主分组（`solo_coder` / `agent`）会写进
+    `group` 字段并强制走 Agent 通道，让 `catalog.solo_function_for` 能用分组名
+    当 `function`。
+    """
     if not isinstance(raw, dict):
         return None
     if raw.get('status') is False or raw.get('selectable') is False:
@@ -593,7 +603,8 @@ def _client_model(raw: dict, realm: str) -> dict | None:
             context = maximum[0]
         elif isinstance(maximum, (int, float)):
             context = maximum
-    return {
+    extra_group = str(group or '').strip()
+    item = {
         'id': model_id,
         'name': str(raw.get('display_name') or model_id),
         'realm': realm,
@@ -605,10 +616,13 @@ def _client_model(raw: dict, realm: str) -> dict | None:
         # 积分消耗倍率（同一 prompt 在这个模型上的扣费倍数）。
         # 只有客户端快照带这个字段，见 `_consumption_rate`。
         'credit_ratio': _consumption_rate(raw),
-        # 客户端聊天模型：国内版走 Agent 通道（raw_chat 对它们一律 4023），
-        # 国际版没有 Agent 通道，只能走 IDE 数据面。
-        'channel': 'solo' if realm == 'cn' else 'chat',
+        # 额外分组（solo_coder / agent）固定走 Agent 通道；主分组沿用旧口径
+        # （国内版 Agent 通道，国际版 IDE 数据面）。
+        'channel': 'solo' if (extra_group or realm == 'cn') else 'chat',
     }
+    if extra_group:
+        item['group'] = extra_group
+    return item
 
 
 def read_models(realm: str = 'cn') -> list[dict]:
@@ -657,6 +671,22 @@ def read_models(realm: str = 'cn') -> list[dict]:
     best = next((named[name] for name in MODEL_GROUPS if name in named),
                 max(groups, key=len))
 
+    # 主分组之外的聊天分组也并进来（主分组优先，重复 id 以主分组为准）。
+    # 这样 `solo_coder` 的代码模型、`agent` 场景的 Seed-2.1-Pro / Qwen3.7-Plus
+    # 才会出现在目录里，并在 `_client_model` 里带上各自的 `group`。
+    rows: list[tuple[dict, str | None]] = [(m, None) for m in best]
+    seen_ids = {str((m.get('name') or m.get('key') or '')).strip().lower()
+                for m in best if isinstance(m, dict)}
+    for extra in EXTRA_MODEL_GROUPS:
+        for item in named.get(extra, []) or []:
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get('name') or item.get('key') or '').strip().lower()
+            if not key or key in seen_ids:
+                continue
+            seen_ids.add(key)
+            rows.append((item, extra))
+
     # 倍率按模型 id 汇总**所有分组**：同一个模型在 `chat_v3` 与 `solo_agent`
     # 里的 rate 是一致的，但某些模型只出现在某个分组里（如 `solo_coder`），
     # 只看选中的那一组会让它们缺倍率。
@@ -670,7 +700,7 @@ def read_models(realm: str = 'cn') -> list[dict]:
             if key and rate is not None:
                 rates.setdefault(key, rate)
 
-    out = [_client_model(m, realm) for m in best]
+    out = [_client_model(m, realm, group=g) for m, g in rows]
     models = [m for m in out if m]
     for model in models:
         if model.get('credit_ratio') is None:

@@ -36,7 +36,7 @@ from server.platforms.trae import catalog, desktop  # noqa: E402
 APP_NAMES = ('Trae CN', 'Trae')
 #: 参与比较的字段。`id` 单独做键，不进这个列表。
 FIELDS = ('name', 'realm', 'context_window', 'max_tokens', 'multimodal',
-          'thinking', 'channel')
+          'thinking', 'channel', 'group')
 
 
 def _app_roots() -> list[Path]:

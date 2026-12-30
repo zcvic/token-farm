@@ -349,7 +349,11 @@ class ClientModelTest(unittest.TestCase):
         self.assertEqual(model['channel'], 'solo')
 
     def test_read_models_merges_ratio_from_other_groups(self) -> None:
-        """倍率要跨分组汇总：只出现在 `solo_coder` 里的模型也得带上。"""
+        """倍率要跨分组汇总，且 `solo_coder` 等其它分组的模型也要列出来。
+
+        主分组（`chat_v3` / `solo_agent`）优先；`solo_coder` 里主分组没有的模型
+        追加在后面，并带上自己的 `group`，这样网关能按分组选 `function`。
+        """
         db = Path(self._tmp()) / 'state.vscdb'
         con = sqlite3.connect(db)
         con.execute('create table ItemTable(key text, value text)')
@@ -373,13 +377,17 @@ class ClientModelTest(unittest.TestCase):
         con.close()
         with mock.patch.object(desktop, '_state_db', return_value=db):
             models = desktop.read_models('cn')
-        self.assertEqual([m['id'] for m in models], ['a', 'b'])
+        self.assertEqual([m['id'] for m in models], ['a', 'b', 'c'])
         ratios = {m['id']: m['credit_ratio'] for m in models}
         self.assertEqual(ratios['a'], 0.5)
         self.assertIsNone(ratios['b'])
+        self.assertEqual(ratios['c'], 0.2)
+        by_id = {m['id']: m for m in models}
+        self.assertNotIn('group', by_id['a'])
+        self.assertEqual(by_id['c'].get('group'), 'solo_coder')
 
     def test_read_models_prefers_solo_agent_when_chat_v3_empty(self) -> None:
-        """3.4.46 起客户端不再写 chat_v3：回退到 solo_agent 分组。"""
+        """3.4.46 起客户端不再写 chat_v3：主分组回退到 solo_agent，其它分组补齐。"""
         db = Path(self._tmp()) / 'state.vscdb'
         con = sqlite3.connect(db)
         con.execute('create table ItemTable(key text, value text)')
@@ -400,7 +408,9 @@ class ClientModelTest(unittest.TestCase):
         con.close()
         with mock.patch.object(desktop, '_state_db', return_value=db):
             models = desktop.read_models('cn')
-        self.assertEqual([m['id'] for m in models], ['glm-5.4', 'qwen4-max'])
+        # 主分组的顺序与优先级不变；solo_coder 的模型追加在后并带 group。
+        self.assertEqual([m['id'] for m in models], ['glm-5.4', 'qwen4-max', 'glm-5'])
+        self.assertEqual(models[-1].get('group'), 'solo_coder')
 
     def _tmp(self) -> str:
         tmp = tempfile.TemporaryDirectory()

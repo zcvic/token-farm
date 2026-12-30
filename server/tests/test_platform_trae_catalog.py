@@ -212,9 +212,29 @@ class SoloFunctionTest(unittest.TestCase):
                              catalog.SOLO_AGENT_FUNCTION, name)
 
     def test_other_models_keep_work_function(self) -> None:
-        for name in ('glm-5.3', 'Doubao-Seed-2.1-Pro'):
+        for name in ('glm-5.3', 'deepseek-v4.1-flash'):
             self.assertEqual(catalog.solo_function_for(name),
                              catalog.SOLO_FUNCTION, name)
+
+    def test_solo_coder_models_use_coder_function(self) -> None:
+        """`solo_coder` 分组的代码模型只在这一组，必须用 `solo_coder`。"""
+        for name in ('glm-5', 'glm-5.1', 'DeepSeek-V4-Flash', 'DeepSeek-V4-Pro',
+                     'kimi-k2.5', 'kimi-k2.6', 'minimax-m2.7',
+                     'Doubao-Seed-2.0-Code', 'qwen-3.5', 'qwen-3.6-plus',
+                     'glm-5v-turbo'):
+            self.assertEqual(catalog.solo_function_for(name), 'solo_coder', name)
+
+    def test_agent_group_models_use_agent_function(self) -> None:
+        """`agent` 分组独有的两个模型（主分组里没有）用 `agent`。"""
+        for name in ('Doubao-Seed-2.1-Pro', 'qwen-3.7-plus'):
+            self.assertEqual(catalog.solo_function_for(name), 'agent', name)
+
+    def test_bundled_catalog_includes_other_groups(self) -> None:
+        """内置目录要覆盖客户端 solo_coder / agent 分组，否则服务器部署看不到。"""
+        ids = {m['id'] for m in catalog.bundled()}
+        for model_id in ('glm-5', 'glm-5.1', 'DeepSeek-V4-Flash', 'qwen-3.5',
+                         'kimi-k2.6', 'minimax-m2.7'):
+            self.assertIn(model_id, ids)
 
     def test_display_name_and_solo_suffix_resolve_to_same_function(self) -> None:
         # 客户端可能发显示名（Seed-Code）或 `-solo` 兼容名，都该解析到同一分组。

@@ -41,6 +41,14 @@ SOLO_AGENT_ONLY = frozenset({'Doubao-Seed-Code', 'qwen3.8-flash',
 # 回 4001「the param is invalid」。该模型只在 solo_agent / solo_agent_remote 组下发，
 # 不带 config_name 时实测 200 且 SSE 正常（参考仓 68396681f2，issue #35）。
 SOLO_NO_CONFIG_NAME = frozenset({'deepseek-v4.1-flash-1214'})
+# 客户端 `model_list_map` 里除 `solo_agent` 之外的聊天分组（见
+# `desktop.EXTRA_MODEL_GROUPS`）。这些模型只存在于各自分组，之前只取 `solo_agent`
+# 时网关完全看不到它们：
+#   · `solo_coder` —— 代码模型（GLM-5 / GLM-5.1 / DeepSeek-V4-Flash / Kimi-K2.x /
+#     Qwen3.5 / Qwen3.6 / MiniMax-M2.7 / Doubao-Seed-2.0-Code …）；
+#   · `agent`      —— IDE 内联 Agent 场景的少量模型（Seed-2.1-Pro / Qwen3.7-Plus）。
+# 它们同样走 Agent 通道（`llm_utils_chat`），`function` 用分组名本身（与客户端一致）。
+SOLO_EXTRA_FUNCTIONS = frozenset({'solo_coder', 'agent'})
 PATH_MODEL_LIST = '/api/ide/v1/model_list'
 PATH_SESSION_USAGE = '/api/v1/commercial/get_session_usage'
 # 「用量明细」：按会话分组的逐条扣费记录（客户端 UI 的「用量明细」就是它）。

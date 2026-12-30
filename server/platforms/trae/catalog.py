@@ -34,7 +34,7 @@ from typing import Any
 from ... import config
 from . import desktop
 from .constants import (DEFAULT_REALM, SOLO_AGENT_FUNCTION, SOLO_AGENT_ONLY,
-                        SOLO_FUNCTION, normalize_realm)
+                        SOLO_EXTRA_FUNCTIONS, SOLO_FUNCTION, normalize_realm)
 
 logger = logging.getLogger('workbuddy.platforms.trae.catalog')
 
@@ -120,7 +120,7 @@ def _item(raw: object, default_realm: str) -> dict | None:
     channel = raw.get('channel')
     if channel not in ('solo', 'chat'):
         channel = _channel({'realm': realm})
-    return {
+    item = {
         'id': model_id,
         'name': str(raw.get('display_name') or raw.get('display')
                     or raw.get('name') or model_id),
@@ -131,6 +131,13 @@ def _item(raw: object, default_realm: str) -> dict | None:
         'thinking': _thinking(raw),
         'channel': channel,
     }
+    # 客户端分组（`solo_agent` / `solo_coder` / `agent` …）。只有 `solo_agent`
+    # 之外的分组才需要它来选 `function`（见 `solo_function_for`），普通条目
+    # 不带该字段以保持旧行为与既有目录/测试不变。
+    group = raw.get('group')
+    if isinstance(group, str) and group.strip():
+        item['group'] = group.strip()
+    return item
 
 
 def normalize(payload: object, default_realm: str = DEFAULT_REALM) -> list[dict]:
@@ -299,8 +306,31 @@ def upstream_key(model_id: str) -> str:
 
 
 def solo_function_for(model_id: str) -> str:
-    """该模型走哪个 SOLO function（两组集合不通用，见 SOLO_AGENT_ONLY）。"""
+    """该模型走哪个 SOLO `function`（各分组模型集合不通用）。
+
+    优先看目录条目里记录的**客户端分组**：`solo_coder` / `agent` 这类分组只有
+    一个可用 function（与客户端 `model_list_map` 的分组名一致），此前只认得
+    `solo_work_lite` / `solo_agent_remote` 两组，导致代码模型永远走错门。没有
+    `group` 的条目（`solo_agent` 主分组）仍按 `SOLO_AGENT_ONLY` 二选一，保持既有
+    行为。
+    """
     key = upstream_key(model_id)
+    found = resolve(model_id, 'cn') or resolve(key, 'cn') or {}
+    group = str(found.get('group') or '').strip()
+    if group in SOLO_EXTRA_FUNCTIONS:
+        return group
+    if not found:
+        # 目录里还没有（客户端新上、内置目录未刷新的模型）：退回客户端快照看
+        # 它来自哪个分组。只在 miss 时读一次 sqlite，不会拖慢普通请求。
+        try:
+            for item in desktop.read_models('cn'):
+                if str(item.get('id') or '').lower() == key.lower():
+                    group = str(item.get('group') or '').strip()
+                    if group in SOLO_EXTRA_FUNCTIONS:
+                        return group
+                    break
+        except Exception:  # noqa: BLE001 —— 读不到客户端只影响 function 选择
+            pass
     return SOLO_AGENT_FUNCTION if key in SOLO_AGENT_ONLY else SOLO_FUNCTION
 
 
