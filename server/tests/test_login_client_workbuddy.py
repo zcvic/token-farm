@@ -1,4 +1,4 @@
-"""WorkBuddy 在**本地登录器**里的支持（扫码登录 + 粘贴导入）。
+"""WorkBuddy 在**本地登录器**里的支持（扫码登录 + 粘贴导入 + 本机导入）。
 
 ## 为什么单独一条测试
 
@@ -12,6 +12,7 @@ trial 等副作用），登录器这边走**适配器自己**的最小闭环。
 `GET /api/login-client/manifest` 能列出它。这里的用例钉住：
 
   · manifest 里出现、形态是 `qr`、分区是 cn/global、能粘贴导入；
+  · manifest 给出本机导入清单（桌面端登录文件 + 本机客户端取密钥）；
   · `login_start` / `login_poll` / `login_cancel` 真的转发 `tencent`；
   · token 落盘（嵌套结构）→ 记账 → 触发热加载；
   · **落盘失败不丢 state**（与面板 `_save_and_finish` 同一条 issue #26）；
@@ -128,9 +129,27 @@ class ManifestTest(unittest.TestCase):
         self.assertIsNone(self.item['callback'])
         self.assertFalse(self.item['supports_code'])
         self.assertFalse(self.item['supports_send_code'])
-        self.assertIsNone(self.item['local_import'])
         self.assertIsNone(self.item['browser'])
         self.assertTrue(self.item['homepage'].startswith('https://'))
+
+    def test_local_import_reads_desktop_auth_with_app_key(self) -> None:
+        """桌面端登录文件是 `$wbEncrypted` 信封：读文件 + 本机客户端取密钥。"""
+        spec = self.item['local_import']
+        self.assertIsNotNone(spec)
+        self.assertEqual(spec['endpoint'],
+                         '/api/login-client/accounts/import-local')
+        self.assertFalse(spec.get('dpapi'))
+        names = {entry['name'] for entry in spec['files']}
+        self.assertIn('workbuddy-desktop.info', names)
+        self.assertIn('workbuddy-desktop-ai.info', names)
+        for entry in spec['files']:
+            self.assertTrue(entry.get('path'), entry)
+        exe_keys = spec['exe_key']
+        self.assertEqual(len(exe_keys), 1)
+        self.assertEqual(exe_keys[0]['name'], 'workbuddy-atrest-key.json')
+        self.assertEqual(exe_keys[0]['binding'],
+                         'electron_browser_workbuddy_storage')
+        self.assertTrue(exe_keys[0]['paths'])
 
 
 class LoginStartTest(unittest.TestCase):

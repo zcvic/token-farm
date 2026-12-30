@@ -248,6 +248,36 @@ manifest 的 `local_import` 给出清单，客户端只负责按路径读成 bas
    manifest 声明了 `dpapi` 时触发——与浏览器走 CDP 读明文 Cookie 是同一类
    取舍（机器绑定的那一步只能在用户机器上做）。豆包客户端运行时**独占**
    `Cookies` 库，导入前必须完全退出（含托盘图标）。
+7. **`exe_key` 段：字段密钥由本机官方客户端提供**（WorkBuddy 桌面端）。
+   桌面端把 `accessToken` / `refreshToken` / `nickname` 存成 `$wbEncrypted`
+   字段信封，字段密钥不落盘，只能通过运行已安装的客户端二进制（Electron
+   的 node 模式）向它的原生绑定要：
+
+   ```jsonc
+   "local_import": {
+     "files": [
+       {"name": "workbuddy-desktop.info",
+        "path": "%LOCALAPPDATA%/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info"},
+       {"name": "workbuddy-desktop-ai.info",
+        "path": "%LOCALAPPDATA%/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop-ai.info"}
+     ],
+     "exe_key": [{
+       "name": "workbuddy-atrest-key.json",
+       "binding": "electron_browser_workbuddy_storage",
+       "env": "WORKBUDDY_APP_EXE",
+       "paths": ["C:/Program Files/WorkBuddy/versions/*/WorkBuddy-app.exe", …]
+     }]
+   }
+   ```
+
+   客户端按 `paths`（`~` / `%VAR%` / `*` 照常展开；环境变量 `env` 可覆盖）
+   找到本机客户端，以 `ELECTRON_RUN_AS_NODE=1` 运行并调用
+   `process._linkedBinding(binding).loggerGet()`，把 stdout 的 JSON 密钥载荷
+   以 `name` 发上去。装了多个版本时每个候选都发一份，服务端按信封里的
+   `keyId` 挑出匹配的那把；**客户端不解析、不解密**，AES-256-GCM 与 AAD
+   校验仍在服务端。本机没装客户端 / 没登录时导入会明确报错，不会退回明文。
+   WorkBuddy 同时支持国内版与国际版文件（`workbuddy-desktop.info` /
+   `workbuddy-desktop-ai.info`），同一 uid 在两处都有文件时服务端取最新的一份。
 
 请求体只有文件名与内容，**不带路径**——路径是用户电脑上的私事，服务端既
 读不到也不该信：
@@ -356,9 +386,13 @@ manifest 的可见性**不再等于**面板平台列表的可见性。两个能�
    `expiresAt` 按毫秒归一、`expiresIn` 当**时长**（秒）、非法 / 负值直接报错。
    归一化口径与面板 `routers/accounts._uploaded_account` 一致。
 
-**没有** `local_import` 与 `browser`：WorkBuddy 桌面端 / 扩展把 accessToken 存成
-`$wbEncrypted` 信封，保护密钥不在本机可读范围内，读文件那条路走不通——只能扫码
-或粘贴。签到 / trial 归上游定时任务，登录器不重复做。
+4. **从本机导入**（`local_import`）：桌面端登录文件是 `$wbEncrypted` 字段
+   信封，清单除登录文件外还带 `exe_key`——登录器在本机以 node 模式运行已
+   安装的官方客户端（`versions/<ver>/WorkBuddy-app.exe`），把原生绑定
+   `electron_browser_workbuddy_storage` 返回的密钥载荷发上来，服务端解密
+   后写入上游 `auths/`。客户端必须在同一台机器上装好并登录过 WorkBuddy
+   桌面端（支持国内版 + 国际版两个账号）。签到 / trial 仍归上游定时任务，
+   登录器不重复做。
 
 `login/start` 路由对同步 `login_start` 的调用发生在 uvicorn 的循环里，所以
 WorkBuddy 适配器内部用 `_run_sync`（有循环就换工作线程）跑 `tencent` 的协程；
@@ -412,7 +446,7 @@ client\dist\TokenFarmLogin.exe.sha256
    分项填写——API Key 和网页 Cookie 各一个框，填错地方服务端只会回一句看不懂的
    提示。网页登录平台（豆包 / 灵犀 / Tabbit 等）的「导入凭据」只是兜底：它**不
    联网校验**，Cookie 过期要等第一次对话才发现，能走「开始登录」就优先走那条。
-6. 装了官方客户端 / CLI 的平台（DevEco、Trae、Raccoon、Loomy、DuMate、Qoder、豆包、墨宝）
+6. 装了官方客户端 / CLI 的平台（DevEco、Trae、Raccoon、Loomy、DuMate、Qoder、豆包、墨宝、WorkBuddy）
    还有第三条路：点「从本机导入」，登录器按 manifest 的 `local_import` 读本机
    已保存的登录态，服务端解密后直接入库——不用手抄 token，也不用再登录一次
    网页。Qoder 这里只取 CLI 的登录态；桌面 App 的凭据由系统密钥保护，换一台

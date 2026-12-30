@@ -225,7 +225,8 @@ class WorkBuddyMemberAdapter(PlatformAdapter):
 
     # ── 本地登录器能力 ─────────────────────────────────────
     # 面板里没有账号页（`ui_visible=False`），但本地登录器要能发起扫码登录 /
-    # 粘贴导入账号（账号仍落在上游 workbuddy2api 的 auths 目录里）。
+    # 粘贴导入账号 / 从本机桌面端登录文件导入（账号仍落在上游 workbuddy2api
+    # 的 auths 目录里）。
     login_client_visible = True
     supports_web_login = True
     # 登录器据此显示「导入凭据」：粘一整份账号 JSON（uid + accessToken + …）。
@@ -430,6 +431,40 @@ class WorkBuddyMemberAdapter(PlatformAdapter):
             'file': filename,
             'updated': existed,
         }
+
+    # ── 从本机导入（桌面端登录文件）────────────────────────
+    @staticmethod
+    def local_import_spec() -> dict:
+        """登录器「从本机导入」清单：读桌面端登录文件 + 跑官方客户端取字段密钥。
+
+        客户端装在用户电脑上，服务端读不到那些文件；登录器按这里的路径把
+        `workbuddy-desktop*.info` 原样读成 base64，并按 `exe_key` 在本机运行
+        已安装的 WorkBuddy 客户端（Electron 的 node 模式）把密钥载荷发上来。
+        真正的解密、挑新文件与落盘都在 `desktop` / `import_local_bundle` 里。
+        """
+        from . import desktop  # noqa: PLC0415 —— 只有本机导入路径用得到
+        return desktop.local_import_spec()
+
+    def import_local_bundle(self, files: object) -> dict:
+        """登录器「从本机导入」：解析桌面端 `workbuddy-desktop*.info`。
+
+        桌面端把 token 存成 `$wbEncrypted` 字段信封，字段密钥由官方客户端
+        二进制提供（登录器只负责把它发上来）。这里解出当前登录账号后走
+        `import_account` 落盘到上游 `auths/`，与扫码登录同一条闭环。
+        """
+        from . import desktop  # noqa: PLC0415
+
+        accounts, failed = desktop.read_bundle(files)
+        imported: list[dict] = []
+        for account in accounts:
+            try:
+                imported.append(self.import_account(account))
+            except (PlatformError, ValueError) as exc:
+                failed.append({
+                    'uid': str(account.get('uid') or ''),
+                    'error': getattr(exc, 'message', str(exc)),
+                })
+        return {'platform': self.name, 'imported': imported, 'failed': failed}
 
     def delete_account(self, account_id: str) -> bool:
         raise self._pool_only()

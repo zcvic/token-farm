@@ -7,7 +7,8 @@
 
 AES 用标准 S-box / key expansion；GCM 用标准 GHASH（GF(2^128) 位反射乘法）
 + CTR。经 NIST GCM test case 3 / 9（AES-256）与 FIPS-197 已知答案验证。
-只支持 12 字节 nonce / 无 AAD / AES-256 —— 正是 Chromium Cookie 的形状。
+支持 12 字节 nonce / 可选 AAD / AES-256 —— Chromium Cookie 无 AAD；WorkBuddy
+桌面端的 `$wbEncrypted` 字段级信封带 AAD（见 `workbuddy/desktop.py`）。
 
 DPAPI 只在 Windows 可用；其它平台调用会抛 `OSError`，由调用方转成「读不了」
 （见 `chromium.master_key`）。
@@ -112,34 +113,66 @@ def _ghash(h: int, data: bytes) -> int:
     return y
 
 
-def aes_gcm_decrypt(key: bytes, nonce: bytes, ciphertext: bytes) -> bytes:
-    """AES-256-GCM 解密（无 AAD）；`ciphertext` 末 16 字节是 tag。失败抛 ValueError。"""
+def _ghash_padded(h: int, data: bytes) -> int:
+    """把 `data` 补零到 16 字节对齐后喂给 GHASH（空串不产生块）。"""
+    return _ghash_padded_from(0, h, data)
+
+
+def _gcm_tag(key: bytes, nonce: bytes, aad: bytes, ciphertext: bytes) -> bytes:
+    """GCM 认证标签：`AES_K(J0) XOR GHASH(H, A || pad || C || pad || len(A) || len(C))`。"""
+    rks = _expand_key(key)
+    h = int.from_bytes(_encrypt_block(b'\x00' * 16, rks), 'big')
+    s = _ghash_padded_from(0, h, aad)
+    s = _ghash_padded_from(s, h, ciphertext)
+    length_block = (len(aad) * 8).to_bytes(8, 'big') + (len(ciphertext) * 8).to_bytes(8, 'big')
+    s = _gf_mul(s ^ int.from_bytes(length_block, 'big'), h)
+    j0 = nonce + b'\x00\x00\x00\x01'
+    return bytes(a ^ b for a, b in zip(
+        _encrypt_block(j0, rks), s.to_bytes(16, 'big')))
+
+
+def _ghash_padded_from(state: int, h: int, data: bytes) -> int:
+    """在已有 GHASH 状态 `state` 之后继续吸收 `data`（补零对齐）。"""
+    if not data:
+        return state
+    padded = data + b'\x00' * ((-len(data)) % 16)
+    for i in range(0, len(padded), 16):
+        state = _gf_mul(state ^ int.from_bytes(padded[i:i + 16], 'big'), h)
+    return state
+
+
+def _gcm_ctr(key: bytes, nonce: bytes, data: bytes) -> bytes:
+    rks = _expand_key(key)
+    counter = int.from_bytes(nonce + b'\x00\x00\x00\x02', 'big')
+    out = bytearray()
+    for i in range(0, len(data), 16):
+        ks = _encrypt_block(counter.to_bytes(16, 'big'), rks)
+        out.extend(a ^ b for a, b in zip(data[i:i + 16], ks))
+        counter = (counter & ~0xffffffff) | ((counter + 1) & 0xffffffff)
+    return bytes(out)
+
+
+def aes_gcm_decrypt(key: bytes, nonce: bytes, ciphertext: bytes,
+                    aad: bytes = b'') -> bytes:
+    """AES-256-GCM 解密（可选 AAD）；`ciphertext` 末 16 字节是 tag。失败抛 ValueError。"""
     if len(key) != 32 or len(nonce) != 12 or len(ciphertext) < 16:
         raise ValueError('invalid AES-GCM parameters')
     ct, tag = ciphertext[:-16], ciphertext[-16:]
-    rks = _expand_key(key)
-    h = int.from_bytes(_encrypt_block(b'\x00' * 16, rks), 'big')
-
-    # GCM CTR: first block uses inc32(J0) = nonce || 00000002，标签掩码才用 J0。
-    # 注意 J0 = nonce || 00000001（12 字节 nonce 时），CTR 从 J0+1 开始。
-    counter = int.from_bytes(nonce + b'\x00\x00\x00\x02', 'big')
-    plain = bytearray()
-    for i in range(0, len(ct), 16):
-        ks = _encrypt_block(counter.to_bytes(16, 'big'), rks)
-        plain.extend(a ^ b for a, b in zip(ct[i:i+16], ks))
-        counter = (counter & ~0xffffffff) | ((counter + 1) & 0xffffffff)
-
-    # GHASH over ciphertext (padded) + length block [aad_bits || ct_bits]
-    s = _ghash(h, ct + b'\x00' * ((-len(ct)) % 16))
-    length_block = (0).to_bytes(8, 'big') + (len(ct) * 8).to_bytes(8, 'big')
-    s = _gf_mul(s ^ int.from_bytes(length_block, 'big'), h)
-    j0 = nonce + b'\x00\x00\x00\x01'
-    expected = bytes(a ^ b for a, b in zip(
-        _encrypt_block(j0, rks), s.to_bytes(16, 'big')))
+    expected = _gcm_tag(key, nonce, bytes(aad or b''), ct)
     # 常量时间比较：tag 是唯一能判断「密钥对不对」的地方，别泄漏时序。
     if not hmac.compare_digest(expected, tag):
         raise ValueError('GCM authentication failed')
-    return bytes(plain)
+    return _gcm_ctr(key, nonce, ct)
+
+
+def aes_gcm_encrypt(key: bytes, nonce: bytes, plaintext: bytes,
+                    aad: bytes = b'') -> bytes:
+    """AES-256-GCM 加密（可选 AAD），返回 `ciphertext || tag`；测试构造夹具用。"""
+    if len(key) != 32 or len(nonce) != 12:
+        raise ValueError('invalid AES-GCM parameters')
+    aad = bytes(aad or b'')
+    ct = _gcm_ctr(key, nonce, plaintext)
+    return ct + _gcm_tag(key, nonce, aad, ct)
 
 
 # ── Windows DPAPI ───────────────────────────────────────────
@@ -182,5 +215,5 @@ def dpapi_unprotect(data: bytes) -> bytes:
         k32.LocalFree(ctypes.cast(blob_out.pbData, ctypes.c_void_p))
 
 
-__all__ = ['aes_gcm_decrypt', 'dpapi_unprotect']
+__all__ = ['aes_gcm_decrypt', 'aes_gcm_encrypt', 'dpapi_unprotect']
 

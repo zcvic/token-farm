@@ -46,6 +46,10 @@ namespace TokenFarmLogin
         // 豆包的 Chromium Cookie 库就是这一类：解码主密钥只能在用户那台机器上做，
         // 解出来的 32 字节作为派生文件发上去，AES-GCM 仍在服务端。
         public readonly List<LocalDpapiKey> LocalDpapi = new List<LocalDpapiKey>();
+        // 需要客户端运行本机官方客户端二进制取出的密钥载荷（manifest 的
+        // `local_import.exe_key`）：WorkBuddy 桌面端的字段密钥只从它自己的
+        // Electron 原生绑定暴露。客户端只负责运行并回传 stdout，解密在服务端。
+        public readonly List<LocalExeKey> LocalExeKeys = new List<LocalExeKey>();
 
         // 「打开登录页 → 由登录器读浏览器 Cookie」的清单（manifest 的 `browser`）。
         // 客户端据此调起本机浏览器、按域名筛 Cookie；Cookie 名只用来判断
@@ -116,6 +120,19 @@ namespace TokenFarmLogin
         public string KeyPath = "";
         // 解出来后以这个文件名发上去（如 `master-key`）。
         public string Out = "";
+    }
+
+    /// <summary>客户端要运行的官方客户端（Electron node 模式）密钥来源。</summary>
+    internal sealed class LocalExeKey
+    {
+        // stdout（密钥载荷 JSON）以这个文件名发上去（如 `workbuddy-atrest-key.json`）。
+        public string Name = "";
+        // 传给 `process._linkedBinding(<binding>).loggerGet()` 的绑定名。
+        public string Binding = "";
+        // 可选：环境变量覆盖，值直接当可执行文件路径 / 通配符模板。
+        public string Env = "";
+        // 可执行文件候选路径（`~` / `%VAR%` / `*` 由客户端展开）。
+        public readonly List<string> Paths = new List<string>();
     }
 
     internal sealed class MainForm : Form
@@ -1186,6 +1203,33 @@ namespace TokenFarmLogin
                     if (key.File.Length > 0 && key.Out.Length > 0)
                     {
                         info.LocalDpapi.Add(key);
+                    }
+                }
+                // 官方客户端 Electron 原生绑定里的字段密钥（WorkBuddy）：客户端只
+                // 负责在本机运行 exe 取 stdout，解密与密钥挑选仍在服务端。
+                foreach (object exeRaw in ApiClient.Arr(local, "exe_key"))
+                {
+                    Dictionary<string, object> spec = exeRaw as Dictionary<string, object>;
+                    if (spec == null)
+                    {
+                        continue;
+                    }
+                    LocalExeKey key = new LocalExeKey();
+                    key.Name = ApiClient.Str(spec, "name");
+                    key.Binding = ApiClient.Str(spec, "binding");
+                    key.Env = ApiClient.Str(spec, "env");
+                    foreach (object pathRaw in ApiClient.Arr(spec, "paths"))
+                    {
+                        string path = Convert.ToString(pathRaw).Trim();
+                        if (path.Length > 0)
+                        {
+                            key.Paths.Add(path);
+                        }
+                    }
+                    if (key.Name.Length > 0 && key.Binding.Length > 0
+                        && key.Paths.Count > 0)
+                    {
+                        info.LocalExeKeys.Add(key);
                     }
                 }
                 Dictionary<string, object> browser = ApiClient.Dict(item, "browser");
@@ -3022,6 +3066,33 @@ namespace TokenFarmLogin
                 files.Add(derived);
                 found.Add(keySpec.Out + "（DPAPI 解出）");
             }
+            // 官方客户端 Electron 原生绑定里的字段密钥（WorkBuddy）：在本机把
+            // 已安装的客户端以 node 模式运行一次，stdout 的密钥载荷原样上传；
+            // 一台机器可能装了多个版本，全部发上去让服务端按信封 keyId 挑。
+            foreach (LocalExeKey keySpec in info.LocalExeKeys)
+            {
+                List<string> exes = ResolveExePaths(keySpec);
+                if (exes.Count == 0)
+                {
+                    Log("没有找到 " + keySpec.Name + " 对应的官方客户端程序");
+                    continue;
+                }
+                foreach (string exe in exes)
+                {
+                    string error;
+                    byte[] payload = LocalExe.FetchElectronKey(exe, keySpec.Binding, out error);
+                    if (payload == null)
+                    {
+                        Log("取密钥失败（" + exe + "）：" + error);
+                        continue;
+                    }
+                    Dictionary<string, object> derived = new Dictionary<string, object>();
+                    derived["name"] = keySpec.Name;
+                    derived["data"] = Convert.ToBase64String(payload);
+                    files.Add(derived);
+                    found.Add(keySpec.Name + "（" + Path.GetFileName(exe) + "）");
+                }
+            }
             if (files.Count == 0)
             {
                 MessageBox.Show(this,
@@ -3118,6 +3189,49 @@ namespace TokenFarmLogin
             }
             pattern = ExpandHome(ExpandEnv(pattern));
             return ExpandGlob(pattern);
+        }
+
+        /// <summary>
+        /// 按 manifest 的 `exe_key` 记录找出本机要运行的官方客户端路径。
+        ///
+        /// 环境变量覆盖优先（值直接当可执行文件路径或通配符模板），其次按
+        /// `paths` 逐个展开（`~` / `%VAR%` / `*`）。去重并限制候选数量，避免
+        /// 清单写错时启动一长串进程；多个版本都留着，让服务端按 keyId 挑。
+        /// </summary>
+        private static List<string> ResolveExePaths(LocalExeKey spec)
+        {
+            const int MaxCandidates = 8;
+            List<string> patterns = new List<string>();
+            if (spec.Env.Length > 0)
+            {
+                string overridePath = Environment.GetEnvironmentVariable(spec.Env);
+                if (!string.IsNullOrEmpty(overridePath))
+                {
+                    patterns.Add(overridePath.Trim());
+                }
+            }
+            patterns.AddRange(spec.Paths);
+            List<string> outPaths = new List<string>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string pattern in patterns)
+            {
+                if (pattern.Length == 0)
+                {
+                    continue;
+                }
+                foreach (string path in ExpandGlob(ExpandHome(ExpandEnv(pattern))))
+                {
+                    if (seen.Add(path))
+                    {
+                        outPaths.Add(path);
+                    }
+                    if (outPaths.Count >= MaxCandidates)
+                    {
+                        return outPaths;
+                    }
+                }
+            }
+            return outPaths;
         }
 
         /// <summary>manifest 记录对应的人类可读位置（没找到文件时列给用户看）。</summary>
