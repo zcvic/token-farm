@@ -1677,7 +1677,8 @@
     "restartLogHint": "請查看下方更新紀錄中的重新啟動提示。",
     "selfManaged": "上游服務由主機單獨管理。此處只更新管理端，請依原部署方式核對並更新上游。",
     "versionMismatch": "服務已重新啟動，執行版本與安裝目標不符。請檢查管理端服務的啟動目錄。",
-    "autoTargetManaged": "自動（僅管理端）"
+    "autoTargetManaged": "自動（僅管理端）",
+    "upstreamPending": "上游同步未完成。請查看下方更新記錄，排除問題後重新執行「全部更新」。"
   },
   "pgSync": {
     "loading": "正在讀取備份設定…",

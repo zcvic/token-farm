@@ -1704,7 +1704,8 @@
     "restartLogHint": "See the update log below for restart instructions.",
     "selfManaged": "The host manages the upstream service separately. This updates only the manager. Check and update the upstream using your original deployment method.",
     "versionMismatch": "The service restarted with a different version. Check the manager service’s startup directory.",
-    "autoTargetManaged": "Auto (manager only)"
+    "autoTargetManaged": "Auto (manager only)",
+    "upstreamPending": "The upstream update is incomplete. Check the log below, resolve the error, then run “Update everything” again."
   },
   "pgSync": {
     "loading": "Loading backup settings…",

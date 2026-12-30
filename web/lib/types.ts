@@ -1571,6 +1571,8 @@ export interface UpdateStatus {
   ok: boolean | null;
   /** 文件已就位，服务仍待重启。旧版更新器不返回此字段。 */
   restart_required?: boolean;
+  /** 管理端已更新，但上游未能重建或运行标识未同步。 */
+  upstream_pending?: boolean;
   version_mismatch?: boolean;
   step: string;
   logs: UpdateLogLine[];

@@ -1677,7 +1677,8 @@
     "restartLogHint": "请查看下方更新日志中的重启提示。",
     "selfManaged": "上游服务由宿主机单独管理。此处只更新管理端，请按原部署方式核对并更新上游。",
     "versionMismatch": "服务已重启，运行版本与安装目标不一致。请检查管理端服务的启动目录。",
-    "autoTargetManaged": "自动（仅管理端）"
+    "autoTargetManaged": "自动（仅管理端）",
+    "upstreamPending": "上游同步未完成。请查看下方更新日志，排除故障后重新执行「全部更新」。"
   },
   "pgSync": {
     "loading": "正在读取备份配置…",
