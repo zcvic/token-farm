@@ -85,6 +85,9 @@ jobs:
           echo "后端语法检查通过"
 
       - name: 后端单元测试
+        # 上限只兜「测试卡住 / runner 失联」：正常全量约 5–6 分钟。没有上限时
+        # 一次卡死会拖到 runner 被回收（曾出现 50 多分钟后才报「失去通信」）。
+        timeout-minutes: 20
         run: |
           python3 -m pip install --quiet -r server/requirements.txt
           python3 -m unittest discover -s server/tests -t . -v

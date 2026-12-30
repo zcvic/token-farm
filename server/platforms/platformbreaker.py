@@ -199,9 +199,12 @@ def mark(platform: object, realm: object, until: float, *,
         'streak': max(1, int(streak if streak is not None
                              else (existing or {}).get('streak', 1))),
     }
+    # 先落库、再写快照：`db.set_setting` 会回调本模块把快照打回「过期」，
+    # 若先写快照，标记会立刻变成「需要重新读库」——一旦这次落库失败（或测试
+    # 里 db 未连接），内存标记就被一份旧库内容吞掉，熔断实际不生效。
+    _persist(items)
     with _lock:
         _cache = (time.monotonic(), items)
-    _persist(items)
     return True
 
 
@@ -230,16 +233,19 @@ def _drop(targets: set[str]) -> bool:
     if not targets:
         return False
     global _cache
+    # 与 `mark` 同口径：读库 / 写库都在锁外。`db.replace_database` 会在持有
+    # `db._lock` 时回调本模块清缓存，若这里持 `_lock` 去读/写库，两边就会互等。
+    items = dict(snapshot())
+    removed = [key for key in targets if key in items]
+    if not removed:
+        return False
+    for key in removed:
+        items.pop(key, None)
+    # 与 `mark` 一致：先落库再写快照，避免写后失效把内存里的清除结果吞掉。
+    _persist(items)
     with _lock:
-        items = dict(snapshot())
-        removed = [key for key in targets if key in items]
-        if not removed:
-            return False
-        for key in removed:
-            items.pop(key, None)
         _cache = (time.monotonic(), items)
-        _persist(items)
-        return True
+    return True
 
 
 def reset() -> None:
