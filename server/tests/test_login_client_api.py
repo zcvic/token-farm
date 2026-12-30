@@ -528,6 +528,13 @@ class ClientApiRouteTest(_RouteTest):
         self.assertTrue(discovery['url'].startswith('https://'))
         self.assertIn('intern-ai.org.cn', discovery['domains'])
         self.assertIn('uaa-token', discovery['names'])
+        # Coze 1.1.55 主站迁到 lite.trae.cn：登录态可能落在 .trae.cn 或旧
+        # .coze.cn，浏览器抓取两域都要覆盖。
+        coze_browser = items['coze']['browser']
+        self.assertIsNotNone(coze_browser)
+        self.assertEqual(coze_browser['url'], 'https://lite.trae.cn/')
+        self.assertIn('trae.cn', coze_browser['domains'])
+        self.assertIn('coze.cn', coze_browser['domains'])
         # 没登记的平台字段是 null：客户端据此不显示「从浏览器登录」按钮。
         self.assertIsNone(items['trae']['browser'])
         # 清单只给「能收整段 Cookie」的平台：否则客户端读到了也提交不上去。

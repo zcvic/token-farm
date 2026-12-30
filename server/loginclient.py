@@ -213,9 +213,12 @@ _BROWSER: dict[str, dict[str, Any]] = {
         'domains': ['wps.cn'],
         'names': ['wps_sid'],
     },
+    # 1.1.55 起桌面端主站迁到 lite.trae.cn（TRAE 轻量版）：登录态 Cookie 落在
+    # `.trae.cn`（旧的 www.coze.cn 仍写 `.coze.cn`）。两个域都要读，适配器
+    # 再按「有会话的 .trae.cn 优先、否则 .coze.cn」二选一回放。
     'coze': {
-        'url': 'https://www.coze.cn/',
-        'domains': ['coze.cn'],
+        'url': 'https://lite.trae.cn/',
+        'domains': ['trae.cn', 'coze.cn'],
         'names': ['sessionid', 'sessionid_ss', 'sid_tt'],
     },
     'doubao': {

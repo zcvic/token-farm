@@ -8,7 +8,8 @@
 只放地址 / 默认值 / 稳定常量，请求与解析细节在 `client.py`。
 
 已确认的事实：
-  · 站点 `https://www.coze.cn`，单区域，凭证是整段 `.coze.cn` 网页 Cookie
+  · 站点 `https://www.coze.cn`（1.1.55 起主站迁到 `https://lite.trae.cn`），
+    单区域，凭证是整段 `.coze.cn` / `.trae.cn` 网页 Cookie
     （`sessionid` / `sessionid_ss` / `sid_tt` 等），不是开放平台 API Key；
   · 对话不是 OpenAI 兼容：三步 `select_model`（可选）→ `message/chat` 拿
     `message_id` → 轮询 `message/list` 取 reply，正文是二次 JSON 字符串；
