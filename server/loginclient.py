@@ -102,6 +102,11 @@ _FLOWS: dict[str, str] = {
     # 豆包只有这一种网页登录（字节 Passport 的扫码 / 短信要三层签名）；客户端
     # 走 `web_paste` 时还会用 `browser` 清单起独立浏览器窗口自动读 Cookie。
     'doubao': WEB_PASTE,
+    # 墨宝（MoBook）没有服务端网页登录（`supports_web_login=False`），入口只有
+    # 「导入凭据」：手工粘 API Key / 整段 Cookie、用 `browser` 清单从本机浏览器
+    # 读 `_tk`（含 `_uid`），或「从本机导入」读桌面客户端 / DSH 的登录态。显式
+    # 登记成 `cookie`，免得以后新增能力位时被兜底成错误形态。
+    'mobook': COOKIE,
 }
 
 # 按区域的差异（AutoClaw：国内是短信，国际是 OAuth 回环）
@@ -207,6 +212,10 @@ _BROWSER: dict[str, dict[str, Any]] = {
         'url': 'https://mobook.me/login',
         'domains': ['mobook.me'],
         'names': ['_tk'],
+        # 墨宝按**整段 Cookie** 签名（`_tk` 是会话令牌，`_uid` 是签名里的
+        # `_userId`）：只等到 `_tk` 就收尾会把半截 Cookie 交给服务端，导入时报
+        # 「只给 _tk 不够」。所以要求两个都出现才自动收尾。
+        'required': ['_tk', '_uid'],
     },
     'lingxi': {
         'url': 'https://lingxi.wps.cn/',
@@ -544,7 +553,10 @@ def _browser(adapter: Any) -> dict[str, Any] | None:
         return None
     return {'url': spec['url'],
             'domains': list(spec['domains']),
-            'names': list(spec['names'])}
+            'names': list(spec['names']),
+            # 可选：「必须全部出现」的登录态 Cookie。缺省时客户端按 `names`
+            # 的「任意一个」收尾；有 `required` 时改为要求全部出现。
+            'required': list(spec.get('required') or [])}
 
 
 def _dual_login(adapter: Any) -> dict[str, Any] | None:

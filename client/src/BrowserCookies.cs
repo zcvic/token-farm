@@ -534,6 +534,43 @@ namespace TokenFarmLogin
         }
 
         /// <summary>
+        /// 每个 `names` 都出现了才返回 true（`browser.required`）。
+        ///
+        /// 与 `HasRequired`（出现任意一个即可）相对：墨宝的签到 / 任务按**整段
+        /// Cookie** 签名，`_tk` 与 `_uid` 必须一起；只等到 `_tk` 就收尾会把半截
+        /// Cookie 交给服务端，换回「只给 _tk 不够」的失败。
+        /// </summary>
+        public static bool HasAllRequired(IList<BrowserCookie> cookies,
+                                          IList<string> names)
+        {
+            if (names == null || names.Count == 0)
+            {
+                return false;
+            }
+            foreach (string name in names)
+            {
+                bool seen = false;
+                foreach (BrowserCookie cookie in cookies)
+                {
+                    if (cookie.Value.Length == 0)
+                    {
+                        continue;
+                    }
+                    if (string.Equals(cookie.Name, name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /// <summary>
         /// 拼成 `Cookie:` 头。同名 Cookie 只留一条（域更长 / 路径更深的优先），
         /// 登录态那些排前面，超过 `maxChars` 就不再追加——服务端对粘贴长度有上限
         /// （16KB），宁少带几条埋点 Cookie，也不能让整次登录被 400 打回。

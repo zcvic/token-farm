@@ -432,6 +432,9 @@ namespace TokenFarmLogin
         private readonly string _url;
         private readonly IList<string> _domains;
         private readonly IList<string> _names;
+        // 「必须全部出现」的登录态 Cookie；非空时优先用它判断收尾（墨宝的
+        // `_tk` + `_uid` 必须一起，否则服务端按整段 Cookie 签名会判未登录）。
+        private readonly IList<string> _required;
         private readonly Label _hint;
         private readonly Label _status;
         private readonly Button _readButton;
@@ -443,7 +446,7 @@ namespace TokenFarmLogin
         private volatile bool _closed;
 
         private BrowserCookieForm(string title, string url, IList<string> domains,
-                                  IList<string> names)
+                                  IList<string> names, IList<string> required)
         {
             Text = title;
             StartPosition = FormStartPosition.CenterParent;
@@ -461,6 +464,7 @@ namespace TokenFarmLogin
             _url = url ?? "";
             _domains = domains ?? new string[0];
             _names = names ?? new string[0];
+            _required = required ?? new string[0];
 
             _hint = new Label();
             _hint.SetBounds(16, 14, width - 32, 56);
@@ -494,9 +498,10 @@ namespace TokenFarmLogin
 
         /// <summary>返回 Cookie 头；用户取消 / 读不到返回 null。</summary>
         public static string Ask(IWin32Window owner, string title, string url,
-                                 IList<string> domains, IList<string> names)
+                                 IList<string> domains, IList<string> names,
+                                 IList<string> required)
         {
-            using (BrowserCookieForm form = new BrowserCookieForm(title, url, domains, names))
+            using (BrowserCookieForm form = new BrowserCookieForm(title, url, domains, names, required))
             {
                 return form.ShowDialog(owner) == DialogResult.OK ? form._cookie : null;
             }
@@ -620,8 +625,11 @@ namespace TokenFarmLogin
                     }
                     // 自动模式只在**登录态 Cookie 出现**时收尾：这些站点还有
                     // 埋点 / csrf Cookie，随便读到一个就当完成会把半截登录态
-                    // 送上去。
-                    if (!manual && !BrowserSession.HasRequired(found, _names))
+                    // 送上去。`required` 非空时要求「全部出现」（墨宝 `_tk`+`_uid`）。
+                    bool ready = _required.Count > 0
+                        ? BrowserSession.HasAllRequired(found, _required)
+                        : BrowserSession.HasRequired(found, _names);
+                    if (!manual && !ready)
                     {
                         _status.Text = "等待登录…（已读到 " + found.Count + " 个相关 Cookie）";
                         return;

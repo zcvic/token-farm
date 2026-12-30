@@ -54,6 +54,12 @@ namespace TokenFarmLogin
         public readonly List<string> BrowserDomains = new List<string>();
         public readonly List<string> BrowserNames = new List<string>();
 
+        // 「收尾前必须全部出现」的登录态 Cookie（manifest 的 `browser.required`）。
+        // `BrowserNames` 是「出现任意一个就算登录完成」；有些平台（墨宝）的
+        // 登录态是 `_tk` + `_uid` 一起用（服务端按整段 Cookie 签名），只等到
+        // `_tk` 就把半截 Cookie 送上去会被拒。`required` 非空时改为要求全部出现。
+        public readonly List<string> BrowserRequired = new List<string>();
+
         public bool HasBrowser
         {
             get { return BrowserDomains.Count > 0; }
@@ -1005,6 +1011,14 @@ namespace TokenFarmLogin
                     if (cookieName.Length > 0)
                     {
                         info.BrowserNames.Add(cookieName);
+                    }
+                }
+                foreach (object reqRaw in ApiClient.Arr(browser, "required"))
+                {
+                    string cookieName = Convert.ToString(reqRaw).Trim();
+                    if (cookieName.Length > 0)
+                    {
+                        info.BrowserRequired.Add(cookieName);
                     }
                 }
                 Dictionary<string, object> dual = ApiClient.Dict(item, "dual_login");
@@ -2354,7 +2368,8 @@ namespace TokenFarmLogin
             {
                 cookie = BrowserCookieForm.Ask(this, info.Label + " · 浏览器登录",
                                                url, info.BrowserDomains,
-                                               info.BrowserNames);
+                                               info.BrowserNames,
+                                               info.BrowserRequired);
             }
             catch (Exception ex)
             {

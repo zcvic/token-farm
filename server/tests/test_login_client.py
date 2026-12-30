@@ -98,6 +98,45 @@ class ManifestTest(_DbCase):
                 self.assertTrue(hasattr(adapter, 'login_submit_callback'),
                                 f'{item["name"]} 标了 web_paste 但没有提交入口')
 
+    def test_mobook_login_contract(self) -> None:
+        """墨宝登录器契约：分项导入 + 浏览器 Cookie + 从本机导入（DPAPI）。
+
+        墨宝没有服务端网页登录，登录器必须能靠这三条路把凭据送上远端面板：
+          · 「导入凭据」按 `key`(dcg- API Key) / `cookie`(整段网页 Cookie) 分项填；
+          · 「从浏览器登录」打开 mobook.me 读 `_tk`（整段 Cookie 里同时带 `_uid`）；
+          · 「从本机导入」读桌面客户端 Cookie 库（DPAPI + AES-GCM，客户端只解
+            `Local State` 主密钥）+ `.credentials.yaml` + `mobook.json`。
+        任何一项从 manifest 消失，登录器就会退回「手抄 token」或根本导入不了。
+        """
+        item = next(p for p in loginclient.manifest()['platforms']
+                    if p['name'] == 'mobook')
+        self.assertEqual(item['flows'], {'default': 'cookie'})
+        self.assertTrue(item['cookie_import'])
+        self.assertTrue(item['key_import'])
+        self.assertEqual(item['import_fields'], ['key', 'cookie'])
+        # 浏览器 Cookie：只认 mobook.me 域，登录态键是 `_tk`。
+        self.assertIsNotNone(item['browser'])
+        self.assertEqual(item['browser']['url'], 'https://mobook.me/login')
+        self.assertEqual(item['browser']['domains'], ['mobook.me'])
+        self.assertIn('_tk', item['browser']['names'])
+        # 墨宝按整段 Cookie 签名：必须 `_tk` 与 `_uid` 一起出现才收尾。
+        self.assertEqual(item['browser']['required'], ['_tk', '_uid'])
+        # 从本机导入：文件清单 + DPAPI 主密钥，缺一个服务端就解不了 Cookie 库。
+        local = item['local_import']
+        self.assertIsNotNone(local)
+        self.assertEqual(local['endpoint'],
+                         '/api/login-client/accounts/import-local')
+        names = {f['name'] for f in local['files']}
+        self.assertTrue({'Cookies', 'Local State', 'mobook.json',
+                         '.credentials.yaml'} <= names, names)
+        # `Local State` 只用于解主密钥，不上传。
+        local_state = [f for f in local['files'] if f['name'] == 'Local State']
+        self.assertTrue(local_state and local_state[0].get('send') is False)
+        self.assertEqual(local['dpapi'],
+                         [{'file': 'Local State',
+                           'key_path': 'os_crypt.encrypted_key',
+                           'out': 'master-key'}])
+
     def test_callback_ports_match_platform_constants(self) -> None:
         """固定端口是平台注册过的白名单，抄错一个数字客户端就永远等不到回调。"""
         item = next(p for p in loginclient.manifest()['platforms']
