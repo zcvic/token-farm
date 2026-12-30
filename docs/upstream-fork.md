@@ -3,17 +3,17 @@
 > 维护者文档，不进发布包。目标是把 `upstream/` 从**一次性快照 + 手工移植**改成
 > **可合并的 fork**：上游每出一版只做一次三方合并，不再逐个补丁评估能不能 apply。
 >
-> 这是「方案 A」。截至 2026-12-29，已完成**基线建设与差异盘点**，剩下的是一次
-> 有计划的向前移植（见「下一步」）。
+> 这是「方案 A」。截至 2026-12-29，基线建设、分 7 批向前移植与 `main` 切换均已完成；
+> 以后上游出新版按第 3 节合并即可。
 
 ## 1. 结论先说
 
 - 上游的 `workbuddy2api` 源码**没有公开 git 地址**，但维护者把它打成一个固定
   Release 附件公开分发：<https://github.com/ithtelab/workbuddy-manager/releases/download/upstream-src/workbuddy2api-src.tar.gz>
   （每次发版覆盖，内容 = 该版本 112 个顺序补丁后的完整源码）。
-- 本仓已把该附件落成基线分支 `wb2a/base`（本地分支，未推送），并且**校验过来源**：
+- 本仓已把该附件落成基线分支 `wb2a/base`（**已推送 origin**），并且**校验过来源**：
   下载文件的 sha256 = `be471c73172ef5b0eb2964d9b44f9fdeb972c21c297deaccbc7b64cc9703e8a1`，
-  与上游 `dev/upstream-source.json` 的 `sha256` 逐字节一致（对应 v2.17.0）。
+  与记录在 `dev/wb2a-baseline.json` 的 `sha256` 逐字节一致（对应 v2.17.0）。
 - 基线树 id：`a3afd4402d11a8bb8e36accf4d69bd07553d7a56`（`git rev-parse wb2a/base:upstream`）。
   上游自己记的 `upstream_id` 是 `90e651e6…`；本地算不出同一个值只是因为 Windows
   检出丢了可执行位（tree 哈希含 mode），**内容一致**，溯源以压缩包 sha256 为准。
@@ -21,17 +21,26 @@
 ## 2. 分支布局
 
 ```text
-main              日常开发；upstream/ 是「当前在用的网关源码」
-wb2a/base         只放**纯上游**源码（subtree = upstream/），一次一个版本
-wb2a/fork         基线 + 本仓定制（未来：main 的 upstream/ 从这里出）
+main              日常开发；upstream/ 是「当前在用的网关源码」（origin/main）
+wb2a/base         只放**纯上游**源码（subtree = upstream/），一次一个版本（已推送 origin）
+wb2a/port         基线 + 本仓定制（fork 分支；已推送 origin）
+wb2a/core-*       移植期间的批次分支（可只留本地；提交均已合入 wb2a/port）
 ```
 
-当前状态（2026-12-29）：
+当前状态（2026-12-30）：
 
 | 分支 | 提交 | 说明 |
 |---|---|---|
-| `wb2a/base` | `1bed03c4` | 纯上游 v2.17.0（`upstream-src` 附件解包） |
-| `main` | `0af7428f` | 本仓在用版本（v1.4.0） |
+| `wb2a/base` | `1bed03c4` | 纯上游 v2.17.0（`upstream-src` 附件解包，已推送 origin） |
+| `wb2a/port` | `7a8ed1a6` | 基线 + 本仓定制的 7 批移植与合并提交（已推送 origin） |
+| `main` | `3f4801cc` | 本仓在用版本；`upstream/` 取自 `wb2a/port`（v1.5.0） |
+
+**远端保存约定（2026-12-30 补）**：`wb2a/base` 与 `wb2a/port` 必须推送到 `origin`，
+不能只留本地。只在本地保存有真实丢失风险：`dev/wb2a-baseline.json` 只记了来源 URL 与
+sha256，而上游 `upstream-src` 附件每次发版都会覆盖，旧版本的 tarball 未必还能重新下载；
+同时本地分支丢了也会丢失分 7 批的合并与冲突处理历史。`wb2a/core-*` 中间分支可以只留本地
+（其提交已被 `wb2a/port` 的合并历史包含），但 `wb2a/base` 和 `wb2a/port` 建议随仓库远端
+长期保留；更稳妥的做法是再把每个版本的 `wb2a-src.tar.gz` 也归档到内部存储。
 
 ## 3. 以后怎么用
 
@@ -50,10 +59,12 @@ tar -xzf wb2a-src.tar.gz --strip-components=1 -C upstream
 git add -A upstream && git commit -m "chore(wb2a-base): pristine workbuddy2api <版本> (sha256 ...)"
 
 # 3) 把新基线合进 fork（冲突 = 我们改过的地方，按模块解决）
-git switch wb2a/fork
+git switch wb2a/port
 git merge wb2a/base
 
-# 4) 跑网关验收（见第 5 节），通过后把 wb2a/fork 的 upstream/ 同步回 main
+# 4) 跑网关验收（见第 5 节），通过后把 wb2a/port 的 upstream/ 同步回 main
+#    并把两个远端分支一起推走（别只留在本地）
+git push origin wb2a/base wb2a/port
 ```
 
 ### 3.2 为什么不是 `git subtree`
@@ -118,10 +129,10 @@ git merge wb2a/base
 4. **本仓独有模块**（4.2）跟随编译错误改引用点（例如 `cst` 与上游 `softRateResetLoc`
    并存时只保留一套）。
 5. **丢掉重复实现**：上游已同构的能力（资源汇总、保活窗口、签到安全等）删掉本仓
-   旧写法，避免两套逻辑漂移——这一步会让 `wb2a/fork` 的 diff 显著变小。
+   旧写法，避免两套逻辑漂移——这一步会让 `wb2a/port` 的 diff 显著变小。
 6. **验收**：`go build ./... && go vet ./... && go test ./... -count=1`（本仓与上游两套
    测试都在），再做 CN/GL 双版本真机冒烟（登录/对话/签到/积分）。
-7. **收尾**：`main` 的 `upstream/` 换成 `wb2a/fork` 的树 → 发版；此后每批上游更新
+7. **收尾**：`main` 的 `upstream/` 换成 `wb2a/port` 的树 → 发版；此后每批上游更新
    只需 3.1 的三步。
 
 ### 已落地的批次（`wb2a/port` 分支）
@@ -222,4 +233,5 @@ HeadVetoError）按上游新策略保留基线语义，对应本仓 e2e 用例�
   全量 go test + 真机冒烟，不能与面板改动混在一次发版里。
 - 移植期间 `main` 继续按「逐批语义同步」（现有做法）走，不受影响；两者可以并行。
 - 若上游 `upstream-src` 附件停更或改为私有，基线刷新会断——届时应把每次的
-  `wb2a-src.tar.gz` 与 sha256 归档到本仓 `dev/` 或内部存储，作为不可变基线。
+  `wb2a-src.tar.gz` 与 sha256 归档到内部存储，作为不可变基线；同时 `wb2a/base`
+  与 `wb2a/port` 两个分支必须长期保留在远端，避免本机丢失导致 fork 历史与基线不可恢复。
