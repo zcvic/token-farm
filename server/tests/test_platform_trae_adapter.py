@@ -803,32 +803,6 @@ class CookieSharedAccountTest(_Base):
         raw = store.read_account('1607956949108364')
         self.assertEqual(raw['lastRefreshError'], 'not logged in')
 
-    def test_sync_shared_cookie_creates_account_without_network(self) -> None:
-        with mock.patch.object(client, 'fetch_user_info_from_cookie',
-                               mock.AsyncMock(side_effect=AssertionError(
-                                   '提供了 uid 不应再探活'))):
-            result = self.adapter.sync_shared_cookie(
-                self.COOKIE, uid='1607956949108364', nickname='阿黎')
-        self.assertTrue(result['created'])
-        self.assertEqual(result['uid'], '1607956949108364')
-        public = result['account']
-        self.assertEqual(public['auth_mode'], 'cookie')
-        self.assertEqual(public['shared_uid'], '1607956949108364')
-        self.assertEqual(public['nickname'], '阿黎')
-
-    def test_sync_shared_cookie_reuses_business_uid_account(self) -> None:
-        self.adapter.import_account({
-            'uid': '362158766174009', 'realm': 'cn', 'token': 'jwt-1',
-            'refreshToken': 'rt-1', 'businessUid': '1607956949108364'})
-        result = self.adapter.sync_shared_cookie(
-            self.COOKIE, uid='1607956949108364')
-        self.assertFalse(result['created'])
-        self.assertEqual(result['uid'], '362158766174009')
-        self.assertEqual(len(store.list_accounts()), 1)
-        raw = store.read_account('362158766174009')
-        self.assertEqual(raw['token'], 'jwt-1', '已有 JWT 账号不该被改写')
-        self.assertFalse(raw.get('cookie'))
-
 
 if __name__ == '__main__':
     unittest.main()

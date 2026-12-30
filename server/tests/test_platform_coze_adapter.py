@@ -634,7 +634,7 @@ class CozeAdapterTest(unittest.TestCase):
         self.assertEqual(again['credits'], 18)
         self.assertEqual(len(calls), 1)
 
-    def test_credits_syncs_shared_cookie_to_trae_cn(self) -> None:
+    def test_credits_does_not_auto_create_trae_account(self) -> None:
         adapter = CozeAdapter()
         uid = adapter.import_account({'cookie': _COOKIE})['uid']
         fake = {
@@ -650,14 +650,9 @@ class CozeAdapterTest(unittest.TestCase):
         with mock.patch.object(client, 'fetch_credit_balance',
                                side_effect=fake_balance):
             asyncio.run(adapter.credits(uid))
-        linked = trae_store.read_account('1607956949108364')
-        self.assertIsNotNone(linked)
-        self.assertEqual(linked['realm'], 'cn')
-        self.assertIn('sessionid=abc1234567890', linked['cookie'])
-        self.assertEqual(linked['source'], 'coze')
-        public = trae_store.public_account(linked)
-        self.assertEqual(public['shared_uid'], '1607956949108364')
-        self.assertEqual(public['auth_mode'], 'cookie')
+        self.assertIsNone(trae_store.read_account('1607956949108364'))
+        self.assertEqual(store.read_account(uid)['userId'],
+                         '1607956949108364')
 
     def test_checkin_claims_daily_reward_and_drops_cache(self) -> None:
         adapter = CozeAdapter()

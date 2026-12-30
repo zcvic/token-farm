@@ -674,45 +674,6 @@ class TraeAdapter(PlatformAdapter):
         self._credits.pop(uid, None)
         return store.public_account(store.save_account(account))
 
-    def sync_shared_cookie(self, cookie: str, *, uid: str = '',
-                           nickname: str = '', email: str = '') -> dict:
-        """把 Coze 登录态共享成 Trae CN 账号（已有同一账号则复用，不重复建号）。
-
-        由 Coze 适配器在拿到 `user_id_str`（融合后的 business uid）后调用：
-        同一个 Cookie 既是 Coze 登录态，也是 Trae 国内版的登录态；两条路花
-        的是同一个积分池。已导入过 Trae 桌面端账号（其 `businessUid` 或
-        `uid` 与 Coze userId 相同）时只把缺失的 `businessUid` 补上，不新建
-        重复账号，也不改动原有 JWT / refreshToken。
-        """
-        from ..coze.store import has_session_cookie, normalize_cookie  # noqa: PLC0415
-        cookie = normalize_cookie(cookie)
-        uid = str(uid or '').strip()
-        if not cookie or not has_session_cookie(cookie) or not uid:
-            raise PlatformError('共享 Cookie 与账号 ID 缺一不可', status=400,
-                                code='invalid_account')
-        for account in store.list_accounts():
-            existing_uid = str(account.get('uid') or '')
-            business_uid = str(account.get('businessUid') or '')
-            if uid not in (existing_uid, business_uid):
-                continue
-            patched = account
-            if business_uid != uid:
-                patched = store.save_account({**account, 'businessUid': uid})
-            public = store.public_account(patched)
-            return {'uid': public['uid'], 'created': False, 'linked': True,
-                    'account': public}
-        payload = {
-            'uid': uid,
-            'realm': 'cn',
-            'cookie': cookie,
-            'source': 'coze',
-            'nickname': nickname or '',
-            'email': email or '',
-        }
-        public = self.import_account(payload)
-        return {'uid': public['uid'], 'created': True, 'linked': True,
-                'account': public}
-
     def import_from_desktop(self, *, realm: str | None = None) -> dict:
         """一键导入本机 Trae 客户端里已登录的账号。
 

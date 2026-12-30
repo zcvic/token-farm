@@ -62,7 +62,7 @@ class CozeAdapter(GatewayAdapter):
     supports_key_import = False
     supports_web_login = False
     realm_aware = False
-    homepage = 'https://www.coze.cn'
+    homepage = 'https://lite.trae.cn'
 
     def __init__(self) -> None:
         super().__init__()
@@ -79,30 +79,6 @@ class CozeAdapter(GatewayAdapter):
 
     def _credential(self, account: dict) -> str:
         return str(account.get('cookie') or '').strip()
-
-    def _sync_trae_shared(self, account: dict, user_id: str = '') -> None:
-        """把同一份登录态共享给 Trae 国内版（积分互通）。
-
-        Coze 的 `user_id_str` 就是 Trae 的融合 business uid，同一段网页
-        Cookie 也被 `api.trae.cn` / core 主机接受。拿到 userId 后顺手把
-        Trae CN 账号建好（已有同账号则复用，不重复建号）；失败只记日志，
-        不影响 Coze 自己的刷新 / 积分查询。
-        """
-        cookie = str(account.get('cookie') or '').strip()
-        shared_uid = str(user_id or account.get('userId') or '').strip()
-        if not cookie or not shared_uid:
-            return
-        try:
-            from .. import registry  # noqa: PLC0415 —— 延迟取，避免平台注册环
-            trae = registry.get('trae')
-            sync = getattr(trae, 'sync_shared_cookie', None)
-            if sync is None:
-                return
-            sync(cookie, uid=shared_uid,
-                 nickname=str(account.get('nickname') or account.get('name') or ''),
-                 email=str(account.get('email') or ''))
-        except Exception:  # noqa: BLE001 —— 共享失败不阻断主流程
-            logger.warning('sync Coze login to Trae CN failed', exc_info=True)
 
     # ── 导入 ──────────────────────────────────────────────
     def import_account(self, payload: dict) -> dict:
@@ -275,7 +251,6 @@ class CozeAdapter(GatewayAdapter):
             except PlatformError:
                 pass
         saved = store.patch_account(uid, patch)
-        self._sync_trae_shared(saved)
         return store.public_account(saved)
 
     # ── 任务 ──────────────────────────────────────────────
@@ -348,16 +323,11 @@ class CozeAdapter(GatewayAdapter):
         # 首次查询可能借 `/passport/account/info/v2/` 现查 user_id_str；
         # 顺手记到账号上，后续不必重复探活。
         coze_uid = str(usage.get('account_id') or '')
-        synced = account
         if coze_uid and coze_uid != str(account.get('userId') or ''):
             try:
                 store.patch_account(uid, {'userId': coze_uid})
-                synced = store.read_account(uid) or {**account, 'userId': coze_uid}
             except (FileNotFoundError, ValueError, OSError):
                 pass
-        # 首次拿到 user_id_str 就把同一份 Cookie 共享给 Trae CN（同一账号、
-        # 同一积分池）；已有同账号时内部会复用，不重复建号。
-        self._sync_trae_shared(synced, coze_uid)
         total = float(usage.get('total') or 0)
         remain = float(usage.get('remaining') or 0)
         used = float(usage.get('used') or 0)

@@ -4063,11 +4063,11 @@ Coze `credit/balance` 的 `total_remain_normalized` 与 Trae
   `GetUserInfo` 取 `UserID`（融合后的 business uid）并落盘 `businessUid` /
   `oldUid`。`GET /api/platforms/coze/accounts` 与 Trae 账号都会回
   `shared_uid`：两边相等即同一账号、同一积分池。
-- 互通：Coze 适配器首次刷新或查积分拿到 `user_id_str` 后，会把同一份 Cookie
-  自动同步成 Trae CN 账号（`TraeAdapter.sync_shared_cookie`）；Trae 已有
-  `businessUid` / `uid` 相同的账号（比如从 Trae IDE 导入的 JWT 账号）时只复用
-  并补 `businessUid`，不重复建号、也不改原有 JWT / refreshToken。于是只导入
-  Coze 桌面端就能直接用 `traecn/<模型>`，两边积分与每日奖励共用同一账号。
+- 互通：Coze 与 Trae 的账号各自独立导入、独立管理，**不会**把 Coze 的 Cookie
+  自动写入 Trae。需要同时用 `traecn/<模型>` 时，在 Trae 面板里手动粘贴同一段
+  Cookie（Cookie 模式）即可；Trae 已有 `businessUid` / `uid` 相同的账号（比如
+  从 Trae IDE 导入的 JWT 账号）时也不会被改写。两边 `shared_uid` 相等只表示
+  同一账号、同一积分池。
 - 鉴权：没有 `token` 时 `auth_headers` / `chat_headers` / `solo_headers` /
   agent-v3 统一发 `Cookie: ...`，不发明文 token 头；`_ensure_token` 直接跳过
   `ExchangeToken`（不轮换 refreshToken，也就不会把本机 Trae IDE 蹬下线）；
