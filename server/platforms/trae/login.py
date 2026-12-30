@@ -1,6 +1,6 @@
 """Trae 网页登录：本机回环回调 + 浏览器授权。
 
-两个区都走 PKCE（2026-12 按本机 Trae CN 3.4.45 / 国际版客户端逆向确认）：
+两个区都走 PKCE（2026-12 按本机 Trae CN 3.4.46 / 国际版客户端逆向确认）：
 
   · 授权 URL 始终带 `code_challenge` / `code_challenge_method=S256`；授权页
     回调给 `authCodeInfo`（内含一次性 `AuthCode`）时，用本机保存的

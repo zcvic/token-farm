@@ -25,15 +25,18 @@ PATH_CHAT = '/api/ide/v1/llm_raw_chat'
 PATH_AGENT_CHAT = '/api/agent/v3/llm_utils_chat'
 SOLO_FUNCTION = 'solo_work_lite'
 # 上游 `llm_utils_chat` 按 function 分组，两组的模型集合**不通用**：
-#   · solo_work_remote  18 个；
-#   · solo_agent_remote 20 个（多出 Doubao-Seed-Code / qwen3.8-flash）。
+#   · solo_work_remote  20 个；
+#   · solo_agent_remote 25 个（多出 doubao-seed-2.2-turbo / Doubao-Seed-Code /
+#     Kuka-T / deepseek-v4.1-flash-1214 / qwen3.8-flash）。
 # 把只在 agent 组的模型发给 solo_work_lite，上游不会回 4023「模型不存在」，
 # 而是回 4001「the param is invalid」，很容易被误判成 max_tokens / messages
-# 的问题。清单实测 2026-11-20：Seed-Code 在 solo_agent_lite / solo_agent_remote
-# 都能跑，qwen3.8-flash 只有 solo_agent_remote 能跑，所以统一用 remote。
+# 的问题。清单实测 2026-12-30（Trae CN 3.4.46 客户端快照）：Seed-Code 在
+# solo_agent_lite / solo_agent_remote 都能跑，qwen3.8-flash 只有
+# solo_agent_remote 能跑，所以统一用 remote。
 SOLO_AGENT_FUNCTION = 'solo_agent_remote'
 SOLO_AGENT_ONLY = frozenset({'Doubao-Seed-Code', 'qwen3.8-flash',
-                             'deepseek-v4.1-flash-1214'})
+                             'deepseek-v4.1-flash-1214',
+                             'doubao-seed-2.2-turbo', 'Kuka-T'})
 # 上游对 deepseek-v4.1-flash-1214 的 SOLO 接口**不吃 `config_name`**：带上它反而
 # 回 4001「the param is invalid」。该模型只在 solo_agent / solo_agent_remote 组下发，
 # 不带 config_name 时实测 200 且 SSE 正常（参考仓 68396681f2，issue #35）。
@@ -64,9 +67,9 @@ PATH_INTL_EXCHANGE_TOKEN = '/trae/api/v3/oauth/ExchangeToken'
 PATH_GET_USER_INFO = '/cloudide/api/v3/trae/GetUserInfo'
 
 # 网页登录 / GetUserInfo 里上报的客户端版本（与本机 Trae CN 安装包一致：
-# product.json appVersion 3.4.45 / tronBuildVersion 2.3.125734）。
-IDE_VERSION = '3.4.45'
-LOGIN_PLUGIN_VERSION = '2.3.125734'
+# product.json appVersion 3.4.46 / tronBuildVersion 2.3.127174）。
+IDE_VERSION = '3.4.46'
+LOGIN_PLUGIN_VERSION = '2.3.127174'
 # 国际版客户端版本（取自真实客户端授权 URL / storage.json）。
 INTL_IDE_VERSION = '3.6.4'
 INTL_LOGIN_PLUGIN_VERSION = '2.3.93439'
@@ -94,7 +97,7 @@ REALMS: dict[str, dict] = {
         # 签到 / 活动只在 api.trae.cn 注册
         'ug': 'https://api.trae.cn',
         'ug_fallbacks': (),
-        'ua': 'Trae CN/3.4.45',
+        'ua': 'Trae CN/3.4.46',
         'version_code': IDE_VERSION_CODE,
         'region': 'CN',
         'model_list_supported': True,

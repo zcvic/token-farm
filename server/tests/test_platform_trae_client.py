@@ -275,7 +275,7 @@ class CheckinDeviceIdTest(unittest.TestCase):
 
 
 class ClientProtocolAlignTest(unittest.TestCase):
-    """对齐本机 Trae CN 3.4.45 的请求头 / 请求体 / 主机。"""
+    """对齐本机 Trae CN 3.4.46 的请求头 / 请求体 / 主机。"""
 
     def test_checkin_carries_client_device_headers(self) -> None:
         headers = client._checkin_device_headers()
@@ -381,7 +381,7 @@ class ClientProtocolAlignTest(unittest.TestCase):
 
     def test_solo_headers_use_cn_client_version_and_device(self) -> None:
         headers = client.solo_headers({'uid': '1839902393428953', 'token': 't'})
-        self.assertEqual(headers['User-Agent'], 'Trae CN/3.4.45')
+        self.assertEqual(headers['User-Agent'], 'Trae CN/3.4.46')
         self.assertEqual(headers['X-App-Version'], client.IDE_VERSION)
         self.assertEqual(headers['X-Ide-Version'], client.IDE_VERSION)
         self.assertEqual(headers['X-Ide-Version-Code'], client.IDE_VERSION_CODE)

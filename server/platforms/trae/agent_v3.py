@@ -42,7 +42,7 @@ import httpx
 
 from ... import config
 from . import fingerprint
-from .constants import APP_ID
+from .constants import APP_ID, IDE_VERSION
 
 AGENT_V3_ORIGIN = 'https://api5-normal.mchost.guru'
 TASK_PATH = '/api/agent/v3/create_agent_task'
@@ -56,7 +56,7 @@ DEFAULT_BASE_KEY_HEX = (
 # 参考实现抓包确认能拿到 200 的客户端版本；允许环境变量覆盖以跟上客户端升级。
 V3_CLIENT_VERSION = (os.environ.get('TF_TRAE_AGENT_V3_IDE_VERSION')
                       or os.environ.get('TRAE_AGENT_V3_IDE_VERSION')
-                      or '3.4.45').strip()
+                      or IDE_VERSION).strip()
 V3_CLIENT_VERSION_CODE = (os.environ.get('TF_TRAE_AGENT_V3_IDE_VERSION_CODE')
                           or os.environ.get('TRAE_AGENT_V3_IDE_VERSION_CODE')
                           or '20261124').strip()

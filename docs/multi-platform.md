@@ -944,7 +944,7 @@ DuMate 的每日签到奖励由服务端 00:00 自动发放，手动签到时 `h
 刷新按下面的顺序合并（同一 id 大小写不敏感、先出现者胜出，见 `catalog.py`）：
 
 1. 面板导入的目录（显式覆盖）
-2. 本机客户端快照的 `chat_v3`
+2. 本机客户端快照的聊天分组（`chat_v3`，3.4.46 起在 `solo_agent` / `solo_agent_remote`）
 3. 线上 `model_list`
 4. 仓库内置的 `model_catalog.json`
 
@@ -1442,7 +1442,7 @@ Cline 的免费档有两处硬约束，都写在 `client.py` 里：`deepseek/` /
 | 付费 / 权益 | `https://api.trae.com.cn` | `https://grow-normal.traeapi.us` |
 | 用量（国际版） | 无（积分走付费接口） | `https://ug-normal.trae.ai`（US 备选 `api-us-east`，其余 `api-sg-central`） |
 | 签到 | `https://api.trae.cn` | 无（404） |
-| UA | `Trae CN/3.4.3` | `Trae/3.6.2` |
+| UA | `Trae CN/3.4.46` | `Trae/3.6.2` |
 
 - 对话：`POST /api/ide/v1/llm_raw_chat`，**服务端始终 SSE**。
 - 鉴权：`x-ide-token` + `Authorization: Cloud-IDE-JWT <token>`（国内版）；
@@ -1603,7 +1603,7 @@ python dev/update_trae_rates.py --prune    # 连客户端已下架的模型一�
 | 优先级 | 来源 | 说明 |
 | --- | --- | --- |
 | 1 | 面板导入的 JSON | `<DATA_DIR>/platforms/trae/model_catalog.json`，显式覆盖 |
-| 2 | 本机客户端快照 | 同一个 `model_list_map`，取 `chat_v3` 分组 |
+| 2 | 本机客户端快照 | 同一个 `model_list_map`，优先 `chat_v3`（旧版），3.4.46 起取 `solo_agent` / `solo_agent_remote` |
 | 3 | 仓库内置默认值 | `server/platforms/trae/model_catalog.json`，随代码发布 |
 
 - 运行时缓存（`platforms.trae.models`，TTL 6 小时）记录上次合并结果；读取时

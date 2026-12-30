@@ -206,7 +206,8 @@ class SoloFunctionTest(unittest.TestCase):
 
     def test_agent_only_models_use_agent_function(self) -> None:
         for name in ('Doubao-Seed-Code', 'qwen3.8-flash',
-                     'deepseek-v4.1-flash-1214'):
+                     'deepseek-v4.1-flash-1214', 'doubao-seed-2.2-turbo',
+                     'Kuka-T'):
             self.assertEqual(catalog.solo_function_for(name),
                              catalog.SOLO_AGENT_FUNCTION, name)
 

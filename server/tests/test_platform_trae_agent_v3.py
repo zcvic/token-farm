@@ -152,7 +152,10 @@ class AgentV3BodyTest(unittest.TestCase):
         self.assertIn('[Image #1]', text)
 
     def test_model_key_strips_only_unknown_max_suffix(self) -> None:
-        self.assertEqual(agent_v3.resolve_model_key('qwen4-max'), 'qwen4')
+        # 目录里没有的 `-max` 名（旧客户端传的别名形态）才剥后缀；
+        # qwen4-max 本身已是目录里的独立模型，必须原样发送。
+        self.assertEqual(agent_v3.resolve_model_key('ghost-max'), 'ghost')
+        self.assertEqual(agent_v3.resolve_model_key('qwen4-max'), 'qwen4-max')
         self.assertEqual(agent_v3.resolve_model_key('qwen3.8-max'),
                          'qwen3.8-max')
         self.assertEqual(agent_v3.resolve_model_key('DeepSeek-V4.1-Flash-1214'),
