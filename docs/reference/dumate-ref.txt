@@ -554,3 +554,52 @@
 #     本仓只有 DuMate 协议适配层，无对应后台与媒体数据面，且改动未落在 watch 的
 #     src/dumate-* / src/qianfan-*，不取。9084 流式请求体修复属参考网关，不是 DuMate
 #     上游协议事实；如未来出现 DuMate 真机差异再评估。
+
+# 2026-12-30 同步（dumate2api 105b5049d9..a9bf84eb27；本批只记协议事实，未落地运行时）
+#   · P45 `7249d66e60`（双端签到）：Web 端（dumate.baidu.com / www.dumate.cn）与 PC 端
+#     （console.bce.baidu.com）各自 GET /api/dumate/points/loginBonusInfo → POST
+#     /api/dumate/points/loginBonus → GET；PC 端复用现有网页账号 Cookie（同账号同时含
+#     bce-sessionid 与 bce-user-info），出站带桌面形状头（desktopActivityHeaders，
+#     csrftoken 取 bce-user-info）+ console 域 Origin / Referer；失败互不连累，积分按
+#     totalPoints 差额记实际所得；账本按「端 + 天」幂等；新增 DUMATE_PC_BASE 可覆盖。
+#     真机观察：服务端 00:00 CST 自动发 500 login_bonus，两端 has_issued 同时 true，
+#     已领端 POST 差额为 0；「两端各加 200/300」未证实。
+#     本仓评估：协议事实已记；本仓 checkin 是单端调用（client._web_bases 已按
+#     bce-user-info 优先 console 域 + desktop 头），双端账本 / UI 与未证实收益不取，
+#     留作候选。
+#   · P47 `04dba4a5bc`（每日奖励 + 新手引导）：
+#       - 分享广场每日奖励：GET /api/dumate/share/square/user/profile（role /
+#         firstReward / dailyReward）、POST /api/dumate/share/square/reward/claim
+#         body {} → {rewardCount, totalPoints}（totalPoints 是本次响应值，不是账户
+#         总额；积分变化以 loginBonusInfo 前后差测量，测不到记 null）；
+#       - 新手引导不是任务列表而是流程：GET /api/ai_apaas/console/dumate/user_tasks/
+#         status?task_type=newbie_task（stage: not_started → get_to_know →
+#         install_skill → start_task → completed）、GET .../options、POST .../progress、
+#         POST .../action；仅 stage=start_task 才自动发 task_complete，偏好选择
+#         （not_started / get_to_know / install_skill）需用户手动，不代选；
+#       - 全部走 console 域 + 桌面头，失败带业务码（410105 版本闸门同口径）；
+#         成长计划任务自动 / 永不自动分类收敛到单一来源。
+#     本仓评估：本仓无分享广场 / 新手引导入口与奖励账本，且分享 +10 与新手引导入账
+#     均未真机证实；只记协议事实，不新增任务写接口，留作候选。
+#   · P50 `db5586f2e2`（搭子上游能力探针 + embeddings）：
+#       - 真机探针：POST https://dumate-svc.baidu.com/gateway/apis/v1/embeddings
+#         body {model:'qwen3-embedding-4b', input:...} → OpenAI embeddings 形状
+#         {object, model, id, data:[{embedding}], usage}；同域 /models 200、/rerank
+#         (qwen3-reranker-4b) 200、/chat/completions(model=qianfan-ocr + data URI)
+#         200；三能力可用；
+#       - 与 WorkBuddy 的 bge-m3 是两套嵌入注册表，/v1/models 对话清单不列嵌入模型。
+#     本仓评估：本仓无 /v1/embeddings 数据面（embedding 模型名归 WorkBuddy 注册表），
+#     记协议事实备查，不新增 embeddings 路由。
+#   · P51 `c300ffacc8`（可选真实设备 ID，opt-in）：
+#       - 设备 ID 来源优先级：DUMATE_DEVICE_ID 显式值 → DUMATE_DEVICE_ID_FILE
+#         （路径或 auto / 1 / true / on 用平台默认桌面 device_id.json）→ 现有每账号
+#         随机 GUID 派生 1|windows.<64hex>；显式 / 文件来源整机共享、不按账号计算、
+#         不写回 web-accounts.json，文件缺失 / 坏 JSON / 字段缺失 / 非法值静默回退
+#         虚拟设备；默认不读文件（未设环境变量时逐字不变）；
+#       - 同一个设备 ID 用于聊天官方形状 X-Dumate-Device-Id、签到 / 双端签到桌面头
+#         与管理端参考图 BOS 票据；web 形状与 ASR 路径不带该头。
+#     本仓评估：本仓 device_id 目前来自账号 deviceId 或按 uid 派生，默认每账号独立；
+#     新增整机共享真实设备 ID 会改变多账号关联 / 连坐取舍，保持默认不读文件，记协议
+#     事实，留作候选。
+#   · 其余自动跳过：P46 / P48 / P53 / P54 / P56 与发版 / 文档 / 管理端改动未落在
+#     watch 的 src/dumate-* / src/qianfan-*（或属参考仓自有运行时），不取。

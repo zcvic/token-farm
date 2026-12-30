@@ -1704,3 +1704,90 @@
 #         （web/lib/auth-context 只有 me/loading，跨标签页误跳登录的修复依赖这两态）。
 #       - b807a5c9 只是 #609 里 server/tests/test_account_disable.py 的断言调整
 #         （15+/7-），本地没有同名测试，无落点。
+
+# ── 2026-12-30 同步（upstream 1b4d8a66..74e03a26；misakano bca97c33..a9720616） ──
+#   · 已取 upstream `d78092832d` + `5f0efe4b48` 的更新器 / 更新面板半边：
+#       - deploy/update.py：WB_UPSTREAM_PORT 严格校验 1..65535；旧 systemd 单元只把
+#         宿主端口写在 WB2API_BASE 时按回环地址回填宿主端口；_port_converged 只改
+#         上游服务 ports 的明确短映射（保留注释 / 长映射 / host 网络）；健康探测禁止
+#         重定向并校验 /healthz 的 service / healthy / total（200 与 503 都算网关
+#         已启动，503 空池不再算失败）；重建后未确认启动不写 .upstream-id；
+#         .wb-rebuild-required 记录未完成重建供重试；管理端已换版但上游未完成时
+#         保留 upstream_pending；swap_dir 支持 work_dir，避免重装复用旧暂存目录。
+#       - server/services/updater.py：upstream_pending 归并、重启后不把上游失败
+#         覆盖成成功、锁文件空 PID / 替换竞态保护、初始状态原子发布不覆盖子进程
+#         已写终态、先抢锁再挪旧状态且启动失败恢复。
+#       - web/components/common/settings/UpdatePanel.tsx、web/lib/types.ts、
+#         server/routers/system.py viewer 白名单与五语言 updatePanel.upstreamPending：
+#         展示「上游同步未完成，请查看日志后重试全部更新」，并避免待重建时把
+#         管理端更新报成全部成功。
+#       - 回归：server/tests/test_issue526_update_lowmem.py（补 5 条）、
+#         test_updater_race_followup.py（新增）。未取 deploy/install.sh 的同批端口 /
+#         验证改动：本仓安装脚本已改名 token-farm 且结构与上游不同，留作候选。
+#   · 已取 upstream `debc092a9b` + `5f0efe4b48` + `fd47060952` 的请求日志脱敏诊断：
+#       - web/lib/request-log-hint.ts 升级到最终版：容错解析截断 / 旧 Python 字典
+#         封套，只按白名单协议字段生成脱敏摘要；支持 model_busy / 14003 细分、排队
+#         6020、cooling / model_cooling、开流 HTTP 200 后失败终态（openingStatus）
+#         与等待秒数；
+#       - web/app/(main)/logs/page.tsx：诊断卡（HTTP / 流式失败标题、建议、等待
+#         秒数、复制脱敏诊断）与 details 内只读 textarea 手动选择兜底；
+#       - 五语言 logs.* 补齐 hint* / retryAfter / copyDiagnosis / viewDiagnosis /
+#         streamFailure 等键；回归 web/lib/request-log-hint.test.mjs（替换为最终版）。
+#   · 已取 upstream `debc092a9b` 的任务日志旅行校验：
+#       - server/services/tasklog.py 在 parse_line 入库前把 `skip (travel stage=…
+#         reason=… [http=…] [code=…])` 收窄为固定阶段 / 原因枚举，未知或带附文的
+#         行降级成 `skip (travel status|result unconfirmed)`，不把原文 / 凭据 /
+#         额外奖励写进数据库；translate_message 按阶段与原因中文化并保留 HTTP /
+#         code；claim ok 文案改为「行程 {record} 领奖成功」，不再把 record 当累计
+#         次数；补 skip (buddy setup required) 等固定摘要；回归 test_tasklog.py
+#         （补 3 条旅行用例）。
+#   · 已取 misakano `6d66a67a5b` + `444cb9ef25` + `9f0682dbcd`（设备令牌供给器）：
+#       - 启动 SDK 子进程前校验 SDK 根目录与 build/Release 两处
+#         turing-sdk-variant.json：存在则必须合法且 variant=domestic，冲突 / 损坏 /
+#         非文件 / 重复键 / 尾随数据都拒绝，报错不回显本地路径或文件内容；旧版无
+#         标记保持原行为；
+#       - 新增 device_token_pump.go：按需编译极小 N-API 消息泵（macOS CFRunLoop /
+#         Windows Win32 消息队列 / Wine 用 mingw），无编译器时回退直连 SDK；辅助
+#         脚本带 TURING_OUT_FILE / TURING_TIMEOUT_MS / TURING_KEYCHAIN_STORAGE=0 /
+#         TURING_CHANNEL_ID / PRODUCT_NAME / PRODUCT_VERSION / TURING_PUMP_PATH，
+#         令牌原子落文件并在 Wine 析构异常时也能 harvest；Windows 原生子进程只继承
+#         最小系统环境变量；includesOutdatedMessage 改 true、configure 第四参 false；
+#       - 回归 device_token_feeder_test.go / device_token_pump_test.go（9f0682 修
+#         Linux 下 fake node 包装脚本）。
+#   · 未同步评估（upstream，2026-12-30，checked 74e03a268b）：
+#       - `debc092a9b` 其余：网关补丁 0112/0113（旅行状态 / 回执、会话恢复、模型
+#         等待、账号限额、流式安全）、Python 侧 streamdecode / upstreamerrors /
+#         grouppool / grouppin / resourcesummary 与 tencent / credits / wb2api /
+#         accounts / gateway / anthropic / responses / playground / settings /
+#         stats 配套改动依赖本仓不存在的模块（server/services/{grouppool,grouppin,
+#         streamdecode,upstreamerrors,resourcesummary}.py），整段照搬会拆散运行时，
+#         留作候选；
+#       - `7e6c3b9ba5`（代理逐行导入 / 出口地区 / 每日检测 / 出口历史）：需要新增
+#         proxyrefresh.py、重写 proxyroutes 探测与健康记录、ProxyPanel 地区分组与
+#         出口历史 UI 及五语言 / 类型改动，属新功能且依赖本仓 proxyroutes 与上游
+#         基线差异，本轮不取，留作候选；
+#       - `7f038e309c`（积分周期到期对账 / 小数余额）：依赖 resourcesummary.py 与
+#         credits 的 ledger_scope / billing_scope / previous_expiries 新账本，本仓
+#         credits.py 仍为 issue #393 基线且无 resourcesummary，留作候选；
+#       - `d78092832d` 其余（账号状态同步 / accountcache 合并读取 / 部分名单状态 /
+#         accountrisk 暂停合并 / accounts.py 状态读取）：依赖新 accountcache
+#         Read / live_status 与 wb2api status_error 状态机及账号页 / 仪表盘 UI 改造，
+#         本轮仅取更新器部分，账号状态同步留作候选；
+#       - `5f0efe4b48` 其余（accountcache / accounts / gateway / anthropic /
+#         responses / credits / tencent / wb2api / account-status 等流式错误与状态
+#         校准）：同依赖缺失模块 / 新状态机，未取。
+#   · 未同步评估（misakano，2026-12-30，checked a9720616c9）：
+#       - `cd30835b28`（下发多 API 密钥）+ `a9720616c9`（整块 revert）：上游已整块
+#         回滚（与项目「不搭对外中转站」边界冲突），0 取；
+#       - `5774df6371`（client_platform=linux 登录链路版本段）：本仓无
+#         internal/panel / loginsite 与 Linux 客户端抓包基线，0 取；
+#       - `b8dcc2f511`（归档缺片容错 / 429 补签 / 模型池限额冷却）：reqlog /
+#         loginsite / search.go 在本仓 Go 树不存在；429 补签与本地「只认 5xx、不追打
+#         429 / 10001 软拒绝」既定口径冲突；14024 UsageLimitExceededModelPool 归
+#         模型级软限流作为协议事实记录，待本仓 Go 模型限流表扩展时再评估；
+#       - `6dd21a5ee4`（积分构成查询跳过已禁用账号）：仅 internal/panel，本仓 Go
+#         无内嵌面板，0 取；
+#       - `621044f7ca`（golang.org/x/net 0.64.0 安全升级）：本仓 upstream/go.mod 无
+#         x/net 依赖，0 取；
+#       - `02e2d1ee23`（macOS 官方客户端 Inspector 取令牌脚本）：参考仓手动取证
+#         工具与 README，非运行时代码，0 取。

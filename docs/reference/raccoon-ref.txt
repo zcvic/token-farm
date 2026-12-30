@@ -1353,3 +1353,13 @@
 #   · 6aa72077ef（COD-356 purge 支持按时间点清理历史误分类 #374）：参考仓
 #     scripts/purge_failure_stats.py 新增 `--before` 秒级切点隔离修复上线前的失败归因
 #     行；本仓 raccoon 适配层无 failure stats / 失败账本与 purge 运维脚本，无落点，0 取。
+
+# 未同步评估（raccoon/coding2api，2026-12-30，checked 7fe9c4fc82）
+#   · `7fe9c4fc82`（COD-354 raccoon account_restricted 持续未消 #375）：参考仓失败
+#     基线 / 失败账本自动暂停降权、告警去重、审计与前端映射（scripts/failure_baseline.py、
+#     src/db/repo.py、src/engine/scheduler.py、src/tasks/alerting.py 等）；本仓
+#     raccoon 适配层无 failure stats / 自动暂停告警模块，无落点，0 取。协议事实：
+#     account_restricted 仍按账号受限处置，不因累计次数自动改判。
+#   · `fd391c3c8b`（COD-359 Kiro 渠道 #376）：新增 Kiro provider（设备码 + PKCE +
+#     私有 JSON EventStream + AWS SSO 风格事件流与凭证），属新平台 / 新渠道，本仓无
+#     Kiro 平台适配层与 OAuth 设备码登录链，0 取。

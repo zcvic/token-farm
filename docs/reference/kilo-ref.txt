@@ -195,4 +195,11 @@
 #     未触及 watch 的 `packages/kilo-gateway/**`，不改变 `api.kilo.ai` / `ai-gateway`
 #     协议形状，0 取。
 
+# 未同步评估（kilo，2026-12-30，checked c868218a17）
+#   · `cc8c775d1c`（feat(cli): qualify sh, dash and ksh shell policy #17758）：
+#     受管权限策略 v2 的 Unix shell 解释器支持（packages/opencode managed-shell /
+#     permission-policy 与 CLI/TUI 容器实验），本仓不实现受管权限，无落点，0 取。
+#     其余 20 条落在 CI / 文档 / 扩展 / 发布 changeset，未触及 watch 的
+#     `packages/kilo-gateway/**`，自动跳过。
+
 
