@@ -523,7 +523,10 @@ def read_devices() -> list[dict]:
 # 这才是 Trae 界面里那一长串模型的来源。`model_list` 接口只回
 # `llm_raw_chat` 认的老模型（实测只有 5 个），两者因此差得很远。
 MODEL_KEY_SUFFIX = '_AI.agent.model.model_list_map'
-MODEL_GROUP = 'chat_v3'
+# 3.4.46 客户端已不再写 `chat_v3`（分组为空 / 缺失），聊天面清单在
+# `solo_agent` 与 `solo_agent_remote`（两者条目一致）。按顺序取第一个
+# 非空分组，老客户端仍优先 `chat_v3`。
+MODEL_GROUPS = ('chat_v3', 'solo_agent', 'solo_agent_remote')
 
 
 def _state_db(realm: str) -> Path | None:
@@ -609,11 +612,12 @@ def _client_model(raw: dict, realm: str) -> dict | None:
 
 
 def read_models(realm: str = 'cn') -> list[dict]:
-    """读客户端缓存的 `chat_v3` 模型清单（只读；任何失败都返回空）。
+    """读客户端缓存的聊天模型清单（只读；任何失败都返回空）。
 
     为什么值得读本地库：官方 `model_list` 只回 raw_chat 能跑的老模型，
-    而客户端界面用的是这份 `chat_v3` 快照。不读它，网关永远只能看到 5 个
-    模型，而用户在自己的 Trae 里看到的是 18 个以上。
+    而客户端界面用的是这份分组快照（3.4.46 起在 `solo_agent`，旧版在
+    `chat_v3`）。不读它，网关永远只能看到 5 个模型，而用户在自己的 Trae
+    里看到的是 20 个以上。
     """
     path = _state_db(realm)
     if path is None:
@@ -632,7 +636,7 @@ def read_models(realm: str = 'cn') -> list[dict]:
         return []
 
     groups: list[list] = []
-    preferred: list | None = None
+    named: dict[str, list] = {}
     for (value,) in rows:
         text = value.decode('utf-8', 'replace') if isinstance(value, bytes) else str(value)
         try:
@@ -647,15 +651,15 @@ def read_models(realm: str = 'cn') -> list[dict]:
             groups.append(group)
             # 每个账号的 key 前缀不同（`<uid>_` 与 `<uid>:`），所以按组名挑
             # 「聊天」那一份，而不是按 key。
-            if name == MODEL_GROUP:
-                preferred = group
+            named.setdefault(name, group)
     if not groups:
         return []
-    best = preferred or max(groups, key=len)
+    best = next((named[name] for name in MODEL_GROUPS if name in named),
+                max(groups, key=len))
 
     # 倍率按模型 id 汇总**所有分组**：同一个模型在 `chat_v3` 与 `solo_agent`
     # 里的 rate 是一致的，但某些模型只出现在某个分组里（如 `solo_coder`），
-    # 只看 chat_v3 会让它们缺倍率。
+    # 只看选中的那一组会让它们缺倍率。
     rates: dict[str, float] = {}
     for group in groups:
         for item in group:

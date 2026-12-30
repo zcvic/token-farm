@@ -378,6 +378,30 @@ class ClientModelTest(unittest.TestCase):
         self.assertEqual(ratios['a'], 0.5)
         self.assertIsNone(ratios['b'])
 
+    def test_read_models_prefers_solo_agent_when_chat_v3_empty(self) -> None:
+        """3.4.46 起客户端不再写 chat_v3：回退到 solo_agent 分组。"""
+        db = Path(self._tmp()) / 'state.vscdb'
+        con = sqlite3.connect(db)
+        con.execute('create table ItemTable(key text, value text)')
+        con.execute('insert into ItemTable values (?, ?)', (
+            'u1_AI.agent.model.model_list_map',
+            json.dumps({
+                'chat_v3': [],
+                'solo_agent': [
+                    {'name': 'glm-5.4', 'display_name': 'GLM-5.4', 'status': True},
+                    {'name': 'qwen4-max', 'display_name': 'Qwen4-Max',
+                     'status': True},
+                ],
+                'solo_coder': [
+                    {'name': 'glm-5', 'display_name': 'GLM-5', 'status': True},
+                ],
+            })))
+        con.commit()
+        con.close()
+        with mock.patch.object(desktop, '_state_db', return_value=db):
+            models = desktop.read_models('cn')
+        self.assertEqual([m['id'] for m in models], ['glm-5.4', 'qwen4-max'])
+
     def _tmp(self) -> str:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

@@ -186,7 +186,10 @@ def main() -> int:
     for key, model in new.items():
         merged[key] = model
     if args.prune:
-        merged = {key: model for key, model in merged.items() if key in new}
+        # 只删本次读取的那个区里消失的条目；别的区（如跑 `--realm cn` 时的
+        # 国际版）不在本次快照里，不能跟着一起删。
+        merged = {key: model for key, model in merged.items()
+                  if key in new or model.get('realm') != args.realm}
     models = sorted(merged.values(), key=lambda m: (m.get('realm') != args.realm,
                                                     m['id'].lower()))
 
