@@ -65,6 +65,11 @@ if (-not (Test-Path $webExtensions)) {
 
 New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 
+# Win32 清单：system-DPI 感知 + Common-Controls 6.0（视觉样式）。
+# 缺了它，125%/150% 缩放下界面会被系统位图拉伸变糊，按钮也会退回旧式 3D 外观。
+$manifest = Join-Path $srcDir 'app.manifest'
+if (-not (Test-Path $manifest)) { throw ('未找到 app.manifest：' + $manifest) }
+
 $sources = @(Get-ChildItem -LiteralPath $srcDir -Filter '*.cs' | Sort-Object Name |
     ForEach-Object { $_.FullName })
 if ($sources.Count -eq 0) { throw (srcDir + ' 下没有 .cs 源码') }
@@ -85,6 +90,7 @@ Write-Step ('编译登录器 ' + $Version + '（程序集 ' + $assemblyVersion +
     ('-out:' + $outExe) `
     -reference:System.dll,System.Core.dll,System.Drawing.dll,System.Windows.Forms.dll,System.Security.dll `
     ('-reference:' + $webExtensions) `
+    ('-win32manifest:' + $manifest) `
     $assemblyInfo `
     $sources
 $code = $LASTEXITCODE

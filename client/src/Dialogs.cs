@@ -21,7 +21,7 @@ namespace TokenFarmLogin
             MaximizeBox = false;
             MinimizeBox = false;
             ShowInTaskbar = false;
-            Font = new Font("Microsoft YaHei UI", 9F);
+            Theme.StyleDialog(this);
             Width = multiline ? 760 : 460;
             Height = multiline ? 320 : 170;
 
@@ -45,6 +45,7 @@ namespace TokenFarmLogin
             ok.SetBounds(Width - 190, multiline ? Height - 70 : 80, 80, 28);
             ok.Anchor = (multiline ? AnchorStyles.Bottom : AnchorStyles.Top)
                 | AnchorStyles.Right;
+            Theme.StylePrimary(ok);
             Controls.Add(ok);
 
             Button cancel = new Button();
@@ -53,6 +54,7 @@ namespace TokenFarmLogin
             cancel.SetBounds(Width - 100, multiline ? Height - 70 : 80, 80, 28);
             cancel.Anchor = (multiline ? AnchorStyles.Bottom : AnchorStyles.Top)
                 | AnchorStyles.Right;
+            Theme.StyleSecondary(cancel);
             Controls.Add(cancel);
 
             AcceptButton = ok;
@@ -95,7 +97,7 @@ namespace TokenFarmLogin
             MaximizeBox = false;
             MinimizeBox = false;
             ShowInTaskbar = false;
-            Font = new Font("Microsoft YaHei UI", 9F);
+            Theme.StyleDialog(this);
             Width = 700;
 
             Label jsonCaption = new Label();
@@ -135,6 +137,7 @@ namespace TokenFarmLogin
             ok.DialogResult = DialogResult.OK;
             ok.SetBounds(Width - 190, Height - 40, 80, 28);
             ok.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
+            Theme.StylePrimary(ok);
             Controls.Add(ok);
 
             Button cancel = new Button();
@@ -142,6 +145,7 @@ namespace TokenFarmLogin
             cancel.DialogResult = DialogResult.Cancel;
             cancel.SetBounds(Width - 100, Height - 40, 80, 28);
             cancel.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
+            Theme.StyleSecondary(cancel);
             Controls.Add(cancel);
 
             AcceptButton = ok;
@@ -216,7 +220,7 @@ namespace TokenFarmLogin
             Height = 480;
             MinimizeBox = false;
             ShowInTaskbar = false;
-            Font = new Font("Microsoft YaHei UI", 9F);
+            Theme.StyleDialog(this);
 
             string image = qr ?? "";
             if (image.StartsWith("//", StringComparison.Ordinal))
@@ -257,12 +261,14 @@ namespace TokenFarmLogin
                 Button open = new Button();
                 open.Text = "打开链接";
                 open.SetBounds(20, 400, 100, 28);
+                Theme.StyleSecondary(open);
                 open.Click += delegate { Open(target); };
                 Controls.Add(open);
 
                 Button copy = new Button();
                 copy.Text = "复制链接";
                 copy.SetBounds(130, 400, 100, 28);
+                Theme.StyleSecondary(copy);
                 copy.Click += delegate
                 {
                     try
@@ -282,6 +288,7 @@ namespace TokenFarmLogin
             close.Text = "关闭";
             close.DialogResult = DialogResult.OK;
             close.SetBounds(300, 400, 80, 28);
+            Theme.StylePrimary(close);
             Controls.Add(close);
         }
 
@@ -454,7 +461,7 @@ namespace TokenFarmLogin
             MaximizeBox = false;
             MinimizeBox = false;
             ShowInTaskbar = false;
-            Font = new Font("Microsoft YaHei UI", 9F);
+            Theme.StyleDialog(this);
             // 用 ClientSize：下面所有坐标都落在客户区里，`Height` 含标题栏会让
             // 底部按钮被切掉。
             ClientSize = new Size(544, 196);
@@ -474,13 +481,14 @@ namespace TokenFarmLogin
 
             _status = new Label();
             _status.SetBounds(16, 76, width - 32, 44);
-            _status.ForeColor = Color.DimGray;
+            _status.ForeColor = Theme.TextMuted;
             Controls.Add(_status);
 
             _readButton = new Button();
             _readButton.Text = "立即读取";
             _readButton.SetBounds(width - 300, height - 48, 100, 28);
             _readButton.Enabled = false;
+            Theme.StylePrimary(_readButton);
             _readButton.Click += delegate { Check(true); };
             Controls.Add(_readButton);
 
@@ -488,6 +496,7 @@ namespace TokenFarmLogin
             cancel.Text = "取消";
             cancel.SetBounds(width - 190, height - 48, 80, 28);
             cancel.DialogResult = DialogResult.Cancel;
+            Theme.StyleSecondary(cancel);
             Controls.Add(cancel);
             CancelButton = cancel;
 

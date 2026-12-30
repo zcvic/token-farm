@@ -146,7 +146,14 @@ namespace TokenFarmLogin
         private Button _localButton;
         private Button _browserButton;
         private Button _dualButton;
+        private Button _cancelButton;
+        private Button _refreshButton;
         private Label _statusLabel;
+        private Label _versionLabel;
+        private Panel _statusBar;
+        private ProgressBar _busyBar;
+        private Panel _connPill;
+        private DotPanel _connDot;
         private TextBox _logBox;
         private Label _modeLabel;
 
@@ -193,17 +200,22 @@ namespace TokenFarmLogin
             string version = Program.ClientVersion;
             Text = version.Length > 0 && version != "0.0.0"
                 ? AppTitle + " v" + version : AppTitle;
-            // 用 ClientSize 而不是 Width/Height：控件的坐标都落在**客户区**里，
-            // 而 Width/Height 含标题栏与边框（实测 640 的外框只有 601 的客户区，
-            // 底部那行状态栏就被切掉了）。640 x 660 是「日志组 426..622 +
-            // 状态栏 630..650」这一套坐标算出来的下限，再留 10 px 余量。
-            ClientSize = new Size(744, 660);
-            // 宽度不给缩：连接组里那三行是绝对坐标（没挂左右锚点），一缩就把
-            // 「用密码配对」压在右边框外。高度可以缩 —— 日志组与状态栏都挂了
-            // 底边锚点，会跟着一起收。
-            MinimumSize = new Size(760, 620);
+
+            // DPI：在 app.manifest 里声明 system-DPI-aware 后，WinForms 用
+            // AutoScaleMode.Dpi 按当前屏幕缩放一次。基准尺寸写 96，100% 缩放下
+            // 比例是 1，行为与原版一致；125% / 150% 下文字才清晰、不糊。
+            AutoScaleMode = AutoScaleMode.Dpi;
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            BackColor = Theme.PageBg;
+            Font = Theme.Ui(9F);
+
+            // 用 ClientSize 而不是 Width/Height：控件坐标都落在**客户区**里，
+            // 而 Width/Height 含标题栏与边框。940 x 764 是下面这套卡片布局的
+            // 设计尺寸；最小尺寸保证客户区宽度不缩到比设计宽度还窄，避免绝对
+            // 坐标的右半边控件被压出边框（高度可以缩，日志卡片挂了底边锚点）。
+            ClientSize = new Size(940, 764);
+            MinimumSize = new Size(956, 738);
             StartPosition = FormStartPosition.CenterScreen;
-            Font = new Font("Microsoft YaHei UI", 9F);
 
             BuildUi();
             LoadState();
@@ -212,139 +224,246 @@ namespace TokenFarmLogin
         // ── 界面 ──────────────────────────────────────────────
         private void BuildUi()
         {
-            GroupBox conn = new GroupBox();
-            conn.Text = "连接面板";
-            conn.SetBounds(12, 10, 720, 120);
-            conn.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
-            Controls.Add(conn);
+            DoubleBuffered = true;
 
-            // 标签宽度按「用户名」「密码」这类 3 字标题算：WinForms 的 Label
-            // 不会自动让位，宽度不够就直接把后面的输入框盖住（实测 x=316 的
-            // 「用户名」与 x=366 的输入框重叠了 20 px）。
-            AddLabel(conn, "面板地址", 14, 26, 66);
-            _serverBox = AddBox(conn, 84, 24, 288);
-            _serverBox.Text = "http://127.0.0.1:7864";
+            // ── 头部：标题 + 连接状态胶囊 ──────────────────────
+            Label title = new Label();
+            title.Text = "token-farm 上号器";
+            title.Font = Theme.UiBold(15F);
+            title.ForeColor = Theme.TextPrimary;
+            title.AutoSize = true;
+            title.Location = new Point(18, 10);
+            Controls.Add(title);
 
-            AddLabel(conn, "本机名称", 384, 26, 66);
-            _nameBox = AddBox(conn, 452, 24, 176);
-            _nameBox.Text = Environment.MachineName;
+            Label subtitle = new Label();
+            subtitle.Text = "本地登录 · 代收回调 · 导入凭据";
+            subtitle.Font = Theme.Ui(9F);
+            subtitle.ForeColor = Theme.TextMuted;
+            subtitle.AutoSize = true;
+            subtitle.Location = new Point(20, 42);
+            Controls.Add(subtitle);
 
-            AddLabel(conn, "配对码", 14, 60, 66);
-            _codeBox = AddBox(conn, 84, 58, 140);
-            AddButton(conn, "配对", 232, 56, 76, PairWithCode);
+            _connPill = new Panel();
+            _connPill.BackColor = Theme.CardBg;
+            _connPill.SetBounds(624, 14, 292, 32);
+            _connPill.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            _connPill.Paint += delegate(object s, PaintEventArgs e)
+            {
+                ControlPaint.DrawBorder(e.Graphics, _connPill.ClientRectangle,
+                    Theme.Border, ButtonBorderStyle.Solid);
+            };
+            Controls.Add(_connPill);
 
-            AddLabel(conn, "用户名", 320, 60, 50);
-            _userBox = AddBox(conn, 374, 58, 116);
-            AddLabel(conn, "密码", 500, 60, 38);
-            _passBox = AddBox(conn, 542, 58, 96);
-            _passBox.UseSystemPasswordChar = true;
-            // 「用密码配对」6 个字按 9pt 微软雅黑量出来约 78 px：给 70 会把
-            // 末尾的字切掉（PreferredSize 已实测）。这里给 92 并贴右边界。
-            AddButton(conn, "用密码配对", 644, 56, 92, PairWithPassword);
+            _connDot = new DotPanel();
+            _connDot.SetBounds(13, 12, 9, 9);
+            _connDot.DotColor = Theme.TextMuted;
+            _connPill.Controls.Add(_connDot);
 
             _connLabel = new Label();
-            _connLabel.SetBounds(14, 92, 690, 20);
+            _connLabel.SetBounds(28, 7, 250, 18);
             _connLabel.Text = "未连接";
-            _connLabel.ForeColor = Color.DimGray;
-            conn.Controls.Add(_connLabel);
+            _connLabel.ForeColor = Theme.TextMuted;
+            _connLabel.Font = Theme.Ui(9F);
+            _connLabel.AutoEllipsis = true;
+            _connPill.Controls.Add(_connLabel);
 
-            GroupBox platform = new GroupBox();
-            platform.Text = "平台";
-            platform.SetBounds(12, 138, 720, 310);
-            platform.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
-            Controls.Add(platform);
+            // ── 连接面板 ──────────────────────────────────────
+            Panel conn = AddCard("连接面板", 16, 82, 908, 120);
+
+            // 标签宽度按「用户名」「密码」这类 3 字标题算：WinForms 的 Label
+            // 不会自动让位，宽度不够就直接把后面的输入框盖住。这里都留足余量。
+            AddLabel(conn, "面板地址", 16, 44, 64);
+            _serverBox = AddBox(conn, 84, 42, 300);
+            _serverBox.Text = "http://127.0.0.1:7864";
+
+            AddLabel(conn, "本机名称", 404, 44, 64);
+            _nameBox = AddBox(conn, 472, 42, 220);
+            _nameBox.Text = Environment.MachineName;
+
+            AddLabel(conn, "配对码", 16, 82, 52);
+            _codeBox = AddBox(conn, 72, 80, 140);
+            AddButton(conn, "配对", 220, 79, 80, PairWithCode);
+
+            AddLabel(conn, "用户名", 320, 82, 48);
+            _userBox = AddBox(conn, 372, 80, 110);
+            AddLabel(conn, "密码", 494, 82, 36);
+            _passBox = AddBox(conn, 534, 80, 110);
+            _passBox.UseSystemPasswordChar = true;
+            AddButton(conn, "用密码配对", 656, 79, 120, PairWithPassword);
+
+            // ── 平台 ──────────────────────────────────────────
+            Panel platform = AddCard("平台", 16, 214, 908, 312);
 
             _list = new ListView();
             _list.View = View.Details;
             _list.FullRowSelect = true;
             _list.MultiSelect = false;
-            _list.SetBounds(12, 22, 696, 168);
+            _list.BorderStyle = BorderStyle.FixedSingle;
+            _list.BackColor = Theme.CardBg;
+            _list.Font = Theme.Ui(9F);
+            _list.SetBounds(16, 40, 876, 150);
             _list.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             _list.Columns.Add("平台", 200);
-            _list.Columns.Add("登录方式", 220);
-            _list.Columns.Add("区域", 120);
-            _list.Columns.Add("导入", 120);
+            _list.Columns.Add("登录方式", 280);
+            _list.Columns.Add("区域", 150);
+            _list.Columns.Add("导入", 220);
             _list.SelectedIndexChanged += delegate { SelectPlatform(); };
             platform.Controls.Add(_list);
 
-            AddLabel(platform, "区域", 12, 204, 34);
+            AddLabel(platform, "区域", 16, 202, 34);
             _realmBox = new ComboBox();
             _realmBox.DropDownStyle = ComboBoxStyle.DropDownList;
-            _realmBox.SetBounds(50, 200, 150, 24);
+            _realmBox.Font = Theme.Ui(9F);
+            _realmBox.SetBounds(54, 198, 170, 24);
             _realmBox.SelectedIndexChanged += delegate { UpdateModeHint(); };
             platform.Controls.Add(_realmBox);
 
             _modeLabel = new Label();
-            // 模式提示独占第一行的剩余宽度：这一行不再放按钮，写长了也不会压到
+            // 模式提示独占第一行的剩余宽度：这一行不放按钮，写长了也不会压到
             // 按钮上（WinForms 的 Label 不会自动让位）。
-            _modeLabel.SetBounds(214, 204, 480, 20);
-            _modeLabel.ForeColor = Color.DimGray;
+            _modeLabel.SetBounds(238, 202, 650, 20);
+            _modeLabel.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            _modeLabel.ForeColor = Theme.TextMuted;
+            _modeLabel.AutoEllipsis = true;
             platform.Controls.Add(_modeLabel);
 
-            // 按钮排第二行：既要放「粘贴回调」，又要放「导入凭据」——有些平台
-            // 两条路都走得通（既能网页登录，也能手工导入 Cookie / Key）。
-            // 「从本机导入」只在 manifest 给了 `local_import` 时出现（DevEco：
-            // 读用户电脑上官方 CLI 加密保存的 jwtToken）。
-            _pasteButton = AddButton(platform, "粘贴回调", 12, 232, 100, PasteCallback);
+            // 左侧是「可选动作」按钮组，按 manifest 能力显隐；右侧固定放
+            // 刷新 / 取消 / 开始登录。绝对坐标 + 最小宽度限制，不做换行重排，
+            // 这样任何宽度下都不会互相压住。
+            _pasteButton = AddButton(platform, "粘贴回调", 16, 230, 96, PasteCallback);
             _pasteButton.Visible = false;
-            _importButton = AddButton(platform, "导入凭据", 120, 232, 100, ImportCredential);
+            _importButton = AddButton(platform, "导入凭据", 118, 230, 96, ImportCredential);
             _importButton.Visible = false;
-            _localButton = AddButton(platform, "从本机导入", 228, 232, 110,
+            _localButton = AddButton(platform, "从本机导入", 220, 230, 108,
                                      ImportFromLocal);
             _localButton.Visible = false;
-            // 网页登录类的平台：调起**用户本机浏览器**（独立临时配置）登录，
-            // 登录器用 CDP 读 Cookie。服务端在远端时也能用——Cookie 从不离开
-            // 用户这台机器，只是按 manifest 的域名列表筛过一遍。
-            _browserButton = AddButton(platform, "从浏览器登录", 556, 232, 100,
+            _browserButton = AddButton(platform, "从浏览器登录", 334, 230, 120,
                                        BrowserLogin);
             _browserButton.Visible = false;
-            AddButton(platform, "刷新", 346, 232, 56, RefreshManifest);
-            _startButton = AddButton(platform, "开始登录", 410, 232, 140, StartLogin);
+
+            _cancelButton = AddButton(platform, "取消登录", 576, 230, 88,
+                                      CancelActiveLogin);
+            Theme.StyleDanger(_cancelButton);
+            _cancelButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            _cancelButton.Visible = false;
+
+            _refreshButton = AddButton(platform, "刷新", 672, 230, 64, RefreshManifest);
+            _refreshButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+
+            _startButton = AddPrimaryButton(platform, "开始登录", 744, 230, 148, StartLogin);
+            _startButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             _startButton.Enabled = false;
+
             // 「一次验证码登录两个平台」：只在 manifest 给了 `dual_login` 的
             // 平台（果办 / 码道）出现；入口决定先登哪个、后登哪个。
-            _dualButton = AddButton(platform, "一次验证码登录两个平台", 12, 266, 220,
+            _dualButton = AddButton(platform, "一次验证码登录两个平台", 16, 270, 240,
                                     StartDualLogin);
             _dualButton.Visible = false;
 
-            GroupBox logGroup = new GroupBox();
-            logGroup.Text = "日志";
-            logGroup.SetBounds(12, 456, 720, 166);
+            // ── 日志 ──────────────────────────────────────────
+            Panel logGroup = AddCard("日志", 16, 538, 908, 168);
             logGroup.Anchor = AnchorStyles.Top | AnchorStyles.Bottom
                 | AnchorStyles.Left | AnchorStyles.Right;
-            Controls.Add(logGroup);
+
+            Button copyLog = AddButton(logGroup, "复制日志", 748, 8, 68, CopyLog);
+            copyLog.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            Button clearLog = AddButton(logGroup, "清空", 824, 8, 60, ClearLog);
+            clearLog.Anchor = AnchorStyles.Top | AnchorStyles.Right;
 
             _logBox = new TextBox();
             _logBox.Multiline = true;
             _logBox.ReadOnly = true;
             _logBox.ScrollBars = ScrollBars.Vertical;
-            _logBox.SetBounds(12, 22, 696, 110);
+            _logBox.BorderStyle = BorderStyle.FixedSingle;
+            _logBox.Font = new Font("Consolas", 9F);
+            _logBox.BackColor = Color.FromArgb(0xFB, 0xFB, 0xFC);
+            _logBox.SetBounds(16, 40, 876, 108);
             _logBox.Anchor = AnchorStyles.Top | AnchorStyles.Bottom
                 | AnchorStyles.Left | AnchorStyles.Right;
-            _logBox.BackColor = Color.White;
             logGroup.Controls.Add(_logBox);
 
+            // ── 状态栏 ────────────────────────────────────────
+            _statusBar = new Panel();
+            _statusBar.SetBounds(16, 720, 908, 26);
+            _statusBar.BackColor = Theme.PageBg;
+            _statusBar.Anchor = AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
+            _statusBar.Paint += delegate(object s, PaintEventArgs e)
+            {
+                using (Pen pen = new Pen(Theme.Border))
+                {
+                    e.Graphics.DrawLine(pen, 0, 0, _statusBar.Width, 0);
+                }
+            };
+            Controls.Add(_statusBar);
+
             _statusLabel = new Label();
-            _statusLabel.SetBounds(14, 630, 716, 20);
-            _statusLabel.Anchor = AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
+            _statusLabel.SetBounds(2, 5, 624, 18);
+            _statusLabel.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             _statusLabel.Text = "就绪";
-            Controls.Add(_statusLabel);
+            _statusLabel.ForeColor = Theme.TextMuted;
+            _statusLabel.Font = Theme.Ui(9F);
+            _statusLabel.AutoEllipsis = true;
+            _statusBar.Controls.Add(_statusLabel);
+
+            _busyBar = new ProgressBar();
+            _busyBar.Style = ProgressBarStyle.Marquee;
+            _busyBar.MarqueeAnimationSpeed = 30;
+            _busyBar.SetBounds(636, 7, 160, 12);
+            _busyBar.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            _busyBar.Visible = false;
+            _statusBar.Controls.Add(_busyBar);
+
+            _versionLabel = new Label();
+            _versionLabel.SetBounds(806, 5, 100, 18);
+            _versionLabel.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            _versionLabel.TextAlign = ContentAlignment.MiddleRight;
+            _versionLabel.ForeColor = Theme.TextMuted;
+            _versionLabel.Font = Theme.Ui(8.5F);
+            string ver = Program.ClientVersion;
+            _versionLabel.Text = (ver.Length > 0 && ver != "0.0.0") ? "v" + ver : "";
+            _statusBar.Controls.Add(_versionLabel);
 
             _pollTimer = new System.Windows.Forms.Timer();
             _pollTimer.Interval = 2000;
             _pollTimer.Tick += delegate { Poll(); };
         }
 
+        /// <summary>画一个白色卡片：白底 + 1px 灰边 + 左上角标题。</summary>
+        private Panel AddCard(string titleText, int x, int y, int width, int height)
+        {
+            Panel card = new Panel();
+            card.BackColor = Theme.CardBg;
+            card.SetBounds(x, y, width, height);
+            card.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            card.Paint += delegate(object s, PaintEventArgs e)
+            {
+                ControlPaint.DrawBorder(e.Graphics, card.ClientRectangle,
+                    Theme.Border, ButtonBorderStyle.Solid);
+            };
+
+            Label title = new Label();
+            title.Text = titleText;
+            title.Font = Theme.UiBold(10F);
+            title.ForeColor = Theme.TextPrimary;
+            title.AutoSize = true;
+            title.Location = new Point(16, 9);
+            card.Controls.Add(title);
+
+            Controls.Add(card);
+            return card;
+        }
+
         /// <summary>
         /// 加一个标签。宽度必须显式给足：WinForms 的 Label 不会自动让位，
-        /// 宽度不够就直接盖住后面那个输入框（实测「用户名」压了输入框 20 px）。
-        /// 不要提供「默认宽度」的重载——这些标签大多只有 3~4 个字，默认 70
-        /// 反而更容易压到紧邻后面的控件（例如 x=12 的「区域」压住 x=50 的下拉框）。
+        /// 宽度不够就直接盖住后面那个输入框。不要提供「默认宽度」的重载——
+        /// 这些标签大多只有 3~4 个字，默认宽度反而更容易压到紧邻的控件。
         /// </summary>
         private static void AddLabel(Control parent, string text, int x, int y, int width)
         {
             Label label = new Label();
             label.Text = text;
+            label.ForeColor = Theme.TextPrimary;
+            label.Font = Theme.Ui(9F);
             label.SetBounds(x, y, width, 20);
             parent.Controls.Add(label);
         }
@@ -354,6 +473,8 @@ namespace TokenFarmLogin
             TextBox box = new TextBox();
             // 单行 TextBox 的高度由字体决定（SetBounds 里的高度会被 WinForms
             // 按字体重算成 23），这里只关心 x / y / width；高度照常见值给 24。
+            box.Font = Theme.Ui(9F);
+            box.BorderStyle = BorderStyle.FixedSingle;
             box.SetBounds(x, y, width, 24);
             parent.Controls.Add(box);
             return box;
@@ -364,13 +485,95 @@ namespace TokenFarmLogin
         {
             Button button = new Button();
             button.Text = text;
-            button.SetBounds(x, y, width, 28);
+            button.SetBounds(x, y, width, 30);
+            Theme.StyleSecondary(button);
             if (handler != null)
             {
                 button.Click += handler;
             }
             parent.Controls.Add(button);
             return button;
+        }
+
+        private Button AddPrimaryButton(Control parent, string text, int x, int y, int width,
+                                        EventHandler handler)
+        {
+            Button button = new Button();
+            button.Text = text;
+            button.SetBounds(x, y, width, 30);
+            Theme.StylePrimary(button);
+            if (handler != null)
+            {
+                button.Click += handler;
+            }
+            parent.Controls.Add(button);
+            return button;
+        }
+
+        /// <summary>连接状态胶囊：同时更新圆点颜色与文字（两处颜色永远一致）。</summary>
+        private void SetConnection(string text, Color color)
+        {
+            Ui(delegate
+            {
+                _connLabel.Text = text;
+                _connLabel.ForeColor = color;
+                if (_connDot != null)
+                {
+                    _connDot.DotColor = color;
+                }
+            });
+        }
+
+        /// <summary>登录进行中：状态栏走马灯 + 亮出「取消登录」。结束时收起。</summary>
+        private void SetBusy(bool busy)
+        {
+            Ui(delegate
+            {
+                if (_busyBar != null)
+                {
+                    _busyBar.Visible = busy;
+                }
+                if (_cancelButton != null)
+                {
+                    _cancelButton.Visible = busy;
+                }
+            });
+        }
+
+        /// <summary>「取消登录」按钮：单平台走 CancelLogin，双平台走 EndDual。</summary>
+        private void CancelActiveLogin(object sender, EventArgs e)
+        {
+            if (_dualId.Length > 0)
+            {
+                EndDual("已取消双平台登录", true);
+                return;
+            }
+            if (_loginId.Length > 0)
+            {
+                CancelLogin(_loginPlatform, _loginId, "已取消登录");
+                return;
+            }
+            SetBusy(false);
+        }
+
+        private void ClearLog(object sender, EventArgs e)
+        {
+            _logBox.Clear();
+        }
+
+        private void CopyLog(object sender, EventArgs e)
+        {
+            try
+            {
+                if (_logBox.TextLength > 0)
+                {
+                    Clipboard.SetText(_logBox.Text);
+                }
+            }
+            catch (Exception)
+            {
+                MessageBox.Show(this, "剪贴板被其它程序占用，请稍后再试。", AppTitle);
+            }
         }
 
         // ── 状态与日志 ────────────────────────────────────────
@@ -468,11 +671,7 @@ namespace TokenFarmLogin
                     SetStatus(label + " 失败：" + ex.Message);
                     if (label == "刷新平台")
                     {
-                        Ui(delegate
-                        {
-                            _connLabel.Text = "连接失败";
-                            _connLabel.ForeColor = Color.Firebrick;
-                        });
+                        SetConnection("连接失败", Theme.Danger);
                     }
                     if (label == "配对")
                     {
@@ -495,11 +694,7 @@ namespace TokenFarmLogin
                     SetStatus(label + " 出错：" + ex.Message);
                     if (label == "刷新平台")
                     {
-                        Ui(delegate
-                        {
-                            _connLabel.Text = "连接失败";
-                            _connLabel.ForeColor = Color.Firebrick;
-                        });
+                        SetConnection("连接失败", Theme.Danger);
                     }
                 }
             });
@@ -548,8 +743,8 @@ namespace TokenFarmLogin
                 _dualButton.Visible = false;
                 _sessionSeconds = 0;
                 QrForm.CloseCurrent();
-                _connLabel.Text = "凭据已失效，请重新配对";
-                _connLabel.ForeColor = Color.Firebrick;
+                SetBusy(false);
+                SetConnection("凭据已失效，请重新配对", Theme.Danger);
                 _statusLabel.Text = "凭据已失效，请重新配对";
             });
         }
@@ -575,6 +770,7 @@ namespace TokenFarmLogin
                 _sessionSeconds = 0;
                 _modeLabel.Text = _modeBase;
                 QrForm.CloseCurrent();
+                SetBusy(false);
                 if (message.Length > 0)
                 {
                     _statusLabel.Text = message;
@@ -656,8 +852,7 @@ namespace TokenFarmLogin
                 }
                 if (_token.Length > 0)
                 {
-                    _connLabel.Text = "已保存凭据，正在校验…";
-                    _connLabel.ForeColor = Color.DimGray;
+                    SetConnection("已保存凭据，正在校验…", Theme.TextMuted);
                     RefreshManifest(null, EventArgs.Empty);
                 }
             }
@@ -774,8 +969,7 @@ namespace TokenFarmLogin
             {
                 _passBox.Text = "";
                 _codeBox.Text = "";
-                _connLabel.Text = "配对成功，正在加载平台…";
-                _connLabel.ForeColor = Color.DimGray;
+                SetConnection("配对成功，正在加载平台…", Theme.TextMuted);
             });
             SaveState(name);
             Log("配对成功，设备编号 " + ApiClient.Str(outObj, "id"));
@@ -844,8 +1038,7 @@ namespace TokenFarmLogin
                 _browserButton.Visible = false;
                 _dualButton.Visible = false;
                 QrForm.CloseCurrent();
-                _connLabel.Text = "登录器版本过旧";
-                _connLabel.ForeColor = Color.Firebrick;
+                SetConnection("登录器版本过旧", Theme.Danger);
                 MessageBox.Show(this, text, AppTitle, MessageBoxButtons.OK,
                     MessageBoxIcon.Warning);
             });
@@ -1067,8 +1260,7 @@ namespace TokenFarmLogin
                 {
                     _list.Items[0].Selected = true;
                 }
-                _connLabel.Text = "已连接 " + _serverUrl;
-                _connLabel.ForeColor = Color.ForestGreen;
+                SetConnection("已连接 " + _serverUrl, Theme.Success);
                 SetStatus("已连接，选一个平台开始");
             });
         }
@@ -1374,6 +1566,7 @@ namespace TokenFarmLogin
                 _pollTimer.Start();
             });
             HandleDualPayload(started);
+            SetBusy(true);
         }
 
         private void HandleDualPayload(Dictionary<string, object> payload)
@@ -1699,6 +1892,7 @@ namespace TokenFarmLogin
                 }
                 _modeLabel.Text = _modeBase;
                 _sessionSeconds = 0;
+                SetBusy(false);
             });
         }
 
@@ -1950,6 +2144,7 @@ namespace TokenFarmLogin
                 }
             });
             Log("登录已发起（" + info.Label + "），会话 " + _loginId);
+            SetBusy(true);
         }
 
         private void ShowDeviceCode(string userCode, string url)
@@ -2110,6 +2305,7 @@ namespace TokenFarmLogin
                 _pollErrors = 0;
                 _modeLabel.Text = _modeBase;
                 QrForm.CloseCurrent();
+                SetBusy(false);
             });
             _loginId = "";
             _loginFlow = "";
@@ -2146,6 +2342,7 @@ namespace TokenFarmLogin
                     _modeLabel.Text = _modeBase;
                     _pasteButton.Visible = false;
                 });
+                SetBusy(true);
                 try
                 {
                     _api.SendCode(info.Name, loginId, phone);
@@ -2562,6 +2759,7 @@ namespace TokenFarmLogin
                     _sessionSeconds = 0;
                     _modeLabel.Text = _modeBase;
                     QrForm.CloseCurrent();
+                    SetBusy(false);
                 });
                 return;
             }
@@ -2585,6 +2783,7 @@ namespace TokenFarmLogin
                     _sessionSeconds = 0;
                     _modeLabel.Text = _modeBase;
                     QrForm.CloseCurrent();
+                    SetBusy(false);
                 });
                 return;
             }
