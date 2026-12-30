@@ -314,3 +314,38 @@
 #   · 签名布尔值：网页 String(true/false) 是小写；本仓 sign_of 此前用 Python
 #     str(bool) 得到 True/False，现改为 true/false，与 queryUserActiveList 的
 #     currentMonth 等布尔字段一致。
+
+# 2026-12-30 桌面客户端 0.6.0 真机复测（关键修复：appId 必须与 user token 一致）
+#   设备：D:\Program Files\mobook\versions\0.6.0-11bc3db75ad5（已登录 uid 105967，
+#         本机 %USERPROFILE%\.mobook-harness\mobook.json#account.botToken 实测）。
+#   · 症状：签到与全部 activity/* 接口回 `{code:401,message:"Illegal authorization"}`；
+#     模型网关回 `401-API Key对应的userId不存在`（这是 dcg- Key 失效时的网关话术，
+#     与网页接口无关）。
+#   · 根因（两条，都必须修）：
+#     1) 网页接口按 **user token 里的 appId** 鉴权：请求体/查询里的 `_appId`
+#        （以及签到 data 里的 `appId`）必须等于 token JWT 的 `appId`，否则一律
+#        `Illegal authorization`。token 的 appId 由「客户端 appId」决定：
+#        网页 100 / 桌面 110。**不是**固定 40，也不是映射后的 200/210。
+#     2) botToken 换 user token 的 `/organization/queryUserTokenByBotTokenV2`
+#        只认客户端 appId 本身（100 或 110）。传 `_appId=200/210` 回
+#        `{code:2001,message:"参数错误"}`；传 40 同样 2001。换出的 token JWT
+#        payload 形如 {appId:"110",userId,domainId,iat,exp}（14 天）。
+#     实测矩阵（token appId → 请求 _appId）：
+#       token=100：_appId 100 全通；40/110 均回 Illegal authorization。
+#       token=110：_appId 110 全通；40/100 均回 Illegal authorization。
+#   · 落点：
+#     - client.token_app_id()：从 JWT 解 `appId`；
+#     - client._web_call()：`_appId`/`appId` 以 token 的 appId 为准（覆盖入参），
+#       token 读不出时才退回入参 / 40；
+#     - client.exchange_user_token()：scope 用客户端 appId（110/100），并把
+#       appId 放进返回；旧数据里的 200/210 归一回 110；
+#     - adapter._app_scope() 保持历史口径（仅喂请求体字段，真正鉴权由 _web_call
+#       按 token 覆盖）。
+#   · 结果：checkin/activity、queryUserTaskList、queryUserActiveStat/List/
+#     YearActiveStat、queryUserActiveRewardList、/point、/modelgw/model-show 全部
+#     code=0（实测 uid 105967：签到 19 天已签、14 条成长任务、3 档活跃奖励、
+#     全年活跃 activeDays=2 / activeRate=0.0055、墨滴 1999）。
+#   · `getApiKeyConfigDetail` 现回 `{code:2026,message:"请先升级"}`（旧探测拿不到
+#     Key），不影响「已有 Key 账号」的对话 / 签到 / 任务；只有纯网页 Cookie 账号
+#     想自动发现 Key 时走不通，回落网页智能体会话即可。
+

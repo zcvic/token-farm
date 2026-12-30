@@ -509,7 +509,13 @@ class MoBookAdapter(GatewayAdapter):
         return out
 
     def _app_scope(self, account: dict) -> int:
-        """网页接口的 `_appId`：桌面端 110 → Win 200 / Mac 210；未登记按网页 40。"""
+        """网页接口的 `_appId`：桌面端 110 → Win 200 / Mac 210；未登记按网页 40。
+
+        这仅是「请求体里的 appId 字段」的历史口径；真正的鉴权作用域由
+        `client._web_call` 按 user token 解码出的 appId 覆盖（桌面端 botToken
+        换出的 token 是 110，网页 Cookie 是网页作用域），否则上游一律回
+        `Illegal authorization`。
+        """
         raw = str(account.get('appId') or '').strip()
         if raw.isdigit() and int(raw) > 0:
             return client.app_id_for_api(raw, account.get('platform') or 'win32')

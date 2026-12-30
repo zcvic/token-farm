@@ -3749,9 +3749,12 @@ x-runable-device: dweb/a69d4f72ddd711c660237adaf5c76287ac5473f5
   `~/.mobook-harness/mobook.json` 的 `account` / `hardware` 运行态；
 - 只导入到 `botToken` 也能用：刷新 / 签到 / 查余额时会先换 user token 并
   落盘成 Cookie，Cookie 库被客户端独占读不到时仍可恢复网页会话；
-- 桌面端 `account.appId` 映射：100 → 网页作用域 40；110 → Windows 200 /
-  macOS 210；`getApiKeyConfigDetail` 带设备指纹（`hardware.fingerprint`）时
-  若该设备未登记会回 `code 2022`，此时去掉设备字段重试，不伪造设备；
+- 网页接口按 **user token 里的 `appId`** 鉴权：请求 `_appId` 必须与 token 一致
+  （网页 Cookie / botToken 换出的 token 是网页 `100` 或桌面 `110`），固定用 `40`
+  或映射成 `200/210` 都会回 `Illegal authorization`；`botToken` 换 user token 也
+  只认客户端 appId 本身（`100/110`，传 `200/210` 回 `code 2001 参数错误`）。
+  `getApiKeyConfigDetail` 带设备指纹（`hardware.fingerprint`）时若该设备未登记
+  会回 `code 2022`，此时去掉设备字段重试，不伪造设备；
 - 网页作用域取不到 API Key 是常态（`openClawProviders:null`），此时账号
   只能走网页会话，不算登录失效；
 - 测试环境（`mobook.json` 的 `environment=test`）走
@@ -3760,8 +3763,8 @@ x-runable-device: dweb/a69d4f72ddd711c660237adaf5c76287ac5473f5
 ### 22.3 积分与签到
 
 - 余额：`POST /point/getUserPointAccount`；
-- 签到状态：`POST /activity/getUserCheckinActivity`（桌面端按 `appId` 40 / 200 /
-  210 与 `appVersion` 上报，与客户端一致）；签到领取：`POST /activity/dailyCheckin`
+- 签到状态：`POST /activity/getUserCheckinActivity`（`appId` 与 user token 一致
+  ——网页 `100` / 桌面 `110`，并带上 `appVersion`）；签到领取：`POST /activity/dailyCheckin`
   （同样带 `appVersion`）。上游 `code=0` 但 `data` 为空按失败（`领取失败，请稍后
   重新领取`），成功时返回里的 `checkinStat` / `dailyAmount` 优先用于到账与天数；
 - 成长计划任务：`/activity/queryUserTaskList` → `/activity/addUserTask`

@@ -116,6 +116,33 @@ def token_needs_refresh(token: object, *, skew: float = 300.0) -> bool:
     return bool(exp) and exp <= time.time() + max(0.0, float(skew))
 
 
+def token_app_id(token: object) -> int:
+    """读 user token（JWT）里的 `appId`；读不出返回 0。
+
+    网页接口按 user token 里的 `appId` 校验：请求的 `_appId` 必须与 token 的
+    `appId` 完全一致，否则一律回 `code=401 Illegal authorization`。桌面端
+    botToken 换出来的 token 带的是客户端 appId（网页 100 / 桌面 110），网页
+    Cookie `_tk` 也自带 appId——所以不能假设「网页接口固定 _appId=40」。
+    """
+    text = str(token or '').strip()
+    parts = text.split('.')
+    if len(parts) < 3:
+        return 0
+    try:
+        payload = parts[1] + '=' * (-len(parts[1]) % 4)
+        data = json.loads(base64.urlsafe_b64decode(payload.encode('ascii')))
+    except (ValueError, TypeError, UnicodeEncodeError, binascii.Error):
+        return 0
+    value = data.get('appId') if isinstance(data, dict) else None
+    if isinstance(value, bool) or value in (None, ''):
+        return 0
+    try:
+        number = int(float(value))
+    except (TypeError, ValueError):
+        return 0
+    return number if number > 0 else 0
+
+
 def _int(value: object, default: int = 0) -> int:
     if isinstance(value, bool) or value in (None, ''):
         return default
@@ -608,13 +635,26 @@ async def _web_call(path: str, *, tk: str, uid: str, data: dict | None = None,
     if not tk and not anonymous:
         raise PlatformError('缺少墨宝 Cookie（_tk）', status=401,
                             code='login_expired')
-    scope_app = C.APP_ID if app_id is None else int(app_id)
+    # 网页接口按 user token 里的 appId 鉴权：`_appId` 必须与 token 的 appId
+    # 一致（桌面端 botToken 换的是 110，网页 Cookie 是网页作用域），否则
+    # 上游一律回 `Illegal authorization`。能从 token 读出来就以它为准。
+    token_scope = token_app_id(tk)
+    if token_scope:
+        scope_app = token_scope
+    elif app_id is None:
+        scope_app = C.APP_ID
+    else:
+        scope_app = int(app_id)
     org = _int(org_id, 0) or C.ORG_ID
     domain = _int(domain_id, 0) or C.DOMAIN_ID
     user_id = int(uid) if str(uid or '').isdigit() else 0
     meta = {'_orgId': org, '_domainId': domain, '_appId': scope_app,
             '_userId': user_id}
     body = {**meta, **(data or {})}
+    # data 里若另带了 `_appId` / `appId`（如签到），也统一对齐到 token 作用域。
+    body['_appId'] = scope_app
+    if 'appId' in body:
+        body['appId'] = scope_app
     timestamp = int(time.time() * 1000)
     sign = sign_of(body, timestamp, path)
     query_src = body if method == 'GET' else meta
@@ -693,14 +733,22 @@ async def exchange_user_token(bot_token: str, uid: str, *,
     if not bot:
         raise PlatformError('缺少 MoBook 桌面端登录态（botToken）',
                             status=401, code='login_expired')
-    scope_app = app_id_for_api(
-        app_id or C.DESKTOP_CLIENT_APP_ID, platform or 'win32')
+    # 换 user token 必须用**客户端 appId 本身**（网页 100 / 桌面 110）：服务端
+    # 只认这两个作用域，传映射后的 200/210 会回 `code=2001 参数错误`。换出来的
+    # token 里的 appId 与这里一致，后续网页接口的 `_appId` 也按它下发。
+    scope_app = _int(app_id, 0)
+    if scope_app in (C.WIN_DESKTOP_APP_ID, C.MAC_DESKTOP_APP_ID):
+        scope_app = C.DESKTOP_CLIENT_APP_ID
+    elif scope_app in (C.APP_ID, 0):
+        scope_app = C.WEB_CLIENT_APP_ID if scope_app == C.APP_ID \
+            else C.DESKTOP_CLIENT_APP_ID
     org = _int(org_id, 0) or C.ORG_ID
     domain = _int(domain_id, 0) or C.DOMAIN_ID
     cache_key = (bot, str(uid or ''), org, domain, scope_app)
     hit = _USER_TOKEN_CACHE.get(cache_key)
     if hit and not force and hit[0] > time.time():
         return {'token': hit[1], 'uid': str(uid or ''), 'orgId': org,
+                'appId': scope_app,
                 'expiresAt': int(hit[0]), 'expirationSeconds': 0}
     data = await _web_call(
         C.USER_TOKEN_PATH, tk='', uid=str(uid or ''),
@@ -726,6 +774,7 @@ async def exchange_user_token(bot_token: str, uid: str, *,
         'token': token,
         'uid': resolved_uid,
         'orgId': _int(row.get('orgId'), org),
+        'appId': scope_app,
         'expiresAt': expires_at,
         'expirationSeconds': expires_seconds,
     }

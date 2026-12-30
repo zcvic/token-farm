@@ -45,6 +45,16 @@ def _jwt_with_exp(exp: float) -> str:
     return f'{seg({"alg": "HS256"})}.{seg({"exp": int(exp)})}.sig'
 
 
+def _jwt_with_app(app_id: object, *, exp: float | None = None) -> str:
+    def seg(obj: dict) -> str:
+        raw = json.dumps(obj, separators=(',', ':')).encode('utf-8')
+        return base64.urlsafe_b64encode(raw).decode('ascii').rstrip('=')
+    payload: dict = {'appId': str(app_id), 'userId': '105967'}
+    if exp is not None:
+        payload['exp'] = int(exp)
+    return f'{seg({"alg": "HS256"})}.{seg(payload)}.sig'
+
+
 class MoBookStoreTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -121,6 +131,45 @@ class MoBookClientTest(unittest.TestCase):
         # 非 JWT（离线测试 / 粘贴的裸串）不猜，保持原行为。
         self.assertEqual(client.token_expires_at('tk-abcdefgh'), 0.0)
         self.assertFalse(client.token_needs_refresh('tk-abcdefgh'))
+
+    def test_token_app_id_reads_jwt_app_id(self) -> None:
+        self.assertEqual(client.token_app_id(_jwt_with_app(110)), 110)
+        self.assertEqual(client.token_app_id(_jwt_with_app(100)), 100)
+        # 非 JWT / 没有 appId → 0（按未知处理）。
+        self.assertEqual(client.token_app_id('tk-abcdefgh'), 0)
+        self.assertEqual(client.token_app_id(_jwt_with_exp(time.time() + 60)), 0)
+
+    def test_web_call_forces_app_id_to_token_scope(self) -> None:
+        """网页接口的 `_appId` / `appId` 必须与 user token 的 appId 完全一致。
+
+        桌面端 botToken 换出来的 token 是 appId=110；若沿用旧的「固定 40」或
+        映射后的 200，上游一律回 `Illegal authorization`（真机实测）。
+        """
+        seen: dict = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen['query'] = dict(request.url.params)
+            seen['body'] = json.loads(request.content.decode('utf-8'))
+            return httpx.Response(200, json={'code': 0, 'data': {'ok': True}})
+
+        def fake_http(*args, **kwargs):
+            return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+        token = _jwt_with_app(110)
+        with mock.patch.object(config, 'http_client', fake_http):
+            out = asyncio.run(client._web_call(
+                '/activity/getUserCheckinActivity', tk=token, uid='105967',
+                data={'userId': 105967, 'appId': 40, '_appId': 40,
+                      'appVersion': '0.6.0'}, app_id=40))
+        self.assertEqual(out, {'ok': True})
+        self.assertEqual(seen['query'].get('_appId'), '110')
+        self.assertEqual(seen['body'].get('_appId'), 110)
+        self.assertEqual(seen['body'].get('appId'), 110)
+        # token 解不出 appId 时才退回入参（这里入参 40 → 老行为不变）。
+        seen.clear()
+        with mock.patch.object(config, 'http_client', fake_http):
+            asyncio.run(client._web_call('/x', tk='tk-abcdefgh', uid='1'))
+        self.assertEqual(seen['body'].get('_appId'), C.APP_ID)
 
     def test_parse_models_list(self) -> None:
         self.assertEqual(
@@ -1420,7 +1469,10 @@ class MoBookClientDesktopScopeTest(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]['path'], C.USER_TOKEN_PATH)
         self.assertTrue(calls[0]['anonymous'])
-        self.assertEqual(calls[0]['app_id'], C.WIN_DESKTOP_APP_ID)
+        # 换 user token 必须用客户端 appId 本身（110），不能用映射后的 200：
+        # 传 200/210 上游回 `code=2001 参数错误`。换出的 token appId 也是 110。
+        self.assertEqual(calls[0]['app_id'], C.DESKTOP_CLIENT_APP_ID)
+        self.assertEqual(first['appId'], C.DESKTOP_CLIENT_APP_ID)
         self.assertEqual(calls[0]['data'], {'botToken': 'btk_1'})
 
     def test_fetch_api_key_config_drops_unregistered_device(self) -> None:
