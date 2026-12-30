@@ -12,6 +12,8 @@ from pydantic import BaseModel, Field
 from .. import config, db, security
 from ..iputil import client_ip
 from ..platforms import get as get_platform
+from ..platforms import platformbreaker
+from ..platforms.combo import adapter as combo_adapter
 from ..services import (
     autoupdate, combo, gatewaycors, modelmap, modelpolicy, pricing, reload, updater, wb2api,
 )
@@ -231,6 +233,12 @@ def save_combos(body: object = Body(...),
                             f'（组合「{item["name"]}」）'),
                 )
     db.set_setting('model_combos', clean)
+    # 保存组合配置是显式的运维动作：把涉及的平台从熔断 / 成员冷却里放出来，
+    # 让用户改完配置后的一次请求就能验证，而不是等标记到期。
+    for item in clean:
+        for member in item['members']:
+            platformbreaker.clear_platform(member['platform'])
+    combo_adapter.forget_all_failures()
     security.audit(user, 'update_model_combos', '', f'{len(clean)} 个组合')
     return {'combos': clean}
 

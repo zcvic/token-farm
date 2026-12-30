@@ -85,6 +85,18 @@ class PlatformCountsTest(unittest.TestCase):
         ]
         self.assertEqual(capacity.platform_counts(accounts, now=NOW), (3, 3))
 
+    def test_fresh_quota_exhausted_blocks_until_ttl(self) -> None:
+        """新鲜的无额度状态要算作不可用；过期的旧状态不挡（可能已充值）。"""
+        accounts = [
+            {'uid': 'ok'},
+            {'uid': 'exhausted', 'quota': {'state': 'quota_exhausted', 'at': NOW}},
+            {'uid': 'credit', 'quota': {'state': 'credits_exhausted', 'at': NOW - 60}},
+            {'uid': 'stale', 'quota': {'state': 'quota_exhausted',
+                                       'at': NOW - 3600}},
+            {'uid': 'no_at', 'quota': {'state': 'quota_exhausted'}},
+        ]
+        self.assertEqual(capacity.platform_counts(accounts, now=NOW), (3, 3))
+
 
 class WorkbuddyCountsTest(unittest.TestCase):
     def test_model_cooldown_only_blocks_that_model(self) -> None:

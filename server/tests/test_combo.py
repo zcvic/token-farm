@@ -27,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from server import config, db  # noqa: E402
 from server.platforms.base import ChatContext, PlatformChat, PlatformError  # noqa: E402
+from server.platforms import platformbreaker  # noqa: E402
 from server.platforms.combo import adapter as combo_adapter  # noqa: E402
 from server.routers import platforms as platforms_router  # noqa: E402
 from server.services import combo, metrics, session_affinity  # noqa: E402
@@ -186,6 +187,8 @@ class ComboChatTest(unittest.TestCase):
         combo_adapter._cooldowns.clear()
         combo_adapter._pool_accounts.clear()
         combo_adapter._pool_locks.clear()
+        combo_adapter._platform_fails.clear()
+        platformbreaker.reset()
         # 配置快照同理：这些用例用 `mock.patch.object(db, 'get_setting')` 伪造
         # 配置，不打掉缓存就会读到上一条用例留下的那份。
         combo.invalidate()
@@ -815,6 +818,8 @@ class ComboPoolAvailabilityTest(unittest.TestCase):
         combo_adapter._availability.clear()
         combo_adapter._pool_accounts.clear()
         combo_adapter._pool_locks.clear()
+        combo_adapter._platform_fails.clear()
+        platformbreaker.reset()
         combo.invalidate()
 
     def _run(self, fake_map: dict,
@@ -1076,6 +1081,135 @@ class ComboPoolAvailabilityTest(unittest.TestCase):
         outcome = self._run({'p1': p1, 'p2': p2}, raw=raw)
         self.assertEqual(outcome.model, 'p1/m1')
         self.assertEqual(list(combo_adapter._pool_accounts), ['p1', 'p2'])
+
+
+class ComboPlatformBreakerTest(unittest.TestCase):
+    """平台级熔断（方案 B）：整平台连续额度失败后被标记，期间的成员一律跳过。"""
+
+    def setUp(self) -> None:
+        combo_adapter._currents.clear()
+        combo_adapter._affinity.clear()
+        combo_adapter._cooldowns.clear()
+        combo_adapter._availability.clear()
+        combo_adapter._pool_accounts.clear()
+        combo_adapter._pool_locks.clear()
+        combo_adapter._platform_fails.clear()
+        platformbreaker.reset()
+        combo.invalidate()
+
+    def _run(self, fake_map: dict, raw: list[dict] | None = None,
+             body: dict | None = None):
+        combos = [_combo()] if raw is None else raw
+        combo.invalidate()
+        with mock.patch.object(db, 'get_setting',
+                               lambda key, default=None: combos
+                               if key == 'model_combos' else default), \
+                mock.patch.object(combo_module, 'get_platform', fake_map.get):
+            return asyncio.run(combo_adapter.chat('fast', body or {}))
+
+    def test_three_quota_failures_block_whole_platform(self) -> None:
+        trio = [_member('p1', 'm1'), _member('p1', 'm2'),
+                _member('p1', 'm3'), _member('p2', 'good')]
+        raw = [_combo(members=trio)]
+        p1 = _PoolAdapter(*(PlatformError('没额度', status=402,
+                                          code='quota_exhausted')
+                            for _ in range(3)), name='p1')
+        p2 = _PoolAdapter(PlatformChat(payload={'ok': True}), name='p2')
+        with self.assertRaises(PlatformError):
+            self._run({'p1': p1, 'p2': p2}, raw=raw)
+        self.assertIsNotNone(platformbreaker.blocked('p1'),
+                             '三个成员连续额度失败后应标记整个平台')
+        self.assertEqual(p1.calls, ['m1', 'm2', 'm3'])
+        # 第二次请求：p1 在**读账号池 / 调用上游之前**就被跳过，直接落到 p2。
+        outcome = self._run({'p1': p1, 'p2': p2}, raw=raw)
+        self.assertEqual(outcome.model, 'p2/good')
+        self.assertEqual(p1.calls, ['m1', 'm2', 'm3'],
+                         '被熔断的平台不应再被请求')
+        skipped = (outcome.combo_route or {}).get('skipped') or []
+        self.assertIn(('p1/m1', 'platform_blocked'),
+                      [(s['member'], s['reason']) for s in skipped])
+
+    def test_blocked_platform_skips_account_scan(self) -> None:
+        class _CountingPool(_PoolAdapter):
+            def __init__(self, *results: object, **kwargs) -> None:
+                super().__init__(*results, **kwargs)
+                self.list_calls = 0
+
+            def list_accounts(self) -> list[dict]:
+                self.list_calls += 1
+                return super().list_accounts()
+
+        p1 = _CountingPool(PlatformChat(payload={'ok': True}), name='p1')
+        p2 = _PoolAdapter(PlatformChat(payload={'ok': True}), name='p2')
+        platformbreaker.mark('p1', '', time.time() + 600, reason='quota')
+        outcome = self._run({'p1': p1, 'p2': p2})
+        self.assertEqual(outcome.model, 'p2/m2')
+        self.assertEqual(p1.list_calls, 0,
+                         '熔断中的平台连账号池都不该扫描')
+
+    def test_all_quota_blocked_returns_402_with_retry_after(self) -> None:
+        p1 = _PoolAdapter(PlatformChat(payload={'ok': True}), name='p1')
+        platformbreaker.mark('p1', '', time.time() + 120, reason='quota')
+        with self.assertRaises(PlatformError) as ctx:
+            self._run({'p1': p1}, raw=[_combo(members=[_member('p1', 'm1')])])
+        self.assertEqual(ctx.exception.status, 402)
+        self.assertEqual(ctx.exception.code, 'combo_quota_exhausted')
+        self.assertGreater(ctx.exception.retry_after, 0)
+        self.assertEqual(p1.calls, [])
+
+    def test_success_clears_platform_breaker(self) -> None:
+        p1 = _PoolAdapter(PlatformChat(payload={'ok': True}), name='p1')
+        platformbreaker.mark('p1', '', time.time() + 600, reason='quota')
+        # 标记还在：被跳过。
+        raw = [_combo(members=[_member('p1', 'm1')])]
+        with self.assertRaises(PlatformError):
+            self._run({'p1': p1}, raw=raw)
+        # 模拟冷却到期 / 签到解锁后标记被清：立即恢复。
+        platformbreaker.clear_platform('p1')
+        outcome = self._run({'p1': p1}, raw=raw)
+        self.assertEqual(outcome.model, 'p1/m1')
+
+
+class ComboCooldownTierTest(unittest.TestCase):
+    """成员冷却按原因分档：额度耗尽远长于普通 5xx。"""
+
+    def setUp(self) -> None:
+        combo_adapter._currents.clear()
+        combo_adapter._affinity.clear()
+        combo_adapter._cooldowns.clear()
+        combo_adapter._availability.clear()
+        combo_adapter._pool_accounts.clear()
+        combo_adapter._pool_locks.clear()
+        combo_adapter._platform_fails.clear()
+        platformbreaker.reset()
+        combo.invalidate()
+
+    def _run(self, fake_map: dict):
+        combo.invalidate()
+        with mock.patch.object(db, 'get_setting',
+                               lambda key, default=None: [_combo()]
+                               if key == 'model_combos' else default), \
+                mock.patch.object(combo_module, 'get_platform', fake_map.get):
+            return asyncio.run(combo_adapter.chat('fast', {}))
+
+    def _cooldown_left(self, member_key: str) -> float:
+        until, _ = combo_adapter._cooldowns[('fast', member_key)]
+        return until - time.monotonic()
+
+    def test_quota_cooldown_is_far_longer_than_five_xx(self) -> None:
+        p1 = _FakeAdapter(PlatformError('额度', status=402,
+                                        code='quota_exhausted'))
+        p2 = _FakeAdapter(PlatformChat(payload={'ok': True}))
+        self._run({'p1': p1, 'p2': p2})
+        self.assertGreater(self._cooldown_left('p1/m1'), 60 * 25,
+                           '额度耗尽的成员冷却应是分钟级，而不是 10 分钟以内')
+
+    def test_auth_cooldown_is_long(self) -> None:
+        p1 = _FakeAdapter(PlatformError('凭据失效', status=401,
+                                        code='login_expired'))
+        p2 = _FakeAdapter(PlatformChat(payload={'ok': True}))
+        self._run({'p1': p1, 'p2': p2})
+        self.assertGreater(self._cooldown_left('p1/m1'), 60 * 50)
 
 
 class ComboSnapshotDbTest(unittest.TestCase):

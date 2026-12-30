@@ -21,6 +21,16 @@ from __future__ import annotations
 import datetime
 import time
 
+# 账号快照里的 `quota.state`：只有**新鲜**的额度耗尽才挡路。
+# 旧状态可能是上一轮签到 / 充值之前的，按它排掉账号会把已经恢复的号一直挡在
+# 外面——所以要求 `quota.at` 可解析且不超过这个 TTL。字段缺失时保守放行。
+_QUOTA_EXHAUSTED_STATES = frozenset({
+    'quota_exhausted', 'quota_exceeded', 'insufficient_quota',
+    'insufficient_credits', 'credits_exhausted', 'credit_exhausted',
+    'insufficient_balance', 'balance_insufficient', 'exhausted',
+})
+_QUOTA_STATE_TTL = 600.0
+
 
 def _epoch(value: object) -> float | None:
     """ISO 8601 / epoch 秒 → epoch 秒；解析不出返回 None。"""
@@ -79,6 +89,16 @@ def _account_available(account: dict, now: float) -> bool:
     at = _epoch(until)
     if at is not None and at > now:
         return False
+    # 额度耗尽：账号还没被打成「冷却」时（0 积分但没触发 402，或冷却存储不支持），
+    # 单看停用 / 冷却字段会把一个没额度的号算成可用，组合于是反复选中它。
+    # 只信新鲜的 `quota.state`，避免旧状态把已充值的号一直排除。
+    quota = account.get('quota')
+    if isinstance(quota, dict):
+        state = str(quota.get('state') or '').strip().lower()
+        if state in _QUOTA_EXHAUSTED_STATES:
+            observed = _epoch(quota.get('at'))
+            if observed is not None and 0 <= now - observed <= _QUOTA_STATE_TTL:
+                return False
     # 刷新风险暂停（与上游 healthy() 一致）：needs_review 或 until 未到。
     risk = account.get('refresh_risk')
     if isinstance(risk, dict):

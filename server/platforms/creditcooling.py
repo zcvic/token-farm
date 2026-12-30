@@ -21,6 +21,7 @@ import re
 from typing import Any
 
 from .base import PlatformAdapter
+from . import platformbreaker
 
 #: 追加在 `coolingReason` 末尾的稳定标记。修改这里会让旧账号记录无法解锁，
 #: 所以只做追加、不做兼容别名。
@@ -243,7 +244,19 @@ def clear_credit_cooling(adapter: object, account_id: object) -> bool:
 
 def maybe_clear_credit_cooling(adapter: object, account_id: object,
                                result: object) -> bool:
-    """签到结果确实到账时清除该账号的积分冷却。"""
+    """签到结果确实到账时清除该账号的积分冷却。
+
+    同时解除该**平台**的熔断标记：积分到账意味着「整平台没额度」的前提已经
+    不成立，继续把请求挡在外面只会让恢复晚一个 TTL。账号冷却清不掉（平台没有
+    冷却存储，如 qoder / workbuddy）也照样解熔断——那是平台级状态，与单账号
+    的冷却能力无关。
+    """
     if not checkin_credit_arrived(result):
         return False
+    try:
+        name = str(getattr(adapter, 'name', '') or '').strip()
+        if name:
+            platformbreaker.clear_platform(name)
+    except Exception:  # noqa: BLE001 —— 解熔断是尽力动作，不拖垮签到结果
+        pass
     return clear_credit_cooling(adapter, account_id)

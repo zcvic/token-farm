@@ -25,9 +25,16 @@
 原样抛出——换一个平台同样会失败，只会把真实原因换成一句笼统的「全部失败」。
 
 失败过的成员会进入**短冷却**：冷却期内选路直接跳过它，不再每轮先撞一次。
-冷却按连续失败次数指数退避（15 秒起，封顶 10 分钟）；429 优先采用上游给的
-`retry_after`。成功的成员立即解除冷却。3 个以上成员时也必须有第三次机会：
-只试两个成员会让「前两个故障、第三个健康」的组合持续 503。
+冷却按连续失败次数指数退避，且**按原因分档封顶**——5xx / 429 封顶 10 分钟，
+额度耗尽 30 分钟起、封顶 6 小时，凭据失效 1 小时起、封顶 6 小时；429 优先采用
+上游给的 `retry_after`。成功的成员立即解除冷却。3 个以上成员时也必须有第三次
+机会：只试两个成员会让「前两个故障、第三个健康」的组合持续 503。
+
+**平台级熔断**：同一 `(平台, 版本)` 连续 3 次额度 / 凭据失败，或账号池预判为
+「全部冷却」，就把整个平台标记为不可用一段时间（见 `platformbreaker`）。命中
+时选路**在读账号池之前**跳过该平台的全部成员：不请求上游、不扫盘。标记落库，
+重启后仍然生效；到期、签到确实到账、账号池恢复或管理员操作时解除。这是
+WorkBuddy / Qoder 这类热路径拿不到账号池快照的成员唯一的保护。
 
 ## 会话粘性（prompt cache 亲和）
 
@@ -59,8 +66,10 @@ from ...services import combo as combo_svc
 from ...services import metrics
 from ...services.session_affinity import (SessionAffinity, affinity_key,
                                           content_key)
+from .. import platformbreaker
 from .. import settings as runtime_settings
 from ..base import (ChatContext, PlatformAdapter, PlatformChat, PlatformError)
+from ..creditcooling import is_quota_failure
 from ..registry import get as get_platform
 
 logger = logging.getLogger('workbuddy.combo')
@@ -125,11 +134,16 @@ _FREE_CODES = frozenset({'no_account', 'account_busy'})
 # `account_busy` 不在此列：并发腾出来后重试是对的，它的 Retry-After 有指导意义。
 _NO_RETRY_CODES = frozenset({'no_account'})
 
-# 成员冷却（秒）：连续失败按 2 的幂退避，封顶 10 分钟。
-_COOLDOWN_START = 15.0        # 5xx / 超时 / 网络类
-_COOLDOWN_RATE_LIMIT = 30.0   # 429：通常要等配额窗口
-_COOLDOWN_QUOTA = 120.0       # 402：额度耗尽，短退避只会白撞
-_COOLDOWN_MAX = 600.0
+# 成员冷却（秒）：连续失败按 2 的幂退避。**按失败原因分档封顶**——额度耗尽
+# 与凭据失效不是「等一会儿就好」，用 10 分钟的旧上限会变成每 10 分钟撞一次、
+# 永远不停（见模块 docstring 的「失败切换」）。
+_COOLDOWN_START = 15.0            # 5xx / 超时 / 网络类
+_COOLDOWN_MAX = 600.0             # 5xx / 429 类的封顶
+_COOLDOWN_RATE_LIMIT = 30.0       # 429：通常要等配额窗口
+_COOLDOWN_QUOTA = 30 * 60.0       # 402 / 额度耗尽：30 分钟起
+_COOLDOWN_QUOTA_MAX = 6 * 3600.0  # 额度一般要等签到或人工充值
+_COOLDOWN_AUTH = 60 * 60.0        # 401 / 403 / 404：凭据或模型确定不可用
+_COOLDOWN_AUTH_MAX = 6 * 3600.0
 # 绑定的成员连续失败到这个次数，认为它对当前会话已不可用：允许改绑，
 # 避免「每轮探测一次坏成员 → 换走 → 冷却结束再探测」的长期抖动。
 _BREAK_AFTER = 3
@@ -139,6 +153,24 @@ _BREAK_AFTER = 3
 _COOLDOWN_BUSY = 3.0
 _COOLDOWN_BUSY_MAX = 5.0
 
+# ── 平台级熔断（方案 B）────────────────────────────────────
+#
+# 成员冷却只在一段短时间、单个「平台/模型」上生效。额度耗尽 / 账号全部冷却
+# 往往要等到签到或账号冷却到期，而且同一平台可能挂了好几个模型成员。这里
+# 用 `platformbreaker` 记一条**平台级**标记：命中时整平台在选路前被跳过，
+# 不请求上游、不扫账号池；到期 / 签到到账 / 池恢复 / 管理员操作时解除。
+#
+# 连续额度失败达到阈值才标记：单个成员调错模型（400）不该把健康平台一起停掉。
+_PLATFORM_FAIL_THRESHOLD = 3
+_PLATFORM_FAIL_WINDOW = 30 * 60.0   # 超过这么久没再失败就重新计数
+_PLATFORM_QUOTA_TTL = 30 * 60.0     # 额度耗尽默认标记 30 分钟
+_PLATFORM_QUOTA_TTL_MAX = 6 * 3600.0
+_PLATFORM_BLOCK_MIN = 60.0
+_PLATFORM_BLOCK_MAX = 6 * 3600.0
+_PLATFORM_BLOCK_DETAIL = {
+    'quota': '平台额度耗尽',
+    'auth': '平台凭据不可用',
+}
 # 账号池快照的跨请求短缓存（秒）。容量预判在**每个组合请求**上都要跑，
 # 文件型平台每次读盘、Qoder 每次走本地网关 HTTP；短 TTL 足以避免同一波
 # 请求重复扫盘，又不会让刚停用/冷却的账号长时间不可见。
@@ -211,9 +243,28 @@ def _load_pool_accounts(adapter, platform_name: str) -> list[dict] | None:
         return None
 
 
+def _member_realm(member: dict, adapter) -> str:
+    """成员的实际版本（db 口径 `cn` / `global`）；不分版本或判定不出返回空串。
+
+    平台熔断按 `(平台, 版本)` 归档，所以这一步必须与 `_member_availability`
+    里的版本过滤同口径：两者不一致会让「标记一个版本、跳过另一个版本」。
+    """
+    if adapter is None or not getattr(adapter, 'realm_aware', False):
+        return ''
+    realm = str(member.get('realm') or '').strip()
+    if realm:
+        return realm
+    try:
+        return str(adapter.realm_of_model(str(member.get('model') or ''))
+                   or '').strip()
+    except Exception:  # noqa: BLE001 —— 判定失败按「不分版本」处理
+        return ''
+
+
 def _member_availability(member: dict, accounts_cache: dict,
-                         now_epoch: float | None = None) -> tuple[str, str, float | None]:
-    """成员账号池可用性：`(状态, 说明, 预计恢复秒数)`。
+                         now_epoch: float | None = None
+                         ) -> tuple[str, str, float | None, str]:
+    """成员账号池可用性：`(状态, 说明, 预计恢复秒数, 版本)`。
 
     只对本地账号池型成员判定（复用 `services/capacity.py` 口径）。以下情况
     一律返回 `unknown` 放行，**不误杀**：
@@ -225,43 +276,37 @@ def _member_availability(member: dict, accounts_cache: dict,
 
     `accounts_cache` 是本次请求内的平台 → 账号列表缓存；组合适配器会在进入
     选路前用跨请求短缓存预加载它（`_prime_pool_accounts`），这里直接复用。
+    返回的版本供调用方归档平台熔断标记；unknown 时也尽量给出。
     """
     platform_name = str(member.get('platform') or '').strip().lower()
     model = str(member.get('model') or '').strip()
+    adapter = get_platform(platform_name) if platform_name else None
+    realm = _member_realm(member, adapter)
     if not platform_name or not model:
-        return _AVAIL_UNKNOWN, '', None
-    adapter = get_platform(platform_name)
+        return _AVAIL_UNKNOWN, '', None, realm
     if adapter is None or getattr(adapter, 'name', '') == 'combo':
-        return _AVAIL_UNKNOWN, '', None
+        return _AVAIL_UNKNOWN, '', None, realm
     if not getattr(adapter, 'routable', True):
-        return _AVAIL_UNKNOWN, '', None
+        return _AVAIL_UNKNOWN, '', None, realm
     list_accounts = getattr(adapter, 'list_accounts', None)
     if not callable(list_accounts):
-        return _AVAIL_UNKNOWN, '', None
+        return _AVAIL_UNKNOWN, '', None, realm
     if platform_name not in accounts_cache:
         accounts_cache[platform_name] = _load_pool_accounts(adapter, platform_name)
     accounts = accounts_cache[platform_name]
     if not isinstance(accounts, list):
-        return _AVAIL_UNKNOWN, '', None
-    realm = (str(member.get('realm') or '').strip()
-             if getattr(adapter, 'realm_aware', False) else '') or None
-    if not realm:
-        try:
-            realm = adapter.realm_of_model(model) or None
-        except Exception as exc:  # noqa: BLE001
-            logger.debug('combo 容量预判：平台 %s 判定模型版本失败：%s',
-                         platform_name, exc)
-            realm = None
+        return _AVAIL_UNKNOWN, '', None, realm
     now_epoch = time.time() if now_epoch is None else now_epoch
     matching = [a for a in accounts
                 if isinstance(a, dict)
-                and capacity.account_matches_realm(a, realm)]
+                and capacity.account_matches_realm(a, realm or None)]
     if not matching:
-        return _AVAIL_NO_ACCOUNTS, _AVAIL_DETAILS[_AVAIL_NO_ACCOUNTS], None
+        return (_AVAIL_NO_ACCOUNTS, _AVAIL_DETAILS[_AVAIL_NO_ACCOUNTS],
+                None, realm)
     model_available, _pool_available = capacity.platform_counts(
         matching, now=now_epoch)
     if model_available > 0:
-        return _AVAIL_AVAILABLE, '', None
+        return _AVAIL_AVAILABLE, '', None, realm
     # 没有任何可用账号：区分「全部冷却」与「全被停用 / 并发占满等」。
     all_cooling = True
     waits: list[float] = []
@@ -274,13 +319,14 @@ def _member_availability(member: dict, accounts_cache: dict,
             waits.append(until - now_epoch)
     if all_cooling:
         wait = max(1.0, min(waits)) if waits else None
-        return _AVAIL_ALL_COOLING, _AVAIL_DETAILS[_AVAIL_ALL_COOLING], wait
-    return _AVAIL_UNAVAILABLE, _AVAIL_DETAILS[_AVAIL_UNAVAILABLE], None
+        return (_AVAIL_ALL_COOLING, _AVAIL_DETAILS[_AVAIL_ALL_COOLING],
+                wait, realm)
+    return _AVAIL_UNAVAILABLE, _AVAIL_DETAILS[_AVAIL_UNAVAILABLE], None, realm
 
 
 def _member_has_capacity(member: dict, accounts_cache: dict) -> bool | None:
     """兼容旧口径的布尔包装：`True` 有可用账号 / `False` 明确不可用 / `None` 未知。"""
-    state, _detail, _wait = _member_availability(member, accounts_cache)
+    state, _detail, _wait, _realm = _member_availability(member, accounts_cache)
     if state == _AVAIL_UNKNOWN:
         return None
     return state == _AVAIL_AVAILABLE
@@ -304,7 +350,7 @@ def _route_snapshot(reason: str, chosen: dict | None,
       · `failures`  —— 尝试失败的成员与原因，按发生顺序；
       · `cooling`   —— 本次选路时被跳过的冷却成员；
       · `skipped`   —— 选路阶段被跳过的成员与原因（账号池无账号 / 全部冷却 /
-                       无可用账号 / 成员冷却 / 密钥版本不匹配）。
+                       无可用账号 / 成员冷却 / 平台熔断中 / 密钥版本不匹配）。
 
     `switched` 单独给一个布尔：日志页只读它就能标出「这次是故障切换」，
     不必两处比对。
@@ -439,6 +485,9 @@ class ComboAdapter(PlatformAdapter):
         # 同一平台的并发冷启动去重（single-flight）：多个请求同时未命中缓存时
         # 只让一个去扫盘 / 打本地网关，其余等它填好缓存后直接复用。
         self._pool_locks: dict[str, asyncio.Lock] = {}
+        # 平台级连续额度失败计数：(平台, 版本) → (次数, 最近一次单调时刻)。
+        # 达到 `_PLATFORM_FAIL_THRESHOLD` 才写平台熔断；成功 / 非额度失败清零。
+        self._platform_fails: dict[tuple[str, str], tuple[int, float]] = {}
 
     async def _prime_pool_accounts(self, member: dict,
                                    accounts_cache: dict) -> None:
@@ -521,30 +570,113 @@ class ComboAdapter(PlatformAdapter):
 
     def _cool(self, combo_name: str, member: dict,
               exc: PlatformError) -> int:
-        """记一次失败并返回连续失败次数。429 优先用上游的 retry_after。"""
+        """记一次失败并返回连续失败次数。429 优先用上游的 retry_after。
+
+        冷却上限按失败原因分档（见 `_COOLDOWN_QUOTA` / `_COOLDOWN_AUTH`）：
+        额度耗尽与凭据失效不会在 10 分钟内自愈，用统一上限会让组合每 10 分钟
+        撞一次同一个坏平台，永远不停。
+        """
         key = (combo_name, combo_svc.member_key(member))
         now = time.monotonic()
         _, streak = self._cooldowns.get(key, (0.0, 0))
         streak += 1
-        if exc.status in _PERMANENT_STATUS:
-            delay = _COOLDOWN_MAX
-        elif exc.code == 'account_busy':
+        if exc.code == 'account_busy':
             # 并发已满只是本地瞬时状态：短退避即可，并发的槽位可能马上空出来。
             delay = min(_COOLDOWN_BUSY_MAX,
                         _COOLDOWN_BUSY * (2 ** (streak - 1)))
+            cap = _COOLDOWN_BUSY_MAX
+        elif is_quota_failure(exc) or exc.status == 402:
+            delay = min(_COOLDOWN_QUOTA_MAX,
+                        _COOLDOWN_QUOTA * (2 ** (streak - 1)))
+            cap = _COOLDOWN_QUOTA_MAX
+        elif exc.status in _PERMANENT_STATUS:
+            delay = min(_COOLDOWN_AUTH_MAX,
+                        _COOLDOWN_AUTH * (2 ** (streak - 1)))
+            cap = _COOLDOWN_AUTH_MAX
+        elif exc.status == 429:
+            delay = min(_COOLDOWN_MAX,
+                        _COOLDOWN_RATE_LIMIT * (2 ** (streak - 1)))
+            cap = _COOLDOWN_MAX
         else:
-            start = (_COOLDOWN_RATE_LIMIT if exc.status == 429
-                     else _COOLDOWN_QUOTA if exc.status == 402
-                     else _COOLDOWN_START)
-            delay = min(_COOLDOWN_MAX, start * (2 ** (streak - 1)))
+            delay = min(_COOLDOWN_MAX, _COOLDOWN_START * (2 ** (streak - 1)))
+            cap = _COOLDOWN_MAX
         hint = getattr(exc, 'retry_after', None)
-        if isinstance(hint, int) and hint > 0:
-            delay = min(_COOLDOWN_MAX, max(delay, float(hint)))
+        if exc.code != 'account_busy' and isinstance(hint, int) and hint > 0:
+            delay = min(cap, max(delay, float(hint)))
         self._cooldowns[key] = (now + delay, streak)
         return streak
 
     def _recover(self, combo_name: str, member: dict) -> None:
         self._cooldowns.pop((combo_name, combo_svc.member_key(member)), None)
+
+    # ── 平台级熔断 ──────────────────────────────────────────
+    def _mark_platform(self, platform: str, realm: str, ttl: float,
+                       reason: str, detail: str = '', *,
+                       streak: int | None = None, force: bool = False) -> bool:
+        """把 `(平台, 版本)` 标记为不可用 `ttl` 秒。"""
+        if not platform or not ttl or ttl <= 0:
+            return False
+        ttl = min(_PLATFORM_BLOCK_MAX, max(_PLATFORM_BLOCK_MIN, float(ttl)))
+        return platformbreaker.mark(platform, realm, time.time() + ttl,
+                                    reason=reason, detail=detail,
+                                    streak=streak, force=force)
+
+    def _note_platform_failure(self, member: dict,
+                               failure: PlatformError) -> None:
+        """累计平台级额度 / 凭据失败；达到阈值就把整个平台标记为不可用。
+
+        这是「账号池不可见」成员的兜底：WorkBuddy 拿不到 `/status`、适配器读
+        账号列表失败、或平台报 402 但没把账号写成冷却时，只能靠连续失败推断。
+        非额度失败会打断连续计数——一个成员调错模型不该把健康平台一起停掉。
+        """
+        platform = str(member.get('platform') or '').strip().lower()
+        if not platform:
+            return
+        adapter = get_platform(platform)
+        key = (platform, _member_realm(member, adapter))
+        quota = is_quota_failure(failure) or failure.status == 402
+        auth = failure.status in (401, 403)
+        if not (quota or auth):
+            # 非额度 / 凭据失败（400、5xx、429 等）打断连续计数：一个成员调错
+            # 模型或临时超时，不该和「整平台没额度」累加成同一个信号。
+            self._platform_fails.pop(key, None)
+            return
+        now = time.monotonic()
+        count, last = self._platform_fails.get(key, (0, 0.0))
+        if now - last > _PLATFORM_FAIL_WINDOW:
+            count = 0
+        count += 1
+        if count < _PLATFORM_FAIL_THRESHOLD:
+            self._platform_fails[key] = (count, now)
+            return
+        self._platform_fails.pop(key, None)
+        reason = 'quota' if quota else 'auth'
+        current = platformbreaker.blocked(key[0], key[1], time.time())
+        streak = int((current or {}).get('streak') or 0) + 1
+        base = _PLATFORM_QUOTA_TTL if quota else _COOLDOWN_AUTH
+        ttl = min(_PLATFORM_QUOTA_TTL_MAX, base * (2 ** (streak - 1)))
+        detail = f'{count} 次{_PLATFORM_BLOCK_DETAIL.get(reason, "失败")}：{failure.message}'
+        self._mark_platform(key[0], key[1], ttl, reason, detail,
+                            streak=streak, force=True)
+        logger.warning('combo: 平台 %s 连续 %s 次失败，熔断 %ss（%s）',
+                       platform, count, int(ttl), failure.message)
+
+    def _forget_platform_failures(self, member: dict) -> None:
+        """成员成功 / 池恢复：清掉平台失败计数与该平台的熔断标记。"""
+        platform = str(member.get('platform') or '').strip().lower()
+        if not platform:
+            return
+        adapter = get_platform(platform)
+        realm = _member_realm(member, adapter)
+        self._platform_fails.pop((platform, realm), None)
+        platformbreaker.clear(platform, realm)
+
+    def forget_all_failures(self) -> None:
+        """清掉全部进程内失败状态（保存组合配置 / 管理员恢复后调用）。"""
+        self._cooldowns.clear()
+        self._platform_fails.clear()
+        self._availability.clear()
+        self._pool_accounts.clear()
 
     def _currents_for(self, combo_name: str,
                       members: list[dict]) -> dict[str, float]:
@@ -553,11 +685,9 @@ class ComboAdapter(PlatformAdapter):
         live = {combo_svc.member_key(m) for m in members}
         for stale in [k for k in currents if k not in live]:
             currents.pop(stale, None)
-        now = time.monotonic()
-        # 顺手清理：成员被移除后的冷却/可用性状态、已到期的冷却。
-        for key in [k for k, (_until, _streak) in list(self._cooldowns.items())
-                    if _until <= now]:
-            self._cooldowns.pop(key, None)
+        # 只清「成员已被删除」的条目；**过期但不删**。`_cooling` 本身按截止
+        # 时间判断，而过期条目还带着 streak——删掉它会让连续失败次数重新从 1
+        # 开始，指数退避永远升不上去（每次到期都被当成第一次失败）。
         for key in [k for k in list(self._cooldowns)
                     if k[0] == combo_name and k[1] not in live]:
             self._cooldowns.pop(key, None)
@@ -730,14 +860,41 @@ class ComboAdapter(PlatformAdapter):
              'reason': 'realm', 'detail': str(reject)}
             for member, reject in realm_rejections
         ]
-        # 账号池层面无可用账号 / 全部冷却的等待提示（秒），用于全部跳过时
-        # 给客户端一个早于自身退避策略的 Retry-After。
+        # 账号池 / 平台熔断的等待提示（秒），用于全部跳过时给客户端一个早于
+        # 自身退避策略的 Retry-After。
         pool_waits: list[float] = []
+        # ── 平台级熔断预过滤 ──
+        # 命中平台标记的成员在**读账号池之前**就被跳过：不再请求该平台，也不
+        # 为它扫描账号文件 / 拉起本地网关。这样「整平台没额度」不会每轮都撞
+        # 一次，也不会反复扫盘。
+        blocked_quota = 0
+        blocked_other = 0
+        active_members: list[dict] = []
+        for member in members:
+            member_key = combo_svc.member_key(member)
+            platform_name = str(member.get('platform') or '').strip().lower()
+            realm = _member_realm(member, get_platform(platform_name))
+            entry = platformbreaker.blocked(platform_name, realm, now_epoch)
+            if entry is not None:
+                wait = max(0.0, float(entry.get('until') or 0) - now_epoch)
+                reason = str(entry.get('reason') or '')
+                if reason == 'quota':
+                    blocked_quota += 1
+                else:
+                    blocked_other += 1
+                skipped_entries.append({
+                    'member': member_key, 'reason': 'platform_blocked',
+                    'detail': (f'{_PLATFORM_BLOCK_DETAIL.get(reason, "平台不可用")}'
+                               f'（剩余 {int(wait)} 秒）')})
+                if wait > 0:
+                    pool_waits.append(wait)
+                continue
+            active_members.append(member)
         # 不同成员平台并发预加载：同一平台多个版本成员只读一次；并发冷启动
         # 由 `_prime_pool_accounts` 内的 single-flight 锁合并。
         primed: set[str] = set()
         prime_members: list[dict] = []
-        for member in members:
+        for member in active_members:
             name = str(member.get('platform') or '').strip().lower()
             if name and name not in primed:
                 primed.add(name)
@@ -746,27 +903,32 @@ class ComboAdapter(PlatformAdapter):
             await asyncio.gather(*(
                 self._prime_pool_accounts(item, accounts_cache)
                 for item in prime_members))
-        for member in members:
+        for member in active_members:
             member_key = combo_svc.member_key(member)
-            state, detail, wait = _member_availability(
+            state, detail, wait, _realm = _member_availability(
                 member, accounts_cache, now_epoch)
             state_key = (combo_name, member_key)
             previous = self._availability.get(state_key)
             if previous in _UNAVAILABLE_STATES and state not in _UNAVAILABLE_STATES:
                 # 账号池恢复（签到解锁 / 冷却到期 / 新导入账号）：清掉可能
-                # 残留的进程内成员冷却，本次请求立即重新参与选路。
+                # 残留的进程内成员冷却与平台熔断，本次请求立即重新参与选路。
                 self._recover(combo_name, member)
+                self._forget_platform_failures(member)
             self._availability[state_key] = state
             if state in _UNAVAILABLE_STATES:
                 skipped_entries.append({
                     'member': member_key, 'reason': state, 'detail': detail})
                 if wait is not None:
                     pool_waits.append(float(wait))
+                # 「账号全部冷却」不写平台熔断：它带着**精确的恢复时刻**
+                # （`wait`），每请求重算比落一条近似标记更准，而且账号冷却
+                # 被签到清除后能立刻恢复，不用等标记到期。真正的兜底留给
+                # `_note_platform_failure`（额度 / 凭据连续失败 → 平台熔断）。
                 continue
             routing_members.append(member)
         if skipped_entries:
             logger.debug(
-                'combo %s: 账号池预判跳过 %s',
+                'combo %s: 账号池 / 平台熔断跳过 %s',
                 combo_name,
                 [f'{item["member"]}({item["reason"]})'
                  for item in skipped_entries])
@@ -904,6 +1066,8 @@ class ComboAdapter(PlatformAdapter):
                         outcome.model = key
                     metrics.note_route(combo=route_label, member=key, ok=True)
                     self._recover(combo_name, member)
+                    # 这个平台刚刚成功过：清掉它的连续失败计数与熔断标记。
+                    self._forget_platform_failures(member)
                     if candidates:
                         same = (had_pin and pinned is not None
                                 and combo_svc.member_key(member)
@@ -927,6 +1091,7 @@ class ComboAdapter(PlatformAdapter):
             failures.append(f'{key}: {failure.message}')
             errors.append(failure)
             member_key = combo_svc.member_key(member)
+            self._note_platform_failure(member, failure)
             if failure.code in _FREE_CODES:
                 # 本地失败：没有出网，不占上游尝试预算（见 `_FREE_CODES`）。
                 upstream_tries -= 1
@@ -985,6 +1150,10 @@ class ComboAdapter(PlatformAdapter):
         detail = ('；'.join(failures + skipped_parts)
                   or '没有可尝试的成员')
         status, code = _aggregate_failure(errors)
+        # 全被平台熔断跳过、且熔断原因都是额度耗尽：回 402 而不是 503，客户端
+        # 才知道该等签到 / 充值，而不是当成「网关抽风」立刻重试。
+        if not errors and blocked_quota and not blocked_other:
+            status, code = 402, 'combo_quota_exhausted'
         retry_after = None
         if status in (402, 429, 503):
             # 取该组合里**最早**结束的冷却作为等待提示：它是最可能先恢复的成员。

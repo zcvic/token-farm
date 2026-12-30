@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -20,6 +21,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from server.platforms import creditcooling  # noqa: E402
+from server.platforms import platformbreaker  # noqa: E402
 from server.platforms.base import PlatformError  # noqa: E402
 from server.routers import platforms as platforms_router  # noqa: E402
 
@@ -209,6 +211,33 @@ class ClearCreditCoolingHelperTest(unittest.TestCase):
         self.assertTrue(creditcooling.maybe_clear_credit_cooling(
             adapter, 'u1', _ARRIVED))
         self.assertEqual(adapter.cleared, ['u1'])
+
+
+class CheckinClearsPlatformBreakerTest(unittest.TestCase):
+    """签到到账要同时解除平台熔断，而不只是账号级冷却。"""
+
+    def setUp(self) -> None:
+        platformbreaker.reset()
+
+    def tearDown(self) -> None:
+        platformbreaker.reset()
+
+    def test_arrived_checkin_clears_platform_mark(self) -> None:
+        adapter = _CoolingAdapter([_quota_account()])
+        platformbreaker.mark('fake', '', time.time() + 600, reason='quota')
+        self.assertIsNotNone(platformbreaker.blocked('fake'))
+        self.assertTrue(creditcooling.maybe_clear_credit_cooling(
+            adapter, 'u1', _ARRIVED))
+        self.assertIsNone(platformbreaker.blocked('fake'),
+                          '积分到账后平台熔断必须解除')
+
+    def test_not_arrived_keeps_platform_mark(self) -> None:
+        adapter = _CoolingAdapter([{'uid': 'u1'}])
+        platformbreaker.mark('fake', '', time.time() + 600, reason='quota')
+        self.assertFalse(creditcooling.maybe_clear_credit_cooling(
+            adapter, 'u1', {'ok': True, 'already': True, 'earned_credit': 0}))
+        self.assertIsNotNone(platformbreaker.blocked('fake'),
+                             '今日已签到不等于到账，不能解熔断')
 
 
 class CheckinRoutesUnlockTest(unittest.TestCase):

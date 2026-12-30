@@ -29,7 +29,7 @@ from fastapi.responses import Response
 
 from .. import config, db, security
 from ..platforms import PlatformAdapter, PlatformError, all_adapters, get as get_platform
-from ..platforms import checkinpacing, limiter, settings as runtime_settings
+from ..platforms import checkinpacing, limiter, platformbreaker, settings as runtime_settings
 from ..platforms.creditcooling import maybe_clear_credit_cooling
 from ..services import credits as creditsvc, renew
 
@@ -181,6 +181,42 @@ def list_platforms(user: dict = Depends(security.current_user)) -> dict:
             item['error'] = str(exc)
         out.append(item)
     return {'platforms': out}
+
+
+# ── 平台级熔断标记（组合选路会跳过这些平台）─────────────────
+@router.get('/breakers')
+def list_breakers(user: dict = Depends(security.current_user)) -> dict:
+    """当前生效的平台熔断标记。组合选路会跳过这些平台，直到标记到期 / 解除。
+
+    只读接口：给组合页 / 排障展示「这个平台为什么这几天一次都没被选过」。
+    """
+    now = time.time()
+    items: list[dict] = []
+    for key, entry in platformbreaker.snapshot().items():
+        until = float(entry.get('until') or 0)
+        if until <= now:
+            continue
+        platform, _, realm = str(key).partition('|')
+        items.append({
+            'platform': platform,
+            'realm': realm,
+            'until': int(until),
+            'remaining_sec': max(0, int(until - now)),
+            'reason': str(entry.get('reason') or ''),
+            'detail': str(entry.get('detail') or ''),
+        })
+    items.sort(key=lambda it: it['until'])
+    return {'breakers': items}
+
+
+@router.delete('/{name}/breaker')
+def clear_platform_breaker(name: str,
+                           user: dict = Depends(security.require_admin)) -> dict:
+    """手动解除某个平台（全部版本）的熔断标记。"""
+    adapter = _adapter(name)
+    cleared = platformbreaker.clear_platform(adapter.name)
+    security.audit(user, 'clear_platform_breaker', name)
+    return {'platform': name, 'cleared': bool(cleared)}
 
 
 # ── 模型目录（跨平台一次取回）─────────────────────────────
@@ -477,6 +513,10 @@ async def import_accounts(
             failed.append({'error': exc.message, 'code': exc.code})
         except ValueError as exc:
             failed.append({'error': str(exc), 'code': 'invalid_account'})
+    if imported:
+        # 新账号可能带着积分进来：把该平台的熔断标记与连续失败计数作废，
+        # 下一个请求立刻能用上新号，而不是等标记到期。
+        platformbreaker.clear_platform(name)
     return {'platform': name, 'imported': imported, 'failed': failed}
 
 
@@ -808,6 +848,8 @@ async def clear_account_cooling(name: str, account_id: str,
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except PlatformError as exc:
         raise _fail(exc) from exc
+    # 手动解冷却 = 用户认为这个平台可以再试：一并解除平台级熔断。
+    platformbreaker.clear_platform(name)
     security.audit(user, 'clear_account_cooling', f'{name}/{account_id}')
     return {'platform': name, 'account': account}
 
@@ -833,10 +875,12 @@ async def refresh_account(name: str, account_id: str,
                           user: dict = Depends(security.require_admin)) -> dict:
     adapter = _adapter(name)
     try:
-        return {'platform': name,
-                'account': await adapter.refresh_account(account_id, force=force)}
+        account = await adapter.refresh_account(account_id, force=force)
     except PlatformError as exc:
         raise _fail(exc) from exc
+    # 续期成功说明凭据仍有效：让该平台立刻重新参与组合选路。
+    platformbreaker.clear_platform(name)
+    return {'platform': name, 'account': account}
 
 
 @router.post('/{name}/accounts-refresh')
@@ -852,6 +896,8 @@ async def refresh_all_accounts(name: str,
     stats = await renew.refresh_platform(name, force=force)
     if stats is None:
         raise HTTPException(status_code=400, detail=f'{name} 没有令牌续期能力')
+    # 批量续期成功同样视为「平台恢复」，解除组合侧的熔断标记。
+    platformbreaker.clear_platform(name)
     security.audit(user, 'refresh_platform_tokens', name)
     return {'platform': name, **stats}
 
