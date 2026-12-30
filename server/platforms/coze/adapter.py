@@ -478,12 +478,7 @@ class CozeAdapter(GatewayAdapter):
                                 model=wrapper_model, account_hint=uid,
                                 realm=store.STORE.realm)
 
-        text = ''
-        choices = data.get('choices') if isinstance(data.get('choices'), list) else []
-        if choices and isinstance(choices[0], dict):
-            message = choices[0].get('message') or {}
-            if isinstance(message, dict):
-                text = str(message.get('content') or '')
+        text = client.completion_text(data)
         chunks = client.to_chunks(text, model)
         usage: dict = dict(data.get('usage') or {})
 

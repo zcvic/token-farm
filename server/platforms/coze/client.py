@@ -43,7 +43,8 @@ __all__ = ['chat', 'fetch_models', 'fetch_usage', 'fetch_credit_balance',
            'parse_credit_balance', 'parse_activity_reward',
            'claim_daily_reward', 'fetch_identity', 'fetch_agents',
            'probe_login', 'flatten', 'to_completion', 'to_chunks',
-           'message_payload', 'reply_of']
+           'completion_text', 'message_payload', 'reply_of',
+           'extract_tool_calls']
 
 
 # ── 凭据 / 请求 ──────────────────────────────────────────────
@@ -609,9 +610,88 @@ async def chat(auth: object, payload: dict, *, proxy: str | None = None,
     return to_completion(prompt, text, model)
 
 
+def completion_text(data: object) -> str:
+    """从 `chat()` 的完成结果里取出用于伪流式切分的文本。
+
+    普通回答取 `message.content`；工具调用（`message.tool_calls`）还原成
+    `{"tool_calls": [...]}`，交给 `to_chunks` 重新切出工具帧。
+    """
+    if not isinstance(data, dict):
+        return ''
+    choices = data.get('choices')
+    if not isinstance(choices, list) or not choices:
+        return ''
+    first = choices[0] if isinstance(choices[0], dict) else {}
+    message = first.get('message') if isinstance(first.get('message'), dict) else {}
+    content = message.get('content')
+    if isinstance(content, str):
+        return content
+    calls = message.get('tool_calls')
+    if isinstance(calls, list) and calls:
+        return json.dumps({'tool_calls': calls}, ensure_ascii=False)
+    return ''
+
+
+# ── OpenAI 翻译 ──────────────────────────────────────────────
+# 与豆包 / Runable 同一口径：按字符估算 token，不是真实计费。
+_CHARS_PER_TOKEN = 1.7
+
+
+def _tokens(text: str) -> int:
+    return int(len(text or '') / _CHARS_PER_TOKEN)
+
+
+def extract_tool_calls(text: str) -> list[dict] | None:
+    """从模型输出里解析工具调用（Coze 没有原生 function calling）。
+
+    适配器把 `tools` 压进提示，并要求模型「只回一个 `{"tool_calls":[...]}`」。
+    这里只在**整段回复恰好是这样一个 JSON 对象**时才认（普通回答即使包含
+    `{` 也不会被误判），返回 OpenAI `message.tool_calls[]` 形状。
+    """
+    raw = (text or '').strip()
+    if not raw.startswith('{') or not raw.endswith('}'):
+        return None
+    try:
+        obj = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    calls = obj.get('tool_calls')
+    if not isinstance(calls, list) or not calls:
+        return None
+    out: list[dict] = []
+    for call in calls:
+        if not isinstance(call, dict):
+            return None
+        fn = call.get('function') if isinstance(call.get('function'), dict) else None
+        if not fn or not str(fn.get('name') or '').strip():
+            return None
+        args = fn.get('arguments')
+        if isinstance(args, (dict, list)):
+            args = json.dumps(args, ensure_ascii=False)
+        elif args is None:
+            args = ''
+        elif not isinstance(args, str):
+            args = str(args)
+        out.append({
+            'id': str(call.get('id') or f'call_{uuid.uuid4().hex[:24]}'),
+            'type': 'function',
+            'function': {'name': str(fn.get('name')).strip(), 'arguments': args},
+        })
+    return out
+
+
 def to_completion(prompt: str, text: str, model: str) -> dict:
     pt = _tokens(prompt)
     ct = _tokens(text)
+    calls = extract_tool_calls(text)
+    if calls:
+        message: dict = {'role': 'assistant', 'content': None, 'tool_calls': calls}
+        finish = 'tool_calls'
+    else:
+        message = {'role': 'assistant', 'content': text}
+        finish = 'stop'
     return {
         'id': f'chatcmpl-{uuid.uuid4().hex[:24]}',
         'object': 'chat.completion',
@@ -619,8 +699,8 @@ def to_completion(prompt: str, text: str, model: str) -> dict:
         'model': model,
         'choices': [{
             'index': 0,
-            'message': {'role': 'assistant', 'content': text},
-            'finish_reason': 'stop',
+            'message': message,
+            'finish_reason': finish,
         }],
         'usage': {'prompt_tokens': pt, 'completion_tokens': ct,
                   'total_tokens': pt + ct},
@@ -632,6 +712,8 @@ def to_chunks(text: str, model: str) -> list[dict]:
 
     Coze 上游只给轮询后的整段回复；网关的 SSE 出口需要 chunk 序列，这里按
     约 24 字一段切分并逐帧吐出。usage 单独放最后一帧（choices 为空）。
+    整段回复若是工具调用 JSON，则改为吐一帧 `tool_calls` 增量并以
+    `finish_reason="tool_calls"` 收尾。
     """
     chat_id = f'chatcmpl-{uuid.uuid4().hex[:24]}'
     created = int(time.time())
@@ -650,15 +732,34 @@ def to_chunks(text: str, model: str) -> list[dict]:
             out['usage'] = usage
         return out
 
+    tokens = _tokens(text)
+    usage_frame = chunk({}, usage={
+        'prompt_tokens': 0,
+        'completion_tokens': tokens,
+        'total_tokens': tokens,
+    })
+
+    calls = extract_tool_calls(text)
+    if calls:
+        deltas = []
+        for index, call in enumerate(calls):
+            deltas.append({
+                'index': index,
+                'id': call['id'],
+                'type': 'function',
+                'function': call['function'],
+            })
+        return [
+            chunk({'role': 'assistant', 'content': ''}),
+            chunk({'tool_calls': deltas}),
+            chunk({}, 'tool_calls'),
+            usage_frame,
+        ]
+
     chunks = [chunk({'role': 'assistant', 'content': ''})]
     step = 24
     for start in range(0, len(text), step):
         chunks.append(chunk({'content': text[start:start + step]}))
     chunks.append(chunk({}, 'stop'))
-    tokens = _tokens(text)
-    chunks.append(chunk({}, usage={
-        'prompt_tokens': 0,
-        'completion_tokens': tokens,
-        'total_tokens': tokens,
-    }))
+    chunks.append(usage_frame)
     return chunks

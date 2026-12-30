@@ -290,6 +290,38 @@ class CozeProtocolTest(unittest.TestCase):
         self.assertIsNone(client.reply_of({'content': content}))
         self.assertIsNone(client.reply_of({'content': 'not json'}))
 
+    def test_to_completion_parses_tool_calls(self) -> None:
+        raw = json.dumps({'tool_calls': [{
+            'id': 'call_1', 'type': 'function',
+            'function': {'name': 'get_weather', 'arguments': '{"city":"北京"}'},
+        }]}, ensure_ascii=False)
+        data = client.to_completion('q', raw, 'glm-5.1')
+        choice = data['choices'][0]
+        self.assertEqual(choice['finish_reason'], 'tool_calls')
+        self.assertIsNone(choice['message']['content'])
+        call = choice['message']['tool_calls'][0]
+        self.assertEqual(call['id'], 'call_1')
+        self.assertEqual(call['function']['name'], 'get_weather')
+        self.assertEqual(call['function']['arguments'], '{"city":"北京"}')
+
+    def test_to_completion_keeps_normal_json_text(self) -> None:
+        data = client.to_completion('q', '{"answer": 42}', 'glm-5.1')
+        choice = data['choices'][0]
+        self.assertEqual(choice['finish_reason'], 'stop')
+        self.assertEqual(choice['message']['content'], '{"answer": 42}')
+
+    def test_to_chunks_tool_calls(self) -> None:
+        raw = json.dumps({'tool_calls': [{
+            'function': {'name': 'ping', 'arguments': {'n': 1}},
+        }]})
+        chunks = client.to_chunks(raw, 'glm-5.1')
+        delta = chunks[1]['choices'][0]['delta']
+        self.assertEqual(delta['tool_calls'][0]['index'], 0)
+        self.assertEqual(delta['tool_calls'][0]['function']['name'], 'ping')
+        self.assertEqual(delta['tool_calls'][0]['function']['arguments'], '{"n": 1}')
+        self.assertEqual(chunks[2]['choices'][0]['finish_reason'], 'tool_calls')
+        self.assertEqual(chunks[-1]['choices'], [])
+        self.assertIn('usage', chunks[-1])
 
 
 class CozeCreditBalanceTest(unittest.TestCase):
@@ -482,6 +514,37 @@ class CozeClientAsyncTest(unittest.IsolatedAsyncioTestCase):
         list_body = [b for p, b in calls if p == C.MESSAGE_LIST_PATH][0]
         self.assertIs(list_body['asc_mode'], False)
         self.assertEqual(list_body['size'], C.MESSAGE_LIST_PAGE_SIZE)
+
+    async def test_chat_reply_tool_calls_become_message_tool_calls(self) -> None:
+        raw = json.dumps({'tool_calls': [{
+            'id': 'call_1', 'type': 'function',
+            'function': {'name': 'get_weather', 'arguments': '{"city":"北京"}'},
+        }]}, ensure_ascii=False)
+
+        async def fake_post(path, body, cookie, *, proxy, timeout, what='Coze'):
+            if path == C.GET_MAIN_SESSION_PATH:
+                return {'code': 0, 'data': {'session': {'id': 'sid-1'}}}
+            if path == C.SELECT_MODEL_PATH:
+                return {'code': 0}
+            if path == C.CHAT_PATH:
+                return {'code': 0, 'data': {'message_id': 'mid-1'}}
+            if path == C.MESSAGE_LIST_PATH:
+                return {'code': 0, 'data': {'messages': [
+                    {'content': json.dumps({'message_type': 'reply',
+                     'message_data': {'reply': {
+                         'reply_to_message_id': 'mid-1', 'content': raw}}})}]}}
+            raise AssertionError(f'unexpected path {path}')
+
+        with mock.patch.object(client, '_post', side_effect=fake_post), \
+             mock.patch.object(client.asyncio, 'sleep', new_callable=mock.AsyncMock):
+            data = await client.chat(
+                {'cookie': _COOKIE},
+                {'model': 'glm-5.1', 'messages': [{'role': 'user', 'content': 'hi'}]},
+                proxy='', timeout=10)
+        choice = data['choices'][0]
+        self.assertEqual(choice['finish_reason'], 'tool_calls')
+        self.assertEqual(choice['message']['tool_calls'][0]['function']['name'],
+                         'get_weather')
 
     async def test_fetch_usage_reads_credit_balance(self) -> None:
         # 积分来自 marketplace 的交易接口，不是 agent/quota；个人号 account_type=2。
