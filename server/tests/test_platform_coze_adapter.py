@@ -266,6 +266,31 @@ class CozeProtocolTest(unittest.TestCase):
         self.assertEqual(reply['reply_to_message_id'], 'mid-1')
         self.assertEqual(reply['content'], 'HTTP 404 表示找不到资源')
 
+    def test_reply_of_reads_message_type_from_content(self) -> None:
+        # 1.1.55 实测：外层消息对象没有 message_type，类型在 content JSON 里。
+        content = json.dumps({
+            'message_type': 'reply',
+            'message_data': {'reply': {
+                'reply_to_message_id': 'mid-1', 'content': 'hi'}},
+        })
+        reply = client.reply_of({'id': 'm1', 'content': content})
+        self.assertIsNotNone(reply)
+        self.assertEqual(reply['content'], 'hi')
+
+    def test_reply_of_falls_back_to_outer_message_type(self) -> None:
+        content = json.dumps({'message_data': {'reply': {
+            'reply_to_message_id': 'mid-1', 'content': 'hi'}}})
+        reply = client.reply_of({'message_type': 'reply', 'content': content})
+        self.assertIsNotNone(reply)
+        self.assertEqual(reply['content'], 'hi')
+
+    def test_reply_of_ignores_non_reply(self) -> None:
+        content = json.dumps({'message_type': 'tool_call',
+                              'message_data': {'tool_call': {}}})
+        self.assertIsNone(client.reply_of({'content': content}))
+        self.assertIsNone(client.reply_of({'content': 'not json'}))
+
+
 
 class CozeCreditBalanceTest(unittest.TestCase):
     """`credit/balance` 的解析口径（纯函数，离线）。"""
@@ -418,6 +443,45 @@ class CozeClientAsyncTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(chat_body), {'session_id', 'content'})
         self.assertEqual(data['choices'][0]['message']['content'],
                          'HTTP 404 表示找不到资源')
+
+    async def test_reply_uses_content_message_type_and_latest_order(self) -> None:
+        # 1.1.55：message/list 的 message_type 在 content JSON 里，且要倒序取最新。
+        calls: list[tuple[str, dict]] = []
+
+        async def fake_post(path, body, cookie, *, proxy, timeout, what='Coze'):
+            calls.append((path, body or {}))
+            if path == C.GET_MAIN_SESSION_PATH:
+                return {'code': 0, 'data': {'session': {'id': 'sid-1'}}}
+            if path == C.SELECT_MODEL_PATH:
+                return {'code': 0}
+            if path == C.CHAT_PATH:
+                return {'code': 0, 'data': {'message_id': 'mid-2'}}
+            if path == C.MESSAGE_LIST_PATH:
+                return {'code': 0, 'data': {'messages': [
+                    # 另一条旧回复不应被误认。
+                    {'content': json.dumps({'message_type': 'reply',
+                     'message_data': {'reply': {
+                         'reply_to_message_id': 'mid-1', 'content': 'old'}}})},
+                    # 本次回复：外层没有 message_type，只在 content 里。
+                    {'id': 'reply-2', 'source': 2, 'content': json.dumps({
+                        'message_type': 'reply',
+                        'message_data': {'reply': {
+                            'reply_to_message_id': 'mid-2',
+                            'content': '来自 content 的回复'}}})},
+                ]}}
+            raise AssertionError(f'unexpected path {path}')
+
+        with mock.patch.object(client, '_post', side_effect=fake_post), \
+             mock.patch.object(client.asyncio, 'sleep', new_callable=mock.AsyncMock):
+            data = await client.chat(
+                {'cookie': _COOKIE},
+                {'model': 'glm-5.1', 'messages': [{'role': 'user', 'content': 'hi'}]},
+                proxy='', timeout=10)
+        self.assertEqual(data['choices'][0]['message']['content'],
+                         '来自 content 的回复')
+        list_body = [b for p, b in calls if p == C.MESSAGE_LIST_PATH][0]
+        self.assertIs(list_body['asc_mode'], False)
+        self.assertEqual(list_body['size'], C.MESSAGE_LIST_PAGE_SIZE)
 
     async def test_fetch_usage_reads_credit_balance(self) -> None:
         # 积分来自 marketplace 的交易接口，不是 agent/quota；个人号 account_type=2。

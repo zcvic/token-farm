@@ -89,6 +89,9 @@ CATALOG_TIMEOUT = 30.0
 CHAT_TIMEOUT = 120.0
 REPLY_TIMEOUT = 180.0          # 轮询 reply 的最长等待（秒）
 REPLY_POLL_INTERVAL = 1.0      # 轮询间隔（秒），实测回复约 4 秒
+# `message/list` 一页取多少条。桌面端取最新消息用 `asc_mode=false`（倒序），
+# 这里同样倒序并多取一些，长会话里也能稳定命中「本次 chat 的 reply」。
+MESSAGE_LIST_PAGE_SIZE = 50
 CREDITS_TIMEOUT = 30.0
 USER_INFO_TIMEOUT = 20.0
 DEFAULT_CONTEXT = 128000

@@ -10,10 +10,12 @@
   2. `POST /api/coze_claw/message/chat`
      `{session_id, content}` → `data.message_id`。**不能带 `device_info`**：
      本地设备不在线报 1007005，`{"deviceType":"cloud"}` 报 1000001。
-  3. 轮询 `POST /api/coze_claw/message/list` `{session_id, size}`：
-     `data.messages[]` 里 `message_type == 'reply'` 的 `content` 是 **JSON 字符串**，
-     二次解析后取 `message_data.reply.content`，用 `reply_to_message_id` 匹配第 2 步
-     的 `message_id`。实测约 4 秒出结果。
+  3. 轮询 `POST /api/coze_claw/message/list`
+     `{session_id, size, asc_mode:false}`：`data.messages[]` 每条消息的
+     `content` 是 **JSON 字符串**，真正的 `message_type` / `message_data` 都在
+     里面（外层对象不保证带 `message_type`）；取 `message_type == 'reply'` 的
+     `message_data.reply.content`，用 `reply_to_message_id` 匹配第 2 步的
+     `message_id`。实测约 4 秒出结果，`asc_mode=false` 保证长会话也能取到最新回复。
 
 会话用 `GET/POST /api/coze_claw/session/get_main` 取 `main_session_id`
 （`session/create` 当前返回 1000003 数据库错误，不用）。同一账号并发时会共享会话，
@@ -40,7 +42,8 @@ from . import catalog, constants as C
 __all__ = ['chat', 'fetch_models', 'fetch_usage', 'fetch_credit_balance',
            'parse_credit_balance', 'parse_activity_reward',
            'claim_daily_reward', 'fetch_identity', 'fetch_agents',
-           'probe_login', 'flatten', 'to_completion', 'to_chunks']
+           'probe_login', 'flatten', 'to_completion', 'to_chunks',
+           'message_payload', 'reply_of']
 
 
 # ── 凭据 / 请求 ──────────────────────────────────────────────
@@ -512,32 +515,60 @@ async def _session_id(cookie: str, claw: str, *, proxy: str | None,
     return sid
 
 
+def message_payload(message: object) -> dict:
+    """把 `message/list` 的一条消息归一成 `{message_type, message_data, ...}`。
+
+    1.1.55 里外层消息对象**不保证**带 `message_type`：真正的类型与数据都在
+    `content` 这段 JSON 字符串里（前端也是 `JSON.parse(content)` 后再取
+    `message_type` / `message_data`）。这里两处都看，外层字段只作兜底。
+    """
+    if not isinstance(message, dict):
+        return {}
+    content: object = message.get('content')
+    if isinstance(content, str):
+        try:
+            content = json.loads(content)
+        except ValueError:
+            content = None
+    parsed = dict(content) if isinstance(content, dict) else {}
+    if not parsed.get('message_type') and message.get('message_type'):
+        parsed['message_type'] = message.get('message_type')
+    if not isinstance(parsed.get('message_data'), dict):
+        candidate = message.get('message_data')
+        if isinstance(candidate, dict):
+            parsed['message_data'] = candidate
+    return parsed
+
+
+def reply_of(message: object) -> dict | None:
+    """一条消息若是 reply，返回它的 `message_data.reply` 对象，否则 None。"""
+    parsed = message_payload(message)
+    if str(parsed.get('message_type') or '') != 'reply':
+        return None
+    data = parsed.get('message_data')
+    reply = data.get('reply') if isinstance(data, dict) else None
+    return reply if isinstance(reply, dict) else None
+
+
 async def _reply(cookie: str, sid: str, message_id: str, *, proxy: str | None,
                  timeout: float) -> str:
-    """轮询 `message/list`，按 `reply_to_message_id` 找本次回复。"""
+    """轮询 `message/list`，按 `reply_to_message_id` 找本次回复。
+
+    请求带 `asc_mode=false`（倒序，最新在前）并多取几条：桌面端也是这么取最新
+    消息的，否则长会话里新回复会落在第一页之外，永远轮询不到。
+    """
     deadline = time.monotonic() + max(1.0, timeout)
     attempt = 0
     while time.monotonic() < deadline:
-        payload = await _post(C.MESSAGE_LIST_PATH, {'session_id': sid, 'size': 20},
-                              cookie, proxy=proxy,
-                              timeout=min(C.REQUEST_TIMEOUT, 30.0))
+        payload = await _post(
+            C.MESSAGE_LIST_PATH,
+            {'session_id': sid, 'size': C.MESSAGE_LIST_PAGE_SIZE, 'asc_mode': False},
+            cookie, proxy=proxy, timeout=min(C.REQUEST_TIMEOUT, 30.0))
         data = payload.get('data') if isinstance(payload.get('data'), dict) else {}
         messages = data.get('messages') if isinstance(data.get('messages'), list) else []
         for message in messages:
-            if not isinstance(message, dict):
-                continue
-            if str(message.get('message_type') or '') != 'reply':
-                continue
-            content: object = message.get('content')
-            if isinstance(content, str):
-                try:
-                    content = json.loads(content)
-                except ValueError:
-                    continue
-            if not isinstance(content, dict):
-                continue
-            reply = (content.get('message_data') or {}).get('reply') or {}
-            if not isinstance(reply, dict):
+            reply = reply_of(message)
+            if reply is None:
                 continue
             if message_id and str(reply.get('reply_to_message_id') or '') != message_id:
                 continue
@@ -576,15 +607,6 @@ async def chat(auth: object, payload: dict, *, proxy: str | None = None,
     remaining = max(1.0, timeout - (time.monotonic() - started))
     text = await _reply(cookie, sid, message_id, proxy=proxy, timeout=remaining)
     return to_completion(prompt, text, model)
-
-
-# ── OpenAI 翻译 ──────────────────────────────────────────────
-# 与豆包 / Runable 同一口径：按字符估算 token，不是真实计费。
-_CHARS_PER_TOKEN = 1.7
-
-
-def _tokens(text: str) -> int:
-    return int(len(text or '') / _CHARS_PER_TOKEN)
 
 
 def to_completion(prompt: str, text: str, model: str) -> dict:
