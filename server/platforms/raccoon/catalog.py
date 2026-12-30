@@ -84,6 +84,8 @@ def normalize(models: object) -> list[dict]:
                 raw, 'upgrade_pricing', 'pro'),
             'free_pricing': client._tier_pricing_of(
                 raw, 'free_pricing', 'free'),
+            'reasoning_efforts': client._reasoning_efforts_of(raw),
+            'brand_key': client._text(raw.get('brand_key')),
             'free': (effective == 0) if effective is not None
             else bool(raw.get('free')),
             'thinking': thinking,

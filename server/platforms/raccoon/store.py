@@ -172,6 +172,37 @@ def is_iam_token(token: object) -> bool:
         return False
 
 
+def iam_token_status(token: object, *, issuer: str = C.IAM_ISSUER,
+                     now: float | None = None) -> str:
+    """对齐 1.3.8 `iamTokenStatus(token, issuer)` → `valid` / `expired` / `invalid`。
+
+    要求 issuer 匹配（本仓保留 `normalize_issuer` 对带协议写法的兼容）、`sub`
+    去空白后非空、`exp` 为有限正数且能组成合法日期；未过期返回 `valid`，已过期
+    返回 `expired`，其余一律 `invalid`。
+    """
+    try:
+        payload = jwt_payload(token)
+        if not payload or normalize_issuer(payload.get('iss')) \
+                != normalize_issuer(issuer):
+            return 'invalid'
+        subject = payload.get('sub')
+        if not isinstance(subject, str) or not subject.strip():
+            return 'invalid'
+        exp = payload.get('exp')
+        if isinstance(exp, bool) or not isinstance(exp, (int, float)):
+            return 'invalid'
+        exp = float(exp)
+        if not math.isfinite(exp) or exp <= 0:
+            return 'invalid'
+        # JS `new Date(exp * 1000).getTime()` 超出 ±8.64e15ms 会是 Invalid Date。
+        if not math.isfinite(exp * 1000) or abs(exp * 1000) > 8.64e15:
+            return 'invalid'
+    except Exception:  # noqa: BLE001 —— 与前端 try/catch 同口径
+        return 'invalid'
+    current = time.time() if now is None else now
+    return 'valid' if exp > current else 'expired'
+
+
 def iam_token_is_valid(token: object, *, issuer: str = C.IAM_ISSUER,
                        now: float | None = None) -> bool:
     """对齐 1.3.6 `iamTokenIsValid`：issuer / 非空 sub / 未过期 / 日期有效。
@@ -180,27 +211,7 @@ def iam_token_is_valid(token: object, *, issuer: str = C.IAM_ISSUER,
     `xiaohuanxiong.com/iam`（只有 host），但带协议的等价写法也接受——否则
     生产上每一条 IAM 账号都会被误判成「已过期或无效」。
     """
-    try:
-        payload = jwt_payload(token)
-        if not payload or normalize_issuer(payload.get('iss')) \
-                != normalize_issuer(issuer):
-            return False
-        subject = payload.get('sub')
-        if not isinstance(subject, str) or not subject.strip():
-            return False
-        exp = payload.get('exp')
-        if isinstance(exp, bool) or not isinstance(exp, (int, float)):
-            return False
-        exp = float(exp)
-        if not math.isfinite(exp):
-            return False
-        # JS `new Date(exp * 1000).getTime()` 超出 ±8.64e15ms 会是 Invalid Date。
-        if not math.isfinite(exp * 1000) or abs(exp * 1000) > 8.64e15:
-            return False
-        current = time.time() if now is None else now
-        return exp > current
-    except Exception:  # noqa: BLE001 —— 与前端 try/catch 同口径
-        return False
+    return iam_token_status(token, issuer=issuer, now=now) == 'valid'
 
 
 def derive_uid(access: object = '', refresh: object = '',
@@ -314,6 +325,71 @@ def cooling_until(account: dict, now: float | None = None) -> float:
 
 def is_cooling(account: dict, now: float | None = None) -> bool:
     return cooling_until(account, now) > 0
+
+
+# ── 模型级限流冷却（账号 × 模型）────────────────────────────
+# 上游 `user_model_rate_limited` 只限制“这个账号的这个模型”的频率窗口，
+# 不是账号级冷却：换模型仍然可用。因此单独记在账号文件的 `modelCooling`
+# 映射里，不与 `coolingUntil` 混用；过期条目读取时忽略。
+def _model_cooling_key(model: object) -> str:
+    return str(model or '').strip().lower()
+
+
+def model_cooling_until(account: dict, model: object,
+                        now: float | None = None) -> float:
+    """该账号该模型的冷却截止时刻；未冷却 / 已过期返回 0。"""
+    if not isinstance(account, dict):
+        return 0.0
+    table = account.get('modelCooling')
+    if not isinstance(table, dict):
+        return 0.0
+    key = _model_cooling_key(model)
+    if not key:
+        return 0.0
+    entry = table.get(key)
+    if not isinstance(entry, dict):
+        return 0.0
+    try:
+        value = float(entry.get('until') or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    if value != value or value in (float('inf'), float('-inf')):
+        return 0.0
+    current = time.time() if now is None else now
+    return value if value > current else 0.0
+
+
+def is_model_cooling(account: dict, model: object,
+                     now: float | None = None) -> bool:
+    return model_cooling_until(account, model, now) > 0
+
+
+def model_cooling_rows(account: dict, now: float | None = None) -> list[dict]:
+    """当前仍在限流期的模型清单（对外 `rate_limited_models` 形状）。"""
+    if not isinstance(account, dict):
+        return []
+    table = account.get('modelCooling')
+    if not isinstance(table, dict):
+        return []
+    current = time.time() if now is None else now
+    rows: list[dict] = []
+    for model, entry in table.items():
+        if not isinstance(entry, dict):
+            continue
+        try:
+            until = float(entry.get('until') or 0)
+        except (TypeError, ValueError):
+            continue
+        if not (until > current):
+            continue
+        rows.append({
+            'model': str(model),
+            'reason': str(entry.get('reason') or ''),
+            'until': iso_from_epoch(until),
+            'reset_at': iso_from_epoch(until),
+        })
+    rows.sort(key=lambda row: str(row.get('model') or ''))
+    return rows
 
 
 def is_disabled(account: dict) -> bool:
@@ -507,6 +583,66 @@ def clear_cooling(account_id: object) -> dict:
     def mutate(raw: dict) -> None:
         for key in ('coolingUntil', 'coolingReason', 'coolingAt'):
             raw.pop(key, None)
+        # 管理端「清除冷却」应同时清掉模型级限流，否则界面显示已解冻但该模型仍被跳过。
+        raw.pop('modelCooling', None)
+
+    return _update(account_id, mutate)
+
+
+def set_model_cooling(account_id: object, model: object, until: float,
+                      reason: str = '') -> dict:
+    """记录账号 × 模型的限流截止时间（顺手清掉已过期条目）。"""
+    key = _model_cooling_key(model)
+    if not key:
+        raise ValueError('模型名不能为空')
+    try:
+        value = float(until)
+    except (TypeError, ValueError) as exc:
+        raise ValueError('模型冷却截止时间必须是数字') from exc
+    if value != value or value in (float('inf'), float('-inf')):
+        raise ValueError('模型冷却截止时间必须是有限数字')
+    if value <= time.time():
+        raise ValueError('模型冷却截止时间必须在未来')
+
+    def mutate(raw: dict) -> None:
+        table = raw.get('modelCooling')
+        cleaned: dict[str, dict] = {}
+        current = time.time()
+        if isinstance(table, dict):
+            for name, entry in table.items():
+                if not isinstance(entry, dict):
+                    continue
+                try:
+                    old_until = float(entry.get('until') or 0)
+                except (TypeError, ValueError):
+                    continue
+                if old_until > current:
+                    cleaned[str(name)] = entry
+        cleaned[key] = {
+            'until': value,
+            'reason': str(reason or '').strip()[:200],
+            'at': int(current),
+        }
+        raw['modelCooling'] = cleaned
+
+    return _update(account_id, mutate)
+
+
+def clear_model_cooling(account_id: object, model: object = None) -> dict:
+    """清除单个模型的限流冷却；`model=None` 清掉该账号全部模型冷却。"""
+    key = _model_cooling_key(model) if model is not None else ''
+
+    def mutate(raw: dict) -> None:
+        if model is None:
+            raw.pop('modelCooling', None)
+            return
+        table = raw.get('modelCooling')
+        if isinstance(table, dict) and key:
+            table.pop(key, None)
+            if table:
+                raw['modelCooling'] = table
+            else:
+                raw.pop('modelCooling', None)
 
     return _update(account_id, mutate)
 
@@ -563,6 +699,8 @@ def public_account(account: dict) -> dict:
         'cooling_until': int(cool_until) if cool_until else 0,
         'cool_remaining_sec': cool_remaining,
         'cooling_reason': str(account.get('coolingReason') or '') if cool_until else '',
+        # 模型级限流清单（账号×模型窗口）；账号仍在线，只是对应模型暂时不可用。
+        'rate_limited_models': model_cooling_rows(account, now),
         'expiredAt': str(account.get('expiredAt') or ''),
         'refreshExpiredAt': str(account.get('refreshExpiredAt') or ''),
         'has_token': bool(access or refresh),

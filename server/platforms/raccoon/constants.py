@@ -69,10 +69,16 @@ IAM_CONFIRM_PATH = '/iam/confirm'
 #: IAM 登出 / 授权码不在 `/api/web/auth/v1` 下，而是 `/api/iam/v1/auth/*`。
 IAM_LOGOUT_PATH = '/logout'
 IAM_AUTHORIZATION_CODE_PATH = '/authorization_code'
-#: 会话已消耗积分（1.3.6 `hostedModels.sessionPoints`）：
+#: 会话已耗积分（1.3.6 `hostedModels.sessionPoints`）：
 #: `GET /api/web/desktop/v1/sessions/{encodeURIComponent(id)}/points-consumed`
 #: （`runtime_environment=cloud` 时追加同名查询参数）。
 SESSION_POINTS_PATH = '/sessions'
+#: 1.3.8 `accountRequests` 的 IAM 授权码换取令牌入口（`/api/iam/v1/auth/login/authorization_code`）；
+#: 旧版 `login_with_authorization_code` 只在允许旧凭证的配置下使用。
+IAM_LOGIN_AUTHORIZATION_CODE_PATH = '/login/authorization_code'
+#: 1.3.8 `user_info` 401 响应头：会话结束原因（`replaced` / `expired`）。
+SESSION_REASON_HEADER = 'X-Raccoon-Session-Reason'
+SESSION_END_REASONS = ('replaced', 'expired')
 #: 运行时心跳（1.3.6 `runtimeHeartbeat.js`）：
 #: `GET /api/web/desktop/v1/runtime/hb`，期望 HTTP 204，best-effort。
 RUNTIME_HEARTBEAT_PATH = '/runtime/hb'
@@ -111,9 +117,9 @@ USER_AGENT = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
               'Chrome/131.0.0.0 Safari/537.36')
 
 # 桌面端「渲染器」接口（每日积分触发 / 显式领取等）会校验客户端头。安装版
-# 1.3.7（2026-12-23 构建，内置 box-agent-runtime 1.0.10）的
+# 1.3.8（2026-12-29 构建，内置 box-agent-runtime 1.0.10）的
 # `runtimeAdapter.getClientInfo()` 按 UA 归一出 `desktop-windows`，版本号声明
-# `v1.3.7`；`X-Client-Device-ID` 优先用客户端
+# `v1.3.8`；`X-Client-Device-ID` 优先用客户端
 # 自己的 `clientDeviceId`（见 desktop.read_device_id）。版本号只是声明，上游
 # 不按它做严格校验。1.3.6 另外在主进程 `clientRequestHeaders` / 诊断接口里
 # 给 API 请求附 `X-Client-Name=package.json clientName（raccoon-work）` /
@@ -121,9 +127,9 @@ USER_AGENT = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
 # `X-Client-Page`，但渲染器 `fetchWithAuth` 的 `createHeaders` 没有这一族
 # （见 docs/reference/raccoon-ref.txt）。
 CLIENT_PLATFORM = 'desktop-windows'
-CLIENT_VERSION = 'v1.3.7'
+CLIENT_VERSION = 'v1.3.8'
 # 主进程诊断头 / `runtime/hb` 用的原始版本串与产品名（不含 `v` 前缀）。
-CLIENT_VERSION_RAW = '1.3.7'
+CLIENT_VERSION_RAW = '1.3.8'
 CLIENT_DIAGNOSTIC_NAME = 'raccoon-work'
 # 日志 / host_client_info 里的完整平台标识，仅作记录。
 CLIENT_HOST_PLATFORM = 'desktop-windows-x64'
@@ -258,6 +264,16 @@ KIMI_K3_SAMPLING_CONSTRAINTS = {
     'presence_penalty': 0,
     'frequency_penalty': 0,
 }
+
+# 1.3.8 `shared/client/reasoning.js` / `localAgentModelRoutingCore.js`：
+# 托管目录模型可声明 `reasoning_efforts`，客户端用
+# `normalizeReasoningEfforts(model.reasoning_efforts, reasoningEfforts)` 归一成
+# 有序去重的子集。`customModelReasoningEfforts` 是 self 定义的六档
+# fast/low/medium/high/xhigh/max，但托管模型默认的 `reasoningEfforts` 去掉了
+# `low`：只认下面这五个，按此顺序过滤；显式声明但一个都匹配不上时回落
+# `['fast']`，非数组 / 字段缺失则不输出该能力。
+REASONING_EFFORTS = ('fast', 'medium', 'high', 'xhigh', 'max')
+REASONING_EFFORTS_FALLBACK = ('fast',)
 
 # ── 模型目录（离线兜底）────────────────────────────────────
 # 逐条抄自 **2026-12-14 安装版 1.3.2 的真机目录**（11 条，全部位于

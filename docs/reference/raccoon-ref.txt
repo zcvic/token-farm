@@ -271,7 +271,13 @@
 #     码/type/message 里的 `user_model_rate_limited` 命中 `model_rate_limited`，冷却
 #     取 `settings.cooldown_model_rate`（默认 25 分钟，0 = 内置默认）；上游给了
 #     `Retry-After` 时以响应头为准（client._apply_retry_after）。
-#     → client._rate_limit_kind / is_model_rate_limited、adapter._cool_down
+#     冷却范围是**账号 × 模型**：写在账号文件 `modelCooling`（对外
+#     `rate_limited_models`），只跳过该账号的这个模型，不写账号级
+#     `coolingUntil`（否则同账号其他模型也被一起摘掉）；全部账号都对该模型
+#     限流时返回 429 `model_rate_limited` + Retry-After，不报 `no_account`。
+#     → client._rate_limit_kind / is_model_rate_limited、
+#       store.set_model_cooling / is_model_cooling / clear_cooling、
+#       adapter._cool_down / _candidates / _model_limited_wait
 #   · **任何 429 都不再同账号回退 v1**：模型限流命中的是同一频率窗口，补打 v1 只会
 #     把请求翻倍、让窗口更深更久；账号级风控换接口更是再撞一次。
 #     → adapter._complete / _chat_once
@@ -1363,3 +1369,53 @@
 #   · `fd391c3c8b`（COD-359 Kiro 渠道 #376）：新增 Kiro provider（设备码 + PKCE +
 #     私有 JSON EventStream + AWS SSO 风格事件流与凭证），属新平台 / 新渠道，本仓无
 #     Kiro 平台适配层与 OAuth 设备码登录链，0 取。
+
+# 2026-12-30 复核安装版 1.3.8
+#   · 版本取自 resources/app.asar 的 package.json（version=1.3.8，name=
+#     `@raccoon/office-desktop`、clientName=`raccoon-work`）；内置
+#     box-agent-runtime 1.0.10（manifest.json / VERSION），asar 构建时间
+#     2026-12-29。CLIENT_VERSION=v1.3.8 / CLIENT_VERSION_RAW=1.3.8；
+#     渲染器 / 对话 / grant / runtime hb 的头族与 1.3.7 相同，只跟版本号。
+#   · 模型目录（`localAgentModelRoutingCore.js` + `shared/client/reasoning.js`）：
+#     模型条目新增可选 `reasoning_efforts`（数组）→ `reasoningEfforts`，由
+#     `normalizeReasoningEfforts(model.reasoning_efforts, reasoningEfforts)` 归一：
+#       - 词表 `customModelReasoningEfforts = [fast, low, medium, high, xhigh, max]`，
+#         但托管默认 `reasoningEfforts = custom.filter(e => e !== 'low')`，即
+#         `[fast, medium, high, xhigh, max]`；
+#       - 非数组 / 缺失 → 不输出该字段；否则按词表顺序过滤去重（`low` 被丢弃）；
+#       - 显式声明但一个都匹配不上 → 回落 `['fast']`（不能放开全部档位）。
+#     → constants.REASONING_EFFORTS / client._reasoning_efforts_of / parse_catalog
+#       的 `reasoning_efforts` 字段；`adapter._public_model` 有声明时对外
+#       `reasoning_efforts` 用它，缺省仍沿用 thinking 档位（兼容旧缓存 / 快照）。
+#     `hostedModelPresentation.js` 新增 `brand_key` → `brandKey`（预览条目同）；
+#     本仓 parse_catalog / catalog.normalize 以 `brand_key` 保留。`upgrade_pricing` /
+#     `free_pricing` / 目录 query `?include_upgrade_model_previews=true` / 超时
+#     10s 重试 500ms / 401 刷新一次均与 1.3.7 相同；仍不引入升级预览列表与自动选模。
+#     `.env.electron` 新增 `NEXT_PUBLIC_DESKTOP_REASONING_LEVELS="true"`（纯客户端
+#     特性开关，本仓不跟）。
+#   · IAM / 账户接口（`accountRequests.js` + `iamToken.js`）：
+#       - `iamAuthPaths` 新增 `iam/login/authorization_code`（→
+#         `/api/iam/v1/auth/login/authorization_code`）；旧
+#         `login_with_authorization_code` 仅在 `allowLegacyCredentials` 下使用；
+#       - 新增 `userInfoAuthorizationCode`：POST
+#         `/api/iam/v1/auth/authorization_code`，body `{code_type:"user_info"}`，
+#         取 `data.authorization_code`；`iam/logout` / `iam/authorization_code` 路径不变；
+#       - 新增 `iamTokenStatus(token, issuer)` → `valid` / `expired` / `invalid`：
+#         `exp` 必须是有限正数且能组成合法日期（`exp <= 0` / 无效 Date 归 invalid），
+#         `iss` 严格等于 issuer（本仓保留 `normalize_issuer` 兼容带协议写法）→
+#         store.iam_token_status；`iam_token_is_valid` 改为其 `== 'valid'`。
+#       - 401 的 `user_info` 新增 `X-Raccoon-Session-Reason` 响应头（`replaced` /
+#         `expired`）与 `X-Raccoon-Request-Id`；`client.session_info` 在 401 且带
+#         reason 头时给出明确重登提示，`adapter._relogin_hint` 沿用该提示。
+#       - `refresh` 的 IAM 语义不变（IAM access 不可刷）；`iam/logout` 需 HTTP ok
+#         且 `data.revoked === true`，`iam` 路径成功响应 `code === "OK"`（`iam/confirm`
+#         仍是 `code === 0`）；本仓仍不提供 IAM 登录 / 登出页面，登录路径仅记录。
+#   · 未变化：模型目录 `GET /api/web/llm/v2/model_catalog`（chat-only + `code===0`）、
+#     对话 `/api/web/llm/v2/chat/completions` 与 box-agent 的 OpenAI SDK 头族、
+#     积分 `points/v1/balance` + `points/v2/bills`（cursor）、每日领取
+#     `v2/daily-claim/prepare` / `v2/daily-claim`（阿里云滑块，错误码仍
+#     1000201~1000207，无 1000208）、`desktop/v1/login/points/grant`、
+#     `office/v3/setting_info`、`runtime/hb`、`auth.json` 5 字段与设备身份
+#     `schemaVersion=1` / `%APPDATA%\office-raccoon`、对话 max_tokens 常量
+#     （80000 / 63999 / lightweight 名单）。→ 本轮代码只跟目录字段、版本号与
+#     IAM 会话提示；其余保持原口径。

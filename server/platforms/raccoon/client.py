@@ -596,8 +596,17 @@ async def session_info(token: str, *, proxy: str | None = None,
             await iam_confirm(auth, {}, account=account, proxy=proxy,
                               timeout=min(timeout, C.IAM_CONFIRM_TIMEOUT))
             response, payload = await once()
+    reason = str(response.headers.get(C.SESSION_REASON_HEADER)
+                 or '').strip().lower()
     error = classify(response.status_code, payload, '查询小浣熊会话状态失败')
     if error is not None:
+        if response.status_code == 401 and reason in C.SESSION_END_REASONS:
+            # 1.3.8 `accountRequests`：401 的 user_info 用响应头给出会话结束原因
+            # （replaced=被其它设备顶掉；expired=会话过期），比正文更好定位。
+            hint = '会话已在其它设备登录' if reason == 'replaced' else '登录会话已过期'
+            raise PlatformError(
+                f'{hint}，请在网页端重新登录后重新导入凭据（{reason}）',
+                status=401, code='login_expired', payload=payload)
         raise error
     body = payload if isinstance(payload, dict) else {}
     data = body.get('data') if isinstance(body.get('data'), dict) else body
@@ -971,6 +980,25 @@ def _thinking_of(raw: dict) -> dict:
     }
 
 
+def _reasoning_efforts_of(raw: dict) -> list[str] | None:
+    """1.3.8 `normalizeReasoningEfforts(model.reasoning_efforts, reasoningEfforts)`。
+
+    只认 `model.reasoning_efforts` 是数组；按托管模型词表
+    `C.REASONING_EFFORTS`（fast / medium / high / xhigh / max，不含 `low`）
+    的顺序过滤、天然去重；显式声明但一个都没匹配上时回落 `['fast']`
+    （与上游「显式但不可用的声明不能放开全部档位」同口径）。字段缺失或
+    不是数组返回 None（内部不输出该能力）。
+    """
+    if not isinstance(raw, dict) or 'reasoning_efforts' not in raw:
+        return None
+    value = raw.get('reasoning_efforts')
+    if not isinstance(value, list):
+        return None
+    supported = [effort for effort in C.REASONING_EFFORTS
+                 if effort in value]
+    return supported or list(C.REASONING_EFFORTS_FALLBACK)
+
+
 def _tier_pricing_of(raw: dict, key: str, tier: str) -> dict | None:
     """1.3.7 `hostedModelPresentation.pricing`：按会员档位拆的倍率块。
 
@@ -1030,6 +1058,9 @@ def parse_catalog(payload: object) -> list[dict]:
       · 1.3.7 起保留按会员档位拆的 `upgrade_pricing`（pro）与 `free_pricing`
         （free），口径见 `_tier_pricing_of`；chat 分类的
         `upgrade_model_previews[]` 只服务客户端升级预览，不进可调用目录。
+      · 1.3.8 起保留模型级 `reasoning_efforts`（按 `normalizeReasoningEfforts`
+        归一成有序子集，不合法回落 `['fast']`；字段缺失为 None）与展示字段
+        `brand_key`（trim 后的字符串）。
     """
     if not isinstance(payload, dict):
         return []
@@ -1115,6 +1146,9 @@ def parse_catalog(payload: object) -> list[dict]:
             # 免费档 `free_pricing`（free），保留给模型列表展示 / 计费参考。
             'upgrade_pricing': _tier_pricing_of(raw, 'upgrade_pricing', 'pro'),
             'free_pricing': _tier_pricing_of(raw, 'free_pricing', 'free'),
+            # 1.3.8 模型级能力声明与品牌标识：原样保留供调用方 / 模型列表使用。
+            'reasoning_efforts': _reasoning_efforts_of(raw),
+            'brand_key': _text(raw.get('brand_key')),
             'free': (effective == 0) if effective is not None
             else bool(raw.get('free')),
             'thinking': thinking,
@@ -1126,8 +1160,8 @@ async def _request_catalog(token: str, *, proxy: str | None,
                            timeout: float) -> httpx.Response:
     """目录拉取：超时重试一次（等 500ms）；其它网络错误直接报。
 
-    对齐 1.3.7 `hostedModels.js`：只有模型目录请求在超时后重试一次（整次
-    请求共享一次超时重试），其它接口不重试；目录 URL 固定追加
+    对齐 1.3.7 / 1.3.8 `hostedModels.js`：只有模型目录请求在超时后重试一次
+    （整次请求共享一次超时重试），其它接口不重试；目录 URL 固定追加
     `CATALOG_QUERY`（`include_upgrade_model_previews=true`）。
     """
     try:

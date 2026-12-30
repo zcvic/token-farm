@@ -114,6 +114,24 @@ class RaccoonStoreTest(unittest.TestCase):
             with self.subTest(token=bad):
                 self.assertFalse(store.iam_token_is_valid(bad))
 
+    def test_iam_token_status_matches_1_3_8_contract(self) -> None:
+        """1.3.8 `iamTokenStatus` 把有效 / 过期 / 非法分开返回。"""
+        now = time.time()
+        valid = _jwt(iss=C.IAM_ISSUER, sub='iam-user', exp=int(now) + 60)
+        expired = _jwt(iss=C.IAM_ISSUER, sub='iam-user', exp=int(now) - 1)
+        self.assertEqual(store.iam_token_status(valid, now=now), 'valid')
+        self.assertEqual(store.iam_token_status(expired, now=now), 'expired')
+        for bad in (
+                _jwt(iss='evil.example/iam', sub='x'),
+                _jwt(iss=C.IAM_ISSUER, sub='  '),
+                _jwt(iss=C.IAM_ISSUER, sub='x', exp=0),
+                _jwt(iss=C.IAM_ISSUER, sub='x', exp='1800000000'),
+                _jwt(iss=C.IAM_ISSUER, sub='x', exp=10 ** 20),
+                'not-a-jwt', ''):
+            with self.subTest(token=bad):
+                self.assertEqual(
+                    store.iam_token_status(bad, now=now), 'invalid')
+
     def test_iam_issuer_accepts_both_authoritative_and_url_forms(self) -> None:
         """issuer 两种写法都认：上游权威是 `host/iam`（无协议），带协议也等价。
 
@@ -161,6 +179,39 @@ class RaccoonStoreTest(unittest.TestCase):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     store.safe_id(bad)
+
+    def test_model_cooling_is_per_model_and_cleared_with_account_cooling(
+            self) -> None:
+        access = _jwt()
+        store.save_account({'uid': 'rc_1', 'token': access})
+        until = time.time() + 120
+        public = store.set_model_cooling(
+            'rc_1', ' SN-GLM-5-3 ', until, 'chat model_rate_limited')
+        raw = store.read_account('rc_1')
+        self.assertTrue(store.is_model_cooling(raw, 'sn-glm-5-3'))
+        self.assertFalse(store.is_model_cooling(raw, 'sn-qwen4-max'))
+        self.assertFalse(public['cooling'])
+        self.assertFalse(raw.get('coolingUntil'))
+        self.assertEqual([row['model'] for row in public['rate_limited_models']],
+                         ['sn-glm-5-3'])
+        self.assertTrue(public['rate_limited_models'][0]['until'])
+        # 过期条目读取时忽略；下一次写入顺手清理。
+        store.set_model_cooling('rc_1', 'sn-qwen4-max', time.time() + 60, 'x')
+        raw = store.read_account('rc_1')
+        self.assertTrue(store.is_model_cooling(raw, 'sn-qwen4-max', now=0))
+        self.assertFalse(store.is_model_cooling(raw, 'sn-qwen4-max',
+                                                now=time.time() + 120))
+        cleared = store.clear_model_cooling('rc_1', 'sn-glm-5-3')
+        self.assertEqual([r['model'] for r in cleared['rate_limited_models']],
+                         ['sn-qwen4-max'])
+        # 清除账号冷却同时清掉模型限流，避免界面已解冻但模型仍被跳过。
+        store.set_cooling('rc_1', time.time() + 60, 'chat 500')
+        cleared = store.clear_cooling('rc_1')
+        self.assertEqual(cleared['rate_limited_models'], [])
+        with self.assertRaises(ValueError):
+            store.set_model_cooling('rc_1', 'sn-glm-5-3', time.time() - 1)
+        with self.assertRaises(ValueError):
+            store.set_model_cooling('rc_1', '', time.time() + 10)
 
     def test_derived_device_id_is_stable_uuid_v4(self) -> None:
         """兜底设备号必须是 UUID v4 形状（官方 clientDeviceId 的形状）。
@@ -332,6 +383,33 @@ class RaccoonCatalogTest(unittest.TestCase):
         }])
         self.assertEqual(rows[0]['upgrade_pricing']['billing_status'], 'discount')
         self.assertEqual(rows[0]['free_pricing']['membership_tier'], 'free')
+
+    def test_parse_catalog_preserves_1_3_8_reasoning_efforts_and_brand_key(
+            self) -> None:
+        payload = {'code': 0, 'data': {'categories': [
+            {'type': 'chat', 'models': [
+                {'name': 'sn-a',
+                 'reasoning_efforts': ['xhigh', 'low', 'fast', 'high'],
+                 'brand_key': '  glm  '},
+                {'name': 'sn-b', 'reasoning_efforts': ['bogus']},
+                {'name': 'sn-c', 'reasoning_efforts': 'fast'},
+                {'name': 'sn-d'},
+            ]}]}}
+        models = {m['id']: m for m in client.parse_catalog(payload)}
+        # 按托管词表顺序（fast/medium/high/xhigh/max，不含 low）过滤去重。
+        self.assertEqual(models['sn-a']['reasoning_efforts'],
+                         ['fast', 'high', 'xhigh'])
+        self.assertEqual(models['sn-a']['brand_key'], 'glm')
+        # 显式声明但不可用：回落 ['fast']，不放开全部档位。
+        self.assertEqual(models['sn-b']['reasoning_efforts'], ['fast'])
+        # 非数组 / 字段缺失：不输出该能力。
+        self.assertIsNone(models['sn-c']['reasoning_efforts'])
+        self.assertIsNone(models['sn-d']['reasoning_efforts'])
+        rows = catalog.normalize([models['sn-a'], models['sn-d']])
+        self.assertEqual(rows[0]['reasoning_efforts'],
+                         ['fast', 'high', 'xhigh'])
+        self.assertEqual(rows[0]['brand_key'], 'glm')
+        self.assertIsNone(rows[1]['reasoning_efforts'])
 
     def test_catalog_normalize_preserves_presentation_fields(self) -> None:
         rows = catalog.normalize([{
@@ -1517,6 +1595,23 @@ class RaccoonProtocolTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 'login_expired')
         self.assertEqual(len(urls), 1)
 
+    def test_session_info_surfaces_1_3_8_session_reason_header(self) -> None:
+        for reason, word in (('replaced', '其它设备'), ('expired', '过期')):
+            async def fake_request(method, url, _reason=reason, **kwargs):
+                return httpx.Response(
+                    401,
+                    headers={'X-Raccoon-Session-Reason': _reason},
+                    json={'code': 200003, 'message': 'unauthorized'})
+
+            with self.subTest(reason=reason), \
+                    mock.patch.object(client, '_request', new=fake_request):
+                with self.assertRaises(PlatformError) as ctx:
+                    asyncio.run(client.session_info(_jwt()))
+            self.assertEqual(ctx.exception.status, 401)
+            self.assertEqual(ctx.exception.code, 'login_expired')
+            self.assertIn(word, ctx.exception.message)
+            self.assertIn(reason, ctx.exception.message)
+
     def test_iam_confirm_requires_code_zero_and_optional_client_headers(
             self) -> None:
         seen: list[dict] = []
@@ -1668,7 +1763,7 @@ class RaccoonProtocolTest(unittest.TestCase):
         headers = first['headers']
         self.assertEqual(headers['X-Client-Name'], C.CLIENT_DIAGNOSTIC_NAME)
         self.assertEqual(headers['X-Client-Version'], C.CLIENT_VERSION_RAW)
-        self.assertEqual(headers['X-Client-Version'], '1.3.7')
+        self.assertEqual(headers['X-Client-Version'], '1.3.8')
         self.assertEqual(headers['X-Client-Platform'], C.CLIENT_PLATFORM)
         self.assertEqual(headers['X-Client-Channel'], 'official')
         self.assertEqual(headers['X-Org-Code'], 'acme')
@@ -2063,6 +2158,18 @@ class RaccoonAdapterTest(unittest.TestCase):
         self.assertEqual(model['thinking']['display_levels'][0],
                          {'value': 'level_1', 'label': '轻'})
 
+    def test_public_model_prefers_1_3_8_catalog_reasoning_efforts(self) -> None:
+        model = self.adapter._public_model({
+            'id': 'sn-glm-5-3',
+            'reasoning_efforts': ['fast', 'high', 'xhigh'],
+            'thinking': {'managed': True, 'supported': True,
+                         'can_disable': False,
+                         'levels': ['level_1', 'level_3'],
+                         'default_level': 'level_1'}})
+        self.assertEqual(model['reasoning_efforts'],
+                         ['fast', 'high', 'xhigh'])
+        self.assertEqual(model['thinking']['levels'], ['level_1', 'level_3'])
+
     def test_unknown_model_is_rejected_locally(self) -> None:
         self._seed()
         db.set_setting('platforms.raccoon.models', {
@@ -2440,6 +2547,19 @@ class RaccoonAdapterTest(unittest.TestCase):
             out = asyncio.run(self.adapter.checkin('rc_1'))
         self.assertFalse(out['ok'])
         self.assertIn('重新登录', out['message'])
+
+    def test_relogin_hint_uses_1_3_8_session_reason_401(self) -> None:
+        """user_info 401 带会话结束原因时，把它变成可操作的重登提示。"""
+        async def fake_session(*args, **kwargs):
+            raise PlatformError(
+                '会话已在其它设备登录，请在网页端重新登录后重新导入凭据（replaced）',
+                status=401, code='login_expired')
+
+        with mock.patch.object(client, 'session_info', new=fake_session):
+            hint = asyncio.run(self.adapter._relogin_hint(
+                {'uid': 'rc_1'}, 'tok', proxy=None, timeout=5))
+        self.assertIn('其它设备', hint)
+        self.assertIn('重新登录', hint)
 
     def test_checkin_failure_stays_neutral_when_session_is_fine(self) -> None:
         """会话没问题时不要提「重新登录」——那会把用户引向错误的操作。"""
@@ -3063,31 +3183,97 @@ class RaccoonAdapterTest(unittest.TestCase):
         remaining = store.read_account('rc_1')['coolingUntil'] - time.time()
         self.assertGreater(remaining, CREDITS_COOLDOWN_SECONDS - 10)
 
-    def test_model_rate_limit_cools_for_window_not_sixty_seconds(self) -> None:
-        """模型限流按约 25 分钟冻，而不是普通 429 的 60 秒。
+    def test_model_rate_limit_cools_only_that_model(self) -> None:
+        """模型限流是账号×模型窗口：只摘掉这个模型，不冻结整个账号。
 
-        60 秒后解冻又被选中，会立刻再撞同一个频率窗口——这正是「账号频繁进入
-        冷却」的机制。
+        早先按账号级冷却写 `coolingUntil`，同账号的其它模型也被一起摘掉，
+        表现就是「调一次某个模型，整池账号全部冷却」。
         """
         self._seed()
         exc = client.classify(429, {
             'error': {'code': 'user_model_rate_limited'}})
-        self.assertTrue(self.adapter._cool_down('rc_1', exc))
+        self.assertTrue(self.adapter._cool_down('rc_1', exc, 'sn-glm-5-3'))
         raw = store.read_account('rc_1')
-        remaining = raw['coolingUntil'] - time.time()
+        remaining = store.model_cooling_until(
+            raw, 'sn-glm-5-3') - time.time()
         self.assertGreater(remaining, C.MODEL_RATE_LIMIT_COOLDOWN - 10)
-        self.assertIn('model_rate_limited', raw.get('coolingReason') or '')
-        # 冷却中的账号立刻从选号池消失。
-        self.assertEqual(self.adapter._candidates(), [])
+        self.assertIn('model_rate_limited',
+                      raw['modelCooling']['sn-glm-5-3'].get('reason') or '')
+        # 账号本身仍在线（没有账号级冷却），其他模型照常可用。
+        self.assertFalse(raw.get('coolingUntil'))
+        self.assertEqual(self.adapter._candidates(model='sn-glm-5-3'), [])
+        self.assertEqual(len(self.adapter._candidates(model='sn-qwen4-max')), 1)
+        # 对外按 rate_limited_models 暴露当前模型级限流清单。
+        public = store.public_account(raw)
+        self.assertFalse(public['cooling'])
+        self.assertEqual([row['model'] for row in public['rate_limited_models']],
+                         ['sn-glm-5-3'])
 
     def test_model_rate_limit_cooldown_honours_the_setting(self) -> None:
         self._seed()
         runtime_settings.save('raccoon', {'cooldown_model_rate': 90})
         exc = client.classify(429, {'error': {'code': 'user_model_rate_limited'}})
-        self.assertTrue(self.adapter._cool_down('rc_1', exc))
-        remaining = store.read_account('rc_1')['coolingUntil'] - time.time()
+        self.assertTrue(self.adapter._cool_down('rc_1', exc, 'sn-glm-5-3'))
+        remaining = store.model_cooling_until(
+            store.read_account('rc_1'), 'sn-glm-5-3') - time.time()
         self.assertGreater(remaining, 80)
         self.assertLess(remaining, 100)
+
+    def test_model_rate_limit_retry_after_header_wins(self) -> None:
+        self._seed()
+        exc = client.classify(429, {'error': {'code': 'user_model_rate_limited'}})
+        client._apply_retry_after(
+            exc, httpx.Response(429, headers={'retry-after': '120'}))
+        self.assertTrue(self.adapter._cool_down('rc_1', exc, 'sn-glm-5-3'))
+        remaining = store.model_cooling_until(
+            store.read_account('rc_1'), 'sn-glm-5-3') - time.time()
+        self.assertGreater(remaining, 110)
+        self.assertLess(remaining, 130)
+
+    def test_all_accounts_model_limited_reports_429_not_no_account(self) -> None:
+        """账号都在该模型限流期时，返回 429 + Retry-After，而不是 503 没账号。"""
+        self._seed()
+        runtime_settings.save('raccoon', {'request_interval': 0})
+        calls: list[str] = []
+
+        async def fake_chat(account, access, body, *, base, proxy, timeout):
+            model = str(body.get('model') or '')
+            calls.append(model)
+            if model == 'sn-glm-5-3':
+                raise client.classify(429, {
+                    'error': {'code': 'user_model_rate_limited'}})
+            return {'id': 'cmpl-1', 'model': model,
+                    'choices': [{'message': {'role': 'assistant',
+                                              'content': 'ok'},
+                                 'finish_reason': 'stop'}],
+                    'usage': {}}
+
+        with mock.patch.object(self.adapter, '_token_for',
+                               new=self._fake_token), \
+                mock.patch.object(client, 'chat', new=fake_chat):
+            # 第一次：上游 429，只记录 (账号, 模型) 限流。
+            with self.assertRaises(PlatformError) as ctx:
+                asyncio.run(self.adapter.chat(
+                    'sn-glm-5-3', {'messages': [{'role': 'user',
+                                                 'content': 'hi'}]}))
+            self.assertEqual(ctx.exception.status, 429)
+            self.assertEqual(ctx.exception.code, 'model_rate_limited')
+            self.assertEqual(calls, ['sn-glm-5-3'])
+            # 第二次同模型：本地直接 429（带 Retry-After），不再打上游。
+            with self.assertRaises(PlatformError) as ctx:
+                asyncio.run(self.adapter.chat(
+                    'sn-glm-5-3', {'messages': [{'role': 'user',
+                                                 'content': 'hi'}]}))
+            self.assertEqual(ctx.exception.status, 429)
+            self.assertEqual(ctx.exception.code, 'model_rate_limited')
+            self.assertGreaterEqual(ctx.exception.retry_after or 0, 1)
+            self.assertEqual(calls, ['sn-glm-5-3'])
+            # 同账号换一个模型：不受影响，照常成功。
+            out = asyncio.run(self.adapter.chat(
+                'sn-qwen4-max', {'messages': [{'role': 'user',
+                                               'content': 'hi'}]}))
+            self.assertEqual(out.payload['model'], 'sn-qwen4-max')
+            self.assertEqual(calls, ['sn-glm-5-3', 'sn-qwen4-max'])
 
     def test_model_rate_limit_does_not_retry_v1_on_same_account(self) -> None:
         """模型限流命中的是同一频率窗口，同账号补打 v1 只会让窗口更深。"""

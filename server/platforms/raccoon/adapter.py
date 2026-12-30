@@ -630,7 +630,12 @@ class RaccoonAdapter(PlatformAdapter):
         try:
             info = await client.session_info(
                 access, proxy=proxy, timeout=timeout)
-        except (PlatformError, OSError, ValueError):
+        except PlatformError as exc:
+            # 1.3.8 user_info 401 带 `X-Raccoon-Session-Reason` 时给出明确重登提示。
+            if exc.status == 401 and exc.code in ('login_expired', 'auth_expired'):
+                return exc.message
+            return ''
+        except (OSError, ValueError):
             return ''
         try:
             return client.session_needs_relogin(info)
@@ -1162,6 +1167,14 @@ class RaccoonAdapter(PlatformAdapter):
             levels = [str(item.get('value'))
                       for item in thinking.get('display_levels') or []
                       if isinstance(item, dict) and item.get('value')]
+        # 1.3.8 模型目录可显式声明 `reasoning_efforts`（fast/medium/high/xhigh/max
+        # 的有序子集）；有就用它，缺省仍沿用 thinking 档位，兼容旧缓存 / 兜底快照。
+        declared = raw.get('reasoning_efforts')
+        if isinstance(declared, list):
+            declared_levels = [str(item) for item in declared
+                               if isinstance(item, str) and item.strip()]
+            if declared_levels:
+                levels = declared_levels
         thinking_out = dict(thinking)
         if thinking_out and not isinstance(
                 thinking_out.get('display_levels'), list):
@@ -1282,13 +1295,33 @@ class RaccoonAdapter(PlatformAdapter):
         self._limiter.invalidate()
 
     # ── 选号 ──────────────────────────────────────────────
-    def _candidates(self, affinity: str | None = None) -> list[dict]:
-        accounts = [a for a in store.list_accounts()
-                    if str(a.get('uid') or '').strip()
-                    and (self._access_of(a) or self._refresh_of(a))
-                    and not store.is_disabled(a)
-                    and not store.is_checkin_only(a)
-                    and not store.is_cooling(a)]
+    def _eligible_accounts(self) -> list[dict]:
+        """未被账号级停用 / 冷却排除的账号（不含模型级限流过滤）。"""
+        return [a for a in store.list_accounts()
+                if str(a.get('uid') or '').strip()
+                and (self._access_of(a) or self._refresh_of(a))
+                and not store.is_disabled(a)
+                and not store.is_checkin_only(a)
+                and not store.is_cooling(a)]
+
+    def _model_limited_wait(self, model: str) -> float | None:
+        """账号池里还有账号，但该模型在全部账号上都处于限流期时返回最少等待秒数。"""
+        accounts = self._eligible_accounts()
+        if not accounts:
+            return None
+        now = time.time()
+        waits: list[float] = []
+        for account in accounts:
+            until = store.model_cooling_until(account, model, now)
+            if until <= 0:
+                return None
+            waits.append(until - now)
+        return min(waits) if waits else None
+
+    def _candidates(self, affinity: str | None = None,
+                    model: str = '') -> list[dict]:
+        accounts = [a for a in self._eligible_accounts()
+                    if not model or not store.is_model_cooling(a, model)]
         if not accounts:
             return []
 
@@ -1321,30 +1354,56 @@ class RaccoonAdapter(PlatformAdapter):
             self._affinity.bind(affinity, first_uid)
         return [first, *rest]
 
-    def _cool_down(self, uid: str, exc: PlatformError) -> bool:
-        """按设置把出错的账号冻结一段时间；返回 True = 应换下一个账号。"""
+    def _cool_down(self, uid: str, exc: PlatformError,
+                   model: str = '') -> bool:
+        """按失败分级处理；返回 True = 应换下一个账号 / 模型。
+
+        模型级限流（`user_model_rate_limited`）只影响“账号 × 该模型”，不能把整个
+        账号冻住——否则同账号的其他模型也被一起摘掉，表现就是“调一次某个模型，
+        整池账号全部冷却”。这里按（uid, model）单独冷却，账号仍可服务其他模型。
+        """
         quota = is_quota_failure(exc)
+        if not quota and exc.status == 429 \
+                and exc.code == 'model_rate_limited':
+            if not uid:
+                return False
+            configured = (runtime_settings.cooldown_model_rate(self.name)
+                          or C.MODEL_RATE_LIMIT_COOLDOWN)
+            retry = exc.retry_after
+            # classify 会给模型限流填内置默认 retry_after；只有响应头另有值时
+            # 才优先采用（保证设置项 cooldown_model_rate 覆盖默认值仍生效）。
+            seconds = retry if (retry and retry
+                                != C.MODEL_RATE_LIMIT_COOLDOWN) else configured
+            if seconds <= 0:
+                return False
+            target = self.upstream_model(model) \
+                if str(model or '').strip() else ''
+            try:
+                if target:
+                    store.set_model_cooling(
+                        uid, target, time.time() + seconds,
+                        'chat model_rate_limited')
+                else:
+                    # 兜底：没带模型名的旧调用方仍按账号级冷却（保守）。
+                    store.set_cooling(uid, time.time() + seconds,
+                                      'chat model_rate_limited')
+            except (FileNotFoundError, ValueError, OSError):
+                return False
+            return True
         if quota:
             seconds = CREDITS_COOLDOWN_SECONDS
         elif exc.status == 429:
             # 账号级风控（200108 / 200109）已在 client.classify 里按实测时长
-            # 填好 retry_after（12h / 3h）；模型级限流同样由 classify 填好
-            # 25 分钟默认值，这里允许设置覆盖（0 = 仍用内置默认）。
-            if exc.code == 'model_rate_limited':
-                seconds = (runtime_settings.cooldown_model_rate(self.name)
-                           or C.MODEL_RATE_LIMIT_COOLDOWN)
-            else:
-                seconds = (exc.retry_after
-                           or runtime_settings.cooldown_429(self.name) or 60)
+            # 填好 retry_after（12h / 3h）；普通 429 才走 cooldown_429。
+            seconds = (exc.retry_after
+                       or runtime_settings.cooldown_429(self.name) or 60)
         elif exc.status >= 500:
             seconds = runtime_settings.cooldown_5xx(self.name)
         else:
             return False
         if seconds <= 0 or not uid:
             return False
-        reason = ('chat model_rate_limited'
-                  if exc.code == 'model_rate_limited'
-                  else f'chat {exc.status}')
+        reason = f'chat {exc.status}'
         if quota:
             reason = quota_cooling_reason(reason)
         try:
@@ -1404,8 +1463,16 @@ class RaccoonAdapter(PlatformAdapter):
             self._affinity.set_ttl(runtime['session_affinity_ttl'])
 
         await self._ensure_known_model(model)
-        candidates = self._candidates(affinity)
+        upstream = self.upstream_model(model)
+        candidates = self._candidates(affinity, upstream)
         if not candidates:
+            wait = self._model_limited_wait(upstream)
+            if wait is not None:
+                seconds = max(1, int(wait))
+                raise PlatformError(
+                    f'小浣熊模型 {upstream} 当前被限流，请约 {seconds} 秒后重试',
+                    status=429, code='model_rate_limited',
+                    retry_after=seconds)
             raise PlatformError(
                 '没有可用的小浣熊账号（请粘贴 token 或导入本机客户端登录态）',
                 status=503, code='no_account')
@@ -1453,7 +1520,7 @@ class RaccoonAdapter(PlatformAdapter):
                 if exc.status == 401:
                     self._mark_expired(uid, exc.message)
                     continue
-                if self._cool_down(uid, exc):
+                if self._cool_down(uid, exc, model):
                     continue
                 if exc.status == 403:
                     continue

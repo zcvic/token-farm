@@ -2809,8 +2809,12 @@ access token 再试（`_live_models` 只在账号有 refresh token 时才重试�
 
 **模型级限流与账号级风控要分开**：`user_model_rate_limited` 是账号×模型的频率
 窗口（恢复中位约 25 分钟），不是封号。早先它落进「普通 429」分支、只冻 60 秒，
-解冻即再撞同一窗口，表现为「账号频繁进入冷却」。现在按 `cooldown_model_rate`
-（默认 25 分钟；`Retry-After` 优先）冷却，且**任何 429 都不再同账号回退 v1**——
+解冻即再撞同一窗口，表现为「账号频繁进入冷却」；之后改成按 `cooldown_model_rate`
+（默认 25 分钟；`Retry-After` 优先）冷却，但最初写成**账号级** `coolingUntil`，
+会把同账号的其它模型也一并摘掉。现在按 **(账号, 模型)** 单独记录在账号文件的
+`modelCooling` 里（对外汇总成 `rate_limited_models`），只跳过被限流的那个模型，
+账号仍可服务其它模型；所有账号对该模型都在限流期时返回 `429 model_rate_limited`
+并带 `Retry-After`，不再误报 `no_account`。且**任何 429 都不再同账号回退 v1**——
 v1 命中同一窗口，补打只会让请求翻倍、窗口更深。
 
 ### 16.7 有意不跟
