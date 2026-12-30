@@ -726,6 +726,15 @@ class CozeAdapterTest(unittest.TestCase):
         again = coze_singleton.import_account({'cookie': _COOKIE})
         self.assertEqual(again['uid'], pub['uid'])
 
+    def test_import_dedupes_rotated_cookie_by_session(self) -> None:
+        # 其它认证 Cookie 轮换（如 uid_tt / sid_guard）但 sessionid 未变时，
+        # 重新导入应命中同一账号文件，而不是新增一条重复账号。
+        first = coze_singleton.import_account({'cookie': _COOKIE})
+        rotated = _COOKIE.replace('uid_tt=deadbeef', 'uid_tt=rotated-new')
+        second = coze_singleton.import_account({'cookie': rotated})
+        self.assertEqual(second['uid'], first['uid'])
+        self.assertEqual(len(store.list_accounts()), 1)
+
     def test_credits_reads_credit_balance(self) -> None:
         adapter = CozeAdapter()
         uid = adapter.import_account({'cookie': _COOKIE})['uid']

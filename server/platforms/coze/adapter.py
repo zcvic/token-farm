@@ -118,10 +118,18 @@ class CozeAdapter(GatewayAdapter):
         return store.public_account(store.save_account(account))
 
     def _resolve_uid(self, cookie: str) -> str:
+        # 先按会话 Cookie 认「同一账号」，再按整段规范化 Cookie 兜底：刷新过
+        # 的 Cookie（sid_guard / csrf 等变了但 sessionid 没变）仍命中原账号。
+        target_norm = store.normalize_cookie(cookie)
+        target_session = store.session_key(cookie)
         for account in store.list_accounts():
             existing = str(account.get('uid') or '')
-            if existing and store.normalize_cookie(
-                    account.get('cookie')) == store.normalize_cookie(cookie):
+            if not existing:
+                continue
+            if target_session and (store.session_key(account.get('cookie'))
+                                   == target_session):
+                return existing
+            if store.normalize_cookie(account.get('cookie')) == target_norm:
                 return existing
         return store.derive_uid(cookie)
 

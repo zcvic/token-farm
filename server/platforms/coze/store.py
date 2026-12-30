@@ -62,6 +62,22 @@ def has_session_cookie(raw: object) -> bool:
     return any(name in pairs for name in C.SESSION_COOKIE_NAMES)
 
 
+def session_key(raw: object) -> str:
+    """登录会话的稳定指纹：`sessionid` / `sessionid_ss` / `sid_tt` 的第一个值。
+
+    其它认证 Cookie（`passport_csrf_token` / `sid_guard` / `uid_tt` 等）会随
+    刷新轮换，用整段 Cookie 派生 uid 会让「同一账号刷新后重新导入」变成另一个
+    账号；会话 Cookie 在一次登录内稳定，用它做身份键更合适。没有会话 Cookie
+    时返回空串，由调用方回退到整段规范化 Cookie。
+    """
+    pairs = parse_cookie_pairs(raw)
+    for name in C.SESSION_COOKIE_NAMES:
+        value = pairs.get(name)
+        if value:
+            return f'{name}={value}'
+    return ''
+
+
 def parse_credentials(raw: object) -> tuple[str, str, str]:
     """从多种写法里解析出 `(cookie, claw_id, name)`。
 
@@ -140,7 +156,20 @@ set_disabled = _STORE.set_disabled
 set_checkin_only = _STORE.set_checkin_only
 set_cooling = _STORE.set_cooling
 clear_cooling = _STORE.clear_cooling
-derive_uid = _STORE.derive_uid
+def derive_uid(raw: object) -> str:
+    """按「会话 Cookie」派生稳定的账号 id（见 `session_key`）。
+
+    没有会话 Cookie 时回退到整段规范化 Cookie（与 `AccountStore.derive_uid`
+    同口径）。这样同一账号在 `sid_guard` / `passport_csrf_token` 轮换后重新
+    导入仍会命中同一个账号文件，而不是不断新增账号。
+    """
+    key = session_key(raw) or normalize_cookie(raw)
+    if not key:
+        raise ValueError('缺少凭据')
+    digest = hashlib.sha256(key.encode('utf-8')).hexdigest()[:24]
+    return f'co_{digest}'
+
+
 safe_id = _STORE.safe_id
 mask = _STORE.mask
 epoch_from_iso = iso_from_epoch  # 兼容其它平台 store 的导出名
@@ -148,7 +177,7 @@ epoch_from_time = epoch_from_time
 
 __all__ = [
     'STORE', 'parse_cookie_pairs', 'normalize_cookie', 'has_session_cookie',
-    'parse_credentials', 'iso_from_epoch', 'iso_from_time',
+    'session_key', 'parse_credentials', 'iso_from_epoch', 'iso_from_time',
     'public_account', 'list_accounts', 'read_account', 'save_account',
     'patch_account', 'delete_account', 'set_weight', 'set_proxy',
     'set_disabled', 'set_checkin_only', 'set_cooling', 'clear_cooling',
