@@ -35,6 +35,10 @@ func TestClassify(t *testing.T) {
 		{200, `{"code":11140,"msg":"The model provider is rate-limiting requests. Please wait a moment and try again."}`, ErrSoftRate},
 		{400, `rate limit`, ErrSoftRate},
 		{403, `usage limit reached`, ErrSoftRate},
+		// #440：超时请求可能带着旧的认证信封，不能据此判断登录态。
+		{408, ``, ErrAuthGateway},
+		{408, `<html><body>401 Unauthorized</body></html>`, ErrAuthGateway},
+		{408, `{"code":12153,"msg":"offline user session not found"}`, ErrAuthGateway},
 		// "model usage limit exceeded" 不是余额语义（无 credit/quota/积分/额度 等计费词），
 		// 属于模型侧用量节流 → 短冷却（误判为硬冷却会把有余量的号停到次日 04:00）。
 		{200, `{"code":1,"msg":"model usage limit exceeded"}`, ErrSoftRate},

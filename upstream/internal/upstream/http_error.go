@@ -435,12 +435,15 @@ func retryWait(h http.Header, body string) time.Duration {
 			Wait json.RawMessage `json:"retry_after"`
 		} `json:"data"`
 		Error struct {
-			Wait json.RawMessage `json:"retry_after"`
+			Wait   json.RawMessage `json:"retry_after"`
+			Policy struct {
+				Wait json.RawMessage `json:"retry_after"`
+			} `json:"retry_policy"`
 		} `json:"error"`
 	}
 	if strings.Contains(body, "retry_after") {
 		_ = json.Unmarshal([]byte(body), &envelope)
-		for _, raw := range []json.RawMessage{envelope.Wait, envelope.Policy.Wait, envelope.Data.Wait, envelope.Error.Wait} {
+		for _, raw := range []json.RawMessage{envelope.Wait, envelope.Policy.Wait, envelope.Data.Wait, envelope.Error.Wait, envelope.Error.Policy.Wait} {
 			s := strings.Trim(string(raw), `"`)
 			if isAllDigits(s) {
 				if d, ok := parseRetryNumber(s, "Retry-After"); ok && d > 0 {

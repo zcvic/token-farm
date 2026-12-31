@@ -844,6 +844,11 @@ func Classify(status int, body string) ErrKind {
 }
 
 func classifyResponse(status int, body string, signals errorSignals, headers http.Header) ErrKind {
+	// #440：超时请求可能带着上一次的认证信封。停止本次请求即可，不能把它
+	// 当成对当前登录态的判断——否则一次 408 就会让健康账号被记失败甚至摘除。
+	if status == http.StatusRequestTimeout {
+		return ErrAuthGateway
+	}
 	if kind := signals.authKind(status, headers); kind != ErrNone {
 		return kind
 	}

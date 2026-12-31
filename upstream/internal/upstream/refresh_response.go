@@ -116,7 +116,7 @@ func invalidRefreshReply(status int, wait time.Duration) error {
 
 // Decode an object without silently accepting repeated keys. Match the panel's
 // case folding, but keep snake_case and camelCase separate to detect conflicts.
-func refreshObject(raw []byte) (map[string]json.RawMessage, bool) {
+func uniqueResponseObject(raw []byte) (map[string]json.RawMessage, bool) {
 	if !json.Valid(raw) {
 		return nil, false
 	}
@@ -137,6 +137,14 @@ func refreshObject(raw []byte) (map[string]json.RawMessage, bool) {
 			return nil, false
 		}
 		out[name] = value
+	}
+	return out, true
+}
+
+func refreshObject(raw []byte) (map[string]json.RawMessage, bool) {
+	out, ok := uniqueResponseObject(raw)
+	if !ok {
+		return nil, false
 	}
 	for _, name := range []string{"code", "errcode", "error_code"} {
 		if code := out[name]; code != nil {

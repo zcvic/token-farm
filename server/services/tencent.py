@@ -16,6 +16,7 @@ import re
 import tempfile
 import time
 import uuid
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -116,13 +117,26 @@ CHECKIN_ACTIVITY_PATH = '/billing/meter/checkin-activity-status'
 
 def _envelope(resp: httpx.Response) -> tuple[int, Any]:
     """腾讯接口统一信封 {code, msg, data}；HTTP 4xx 也可能是业务信封。"""
+    # 登录/账单的测试替身只实现 .json()；缺 status_code 时按未知处理，
+# 解析失败仍回 -1（与调用方的「网络或解析异常」口径一致）。
+    status = getattr(resp, 'status_code', None)
     try:
         env = resp.json()
     except Exception:
-        return resp.status_code, None
+        if status is None:
+            raise
+        return status, None
     if isinstance(env, dict) and 'code' in env:
-        return int(env.get('code', -1)), env.get('data')
-    return resp.status_code, env
+        # 只接收完整数字，避免 int(False) 或 int(0.5) 把无效回执当成功。
+        # 非数字业务码可能包含内部信息，也不能借转换异常回显给界面。
+        raw = str(env['code']).strip()
+        if not re.fullmatch(r'-?[0-9]{1,10}', raw):
+            return (status if status is not None and status >= 400 else -1), None
+        code = int(raw)
+        if code == 0 and status is not None and not 200 <= status < 300:
+            return status, None
+        return code, env.get('data')
+    return (status if status is not None else 200), env
 
 
 def _hdr(realm: Realm, token: str | None = None,
@@ -1331,16 +1345,66 @@ def compensation_already_claimed(data: object) -> bool:
     return False
 
 
-def _credit_envelope(resp: httpx.Response) -> tuple[int, Any]:
-    # 代理拒绝、节流与临时服务错误优先于响应体，不能拿错误页里的 code
-    # 给账号累计登录失败，也不能把 5xx 中的旧账单当成一次成功查询。
-    if resp.status_code in (407, 429) or resp.status_code >= 500:
-        return resp.status_code, None
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict:
+    # 账单回执里重复的 code/uid 不能后者覆盖前者，大小写别名也算重复。
+    out = {str(key).lower(): value for key, value in pairs}
+    if len(out) != len(pairs):
+        raise ValueError
+    return out
+
+
+def _credit_401_code(body: dict, headers) -> int:
+    """仅无认证挑战和业务拒绝的外层 401 可按明确的账单限流处理。
+
+    2026-12-29 #440：账单外壳可能是 401 + 业务码 429/6020（限流/排队），
+    直接当成登录失效会让健康账号被标「需重登」。带 WWW-Authenticate 的
+    401 仍是明确拒绝；内部 401 也保持认证语义。
+    """
+    if isinstance(headers, Mapping) and any(
+            str(k).lower() == 'www-authenticate' and str(v).strip() for k, v in headers.items()):
+        return 401
+    error = body.get('error')
+    if isinstance(error, str) and error.strip().casefold() in ('401', 'invalid_token', 'auth_rejected', 'unauthorized'):
+        return 401
+    rates = set()
+    for node in (body, error, body.get('data'), body.get('exterror'),
+                 error.get('data') if isinstance(error, dict) else None):
+        if not isinstance(node, dict):
+            continue
+        for key in ('code', 'errcode', 'error_code'):
+            value = str(node.get(key, '')).strip()
+            if value in ('429', '6020'):
+                rates.add(int(value))
+            elif value not in ('', '0', '200', '400') and not (node is body and key == 'code' and value == '401'):
+                return 401
+    return min(rates, default=401)
+
+
+def _credit_envelope(resp: httpx.Response) -> tuple[int | None, Any]:
+    # 与 _response_auth_signal 接受的状态保持一致：跳转、路由错误和请求超时
+    # 的正文即使带着旧 401 或 12153，也不能累计登录失败。
+    status = getattr(resp, 'status_code', 200)
+    if status not in (200, 400, 401, 403):
+        # 保留 HTTP 状态作为失败码，调用方据此区分限流/服务端故障；
+        # 但不读正文，避免旧 401/12153 被当成登录失效的证据。
+        return status, None
+    raw = getattr(resp, 'content', None)
+    headers = getattr(resp, 'headers', None)
+    # 缓存或超大的账单不能确认登录失败，也不能作为余额恢复证据。
+    if ((isinstance(raw, bytes) and len(raw) > 1 << 20)
+            or (isinstance(headers, Mapping) and headers.get('Age') not in (None, '0'))):
+        return None, None
     code, data = _envelope(resp)
-    # 4xx 可附带业务错误码（例如 12153），但不能用旧的成功正文清除登录告警。
-    if code == 0 and not 200 <= resp.status_code < 300:
-        return resp.status_code, None
-    return code, data
+    # 旧账单既不能触发重登，也不能清除已确认的告警，只保留明确的限流码。
+    if ((status != 200 or code not in (0, 200))
+            and isinstance(raw, bytes) and raw.removeprefix(b'\xef\xbb\xbf').lstrip().startswith(b'{')):
+        try:
+            body = json.loads(raw, object_pairs_hook=_unique_object)
+        except (ValueError, RecursionError):
+            return None, None
+        if status == 401:
+            return _credit_401_code(body, headers), None
+    return (401, None) if status == 401 else (code, data)
 
 
 async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list[dict]]:

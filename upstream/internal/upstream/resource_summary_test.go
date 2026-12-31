@@ -283,3 +283,35 @@ func TestSummaryUnknownIsNotZero(t *testing.T) {
 		}
 	}
 }
+
+func TestBillingRateCode(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		body   string
+		header http.Header
+		want   string
+		valid  bool
+	}{
+		{"plain 429", `{"code":429}`, nil, "429", true},
+		{"plain 6020", `{"code":6020}`, nil, "6020", true},
+		{"outer 401 only", `{"code":401}`, nil, "", true},
+		{"nested error rate", `{"error":{"code":6020}}`, nil, "6020", true},
+		{"data rate", `{"code":200,"data":{"code":429}}`, nil, "429", true},
+		{"error string rejection", `{"error":"invalid_token"}`, nil, "", true},
+		{"conflicting nested 401", `{"data":{"code":401}}`, nil, "", true},
+		{"unknown code", `{"code":14003}`, nil, "", true},
+		{"duplicate keys", `{"code":429,"code":6020}`, nil, "", false},
+		{"www authenticate", `{"code":429}`, http.Header{"Www-Authenticate": {"Bearer"}}, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			header := tc.header
+			if header == nil {
+				header = http.Header{}
+			}
+			code, valid := billingRateCode([]byte(tc.body), header)
+			if code != tc.want || valid != tc.valid {
+				t.Fatalf("billingRateCode(%s) = %q,%v; want %q,%v", tc.body, code, valid, tc.want, tc.valid)
+			}
+		})
+	}
+}

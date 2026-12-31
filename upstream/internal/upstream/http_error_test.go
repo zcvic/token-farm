@@ -231,6 +231,7 @@ func TestModelCodeBoundariesAndWait(t *testing.T) {
 		{now.Add(3 * time.Hour).UTC().Format(http.TimeFormat), "", 3 * time.Hour},
 		{now.Add(-time.Hour).UTC().Format(http.TimeFormat), `{"retry_after":120}`, 2 * time.Minute},
 		{"", `{"retry_policy":{"retry_after":"240"}}`, 4 * time.Minute},
+		{"", `{"error":{"retry_policy":{"retry_after":"300"}}}`, 5 * time.Minute},
 		{"", `{"data":{"retry_after":60}}`, time.Minute},
 		{"", `{"msg":"将在 ` + now.Add(3*time.Hour).In(SoftRateResetLoc()).Format(softRateTimeLayout) + ` UTC+8 重置"}`, 3 * time.Hour},
 		{"", `{"msg":"将在 ` + now.Add(48*time.Hour).In(SoftRateResetLoc()).Format(softRateTimeLayout) + ` UTC+8 重置"}`, 0},

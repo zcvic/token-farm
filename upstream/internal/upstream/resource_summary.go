@@ -154,6 +154,63 @@ func resourceList(raw json.RawMessage, uid, enterpriseID string) (resourcePage, 
 	return resourcePage{}, errResourceUnknown
 }
 
+// 账单的外层 code=401 可能只重复 HTTP 状态。检查与面板相同的错误层，
+// 不采信元数据或回显字段。第二个返回值表示这些对象能否被明确解析。
+func billingRateCode(raw []byte, header http.Header) (string, bool) {
+	for key, values := range header {
+		if strings.EqualFold(key, "WWW-Authenticate") && strings.TrimSpace(strings.Join(values, "")) != "" {
+			return "", true
+		}
+	}
+	valid := true
+	object := func(data []byte) resourceFields {
+		if len(data) == 0 || data[0] != '{' {
+			return nil
+		}
+		fields, ok := uniqueResponseObject(data)
+		valid = valid && ok
+		return fields
+	}
+	root := object(bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(raw), []byte("\xef\xbb\xbf"))))
+	failure := object(root["error"])
+	nodes := []resourceFields{root, failure, object(root["data"]), object(root["exterror"]), object(failure["data"])}
+	if !valid {
+		return "", false
+	}
+	value := func(raw json.RawMessage) string {
+		var text string
+		if len(raw) != 0 && raw[0] == '"' && json.Unmarshal(raw, &text) == nil {
+			return strings.TrimSpace(text)
+		}
+		return string(raw)
+	}
+	switch strings.ToLower(value(root["error"])) {
+	case "401", "invalid_token", "auth_rejected", "unauthorized":
+		return "", true
+	}
+	rate := ""
+	for i, node := range nodes {
+		for _, key := range []string{"code", "errcode", "error_code"} {
+			switch value(node[key]) {
+			case "", "0", "200", "400":
+			case "401":
+				if i != 0 || key != "code" {
+					return "", true
+				}
+			case "429":
+				rate = "429"
+			case "6020":
+				if rate == "" {
+					rate = "6020"
+				}
+			default:
+				return "", true
+			}
+		}
+	}
+	return rate, true
+}
+
 func (c *Client) resourcePage(a *auth.Auth, path string, body map[string]any) (resourcePage, error) {
 	// 认证信息与请求域名取自同一快照，禁止把国际版凭据送到国内域。
 	current := a.AccessUnchanged()
@@ -188,11 +245,44 @@ func (c *Client) resourcePage(a *auth.Auth, path string, body map[string]any) (r
 		return resourcePage{}, errors.New("billing connection failed")
 	}
 	defer resp.Body.Close()
+	if ue := redirectError(resp.StatusCode); ue != nil {
+		ue.RetryAfter, _ = ParseRetryAfter(resp.Header)
+		return resourcePage{}, ue
+	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
-	if err != nil || len(raw) > 1<<20 || !current() {
+	if !current() {
+		return resourcePage{}, errResourceUnknown
+	}
+	// 缓存或截断的账单不能确认登录失败，也不能作为余额恢复证据。
+	age := resp.Header.Values("Age")
+	if err != nil || len(raw) > 1<<20 || len(age) > 1 || len(age) == 1 && age[0] != "0" {
+		wait, _ := ParseRetryAfter(resp.Header)
+		if ue := incompleteRejection(resp); ue != nil {
+			ue.RetryAfter = wait
+			return resourcePage{}, ue
+		}
+		if wait > 0 {
+			return resourcePage{}, &Error{Status: resp.StatusCode, Kind: ErrServer, Msg: "billing request failed", RetryAfter: wait}
+		}
 		return resourcePage{}, errResourceUnknown
 	}
 	if ue := HTTPError(resp.StatusCode, resp.Header, string(raw)); ue != nil {
+		if IsAuthFailure(ue.Kind) {
+			code, valid := billingRateCode(raw, resp.Header)
+			// 路由错误或字段冲突的回执不能证明登录失效。
+			if !valid || resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+				wait, _ := ParseRetryAfter(resp.Header)
+				return resourcePage{}, &Error{Status: resp.StatusCode, Kind: ErrAuthGateway, Msg: authSummary(ErrAuthGateway), RetryAfter: wait}
+			}
+			if resp.StatusCode == http.StatusUnauthorized && ue.Kind == ErrAuthRejected {
+				switch code {
+				case "429":
+					ue.Kind, ue.Code = ErrSoftRate, code
+				case "6020":
+					ue.Kind, ue.Code = ErrUpstreamQueue, code
+				}
+			}
+		}
 		// 部分资源信封使用 code:200，只有完整的成功清单才接受。
 		if resp.StatusCode != http.StatusOK || ue.Code != "200" {
 			if !StopAuthDispatch(ue.Kind) {
