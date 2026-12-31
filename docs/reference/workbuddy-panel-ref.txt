@@ -1977,12 +1977,21 @@ efresh_succeeded_at 改用 ccountTime 读取，
 #     脱敏正文（11134 等其他 throttled 仍保留原文透传）；`internal/pool/availability.go`
 #     把可恢复阻塞判据扩到 model_missing/busy，忙位不继承其他成员截止时间；
 #     `internal/pool/persist.go` + `persist_initial_{other,windows}.go` 用不覆盖发布
-#     （非 Windows os.Link、Windows MoveFileW），修复首次状态替换被拒导致主号/限流丢失。
+#     （非 Windows os.Link、Windows MoveFileW），修复首次状态替换被拒导致主号/限流丢失；
+#     `internal/pool/state.go` 新增 StatusSnapshot/StatusCounts，Status()/List() 与
+#     /status 共用同一次读锁下的时间基准与行集合（accounts 名单、汇总计数与
+#     realm_totals 不再跨批次取数），`active_accounts.go`/`single_account.go` 拆出
+#     activeStatusLocked/singleStatusLocked 供快照复用，`server/handler.go` 的
+#     accountStatuses 改收快照行；账单 401 证据分类（billingRateCode）本仓 #440
+#     已实现，本轮补齐上游回归用例。
 #     回归 `internal/upstream/rate_issue617_followup_test.go`、
 #     `internal/server/rate_issue617_followup_test.go`、
 #     `internal/pool/availability_issue440_followup_test.go`、
-#     `internal/server/availability_issue440_followup_test.go`。
+#     `internal/server/availability_issue440_followup_test.go`、
+#     `internal/server/status_issue623_followup_test.go`、
+#     `internal/upstream/billing_issue440_followup_test.go`、
+#     `internal/scheduler/loopback_issue440_followup_test.go`。
 #     · 未取：0116 的 client.go 408 归类调整（本仓 #440 已统一把 408 归 ErrAuthGateway）；
-#       0116 的 auth/account_fields（expiry，本仓 0115 已吸收）、status 快照
-#       （StatusSnapshot）、scheduler 回环测试、billing 401 证据分类等剩余部分留作候选，
-#       与本地 fork 定制或缺失底座冲突。
+#       0116 的 auth/account_fields（expiry，本仓 0115 已吸收）留作已吸收项；
+#       0116 的 handler.go realm_totals 直接输出 pool.StatusCounts（改 JSON 形状）
+#       未取，本仓沿用 countsMapFrom 的扁平字段以保持面板兼容。

@@ -142,8 +142,9 @@ git am -3 -p1 --directory=upstream /tmp/sync/0001-*.patch
   扣减/企业归属与到期校验、固定脱敏原因）；`0113` 已补齐 14003 模型繁忙分档（ErrModelBusy / 按 realm+model 等待 /
   `Throttled()` / SSE 首帧拒绝直出）、目录身份核对（重复文件冲突隔离）与
   会话预检整合（prepareSession / 提前过期续期与 Retry-After / videos 独立查询），
-  `0116` 已补 #617 普通 14003 限流/SSE 等待收口与 #440 忙位不继承他人等待，
-  其余 0116（会话同步 / status 快照 / auth 字段）仍待移植；详见
+  `0116` 已补 #617 普通 14003 限流/SSE 等待收口、#440 忙位不继承他人等待、
+  Windows 首次状态发布不覆盖已有快照与 status 快照一次性读取（StatusSnapshot），
+  并补齐账单 401 证据分类与签到回环回归；其余 0116（会话同步 / auth 字段）仍待移植；详见
   `docs/reference/workbuddy-panel-ref.txt`。
 - **已落地**：`G-P1-1` `/v1/capacity`、`G-P1-9` models.dev 形状、会话亲和的
   `X-Conversation-ID` 键、组合选路现场（`request_logs.combo_route`）、
