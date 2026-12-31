@@ -1251,8 +1251,10 @@
 # 未同步评估（raccoon/coding2api，2026-12-23，checked aba8ba5f97）
 #   · `a07b0eda38`（COD-317 非流式聚合补齐工具名）：本仓网关对非流式响应字节
 #     透传，没有 `compat/openai/response.py` 这类非流式聚合层，无落点。
-#   · `80cff6e1b3`（COD-311 11153 模型记忆改有界 LRU 且按凭证隔离）：本仓没有
-#     `after_tools` / `_AFTER_TOOLS_MODELS`，无落点。
+#   · `80cff6e1b3`（COD-311 11153 模型记忆改有界 LRU 且按凭证隔离）：原判「本仓没有
+#     after_tools / 全局集合」已过时——本仓有 `upstream/internal/upstream/aftertools.go`，
+#     其中 `afterToolsModels sync.Map` 全局无界且跨凭证共享。改记为候选加固项：
+#     补有界 LRU + 按凭证隔离，防止无界增长与跨租户状态共享（待排期）。
 #   · `cb468f4234`（COD-307 失败账本 clear 按库批量恢复重启前未恢复告警）：本仓
 #     没有 `failure_ledger` 告警账本，无落点。
 #   · `7d4cfbaca8`（COD-321 日志 / 统计只读查询走独立只读连接池）：不适用于本仓

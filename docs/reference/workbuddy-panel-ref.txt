@@ -1891,3 +1891,37 @@
 #     desktop.py 的 ~/.workbuddy/auth/workbuddy-desktop.info 路径与 $wbEncrypted sym-v1
 #     信封（suite=1、WBEV1、WB-AAD\0）实测可直接解密导入；本机 5.14.2 账号文件新增
 #     refreshExpiresAt / refreshExpiresIn / sessionState，导入不依赖这些字段。
+
+# ── 2026-12-31 补取（网关补丁 0112 / 0114 / 0115）────────────────────────────
+#   · 已取 upstream debc092a9b 配套 0112（buddy travel status and receipts）：
+#     补 internal/upstream/travel.go 的出行状态/回执契约校验与
+#     internal/scheduler/travel.go 的脱敏失败日志，排程成功后才推进；
+#     回归 internal/scheduler/travel_contract_test.go / 	ravel_test.go。
+#   · 已取 upstream 7f038e309c 配套 0114（credit cycle and batch expiry）：
+#     补 internal/upstream/resource_summary.go 的周期到期与一次性/奖励包到期
+#     裁决（CycleEndTime 优先于资源有效期、占位日期不提前作废、小数余额），
+#     回归 internal/upstream/credit_cycle_test.go / expiry_window_test.go。
+#   · 已取 upstream d78092832d 配套 0115（refresh time representation）：
+#     internal/auth/auth.go 的 
+efresh_succeeded_at 改用 ccountTime 读取，
+#     兼容旧导出文件的字符串/零小数/空白格式且不参与身份冲突证据；
+#     回归 internal/auth/account_fields_test.go 的
+#     TestAccountRefreshTimeCompatibility / TestAccountCompatibleStampDoesNotAuthorizeAliases。
+#   · 已按语义补取 0113（debc092a9b）的访问令牌提前过期核心（0112 的编译/语义前置）：
+#     `internal/upstream/access_expiry.go` 的 Error.AccessExpired 与 HTTPError 证据
+#     校验（`errorSignals.accessConflict/accessWait`、retry_policy、retrySeconds），
+#     `internal/pool/access_expiry.go` 的 NoteAccessExpiry / PendingAccessRefresh /
+#     AcquireAccessRefresh / NoteAccessRenewed 与 `cooldownSoftRateLocked` 拆分，
+#     scheduler 的 noteAuthFailure / taskAccessReady / checkinAll / activityGuard 接入；
+#     回归 `internal/upstream/access_expiry_test.go`。
+#   · 已按语义补取 0117（0039eaf51d）的请求级拒绝终态半边：
+#     `internal/upstream/client.go` 的 Error.RequestRejected 与 classifyResponse
+#     渠道/内容/请求拒绝分流，`http_error.go` 的 11-128/11-128 + 措辞证据校验、
+#     legacy 未引号 11-128 兼容、RedactedBody/rejectionMessage 脱敏；
+#     `sse.go` / `sse_reader.go` 拒绝帧只写一帧不追加 [DONE]；`dispatch_policy.go`
+#     拒绝纳入 StopsReplay；server 的 chat（流式/聚合）、images、videos、
+#     tool_search、applyErrorPolicy 统一走 writeRequestRejection，不罚账号、
+#     不解绑会话、不改写/重发请求；回归 `internal/upstream/channel_rejection_test.go`。
+#   · 仍留作候选：0117 的 `credit_reserve` 账单核验/原因分类重写；0113 剩余
+#     （model_busy / session_preflight / directory_identity / active_accounts 整合部分）、
+#     0116（会话同步 / 流式错误剩余部分）的网关主体与本地 fork 定制有冲突，需按语义手工移植。

@@ -128,18 +128,26 @@ git am -3 -p1 --directory=upstream /tmp/sync/0001-*.patch
 
 只做索引，明细以两份清单为准：
 
-- **需要灰度**（改选号 / 粘性 / 风控）：`M-P0-1` 11140 连坐保护、`M-P1-5` 派生粘性键、
-  `G-P1-5` → `G-P1-7` → `G-P1-6` → `G-P1-8`。
-- **中风险**（协议 / 账号健康）：`M-P1-7` 首帧注释帧、`M-P0-4` `$wbEncrypted`、
-  `M-P1-1` 导入前验活、`M-P2-10` 免费号避让 `exclusive`、`M-P2-12` 日志 / 劣化 / 选号策略、
-  `M-B-5` 401 三态、`M-B-7` global 余额三件套、`M-B-6` 活跃上报 body 形态。
+- **需要灰度**（改选号 / 粘性 / 风控）：`G-P1-5` → `G-P1-7` → `G-P1-6` → `G-P1-8`。
+- **中风险**（协议 / 账号健康）：`M-P2-10` 免费号避让 `exclusive`、`M-P2-12` 日志 / 劣化 / 选号策略、
+  `M-B-5` 401 三态、`M-B-7` global 余额三件套、`M-B-6` 活跃上报 body 形态、
+  `M-P0-4` Go 侧 `$wbEncrypted`（仅当 Go 直读桌面目录时才需要，Python 导入已落地）。
 - **要排期**（新功能 / 面板可见口径）：`M-P1-3` + `M-P2-17` 续写救援链、`D-8` 模型规则、
   `D-11` 积分语义、`M-B-1` DSML、`M-B-14` picker、`M-B-15` 思考档位策略、`M-B-17` busy、
   `M-B-21` 黄金头集。
+- **上游网关补丁候选**：workbuddy-manager v2.18–v2.19 的 `0112` / `0113`（访问令牌提前过期
+  核心）/ `0114` / `0115` 已按语义落地，`0116` 为局部；`0117` 已补请求级拒绝终态
+  （渠道/内容/通用拒绝脱敏、SSE 单帧收尾、搜索/媒体/聊天统一终止且不罚账号），
+  `credit_reserve` 账单核验/原因分类待补；`0113` 剩余（`model_busy` /
+  `session_preflight` / `directory_identity`）仍待移植；详见
+  `docs/reference/workbuddy-panel-ref.txt`。
 - **已落地**：`G-P1-1` `/v1/capacity`、`G-P1-9` models.dev 形状、会话亲和的
   `X-Conversation-ID` 键、组合选路现场（`request_logs.combo_route`）、
   `G-P1-17` `can_disable_thinking` + `off` 档位（Python 侧）、`M-P2-3` 全局
-  `models.allowed` 白名单（Python 侧）、组合容量感知选路（默认关闭开关）。
+  `models.allowed` 白名单（Python 与 Go 侧）、组合容量感知选路（默认关闭开关）、
+  misakano 清单已同步的 `M-P0-1` / `M-P0-2` / `M-P0-3` / `M-P1-1` / `M-P1-2` /
+  `M-P1-5`～`M-P1-15`（含 `M-P1-7` 首帧注释帧与派生粘性键；两份清单以
+  `upstream-sync-misakano.md` 为准）。
 - **纯追加、随时可做**：`G-P1-2` `/metrics`、`G-P1-10` `/admin/tasks/{name}/run`、
   `G-P1-11` 模型锁视图、`G-P1-14` `dump_dir`、
   `G-P1-4` `budget`、`G-P2-1` admin 审计、

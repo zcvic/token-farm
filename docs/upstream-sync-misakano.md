@@ -59,8 +59,13 @@ WorkBuddy 桌面端新版本把 auth 文件里的 `accessToken` / `refreshToken`
 - `upstream/internal/auth/auth.go` 的 `Parse` 按 `string` / `int64` 解字段，遇到
   信封直接 `storage_parse_error`；`SaveAtomic`（`:356`）只会写明文；
 - 没有 `wbencrypted.go`，全仓搜 `wbEncrypted` 0 命中；
-- Python 侧 `server/services/tencent.py:479` / `:533` 也是 `json.loads` 后直接读
-  `account.uid`，信封形态同样读不出 uid——所以**面板导入也会失败**，不只是 Go。
+- Python 侧已由 `c750af13b5` 落地：`server/platforms/workbuddy/desktop.py` 支持从
+  本机桌面端登录文件导入 `$wbEncrypted` 加密凭据，由登录器在用户本机读文件并运行
+  客户端取字段密钥，解密后以明文写入 `auths/`；Go 网关只读明文 `auths/`，因此本仓
+  拓扑下 Go 侧不需要直接解桌面端加密文件。
+- 状态：Python 侧已落地；Go 侧仍无 `wbencrypted.go`，**降级为仅在决定让 Go 直读
+  桌面目录时才做**。残留可单独评估的一项：`LoadAuthFiles` 仍是字典序，而桌面端
+  `<name>.<ts>.<pid>.<uuid>.info` 轮转备份按 mtime 升序取最新更稳。
 
 **建议动作（Go 与 Python 都要改）**
 
@@ -195,7 +200,9 @@ per-key models 三者如何叠加）。
 （再取交集，沿用密钥白名单的既有错误码）。`/v1/models`、chat / responses /
 anthropic 点名调用与 `/v1/capacity` 全部接入；DB 设置 `model_policy` 同时镜像到
 上游 `config.json` 的 `models.hidden` / `models.allowed`（仅更新出现过的键）。
-设置页模型管理里可编辑白名单；Go 侧尚未读取 `models.allowed`。
+设置页模型管理里可编辑白名单；Go 侧也已读取 `models.allowed`（
+`upstream/cmd/server/config.go` 的 `Models.Allowed` 与 `handler.go` /
+`model_access.go` 的 `modelAllowed` 已生效）。
 
 ---
 
