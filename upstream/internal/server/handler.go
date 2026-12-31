@@ -1530,12 +1530,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// gateway_hint（SSE）：成功状态 200 已开流，中途 error 帧透传时附加
 			// hint 字段（hintFn 惰性求值——正常流零开销，只有真撞到 error 帧才
 			// 组装请求上下文做判定）。
-			busyReply := false
+			var firstResponse http.ResponseWriter
 			sErr := upstream.StreamWithFirstError(w, stats, upstream.ChatRetryAfter(rc), upstream.FrameHintFunc(func() upstream.HintContext {
 				return h.hintContext(bareModel, reqHasImage)
 			}), func(first *upstream.Error) bool {
-				busyReply = h.modelBusy(w, st, dispatchRealm, bareModel, first)
-				return busyReply
+				if first.Kind.Throttled() {
+					firstResponse = w
+					return true
+				}
+				return false
 			}, upstream.WithHeadKeepalive(h.cfg.HeadKeepalive))
 			if sErr == nil {
 				noteSuccess()
@@ -1546,10 +1549,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					st.status = writeRequestRejection(nil, uerr)
 					return
 				}
-				// 已发出 SSE 头，错误帧由 StreamHint 写入。仅记录失败，不重发请求。
-				if !busyReply && !h.modelBusy(nil, st, dispatchRealm, bareModel, uerr) {
+				// 已开流时只记录失败，不重发请求或重复写入错误。
+				if !h.modelBusy(firstResponse, st, dispatchRealm, bareModel, uerr) {
 					st.status = h.noteChatFrameError(acct, bareModel, uerr, origin)
 					fail(acct.UID)
+					if firstResponse != nil {
+						// 还没有写入任何帧，复用非流式 429 响应及等待时间，不再派发。
+						rc.Close()
+						lastErr = uerr
+						break
+					}
 				}
 			} else if upstream.IsEmptyStreamError(sErr) {
 				// 上游 200 但空流（0 有效帧）：StreamHint 已写 error 帧 + [DONE]
@@ -1659,7 +1668,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	hint := upstream.NoHealthyAccountHint()
 	retryAfterSec := 0
 	var ue *upstream.Error
-	if errors.As(lastErr, &ue) {
+	hasUpstreamError := errors.As(lastErr, &ue)
+	reason := h.availability(w, realm, bareModel, ue)
+	if hasUpstreamError {
 		hint = h.hintOf(ue.Kind, ue.Msg, bareModel, reqHasImage, ue)
 		switch ue.Kind {
 		case upstream.ErrSoftRate:
@@ -1704,9 +1715,22 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			code = "model_unavailable"
 			msg = "upstream does not have this model id"
 		}
-		if s := strings.TrimSpace(ue.Msg); s != "" {
+		throttledWait := ue.Kind.Throttled() && ue.RetryAfter > 0 && ue.RetryAfter <= upstream.MaxRetryAfter
+		switch {
+		case throttledWait && (ue.Code == "429" || ue.Code == "6004" || ue.Code == "6020" || ue.Code == "14003"):
+			// 首帧及聚合错误只用最终的 Retry-After。旧正文可能携带冲突的
+			// retry_policy 和其他请求的标识，保留固定业务码供面板区分等待原因。
+			// 仅保留与实际等待头一致的重置时刻，不带回原始消息。
+			if at, ok := upstream.ParseRateReset(ue.Msg); ok && at.After(time.Now()) {
+				if wait, ok := upstream.ParseRetryAfter(w.Header()); ok && (time.Until(at)-wait).Abs() < 2*time.Second {
+					msg += " Reset at " + at.In(upstream.SoftRateResetLoc()).Format("2006-01-02 15:04:05") + " UTC+8."
+				}
+			}
+			public, _ := json.Marshal(map[string]string{"code": ue.Code, "msg": msg})
+			msg = string(public)
+		case strings.TrimSpace(ue.Msg) != "":
 			// 上游原文优先：透传 code/msg/requestId，不拼接本地前缀。
-			msg = s
+			msg = strings.TrimSpace(ue.Msg)
 		}
 	}
 	if single && ue != nil && ue.Kind == upstream.ErrSoftRate {
@@ -1723,7 +1747,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if code == "no_healthy_account" && noPick.Total > 0 && hint != "" {
 		hint += "; no_pick{" + noPick.String() + "}"
 	}
-	reason := h.availability(w, realm, bareModel, ue)
 	if lastTransportFailure && lastErr != nil && ue == nil && reason == "" {
 		reason = "upstream_unreachable"
 	}

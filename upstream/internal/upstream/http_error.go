@@ -73,11 +73,15 @@ func (e *Error) RedactedBody() string {
 	code := e.Kind.String()
 	if numericBusinessCode.MatchString(e.Code) {
 		code = e.Code
+	} else if e.Kind == ErrSoftRate {
+		code = "rate_limit_exceeded"
 	}
 	fields := map[string]any{"message": "Upstream error details redacted.", "code": code}
 	if e.Kind == ErrModelBusy {
 		fields["message"] = "Model busy."
 		fields["reason"] = e.Kind.String()
+	} else if e.Kind == ErrSoftRate && e.Code == "14003" {
+		fields["message"] = "Too many requests."
 	}
 	if e.RetryAfter > 0 && e.RetryAfter <= MaxRetryAfter {
 		fields["retry_after"] = int64((e.RetryAfter-1)/time.Second) + 1
@@ -120,9 +124,10 @@ type errorSignals struct {
 	named          ErrKind
 	revoked        bool
 	page           ErrKind
+	rate14003      bool
 	modelBusy      bool
 	otherCode      bool
-	busyWait       time.Duration
+	rateWait       time.Duration
 }
 
 func readErrorSignals(body string) errorSignals {
@@ -186,8 +191,9 @@ func responseSignals(status int, body string) errorSignals {
 				s.otherCode = false
 			}
 			s.readNode(node, true)
-			if s.modelBusy {
-				s.busyWait = modelBusyWait(node)
+			if s.rate14003 {
+				s.otherCode = s.otherCode || conflictsWithRate(node)
+				s.rateWait = providerRateWait(node)
 			}
 			s.readNested(node["data"])
 		} else if raw[0] != '[' {
@@ -199,10 +205,11 @@ func responseSignals(status int, body string) errorSignals {
 			}
 		}
 	}
-	if s.modelBusy {
+	if s.rate14003 {
 		// An error node may be nested while its retry policy is attached to
 		// the response itself. Never look inside data or another request.
-		s.busyWait = max(s.busyWait, modelBusyWait(root))
+		s.otherCode = s.otherCode || conflictsWithRate(root)
+		s.rateWait = max(s.rateWait, providerRateWait(root))
 	}
 	if s.failed || status == http.StatusUnauthorized || status == http.StatusBadRequest || status == http.StatusForbidden {
 		s.readNested(root["data"])
@@ -268,6 +275,7 @@ func (s *errorSignals) readNode(node map[string]json.RawMessage, envelope bool) 
 			}
 			if code == "14003" {
 				busyCode = true
+				s.rate14003 = true
 			}
 			switch code {
 			case "11128", "11-128":
@@ -326,7 +334,21 @@ func (s *errorSignals) readNode(node map[string]json.RawMessage, envelope bool) 
 	}
 }
 
-func modelBusyWait(node map[string]json.RawMessage) time.Duration {
+// 正常输出、明确成功标记或不同的拒绝原因，均不能仅凭 14003 建立冷却。
+func conflictsWithRate(node map[string]json.RawMessage) bool {
+	switch string(node["choices"]) {
+	case "", "[]", "null":
+	default:
+		return true
+	}
+	switch string(node["reason"]) {
+	case "", "null", `""`, `"model_busy"`:
+		return string(node["success"]) == "true"
+	}
+	return true
+}
+
+func providerRateWait(node map[string]json.RawMessage) time.Duration {
 	var policy struct {
 		Wait json.RawMessage `json:"retry_after"`
 	}
@@ -525,7 +547,10 @@ func bearerFailure(field string) ErrKind {
 // HTTPError classifies HTTP and embedded business failures before truncation.
 // Only nonzero business codes or explicit errors turn a 2xx into a failure.
 func HTTPError(status int, header http.Header, body string) *Error {
-	signals := responseSignals(status, body)
+	return responseSignals(status, body).httpError(status, header, body)
+}
+
+func (signals errorSignals) httpError(status int, header http.Header, body string) *Error {
 	if status < 400 && !signals.failed {
 		return nil
 	}
@@ -538,6 +563,13 @@ func HTTPError(status int, header http.Header, body string) *Error {
 		}
 	}
 	kind := classifyResponse(classificationStatus, body, signals, header)
+	// #617：纯 14003 也是明确的频控业务码。只有同节点有容量提示才
+	// 按模型繁忙处理，其余保留已有拒绝、认证和计费分类的优先级。
+	rate14003 := signals.rate14003 && !signals.otherCode &&
+		(status >= 200 && status < 300 || status == http.StatusBadRequest || status == http.StatusTooManyRequests)
+	if kind == ErrClient && rate14003 {
+		kind = ErrSoftRate
+	}
 	if kind == ErrNone {
 		kind = ErrClient
 	}
@@ -547,13 +579,13 @@ func HTTPError(status int, header http.Header, body string) *Error {
 		body = ""
 	}
 	e := &Error{Kind: kind, Status: status, Code: signals.code}
-	if kind == ErrModelBusy {
+	if kind == ErrModelBusy || kind == ErrSoftRate && rate14003 {
 		e.Code = "14003"
 		// Do not take a request-wide wait from echoed data or free-form text.
 		if delay, ok := ParseRetryAfter(header); ok {
 			e.RetryAfter = delay
 		} else {
-			e.RetryAfter = signals.busyWait
+			e.RetryAfter = signals.rateWait
 		}
 	} else {
 		e.RetryAfter = retryWait(header, body)

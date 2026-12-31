@@ -17,7 +17,7 @@ import (
 )
 
 // HTTP 200 的 SSE 也可能带 Retry-After。只保留经校验的秒数，不持有响应头，
-// 仅在后续读到确切的模型繁忙错误帧时应用。
+// 仅在后续读到明确的限流、排队或模型繁忙错误帧时应用。
 type chatRetryBody struct {
 	io.ReadCloser
 	wait time.Duration
@@ -32,10 +32,20 @@ func ChatRetryAfter(r io.Reader) time.Duration {
 }
 
 func (frame *chatEvent) applyRetryHeader(wait time.Duration) {
-	if e := frame.failure; e != nil && e.Kind == ErrModelBusy && wait > 0 && wait <= MaxRetryAfter {
+	e := frame.failure
+	if e == nil || !e.Kind.Throttled() {
+		return
+	}
+	if wait > 0 && wait <= MaxRetryAfter {
 		e.RetryAfter = wait
+	}
+	if e.Kind == ErrModelBusy || e.Kind == ErrSoftRate && e.Code == "14003" {
 		e.Msg = e.RedactedBody()
 		frame.data = e.Msg
+	} else if e.RetryAfter > 0 && e.RetryAfter <= MaxRetryAfter {
+		// 只发一个可信等待值。原帧的 retry_policy 可能给出不同时间，
+		// 也可能带上其他请求的标识。内部仍保留原错误用于模型冷却判断。
+		frame.data = e.RedactedBody()
 	}
 }
 
@@ -704,7 +714,7 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 }
 
 // StreamWithFirstError 允许调用方在首个事件就是明确错误时，直接写入带状态码的
-// HTTP 响应。返回 true 表示已写回，仍向调用方返回原始分类。心跳也算已开流。
+// HTTP 响应。回调返回 true 表示由调用方处理，流不再写入。心跳也算已开流。
 func StreamWithFirstError(w http.ResponseWriter, r io.Reader, retryAfter time.Duration, hintFn func(string) string, firstError func(*Error) bool, opts ...StreamOption) error {
 	var o streamOptions
 	for _, opt := range opts {

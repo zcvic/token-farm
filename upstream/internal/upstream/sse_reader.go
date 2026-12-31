@@ -182,6 +182,7 @@ func classifySSEFrame(data string, obj map[string]any, namedError bool) chatEven
 	if !namedError && !hasError && obj["code"] == nil && obj["errCode"] == nil && obj["error_code"] == nil {
 		return clean
 	}
+	choices, _ := obj["choices"].([]any)
 	if _, ok := obj["choices"]; ok {
 		obj = maps.Clone(obj)
 		delete(obj, "choices")
@@ -193,7 +194,12 @@ func classifySSEFrame(data string, obj map[string]any, namedError bool) chatEven
 		b, _ := json.Marshal(obj)
 		data = string(b)
 	}
-	ue := HTTPError(http.StatusOK, nil, data)
+	signals := responseSignals(http.StatusOK, data)
+	// choices 已从对外错误中去除，但混合输出仍不能作为 14003 的独立限流证据。
+	if len(choices) != 0 {
+		signals.otherCode = true
+	}
+	ue := signals.httpError(http.StatusOK, nil, data)
 	if ue == nil {
 		return clean
 	}
