@@ -1967,5 +1967,19 @@ efresh_succeeded_at 改用 ccountTime 读取，
 #     writeAuthFailure/writeSearchAuthFailure 对提前过期回 Retry-After；
 #     `internal/pool/state.go` 在 sessionDead 失败时标记 expiredAccess.refused、
 #     成功时清 renewed 的过期标记。回归 `internal/server/access_expiry_test.go`。
-#   · 仍留作候选：0116（会话同步 / 流式错误剩余部分）的网关主体与本地 fork 定制有
-#     冲突，需按语义手工移植。
+#   · 已按语义补取 0116（f00c1c3d0b）的 #617/#440 后续半边：
+#     `internal/upstream/http_error.go` 拆分 errorSignals.httpError，新增 rate14003 /
+#     rateWait / conflictsWithRate / providerRateWait（纯 14003 无容量提示按 ErrSoftRate，
+#     有冲突证据保持原分类；RedactedBody 对 ErrSoftRate 输出 rate_limit_exceeded），
+#     `sse.go` 的 applyRetryHeader 覆盖 Throttled() 且只发可信等待值，`sse_reader.go`
+#     的 choices 混合输出不算 14003 限流证据；`server/handler.go` 流式首帧 Throttled
+#     直接回非流式 429、末端消息只对 429/6004/6020/14003 用最终 Retry-After 构造
+#     脱敏正文（11134 等其他 throttled 仍保留原文透传）；`internal/pool/availability.go`
+#     把可恢复阻塞判据扩到 model_missing/busy，忙位不继承其他成员截止时间。
+#     回归 `internal/upstream/rate_issue617_followup_test.go`、
+#     `internal/server/rate_issue617_followup_test.go`、
+#     `internal/pool/availability_issue440_followup_test.go`、
+#     `internal/server/availability_issue440_followup_test.go`。
+#     · 未取：0116 的 client.go 408 归类调整（本仓 #440 已统一把 408 归 ErrAuthGateway）；
+#       0116 的 auth/account_fields（expiry）、status 快照（StatusSnapshot）、
+#       scheduler 回环测试等剩余部分留作候选，与本地 fork 定制或缺失底座冲突。
