@@ -564,6 +564,9 @@ class MoBookAdapter(GatewayAdapter):
         base = self._base_url(account)
         if base and base != C.GATEWAY:
             out['base_url'] = base
+        chat_base = client.identity.normalize_base_url(account.get('apiKeyBaseUrl'))
+        if chat_base:
+            out['chat_base_url'] = chat_base
         env = str(account.get('environment') or '').strip()
         if env:
             out['environment'] = env
@@ -987,6 +990,9 @@ class MoBookAdapter(GatewayAdapter):
                     default_model = str(config.get('defaultModel') or '').strip()
                     if default_model:
                         patch['defaultModel'] = default_model
+                    chat_base = client.identity.normalize_base_url(config.get('baseUrl'))
+                    if chat_base:
+                        patch['apiKeyBaseUrl'] = chat_base
                     provider_models = _compact_provider_models(
                         config.get('models'))
                     if provider_models:

@@ -30,8 +30,8 @@ from server import config, db
 from server.platforms import registry
 from server.platforms.base import PlatformError
 from server.platforms.mobook import adapter as mobook_singleton
-from server.platforms.mobook import (catalog, client, constants as C, desktop,
-                                    store)
+from server.platforms.mobook import (catalog, client, client_identity as identity,
+                                    constants as C, desktop, store)
 from server.platforms.mobook.adapter import MoBookAdapter
 
 _KEY = 'dcg-abcdefghijklmnop'
@@ -1812,6 +1812,91 @@ class MoBookGrowthTaskExpiredRunTest(unittest.TestCase):
                 asyncio.run(self.adapter.run_task(
                     'mb_1', 'complete_task', task_id='44'))
         self.assertEqual(caught.exception.code, 'task_expired')
+
+
+class MoBookClientIdentityTest(unittest.TestCase):
+    """官方桌面端内置 DSH 的对话身份与账号 baseUrl（mobook 0.9.6）。"""
+
+    def test_chat_uses_official_dsh_headers_body_and_chat_base_url(self) -> None:
+        seen: dict = {}
+
+        async def fake_chat_json(url, *, headers, body, **kwargs):
+            seen.update(url=url, headers=headers, body=body)
+            return {'choices': [{'message': {'content': 'ok'}}]}
+
+        payload = {
+            'model': 'mobook/booksgpt',
+            'messages': [{'role': 'user', 'content': 'hi'}],
+            'stream': False,
+            'max_tokens': 100,
+            'top_p': 0.9,
+            'response_format': {'type': 'json_object'},
+            'parallel_tool_calls': True,
+        }
+        with mock.patch.object(client.gw, 'chat_json', new=fake_chat_json):
+            asyncio.run(client.chat(
+                {'key': _KEY, 'chat_base_url': 'https://autoroute.mobook.me/v1/'},
+                payload))
+        self.assertEqual(seen['url'],
+                         'https://autoroute.mobook.me/v1/chat/completions')
+        headers = seen['headers']
+        self.assertEqual(headers['authorization'], f'Bearer {_KEY}')
+        self.assertEqual(headers['content-type'], 'application/json')
+        self.assertEqual(headers['accept'], 'application/json')
+        self.assertTrue(headers['user-agent'].startswith(
+            'deepseek-harness/0.3.0-rc.2 '
+            '(+https://github.com/deepseek-ai/deepseek-harness) dsh-profile/mobook'))
+        self.assertNotIn('magpie/', headers['user-agent'])
+        body = seen['body']
+        self.assertEqual(body['model'], 'booksgpt')
+        self.assertIs(body['stream'], False)
+        self.assertIs(body['store'], False)
+        self.assertEqual(body['max_completion_tokens'], 100)
+        self.assertEqual(body['messages'], payload['messages'])
+        for dropped in ('max_tokens', 'top_p', 'response_format',
+                        'parallel_tool_calls'):
+            self.assertNotIn(dropped, body)
+        self.assertEqual(payload['model'], 'mobook/booksgpt')
+
+    def test_chat_body_projection_stream_options(self) -> None:
+        body = identity.chat_body({
+            'model': 'booksgpt', 'stream': True, 'max_completion_tokens': '64',
+            'temperature': 0.2, 'tools': [{'type': 'function'}],
+            'tool_choice': 'auto', 'stop': ['x'], 'reasoning_effort': 'high',
+        })
+        self.assertIs(body['stream'], True)
+        self.assertEqual(body['stream_options'], {'include_usage': True})
+        self.assertEqual(body['max_completion_tokens'], 64)
+        self.assertEqual(body['temperature'], 0.2)
+        self.assertEqual(body['tools'], [{'type': 'function'}])
+        self.assertEqual(body['tool_choice'], 'auto')
+        self.assertEqual(body['stop'], ['x'])
+        self.assertEqual(body['reasoning_effort'], 'high')
+
+    def test_base_url_validation_and_fallback(self) -> None:
+        self.assertEqual(identity.normalize_base_url('https://autoroute.mobook.me/v1/'),
+                         'https://autoroute.mobook.me/v1')
+        self.assertEqual(identity.normalize_base_url('https://model-gateway.shuwenda.com/v1'),
+                         'https://model-gateway.shuwenda.com/v1')
+        for bad in ('http://autoroute.mobook.me/v1', 'https://evil.example/v1',
+                    'https://mobook.me/v1?x=1', 'https://mobook.me/v1#x',
+                    'https://user:pass@mobook.me/v1', ''):
+            self.assertEqual(identity.normalize_base_url(bad), '', bad)
+        self.assertEqual(client._chat_gateway(
+            {'key': _KEY, 'chat_base_url': 'https://evil.example/v1'}),
+            C.MODEL_GATEWAY)
+        self.assertEqual(client._chat_gateway(
+            {'key': _KEY, 'chat_base_url': 'https://autoroute.mobook.me/v1'}),
+            'https://autoroute.mobook.me/v1')
+
+    def test_adapter_auth_passes_chat_base_url(self) -> None:
+        adapter = MoBookAdapter()
+        auth = adapter._auth({'apiKey': _KEY,
+                              'apiKeyBaseUrl': 'https://autoroute.mobook.me/v1/'})
+        self.assertEqual(auth['chat_base_url'], 'https://autoroute.mobook.me/v1')
+        auth = adapter._auth({'apiKey': _KEY,
+                              'apiKeyBaseUrl': 'https://evil.example/v1'})
+        self.assertNotIn('chat_base_url', auth)
 
 
 if __name__ == '__main__':

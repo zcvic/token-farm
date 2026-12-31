@@ -349,3 +349,22 @@
 #     Key），不影响「已有 Key 账号」的对话 / 签到 / 任务；只有纯网页 Cookie 账号
 #     想自动发现 Key 时走不通，回落网页智能体会话即可。
 
+# 2026-12-31 同步（magpie-community/plugins 5ecd00641d..816f954a64）
+#   · 已取 `31b9b83c72`（mobook 0.9.6）：对话请求按官方桌面客户端内置 DSH 的形状发：
+#       - 头只带 authorization / content-type / accept / user-agent，UA 是
+#         `deepseek-harness/<ver> (+https://github.com/deepseek-ai/deepseek-harness)
+#         dsh-profile/mobook`（可用 MOBOOK_CLIENT_DSH_VERSION 覆盖）；不再带调用方
+#         的 `magpie/` UA（墨宝边缘会 405）或其它自定义头；
+#       - 请求体投影成 pi-ai openai-completions 字段集：model / messages / stream /
+#         stream_options.include_usage / store=false / max_completion_tokens（由
+#         max_tokens 改写）/ temperature / tools / tool_choice / stop /
+#         reasoning_effort；top_p / 惩罚项 / response_format / parallel_tool_calls 等
+#         不发；模型 id 去掉 `mobook/` 前缀；
+#       - 账号 API Key 配置里的 `baseUrl` 只接受 https://mobook.me / shuwenda.com 及
+#         子域（无 query/hash/凭据），作为对话 base（autoroute）；模型目录仍走
+#         model-gateway；非对话 GET 只带 authorization + accept。
+#     落点 server/platforms/mobook/client_identity.py、client.py、adapter.py；回归
+#     test_platform_mobook_adapter.py::MoBookClientIdentityTest。
+#   · **未取** `1ab9878645`（opencode2 变体 settings 透传 SDK）：无 Node 插件运行时，
+#     0 取；其余 32 条自动跳过（不在 watch 路径）。
+

@@ -32,6 +32,7 @@ from ... import config
 from .. import openai_gateway as gw
 from ..base import PlatformError
 from ..creditcooling import is_quota_message
+from . import client_identity as identity
 from . import constants as C
 
 __all__ = ['sign_of', 'chat', 'open_chat', 'fetch_models', 'fetch_balance',
@@ -205,6 +206,15 @@ def _model_gateway(auth: object = None) -> str:
     if _environment(data) == 'test':
         return C.TEST_MODEL_GATEWAY
     return C.MODEL_GATEWAY
+
+
+def _chat_gateway(auth: object = None) -> str:
+    """对话优先走账号 API Key 配置里的 baseUrl（官方桌面端的 autoroute）。"""
+    data = auth if isinstance(auth, dict) else {}
+    base = identity.normalize_base_url(data.get('chat_base_url'))
+    if base:
+        return base
+    return _model_gateway(auth)
 
 
 def _web_ctx(auth: object) -> dict:
@@ -391,12 +401,23 @@ def _quota_content(data: object) -> str:
 
 # ── 模型网关（OpenAI 兼容）─────────────────────────────────
 def _gw_headers(api_key: str) -> dict[str, str]:
+    # 非对话请求只带鉴权与 accept，不带调用方的其它头。
     return {
         'Authorization': f'Bearer {api_key}',
         'Accept': 'application/json',
-        'Content-Type': 'application/json',
-        'User-Agent': C.UA,
     }
+
+
+def _chat_headers(api_key: str, *, stream: bool) -> dict[str, str]:
+    return identity.chat_headers(api_key, stream=stream)
+
+
+def _chat_payload(payload: dict) -> dict:
+    body = identity.chat_body(payload)
+    model = body.get('model')
+    if isinstance(model, str) and model.startswith('mobook/'):
+        body['model'] = model[len('mobook/'):]
+    return body
 
 
 def _parse_models(payload: object) -> list[dict]:
@@ -428,9 +449,11 @@ async def chat(auth: object, payload: dict, *, proxy: str | None = None,
     """非流式对话：有 API Key 走模型网关，否则走网页智能体会话。"""
     key = _auth_key(auth)
     if key:
+        body = _chat_payload(payload)
         try:
-            data = await gw.chat_json(_model_gateway(auth) + C.CHAT_PATH,
-                                      headers=_gw_headers(key), body=payload,
+            data = await gw.chat_json(_chat_gateway(auth) + C.CHAT_PATH,
+                                      headers=_chat_headers(key, stream=body['stream']),
+                                      body=body,
                                       proxy=proxy, timeout=timeout,
                                       lane='mobook', label='MoBook')
         except PlatformError as exc:
@@ -580,11 +603,12 @@ async def open_chat(auth: object, payload: dict, *, proxy: str | None = None,
     """流式对话：模型网关原样透传，网页会话按轮询增量合成 SSE。"""
     key = _auth_key(auth)
     if key:
-        headers = {**_gw_headers(key), 'Accept': 'text/event-stream'}
+        body = _chat_payload(payload)
+        headers = _chat_headers(key, stream=True)
         try:
             response = await gw.open_stream(
-                _model_gateway(auth) + C.CHAT_PATH, headers=headers,
-                body=payload, proxy=proxy, idle_timeout=idle_timeout,
+                _chat_gateway(auth) + C.CHAT_PATH, headers=headers,
+                body=body, proxy=proxy, idle_timeout=idle_timeout,
                 lane='mobook', label='MoBook')
         except PlatformError as exc:
             raise _map_gateway_error(exc, secrets=(key,)) from exc
@@ -1460,8 +1484,8 @@ def _normalize_api_key_config(data: object) -> dict | None:
         rows = data.get('models')
     return {
         'apiKey': key,
-        'baseUrl': str((provider or {}).get('baseUrl') or '').strip()
-        if isinstance(provider, dict) else '',
+        'baseUrl': identity.normalize_base_url(
+            (provider or {}).get('baseUrl') if isinstance(provider, dict) else ''),
         'api': str((provider or {}).get('api') or '').strip()
         if isinstance(provider, dict) else '',
         'defaultModel': str(data.get('defaultModel') or '').strip(),
