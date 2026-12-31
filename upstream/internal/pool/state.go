@@ -496,7 +496,7 @@ func (p *Pool) Status(uid string) (Status, bool) {
 	if !ok {
 		return Status{}, false
 	}
-	return p.statusOf(uid, e), true
+	return p.statusOf(uid, e, time.Now()), true
 }
 
 // AuthByUID 返回账号的完整凭证（给调度器/运维接口用）。
@@ -663,10 +663,57 @@ func (p *Pool) servableLocked(realm string) bool {
 	return false
 }
 
+// StatusCounts 与 CountsDetailed 同口径。满载属于健康账号的子集，固定接单名额不改变健康分类。
+type StatusCounts struct {
+	Total        int `json:"total"`
+	Healthy      int `json:"healthy"`
+	Cooling      int `json:"cooling"`
+	Disabled     int `json:"disabled"`
+	InFlightFull int `json:"in_flight_full"`
+}
+
+func (c *StatusCounts) add(row *Status, limit int) {
+	c.Total++
+	switch {
+	case row.Disabled || row.ManualDisabled || row.RealmUnavailable:
+		c.Disabled++
+	case row.Cooling:
+		c.Cooling++
+	default:
+		c.Healthy++
+		if limit > 0 && row.InFlight >= limit {
+			c.InFlightFull++
+		}
+	}
+}
+
+type StatusSnapshot struct {
+	Accounts []Status
+	Counts   StatusCounts
+	CN       StatusCounts
+	Global   StatusCounts
+	Single   SingleAccountStatus
+	Active   ActiveAccountStatus
+}
+
+// StatusSnapshot 一次读锁下从同一批行汇总，避免目录热加载把总数、分版计数和名单切到不同批次。
+func (p *Pool) StatusSnapshot() StatusSnapshot {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	now := time.Now()
+	s := StatusSnapshot{Single: p.singleStatusLocked(now), Active: p.activeStatusLocked()}
+	s.Accounts = p.listLocked(now, &s)
+	return s
+}
+
 // List 返回所有账号状态（按 UID 排序，稳定输出）。
 func (p *Pool) List() []Status {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
+	return p.listLocked(time.Now(), nil)
+}
+
+func (p *Pool) listLocked(now time.Time, summary *StatusSnapshot) []Status {
 	uids := make([]string, 0, len(p.byUID))
 	for uid := range p.byUID {
 		uids = append(uids, uid)
@@ -674,14 +721,26 @@ func (p *Pool) List() []Status {
 	sort.Strings(uids)
 	out := make([]Status, 0, len(uids))
 	for _, uid := range uids {
-		out = append(out, p.statusOf(uid, p.byUID[uid]))
+		e := p.byUID[uid]
+		row := p.statusOf(uid, e, now)
+		out = append(out, row)
+		if summary != nil {
+			limit := p.inFlightLimit(e)
+			summary.Counts.add(&row, limit)
+			switch row.Realm {
+			case "cn":
+				summary.CN.add(&row, limit)
+			case "global":
+				summary.Global.add(&row, limit)
+			}
+		}
 	}
 	return out
 }
-func (p *Pool) statusOf(uid string, e *entry) Status {
+
+func (p *Pool) statusOf(uid string, e *entry, now time.Time) Status {
 	// 只取池内此刻已加载的会话。目录可能已有更新，持久化的回滚水位也可能属于上次登录。
 	timing := e.observeSession(e.a)
-	now := time.Now()
 	failures, _ := e.failuresAfterRefresh(timing, now)
 	// reason 过期清理：非 disabled 账号若 until 已过期/零值，reason 清空（与落盘
 	// 清理 cooledReasonLocked 同口径）。disabled 账号的 reason 是禁用原因，保留。

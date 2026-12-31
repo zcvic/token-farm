@@ -102,7 +102,10 @@ func (p *Pool) SingleRealm(realm string) string {
 func (p *Pool) SingleStatus() SingleAccountStatus {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	now := time.Now()
+	return p.singleStatusLocked(time.Now())
+}
+
+func (p *Pool) singleStatusLocked(now time.Time) SingleAccountStatus {
 	status := func(realm string) SingleAccountState {
 		st := SingleAccountState{State: "idle"}
 		if !p.singleAccount {

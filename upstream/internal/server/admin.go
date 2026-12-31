@@ -19,8 +19,7 @@ import (
 	"workbuddy2api/internal/pool"
 )
 
-func (h *Handler) accountStatuses() []pool.Status {
-	accounts := h.cfg.Pool.List()
+func (h *Handler) accountStatuses(accounts []pool.Status) []pool.Status {
 	if h.cfg.AdminEnabled {
 		for i := range accounts {
 			// 仅标识支持该操作。是否能确认当前凭据由 revive 时的文件复核决定。

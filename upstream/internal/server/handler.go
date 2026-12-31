@@ -362,7 +362,7 @@ func (h *Handler) healthz(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
-	total, healthy, cooling, disabled, inFlightFull := h.cfg.Pool.CountsDetailed()
+	snap := h.cfg.Pool.StatusSnapshot()
 	sticky := 0
 	if h.cfg.StickyCount != nil {
 		sticky = h.cfg.StickyCount()
@@ -378,19 +378,19 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 	// realm_totals 按域分组的计数汇总（双 realm 并存时运维一眼看到各域可用性）：
 	// 只新增字段，既有 total/healthy/cooling/disabled/in_flight_full 汇总键不变（零回归）。
 	writeJSON(w, http.StatusOK, map[string]any{
-		"accounts":            h.accountStatuses(),
-		"single_account":      h.cfg.Pool.SingleStatus(),
-		"active_accounts":     h.cfg.Pool.ActiveStatus(),
+		"accounts":            h.accountStatuses(snap.Accounts),
+		"single_account":      snap.Single,
+		"active_accounts":     snap.Active,
 		"prompt_reload":       h.cfg.PromptReload && h.cfg.ModelRules != nil,
 		"prompt_reload_error": h.cfg.PromptReload && h.cfg.ModelRules != nil && h.cfg.ModelRules.ReloadFailed(),
-		"total":               total,
-		"healthy":             healthy,
-		"cooling":             cooling,
-		"disabled":            disabled,
-		"in_flight_full":      inFlightFull,
+		"total":               snap.Counts.Total,
+		"healthy":             snap.Counts.Healthy,
+		"cooling":             snap.Counts.Cooling,
+		"disabled":            snap.Counts.Disabled,
+		"in_flight_full":      snap.Counts.InFlightFull,
 		"realm_totals": map[string]map[string]int{
-			"cn":     countsMapFrom(h.cfg.Pool.CountsDetailedForRealm("cn")),
-			"global": countsMapFrom(h.cfg.Pool.CountsDetailedForRealm("global")),
+			"cn":     countsMapFrom(snap.CN),
+			"global": countsMapFrom(snap.Global),
 		},
 		"sticky_sessions": sticky,
 		"redis_mode":      redisMode,
@@ -402,14 +402,14 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// countsMapFrom 把 CountsDetailed 五元组编码为 /status realm_totals 的字段对象。
-func countsMapFrom(total, healthy, cooling, disabled, inFlightFull int) map[string]int {
+// countsMapFrom 把 StatusSnapshot 的分组计数编码为 /status realm_totals 的字段对象。
+func countsMapFrom(c pool.StatusCounts) map[string]int {
 	return map[string]int{
-		"total":          total,
-		"healthy":        healthy,
-		"cooling":        cooling,
-		"disabled":       disabled,
-		"in_flight_full": inFlightFull,
+		"total":          c.Total,
+		"healthy":        c.Healthy,
+		"cooling":        c.Cooling,
+		"disabled":       c.Disabled,
+		"in_flight_full": c.InFlightFull,
 	}
 }
 

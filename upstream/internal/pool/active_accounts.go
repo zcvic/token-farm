@@ -23,6 +23,10 @@ type ActiveAccountStatus struct {
 func (p *Pool) ActiveStatus() ActiveAccountStatus {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
+	return p.activeStatusLocked()
+}
+
+func (p *Pool) activeStatusLocked() ActiveAccountStatus {
 	count := func(realm string) int {
 		if p.singleAccount {
 			if p.primaryLocked(realm) != nil || (p.primary[realm] != "" && p.heldStateLocked(realm) != "") {
