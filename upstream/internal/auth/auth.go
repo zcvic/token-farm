@@ -513,7 +513,7 @@ func Parse(raw []byte) (*Auth, error) {
 	if strings.TrimSpace(a.AccessToken) == "" {
 		return nil, fmt.Errorf("parse_error: missing accessToken")
 	}
-	if refreshed, ok := aliasTime(probe["refresh_succeeded_at"], false); ok && refreshed > 0 {
+	if refreshed, ok := accountTime(probe["refresh_succeeded_at"]); ok && refreshed > 0 {
 		a.RefreshSucceededAt = refreshed
 	}
 	a.storedTokens = a.tokenVersion()

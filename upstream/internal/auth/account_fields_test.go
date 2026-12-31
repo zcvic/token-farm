@@ -274,3 +274,64 @@ func TestAccountExpiryRejectsLossyValues(t *testing.T) {
 		}
 	}
 }
+
+// #623 旧导出文件的 refresh_succeeded_at 可能是字符串或带零小数，且可能带空白。
+// 它们不参与身份/冲突证据，但必须能无损还原，不能让账号因此被判成状态未知。
+func TestAccountRefreshTimeCompatibility(t *testing.T) {
+	for _, tc := range []struct {
+		stamp string
+		want  int64
+	}{
+		{"1700000000", 1700000000},
+		{"1700000000.0", 1700000000},
+		{"1700000000123.000", 1700000000},
+		{`" 1700000000 "`, 1700000000},
+		{`"\t1700000000999\r\n"`, 1700000000},
+		{`"001700000000"`, 1700000000},
+		{"253402300799999.0", 253402300799},
+		{"253402300800000.0", 0},
+		{"0.0", 0},
+		{"-1700000000.0", 0},
+		{"1700000000.00000000000001", 0},
+		{"1700000000123.1", 0},
+		{"17e8", 0},
+		{"1.700000000e9", 0},
+		{`" 1700000000.0 "`, 0},
+		{`" +1700000000 "`, 0},
+		{`" 1_700_000_000 "`, 0},
+		{`" 17e8 "`, 0},
+		{`" 17 00000000 "`, 0},
+		{`" \"1700000000\" "`, 0},
+		{`"  "`, 0},
+		{`" 00000000001700000000 "`, 0},
+		{"true", 0},
+		{"null", 0},
+	} {
+		for _, prefix := range []string{
+			`{"uid":"u","accessToken":"fixture",`,
+			`{"account":{"uid":"u"},"auth":{"accessToken":"fixture"},`,
+		} {
+			raw := prefix + `"refresh_succeeded_at":` + tc.stamp + "}"
+			a, err := Parse([]byte(raw))
+			if err != nil || a.RefreshSucceededAt != tc.want {
+				t.Errorf("timestamp %q: wanted %d, parse error %v", tc.stamp, tc.want, err)
+			}
+		}
+	}
+}
+
+func TestAccountCompatibleStampDoesNotAuthorizeAliases(t *testing.T) {
+	for _, stamp := range []string{"1600000000.0", `" 1600000000 "`} {
+		if _, ok := aliasTime(json.RawMessage(stamp), false); ok {
+			t.Fatalf("timestamp %q unexpectedly accepted as identity evidence", stamp)
+		}
+		raw := `{"account":{"uid":"u"},"auth":{"accessToken":"current","refreshToken":"current-rt","expiresAt":1600003600},"access_token":"old","expires_at":1599000000,"refresh_succeeded_at":` + stamp + "}"
+		if a, err := Parse([]byte(raw)); a != nil || !errors.Is(err, errAccountConflict) {
+			t.Fatalf("accepted conflicting credential aliases for %q", stamp)
+		}
+		raw = `{"account":{"uid":"u"},"auth":{"accessToken":"current","refresh_succeeded_at":` + stamp + `},"refreshSucceededAt":` + stamp + "}"
+		if a, err := Parse([]byte(raw)); err != nil || a.RefreshSucceededAt != 0 {
+			t.Fatalf("used a non-canonical timestamp for %q", stamp)
+		}
+	}
+}
