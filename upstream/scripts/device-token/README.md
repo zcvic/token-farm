@@ -66,7 +66,7 @@ node scripts/device-token/generate.cjs --sdk <sdk> --out <file> \
   --push http://127.0.0.1:7863 --api-key <面板 api_key> --uid <uid> --ttl 600
 ```
 
-参数：`--channel 109144`（CN 默认）、`--product WorkBuddy`、`--version 5.13.2`、
+参数：`--channel 109144`（CN 默认）、`--product WorkBuddy`、`--version 5.14.2`、
 `--timeout-ms 15000`。也可以用环境变量 `WB_TURING_SDK_DIR` 等。脚本只打印令牌长度，不打印正文。
 
 #### Windows

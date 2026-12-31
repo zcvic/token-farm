@@ -14,19 +14,19 @@ const (
 	// defaultClientVersionCN / defaultClientVersionGlobal 出站 WorkBuddy 客户端版本段
 	// （UA 的 `WorkBuddy/<ver>` 与白名单头组的 X-IDE-Version）。
 	//
-	// 取值来自官方分发包（2026-12-25 复核：CN 5.13.2 / GL 5.13.4 拆包 + 真机抓包双证）：
+	// 取值来自官方分发包（2026-12-25 复核：CN 5.13.2 / GL 5.13.4 拆包 + 真机抓包双证；
+	// 2026-12-31 本机安装包复核 CN 5.14.2 / CLI 2.191.1，GL 未安装新包保持 5.13.4）：
 	//
-	//	国内版 WorkBuddy    5.13.2（endpoint www.workbuddy.cn）
+	//	国内版 WorkBuddy    5.14.2（endpoint www.workbuddy.cn）
 	//	国际版 WorkBuddy AI 5.13.4（endpoint www.workbuddy.ai）
 	//
-	// 两侧 5.13.x 协议代码同源，CLI 版本也并档到 2.185.0。
 	// config upstream.client_version 可覆盖（空 = 按 realm 取内置默认）。
-	defaultClientVersionCN     = "5.13.2"
+	defaultClientVersionCN     = "5.14.2"
 	defaultClientVersionGlobal = "5.13.4"
 	// defaultCliVersion* 出站 UA 中 `CLI/<ver>` 段版本 = 各分发包内置的
-	// @genie/agent-cli，**随包走**：CN 5.13.2 / GL 5.13.4 都是 2.185.0。
+	// @genie/agent-cli，**随包走**：CN 5.14.2 为 2.191.1；GL 5.13.4 仍 2.185.0。
 	// config upstream.cli_version 可覆盖（空 = 按 realm 取默认）。
-	defaultCliVersionCN     = "2.185.0"
+	defaultCliVersionCN     = "2.191.1"
 	defaultCliVersionGlobal = "2.185.0"
 
 	// defaultClientIdentityPlatform / defaultClientIdentityProduct 桌面端

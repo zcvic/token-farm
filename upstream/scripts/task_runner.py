@@ -423,9 +423,9 @@ def desktop_fingerprint(auth):
         "username": auth.get("nick", ""), "userNickname": auth.get("nick", ""),
         "product": "SaaS", "releaseDate": 1794502169764,
         "commit": "ecace0f7028166695994300182295329b8b95449",
-        "ideName": "WorkBuddy", "ideType": "WorkBuddy", "ideVersion": "5.11.3",
+        "ideName": "WorkBuddy", "ideType": "WorkBuddy", "ideVersion": tc.CLIENT_VERSION,
         "machineId": derive_id(auth, "machine"), "sessionId": derive_id(auth, "session"),
-        "extName": "workbuddy-desktop", "extVersion": "5.11.3",
+        "extName": "workbuddy-desktop", "extVersion": tc.CLIENT_VERSION,
         "os": "win32", "arch": "x64", "osVersion": "10.0.26220",
         "cpuCores": 20, "memorySize": 24,
         "timestamp": now, "presentAt": now,
@@ -442,7 +442,7 @@ def _desktop_headers(auth):
         "X-Product": "SaaS",
         "X-Request-ID": derive_id(auth, "req") + str(time.time_ns() % 1000000),
         "X-User-Id": auth["uid"],
-        # 5.11.3 桌面端新增的 X-Client-* 三头（国内版恒同现）。
+        # 桌面端 X-Client-* 三头（国内版恒同现）。
         "X-Client-Version": tc.CLIENT_VERSION,
         "X-Client-Platform": "windows",
         "X-Client-Product": "WorkBuddy",

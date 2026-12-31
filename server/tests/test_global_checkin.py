@@ -148,7 +148,7 @@ class GlobalCheckinRequestTest(unittest.TestCase):
     def test_cn_keeps_existing_billing_headers(self) -> None:
         cn_auth = dict(GLOBAL_AUTH, domain='www.codebuddy.cn', realm='cn')
         h = realm.checkin_headers('cn', cn_auth)
-        self.assertEqual(h['User-Agent'], 'WorkBuddy/5.13.2')
+        self.assertEqual(h['User-Agent'], 'WorkBuddy/5.14.2')
         self.assertEqual(h['X-CodeBuddy-Request'], '1')
         self.assertEqual(h['Origin'], 'https://www.codebuddy.cn')
         self.assertRegex(h.get('X-Machine-ID', ''), r'^[0-9a-f]{36}$')

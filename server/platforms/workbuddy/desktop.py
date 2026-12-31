@@ -7,7 +7,7 @@
   · 国内版：`%LOCALAPPDATA%\\CodeBuddyExtension\\Data\\Public\\auth\\workbuddy-desktop.info`
   · 国际版：`%LOCALAPPDATA%\\CodeBuddyExtension\\Data\\Public\\auth\\workbuddy-desktop-ai.info`
 
-新版客户端（实测 5.13.2）还会写 `~/.workbuddy/auth/workbuddy-desktop.info`（国际版
+新版客户端（实测 5.13.2 / 5.14.2）还会写 `~/.workbuddy/auth/workbuddy-desktop.info`（国际版
 对应 `~/.workbuddy-ai/auth/workbuddy-desktop-ai.info`）。同一个 uid 可能在两处各有一份
 新旧不同的凭证，`read_bundle` 按 `lastRefreshTime` / `expiresAt` 取最新的一份。
 

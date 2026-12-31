@@ -10,7 +10,7 @@
 //   node generate.cjs --sdk <turing-sdk目录> --out <令牌文件>
 //   node generate.cjs --sdk <...> --push http://127.0.0.1:7863 --api-key <面板api_key> [--uid <uid>] [--ttl 600]
 //   node generate.cjs --sdk <...> --out <文件> --push <url> --api-key <key>   # 两者都做
-// 可选：--channel 109144 --product WorkBuddy --version 5.13.2
+// 可选：--channel 109144 --product WorkBuddy --version 5.14.2
 //
 // 安全：令牌只写入文件或 HTTPS 请求头，永不打印到 stdout/stderr。
 const fs = require('node:fs');
@@ -112,7 +112,7 @@ async function main() {
     sdkDir,
     channel: args.channel || process.env.WB_TURING_CHANNEL || '109144',
     product: args.product || process.env.WB_TURING_PRODUCT || 'WorkBuddy',
-    version: args.version || process.env.WB_TURING_VERSION || '5.13.2',
+    version: args.version || process.env.WB_TURING_VERSION || '5.14.2',
     timeoutMs,
   });
   let wrote = '';

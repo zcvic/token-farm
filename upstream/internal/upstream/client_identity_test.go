@@ -23,7 +23,7 @@ func TestClientIdentityCN(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "https://copilot.tencent.com/v2/report", nil)
 	c.CommonHeaders(req, a)
 	for hdr, want := range map[string]string{
-		"X-Client-Version":  "5.13.2",
+		"X-Client-Version":  "5.14.2",
 		"X-Client-Platform": "windows",
 		"X-Client-Product":  "WorkBuddy",
 	} {
@@ -57,7 +57,7 @@ func TestClientIdentityBillingByRealm(t *testing.T) {
 		wantVersion string
 		wantProduct string
 	}{
-		{"cn", &auth.Auth{AccessToken: "at", UID: "u1"}, "5.13.2", "WorkBuddy"},
+		{"cn", &auth.Auth{AccessToken: "at", UID: "u1"}, "5.14.2", "WorkBuddy"},
 		{"global", &auth.Auth{AccessToken: "at", UID: "u1", Domain: "www.workbuddy.ai"}, "5.13.4", "workbuddy-ai"},
 	} {
 		req := httptest.NewRequest(http.MethodGet, "https://billing.example/v2/billing/meter/x", nil)
@@ -105,7 +105,7 @@ func TestRPCUAForRealmShape(t *testing.T) {
 	c := &Client{}
 	cn := &auth.Auth{}
 	gl := &auth.Auth{Domain: "www.workbuddy.ai"}
-	if got, want := c.rpcUAFor(cn), "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0"; got != want {
+	if got, want := c.rpcUAFor(cn), "WorkBuddy/5.14.2 WorkBuddy/5.14.2 CLI/2.191.1"; got != want {
 		t.Errorf("rpcUAFor(cn) = %q want %q", got, want)
 	}
 	if got, want := c.rpcUAFor(gl), "workbuddy-ai/5.13.4 workbuddy-ai/5.13.4 CLI/2.185.0"; got != want {

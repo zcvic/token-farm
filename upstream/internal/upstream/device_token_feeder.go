@@ -42,7 +42,7 @@ const (
 
 	deviceTokenFeederChannel         = 109144
 	deviceTokenFeederProduct         = "WorkBuddy"
-	deviceTokenDefaultProductVersion = "5.13.2"
+	deviceTokenDefaultProductVersion = "5.14.2"
 )
 
 // deviceTokenFeeder 内置供给器的可变状态（配置 + 最近一次运行结果）。

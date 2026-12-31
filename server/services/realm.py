@@ -151,9 +151,10 @@ def realm_of(auth: dict | None) -> Realm:
 # 「5.13.1 + CLI/2.185.0」这种官方不存在的组合。config upstream.client_version /
 # cli_version 可覆盖（空 = 按 realm 取内置默认）。
 # 2026-12-25 对齐官方分发包：CN 5.13.2 / GL 5.13.4，CLI 两侧并档 2.185.0
-CLIENT_VERSION_CN = '5.13.2'
+# 2026-12-31 本机安装包复核：CN 5.14.2 / CLI 2.191.1（GL 未安装新包，保持 5.13.4 / 2.185.0）
+CLIENT_VERSION_CN = '5.14.2'
 CLIENT_VERSION_GLOBAL = '5.13.4'
-CLI_VERSION_CN = '2.185.0'
+CLI_VERSION_CN = '2.191.1'
 CLI_VERSION_GLOBAL = '2.185.0'
 
 # 桌面端 X-Client-* 三头里的两段固定值：平台两侧恒为 windows；产品段按 realm
@@ -221,12 +222,14 @@ def cli_version(realm: Realm | None = None) -> str:
 #
 # 为什么不复用 config：这两个值属于「真机指纹」，跟着分发包版本走，不该让部署方
 # 随手改；改错会让授权页按旧客户端渲染并埋点（参考仓记录：落后两个小版本即触发）。
-LOGIN_VERSION_CN = '5.13.2'
+# 2026-12-31 本机安装包复核：CN 5.14.2（cli/product.json genieVersion 与安装包
+# install-manifest.json appVersion 同源）；GL 无新包，保持 5.13.4。
+LOGIN_VERSION_CN = '5.14.2'
 LOGIN_VERSION_GLOBAL = '5.13.4'
 
 
 def login_version(realm: Realm) -> str:
-    """登录授权链接里的 `version` 参数值（CN 5.13.2 / Global 5.13.4）。"""
+    """登录授权链接里的 `version` 参数值（CN 5.14.2 / Global 5.13.4）。"""
     return LOGIN_VERSION_GLOBAL if realm == GLOBAL else LOGIN_VERSION_CN
 
 

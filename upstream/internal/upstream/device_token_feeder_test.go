@@ -237,7 +237,7 @@ func TestFetchDeviceTokenViaSDKWithRealNode(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(sdk, "index.cjs"), []byte(js), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	got, err := fetchDeviceTokenViaSDK(context.Background(), "", sdk, "5.13.2")
+	got, err := fetchDeviceTokenViaSDK(context.Background(), "", sdk, "5.14.2")
 	if err != nil {
 		t.Fatalf("fetch: %v", err)
 	}

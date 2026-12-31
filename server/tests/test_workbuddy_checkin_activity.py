@@ -114,7 +114,7 @@ class CheckinActivityRequestTest(unittest.TestCase):
         # 与签到同域同头：CN 走 billing_headers，带身份头与桌面端三头。
         self.assertEqual(kw['headers'].get('Authorization'), 'Bearer AT')
         self.assertEqual(kw['headers'].get('X-User-Id'), UID)
-        self.assertEqual(kw['headers'].get('X-Client-Version'), '5.13.2')
+        self.assertEqual(kw['headers'].get('X-Client-Version'), '5.14.2')
 
     def test_global_falls_back_after_404(self) -> None:
         class _FallbackClient(_Client):

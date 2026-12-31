@@ -544,7 +544,7 @@ def make_report_events(auth, kind):
         # 桌面上报走 copilot 域；发 codebuddy.cn 域不点亮桌面任务
         return events, COPILOT, {
             "X-Product": "SaaS", "User-Agent": DESKTOP_UA,
-            # 5.11.3 桌面端新增的 X-Client-* 三头（国内版恒同现）。
+            # 桌面端 X-Client-* 三头（国内版恒同现）。
             "X-Client-Version": tc.CLIENT_VERSION, "X-Client-Platform": "windows",
             "X-Client-Product": "WorkBuddy",
         }

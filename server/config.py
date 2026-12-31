@@ -362,12 +362,12 @@ TENCENT_HEADERS = {
     'Accept-Language': 'zh-CN',
     'X-Requested-With': 'XMLHttpRequest',
     'X-CodeBuddy-Request': '1',
-    # 与 realm.headers('cn') 同源（CN 分发包 5.13.2 / CLI 2.185.0，见 realm.py）。
-    'User-Agent': 'WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0',
+    # 与 realm.headers('cn') 同源（CN 分发包 5.14.2 / CLI 2.191.1，见 realm.py）。
+    'User-Agent': 'WorkBuddy/5.14.2 WorkBuddy/5.14.2 CLI/2.191.1',
     'Origin': 'https://www.codebuddy.cn',
     'Referer': 'https://www.codebuddy.cn/',
-    # 5.13.2 桌面端 X-Client-* 三头。
-    'X-Client-Version': '5.13.2',
+    # 5.14.2 桌面端 X-Client-* 三头。
+    'X-Client-Version': '5.14.2',
     'X-Client-Platform': 'windows',
     'X-Client-Product': 'WorkBuddy',
 }
