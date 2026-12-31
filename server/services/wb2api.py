@@ -525,7 +525,11 @@ def merge_pool_status(accounts: list[dict], status: dict) -> list[dict]:
     dead = _session_dead_cached()
     for a in accounts:
         p = pool.get(a['uid'])
-        a['in_pool'] = p is not None
+        # 改名停用（.disabled）到上游热加载完成之间，/status 仍可能回旧行。
+        # 这时不能把旧余额、冷却和请求计数当成这个已停用文件的状态——
+        # 否则用户刚点「停用」，界面上却还挂着一个「冷却中 / 有余额」的活号。
+        paused = a.get('disabled_by_panel') is True
+        a['in_pool'] = p is not None and not paused
         # 登录态失效（issue #490）：单独给一个布尔字段，前端据此渲染「需重登」。
         # 不能只塞中文 invalid_reason —— 前端原来只在「未加载」分支用它，
         # 池内账号看到的是「在线」+ 积分空白的误导组合。
@@ -534,6 +538,19 @@ def merge_pool_status(accounts: list[dict], status: dict) -> list[dict]:
             a['credits'] = None
             if not a.get('invalid_reason'):
                 a['invalid_reason'] = '登录态失效（连续被上游拒绝），请检查令牌或重新登录'
+        if paused:
+            # 只保留能确认的保护信号：明确的认证失败与风控暂停仍要阻止
+            # 单号签到，但运行态（余额 / 冷却 / 请求计数）不继承。
+            a['credits'] = None
+            if p:
+                disabled = p.get('disabled') is True
+                a['disabled'] = disabled
+                a['disabled_reason'] = str(p.get('disabled_reason') or '') if disabled else ''
+                a['refresh_risk'] = p.get('refresh_risk')
+            if not a.get('invalid_reason'):
+                a['invalid_reason'] = '已在本面板临时禁用（不会被上游加载）'
+                a['invalid_reason_code'] = 'panel_disabled'
+            continue
         if not p:
             # 上游未返回该账号：可能刚添加尚未重载，也可能上游根本没加载成功。
             # 保持其余字段为 None（前端据此单独展示，而不是当成「在线」）。

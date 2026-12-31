@@ -76,6 +76,59 @@ class CoolRemainingPassthroughTest(unittest.TestCase):
         self.assertEqual(a['cool_remaining_sec'], 90)
 
 
+class PausedFileMergeTest(unittest.TestCase):
+    """已改名停用（.disabled）的文件不能继承池里的旧运行态。
+
+    改名到上游热加载完成之间，/status 仍可能回这个 uid 的旧行。若不丢弃，
+    用户刚点完「停用」就会看到旧余额、冷却和请求计数，像是停用没生效。
+    """
+
+    def _merge(self, account: dict, pool_item: dict | None) -> dict:
+        accounts = [dict(account)]
+        status = {'accounts': [dict(pool_item, uid=account['uid'])] if pool_item else []}
+        wb2api.merge_pool_status(accounts, status)
+        return accounts[0]
+
+    def test_disabled_file_drops_balance_and_runtime_counters(self) -> None:
+        a = self._merge(
+            {'uid': 'u1', 'disabled_by_panel': True},
+            {'credits': 99.5, 'cooling': True, 'cool_remaining_sec': 600,
+             'err_total': 3, 'success_count': 1, 'in_flight': 2,
+             'disabled': False},
+        )
+        self.assertFalse(a['in_pool'])
+        self.assertIsNone(a['credits'])
+        self.assertNotIn('cooling', a)
+        self.assertNotIn('cool_remaining_sec', a)
+        self.assertNotIn('err_total', a)
+        self.assertNotIn('success_count', a)
+        self.assertNotIn('in_flight', a)
+        self.assertEqual(a['invalid_reason_code'], 'panel_disabled')
+
+    def test_disabled_file_keeps_confirmed_protection_signals(self) -> None:
+        risk = {'paused': True, 'until': 4102444800}
+        a = self._merge(
+            {'uid': 'u1', 'disabled_by_panel': True},
+            {'credits': 12, 'disabled': True, 'disabled_reason': 'request illegal',
+             'refresh_risk': risk},
+        )
+        self.assertTrue(a['disabled'])
+        self.assertEqual(a['disabled_reason'], 'request illegal')
+        self.assertEqual(a['refresh_risk'], risk)
+        self.assertIsNone(a['credits'])
+
+    def test_disabled_file_without_pool_row_still_marks_panel_disabled(self) -> None:
+        a = self._merge({'uid': 'u1', 'disabled_by_panel': True}, None)
+        self.assertFalse(a['in_pool'])
+        self.assertIsNone(a['credits'])
+        self.assertEqual(a['invalid_reason_code'], 'panel_disabled')
+
+    def test_active_file_still_inherits_balance(self) -> None:
+        a = self._merge({'uid': 'u1'}, {'credits': 7})
+        self.assertTrue(a['in_pool'])
+        self.assertEqual(a['credits'], 7)
+
+
 class RateLimitedModelsPassthroughTest(unittest.TestCase):
     """被限流的模型清单要原样透传（多模型时各自恢复时刻不同）。"""
 
