@@ -312,8 +312,8 @@ func (p *Pool) ensureInitialStateLocked() {
 	}
 }
 
-// 先写完临时文件，再用同目录硬链接原子发布。若已有其他写入者抢先落盘，
-// Link 不会像 Rename 一样覆盖对方的快照；文件系统不支持时保留常规落盘路径。
+// 先写完同目录临时文件，再以不覆盖已有目标的方式发布。
+// 如果另一写入者先完成了发布，保留对方的快照。
 func publishInitialState(path string, sf stateFile) error {
 	raw, err := json.MarshalIndent(sf, "", "  ")
 	if err != nil {
@@ -337,7 +337,7 @@ func publishInitialState(path string, sf stateFile) error {
 	if err != nil {
 		return err
 	}
-	if err = os.Link(f.Name(), path); os.IsExist(err) {
+	if err = publishNewStateFile(f.Name(), path); os.IsExist(err) {
 		return nil
 	}
 	return err

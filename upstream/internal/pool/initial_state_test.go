@@ -47,6 +47,31 @@ func TestInitialStateReadyBeforeTraffic(t *testing.T) {
 	}
 }
 
+// 首次发布的空绑定快照必须能立即替换。重启不能丢失刚选定的主号和有效限流。
+func TestInitialStateFirstFlushKeepsBindingAndWait(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	main := filepath.Join(dir, "workbuddy-main.json")
+	putDirectoryFixture(t, main, "u1", "org", "cn", "original", now.Unix()+7200)
+	p := startDirectoryFixture(t, dir)
+	if a := p.Pick("m"); a == nil || a.UID != "u1" {
+		t.Fatal("missing first account")
+	}
+	p.CooldownSoftRate("u1", time.Minute, now.Add(time.Hour), "429 rate limit")
+	p.Flush()
+	saved := readInitialState(t, filepath.Join(dir, "state.json"))
+	if saved.Primary["cn"] != "u1" || saved.Accounts["u1"].FileID != authFileID(main) ||
+		saved.Accounts["u1"].activeRateLimit(now) == nil {
+		t.Fatal("first replacement did not persist the original owner and rate limit")
+	}
+	p.Close()
+	putDirectoryFixture(t, filepath.Join(dir, "workbuddy-other.json"), "u2", "org", "cn", "second", now.Unix()+7200)
+	restarted := startDirectoryFixture(t, dir)
+	if restarted.AuthByUID("u2") == nil || restarted.Pick("m") != nil || restarted.RetryAfter("cn", "m") < 59*time.Minute {
+		t.Fatal("restart lost the original owner's wait")
+	}
+}
+
 func TestInitialStateOnFirstHotLoad(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "data", "state.json")
