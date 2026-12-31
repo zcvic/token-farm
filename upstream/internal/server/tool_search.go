@@ -262,7 +262,7 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if guard.denied > 0 && lastStatus == 0 && lastBody == "" {
-		reserveUnavailable(w)
+		guard.reserveUnavailable(w)
 		return
 	}
 	if quotaExhausted > 0 {

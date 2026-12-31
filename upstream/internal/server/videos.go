@@ -522,7 +522,7 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 	if guard.denied > 0 && lastErr == nil {
 		st.status = http.StatusServiceUnavailable
 		st.reserveDenied = true
-		reserveUnavailable(w)
+		guard.reserveUnavailable(w)
 		return
 	}
 	if st.status != 499 {

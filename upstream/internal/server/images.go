@@ -140,7 +140,7 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
 	if guard.denied > 0 && lastErr == nil {
 		st.status = http.StatusServiceUnavailable
 		st.reserveDenied = true
-		reserveUnavailable(w)
+		guard.reserveUnavailable(w)
 		return
 	}
 	if st.status != 499 {

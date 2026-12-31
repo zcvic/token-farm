@@ -1220,6 +1220,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if !guard.allow(r.Context(), h, acct, bareModel, body) {
+			if guard.refusal.RequestRejected() {
+				guard.reportPreflightFailure(w, st)
+				return
+			}
 			fail(acct.UID)
 			if single || !guard.more(r.Context()) {
 				break
@@ -1667,7 +1671,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if guard.denied > 0 && lastErr == nil {
 		st.status = http.StatusServiceUnavailable
 		st.reserveDenied = true
-		reserveUnavailable(w)
+		guard.reserveUnavailable(w)
 		return
 	}
 	// 认证失败已单独处理。限流和排队返回 429，其余暂不可用返回 503。

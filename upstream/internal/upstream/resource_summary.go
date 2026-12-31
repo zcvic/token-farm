@@ -158,7 +158,7 @@ func (f resourceFields) completePage(size int, detail bool) bool {
 }
 
 func resourceList(raw json.RawMessage, uid, enterpriseID string, detail bool) (resourcePage, error) {
-	if !validBillingFields(context.Background(), raw, false) {
+	if !validBillingFields(context.Background(), raw, billingDisplay) {
 		return resourcePage{}, errResourceUnknown
 	}
 	for range 5 {

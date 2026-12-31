@@ -8,12 +8,14 @@ import (
 	"io"
 	"maps"
 	"math"
+	"net"
 	"net/http"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"workbuddy2api/internal/auth"
@@ -32,6 +34,46 @@ var (
 	summaryDecimal    = regexp.MustCompile(`^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$`)
 	summaryID         = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
 )
+
+// A caller may rely on errors.Is(err, errReserveUnknown), but must never
+// forward a billing response, an account identifier or a raw transport error.
+type reserveFailure string
+
+const (
+	reserveBadSchema  reserveFailure = "schema"
+	reserveBadGroup   reserveFailure = "group_mismatch"
+	reserveWrongOwner reserveFailure = "identity"
+	reserveIncomplete reserveFailure = "incomplete"
+	reserveBadAmount  reserveFailure = "amount"
+	reserveTimeout    reserveFailure = "timeout"
+)
+
+func (reserveFailure) Error() string { return errReserveUnknown.Error() }
+func (reserveFailure) Unwrap() error { return errReserveUnknown }
+
+// ReserveFailureReason 只给调用方提供固定类别。余额不高于保留值且无免费例外时，
+// 检查返回 false, nil。此处不把无错误或不认识的错误推断成余额不足。
+func ReserveFailureReason(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	var failure reserveFailure
+	if errors.As(err, &failure) {
+		switch failure {
+		case reserveBadSchema, reserveBadGroup, reserveWrongOwner, reserveIncomplete, reserveBadAmount, reserveTimeout:
+			return string(failure)
+		}
+	}
+	return "unverified"
+}
+
+func reserveReadFailure(err error) error {
+	var network net.Error
+	if errors.Is(err, context.DeadlineExceeded) || errors.As(err, &network) && network.Timeout() {
+		return reserveTimeout
+	}
+	return errReserveUnknown
+}
 
 // CheckCreditReserve 只读的请求前准入。floor 是整数积分；空 chatModel 表示
 // 搜索、媒体等不能按聊天目录判价的请求。余额未知时连免费例外也不放行。
@@ -81,7 +123,7 @@ func (c *Client) CheckCreditReserve(ctx context.Context, a *auth.Auth, floor int
 		if ctx.Err() != nil {
 			ok, err = false, ctx.Err()
 		} else if !current() {
-			ok, err = false, errReserveUnknown
+			ok, err = false, reserveWrongOwner
 		}
 	}()
 
@@ -94,21 +136,22 @@ func (c *Client) CheckCreditReserve(ctx context.Context, a *auth.Auth, floor int
 	if enterprise {
 		path, scale = reserveEnterprisePath, reserveScale
 	} else if uid == "" || strings.TrimSpace(uid) != uid {
-		return false, errReserveUnknown
+		return false, reserveWrongOwner
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, billing+path, strings.NewReader("{}"))
 	if err != nil {
 		return false, errReserveUnknown
 	}
 	c.BillingHeaders(req, a)
-	if !current() || req.Header.Get("Authorization") != "Bearer "+token || req.Header.Get("X-User-Id") != uid {
-		return false, errReserveUnknown
+	if !current() || req.Header.Get("Authorization") != "Bearer "+token || req.Header.Get("X-User-Id") != uid ||
+		req.Header.Get("X-Enterprise-Id") != enterpriseID || req.Header.Get("X-Tenant-Id") != enterpriseID {
+		return false, reserveWrongOwner
 	}
 	data, err := readReserveData(client, req)
 	if err != nil {
 		return false, err
 	}
-	remain, err := reserveBalance(data, enterprise, uid)
+	remain, err := reserveBalance(data, uid, enterpriseID)
 	if err != nil {
 		return false, err
 	}
@@ -165,7 +208,7 @@ func readReserveData(client *http.Client, req *http.Request) (json.RawMessage, e
 	req.Header.Set("Cache-Control", "no-cache, no-store")
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, errReserveUnknown
+		return nil, reserveReadFailure(err)
 	}
 	defer resp.Body.Close()
 	if ue := redirectError(resp.StatusCode); ue != nil {
@@ -182,7 +225,7 @@ func readReserveData(client *http.Client, req *http.Request) (json.RawMessage, e
 		if ue := incompleteRejection(resp); ue != nil {
 			return nil, ue
 		}
-		return nil, errReserveUnknown
+		return nil, reserveReadFailure(err)
 	}
 	// 保留明确拒绝及等待指示，绝不透传原始账单。
 	if ue := HTTPError(resp.StatusCode, resp.Header, string(raw)); ue != nil {
@@ -202,11 +245,28 @@ func readReserveData(client *http.Client, req *http.Request) (json.RawMessage, e
 		Code *int
 		Data json.RawMessage
 	}
-	if json.Unmarshal(raw, &envelope) != nil || envelope.Code == nil || *envelope.Code != 0 ||
-		len(envelope.Data) == 0 || !validBillingFields(req.Context(), raw, true) {
+	mode := billingReserve
+	switch req.URL.Path {
+	case resourceSummaryPath:
+		mode = billingPersonalReserve
+	case reserveEnterprisePath:
+		mode = billingEnterpriseReserve
+	}
+	if !validBillingFields(req.Context(), raw, mode) || json.Unmarshal(raw, &envelope) != nil || envelope.Code == nil {
+		return nil, reserveBadSchema
+	}
+	if *envelope.Code != 0 {
 		return nil, errReserveUnknown
 	}
-	if req.URL.Path == resourceSummaryPath {
+	if len(envelope.Data) == 0 || envelope.Data[0] != '{' {
+		return nil, reserveBadSchema
+	}
+	switch mode {
+	case billingEnterpriseReserve:
+		if _, err := reserveEnterpriseFields(raw, req.Header.Get("X-User-Id"), req.Header.Get("X-Enterprise-Id"), true); err != nil {
+			return nil, err
+		}
+	case billingPersonalReserve:
 		if _, err := reserveSummaryFields(raw, req.Header.Get("X-User-Id"), "code", "data", "message", "msg",
 			"success", "ok", "traceid", "requestid", "trace_id", "request_id"); err != nil {
 			return nil, err
@@ -215,9 +275,27 @@ func readReserveData(client *http.Client, req *http.Request) (json.RawMessage, e
 	return envelope.Data, nil
 }
 
+type billingFieldMode uint8
+
+const (
+	billingDisplay billingFieldMode = iota
+	billingReserve
+	billingEnterpriseReserve
+	billingPersonalReserve
+)
+
+func reserveASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
 // encoding/json 会合并重复键，可能把付费条目覆盖为免费，或混合两份账单。
 // null 对字符串、bool 等字段也会静默保留零值。按结构逐层检查，显式限制深度。
-func validBillingFields(ctx context.Context, raw []byte, reserve bool) bool {
+func validBillingFields(ctx context.Context, raw []byte, mode billingFieldMode) bool {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	var visit func(int, string) bool
@@ -229,11 +307,16 @@ func validBillingFields(ctx context.Context, raw []byte, reserve bool) bool {
 		if err != nil {
 			return false
 		}
-		if t == nil {
+		if mode == billingPersonalReserve {
+			// 保留整数负号。个人账单的 null 由对应字段校验，以区分账号与分组错误。
+			if t == json.Number("-0") {
+				return false
+			}
+		} else if t == nil {
 			switch field {
 			case "CYCLEENDTIME":
-				// 展示时可以回退到其他到期字段，准入时不接受不明确的有效期。
-				return !reserve
+				// 展示时可以回退到其他到期字段。企业账单在核对归属后检查并报告过期原因。
+				return mode == billingDisplay || mode == billingEnterpriseReserve
 			case "CAPACITYUNIT", "ORIGINUNIT", "TOTALCOUNT", "DISABLED", "TAGS", "MAXOUTPUTTOKENS":
 				return false
 			}
@@ -247,7 +330,9 @@ func validBillingFields(ctx context.Context, raw []byte, reserve bool) bool {
 			if t == json.Delim('{') {
 				k, err := dec.Token()
 				name, ok := k.(string)
-				if err != nil || !ok {
+				// 个人保底账单的协议键均为 ASCII。拒绝大小写折叠后与已知键
+				// 重合的兼容字符，展示值中的中文等 Unicode 文本仍可使用。
+				if err != nil || !ok || mode == billingPersonalReserve && !reserveASCII(name) {
 					return false
 				}
 				key = strings.ToUpper(name)
@@ -284,40 +369,77 @@ func reserveFixed(amount, padding string) (int64, error) {
 	return units, nil
 }
 
-type reserveAmount struct {
-	units int64
-	set   bool
-}
+var enterpriseCycleTime = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?$`)
 
-func (v *reserveAmount) UnmarshalJSON(raw []byte) error {
-	units, err := reserveFixed(string(raw), "000000")
-	if err != nil {
-		return err
+// 旧版企业账单可省略归属和到期时间。若有回显，信封与明细必须分别
+// 和请求相符。保留无关的企业元数据，不从另一套账单或别名推测额度。
+func reserveEnterpriseFields(raw json.RawMessage, uid, enterpriseID string, envelope bool) (resourceFields, error) {
+	var obj resourceFields
+	if json.Unmarshal(raw, &obj) != nil || obj == nil {
+		return nil, reserveBadSchema
 	}
-	v.units, v.set = units, true
-	return nil
+	// 仅折叠 ASCII 账单键。避免非协议字段（如含有 İ 的拼写）覆盖实际 credit。
+	fields := make(resourceFields, len(obj))
+	for key, value := range obj {
+		if reserveASCII(key) {
+			fields[strings.ToLower(key)] = value
+		}
+	}
+	if !fields.ownedBy(uid, enterpriseID) {
+		return nil, reserveWrongOwner
+	}
+	if fields["error"] != nil || fields["code"] != nil && string(fields["code"]) != "0" ||
+		fields["success"] != nil && string(fields["success"]) != "true" ||
+		fields["ok"] != nil && string(fields["ok"]) != "true" {
+		return nil, errReserveUnknown
+	}
+	if fields.get("response", "packages", "accounts", "limit_num", "used_num") != nil ||
+		envelope && fields.get("credit", "limitnum") != nil || !envelope && fields["data"] != nil {
+		return nil, reserveBadAmount
+	}
+	if expiry := fields["cycleendtime"]; expiry != nil && string(expiry) != `""` {
+		var when string
+		if json.Unmarshal(expiry, &when) != nil || !enterpriseCycleTime.MatchString(when) {
+			return nil, reserveIncomplete
+		}
+		at, err := time.ParseInLocation(packageEndLayout, strings.Replace(when, "T", " ", 1), softRateResetLoc)
+		if err != nil || !at.After(time.Now()) {
+			return nil, reserveIncomplete
+		}
+	}
+	return fields, nil
 }
 
-func reserveBalance(data json.RawMessage, enterprise bool, uid string) (int64, error) {
-	if !enterprise {
+func reserveBalance(data json.RawMessage, uid, enterpriseID string) (int64, error) {
+	if enterpriseID == "" {
 		return reserveSummaryBalance(data, uid)
+	}
+	fields, err := reserveEnterpriseFields(data, uid, enterpriseID, false)
+	if err != nil {
+		return 0, err
 	}
 	// 企业专用接口的 credit 是本周期已用，limitNum 是分配额度。
 	// 不限量(-1)与未知的响应均不构成可核验的数值余额。
-	var e struct {
-		LimitNum, Credit reserveAmount
-		CycleEndTime     string
+	limit, e1 := reserveFixed(string(fields["limitnum"]), "000000")
+	used, e2 := reserveFixed(string(fields["credit"]), "000000")
+	if e1 != nil || e2 != nil || used > limit {
+		return 0, reserveBadAmount
 	}
-	if json.Unmarshal(data, &e) != nil || !e.LimitNum.set || !e.Credit.set || e.Credit.units > e.LimitNum.units {
-		return 0, errReserveUnknown
+	return limit - used, nil
+}
+
+// 展示名称只做类型和长度校验，不用于计算余额，也不写进错误信息。
+func validSummaryLabel(raw json.RawMessage, allowEmpty bool) bool {
+	var text string
+	if len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, &text) != nil || utf8.RuneCountInString(text) > 256 || !allowEmpty && strings.TrimSpace(text) == "" {
+		return false
 	}
-	if e.CycleEndTime != "" {
-		at, err := time.ParseInLocation(packageEndLayout, strings.Replace(e.CycleEndTime, "T", " ", 1), softRateResetLoc)
-		if err != nil || !at.After(time.Now()) {
-			return 0, errReserveUnknown
+	for _, r := range text {
+		if r == utf8.RuneError || unicode.IsControl(r) {
+			return false
 		}
 	}
-	return e.LimitNum.units - e.Credit.units, nil
+	return true
 }
 
 // 仅消费准入使用严格的 summary 格式。拒绝企业字段、混合的明细/汇总、
@@ -325,32 +447,56 @@ func reserveBalance(data json.RawMessage, enterprise bool, uid string) (int64, e
 func reserveSummaryFields(raw json.RawMessage, uid string, allowed ...string) (resourceFields, error) {
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(raw, &fields) != nil || fields == nil {
-		return nil, errReserveUnknown
+		return nil, reserveBadSchema
 	}
 	out := make(resourceFields, len(fields))
 	for key, v := range fields {
 		key = strings.ToLower(key)
-		if string(v) == "null" || out[key] != nil {
-			return nil, errReserveUnknown
+		if out[key] != nil {
+			return nil, reserveBadSchema
 		}
 		switch key {
 		case "uid", "userid", "user_id":
 			var id string
-			if json.Unmarshal(v, &id) != nil || id != uid {
-				return nil, errReserveUnknown
+			if v[0] != '"' || json.Unmarshal(v, &id) != nil || id != uid {
+				return nil, reserveWrongOwner
 			}
+		case "enterpriseid", "enterprise_id", "tenantid", "tenant_id":
+			return nil, reserveWrongOwner
 		default:
-			if !slices.Contains(allowed, key) {
-				return nil, errReserveUnknown
+			if string(v) == "null" || !slices.Contains(allowed, key) {
+				return nil, reserveBadSchema
 			}
 			switch key {
+			case "capacityunit", "originunit":
+				var unit string
+				if json.Unmarshal(v, &unit) != nil || !reserveASCII(unit) {
+					return nil, reserveBadSchema
+				}
+			case "subscriptionpackagecode":
+				var code string
+				if json.Unmarshal(v, &code) != nil || code != "" && !summaryID.MatchString(code) {
+					return nil, reserveBadSchema
+				}
+			case "subscriptionpackagename":
+				if !validSummaryLabel(v, true) {
+					return nil, reserveBadSchema
+				}
+			case "ispaiduser", "isprotectedpriceuser":
+				if string(v) != "true" && string(v) != "false" {
+					return nil, reserveBadSchema
+				}
+			case "protrialstatus":
+				if !summaryCount(v) {
+					return nil, reserveBadSchema
+				}
 			case "message", "msg", "traceid", "requestid", "trace_id", "request_id", "packagename":
 				if v[0] != '"' {
-					return nil, errReserveUnknown
+					return nil, reserveBadSchema
 				}
 			case "success", "ok":
 				if string(v) != "true" {
-					return nil, errReserveUnknown
+					return nil, reserveBadSchema
 				}
 			}
 		}
@@ -448,28 +594,46 @@ func (t summaryTotals) matches(key string, n int64) bool {
 	return false
 }
 
+// 套餐与来源组使用同一种定点和冻结规则；不能通过宽松的展示字段
+// 猜测当前周期，也不能从另一层汇总补齐缺失金额。
+func summaryCycle(item resourceFields) (summaryTotals, error) {
+	size, e1 := reserveSummaryAmount(item["cycletotalcapacity"])
+	used, e2 := reserveSummaryAmount(item["cycleusedcapacity"])
+	remain, e3 := reserveSummaryAmount(item["cycleremaincapacity"])
+	frozen, e4 := summaryFrozen(item["cyclefrozencapacity"])
+	available, e5 := availableCycleCredits(size, used, remain, frozen)
+	if e1 != nil || e2 != nil || e3 != nil || e4 != nil || e5 != nil {
+		return summaryTotals{}, reserveBadAmount
+	}
+	return summaryTotals{size: size, used: used, remain: remain, frozen: frozen, available: available}, nil
+}
+
 func reserveSummaryBalance(data json.RawMessage, uid string) (int64, error) {
 	page, err := reserveSummaryFields(data, uid, "packages", "totalcount", "pagenumber", "pagesize", "hasmore",
-		"totalpages", "success", "ok", "traceid", "requestid", "trace_id", "request_id", "totalcredits", "creditgroups")
+		"totalpages", "success", "ok", "traceid", "requestid", "trace_id", "request_id", "totalcredits", "creditgroups",
+		"subscriptionpackagecode", "subscriptionpackagename", "ispaiduser", "isprotectedpriceuser", "protrialstatus")
+	if err != nil {
+		return 0, err
+	}
 	var packages []json.RawMessage
-	if err != nil || json.Unmarshal(page["packages"], &packages) != nil || len(packages) == 0 || len(packages) > 100 {
-		return 0, errReserveUnknown
+	if json.Unmarshal(page["packages"], &packages) != nil || len(packages) == 0 || len(packages) > 100 {
+		return 0, reserveIncomplete
 	}
 	if (page["pagenumber"] != nil || page["pagesize"] != nil) &&
 		page["totalcount"] == nil && page["totalpages"] == nil && page["hasmore"] == nil {
-		return 0, errReserveUnknown
+		return 0, reserveIncomplete
 	}
 	for k, want := range map[string]string{
 		"totalcount": strconv.Itoa(len(packages)), "pagenumber": "1", "totalpages": "1", "hasmore": "false",
 	} {
 		if raw := page[k]; raw != nil && string(raw) != want {
-			return 0, errReserveUnknown
+			return 0, reserveIncomplete
 		}
 	}
 	if raw := page["pagesize"]; raw != nil {
 		n, err := strconv.ParseInt(string(raw), 10, 64)
 		if err != nil || n < int64(len(packages)) {
-			return 0, errReserveUnknown
+			return 0, reserveIncomplete
 		}
 	}
 
@@ -485,7 +649,7 @@ func reserveSummaryBalance(data json.RawMessage, uid string) (int64, error) {
 		}
 		// 套餐内的 TotalCount 与外层的完整分页证明无关。
 		if n := item["totalcount"]; n != nil && !summaryCount(n) {
-			return 0, errReserveUnknown
+			return 0, reserveBadSchema
 		}
 		var code string
 		for _, field := range []string{"packagecode", "packageid"} {
@@ -494,11 +658,11 @@ func reserveSummaryBalance(data json.RawMessage, uid string) (int64, error) {
 			}
 			var id string
 			if json.Unmarshal(item[field], &id) != nil || !summaryID.MatchString(id) {
-				return 0, errReserveUnknown
+				return 0, reserveBadSchema
 			}
 			key := field + ":" + strings.ToLower(id)
 			if seen[key] {
-				return 0, errReserveUnknown
+				return 0, reserveBadSchema
 			}
 			seen[key] = true
 			if field == "packagecode" {
@@ -506,48 +670,43 @@ func reserveSummaryBalance(data json.RawMessage, uid string) (int64, error) {
 			}
 		}
 		if status := item["status"]; status != nil && string(status) != "0" {
-			return 0, errReserveUnknown
+			return 0, reserveBadSchema
 		}
 		for _, k := range []string{"cycleendtime", "deductionendtime", "expiredtime"} {
 			if item[k] != nil && !reserveSummaryExpiry(item[k]) {
-				return 0, errReserveUnknown
+				return 0, reserveIncomplete
 			}
 		}
 		var unit, origin string
 		if json.Unmarshal(item["capacityunit"], &unit) != nil || item["originunit"] != nil &&
 			(json.Unmarshal(item["originunit"], &origin) != nil || strings.ToLower(origin) != strings.ToLower(unit)) {
-			return 0, errReserveUnknown
+			return 0, reserveBadSchema
 		}
-		size, e1 := reserveSummaryAmount(item["cycletotalcapacity"])
-		used, e2 := reserveSummaryAmount(item["cycleusedcapacity"])
-		remain, e3 := reserveSummaryAmount(item["cycleremaincapacity"])
-		frozen, e4 := summaryFrozen(item["cyclefrozencapacity"])
-		available, e5 := availableCycleCredits(size, used, remain, frozen)
-		if e1 != nil || e2 != nil || e3 != nil || e4 != nil || e5 != nil {
-			return 0, errReserveUnknown
+		row, err := summaryCycle(item)
+		if err != nil {
+			return 0, err
 		}
 		switch strings.ToLower(unit) {
 		case "point", "points":
 			continue
 		case "credit", "credits":
-			row := summaryTotals{size: size, used: used, remain: remain, frozen: frozen, available: available}
 			if !totals.add(row) {
-				return 0, errReserveUnknown
+				return 0, reserveBadAmount
 			}
 			credits[code] = summaryPackage{item, row}
 		default:
-			return 0, errReserveUnknown
+			return 0, reserveBadSchema
 		}
+	}
+	if len(credits) == 0 {
+		return 0, reserveIncomplete
 	}
 	if raw := page["totalcredits"]; raw != nil {
 		if n, err := reserveSummaryAmount(raw); err != nil || !totals.matches("totalcredits", n) {
-			return 0, errReserveUnknown
+			return 0, reserveBadAmount
 		}
 	}
-	if len(credits) == 0 || !totals.validCreditGroups(page["creditgroups"], uid, credits) {
-		return 0, errReserveUnknown
-	}
-	return totals.available, nil
+	return totals.generalCredits(page["creditgroups"], uid, credits)
 }
 
 func sameSummaryValue(a, b json.RawMessage) bool {
@@ -600,31 +759,108 @@ func (t *summaryTotals) addGroupReferences(group resourceFields, credits map[str
 	return true
 }
 
-// CreditGroups 是附加展示信息。分组不能替代 Packages、改变分页或累加到余额。
-// 只接受可识别的展示字段。若分组还报告金额，各组须使用相同口径且合计与套餐相符。
-func (t summaryTotals) validCreditGroups(raw json.RawMessage, uid string, credits map[string]summaryPackage) bool {
+// 新账单的来源分组与旧式的金额/套餐引用分组互斥。分组描述同一份
+// 额度，不能叠加。尚无可信的专属模型映射，因此只返回可核实的通用余额。
+func (t summaryTotals) generalCredits(raw json.RawMessage, uid string, credits map[string]summaryPackage) (int64, error) {
 	if raw == nil {
-		return true
+		return t.available, nil
 	}
 	var groups []json.RawMessage
 	if json.Unmarshal(raw, &groups) != nil || groups == nil || len(groups) > 100 {
-		return false
+		return 0, reserveBadGroup
 	}
+	if len(groups) > 0 {
+		first, err := decodeResource(groups[0])
+		if err != nil {
+			return 0, reserveBadGroup
+		}
+		if first["kind"] != nil {
+			return t.sourceCredits(groups, uid)
+		}
+	}
+	if err := t.checkLegacyGroups(groups, uid, credits); err != nil {
+		return 0, err
+	}
+	return t.available, nil
+}
+
+func reserveGroupFields(raw json.RawMessage, uid string, allowed ...string) (resourceFields, error) {
+	fields, err := reserveSummaryFields(raw, uid, allowed...)
+	if err != nil && !errors.Is(err, reserveWrongOwner) {
+		return nil, reserveBadGroup
+	}
+	return fields, err
+}
+
+func (t summaryTotals) sourceCredits(groups []json.RawMessage, uid string) (int64, error) {
+	seen := make(map[string]bool)
+	var sum summaryTotals
+	var exclusive int64
+	for _, raw := range groups {
+		group, err := reserveGroupFields(raw, uid, "kind", "name", "status", "success", "ok", "capacityunit", "originunit",
+			"cycletotalcapacity", "cycleusedcapacity", "cycleremaincapacity", "cyclefrozencapacity", "totalcount")
+		if err != nil {
+			return 0, err
+		}
+		var kind, unit, origin string
+		if json.Unmarshal(group["kind"], &kind) != nil || seen[kind] {
+			return 0, reserveBadGroup
+		}
+		switch kind {
+		case "plan_base", "plan_bonus", "addon", "benefit", "model_exclusive":
+		default:
+			return 0, reserveBadGroup
+		}
+		seen[kind] = true
+		if label := group["name"]; label != nil && !validSummaryLabel(label, false) {
+			return 0, reserveBadGroup
+		}
+		// TotalCount 是该来源的批次数，可以是零，和分组数、页面行数无关。
+		if count := group["totalcount"]; count != nil && !summaryCount(count) {
+			return 0, reserveBadGroup
+		}
+		if status := group["status"]; status != nil && string(status) != "0" {
+			return 0, reserveBadGroup
+		}
+		if json.Unmarshal(group["capacityunit"], &unit) != nil || group["originunit"] != nil &&
+			(json.Unmarshal(group["originunit"], &origin) != nil || strings.ToLower(origin) != strings.ToLower(unit)) {
+			return 0, reserveBadGroup
+		}
+		if unit = strings.ToLower(unit); unit != "credit" && unit != "credits" {
+			return 0, reserveBadGroup
+		}
+		row, err := summaryCycle(group)
+		if err != nil || !sum.add(row) {
+			return 0, reserveBadGroup
+		}
+		if kind == "model_exclusive" {
+			exclusive = row.available
+		}
+	}
+	// 冻结已扣与未扣的账单可以有不同的原始 remain，只比较核实后的净额。
+	if sum.size != t.size || sum.used != t.used || sum.frozen != t.frozen || sum.available != t.available {
+		return 0, reserveBadGroup
+	}
+	return t.available - exclusive, nil
+}
+
+// 旧版分组若报告金额，各组须使用相同口径且合计与套餐相符。
+func (t summaryTotals) checkLegacyGroups(groups []json.RawMessage, uid string, credits map[string]summaryPackage) error {
 	seen := make(map[string]bool)
 	sums := make(map[string]int64)
 	for i, raw := range groups {
-		group, err := reserveSummaryFields(raw, uid, "status", "success", "ok", "capacityunit", "originunit",
+		group, err := reserveGroupFields(raw, uid, "status", "success", "ok", "capacityunit", "originunit",
 			"group", "groupid", "groupname", "grouptype", "creditgroup", "creditgroupid", "creditgroupname",
 			"creditgrouptype", "credittype", "name", "id", "type", "code", "label", "title", "description",
 			"packages", "packagecode", "packageid", "packagename", "credits", "totalcredits", "usedcredits",
 			"remaincredits", "remainingcredits", "availablecredits", "frozencredits")
 		if err != nil {
-			return false
+			return err
 		}
 		var referenced summaryTotals
 		hasReference := group.get("packagecode", "packageid", "packages") != nil
 		if hasReference && !referenced.addGroupReferences(group, credits, seen) {
-			return false
+			return reserveBadGroup
 		}
 		var unit string
 		hasContent := hasReference
@@ -636,41 +872,41 @@ func (t summaryTotals) validCreditGroups(raw json.RawMessage, uid string, credit
 				continue
 			case "status":
 				if string(v) != "0" {
-					return false
+					return reserveBadGroup
 				}
 			case "capacityunit", "originunit":
 				if json.Unmarshal(v, &s) != nil {
-					return false
+					return reserveBadGroup
 				}
 				s = strings.ToLower(s)
 				if (s != "credit" && s != "credits") || (unit != "" && s != unit) {
-					return false
+					return reserveBadGroup
 				}
 				unit = s
 			case "credits", "totalcredits", "usedcredits", "remaincredits", "remainingcredits", "availablecredits", "frozencredits":
 				n, err := reserveSummaryAmount(v)
 				sum, present := sums[key]
 				if err != nil || n > math.MaxInt64-sum || (i > 0 && !present) || (hasReference && !referenced.matches(key, n)) {
-					return false
+					return reserveBadGroup
 				}
 				sums[key] = sum + n
 				amounts++
 				hasContent = true
 			default:
 				if !summaryCount(v) && (json.Unmarshal(v, &s) != nil || strings.TrimSpace(s) == "") {
-					return false
+					return reserveBadGroup
 				}
 				hasContent = true
 			}
 		}
 		if !hasContent || amounts != len(sums) {
-			return false
+			return reserveBadGroup
 		}
 	}
 	var totals, balances int
 	for key, n := range sums {
 		if !t.matches(key, n) {
-			return false
+			return reserveBadGroup
 		}
 		switch key {
 		case "credits", "totalcredits":
@@ -679,5 +915,8 @@ func (t summaryTotals) validCreditGroups(raw json.RawMessage, uid string, credit
 			balances++
 		}
 	}
-	return totals <= 1 && balances <= 1
+	if totals > 1 || balances > 1 {
+		return reserveBadGroup
+	}
+	return nil
 }
