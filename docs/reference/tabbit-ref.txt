@@ -79,4 +79,9 @@
 #   · 本轮 74 条全部落在 watch 的 `packages/tabbit/**` 之外（其他插件、浏览器
 #     运行时脚本、插件注册表与文档），不改变 tabbit 控制台协议，0 取。
 
+# 未同步评估（tabbit，2026-12-31，checked 816f954a64）
+#   · `1ab9878645`（opencode2：变体 settings 在 OpenCode 2.x 透传给 SDK）：参考仓
+#     Node 插件运行时通用改动，本仓无 opencode2.mjs / Node 插件运行时，0 取；
+#     其余 33 条自动跳过（不在 watch 路径）。
+
 

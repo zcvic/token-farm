@@ -162,4 +162,9 @@
 #   · `2b07c85b6e` / `3309c0004b`（浏览器登录运行时：刚退出的 Chrome / Thorium）：
 #     本仓 astudio 不走网页登录，无 Node 浏览器侧车，0 取。其余 71 条自动跳过。
 
+# 未同步评估（astudio，2026-12-31，checked 816f954a64）
+#   · `1ab9878645`（opencode2：变体 settings 在 OpenCode 2.x 透传给 SDK）：参考仓
+#     Node 插件运行时通用改动，本仓 astudio 只有 Python 适配层，0 取；
+#     其余 33 条自动跳过（不在 watch 路径）。
+
 

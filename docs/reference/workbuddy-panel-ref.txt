@@ -1816,3 +1816,49 @@
 #         核验 / cached_display），整段照搬会拆散运行时；留作候选，待补 0100..0117 底座再评估；
 #       - 前端 CreditBalanceDetails / credit_breakdown / creditQueue.unknownReason 等依赖
 #         后端新字段与 creditQueue 页面，本仓无对应运行时，0 取。
+
+# ── 2026-12-31 同步（upstream 5cfaa64a56..d55a67862f）─────────────────────────
+#   · 已取 `a792e79757`（#633 校准签到回执、保留错峰排期、同步网关临期余额）的
+#     网关与 Windows 运行时半边：
+#       - Go 侧按 `dev/upstream-patches/0119-scheduled-tasks-and-balance-sync.patch`
+#         语义移植到本仓 fork：`internal/pool` 增加签到确认（checkin_at /
+#         checkin_proof / checkin_scope，NoteCheckinFor 绑定会话与计费归属）、
+#         面板余额快照读取（`.wb-balance-<sha256(uid)>.snapshot`，HMAC 校验、
+#         2 分钟 TTL、只接受未过期的原始分桶）、余额变更时间戳与临期快照跨重启
+#         保留；`internal/scheduler` 增加排程进度文件 `.schedule.json`（只接续
+#         尚未发出的账号、账号间隔与错峰排期保留）、签到/余额分开记账并按 realm
+#         汇总日志（uid 只打 sha256，不再打印昵称/uid）、签到缓存绑定登录代次；
+#         `internal/upstream` 签到缓存按 (scope, session) 区分、RefreshTokenObserved
+#         通知真正提交的刷新。本仓 fork 与上游基线的差异（无 pendingAccessLocked /
+#         NoteAccessExpiry / expiredAccess / generationOf，保留本地 accountGate、
+#         补签队列与连登管家）已手工适配，回归见 `internal/pool/checkin_state_test.go`、
+#         `panel_balance_test.go`、`internal/scheduler/checkin_result_test.go` 等。
+#       - Windows 原生运行时：`server/services/wb2api.py` 新增 `_native_start_env()`，
+#         面板在 Windows 上重启/启动网关时显式传 `WB2A_PYTHON`（sys.executable 或
+#         有效的本地 .exe 覆盖）与 `PYTHONNOUSERSITE` / `PYTHONUTF8` /
+#         `PYTHONIOENCODING`；`windows/python-env.ps1` 新增 `Set-WbPythonEnvironment`，
+#         `start.ps1` / `service-tools.ps1` 在启动网关前调用；
+#         `windows/launcher/build.ps1` 暂存后检查 `upstream/scripts` 定时任务脚本可
+#         加载（`-I -B`），复制脚本改为缺文件即失败。回归
+#         `server/tests/test_native_upstream.py`、`test_windows_scripts.py`。
+#       - 任务日志：`server/services/tasklog.py` 支持新网关的匿名失败行
+#         `(checkin|user-resource) realm=… uid_sha256=…: …`，采集时按容器来源的
+#         账号目录把摘要还原成 uid；`checkin done` 汇总按 realm 去重、只把
+#         checkin 汇总交给签到解析、未确认签到记 info；旧库记录用 checkin_level
+#         兼容。回归 `server/tests/test_tasklog.py`。
+#   · **未取 / 留作候选**（同提交的 Python 面板半边，依赖本仓不存在的模块或基线）：
+#       - `dailyqueue.py` / `dailyplan.py` 分账号排期重写：依赖
+#         `credits.session_scope/session_fingerprint`、`accounts._checkin_batch` /
+#         `_compensation_batch`、`poolbalance.py` 等，本仓 dailyplan 还多
+#         `platform_checkin` 任务；整段照搬会拆散现有任务调度，留作候选；
+#       - `poolbalance.py` 与 `tencent.fetch_credits` 的 `_pool_balance` 观测：
+#         依赖 `spendbalance` / `resourcesummary` 模块（本仓不存在），网关侧
+#         `.wb-balance-*.snapshot` 读取已就位，面板写出侧待底座补齐后再接；
+#       - `checkinstatus.py`（本仓无此模块，tencent 签到走另一套 activity 状态机）、
+#         `credits.py` 的 `_covers_checkin/recent_for_checkin`、`accounts.py` 合并
+#         gateway `checkin_at` / `refresh_succeeded_at` 口径、`pgsync.py` 的
+#         `_portable_daily_plan`（依赖新 dailyplan `_queues`）：均等底座；
+#       - `web/lib/checkin-notice.ts` / `tasklog.ts` / `tasklog-text.ts` 与五语言
+#         文案：依赖新后端字段与前端任务卡片结构，暂不取。
+#   · `72b6526537`（v2.19.4 发版：main.py 版本号 + CHANGELOG）版本线独立，不跟；
+#     `3f1fbd1de0`（README 文档）自动跳过。

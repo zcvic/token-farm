@@ -1420,6 +1420,16 @@
 #     （80000 / 63999 / lightweight 名单）。→ 本轮代码只跟目录字段、版本号与
 #     IAM 会话提示；其余保持原口径。
 
+# 未同步评估（raccoon/coding2api，2026-12-31，checked 5a14b0cb50）
+#   · `cecfca9e28`（codebuddy：会话被上游撤销时从 `WWW-Authenticate` 的
+#     error_description 识别 revoked、记录真实原因并跳过额度复探）：本仓没有
+#     Python CodeBuddy provider；该协议事实（网关 401 HTML + `WWW-Authenticate:
+#     Bearer ... error_description="... revoked ..."`）已由 Go 侧
+#     `upstream/internal/upstream/http_error.go` / `auth_policy.go` 的
+#     ErrTokenRevoked / token_revoked 覆盖，0 取。
+#   · `5a14b0cb50`（codearts 签到用例改远期截止时间）：仅参考仓测试；
+#     `9826b56545`（v0.18.1 发版）：版本线独立，0 取。
+
 # 未同步评估（raccoon/coding2api，2026-12-30 晚，checked 6ca6a2cdf8）
 #   · `6ca6a2cdf8`（minimax_code 签到 gateway query 改 client=desktop，#364）：本仓
 #     server/platforms/minimax/client.py 的 web_request 已固定 `client=desktop`

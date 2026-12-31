@@ -105,3 +105,8 @@
 #   · **未取** `b17c77766f`（opencode2 2.x 经 session http.request 转发 chat.headers）：
 #     参考仓 OpenCode 插件运行时的通用改动，本仓无 opencode2.mjs / Node 插件运行时，0 取；
 #     同批其余 23 条自动跳过（不在 watch 路径）。
+
+# 未同步评估（bailu，2026-12-31，checked 816f954a64）
+#   · `1ab9878645`（opencode2：变体 settings 在 OpenCode 2.x 透传给 SDK）：参考仓
+#     Node 插件运行时通用改动，本仓无 opencode2.mjs / Node 插件运行时，0 取；
+#     其余 33 条自动跳过（不在 watch 路径）。
