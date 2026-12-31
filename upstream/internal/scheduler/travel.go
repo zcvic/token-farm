@@ -5,7 +5,9 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
+	"regexp"
 	"time"
 
 	"workbuddy2api/internal/auth"
@@ -106,56 +108,98 @@ func (s *Scheduler) runTravel(ctx context.Context) {
 	}
 }
 
+// 只把固定诊断、HTTP 状态和有效业务码写入任务日志，不记录原始响应或账号凭据。
+var travelCode = regexp.MustCompile(`^[0-9]{1,8}(-[0-9]{1,4})?$`)
+
+func travelFailure(err error) (reason string, wait time.Duration, detail string) {
+	var ue *upstream.Error
+	if errors.As(err, &ue) {
+		if ue.Status >= 100 && ue.Status <= 599 {
+			detail = fmt.Sprintf(" http=%d", ue.Status)
+		}
+		if travelCode.MatchString(ue.Code) {
+			detail += " code=" + ue.Code
+		}
+		if ue.Status == 429 || ue.Kind == upstream.ErrSoftRate || ue.RetryAfter > 0 {
+			wait = max(5*time.Minute, ue.RetryAfter)
+		}
+		switch {
+		case ue.Status == 401 || ue.Status == 403 || upstream.IsAuthFailure(ue.Kind):
+			reason = "denied"
+		case wait > 0:
+			reason = "paused"
+		default:
+			reason = "upstream"
+		}
+		return
+	}
+	switch {
+	case errors.Is(err, upstream.ErrBuddySetup):
+		reason = "setup"
+	case errors.Is(err, upstream.ErrTravelUnavailable):
+		reason = "unavailable"
+	case errors.Is(err, upstream.ErrTravelNetwork):
+		reason = "network"
+	case errors.Is(err, upstream.ErrTravelSession):
+		reason = "session_changed"
+	case errors.Is(err, upstream.ErrTravelStale):
+		reason = "stale"
+	default:
+		reason = "invalid_reply"
+	}
+	return
+}
+
 // 不从时间戳推断已到站。每次计划只信本轮状态和配置，最多执行一次原有操作。
 func (s *Scheduler) travelOne(ctx context.Context, a *auth.Auth) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	unchanged, scope, day := a.AccessUnchanged(), pool.ScopeOf(a), travelDay(time.Now())
 	current := func() bool {
-		exp := a.RefreshTiming().ExpiresAt
-		return ctx.Err() == nil && unchanged() && scope.Matches(a) && s.cfg.Pool.TaskCurrent(a) &&
-			(exp <= 0 || exp > time.Now().Unix()) && day == travelDay(time.Now())
+		return ctx.Err() == nil && unchanged() && scope.Matches(a) && s.taskAccessReady(a) &&
+			day == travelDay(time.Now())
 	}
 	if !current() {
 		return
 	}
-	label := logfmt.Label(a.UID, a.Nickname)
-	fail := func(err error, write bool) {
-		var ue *upstream.Error
-		if errors.As(err, &ue) && (ue.Status == 429 || ue.Kind == upstream.ErrSoftRate || ue.RetryAfter > 0) {
-			s.travelWait[a.UID] = time.Now().Add(max(5*time.Minute, ue.RetryAfter))
-			log.Printf("travel %s: skip (travel request paused)", label)
-			return
+	// 昵称可以包含冒号或换行。面板按 UID 前缀解析任务归属，再从本地目录补昵称。
+	label := logfmt.UID8(a.UID)
+	fail := func(stage string, err error) {
+		reason, wait, detail := travelFailure(err)
+		if wait > 0 {
+			s.travelWait[a.UID] = time.Now().Add(wait)
+			var ue *upstream.Error
+			if errors.As(err, &ue) {
+				switch {
+				case ue.AccessExpired():
+					s.cfg.Pool.NoteAccessExpiry(a, unchanged, ue.RetryAfter)
+				case upstream.ImmediateAuthFailure(ue.Kind, false):
+					// 等待时间不覆盖明确撤销的会话或账号限制。
+					s.noteAuthFailure(a, err, false, unchanged, scope)
+				}
+			}
+		} else {
+			s.noteAuthFailure(a, err, false, unchanged, scope)
 		}
-		s.noteAuthFailure(a, err, false, unchanged, scope)
-		switch {
-		case write:
-			log.Printf("travel %s: skip (travel result unconfirmed)", label)
-		case errors.Is(err, upstream.ErrTravelUnavailable):
-			log.Printf("travel %s: skip (travel unavailable)", label)
-		case errors.Is(err, upstream.ErrBuddySetup):
-			log.Printf("travel %s: skip (buddy setup required)", label)
-		default:
-			log.Printf("travel %s: skip (travel status unconfirmed)", label)
-		}
+		log.Printf("travel %s: skip (travel stage=%s reason=%s%s)", label, stage, reason, detail)
 	}
 	session := s.cfg.Upstream.NewTravelSession(a, current)
 	buddy, err := session.BuddyInfo(ctx)
 	if err != nil {
-		fail(err, false)
+		fail("info", err)
 		return
 	}
 	if buddy == nil {
-		fail(upstream.ErrBuddySetup, false)
+		fail("info", upstream.ErrBuddySetup)
 		return
 	}
 	ts, err := session.Status(ctx)
 	if err != nil {
-		fail(err, false)
+		fail("status", err)
 		return
 	}
 	if ts.BuddyID != 0 && ts.BuddyID != buddy.ID {
-		log.Printf("travel %s: skip (travel status unconfirmed)", label)
+		log.Printf("travel %s: skip (travel stage=status reason=mismatch)", label)
 		return
 	}
 	switch ts.State {
@@ -168,11 +212,11 @@ func (s *Scheduler) travelOne(ctx context.Context, a *auth.Auth) {
 			return
 		}
 		if err := session.CheckConfig(ctx, travelLocationID); err != nil {
-			fail(err, false)
+			fail("config", err)
 			return
 		}
 		if err := session.Depart(ctx, travelLocationID); err != nil {
-			fail(err, true)
+			fail("depart", err)
 			return
 		}
 		log.Printf("travel %s: depart ok location=%d", label, travelLocationID)
@@ -182,12 +226,12 @@ func (s *Scheduler) travelOne(ctx context.Context, a *auth.Auth) {
 			return
 		}
 		if err := session.CheckConfig(ctx, 0); err != nil {
-			fail(err, false)
+			fail("config", err)
 			return
 		}
 		reward, err := session.Claim(ctx, ts.RecordID)
 		if err != nil {
-			fail(err, true)
+			fail("claim", err)
 			return
 		}
 		log.Printf("travel %s: claim ok record=%d reward=%d", label, ts.RecordID, reward)

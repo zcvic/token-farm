@@ -93,12 +93,14 @@ func SafeErrorBody(body string) string {
 // Extract only the business envelope. Request IDs, echoed prompts, choices
 // and successful data can contain strings resembling error codes.
 type errorSignals struct {
-	failed  bool
-	code    string
-	text    string
-	named   ErrKind
-	revoked bool
-	page    ErrKind
+	accessConflict bool
+	accessWait     time.Duration
+	failed         bool
+	code           string
+	text           string
+	named          ErrKind
+	revoked        bool
+	page           ErrKind
 }
 
 func readErrorSignals(body string) errorSignals {
@@ -175,6 +177,9 @@ func (s *errorSignals) readNested(raw json.RawMessage) {
 }
 
 func (s *errorSignals) readNode(node map[string]json.RawMessage) {
+	if policy := node["retry_policy"]; len(policy) > 0 {
+		s.readAccessPolicy(policy)
+	}
 	// Never infer revocation from the field name, a string, or a success payload.
 	s.revoked = s.revoked || string(node["externalRevocation"]) == "true"
 	for _, key := range []string{"code", "errCode", "error_code"} {
@@ -216,6 +221,13 @@ func (s *errorSignals) readCode(raw json.RawMessage) {
 	switch code {
 	case "", "null", "0", "200", "ok", "success":
 		return
+	case "token_expired", "expired_token", "invalid_token", "401":
+		// These codes can describe an expired access token. Check the
+		// complete response before allowing a subsequent renewal.
+	default:
+		s.accessConflict = true
+	}
+	switch code {
 	case "account_restricted":
 		s.named = ErrAccountRestricted
 	case "token_revoked":
@@ -410,6 +422,12 @@ func HTTPError(status int, header http.Header, body string) *Error {
 	e := &Error{Kind: kind, Status: status, Code: signals.code, RetryAfter: retryWait(header, body)}
 	e.retryDisabled = RetryDisabled([]byte(body))
 	e.gatewayPage = signals.page != ErrNone
+	if kind == ErrTokenExpired && !e.retryDisabled && !e.gatewayPage {
+		e.accessExpired = signals.accessExpiry(status, header, body)
+		if e.accessExpired {
+			e.RetryAfter = max(e.RetryAfter, signals.accessWait)
+		}
+	}
 	if StopAuthDispatch(kind) {
 		e.Msg = authSummary(kind)
 	} else if signals.page == ErrWafBlock {
@@ -420,6 +438,16 @@ func HTTPError(status int, header http.Header, body string) *Error {
 		e.Msg = truncate(body, 200)
 	}
 	return e
+}
+
+func retrySeconds(raw json.RawMessage) time.Duration {
+	s := strings.Trim(string(raw), `"`)
+	if isAllDigits(s) {
+		if d, ok := parseRetryNumber(s, "Retry-After"); ok {
+			return d
+		}
+	}
+	return 0
 }
 
 func retryWait(h http.Header, body string) time.Duration {

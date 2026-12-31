@@ -252,7 +252,7 @@ func main() {
 	case !cfg.Schedule.TravelEnabled:
 		log.Printf("猫猫旅行已禁用（schedule.travel_enabled=false）")
 	default:
-		log.Printf("猫猫旅行已启用：%v 点（独立排程：领养 / 派出 / 领奖）", cfg.Schedule.TravelHours)
+		log.Printf("猫猫旅行已启用：%v 点（独立排程：查询状态 / 派出 / 领奖）", cfg.Schedule.TravelHours)
 	}
 	switch {
 	case !cfg.Schedule.ActivityEnabled:

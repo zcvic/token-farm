@@ -95,6 +95,9 @@ var (
 	ErrTravelUnavailable = errors.New("旅行未开放或目的地不可用")
 	ErrBuddySetup        = errors.New("请在官方服务确认协议并完成领养后再开启旅行")
 	errTravelReply       = errors.New("无法确认旅行状态")
+	ErrTravelNetwork     = errors.New("旅行请求连接失败或响应中断")
+	ErrTravelSession     = errors.New("旅行账号或登录状态已变化")
+	ErrTravelStale       = errors.New("旅行响应已被缓存")
 )
 
 // 拒绝相互覆盖的状态键。普通 map 解码会把前一个拒绝信号静默替换掉。
@@ -129,7 +132,7 @@ func travelFields(raw []byte) map[string]json.RawMessage {
 // 活动接口的成功回执必须明确。未知、过期或冲突的信号不能授权下一步写操作。
 func (s *TravelSession) request(ctx context.Context, path string, body map[string]int64) (json.RawMessage, error) {
 	if !s.valid() || ctx.Err() != nil {
-		return nil, errTravelReply
+		return nil, ErrTravelSession
 	}
 	method := http.MethodGet
 	var reader io.Reader
@@ -149,26 +152,38 @@ func (s *TravelSession) request(ctx context.Context, path string, body map[strin
 	c.BillingHeaders(req, a)
 	req.Header.Set("Cache-Control", "no-store, no-cache")
 	client, err := c.clientFor(a, false)
-	if err != nil || !s.valid() {
-		return nil, errTravelReply
+	if err != nil {
+		return nil, ErrTravelNetwork
+	}
+	if !s.valid() {
+		return nil, ErrTravelSession
 	}
 	httpClient := *client
 	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, errTravelReply
+		return nil, ErrTravelNetwork
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
-	if err != nil || len(raw) > 1<<20 {
+	if err != nil {
+		return nil, ErrTravelNetwork
+	}
+	if len(raw) > 1<<20 {
 		return nil, errTravelReply
 	}
 	if ue := HTTPError(resp.StatusCode, resp.Header, string(raw)); ue != nil {
 		ue.Msg = "旅行请求未成功"
 		return nil, ue
 	}
-	if resp.StatusCode != http.StatusOK || (resp.Header.Get("Age") != "" && resp.Header.Get("Age") != "0") {
+	if !s.valid() || ctx.Err() != nil {
+		return nil, ErrTravelSession
+	}
+	if resp.StatusCode != http.StatusOK {
 		return nil, errTravelReply
+	}
+	if age := resp.Header.Get("Age"); age != "" && age != "0" {
+		return nil, ErrTravelStale
 	}
 	env := travelFields(raw)
 	switch string(env["code"]) {
@@ -181,21 +196,42 @@ func (s *TravelSession) request(ctx context.Context, path string, body map[strin
 		return nil, errTravelReply
 	}
 	for _, fields := range []map[string]json.RawMessage{env, data} {
-		for _, key := range []string{"active", "enabled", "success"} {
-			if flag, ok := fields[key]; ok && string(flag) != "true" {
-				return nil, ErrTravelUnavailable
-			}
+		if !travelEntryOpen(fields) {
+			return nil, ErrTravelUnavailable
 		}
 		if flag, ok := fields["agreed"]; ok && string(flag) != "true" {
 			return nil, ErrBuddySetup
+		}
+	}
+	// 旧版成功回执可省略提交的 ID；显式回显时必须与本次操作一致。
+	for key, want := range body {
+		for _, alias := range []string{key, strings.ReplaceAll(key, "_", "")} {
+			var got int64
+			if raw, ok := data[alias]; ok && (json.Unmarshal(raw, &got) != nil || got != want) {
+				return nil, errTravelReply
+			}
 		}
 	}
 	if path == travelStatusPath {
 		if alternate, ok := data["dailylimitreached"]; ok && string(alternate) != string(data["daily_limit_reached"]) {
 			return nil, errTravelReply
 		}
-		if id, ok := data["buddy_id"]; ok && (string(id) == "0" || string(id) == "null") {
+		// 空闲时 buddy_id 和 record_id 同为 0；零值不能用于推断是否已有档案。
+		// 另一路字段相互覆盖或 null 不能当成 0 来放行。
+		for _, key := range []string{"buddy_id", "record_id", "server_now", "arrive_at"} {
+			if alt, ok := data[strings.ReplaceAll(key, "_", "")]; ok && !bytes.Equal(alt, data[key]) {
+				return nil, errTravelReply
+			}
+		}
+		if string(data["buddy_id"]) == "null" || string(data["record_id"]) == "null" {
 			return nil, errTravelReply
+		}
+		if string(data["buddy_id"]) == "0" {
+			var state string
+			if json.Unmarshal(data["state"], &state) != nil || !strings.EqualFold(strings.TrimSpace(state), "idle") ||
+				string(data["record_id"]) != "0" {
+				return nil, errTravelReply
+			}
 		}
 	}
 	return env["data"], nil
@@ -207,19 +243,37 @@ func (s *TravelSession) BuddyInfo(ctx context.Context) (*Buddy, error) {
 	if err != nil {
 		return nil, err
 	}
-	var info struct{ Buddy json.RawMessage }
-	if json.Unmarshal(data, &info) != nil || info.Buddy == nil {
-		return nil, errTravelReply
-	}
-	if string(info.Buddy) == "null" {
+	raw := travelFields(data)["buddy"]
+	if string(raw) == "null" {
 		return nil, nil
 	}
-	var b Buddy
-	if json.Unmarshal(info.Buddy, &b) != nil || b.ID <= 0 {
+	fields := travelFields(raw)
+	if fields == nil {
 		return nil, errTravelReply
 	}
+	var b Buddy
+	// 当前选中档案用 instance_id，旧响应使用 id。template_id 只标记种类。
+	for _, key := range []string{"instance_id", "id"} {
+		if value, present := fields[key]; present {
+			var id int64
+			if json.Unmarshal(value, &id) != nil || id <= 0 || (b.ID != 0 && b.ID != id) {
+				return nil, errTravelReply
+			}
+			b.ID = id
+		}
+	}
+	if b.ID == 0 {
+		return nil, errTravelReply
+	}
+	b.Agreed = fields["agreed"]
 	if b.Agreed != nil && string(b.Agreed) != "true" {
 		return nil, ErrBuddySetup
+	}
+	if !travelEntryOpen(fields) {
+		return nil, ErrTravelUnavailable
+	}
+	if len(fields["name"]) > 0 {
+		_ = json.Unmarshal(fields["name"], &b.Name)
 	}
 	return &b, nil
 }
@@ -251,7 +305,7 @@ func (s *TravelSession) Status(ctx context.Context) (*TravelState, error) {
 	}
 	switch st.State {
 	case "idle":
-		if st.DailyLimitReached == nil {
+		if st.DailyLimitReached == nil || st.RecordID != 0 || st.ArriveAt != 0 {
 			return nil, errTravelReply
 		}
 	case "traveling":
@@ -265,31 +319,38 @@ func (s *TravelSession) Status(ctx context.Context) (*TravelState, error) {
 	return &st, nil
 }
 
-// CheckConfig 只有明确开放且目标仍可用才允许派出。到站只需确认活动开放。
+// 有些活动配置只有 locations 列表。显式否定、null 或类型变化一律不放行。
+func travelEntryOpen(fields map[string]json.RawMessage) bool {
+	for _, key := range []string{"enabled", "active", "success"} {
+		if flag, ok := fields[key]; ok && string(flag) != "true" {
+			return false
+		}
+	}
+	return fields != nil
+}
+
+// CheckConfig 派出前确认服务当前列出指定地点。到站只需确认活动仍开放。
 func (s *TravelSession) CheckConfig(ctx context.Context, locationID int64) error {
 	data, err := s.request(ctx, travelConfigPath, nil)
 	if err != nil {
 		return err
 	}
-	var cfg struct {
-		Enabled   bool
-		Locations []struct {
-			ID      int64
-			Enabled json.RawMessage
-		}
+	var locations []json.RawMessage
+	if json.Unmarshal(travelFields(data)["locations"], &locations) != nil {
+		return errTravelReply
 	}
-	if json.Unmarshal(data, &cfg) != nil || !cfg.Enabled || len(cfg.Locations) == 0 {
-		return ErrTravelUnavailable
-	}
+	seen := make(map[int64]bool, len(locations))
 	found := false
-	for _, loc := range cfg.Locations {
-		if loc.ID <= 0 || (locationID > 0 && loc.ID != locationID) {
-			continue
+	for _, raw := range locations {
+		loc := travelFields(raw)
+		var id int64
+		if json.Unmarshal(loc["id"], &id) != nil || id <= 0 || seen[id] {
+			return errTravelReply
 		}
-		if locationID > 0 && (found || (loc.Enabled != nil && string(loc.Enabled) != "true")) {
-			return ErrTravelUnavailable
+		seen[id] = true
+		if (locationID == 0 || locationID == id) && travelEntryOpen(loc) {
+			found = true
 		}
-		found = true
 	}
 	if !found {
 		return ErrTravelUnavailable
@@ -305,8 +366,8 @@ func (s *TravelSession) Depart(ctx context.Context, locationID int64) error {
 	if err != nil {
 		return err
 	}
-	var result struct{ State string }
-	if json.Unmarshal(data, &result) != nil || (result.State != "" && !strings.EqualFold(strings.TrimSpace(result.State), "traveling")) {
+	var state string
+	if raw, ok := travelFields(data)["state"]; ok && (json.Unmarshal(raw, &state) != nil || !strings.EqualFold(strings.TrimSpace(state), "traveling")) {
 		return errTravelReply
 	}
 	return nil

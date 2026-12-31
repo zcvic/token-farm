@@ -276,7 +276,7 @@ func TestRunTravelStateMachine(t *testing.T) {
 
 func TestTravelRequiresOpenConfigForEveryAction(t *testing.T) {
 	for _, cfg := range []string{
-		`{"enabled":false,"locations":[{"id":4}]}`, `{"locations":[{"id":4}]}`,
+		`{"enabled":false,"locations":[{"id":4}]}`, `{"enabled":null,"locations":[{"id":4}]}`,
 		`{"enabled":true,"locations":[]}`, `{"enabled":true,"locations":null}`,
 		`{"enabled":true,"active":false,"locations":[{"id":4}]}`, `{"enabled":true,"locations":[{"id":-1}]}`,
 		`{"enabled":true,"locations":[{"id":2}]}`, `{"enabled":true,"locations":[{"id":4,"enabled":false}]}`,

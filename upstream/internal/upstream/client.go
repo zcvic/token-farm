@@ -200,6 +200,7 @@ type Error struct {
 	// 响应的一等公民，与 Kind/Status/Msg 同居信封而非另开解析层。
 	RetryAfter    time.Duration
 	retryDisabled bool // 原始信封明确禁止重试，脱敏或截断后仍需保留。
+	accessExpired bool // 仅作下一次独立请求的续期依据，不可据此重发当前请求。
 	gatewayPage   bool // 不透传 HTML 网关页，避免回显账号或请求信息。
 }
 

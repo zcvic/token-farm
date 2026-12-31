@@ -270,10 +270,12 @@ func (p *Pool) ClearModelBlocksForRealm(model, realm string) int {
 func (p *Pool) CooldownSoftRate(uid string, base time.Duration, resetAt time.Time, reason string, scope ...ReplyScope) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	e := p.cooldownTargetLocked(uid, scope)
-	if e == nil {
-		return
+	if e := p.cooldownTargetLocked(uid, scope); e != nil {
+		p.cooldownSoftRateLocked(e, base, resetAt, reason)
 	}
+}
+
+func (p *Pool) cooldownSoftRateLocked(e *entry, base time.Duration, resetAt time.Time, reason string) {
 	now := time.Now()
 	until := resetAt
 	if !resetAt.After(now) {

@@ -196,6 +196,7 @@ type entry struct {
 	// 重学（再吃 2 次失败才禁用，期间每次都白打一轮上游）；清零点（refresh/chat 成功、
 	// 手工复活）同样落盘，重启后不残留旧计数。
 	sessionDeadFails int
+	expiredAccess    *accessExpiry // 当前会话收到的明确过期信号；不写入池快照。
 	// 只记当前计费归属的成功续期时间，绝不把令牌或令牌摘要带入快照。
 	// nil 表示旧快照缺少基线，0 表示已确认当时尚未记过成功续期。
 	refreshAt    *int64
