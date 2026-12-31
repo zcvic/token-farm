@@ -830,6 +830,8 @@ func writeVideoNotFound(w http.ResponseWriter, taskID, hint string) {
 
 func writeVideoTaskRefusal(w http.ResponseWriter, st *chatStat, ue *upstream.Error) bool {
 	switch {
+	case ue.RequestRejected():
+		st.status = writeRequestRejection(w, ue)
 	case upstream.StopAuthDispatch(ue.Kind):
 		st.status = http.StatusServiceUnavailable
 		writeAuthFailure(w, ue)

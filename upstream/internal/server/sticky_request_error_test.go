@@ -147,8 +147,8 @@ func TestAccountLevelErrorUnbindsSession(t *testing.T) {
 	}
 }
 
-// TestChannelCheckStillUnbindsSession 渠道校验（11-128）保持解绑：它按**账号**灰度
-// 启用，解绑后下一轮有机会换到未被灰度的号，钉在原号上只会反复被拒。
+// 渠道校验（11-128）是请求级拒绝：与内容拦截一样不属于账号或会话故障，
+// 终止本次请求但保持会话绑定与账号状态不变（0117）。
 func TestChannelCheckStillUnbindsSession(t *testing.T) {
 	const reqBody = `{"model":"cn:deepseek-v4.1-flash","conversation_id":"conv-ch",` +
 		`"messages":[{"role":"user","content":"hi"}]}`
@@ -177,7 +177,7 @@ func TestChannelCheckStillUnbindsSession(t *testing.T) {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(reqBody)))
 
-	if _, ok := st.LoadBinds()[key]; ok {
-		t.Fatalf("渠道校验应解绑（换到未被灰度的号），实际仍绑着: %v", st.LoadBinds())
+	if uid, ok := st.LoadBinds()[key]; !ok || uid != "a" {
+		t.Fatalf("渠道校验不该改写会话绑定，实际 binds=%v", st.LoadBinds())
 	}
 }

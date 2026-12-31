@@ -1297,6 +1297,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		if uerr != nil {
 			kind := uerr.Kind
+			if uerr.RequestRejected() {
+				st.status = writeRequestRejection(w, uerr)
+				return
+			}
 			if upstream.StopAuthDispatch(kind) {
 				h.noteRestriction(acct, kind, string(respBody))
 				h.noteAuthFailure(acct, kind, false, origin)
@@ -1309,14 +1313,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				status = http.StatusBadGateway
 			}
 			st.status = status
-			// 拒绝只属于本次请求。不改变角色、内容、线路或账号重发。
-			if upstream.IsChannelCheck(string(respBody)) {
-				fail(acct.UID)
-				st.status = status
-				writeOpenAIErrorHint(w, status, "channel_check_rejected", string(respBody),
-					"upstream channel verification rejected this request; account availability is unchanged")
-				return
-			}
 			// 11153「the conversation must end with a user message」：在工具结果与尾部
 			// user 之间补一条空 assistant 后同号重试一次；修过仍被拒则 400 透传。
 			if upstream.IsAfterToolsRefused(string(respBody)) {
@@ -1571,6 +1567,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if sErr == nil {
 				noteSuccess()
 			} else if errors.As(sErr, &uerr) {
+				if uerr.RequestRejected() {
+					rc.Close()
+					st.ttfb = stats.TTFB()
+					st.status = writeRequestRejection(nil, uerr)
+					return
+				}
 				// 已发出 SSE 头，错误帧由 StreamHint 写入。仅记录失败，不重发请求。
 				st.status = h.noteChatFrameError(acct, bareModel, uerr, origin)
 				fail(acct.UID)
@@ -1624,6 +1626,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		rc.Close()
 		if err != nil {
 			if errors.As(err, &uerr) {
+				if uerr.RequestRejected() {
+					st.status = writeRequestRejection(w, uerr)
+					return
+				}
 				st.status = h.noteChatFrameError(acct, bareModel, uerr, origin)
 				fail(acct.UID)
 				if upstream.IsAuthFailure(uerr.Kind) {
@@ -1914,8 +1920,8 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		// 账号 —— 于是被校验到的号在面板上显示「已禁用（需重新登录）」，用户以为凭证
 		// 坏了去重扫，扫完还是被禁（凭证从来没问题）。账号本身是好的，禁用是误判。
 		// 渠道校验属于本次请求，不清凭证、不标禁用。
-		if upstream.IsChannelCheck(body) {
-			// chatCompletions 已直接透传；防御调用同样不罚账号。
+		if (uerr != nil && uerr.RequestRejected()) || upstream.IsChannelCheck(body) {
+			// 错误摘要可能已脱敏，优先使用解析原始信封时得到的判据。
 			return
 		}
 		if upstream.IsUpstreamRestriction(body) {

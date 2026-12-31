@@ -146,6 +146,10 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
 
 		var uerr *upstream.Error
 		if errors.As(err, &uerr) {
+			if uerr.RequestRejected() {
+				writeRequestRejection(w, uerr)
+				return
+			}
 			if upstream.StopAuthDispatch(uerr.Kind) {
 				h.noteAuthFailure(acct, uerr.Kind, false, origin)
 				writeSearchAuthFailure(w, uerr)
@@ -245,6 +249,10 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if guard.refusal != nil {
+		if guard.refusal.RequestRejected() {
+			writeRequestRejection(w, guard.refusal)
+			return
+		}
 		setSearchAccount(w, r, guard.authUID)
 		if upstream.StopAuthDispatch(guard.refusal.Kind) {
 			writeSearchAuthFailure(w, guard.refusal)

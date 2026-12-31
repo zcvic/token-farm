@@ -70,8 +70,8 @@ func TestIsAccountRestrictionAndClassify(t *testing.T) {
 	}{
 		{403, `{"code":11140,"msg":"账号存在异常行为，已被限制使用"}`, true, ErrAccountRestricted},
 		{403, `{"code":11140,"msg":"request illegal"}`, true, ErrAccountFault},
-		// 11-128 渠道校验：同一句 request illegal，但属于请求级可自愈拦截。
-		{403, `{"code":"11-128","msg":"request illegal"}`, false, ErrAccountFault},
+		// 11-128 未给出渠道/审核措辞时按请求级拒绝（不再当成账号故障或可轮转错误）。
+		{403, `{"code":"11-128","msg":"request illegal"}`, false, ErrClient},
 		// 别的 code 上的 request illegal：照旧按账号故障处置，但不是 11140 限制，不停轮转、不计连坐。
 		{403, `{"code":10001,"msg":"request illegal"}`, false, ErrAccountFault},
 		{403, `{"msg":"request illegal"}`, false, ErrAccountFault},

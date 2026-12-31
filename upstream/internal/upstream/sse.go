@@ -899,6 +899,13 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 		}
 		if frame.failure != nil {
 			payload := frame.data
+			if frame.failure.RequestRejected() {
+				// 上游已明确拒绝，禁止追加建议重试的提示或成功收尾。
+				if werr := writeRaw(payload); werr != nil {
+					return errors.Join(frame.failure, werr)
+				}
+				return frame.failure
+			}
 			if hint := frameGatewayHint(hintFn, payload); hint != "" {
 				payload = attachHintToErrorFrame(payload, hint)
 			}

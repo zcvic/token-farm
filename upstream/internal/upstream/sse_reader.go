@@ -43,6 +43,19 @@ type chatEvent struct {
 	rest    []chatEvent // 粘帧拆分后的后续事件
 }
 
+func decodeFrameObject(data string, obj *map[string]any) bool {
+	if json.Unmarshal([]byte(data), obj) == nil {
+		return *obj != nil
+	}
+	// Keep the HTTP compatibility for an unquoted legacy code limited to
+	// complete, confirmed error envelopes. Never repair a partial delta.
+	if !strings.Contains(data, "11-128") {
+		return false
+	}
+	fixed := quoteLegacyCode(data)
+	return fixed != data && HTTPError(http.StatusOK, nil, fixed).RequestRejected() && json.Unmarshal([]byte(fixed), obj) == nil
+}
+
 // nextSSEFrame 对两种输出使用同一协议边界。常见单行 JSON 读到即返回，
 // 不等下一条心跳。只有未完成的对象才按 SSE 规则合并多行 data。
 func nextSSEFrame(r *bufio.Reader) (chatEvent, error) {
@@ -58,7 +71,7 @@ func nextSSEFrame(r *bufio.Reader) (chatEvent, error) {
 		if line == "" {
 			if parts.Len() > 0 {
 				var obj map[string]any
-				if json.Unmarshal([]byte(parts.String()), &obj) != nil {
+				if !decodeFrameObject(parts.String(), &obj) {
 					return chatEvent{}, errTruncatedStream
 				}
 				// 多行 JSON 必须重新编码，不能向下游 data: 行注入裸换行。
@@ -83,7 +96,7 @@ func nextSSEFrame(r *bufio.Reader) (chatEvent, error) {
 			// 个别上游 HTTP 200 直接返回一行 JSON 业务错误，不能当注释透传。
 			if parts.Len() == 0 && strings.HasPrefix(strings.TrimSpace(line), "{") {
 				var obj map[string]any
-				if json.Unmarshal([]byte(line), &obj) == nil {
+				if decodeFrameObject(line, &obj) {
 					if frame := classifySSEFrame(line, obj, namedError); frame.failure != nil {
 						return frame, nil
 					}
@@ -107,7 +120,7 @@ func nextSSEFrame(r *bufio.Reader) (chatEvent, error) {
 			return chatEvent{data: data}, nil
 		}
 		var obj map[string]any
-		if json.Unmarshal([]byte(data), &obj) == nil && obj != nil {
+		if decodeFrameObject(data, &obj) {
 			return classifySSEFrame(data, obj, namedError), nil
 		}
 		// 粘帧（issue #197）：一个 data 行塞了多个 JSON 对象。拆开后逐个作为
@@ -190,7 +203,7 @@ func classifySSEFrame(data string, obj map[string]any, namedError bool) chatEven
 			"type": "upstream_error", "code": ue.Kind.String(), "message": ue.Msg,
 		}})
 		data = string(b)
-	} else if SafeErrorBody(data) != data {
+	} else if ue.RequestRejected() || SafeErrorBody(data) != data {
 		data = ue.RedactedBody()
 	} else if _, nested := obj["error"].(map[string]any); !nested {
 		if obj["message"] == nil {

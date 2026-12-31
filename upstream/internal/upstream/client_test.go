@@ -297,8 +297,7 @@ func TestClassifyContentBlocked(t *testing.T) {
 	for _, body := range []string{
 		`{"code":11128,"msg":"blocked by security policy"}`,
 		`{"code":"11128","msg":"blocked by security policy"}`,
-		`Illegal API invocation from an unapproved channel`,
-		`{"code":11128,"msg":"Illegal API invocation from an unapproved channel"}`,
+		`{"code":11-128,"msg":"unapproved channel"}`, // 缺少 #629 的完整渠道提示
 	} {
 		if got := Classify(400, body); got != ErrContentBlocked {
 			t.Errorf("Classify(400, %q)=%v want ErrContentBlocked", body, got)

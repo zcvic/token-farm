@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"net/http"
 	"time"
 
@@ -43,6 +44,16 @@ func writeAuthFailure(w http.ResponseWriter, ue *upstream.Error) {
 		upstream.GatewayHint(ue.Kind, ue.Msg, upstream.HintContext{}))
 }
 
+// 已写出 SSE 时，流处理器已转发唯一一帧脱敏错误。此处只登记终态，
+// 不追加第二条错误，不解除已有的会话绑定，也不记录账号失败。
+func writeRequestRejection(w http.ResponseWriter, ue *upstream.Error) int {
+	if w != nil {
+		w.Header().Del("X-WB-Group-Account")
+		writeJSON(w, http.StatusBadRequest, json.RawMessage(ue.RedactedBody()))
+	}
+	return http.StatusBadRequest
+}
+
 // Search and media endpoints can report depleted credits inside an HTTP
 // 200 or 429 envelope. Only a definite billing refusal warrants this path.
 func explicitCreditRefusal(ue *upstream.Error) bool {
@@ -51,6 +62,9 @@ func explicitCreditRefusal(ue *upstream.Error) bool {
 
 // 流式转发和聚合共享分类，且都只处理一次。已收到响应帧，不能重新派发。
 func (h *Handler) noteChatFrameError(a *auth.Auth, model string, ue *upstream.Error, origin dispatchIdentity) int {
+	if ue.RequestRejected() {
+		return http.StatusBadRequest
+	}
 	if upstream.IsAuthFailure(ue.Kind) {
 		h.noteAuthFailure(a, ue.Kind, false, origin)
 		return http.StatusServiceUnavailable

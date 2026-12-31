@@ -202,6 +202,13 @@ type Error struct {
 	retryDisabled bool // 原始信封明确禁止重试，脱敏或截断后仍需保留。
 	accessExpired bool // 仅作下一次独立请求的续期依据，不可据此重发当前请求。
 	gatewayPage   bool // 不透传 HTML 网关页，避免回显账号或请求信息。
+	rejection     string // 本次请求的拒绝类别，脱敏后仍须保留该判据。
+}
+
+// RequestRejected reports a request-level rejection. It is not evidence
+// against the account, its session, or the model.
+func (e *Error) RequestRejected() bool {
+	return e != nil && e.rejection != ""
 }
 
 func (e *Error) Error() string {
@@ -873,9 +880,24 @@ func classifyResponse(status int, body string, signals errorSignals, headers htt
 		return ErrHardCredit
 	}
 	lower := strings.ToLower(body)
-	// 渠道校验单独识别，防止误禁用账号，调用方收到拒绝后停止派发。
-	if IsChannelCheck(body) {
-		return ErrAccountFault
+	// 同一业务码可能是渠道校验、内容策略或仅说明本次请求被拦截。
+	// 保留既有分类，但不能因通用拒绝文案换号重发或标记账号故障。
+	if status == http.StatusBadRequest || status == http.StatusForbidden || status >= 200 && status < 300 {
+		if signals.channelCode != "" {
+			return ErrAccountFault
+		}
+		if signals.contentCode != "" {
+			return ErrContentBlocked
+		}
+		if signals.requestCode != "" {
+			if strings.Contains(signals.text, "conversation id missing") {
+				return ErrAccountFault
+			}
+			if contentBlockedRule.hit(signals.text, signals.text) {
+				return ErrContentBlocked
+			}
+			return ErrClient
+		}
 	}
 	if accountFaultRule.hit(body, lower) {
 		return ErrAccountFault
@@ -1802,13 +1824,7 @@ func IsUpstreamRestriction(body string) bool {
 
 // IsChannelCheck 同时核对业务码和渠道校验措辞，避免混淆同码内容审核。
 func IsChannelCheck(body string) bool {
-	lower := strings.ToLower(body)
-	if !codeMarker(lower, "11128") && !codeMarker(lower, "11-128") {
-		return false
-	}
-	return strings.Contains(body, "渠道校验") ||
-		strings.Contains(lower, "channel verification") ||
-		strings.Contains(lower, "official client")
+	return readErrorSignals(body).channelCode != ""
 }
 
 // ChatStream 发 chat 请求并返回原始 SSE body 流（调用方负责 Close）。

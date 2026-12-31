@@ -203,6 +203,9 @@ func imageMode(edit bool) string {
 
 // 媒体路由不存在或参数错误时，换号没有意义。只有账号类型不支持时才按账号和模型冷却。
 func (h *Handler) rejectMediaRequest(w http.ResponseWriter, a *auth.Auth, model string, ue *upstream.Error, origin dispatchIdentity) int {
+	if ue.RequestRejected() {
+		return writeRequestRejection(w, ue)
+	}
 	// 某些端点会把明确的会话失效或账号限制装在 HTTP 200、400 或 404 中。
 	if upstream.StopAuthDispatch(ue.Kind) {
 		h.noteAuthFailure(a, ue.Kind, false, origin)

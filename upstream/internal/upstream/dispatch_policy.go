@@ -8,7 +8,7 @@ func (e *Error) StopsReplay() bool {
 	if e == nil {
 		return false
 	}
-	if e.retryDisabled || e.RetryAfter > 0 || e.Code == "11158" || StopAuthDispatch(e.Kind) {
+	if e.retryDisabled || e.RetryAfter > 0 || e.Code == "11158" || e.RequestRejected() || StopAuthDispatch(e.Kind) {
 		return true
 	}
 	switch e.Kind {
