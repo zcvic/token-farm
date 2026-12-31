@@ -11,6 +11,7 @@ import calendar
 from contextlib import asynccontextmanager
 import json
 import logging
+import math
 import os
 import re
 import tempfile
@@ -113,6 +114,25 @@ COMPENSATION_CLAIM_PATH = '/billing/meter/claim-compensation'
 # 契约来自 2026-12-16 打包的 WorkBuddy 5.13.2 `main/account.js::checkinStatus()`：
 # 桌面端固定走 `/v2` 前缀；国际版沿用 daily-checkin 的「先无前缀、404 再回落 /v2」。
 CHECKIN_ACTIVITY_PATH = '/billing/meter/checkin-activity-status'
+
+# 积分资源汇总与套餐明细（WorkBuddy 5.14.2 `main/account.js` 的 billing() /
+# getCurrentPlan()）。旧 `/billing/meter/get-user-resource` 已从 5.14.2 客户端移除：
+# 余额改读 summary，到期批次改读 paid / free 明细。三条路径都**不带 `/v2` 前缀**
+# （桌面端 DesktopAccountRepo 只覆写 billingPrefix=/v2，resourcePrefix 保持空），
+# 且都带 `Accept-Language: zh`（国内版）/ `en`（国际版）。
+RESOURCE_SUMMARY_PATH = '/billing/meter/get-user-resource-summary'
+RESOURCE_PAID_PACKAGES_PATH = '/billing/meter/get-user-resource-paid-packages'
+RESOURCE_FREE_PACKAGES_PATH = '/billing/meter/get-user-resource-free-packages'
+# 汇总里没有到期时间的包按商品编号归类补查明细（与 Go resource_summary.go 同表）。
+_RESOURCE_CATEGORIES: dict[str, str] = {
+    'TCACA_code_002_AkiJS3ZHF5': 'paid', 'TCACA_code_009_0XmEQc2xOf': 'paid',
+    'TCACA_code_023_4xbGhMrE6q': 'paid', 'TCACA_code_026_BaESVICNoi': 'paid',
+    'TCACA_code_027_0FCGVA6vSa': 'paid', 'TCACA_code_038_OhvqZtiPKr': 'paid',
+    'TCACA_code_007_nzdH5h4Nl0': 'free', 'TCACA_code_008_cfWoLwvjU4': 'free',
+    'TCACA_code_028_NtpWi0jzXs': 'free', 'TCACA_code_029_6wCGEWquYy': 'free',
+    'TCACA_code_030_BjSt89qTvr': 'free',
+}
+_RESOURCE_DETAIL_PAGE_SIZE = 200
 
 
 def _envelope(resp: httpx.Response) -> tuple[int, Any]:
@@ -1416,7 +1436,12 @@ async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list
 
     口径与上游保持一致：优先取套餐的 CycleCapacityRemain，
     无 Cycle 字段时退回 CapacityRemain（见 upstream.packageRemainUsed）。
-    billing 路径按版本分派（国际版无 /v2 前缀优先，与国内版相反）。
+
+    端点按 WorkBuddy 5.14.2 客户端对齐：余额读资源汇总
+    `/billing/meter/get-user-resource-summary`（无 `/v2` 前缀），到期批次按需补查
+    paid / free 明细；旧的 `/billing/meter/get-user-resource` 已从客户端移除，
+    但服务端仍可能回旧 Accounts 信封，两种形状都接住。
+
     返回 (ok, credits, message, expiries)。
 
     expiries 是 [{'at': epoch 秒, 'amount': 额度}]，按到期时间升序，**只含仍有
@@ -1428,23 +1453,6 @@ async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list
         return False, None, '该账号无有效 accessToken', []
     realm = realm_of(auth)
 
-    now = time.time()
-    # 时间窗用本机时区格式化，**照抄上游**（其 getUserResourceBody 用 now.Format）。
-    # 这与下面解析 CycleEndTime 时固定 UTC+8 不一致，看着像 bug，其实是上游原样：
-    # 这个窗口只是「往后 101 年、从今天起」的粗过滤，8 小时偏移不会漏掉任何套餐
-    # （窗口边界离真实到期时间有 101 年的余量）。而解析出来的到期时刻要展示给
-    # 用户、还要跟腾讯官网对账，那里的 8 小时偏移是看得见的错误 —— 两处要求不同，
-    # 因此口径也就不同。不要「顺手统一」，那会偏离上游行为。
-    body = {
-        'PageNumber': 1,
-        'PageSize': 100,
-        'ProductCode': 'p_tcaca',
-        'Status': [0, 3],
-        'PackageEndTimeRangeBegin': time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(now)),
-        'PackageEndTimeRangeEnd': time.strftime(
-            '%Y-%m-%d %H:%M:%S', time.localtime(now + 365 * 101 * 24 * 3600)
-        ),
-    }
     enterprise_id = str(auth.get('enterprise_id') or '').strip()
     try:
         # 头走 billing 域（带 X-User-Id / X-Enterprise-Id / X-Tenant-Id 身份头，
@@ -1452,7 +1460,7 @@ async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list
         hdr = _billing_hdr(realm, auth)
 
         # ── 企业账号：额度不在个人「资源包」体系内 ──────────────
-        # 个人端点 get-user-resource 对企业账号恒返回空 Accounts（我校的
+        # 个人端点对企业账号恒返回空 Accounts（我校的
         # _extract_resource_accounts 解析不出来 → "响应结构无法识别" → 显示 0）。
         # 企业额度必须走专用端点 get-enterprise-user-usage。
         #
@@ -1464,45 +1472,73 @@ async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list
         if enterprise_id:
             return await _fetch_enterprise_credits(realm, auth, hdr)
 
-        resp = None
+        # 个人余额：WorkBuddy 5.14.2 起客户端改走资源汇总（无 /v2 前缀），
+        # 旧 get-user-resource 已从客户端移除。新路径仍可能回旧 Accounts 信封，
+        # 两条形状都接住；明细（paid / free packages）只用来补到期批次，不参与
+        # 余额合计——明细失败时仍保留汇总余额。
+        base = billing_base(realm)
         async with _account_http_client(auth) as client:
-            for path in billing_paths(realm, 'user-resource'):
-                resp = await client.post(
-                    f'{billing_base(realm)}{path}', json=body, headers=hdr
-                )
-                if resp.status_code != 404:
-                    break
-        assert resp is not None
-        code, data = _credit_envelope(resp)
-        if code != 0 or not data:
-            return False, None, f'查询失败 code={code}', []
+            resp = await client.post(
+                f'{base}{RESOURCE_SUMMARY_PATH}', json={},
+                headers=_resource_headers(realm, auth))
+            code, data = _credit_envelope(resp)
+            if code not in (0, 200) or not data:
+                return False, None, f'查询失败 code={code}', []
 
-        accounts = _extract_resource_accounts(data)
-        if accounts is None:
-            return False, None, '响应结构无法识别', []
+            packages = _extract_resource_packages(data)
+            accounts = _extract_resource_accounts(data)
+            if packages is None and accounts is None:
+                return False, None, '响应结构无法识别', []
 
-        total = 0.0
-        expiries: list[dict] = []
-        for item in accounts:
-            if not isinstance(item, dict):
-                continue
-            # 资源点包（CapacityUnit=point，例如「Buddy AI体验版资源点包」15000）
-            # 不是对话积分，不能计入余额/到期列表（issue #534）。字段缺失时按
-            # credits 兼容旧响应。
-            if not _is_credit_package(item):
-                continue
-            # 逐个套餐钳负值**再**累加，与上游同序（其 `if r < 0 { r = 0 }` 在
-            # `remain += r` 之前）。顺序不能换：先求和再钳的话，一个 -100 的坏
-            # 套餐会从合计里扣掉 100，而上游只把它当 0 —— 同一个账号我们显示的
-            # 余额会比上游少，用户对不上账。
-            remain = max(0.0, _package_remain(item))
-            total += remain
-            at = _package_expiry(item) if remain > 0 else None
-            if at is not None:
-                expiries.append({'at': at, 'amount': _round_credits(remain),
-                                'created': _package_created(item)})
-        expiries.sort(key=lambda e: e['at'])
-        return True, _round_credits(total), '查询成功', expiries
+            if packages is None:
+                total, expiries = _aggregate_legacy_accounts(accounts or [])
+                return True, _round_credits(total), '查询成功', expiries
+
+            total, expiries, missing = _aggregate_resource_packages(
+                packages, str(auth.get('uid') or ''))
+            if missing:
+                detail_hdr = _resource_headers(realm, auth)
+                for kind in ('paid', 'free'):
+                    codes = sorted(c for c, cat in _RESOURCE_CATEGORIES.items()
+                                   if cat == kind and c in missing)
+                    if not codes:
+                        continue
+                    try:
+                        rows = await _fetch_resource_package_rows(
+                            client, base, realm, auth, kind, codes, detail_hdr)
+                    except Exception:  # noqa: BLE001 —— 明细失败只丢到期批次
+                        logger.debug('资源明细查询失败 kind=%s', kind, exc_info=True)
+                        continue
+                    for code in codes:
+                        batch_total = 0.0
+                        batches: list[dict] = []
+                        for row in rows:
+                            if not isinstance(row, dict):
+                                continue
+                            if not _owned_by(row, str(auth.get('uid') or '')):
+                                continue
+                            row_code = str(_ci_get(row, 'PackageCode') or '').strip()
+                            if row_code != code:
+                                continue
+                            try:
+                                remain = _summary_package_remain(row)
+                            except ValueError:
+                                continue
+                            if remain is None:
+                                continue
+                            batch_total += remain
+                            if remain <= 0:
+                                continue
+                            at = _resource_expiry(row, _single_period(row))
+                            if at is not None:
+                                batches.append({'at': at,
+                                                'amount': _round_credits(remain),
+                                                'created': _package_created(row)})
+                        # 明细合计与汇总一致才采信批次，避免把别的包算进到期桶。
+                        if _close(batch_total, missing[code]):
+                            expiries.extend(batches)
+            expiries.sort(key=lambda e: e['at'])
+            return True, _round_credits(total), '查询成功', expiries
     except Exception as exc:  # noqa: BLE001
         return False, None, f'查询异常: {err_text(exc)}', []
 
@@ -1931,8 +1967,9 @@ def _extract_resource_accounts(data: object) -> list | None:
     cur = data
     for _ in range(4):
         if isinstance(cur, dict):
-            if 'Accounts' in cur and isinstance(cur['Accounts'], list):
-                return cur['Accounts']
+            for key in ('Accounts', 'accounts'):
+                if key in cur and isinstance(cur[key], list):
+                    return cur[key]
             # 逐层下钻：Response / Data / data 等
             for key in ('Response', 'Data', 'data', 'response'):
                 if isinstance(cur.get(key), (dict, list)):
@@ -1945,6 +1982,345 @@ def _extract_resource_accounts(data: object) -> list | None:
         else:
             return None
     return None
+
+
+def _extract_resource_packages(data: object) -> list | None:
+    """从资源汇总响应里取 Packages 数组（兼容大小写与外层信封）。"""
+    cur = data
+    for _ in range(4):
+        if isinstance(cur, dict):
+            for key in ('Packages', 'packages'):
+                if key in cur:
+                    value = cur[key]
+                    return value if isinstance(value, list) else None
+            for key in ('Response', 'Data', 'data', 'response'):
+                if isinstance(cur.get(key), (dict, list)):
+                    cur = cur[key]
+                    break
+            else:
+                return None
+        elif isinstance(cur, list):
+            return cur
+        else:
+            return None
+    return None
+
+
+def _flex_number(value: object) -> float | None:
+    """解析数值或数字字符串（5.14.2 账单的 *Precise 字段是字符串小数）。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        out = float(value)
+        return out if math.isfinite(out) else None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            out = float(text)
+        except ValueError:
+            return None
+        return out if math.isfinite(out) else None
+    return None
+
+
+def _ci_get(item: dict, *keys: str) -> object:
+    """按大小写不敏感取字段（5.14.2 的 free 明细会下发小写字段名）。"""
+    for key in keys:
+        if key in item and item[key] is not None:
+            return item[key]
+    lowered = {str(k).lower(): v for k, v in item.items()}
+    for key in keys:
+        value = lowered.get(key.lower())
+        if value is not None:
+            return value
+    return None
+
+
+def _first_flex(item: dict, *keys: str) -> float | None:
+    for key in keys:
+        if key in item and item[key] is not None:
+            value = _flex_number(item[key])
+            if value is not None:
+                return value
+    lowered = {str(k).lower(): v for k, v in item.items()}
+    for key in keys:
+        value = lowered.get(key.lower())
+        if value is not None:
+            parsed = _flex_number(value)
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def _single_period(item: dict) -> dict:
+    """取 `SlicePeriodUsageDetails` 的唯一周期（多个 / 非对象按缺失处理）。"""
+    raw = _ci_get(item, 'SlicePeriodUsageDetails')
+    if raw is None:
+        return {}
+    if not isinstance(raw, list) or len(raw) != 1:
+        return {}
+    if not isinstance(raw[0], dict):
+        raise ValueError('SlicePeriodUsageDetails 周期不是对象')
+    return raw[0]
+
+
+def _resource_unit_kind(item: dict, period: dict) -> str:
+    """`credit` / `point` / `unknown`：外层与周期里的单位字段合起来判。"""
+    units: list[str] = []
+    for source in (item, period):
+        if not isinstance(source, dict):
+            continue
+        for key in ('CapacityUnit', 'OriginUnit'):
+            value = _ci_get(source, key)
+            if value is not None:
+                if not isinstance(value, str):
+                    return 'unknown'
+                units.append(value.strip().lower())
+    if any(u not in ('', 'credit', 'credits', 'point', 'points') for u in units):
+        return 'unknown'
+    has_credit = any(u in ('credit', 'credits') for u in units)
+    has_point = any(u in ('point', 'points') for u in units)
+    if has_credit and has_point:
+        return 'unknown'
+    if has_point:
+        return 'point'
+    return 'credit'
+
+
+def _close(left: float, right: float) -> bool:
+    """两个金额是否相等（定点小数的浮点误差容忍，按量级放宽）。"""
+    scale = max(1.0, abs(left), abs(right))
+    return abs(left - right) <= 1e-6 * scale
+
+
+def _summary_package_remain(item: dict) -> float | None:
+    """单个资源包的剩余积分（5.14.2 汇总 / 明细共用）；资源点包返回 None。
+
+    口径与上游 Go `resourceItems` 对齐：优先 Cycle 三字段（*Precise → 汇总口径的
+    CycleTotal/CycleRemain/CycleUsed），缺失时回退 Capacity / SlicePeriodCapacity。
+    `CycleFrozenCapacity` 是「冻结额度」：当已用量还没把冻结部分算进去时，可用
+    余额要减掉冻结额（上游 `availableCycleCredits`）。
+    """
+    period = _single_period(item)
+    unit = _resource_unit_kind(item, period)
+    if unit == 'point':
+        return None
+    if unit != 'credit':
+        raise ValueError('套餐额度单位无法识别')
+    merged = dict(item)
+    lowered_merged = {str(k).lower() for k in merged}
+    for key, value in period.items():
+        if key not in merged or merged[key] is None:
+            merged[key] = value
+        low = str(key).lower()
+        if low not in lowered_merged:
+            merged[low] = value
+
+    remain = _first_flex(merged, 'CycleCapacityRemainPrecise', 'CycleRemainCapacity',
+                         'CycleCapacityRemain')
+    size = _first_flex(merged, 'CycleCapacitySizePrecise', 'CycleTotalCapacity',
+                       'CycleCapacitySize')
+    used = _first_flex(merged, 'CycleCapacityUsedPrecise', 'CycleUsedCapacity',
+                       'CycleCapacityUsed')
+    if remain is None and not (size and size > 0) and not (used and used > 0):
+        for prefix in ('Capacity', 'SlicePeriodCapacity'):
+            remain = _first_flex(merged, f'{prefix}RemainPrecise', f'{prefix}Remain')
+            size = _first_flex(merged, f'{prefix}SizePrecise', f'{prefix}Size')
+            used = _first_flex(merged, f'{prefix}UsedPrecise', f'{prefix}Used')
+            if remain is not None or (size and size > 0) or (used and used > 0):
+                break
+    if remain is None:
+        raise ValueError('套餐缺少剩余额度')
+    remain = max(0.0, remain)
+    if size is not None and size > 0:
+        if used is None:
+            used = size - remain
+        if used > size:
+            raise ValueError('套餐已用额度超过总量')
+        available = size - used
+        if remain > available and not _close(remain, available):
+            raise ValueError('套餐剩余额度与已用额度对不上')
+        if remain > available:
+            remain = available
+        frozen = _first_flex(merged, 'CycleFrozenCapacity') or 0.0
+        if frozen > 0:
+            # 冻结额还没被计入已用时，从可用余额里扣掉（上游 availableCycleCredits）。
+            if _close(available - remain, frozen):
+                pass
+            elif _close(available, remain) and frozen <= remain:
+                remain -= frozen
+            else:
+                raise ValueError('套餐冻结额度无法核对')
+    return remain
+
+
+def _resource_expiry_value(raw: object) -> int | None:
+    """到期时间 → epoch 秒。支持秒 / 毫秒数字、数字串、ISO 与 UTC+8 墙钟串。"""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        number = float(raw)
+        if not math.isfinite(number) or number <= 0:
+            return None
+        seconds = number / 1000.0 if number >= 1e12 else number
+        return int(seconds) if 0 < seconds < 253402214400 else None
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if re.fullmatch(r'[0-9]{1,16}', text):
+        number = int(text)
+        if number <= 0:
+            return None
+        seconds = number / 1000.0 if number >= 1e12 else float(number)
+        return int(seconds) if 0 < seconds < 253402214400 else None
+    if re.fullmatch(r'\d{4}-\d{2}-\d{2}', text):
+        try:
+            naive = datetime.strptime(text, '%Y-%m-%d')
+        except ValueError:
+            return None
+        return int(naive.replace(tzinfo=_PACKAGE_END_TZ).timestamp())
+    iso = text[:-1] + '+00:00' if text.endswith(('Z', 'z')) else text
+    try:
+        parsed = datetime.fromisoformat(iso)
+    except ValueError:
+        parsed = None
+    if parsed is not None:
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=_PACKAGE_END_TZ)
+        return int(parsed.timestamp())
+    try:
+        naive = datetime.strptime(text, _PACKAGE_END_LAYOUT)
+    except ValueError:
+        return None
+    return int(naive.replace(tzinfo=_PACKAGE_END_TZ).timestamp())
+
+
+def _resource_expiry(item: dict, period: dict) -> int | None:
+    """按 5.14.2 客户端顺序取到期时刻：DeductionEndTime → ExpiredTime → CycleEndTime。"""
+    for key in ('DeductionEndTime', 'ExpiredTime', 'CycleEndTime'):
+        for source in (item, period):
+            if isinstance(source, dict):
+                raw = _ci_get(source, key)
+                if raw is not None:
+                    at = _resource_expiry_value(raw)
+                    if at is not None:
+                        return at
+    return None
+
+
+def _resource_headers(realm: Realm, auth: dict) -> dict:
+    """资源包接口请求头：billing 头 + `Accept-Language: zh|en`（5.14.2 客户端口径）。"""
+    hdr = _billing_hdr(realm, auth)
+    hdr['Accept-Language'] = 'en' if realm == GLOBAL else 'zh'
+    return hdr
+
+
+def _free_slice_period(now: float | None = None) -> tuple[str, str]:
+    """免费包明细的当日窗口（本地时间，同客户端 buildSlicePeriodRange）。"""
+    local = time.localtime(now if now is not None else time.time())
+    return (time.strftime('%Y-%m-%d 00:00:00', local),
+            time.strftime('%Y-%m-%d 23:59:59', local))
+
+
+async def _fetch_resource_package_rows(client, base: str, realm: Realm, auth: dict,
+                                       kind: str, codes: list[str], hdr: dict) -> list:
+    """补查 paid / free 套餐明细（只用于到期批次，不参与余额合计）。"""
+    path = (RESOURCE_PAID_PACKAGES_PATH if kind == 'paid'
+            else RESOURCE_FREE_PACKAGES_PATH)
+    body: dict = {
+        'PageNumber': 1,
+        'PageSize': _RESOURCE_DETAIL_PAGE_SIZE,
+        'Status': [0, 3],
+        'PackageCodes': codes,
+    }
+    if kind == 'paid':
+        body['NeedRenewInfo'] = True
+    else:
+        start, end = _free_slice_period()
+        body['SlicePeriodStartTime'] = start
+        body['SlicePeriodEndTime'] = end
+    resp = await client.post(f'{base}{path}', json=body, headers=hdr)
+    code, data = _credit_envelope(resp)
+    if code != 0 or not data:
+        raise ValueError(f'资源明细查询失败 code={code}')
+    accounts = _extract_resource_accounts(data)
+    if accounts is None:
+        raise ValueError('资源明细结构无法识别')
+    return accounts
+
+
+def _aggregate_legacy_accounts(accounts: list) -> tuple[float, list[dict]]:
+    """旧 Accounts 形态的聚合（5.14.2 的 summary 路径仍可能返回旧信封）。"""
+    total = 0.0
+    expiries: list[dict] = []
+    for item in accounts:
+        if not isinstance(item, dict):
+            continue
+        if not _is_credit_package(item):
+            continue
+        remain = max(0.0, _package_remain(item))
+        total += remain
+        at = _package_expiry(item) if remain > 0 else None
+        if at is not None:
+            expiries.append({'at': at, 'amount': _round_credits(remain),
+                             'created': _package_created(item)})
+    expiries.sort(key=lambda e: e['at'])
+    return total, expiries
+
+
+def _owned_by(item: dict, uid: str) -> bool:
+    """资源包是否属于本账号（上游 `ownedBy` 同口径）。
+
+    账单里带归属字段时必须与本次凭据一致：不对上就说明这份账单不是这个账号的，
+    拿它算余额会串号。字段缺失时按「无法判定 → 放行」处理（真实响应不一定回显）。
+    """
+    if not uid:
+        return True
+    for key in ('uid', 'userId', 'userid', 'user_id'):
+        value = _ci_get(item, key)
+        if value is None:
+            continue
+        return isinstance(value, str) and value.strip() == uid
+    return True
+
+
+def _aggregate_resource_packages(packages: list,
+                                 uid: str = '') -> tuple[float, list[dict], dict[str, float]]:
+    """新 Packages 形态：余额只从汇总取，缺失到期时间的包记入待补查表。"""
+    total = 0.0
+    expiries: list[dict] = []
+    missing: dict[str, float] = {}
+    seen: set[str] = set()
+    for item in packages:
+        if not isinstance(item, dict):
+            raise ValueError('资源包不是对象')
+        code = str(_ci_get(item, 'PackageCode') or '').strip()
+        if not code:
+            raise ValueError('资源包缺少 PackageCode')
+        if not _owned_by(item, uid):
+            raise ValueError('资源包归属与当前账号不一致')
+        key = code.lower()
+        if key in seen:
+            raise ValueError('资源包编号重复')
+        seen.add(key)
+        remain = _summary_package_remain(item)
+        if remain is None:
+            continue
+        total += remain
+        if remain <= 0:
+            continue
+        period = _single_period(item)
+        at = _resource_expiry(item, period)
+        if at is not None:
+            expiries.append({'at': at, 'amount': _round_credits(remain),
+                             'created': _package_created(item)})
+        elif code in _RESOURCE_CATEGORIES:
+            missing[code] = missing.get(code, 0.0) + remain
+    return total, expiries, missing
 
 
 def _num(item: dict, key: str) -> float:
@@ -2011,7 +2387,7 @@ def _package_created(item: dict) -> int:
 
     缺失/非法/非正数返回 0，调用方据此回退「采集时刻」——不能拿 0 当 1970 年。
     """
-    raw = item.get('CreateTime')
+    raw = _ci_get(item, 'CreateTime')
     if raw is None:
         return 0
     try:

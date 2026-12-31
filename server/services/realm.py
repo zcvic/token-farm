@@ -22,11 +22,15 @@
   | Origin/Ref  | www.codebuddy.cn          | www.workbuddy.ai          |
   | UA 品牌段   | WorkBuddy                 | WorkBuddy AI              |
   | chat 路径   | /v2/chat/completions      | /console/... 404 回落 /v2 |
-  | billing 余额| /v2/billing/meter/get-user-resource | /billing/meter/get-user-resource 404 回落 /v2 |
+  | billing 余额| /billing/meter/get-user-resource-summary（5.14.2 起） | 同左 |
   | 每日签到    | /v2/billing/meter/daily-checkin | /v2/billing/meter/daily-checkin（5.12.5 官方桌面端抓包） |
 
-注意 billing 余额接口的回落方向两边相反（CN 只有 /v2、Global 以无前缀优先），
-这不是笔误，照上游实现来。每日签到不同：2026-12-16 国际版官方桌面端抓包确认
+余额接口在 WorkBuddy 5.14.2 客户端里换成了「资源汇总 + 套餐明细」两条路径
+（都不带 `/v2` 前缀，CN 带 `Accept-Language: zh`、国际版 `en`）；本仓的
+`server/services/tencent.py` 已按新契约取数，`billing_paths()` 里保留的
+`user-resource` 旧口径只用于兼容旧响应与上游 Go 侧的既有实现。
+
+每日签到的回落方向与余额不同：2026-12-16 国际版官方桌面端抓包确认
 两边都以 `/v2/billing/meter/daily-checkin` 为主路径，旧无前缀路径只留作兜底。
 """
 from __future__ import annotations
@@ -477,9 +481,13 @@ def chat_paths(realm: Realm) -> list[str]:
 def billing_paths(realm: Realm, kind: str) -> list[str]:
     """billing 相关路径候选。kind: 'user-resource' | 'daily-checkin'。
 
-    余额查询（user-resource）沿用上游旧口径：国际版无 `/v2` 前缀优先，国内版只有 `/v2`。
     每日签到（daily-checkin）以 2026-12-16 官方 WorkBuddy AI 5.12.5 国际版抓包为准：
     国际版与国内版都直接 POST `/v2/billing/meter/daily-checkin`（请求体 `{}`）。
+
+    余额查询（user-resource）是 **5.14.2 之前**的旧口径（国际版无 `/v2` 前缀优先，
+    国内版只有 `/v2`）：5.14.2 客户端已改用资源汇总
+    `/billing/meter/get-user-resource-summary`，本仓取数走 `tencent.RESOURCE_*_PATH`，
+    这里保留旧口径供兼容旧响应与上游 Go 侧既有实现。
     """
     suffix = {
         'user-resource': 'get-user-resource',
@@ -621,9 +629,10 @@ def billing_headers(realm: Realm, auth: dict | None = None) -> dict:
     h = headers(realm, token or None)
     # Accept-Language **不发**：2026-12-16 对 CN 5.13.1 / GL 5.12.5 动态抓包确认，
     # billing 域只有三条资源包明细（get-user-resource-summary / paid-packages /
-    # free-packages，CN `zh` / GL `en`）带这个头；签到族与我们实际调的积分路径
-    # （get-user-resource / daily-checkin / trial）都不带。`headers()` 是 chat 域的
-    # 通用头组（AL zh-CN/en-US），这里显式移除，免得把 chat 形态带进 billing。
+    # free-packages，CN `zh` / GL `en`）带这个头；签到族与 trial 都不带。
+    # `headers()` 是 chat 域的通用头组（AL zh-CN/en-US），这里显式移除，免得把
+    # chat 形态带进 billing；资源包那三条路径由调用方单独补上（见 tencent 的
+    # `_resource_headers`）。
     h.pop('Accept-Language', None)
     # billing 域 UA：覆写为单段 WorkBuddy/<ver>；显式 client_name="SaaS" 时
     # **移除**该头（还原旧行为——上游此时不设 UA，交给 HTTP 客户端默认值）

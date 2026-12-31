@@ -325,6 +325,7 @@ Python 侧慢读日志（按需），以及在途名额释放的回归测试（�
 | **M-B-5** | 401 三态求证：refresh 做权威求证，`VerifyAlive` 不罚 / `VerifyDead` 计 session dead / `VerifyInconclusive` 不写池状态；chat 401 与余额探测共用一条 `VerifySessionByRefresh`；轮换后的新 token 必须落盘 | 中；轮换 token 丢了会把号弄坏 |
 | **M-B-6** | 活跃上报 body 形态：本地走 `billingBase` + 自造 ID，参考仓走 `chatBase` + 官方 UUID + 设备/包指纹；先同号 A/B 各发一条，回读 streak 与任务进度再切，企业号跳过 | 中到高；200 ≠ 计分，必须实测 |
 | **M-B-7** | global 余额 summary/paid/free：`get-user-resource-summary` + paid/free packages，`flexFloat` 兼容字符串小数；明细失败只降级到期批次；CN 保持现状 | 中；解析兼容与降级策略是关键 |
+| ~~M-B-7~~ | **已取（2026-12-31，WorkBuddy 5.14.2 客户端复核）**：余额改为先读 `get-user-resource-summary`（无 `/v2` 前缀），到期批次按需补查 paid / free 明细；字符串小数（`*Precise`）、大小写字段、`SlicePeriodUsageDetails` 单周期合并、到期时间多形态回落、冻结额度扣减、归属校验与编号去重均已落 `server/services/tencent.py`，回归 `server/tests/test_credit_resource_summary.py` | — |
 | **M-B-12** | 桌面事件 / 外观：Python 有桌面事件链，但没有真实 `appearance/set`；先补真实 apply，事件链按任务完成率再决定 | 低到中 |
 | **M-B-14** | 模型 picker 裁剪：以默认 agent 的 `models` 为菜单源，`paidId` 并到 `freeId` 行不单列，`auto*` 不画成菜单行；没有 agents 时不裁剪 | 低到中；列表变短要在文档里解释 |
 | **M-B-15** | 思考档位策略层：`Enabled` / `ClientPriority` / `OverrideScope`；默认关闭，复用现有 catalog；与 `G-P1-17` 的 `/v1/models` 声明改写一起做 | 中；会改写用户意图，默认必须保守 |
