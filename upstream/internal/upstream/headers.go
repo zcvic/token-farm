@@ -91,7 +91,7 @@ func (c *Client) cliVersionForRealm(realm string) string {
 	if c != nil && c.CliVersion != "" {
 		return c.CliVersion
 	}
-	if realmKey(realm) == "global" {
+	if r := realmKey(realm); r == "global" || strings.HasPrefix(r, "global:") {
 		return defaultCliVersionGlobal
 	}
 	return defaultCliVersionCN
