@@ -84,6 +84,7 @@ export function ActiveRotationPanel() {
         <label className="flex items-center gap-2 text-xs">
           <Switch checked={plan.enabled}
                   disabled={busy}
+                  aria-label='活跃账号周期轮换'
                   onCheckedChange={v => { const next = {...plan, enabled: v}; setPlan(next); void save(next); }} />
           {plan.enabled ? '已开启' : '已关闭'}
         </label>      </div>
