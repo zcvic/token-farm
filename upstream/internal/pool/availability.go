@@ -40,7 +40,7 @@ func (p *Pool) unavailabilityLocked(realm, model string, now time.Time) (string,
 		}
 	}
 	var wait time.Duration
-	var recoverableBlock bool
+	var mayRecoverSooner bool
 	for _, e := range p.byUID {
 		if realm != "" && e.a.NativeRealm() != realm {
 			continue
@@ -60,13 +60,13 @@ func (p *Pool) unavailabilityLocked(realm, model string, now time.Time) (string,
 		if d > 0 && (wait == 0 || d < wait) {
 			wait = d
 		}
-		if r == "model_missing" && d == 0 {
-			recoverableBlock = true
+		if d == 0 && (r == "model_missing" || r == "busy") {
+			mayRecoverSooner = true
 		}
 	}
-	if recoverableBlock {
-		// Another account's real deadline is not a minimum wait for a
-		// request that can already recheck a cached model lookup.
+	if mayRecoverSooner {
+		// A lease can end at any time, and a negative model lookup can be
+		// checked again. Another member's deadline is not a minimum wait.
 		wait = 0
 	}
 	return reason, wait
