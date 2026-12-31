@@ -1934,6 +1934,21 @@ efresh_succeeded_at 改用 ccountTime 读取，
 #     reserve_source/reserve_reason，不回显账号与账单原文；预检拒绝也走
 #     writeRequestRejection；回归 `internal/upstream/credit_reserve_sources_test.go`、
 #     `internal/server/credit_reserve_reason_test.go`、`internal/server/status_cooling_test.go`。
-#   · 仍留作候选：0113 剩余（model_busy / session_preflight / directory_identity /
-#     active_accounts 整合部分）、0116（会话同步 / 流式错误剩余部分）的网关主体与
-#     本地 fork 定制有冲突，需按语义手工移植。
+#   · 已按语义补取 0113（debc092a9b）的 14003 模型繁忙分档（#617）：
+#     `internal/upstream/client.go` 新增 ErrModelBusy 与 classifyResponse 证据分支
+#     （同节点 code=14003 + 模型繁忙文案才归类，泛化 14003/回显/请求标识不误判），
+#     `http_error.go` 新增 busyModelMessage / errorSignals.modelBusy / otherCode /
+#     busyWait 与 modelBusyWait，HTTPError 仅对 ErrModelBusy 保留 14003 码并优先
+#     Retry-After 头、否则取同节点 retry_policy/retry_after，RedactedBody 输出固定
+#     reason=model_busy；`dispatch_policy.go` 新增 ErrKind.Throttled() 并把 14003 纳入
+#     StopsReplay；`hint.go` 补 model_busy hint；`sse.go` 新增 chatRetryBody /
+#     ChatRetryAfter / applyRetryHeader 与 StreamWithFirstError（首帧即拒绝时直接写
+#     带状态码响应），`sse_reader.go` 对 ErrModelBusy 脱敏；server 新增
+#     `internal/server/model_busy.go`（按 realm+model 记等待、有界 1024、短等待不覆盖
+#     长等待），chat/images/videos 选号后与提交前检查、错误时走 modelBusy 不罚号，
+#     credit_reserve 预检记录 modelWait 并输出 429；tool_search/probe/upstream_policy
+#     统一用 Throttled()。回归 `internal/upstream/model_busy_test.go`、
+#     `internal/server/model_busy_test.go`。
+#   · 仍留作候选：0113 剩余（session_preflight / directory_identity / active_accounts
+#     整合部分）、0116（会话同步 / 流式错误剩余部分）的网关主体与本地 fork 定制有
+#     冲突，需按语义手工移植。
