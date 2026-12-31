@@ -432,6 +432,9 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 		if a == nil {
 			break
 		}
+		if h.modelBusy(w, st, realm, bare, nil) {
+			return
+		}
 		tried[a.UID] = true
 		var data []byte
 		var origin dispatchIdentity
@@ -451,6 +454,9 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 			lastErr = err
 			var ue *upstream.Error
 			if errors.As(err, &ue) {
+				if h.modelBusy(w, st, realm, bare, ue) {
+					return
+				}
 				if status := h.rejectMediaRequest(w, a, bare, ue, origin); status != 0 {
 					st.status = status
 					return

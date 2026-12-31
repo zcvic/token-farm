@@ -21,6 +21,7 @@ type creditChecks struct {
 	denied                      int
 	reason                      string
 	elapsed                     time.Duration
+	modelWait                   time.Duration
 	refusal                     *upstream.Error
 	authUID, authNick, authLine string
 }
@@ -31,7 +32,7 @@ const (
 )
 
 func (c *creditChecks) more(ctx context.Context) bool {
-	return c.refusal == nil && ctx.Err() == nil && c.denied < reserveCheckLimit && c.elapsed < reserveCheckTime
+	return c.modelWait == 0 && c.refusal == nil && ctx.Err() == nil && c.denied < reserveCheckLimit && c.elapsed < reserveCheckTime
 }
 
 func (c *creditChecks) reject(reason string) bool {
@@ -156,6 +157,13 @@ func (c *creditChecks) submit(ctx context.Context, h *Handler, a *auth.Auth, sea
 	if !c.allow(ctx, h, a, "", nil) || !h.cfg.Pool.CanDispatch(a, model) {
 		return false
 	}
+	// 预检期间其他在途请求可能刚收到模型等待。与聊天一样，在实际提交前重查。
+	if !search {
+		c.modelWait = h.busyModels.wait(busyModel{a.NativeRealm(), model}, 0, time.Now())
+		if c.modelWait > 0 {
+			return false
+		}
+	}
 	send()
 	return true
 }
@@ -163,13 +171,17 @@ func (c *creditChecks) submit(ctx context.Context, h *Handler, a *auth.Auth, sea
 func (c *creditChecks) refusalStatus(w http.ResponseWriter) int {
 	ue := c.refusal
 	setRetryAfter(w, ue.RetryAfter)
-	if ue.Kind == upstream.ErrSoftRate || ue.Kind == upstream.ErrUpstreamQueue || ue.Status == http.StatusTooManyRequests {
+	if ue.Kind.Throttled() || ue.Status == http.StatusTooManyRequests {
 		return http.StatusTooManyRequests
 	}
 	return http.StatusServiceUnavailable
 }
 
 func (c *creditChecks) reportPreflightFailure(w http.ResponseWriter, st *chatStat) bool {
+	if c.modelWait > 0 {
+		writeModelBusy(w, st, c.modelWait)
+		return true
+	}
 	if c.refusal == nil {
 		return false
 	}

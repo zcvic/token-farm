@@ -152,7 +152,8 @@ type Handler struct {
 	cfg Config
 	mux *http.ServeMux
 	// wafIP 只汇总独立请求的 WAF 403，用于区分账号和出口网络故障。
-	wafIP wafIPGate
+	wafIP      wafIPGate
+	busyModels modelBackoff
 
 	// largeUsed 最近承接过大上下文请求的号（uid → 时刻），见 LargeRequestBytes。
 	largeMu   sync.Mutex
@@ -1143,6 +1144,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			h.logNoSelectable(realm, bareModel, noPick)
 			break
 		}
+		dispatchRealm := acct.NativeRealm()
+		if h.modelBusy(w, st, dispatchRealm, bareModel, nil) {
+			return
+		}
 		tried[acct.UID] = true
 
 		// 占用在途名额：Pick 已跳过满额账号，此处 CAS 兜底并发抢名额的竞态。
@@ -1230,6 +1235,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 			i-- // No generation was attempted.
 			continue
+		}
+		// 续期或余额检查期间，另一个在途请求可能刚收到等待指示。
+		if h.modelBusy(w, st, dispatchRealm, bareModel, nil) {
+			return
 		}
 		st.uid = acct.UID
 		// 同步昵称：请求流水行只写 uid8 时无法直观看是哪一号，昵称随本次选号带入日志行。
@@ -1521,6 +1530,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if len(respBody) > 0 {
 				uerr.Msg = string(respBody)
 			}
+			if h.modelBusy(w, st, dispatchRealm, bareModel, uerr) {
+				return
+			}
 			lastErr = uerr
 			h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr, origin.scope)
 			fail(acct.UID)
@@ -1565,9 +1577,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// gateway_hint（SSE）：成功状态 200 已开流，中途 error 帧透传时附加
 			// hint 字段（hintFn 惰性求值——正常流零开销，只有真撞到 error 帧才
 			// 组装请求上下文做判定）。
-			sErr := upstream.StreamHint(w, stats, upstream.FrameHintFunc(func() upstream.HintContext {
+			busyReply := false
+			sErr := upstream.StreamWithFirstError(w, stats, upstream.ChatRetryAfter(rc), upstream.FrameHintFunc(func() upstream.HintContext {
 				return h.hintContext(bareModel, reqHasImage)
-			}), upstream.WithHeadKeepalive(h.cfg.HeadKeepalive))
+			}), func(first *upstream.Error) bool {
+				busyReply = h.modelBusy(w, st, dispatchRealm, bareModel, first)
+				return busyReply
+			}, upstream.WithHeadKeepalive(h.cfg.HeadKeepalive))
 			if sErr == nil {
 				noteSuccess()
 			} else if errors.As(sErr, &uerr) {
@@ -1578,8 +1594,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				// 已发出 SSE 头，错误帧由 StreamHint 写入。仅记录失败，不重发请求。
-				st.status = h.noteChatFrameError(acct, bareModel, uerr, origin)
-				fail(acct.UID)
+				if !busyReply && !h.modelBusy(nil, st, dispatchRealm, bareModel, uerr) {
+					st.status = h.noteChatFrameError(acct, bareModel, uerr, origin)
+					fail(acct.UID)
+				}
 			} else if upstream.IsEmptyStreamError(sErr) {
 				// 上游 200 但空流（0 有效帧）：StreamHint 已写 error 帧 + [DONE]
 				// 兜底（HTTP 头已发出只能 200），但这是上游缺陷不是成功——日志/
@@ -1632,6 +1650,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if errors.As(err, &uerr) {
 				if uerr.RequestRejected() {
 					st.status = writeRequestRejection(w, uerr)
+					return
+				}
+				if h.modelBusy(w, st, dispatchRealm, bareModel, uerr) {
 					return
 				}
 				st.status = h.noteChatFrameError(acct, bareModel, uerr, origin)
@@ -1896,8 +1917,8 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 			return
 		}
 		h.cfg.Pool.CooldownSoftRate(uid, jitterDur(wafCooldownBase), time.Time{}, "waf 403 block", scope...)
-	case upstream.ErrUpstreamQueue:
-		// 排队是全局队列，不冷却、不计数、不禁用。返回 429 让客户端等待。
+	case upstream.ErrUpstreamQueue, upstream.ErrModelBusy:
+		// 排队和模型繁忙都不应冷却、计数或禁用账号。
 	case upstream.ErrNotFound:
 		// 404 短冷却（软冷却），防雪崩。固定 notFoundCooldown，不随 soft_rate 退避：
 		// 偶发路径缺失不是限流信号，不该按限流惩罚升级。

@@ -88,6 +88,9 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
 		if a == nil {
 			break
 		}
+		if h.modelBusy(w, st, realm, bare, nil) {
+			return
+		}
 		tried[a.UID] = true
 		var data []byte
 		var origin dispatchIdentity
@@ -111,6 +114,9 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
 			lastErr = err
 			var ue *upstream.Error
 			if errors.As(err, &ue) {
+				if h.modelBusy(w, st, realm, bare, ue) {
+					return
+				}
 				if status := h.rejectMediaRequest(w, a, bare, ue, origin); status != 0 {
 					st.status = status
 					return
@@ -244,7 +250,7 @@ func (h *Handler) writeMediaFailure(w http.ResponseWriter, realm, model string, 
 		setRetryAfter(w, ue.RetryAfter)
 		if explicitCreditRefusal(ue) {
 			status = http.StatusServiceUnavailable
-		} else if ue.Kind == upstream.ErrSoftRate || ue.Kind == upstream.ErrUpstreamQueue {
+		} else if ue.Kind.Throttled() {
 			status = http.StatusTooManyRequests
 		} else if ue.Status >= 400 {
 			status = ue.Status

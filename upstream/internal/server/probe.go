@@ -204,16 +204,16 @@ func (h *Handler) probeAccounts(ctx context.Context, p *taskProber, id string, t
 }
 
 func isTaskRateLimit(ue *upstream.Error) bool {
-	return ue != nil && (ue.Kind == upstream.ErrSoftRate || ue.Kind == upstream.ErrUpstreamQueue)
+	return ue != nil && ue.Kind.Throttled()
 }
 
 func probeNotMine(err error) bool {
 	var ue *upstream.Error
-	if !errors.As(err, &ue) || upstream.IsAuthFailure(ue.Kind) {
+	if !errors.As(err, &ue) || upstream.IsAuthFailure(ue.Kind) || isTaskRateLimit(ue) {
 		return false
 	}
 	switch ue.Kind {
-	case upstream.ErrWafBlock, upstream.ErrSoftRate, upstream.ErrUpstreamQueue, upstream.ErrHardCredit:
+	case upstream.ErrWafBlock, upstream.ErrHardCredit:
 		return false
 	}
 	return ue.Status == http.StatusNotFound || ue.Status == http.StatusForbidden || ue.Status == http.StatusBadRequest

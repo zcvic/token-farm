@@ -203,7 +203,9 @@ func classifySSEFrame(data string, obj map[string]any, namedError bool) chatEven
 			"type": "upstream_error", "code": ue.Kind.String(), "message": ue.Msg,
 		}})
 		data = string(b)
-	} else if ue.RequestRejected() || SafeErrorBody(data) != data {
+	} else if ue.RequestRejected() || ue.Kind == ErrModelBusy || SafeErrorBody(data) != data {
+		// Model errors carry a public reason and validated retry delay, never
+		// identifiers from a previous request or an echoed prompt.
 		data = ue.RedactedBody()
 	} else if _, nested := obj["error"].(map[string]any); !nested {
 		if obj["message"] == nil {

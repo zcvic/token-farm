@@ -16,6 +16,29 @@ import (
 	"workbuddy2api/internal/session"
 )
 
+// HTTP 200 的 SSE 也可能带 Retry-After。只保留经校验的秒数，不持有响应头，
+// 仅在后续读到确切的模型繁忙错误帧时应用。
+type chatRetryBody struct {
+	io.ReadCloser
+	wait time.Duration
+}
+
+// ChatRetryAfter 在将响应交给统计读取器前取得上游等待时间。
+func ChatRetryAfter(r io.Reader) time.Duration {
+	if body, ok := r.(*chatRetryBody); ok {
+		return body.wait
+	}
+	return 0
+}
+
+func (frame *chatEvent) applyRetryHeader(wait time.Duration) {
+	if e := frame.failure; e != nil && e.Kind == ErrModelBusy && wait > 0 && wait <= MaxRetryAfter {
+		e.RetryAfter = wait
+		e.Msg = e.RedactedBody()
+		frame.data = e.Msg
+	}
+}
+
 // errEmptyStream 上游返回 200 但没有有效 SSE 数据帧（空流/只有注释/[DONE]）。
 // 用哨兵错误替代裸 fmt.Errorf：StreamHint 的调用方（handler 流式路径）需要区分
 // 「上游空流」与「客户端断连写失败」——空流是上游缺陷，应记 502 观测；写失败是
@@ -230,6 +253,7 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 			return nil, err
 		}
 		if frame.failure != nil {
+			frame.applyRetryHeader(ChatRetryAfter(r))
 			return nil, frame.failure
 		}
 		if frame.data == "[DONE]" {
@@ -676,6 +700,12 @@ type streamOptions struct {
 // StreamHint 遇到上游错误时向客户端发一帧错误和一个 [DONE]，
 // 并返回 *Error 供调用方登记失败。hintFn 只接收经脱敏的错误帧。
 func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, opts ...StreamOption) error {
+	return StreamWithFirstError(w, r, ChatRetryAfter(r), hintFn, nil, opts...)
+}
+
+// StreamWithFirstError 允许调用方在首个事件就是明确错误时，直接写入带状态码的
+// HTTP 响应。返回 true 表示已写回，仍向调用方返回原始分类。心跳也算已开流。
+func StreamWithFirstError(w http.ResponseWriter, r io.Reader, retryAfter time.Duration, hintFn func(string) string, firstError func(*Error) bool, opts ...StreamOption) error {
 	var o streamOptions
 	for _, opt := range opts {
 		if opt != nil {
@@ -861,6 +891,7 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 
 	br := bufio.NewReaderSize(r, 64*1024)
 	validFrames := 0
+	first := true
 	var sseQueue []chatEvent
 	for {
 		frame, err := nextQueuedFrame(&sseQueue, br)
@@ -883,6 +914,13 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 			sawDone = true
 			break
 		}
+		if frame.failure != nil {
+			frame.applyRetryHeader(retryAfter)
+			if first && firstError != nil && firstError(frame.failure) {
+				return frame.failure
+			}
+		}
+		first = false
 		if frame.comment {
 			// 保留心跳；注释行原文透传，但带凭据特征时换成固定的 ": ping"。
 			line := ": ping"

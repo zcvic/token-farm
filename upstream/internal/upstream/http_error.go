@@ -48,6 +48,7 @@ func authSummary(kind ErrKind) string {
 
 var (
 	requestBlocked      = regexp.MustCompile(`(?i)^(?:request (?:blocked|rejected)|(?:本次)?请求(?:已)?被(?:拦截|拒绝)|(?:本次)?請求(?:已)?被(?:攔截|拒絕))(?:$|[.!?,。！？，:：;；])`)
+	busyModelMessage    = regexp.MustCompile(`(?i)^(?:model busy|this model is currently saturated|模型繁忙)(?:$|[.。!！,，:：;；])`)
 	legacyChannelCode   = regexp.MustCompile(`("(?:code|errCode|error_code)"\s*:\s*)11-128(\s*[,}])`)
 	numericBusinessCode = regexp.MustCompile(`^[0-9]{1,8}(-[0-9]{1,4})?$`)
 	secretMarker        = regexp.MustCompile(`(?i)authorization|(?:access|refresh|device|id)[_. -]?token|(?:api|private|secret)[_. -]?key|password|passphrase|client[_-]?secret|\bcookie\b|\bbearer\s+|["']?(?:token|secret)["']?\s*[:=]|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.|(?:https?|socks5h?)://[^\s/@]+@`)
@@ -74,6 +75,10 @@ func (e *Error) RedactedBody() string {
 		code = e.Code
 	}
 	fields := map[string]any{"message": "Upstream error details redacted.", "code": code}
+	if e.Kind == ErrModelBusy {
+		fields["message"] = "Model busy."
+		fields["reason"] = e.Kind.String()
+	}
 	if e.RetryAfter > 0 && e.RetryAfter <= MaxRetryAfter {
 		fields["retry_after"] = int64((e.RetryAfter-1)/time.Second) + 1
 	}
@@ -115,6 +120,9 @@ type errorSignals struct {
 	named          ErrKind
 	revoked        bool
 	page           ErrKind
+	modelBusy      bool
+	otherCode      bool
+	busyWait       time.Duration
 }
 
 func readErrorSignals(body string) errorSignals {
@@ -172,7 +180,15 @@ func responseSignals(status int, body string) errorSignals {
 		if json.Unmarshal(raw, &node) == nil {
 			explicitError = explicitError || len(node) > 0
 			s.failed = s.failed || len(node) > 0
+			// A transport status may wrap a more specific error. Do not
+			// discard conflicting business codes or alias fields.
+			if (s.code == "400" || s.code == "429") && root["errCode"] == nil && root["error_code"] == nil {
+				s.otherCode = false
+			}
 			s.readNode(node, true)
+			if s.modelBusy {
+				s.busyWait = modelBusyWait(node)
+			}
 			s.readNested(node["data"])
 		} else if raw[0] != '[' {
 			s.failed = true
@@ -182,6 +198,11 @@ func responseSignals(status int, body string) errorSignals {
 				s.text += " " + strings.ToLower(message)
 			}
 		}
+	}
+	if s.modelBusy {
+		// An error node may be nested while its retry policy is attached to
+		// the response itself. Never look inside data or another request.
+		s.busyWait = max(s.busyWait, modelBusyWait(root))
 	}
 	if s.failed || status == http.StatusUnauthorized || status == http.StatusBadRequest || status == http.StatusForbidden {
 		s.readNested(root["data"])
@@ -238,11 +259,15 @@ func (s *errorSignals) readNode(node map[string]json.RawMessage, envelope bool) 
 	// Never infer revocation from the field name, a string, or a success payload.
 	s.revoked = s.revoked || string(node["externalRevocation"]) == "true"
 	var policyCode string
+	var busyCode bool
 	for _, key := range []string{"code", "errCode", "error_code"} {
 		if raw := node[key]; len(raw) != 0 {
 			code := s.readCode(raw)
 			if !envelope {
 				continue
+			}
+			if code == "14003" {
+				busyCode = true
 			}
 			switch code {
 			case "11128", "11-128":
@@ -279,6 +304,9 @@ func (s *errorSignals) readNode(node map[string]json.RawMessage, envelope bool) 
 		var msg string
 		if json.Unmarshal(raw, &msg) == nil {
 			s.text += " " + strings.ToLower(msg)
+			if busyCode && key != "error_description" && busyModelMessage.MatchString(strings.TrimSpace(msg)) {
+				s.modelBusy = true
+			}
 			readMessage(key, msg)
 		} else {
 			var translations map[string]string
@@ -287,12 +315,23 @@ func (s *errorSignals) readNode(node map[string]json.RawMessage, envelope bool) 
 				for _, t := range translations {
 					text.WriteByte(' ')
 					text.WriteString(strings.ToLower(t))
+					if busyCode && key != "error_description" && busyModelMessage.MatchString(strings.TrimSpace(t)) {
+						s.modelBusy = true
+					}
 					readMessage(key, t)
 				}
 				s.text += text.String()
 			}
 		}
 	}
+}
+
+func modelBusyWait(node map[string]json.RawMessage) time.Duration {
+	var policy struct {
+		Wait json.RawMessage `json:"retry_after"`
+	}
+	_ = json.Unmarshal(node["retry_policy"], &policy)
+	return max(retrySeconds(node["retry_after"]), retrySeconds(policy.Wait))
 }
 
 func (s *errorSignals) readCode(raw json.RawMessage) string {
@@ -336,6 +375,7 @@ func (s *errorSignals) readCode(raw json.RawMessage) string {
 		}
 	}
 	s.failed = true
+	s.otherCode = s.otherCode || code != "14003"
 	return code
 }
 
@@ -506,7 +546,18 @@ func HTTPError(status int, header http.Header, body string) *Error {
 		// Retry-After header is still handled by retryWait.
 		body = ""
 	}
-	e := &Error{Kind: kind, Status: status, Code: signals.code, RetryAfter: retryWait(header, body)}
+	e := &Error{Kind: kind, Status: status, Code: signals.code}
+	if kind == ErrModelBusy {
+		e.Code = "14003"
+		// Do not take a request-wide wait from echoed data or free-form text.
+		if delay, ok := ParseRetryAfter(header); ok {
+			e.RetryAfter = delay
+		} else {
+			e.RetryAfter = signals.busyWait
+		}
+	} else {
+		e.RetryAfter = retryWait(header, body)
+	}
 	if classificationStatus == http.StatusBadRequest || classificationStatus == http.StatusForbidden {
 		var code string
 		switch {
@@ -540,7 +591,7 @@ func HTTPError(status int, header http.Header, body string) *Error {
 		e.Msg = authSummary(kind)
 	} else if signals.page == ErrWafBlock {
 		e.Msg = "The upstream gateway blocked this request."
-	} else if SafeErrorBody(body) != body {
+	} else if kind == ErrModelBusy || SafeErrorBody(body) != body {
 		e.Msg = e.RedactedBody()
 	} else {
 		e.Msg = truncate(body, 200)

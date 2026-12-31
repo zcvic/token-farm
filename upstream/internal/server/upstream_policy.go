@@ -71,7 +71,7 @@ func (h *Handler) noteChatFrameError(a *auth.Auth, model string, ue *upstream.Er
 	}
 	h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, model, ue, origin.scope)
 	switch ue.Kind {
-	case upstream.ErrSoftRate, upstream.ErrUpstreamQueue:
+	case upstream.ErrSoftRate, upstream.ErrUpstreamQueue, upstream.ErrModelBusy:
 		return http.StatusTooManyRequests
 	case upstream.ErrHardCredit, upstream.ErrWafBlock, upstream.ErrAccountFault:
 		return http.StatusServiceUnavailable

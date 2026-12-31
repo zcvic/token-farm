@@ -80,6 +80,7 @@ const (
 	ErrAccountRestricted
 	ErrAuthGateway // 身份网关的 HTML 拒绝页。停止本次请求，不记为凭据失败。
 	ErrAuthRealm   // 本地配置停用了凭据所属版本。不得把凭据发往其它版本。
+	ErrModelBusy   // 14003 且上游明确指向模型容量。等待不应罚到账号或其它模型。
 )
 
 // ErrUpstreamBusy 是本仓历史名（容量信号同族），与基线 ErrUpstreamQueue 同一枚举值。
@@ -135,6 +136,8 @@ func (k ErrKind) String() string {
 		return "auth_gateway_unavailable"
 	case ErrAuthRealm:
 		return "auth_realm_unavailable"
+	case ErrModelBusy:
+		return "model_busy"
 	case ErrClient:
 		return "client"
 	default:
@@ -912,6 +915,14 @@ func classifyResponse(status int, body string, signals errorSignals, headers htt
 	// 必须判在通用 429 兜底之前（issue #416）。只认 429，200 + 6020 文案不改变分类。
 	if status == http.StatusTooManyRequests && IsUpstreamQueue(body) {
 		return ErrUpstreamQueue
+	}
+	// #617 的 14003 同时带有通用的 "too many requests" 和明确的模型繁忙提示。
+	// 只在同一错误节点提供两项证据时缩小等待范围，不按请求标识或正文猜测。
+	if (status >= 200 && status < 300 || status == http.StatusBadRequest || status == http.StatusTooManyRequests) &&
+		signals.modelBusy && !signals.otherCode && signals.authKind(http.StatusBadRequest, nil) == ErrNone &&
+		!hardRule.hit(signals.text, signals.text) && !strings.Contains(signals.text, "积分耗尽") &&
+		!strings.Contains(signals.text, "account banned") {
+		return ErrModelBusy
 	}
 	// 11134「the model provider is temporarily unavailable, please retry later or
 	// switch to another model」：模型供应商侧过载，与账号健康无关（2026-11-07 生产
@@ -1963,7 +1974,7 @@ func (c *Client) chatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 			if StopAuthDispatch(ue.Kind) {
 				return nil, resp.StatusCode, []byte(ue.Msg), ue
 			}
-			if ue.gatewayPage {
+			if ue.gatewayPage || ue.Kind == ErrModelBusy {
 				raw = []byte(ue.Msg)
 			} else if SafeErrorBody(string(raw)) != string(raw) {
 				raw = []byte(ue.RedactedBody())
@@ -1978,7 +1989,11 @@ func (c *Client) chatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 		// 成功分支：cancel 所有权交给 monitorBody（其 Close 会 cancel）；
 		// IdleTimeout<=0 时 monitorBody 原样返回底流、无人调 cancel——可接受：
 		// 取消传播由 http.Transport 在 body Close / 父 ctx 取消时处理，连接正常清理。
-		return monitorBody(resp.Body, c.IdleTimeout, cancel), resp.StatusCode, nil, nil
+		body := monitorBody(resp.Body, c.IdleTimeout, cancel)
+		if wait, ok := ParseRetryAfter(resp.Header); ok {
+			body = &chatRetryBody{body, wait}
+		}
+		return body, resp.StatusCode, nil, nil
 	}
 }
 

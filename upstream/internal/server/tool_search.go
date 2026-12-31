@@ -168,7 +168,7 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
 			if single || h.cfg.Pool.SingleAccountEnabled() || uerr.StopsReplay() || (uerr.Status >= 200 && uerr.Status < 300) {
 				h.applyErrorPolicy(acct.UID, uerr.Kind, uerr.Msg, "", uerr, origin.scope)
 				status := uerr.Status
-				if uerr.Kind == upstream.ErrSoftRate || uerr.Kind == upstream.ErrUpstreamQueue {
+				if uerr.Kind.Throttled() {
 					status = http.StatusTooManyRequests
 				} else if status < 400 || status > 599 {
 					status = http.StatusBadGateway

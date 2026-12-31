@@ -27,6 +27,9 @@ import (
 // ErrBadParams 皆有可能（Classify 词表不含 11133），hint 层自带判定（hint 是补充
 // 说明非权威分类，误判代价只是多一条中性补充说明）；其余走 Kind 一对一映射。
 func GatewayHint(kind ErrKind, msg string, ctx HintContext) string {
+	if kind == ErrModelBusy {
+		return "the upstream model is busy. Wait before retrying or select another model"
+	}
 	// 11103「Backend [x] is not supported」：该模型的上游后端没启用/配置不全。
 	// 上游自带的 displayMsg 就是「请切换其他模型」，但客户端常常只看到一句英文；
 	// 这里点名「换号无用」，省掉一轮全池轮转与「账号是不是挂了」的误判。

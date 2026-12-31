@@ -2,17 +2,23 @@ package upstream
 
 import "net/http"
 
+// Throttled groups the client-facing 429 responses. Only ErrSoftRate
+// consumes an account-level or per-account model cooldown.
+func (kind ErrKind) Throttled() bool {
+	return kind == ErrSoftRate || kind == ErrUpstreamQueue || kind == ErrModelBusy
+}
+
 // StopsReplay 表示服务端已经明确拒绝、限流或要求等待。此时不能对原请求
 // 自动切换账号、路径、压缩方式或内容重试。认证错误仍由 StopAuthDispatch 记账。
 func (e *Error) StopsReplay() bool {
 	if e == nil {
 		return false
 	}
-	if e.retryDisabled || e.RetryAfter > 0 || e.Code == "11158" || e.RequestRejected() || StopAuthDispatch(e.Kind) {
+	if e.retryDisabled || e.RetryAfter > 0 || e.Code == "11158" || e.Code == "14003" || e.RequestRejected() || StopAuthDispatch(e.Kind) || e.Kind.Throttled() {
 		return true
 	}
 	switch e.Kind {
-	case ErrSoftRate, ErrUpstreamQueue, ErrHardCredit, ErrWafBlock, ErrAccountFault, ErrContentBlocked:
+	case ErrHardCredit, ErrWafBlock, ErrAccountFault, ErrContentBlocked:
 		return true
 	}
 	switch e.Status {
