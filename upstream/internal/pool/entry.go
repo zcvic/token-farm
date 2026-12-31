@@ -70,6 +70,9 @@ type Status struct {
 	// 当前已加载会话的成功续期时间（Unix 秒）。0 表示本次登录还没有记录，
 	// 显式返回以区别于不支持此字段的版本。
 	RefreshSucceededAt int64 `json:"refresh_succeeded_at"`
+	// 仅上游明确确认成功或今日已签时记录 Unix 秒，0 表示尚无确认记录。
+	CheckinAt    int64  `json:"checkin_at"`
+	CheckinScope string `json:"checkin_scope,omitempty"` // 计费归属摘要，供面板核对当前目录
 	// ManualDisabled 运维手动停用（issue #138/#118）——与 disabled **并列独立**，
 	// 叠加态分别透出不合并（面板据此区分「系统判定坏了」与「我主动摘的」，
 	// 两种可用操作不同：前者可 revive，后者该 enable）。
@@ -129,13 +132,16 @@ type entry struct {
 	fileID         string // 只保留文件名摘要，供启动时区分损坏与删除
 	billingID      string // 仅用于核对余额和模型成本的原归属
 	balanceVersion uint64 // 仅在本进程内区分相同账号的在途余额查询，持有 p.mu 时访问。
+	balanceChanged int64  // 最近一次余额变更的 Unix 纳秒，防止面板迟到的查询覆盖本地扣减。
 
 	refreshRisk *RefreshRiskState
 	a           *auth.Auth
 	credits     int64
-	// 旧数据只有临期总量，仅可作为权重。新查询的到期日和会话校验只在内存保留。
+	// 旧数据只有临期总量，仅可作为权重。新快照需等账号目录加载后才能核对。
 	creditsExpiring int64
 	creditExpiry    *expiryEstimate
+	pendingExpiry   *stateExpiry
+	zeroBalance     *knownZero
 	successCount    int64 // 累计成功
 	// errTotal 累计错误（终身累计，仅状态展示用；选号权重不消费——原「成功率」
 	// 因子已删，见 pick.weightOf 注释与 success-ema-review）。
@@ -192,7 +198,9 @@ type entry struct {
 	sessionDeadFails int
 	// 只记当前计费归属的成功续期时间，绝不把令牌或令牌摘要带入快照。
 	// nil 表示旧快照缺少基线，0 表示已确认当时尚未记过成功续期。
-	refreshAt *int64
+	refreshAt    *int64
+	checkinAt    int64
+	checkinProof string // 仅核对该次确认，不在 /status 返回会话证明。
 	// 仅用于核对同一秒内的换发。凭证摘要仅驻留内存，不进入状态快照。
 	failedSession *auth.SessionObservation
 	// consecutiveFails 连续失败计数（连败降权，issue #114）——「不知道原因的兜底」：
@@ -410,6 +418,8 @@ type stateAccount struct {
 	// 零值也显式写出（运维口径，见 err_total 注释）。
 	SessionDeadFails int    `json:"session_dead_fails"`
 	RefreshAt        *int64 `json:"refresh_succeeded_at,omitempty"`
+	CheckinAt        int64  `json:"checkin_at,omitempty"`
+	CheckinProof     string `json:"checkin_proof,omitempty"`
 	// ConsecutiveFails 连续失败计数（连败降权进度，见 entry.consecutiveFails）。
 	// 零值也显式写出（运维口径，同上）。
 	ConsecutiveFails int `json:"consecutive_fails"`
@@ -427,8 +437,10 @@ type stateAccount struct {
 	// 重启归零会让反复熔断只从最小退避开始。仅在 BreakerUntil 未过期时才有意义，
 	// 恢复时若 BreakerUntil 已过期则 retryCount 归零（不保留无用退避指数）。
 	RetryCount int `json:"retry_count,omitempty"`
-	// CreditsExpiring 兼容不带截止时间的旧版权重。带有会话和到期日的分桶不落盘。
-	CreditsExpiring int64 `json:"credits_expiring"`
+	// 新分桶单独保存，旧网关也不会把它当成无截止时间的权重。
+	CreditsExpiring int64        `json:"credits_expiring"`
+	CreditExpiry    *stateExpiry `json:"credit_expiry,omitempty"`
+	ZeroBalance     *knownZero   `json:"zero_balance,omitempty"`
 	// ModelCooldowns 6004 模型级独立冷却表（model → 冷却记录）。持久化：
 	// PR #96 把 6004 改成精确对齐上游重置墙钟后，单模型冷却可长达数小时，
 	// 跨重启是常态；不持久化导致每次重启 healthyForModel 失忆、重新踩一遍

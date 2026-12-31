@@ -3,6 +3,7 @@
 package pool
 
 import (
+	"crypto/hmac"
 	"log"
 	"sort"
 	"time"
@@ -192,6 +193,36 @@ func (p *Pool) TaskCurrent(a *auth.Auth) bool {
 	return e != nil && a.RealmAllowed() && !e.disabled && !e.refreshRiskActive(time.Now())
 }
 
+// NoteCheckinFor 只记录明确的签到确认，不修改余额、冷却或认证失败计数。
+// 在同一把池锁内复核请求使用的账号、计费归属和凭据，丢弃旧会话的回执。
+func (p *Pool) NoteCheckinFor(a *auth.Auth, current func() bool, scope ReplyScope) bool {
+	if a == nil || current == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	e := p.selectedLocked(a.UID, a, current)
+	if e == nil || e.disabled || e.refreshRiskActive(now) || a.SkipTasks || !a.RealmAllowed() ||
+		!scope.Matches(a) || e.billingID != scope.billingID() {
+		return false
+	}
+	before := a.RefreshSnapshot()
+	proof := sessionProof(before, "wb-checkin-v1", now.Unix())
+	if proof == "" || (before.ExpiresAt > 0 && before.ExpiresAt <= now.Unix()) || !current() {
+		return false
+	}
+	e.checkinAt, e.checkinProof = now.Unix(), proof
+	p.dirty.Store(true)
+	return true
+}
+
+// 重启、重登或原地换发后，不能把上一代凭据的签到回执展示给新会话。
+func (e *entry) checkinCurrent(a *auth.Auth, now time.Time) bool {
+	return e.checkinAt > 0 && e.checkinAt <= now.Unix() && e.checkinProof != "" &&
+		hmac.Equal([]byte(e.checkinProof), []byte(sessionProof(a, "wb-checkin-v1", e.checkinAt)))
+}
+
 // BalanceQuery 绑定查询发出时的账号对象、登录、计费归属和余额版本。
 // 重启后不会有旧进程的在途请求，重建的 entry 也不会与旧查询匹配。
 type BalanceQuery struct {
@@ -241,7 +272,9 @@ func (p *Pool) NoteUnlimitedFor(a *auth.Auth, current func() bool, query Balance
 	if e == nil || query.scope.enterprise == "" {
 		return false
 	}
-	e.balanceVersion++
+	e.zeroBalance = nil
+	e.balanceChangedLocked()
+	p.dirty.Store(true)
 	return true
 }
 
@@ -259,12 +292,13 @@ func (p *Pool) ApplyBalanceFor(a *auth.Auth, remain, expiring int64, current fun
 }
 
 func (p *Pool) applyCreditBalanceLocked(e *entry, remain int64) {
-	e.balanceVersion++
+	e.balanceChangedLocked()
 	if remain > 0 && !e.disabled {
 		p.reviveCoolingLocked(e, remain)
 	} else {
 		e.credits = remain
 	}
+	e.confirmZero()
 	p.dirty.Store(true)
 }
 
@@ -357,12 +391,15 @@ func (p *Pool) noteModelCost(uid, model string, credit float64, tokens int, chat
 	// 余额扣减与成本观测门槛无关：短请求也是真实消费，必须扣余额；只是不记账。
 	if credit > 0 {
 		e.debitExpiry(credit)
-		e.balanceVersion++
+		e.balanceChangedLocked()
 		d := int64(credit + 0.5) // 四舍五入，与测试口径一致（2.5 → 3）
 		if d > e.credits {
 			d = e.credits // 钳 0：扣穿（对账延迟/消费早于记账）不产生负余额
 		}
 		e.credits -= d
+		if d > 0 && e.credits == 0 {
+			e.confirmZero()
+		}
 		if e.creditsExpiring > 0 {
 			if d > e.creditsExpiring {
 				d = e.creditsExpiring
@@ -677,6 +714,9 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		InFlightMax:      p.inFlightLimit(e),
 		BreakerFails:     e.fails,
 		BreakerUntil:     e.breakerUntil,
+	}
+	if e.checkinCurrent(e.a, now) {
+		st.CheckinAt, st.CheckinScope = e.checkinAt, e.billingID
 	}
 	if st.Disabled {
 		// 禁用账号透出禁用原因（运维看不到为什么死）。

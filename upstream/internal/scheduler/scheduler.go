@@ -4,6 +4,7 @@ package scheduler
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log"
@@ -25,7 +26,9 @@ import (
 // 任务开关用「禁用」命名而非「启用」：零值 Config 即六类任务都启用（hours 回落默认），
 // 与引入开关前的行为逐字一致（老调用方/老测试无需改动）。
 type Config struct {
-	AccountDelayMinSeconds int // scheduled accounts only; zero range keeps existing pacing
+	AuthDir                string // 脚本子进程与网关使用同一账号目录。
+	StateFile              string // 账号池状态文件。排程进度使用独立的 .schedule.json 文件。
+	AccountDelayMinSeconds int    // scheduled accounts only; zero range keeps existing pacing
 	AccountDelayMaxSeconds int
 	RandomDelayMinutes     int    // 0 = exact hours; 1..60 = randomized slot offset
 	RandomDelaySeed        string // private stable deployment identity; never logged
@@ -160,11 +163,14 @@ const (
 
 // CheckinOutcome 单账号签到结果（供手动签到回执与日志汇总）。
 type CheckinOutcome struct {
-	UID      string        `json:"uid"`
-	Nickname string        `json:"nickname,omitempty"`
-	Status   CheckinStatus `json:"status"`
-	Credits  *int64        `json:"credits,omitempty"` // 签到后余额（余额查询成功才有值）
-	Detail   string        `json:"detail,omitempty"`  // 失败/跳过原因（"已签到"不填）
+	UID            string        `json:"uid"`
+	Nickname       string        `json:"nickname,omitempty"`
+	Realm          string        `json:"realm"`
+	Status         CheckinStatus `json:"status"` // 保留旧的整轮结果，含余额查询
+	CheckinStatus  CheckinStatus `json:"checkin_status"`
+	ResourceFailed bool          `json:"resource_failed,omitempty"`
+	Credits        *int64        `json:"credits,omitempty"` // 签到后余额（余额查询成功才有值）
+	Detail         string        `json:"detail,omitempty"`  // 失败/跳过原因
 }
 
 // ErrBusy 已有一次签到正在执行（手动入口与定时撞车）。
@@ -366,6 +372,7 @@ func (s *Scheduler) dueSlots(cursor, now time.Time) []dueSlot {
 func (s *Scheduler) Run(ctx context.Context) {
 	// cursor：已派发的最后一个槽位（不是 time.Now()）。见上方「唤醒与补跑」。
 	cursor := nowFunc()
+	progress := s.resumeScheduled(ctx, cursor)
 	for {
 		// ① 先补齐睡眠 / 休眠期间跨过的槽位（可能不止一个，按时间顺序）。
 		for _, d := range s.dueSlots(cursor, nowFunc()) {
@@ -381,7 +388,7 @@ func (s *Scheduler) Run(ctx context.Context) {
 			if !awaitWakeupGrace(ctx, d.planned) {
 				return
 			}
-			s.runBatch(ctx, d.kinds)
+			s.runSlot(ctx, progress, d.planned, d.kinds)
 			cursor = d.planned
 		}
 		// ② 再等下一个槽位：分段小睡、每段重新对墙钟（睡眠跨过槽位也能按时发现）。
@@ -409,7 +416,7 @@ func (s *Scheduler) Run(ctx context.Context) {
 		if !awaitWakeupGrace(ctx, next) {
 			return // ctx 取消：放弃本批，优雅退出
 		}
-		s.runBatch(ctx, kinds)
+		s.runSlot(ctx, progress, next, kinds)
 		cursor = next
 	}
 }
@@ -487,6 +494,11 @@ func (s *Scheduler) runBatch(ctx context.Context, kinds []taskKind) {
 // ctx 传导给带账号间限速的遍历（取消时立即放弃剩余账号），纯脚本类任务不感知。
 func (s *Scheduler) dispatch(ctx context.Context, k taskKind) {
 	ctx = context.WithValue(ctx, scheduledAccountKey{}, true)
+	if progress, ok := ctx.Value(progressKey{}).(*scheduleProgress); ok {
+		batch := &accountBatch{progress, &progress.Tasks[k]}
+		ctx = context.WithValue(ctx, batchKey{}, batch)
+		defer batch.finish(ctx)
+	}
 	switch k {
 	case taskCheckin:
 		s.runCheckinNow(ctx)
@@ -680,46 +692,42 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
 	}
 	defer s.checkinMu.Unlock()
 
-	statuses := s.cfg.Pool.List()
+	statuses := s.batchAccounts(ctx)
 	out := make([]CheckinOutcome, 0, len(statuses))
-	var okN, alreadyN, failCheckinN, failResourceN, skipN int
 	// lateRetry 收集本轮瞬时失败的账号，主批结束后交给 startCheckinLateRetry 补签。
 	var lateRetry []string
 	anySuccess := false
-	skipChanged := func(oc CheckinOutcome) {
-		oc.Status, oc.Detail = CheckinSkipped, "account state changed"
-		skipN++
+	record := func(oc CheckinOutcome) {
+		if oc.CheckinStatus == "" {
+			oc.CheckinStatus = oc.Status
+		}
 		out = append(out, oc)
 	}
-	first := true
-	// pace 相邻账号之间的间隔：签到与只读余额查询都会打上游，global 账号也要限速。
-	// 返回 false 表示 ctx 已取消。
-	pace := func() bool {
-		if first {
-			first = false
-			return true
-		}
-		return sleepCtx(ctx, s.accountGap(ctx, checkinAccountDelay))
+	skipChanged := func(oc CheckinOutcome) {
+		oc.Status, oc.Detail = CheckinSkipped, "account state changed"
+		record(oc)
 	}
+	first := true
 	for _, st := range statuses {
-		oc := CheckinOutcome{UID: st.UID, Nickname: st.Nickname}
+		oc := CheckinOutcome{UID: st.UID, Nickname: st.Nickname, Realm: st.Realm}
 		if st.RealmUnavailable {
 			oc.Status, oc.Detail = CheckinSkipped, "account region unavailable"
-			skipN++
-			out = append(out, oc)
+			record(oc)
 			continue
 		}
 		if st.Disabled || s.cfg.Pool.RiskPaused(st.UID) {
 			oc.Status, oc.Detail = CheckinSkipped, "disabled"
-			skipN++
-			out = append(out, oc)
+			record(oc)
 			continue
 		}
 		a := s.cfg.Pool.AuthByUID(st.UID)
 		if a == nil || a.RefreshTokenValue() == "" {
 			oc.Status, oc.Detail = CheckinSkipped, "no credentials"
-			skipN++
-			out = append(out, oc)
+			record(oc)
+			continue
+		}
+		if a.NativeRealm() != st.Realm {
+			skipChanged(oc)
 			continue
 		}
 		// 账号级「不参与任务」（issue #437）：企业账号没有个人成长体系，签到恒
@@ -727,14 +735,13 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
 		// ——不续期的话「只转发」的账号两个月后必然 401（2026-11-28 审查）。
 		if a.SkipTasks {
 			oc.Status, oc.Detail = CheckinSkipped, "skip_tasks"
-			skipN++
-			out = append(out, oc)
+			record(oc)
 			continue
 		}
 		// 签到对 CN 与 global 都执行：2026-12-16 官方 WorkBuddy AI 5.12.5 国际版抓包确认
 		// POST /v2/billing/meter/daily-checkin 返回 200 code=0（+25 积分）。旅行/开学季/夜猫
 		// 仍由各自循环按 realm 过滤，不在此处放行。
-		if !pace() {
+		if !s.waitAccount(ctx, &first, checkinAccountDelay) {
 			return out, ctx.Err()
 		}
 		if ctx.Err() != nil {
@@ -744,32 +751,31 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
 			return out, ctx.Err()
 		}
 		// 排队期间可能重登、删除或出现安全暂停。旧快照不能再发起请求。
-		if !s.cfg.Pool.TaskCurrent(a) {
+		if !s.cfg.Pool.TaskCurrent(a) || !s.startAccount(ctx, a) {
 			skipChanged(oc)
 			continue
 		}
 		// 停机跨过 token 有效期（关机过夜/容器长期停跑）时先补一次刷新，否则签到必然 401 白跑。
+		label := fmt.Sprintf("realm=%s uid_sha256=%x", st.Realm, sha256.Sum256([]byte(st.UID)))
 		if before := a.RefreshSnapshot(); before.NeedsRefresh(checkinRefreshSkew) {
 			current := a.AccessUnchanged()
 			scope := pool.ScopeOf(a)
-			if err := s.cfg.Upstream.RefreshTokenIfCurrent(a, before, s.cfg.Pool.NoteRefreshSuccessFor); err != nil {
+			if err := s.refreshTaskAccount(ctx, a, before); err != nil {
 				if _, waiting := upstream.RefreshBackoff(err); waiting {
 					oc.Status, oc.Detail = CheckinSkipped, "waiting before retrying token refresh"
-					skipN++
-					out = append(out, oc)
+					record(oc)
 					continue
 				}
 				if errors.Is(err, upstream.ErrRefreshSuperseded) {
 					skipChanged(oc)
 					continue
 				}
-				log.Printf("checkin %s refresh: %v", logfmt.Label(st.UID, st.Nickname), err)
+				log.Printf("checkin %s: refresh: %v", label, err)
 				// 临时刷新失败且访问令牌仍有效时保留原签到行为。明确拒绝和暂停立即停止。
 				s.noteAuthFailure(a, err, true, current, scope)
 				if taskRefused(err) || a.NeedsRefresh(0) || !current() {
 					oc.Status, oc.Detail = CheckinFail, "refresh: "+err.Error()
-					failCheckinN++
-					out = append(out, oc)
+					record(oc)
 					continue
 				}
 			}
@@ -790,15 +796,14 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
 			var ue *upstream.Error
 			return !active() && !(errors.As(err, &ue) && ue.Kind == upstream.ErrAccountRestricted)
 		}
-		if err := s.dailyCheckinWithRetry(ctx, a, logfmt.Label(st.UID, st.Nickname), active); err != nil {
+		if err := s.dailyCheckinWithRetry(ctx, a, label, active); err != nil {
 			if staleReply(err) {
 				skipChanged(oc)
 				continue
 			}
 			if errors.Is(err, upstream.ErrCheckinInactive) {
 				oc.Status, oc.Detail = CheckinSkipped, upstream.ErrCheckinInactive.Error()
-				skipN++
-				out = append(out, oc)
+				record(oc)
 				continue
 			}
 			if upstream.IsAlreadyCheckin(err) {
@@ -809,14 +814,19 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
 			} else {
 				oc.Status = CheckinFail
 				oc.Detail = err.Error()
-				log.Printf("checkin %s: %v", logfmt.Label(st.UID, st.Nickname), err)
+				log.Printf("checkin %s: %v", label, err)
 				if lateRetryable(err) {
 					lateRetry = append(lateRetry, st.UID)
 				}
 				if stopCheckin(err) {
 					s.noteAuthFailure(a, err, false, current, scope)
-					failCheckinN++
-					out = append(out, oc)
+					// 状态无法核实且没有明确拒绝时，未发出签到请求。
+					// 认证、限流等真实拒绝仍保留失败语义。
+					var rejection *upstream.Error
+					if errors.Is(err, upstream.ErrCheckinStatus) && !errors.As(err, &rejection) {
+						oc.CheckinStatus = CheckinSkipped
+					}
+					record(oc)
 					continue
 				}
 			}
@@ -824,6 +834,14 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
 			oc.Status = CheckinOK
 			s.cfg.Pool.NoteCheckinDone(st.UID)
 		}
+		// 签到在余额核验之前独立确认。后续查询失败或被新查询取代，均不能抹掉已签事实。
+		if oc.Status == CheckinOK || oc.Status == CheckinAlready {
+			if ctx.Err() != nil || !s.cfg.Pool.NoteCheckinFor(a, current, scope) {
+				skipChanged(oc)
+				continue
+			}
+		}
+		oc.CheckinStatus = oc.Status
 		if !sleepCtx(ctx, checkinBalanceDelay) {
 			return out, ctx.Err()
 		}
@@ -848,11 +866,11 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
 				continue
 			}
 			s.noteAuthFailure(a, err, false, current, scope)
-			log.Printf("user-resource %s: %v", logfmt.Label(st.UID, st.Nickname), err)
+			log.Printf("user-resource %s: %v", label, err)
 			oc.Status = CheckinFail
 			oc.Detail = joinDetail(oc.Detail, "resource: "+err.Error())
-			failResourceN++
-			out = append(out, oc)
+			oc.ResourceFailed = true
+			record(oc)
 			continue
 		case !s.cfg.Pool.ApplyBalanceFor(a, remain, buckets.Expiring, current,
 			balance.WithExpiry(buckets.FirstExpiryAt, buckets.FirstDayAmount)):
@@ -861,22 +879,12 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
 		default:
 			oc.Credits = &remain
 		}
-		switch oc.Status {
-		case CheckinOK:
-			okN++
+		if oc.CheckinStatus == CheckinOK || oc.CheckinStatus == CheckinAlready {
 			anySuccess = true
-		case CheckinAlready:
-			alreadyN++
-			anySuccess = true
-		default:
-			failCheckinN++
 		}
-		out = append(out, oc)
+		record(oc)
 	}
-	// fail 保留原有语义（签到 + 余额查询失败合计）供既有解析器/面板统计口径不变；
-	// 末尾追加拆分字段，排障时能直接区分「上游限流」与「账号/余额异常」。
-	log.Printf("checkin done: total=%d ok=%d already=%d fail=%d skipped=%d fail_checkin=%d fail_resource=%d",
-		len(statuses), okN, alreadyN, failCheckinN+failResourceN, skipN, failCheckinN, failResourceN)
+	logCheckinSummary(out)
 	s.startCheckinLateRetry(ctx, lateRetry)
 	// 连登管家（streak.go）：签到排程末尾补签 → 礼包 → 全档兑换 → 抽完次数。
 	// 挂在这里而不是活跃上报之后：activity 关闭、上报失败时也能领。
@@ -885,6 +893,36 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
 		s.runStreakBonus(ctx, false)
 	}
 	return out, nil
+}
+
+// 每个账号在自己的版本内只计一次签到结果。余额核验失败单独统计。
+func logCheckinSummary(out []CheckinOutcome) {
+	for _, realm := range []string{"cn", "global"} {
+		var total, ok, already, failed, skipped, resourceFailed int
+		for _, oc := range out {
+			if oc.Realm != realm {
+				continue
+			}
+			total++
+			switch oc.CheckinStatus {
+			case CheckinOK:
+				ok++
+			case CheckinAlready:
+				already++
+			case CheckinFail:
+				failed++
+			case CheckinSkipped:
+				skipped++
+			}
+			if oc.ResourceFailed {
+				resourceFailed++
+			}
+		}
+		if total > 0 {
+			log.Printf("checkin done: realm=%s total=%d ok=%d already=%d fail=%d skipped=%d fail_checkin=%d fail_resource=%d",
+				realm, total, ok, already, failed, skipped, failed, resourceFailed)
+		}
+	}
 }
 
 // joinDetail 拼接多段原因，避免后一段覆盖前一段的失败信息。
@@ -959,7 +997,7 @@ func (s *Scheduler) runActivity(ctx context.Context) {
 	s.waitMu.Unlock()
 	count := s.cfg.ActivityReportCount
 	first := true
-	for _, st := range s.cfg.Pool.List() {
+	for _, st := range s.batchAccounts(ctx) {
 		if st.RealmUnavailable || st.Disabled || s.cfg.Pool.RiskPaused(st.UID) {
 			continue
 		}
@@ -974,14 +1012,14 @@ func (s *Scheduler) runActivity(ctx context.Context) {
 		// global 账号同样上报（PR #45 实测国际版 /v2/report 在 workbuddy.ai 上 code=0 OK，
 		// 点亮连登）；realmBase 路由/头由 upstream.billingJSON/BillingHeaders 按 realm 切。
 		// 单账号失败只记 WARN 不影响遍历（下方 report err → break 该号 → continue 下号）。
-		if !first {
-			if !sleepCtx(ctx, s.accountGap(ctx, activityAccountDelay)) {
-				return // 优雅停机：不等限速睡满，剩余账号下轮再报
-			}
+		if !s.waitAccount(ctx, &first, activityAccountDelay) {
+			return
 		}
-		first = false
 		if !s.accountGate(ctx, st.UID, taskActivity) {
 			return
+		}
+		if !active(nil) || !s.startAccount(ctx, a) {
+			continue
 		}
 		// N 条共用同一 conversationId（同会话），requestId 各自独立（每条一个）。
 		cid := fmt.Sprintf("wb2api-%d", time.Now().UnixMilli())
@@ -1189,7 +1227,7 @@ func (s *Scheduler) runKeepalive(ctx context.Context, opts ...bool) {
 	}()
 	window := s.cfg.KeepaliveRefreshWindow
 	first := true
-	for _, st := range s.cfg.Pool.List() {
+	for _, st := range s.batchAccounts(ctx) {
 		if st.RealmUnavailable || (st.Disabled && !force) || s.cfg.Pool.RiskPaused(st.UID) {
 			skipped++
 			continue
@@ -1213,7 +1251,7 @@ func (s *Scheduler) runKeepalive(ctx context.Context, opts ...bool) {
 			skipped++
 			continue
 		}
-		if !first && !sleepCtx(ctx, s.accountGap(ctx, 2*time.Second)) {
+		if !s.waitAccount(ctx, &first, 2*time.Second) {
 			return
 		}
 		if ctx.Err() != nil {
@@ -1222,14 +1260,14 @@ func (s *Scheduler) runKeepalive(ctx context.Context, opts ...bool) {
 		if !s.accountGate(ctx, st.UID, taskKeepalive) {
 			return
 		}
-		first = false
-		if !current() || (!force && !s.cfg.Pool.TaskCurrent(a)) || s.cfg.Pool.AuthByUID(st.UID) != a {
+		if !current() || (!force && !s.cfg.Pool.TaskCurrent(a)) || s.cfg.Pool.AuthByUID(st.UID) != a ||
+			!s.startAccount(ctx, a) {
 			skipped++
 			continue
 		}
 		checked++
 		scope := pool.ScopeOf(a)
-		if err := s.cfg.Upstream.RefreshTokenIfCurrent(a, before, s.cfg.Pool.NoteRefreshSuccessFor); err != nil {
+		if err := s.refreshTaskAccount(ctx, a, before); err != nil {
 			if _, waiting := upstream.RefreshBackoff(err); waiting {
 				skipped++
 				continue

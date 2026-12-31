@@ -13,6 +13,8 @@ import (
 )
 
 type Pool struct {
+	// 仅 NewWatched 设置，由创建时的监听器在首次同步账号目录后关闭。
+	authReady <-chan struct{}
 	// snapshotMu 仅串行化监听扫描和重登时的凭据复核，不阻塞普通选号。
 	snapshotMu sync.Mutex
 	// quarantined 保存损坏和改名停用文件的状态，不提供给请求或任务。
@@ -23,8 +25,12 @@ type Pool struct {
 	byUID         map[string]*entry
 	singleAccount bool
 	primary       map[string]string // 按版本固定的 UID，与持久化状态一起恢复
-	stateFp       string
-	dirty         atomic.Bool // 内存有变更待落盘
+	// activeLimit 每个版本固定接单人数上限（0 = 关闭，与支持 1..100 的面板一致）。
+	// active 是按版本固定的 UID 列表；与 singleAccount 互斥生效，singleAccount 优先。
+	activeLimit int
+	active      map[string][]string
+	stateFp     string
+	dirty       atomic.Bool // 内存有变更待落盘
 	// store 池状态快照镜像（redisstore.Store）；nil = 无需镜像（未配置 Redis / Noop 之外也可能 nil）。
 	// SaveState/LoadState 经它接线，与本地 state.json 并存作启动恢复备份。
 	store StoreSnapshotter
@@ -39,9 +45,11 @@ type Pool struct {
 	// —— 用户可能在期间充值、上游也可能刷新额度，挂一整天是浪费。
 	creditExhausted time.Duration
 	// creditFloor 保底积分（issue #364）：账号可用积分低于该值时不再被选中，
-	// 除非没有别的候选（否则阈值设高会直接 503）。`credits > 0` 才判断 —— 0 同时
-	// 表示「还没同步到余额」，启动时不能因此把整池排除。0 = 关闭（默认）。
+	// 除非没有别的候选（否则阈值设高会直接 503）。未同步余额的账号不受影响。
 	creditFloor int64
+	// 允许网关运行期间刚导入的账号在第一次目录轮询前完成查账。删除过账号时
+	// 前移基线，避免同一凭据被重新导入后收到删除前的回执。
+	balanceSince int64
 	// 临期窗口为零时连历史分桶的权重也关闭。强优先仅在显式开启时生效。
 	expiryWindow  time.Duration
 	expiringFirst bool
@@ -96,6 +104,7 @@ type Pool struct {
 func New(stateFp string) *Pool {
 	p := &Pool{
 		byUID:              map[string]*entry{},
+		balanceSince:       time.Now().UnixNano(),
 		expiryWindow:       168 * time.Hour,
 		stateFp:            stateFp,
 		breakerThreshold:   defaultBreakerThreshold,
@@ -109,6 +118,9 @@ func New(stateFp string) *Pool {
 		// 探索缺省 30m：tier 0 垄断下的 tier 1 探索窗口（issue #136）。用户经
 		// config 显式 "0" 关停（SetCostExploreInterval(0)）。
 		costExploreInterval: defaultCostExploreInterval,
+		// 固定接单人数默认关闭（0），开启后按版本固定 N 个账号接单。
+		// 与 singleAccount 同属接单规则，面板设置页统一提供入口。
+		activeLimit:         0,
 		exploreLast:         map[string]time.Time{},
 	}
 	if stateFp != "" {
@@ -152,7 +164,7 @@ func (p *Pool) SetCreditExhausted(d time.Duration) {
 }
 
 // SetCreditFloor 设置保底积分（issue #364）：低于该值的账号只作为最后候选。
-// 0 或负数 = 关闭。credits==0（未知）不受影响，避免启动时误排除整池。
+// 0 或负数 = 关闭。初始未知余额不受影响，已查明或已扣完的零余额按低额处理。
 func (p *Pool) SetCreditFloor(floor int64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -164,7 +176,7 @@ func (p *Pool) SetCreditFloor(floor int64) {
 
 // creditFloorOKLocked 该账号是否满足保底积分；调用方必须已持有 p.mu。
 func (p *Pool) creditFloorOKLocked(e *entry) bool {
-	if p.creditFloor <= 0 || e.credits <= 0 {
+	if p.creditFloor <= 0 || e.credits < 0 || (e.credits == 0 && e.currentZero() == nil) {
 		return true
 	}
 	return e.credits >= p.creditFloor
@@ -294,7 +306,7 @@ func (p *Pool) acquire(uid string, selected *auth.Auth) *entry {
 	if e == nil || !e.a.RealmAllowed() {
 		return nil
 	}
-	if p.singleAccount && (p.primaryLocked(e.a.NativeRealm()) != e || !e.healthy(time.Now())) {
+	if p.fixedAccountsLocked() && (p.boundLocked(e) || !e.healthy(time.Now())) {
 		return nil
 	}
 	limit := p.inFlightLimit(e)
@@ -400,13 +412,18 @@ func (p *Pool) drainLocked(e *entry) {
 }
 
 func (p *Pool) heldStateLocked(realm string) string {
-	if !p.singleAccount {
+	if !p.fixedAccountsLocked() {
 		return ""
 	}
 	if len(p.draining[realm]) > 0 {
 		return "busy"
 	}
-	if p.quarantined[p.primary[realm]] != nil {
+	for _, uid := range p.active[realm] {
+		if p.quarantined[uid] != nil {
+			return "unavailable"
+		}
+	}
+	if p.singleAccount && p.quarantined[p.primary[realm]] != nil {
 		return "unavailable"
 	}
 	return ""
@@ -466,6 +483,9 @@ func (p *Pool) syncToDir(auths []*auth.Auth, rejected, disabled map[string]bool)
 						changed = true
 					}
 				}
+				if p.dropActiveLocked(uid) {
+					changed = true
+				}
 			}
 			if p.quarantined[uid] != nil {
 				continue
@@ -476,10 +496,14 @@ func (p *Pool) syncToDir(auths []*auth.Auth, rejected, disabled map[string]bool)
 			p.drainLocked(e)
 			delete(p.byUID, uid)
 			delete(p.quarantined, uid)
+			p.balanceSince = time.Now().UnixNano()
 			for realm, primary := range p.primary {
 				if primary == uid {
 					delete(p.primary, realm)
 				}
+			}
+			if p.dropActiveLocked(uid) {
+				changed = true
 			}
 			changed = true
 		}
@@ -502,9 +526,13 @@ func (p *Pool) upsertLocked(a *auth.Auth) {
 		e = p.quarantined[a.UID]
 	}
 	if e == nil {
-		e = &entry{}
+		e = &entry{balanceChanged: p.balanceSince}
 	}
 	now := time.Now()
+	// 未处理的旧回执不能跨重启、删除或重新启用来覆盖已扣费的余额。
+	if e.balanceChanged == 0 || p.quarantined[a.UID] != nil {
+		e.balanceChanged = now.UnixNano()
+	}
 	if e.a != nil {
 		// 另一个进程已换发，同进程可能先在原对象上采纳了新令牌。
 		p.observeRefreshLocked(e, e.observeSession(e.a), now)
@@ -531,7 +559,8 @@ func (p *Pool) upsertLocked(a *auth.Auth) {
 		}
 	}
 	if e.creditExpiry != nil && e.a != a {
-		// 更换账号对象时不沿用绑定原会话的临期信息。
+		// 只改权重等配置时可沿用同一会话的估计。和重启一样，复核文件和会话证明。
+		e.pendingExpiry = e.saveExpiry(now)
 		e.creditExpiry, e.creditsExpiring = nil, 0
 		p.dirty.Store(true)
 	}
@@ -539,12 +568,17 @@ func (p *Pool) upsertLocked(a *auth.Auth) {
 		// 计费归属已经改变，不能继续展示之前的余额或使用旧的免费模型证据。
 		// 人工停用、明确限流、登录禁用和保护暂停均保持原状。
 		e.credits, e.creditsExpiring = 0, 0
-		e.balanceVersion++
+		e.pendingExpiry, e.zeroBalance = nil, nil
+		e.balanceChangedLocked()
 		e.modelCost = nil
 		if !e.disabled {
 			e.resetSessionFailures() // 另一版本或企业不会继承尚未达阈值的凭据失败。
 		}
 		e.refreshAt = nil
+		p.dirty.Store(true)
+	}
+	if e.checkinAt != 0 && (e.billingID != billingID || !e.checkinCurrent(a, now)) {
+		e.checkinAt, e.checkinProof = 0, ""
 		p.dirty.Store(true)
 	}
 	e.billingID = billingID
@@ -559,6 +593,16 @@ func (p *Pool) upsertLocked(a *auth.Auth) {
 	}
 	e.a = a
 	fileID := authFileID(a.FilePath)
+	if x := e.pendingExpiry; x != nil {
+		e.pendingExpiry = nil
+		if fileID != "" && fileID == e.fileID {
+			e.restoreExpiry(x, now)
+		}
+	}
+	if e.zeroBalance != nil && (fileID != e.fileID || e.currentZero() == nil) {
+		e.zeroBalance = nil
+		p.dirty.Store(true)
+	}
 	if e.fileID != "" && e.fileID != fileID {
 		p.dirty.Store(true)
 	}

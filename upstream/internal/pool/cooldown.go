@@ -22,7 +22,8 @@ func (p *Pool) SetCredits(uid string, credits int64) {
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
 		e.credits = credits
-		e.balanceVersion++
+		e.zeroBalance = nil
+		e.balanceChangedLocked()
 		p.dirty.Store(true)
 	}
 }
@@ -42,7 +43,8 @@ func (p *Pool) SetCreditsDetailed(uid string, credits, expiring int64) {
 		e.credits = credits
 		e.creditsExpiring = expiring
 		e.creditExpiry = nil
-		e.balanceVersion++
+		e.zeroBalance = nil
+		e.balanceChangedLocked()
 		p.dirty.Store(true)
 	}
 }
@@ -70,7 +72,8 @@ func (p *Pool) setCooldown(uid string, kind CoolKind, d time.Duration, reason st
 	until := now.Add(d)
 	if credit {
 		// 即使较短的新余额耗尽回执不延长原窗口，它也让此前发出的查询失效。
-		e.balanceVersion++
+		e.balanceChangedLocked()
+		p.dirty.Store(true)
 	}
 	if e.creditCooling(now) {
 		if !credit || (e.coolKind == CoolHard && kind != CoolHard) || !until.After(e.until) {

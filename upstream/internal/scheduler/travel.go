@@ -82,7 +82,7 @@ func (s *Scheduler) runTravel(ctx context.Context) {
 		}
 	}
 	first := true
-	for _, st := range s.cfg.Pool.List() {
+	for _, st := range s.batchAccounts(ctx) {
 		if ctx.Err() != nil {
 			return
 		}
@@ -93,12 +93,14 @@ func (s *Scheduler) runTravel(ctx context.Context) {
 		if a == nil || a.SkipTasks || a.RefreshTokenValue() == "" || a.NativeRealm() != "cn" || a.EnterpriseID != "" {
 			continue
 		}
-		if !first && !sleepCtx(ctx, s.accountGap(ctx, travelAccountDelay)) {
+		if !s.waitAccount(ctx, &first, travelAccountDelay) {
 			return
 		}
-		first = false
 		if !s.accountGate(ctx, st.UID, taskTravel) {
 			return
+		}
+		if !s.taskAccessReady(a) || !s.startAccount(ctx, a) {
+			continue
 		}
 		s.travelOne(ctx, a)
 	}

@@ -37,9 +37,17 @@ func newWatched(stateFp, dir string, store StoreSnapshotter, interval time.Durat
 	if stateFp != "" {
 		p.startFlusher()
 	}
-	state := authWatch{restore: stateFp != ""}
+	state := authWatch{restore: stateFp != "", deferBalances: true}
+	if dir != "" {
+		state.initial = make(chan struct{})
+		p.authReady = state.initial
+	}
 	return p, state.start(p, dir, interval), nil
 }
+
+// AuthDirReady 在首次完整读取账号目录（包括确实为空的目录）并恢复状态后关闭。
+// 手动构造、无需等待监听器的池返回 nil。
+func (p *Pool) AuthDirReady() <-chan struct{} { return p.authReady }
 
 // StartAuthDirWatch 在接收请求前再同步一次，覆盖首次加载与开始监听之间的写入。
 // 目录暂时不可读时保留已有池并重试。停止函数可重复调用，返回后不再更新池。
@@ -57,6 +65,7 @@ func (state *authWatch) start(p *Pool, dir string, watchInterval time.Duration) 
 		return func() {}
 	}
 	state.poll(p, dir)
+	state.deferBalances = false // 服务启动时先等调用方设置临期窗口，后续轮询再接收面板结果。
 	log.Printf("[watch] auths 目录监听已启用（每 %s 检查一次）", watchInterval)
 
 	done, stopped := make(chan struct{}), make(chan struct{})
@@ -80,9 +89,12 @@ func (state *authWatch) start(p *Pool, dir string, watchInterval time.Duration) 
 }
 
 type authWatch struct {
+	initial       chan struct{}
 	last          string
 	ready, failed bool
 	restore       bool
+	deferBalances bool
+	balances      map[string]os.FileInfo
 }
 
 func (s *authWatch) poll(p *Pool, dir string) {
@@ -109,7 +121,13 @@ func (s *authWatch) poll(p *Pool, dir string) {
 	if s.failed || (s.ready && fp != s.last) {
 		log.Printf("[watch] 已同步账号目录")
 	}
+	if !s.ready && s.initial != nil {
+		close(s.initial)
+	}
 	s.last, s.ready, s.failed = fp, true, false
+	if !s.deferBalances {
+		s.pollBalances(p, dir)
+	}
 }
 
 // 在独立的临时池中恢复状态，避免把只有 UID 的占位条目交给选号或定时任务。

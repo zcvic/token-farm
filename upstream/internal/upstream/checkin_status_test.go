@@ -151,3 +151,60 @@ func TestCheckinDoesNotRepeatFailedWriteOrCountCachedRefusal(t *testing.T) {
 		}
 	}
 }
+
+// 保活或设置更新不能触发额外提交。只有原登录可以使用正向回执，
+// 同一访问令牌下的服务拒绝和等待，对整个原窗口仍然有效。
+func TestCheckinCacheGeneration633(t *testing.T) {
+	for _, result := range []string{"ok", "already", "refused", "rotated in flight"} {
+		t.Run(result, func(t *testing.T) {
+			a := &auth.Auth{UID: "one", AccessToken: "same-at", RefreshToken: "rt", ExpiresAt: 9999999999}
+			calls := 0
+			c := testClient(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if r.URL.Path != dailyCheckinPathV2 {
+					if result == "already" {
+						return jsonResp(200, `{"code":0,"data":{"today_checked_in":true}}`), nil
+					}
+					return jsonResp(200, openCheckinFixture), nil
+				}
+				switch result {
+				case "refused":
+					return jsonResp(429, `{"code":429}`), nil
+				case "rotated in flight":
+					a.Lock()
+					a.RefreshToken = "new-rt"
+					a.Unlock()
+				}
+				return jsonResp(200, `{"code":0}`), nil
+			})
+			err := c.DailyCheckin(a)
+			confirmed := result == "ok" || result == "already"
+			if (err == nil || IsAlreadyCheckin(err)) != confirmed {
+				t.Fatalf("unexpected initial result: %v", err)
+			}
+			next := a.RefreshSnapshot()
+			next.Nickname, next.Weight = "edited", 2
+			if err = c.DailyCheckin(next); IsAlreadyCheckin(err) != confirmed || err == nil {
+				t.Fatalf("settings edit changed the result: %v", err)
+			}
+			for _, change := range []func(*auth.Auth){
+				func(a *auth.Auth) { a.RefreshToken = "renewed-rt" },
+				func(a *auth.Auth) { a.ExpiresAt++ },
+				func(a *auth.Auth) { a.RefreshSucceededAt++ },
+			} {
+				changed := next.RefreshSnapshot()
+				change(changed)
+				if err = c.DailyCheckin(changed); !errors.Is(err, ErrCheckinStatus) || IsAlreadyCheckin(err) {
+					t.Fatalf("new login inherited a confirmation: %v", err)
+				}
+			}
+			want := 2
+			if result == "already" {
+				want = 1
+			}
+			if calls != want {
+				t.Fatalf("unexpected replay: calls=%d want=%d", calls, want)
+			}
+		})
+	}
+}

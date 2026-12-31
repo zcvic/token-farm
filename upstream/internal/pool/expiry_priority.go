@@ -3,6 +3,8 @@ package pool
 import (
 	"math"
 	"time"
+
+	"workbuddy2api/internal/auth"
 )
 
 // SetExpiryPolicy 与 scheduler 使用相同的临期窗口。窗口为零时也忽略旧状态中的权重。
@@ -19,13 +21,16 @@ func (q BalanceQuery) WithExpiry(firstAt, firstDayAmount int64) BalanceQuery {
 	return q
 }
 
-const expiryPriorityTTL = 5 * time.Minute
+// 覆盖完整的每日查账周期。只作排序估计，不能替代请求前的保留积分检查。
+const expiryPriorityTTL = 24 * time.Hour
 
-// expiryEstimate 只驻留在当前进程，余额查询过期后不主动补查。
+// expiryEstimate 绑定原始查询时间和会话。本地消费不延长有效期。
 type expiryEstimate struct {
 	firstAt, firstDayAmount int64
 	spent                   float64
 	started                 time.Time
+	window                  time.Duration
+	account                 *auth.Auth
 	session                 func() bool
 	scope                   ReplyScope
 	version                 uint64
@@ -52,7 +57,7 @@ func (p *Pool) updateExpiryLocked(e *entry, expiring int64, q BalanceQuery) {
 		return
 	}
 	e.creditExpiry = &expiryEstimate{firstAt: q.firstAt, firstDayAmount: q.firstDayAmount, started: q.started,
-		session: q.session, scope: q.scope, version: e.balanceVersion}
+		window: p.expiryWindow, account: q.account, session: q.session, scope: q.scope, version: e.balanceVersion}
 }
 
 // 正常扣费随余额一起推进版本。其他余额变化（例如余额用尽或企业改为不限额）
@@ -64,13 +69,25 @@ func (e *entry) debitExpiry(credit float64) {
 	}
 }
 
+func (x *expiryEstimate) current(e *entry, now time.Time) bool {
+	if x.started.IsZero() || now.Before(x.started) || now.Sub(x.started) >= expiryPriorityTTL ||
+		x.version != e.balanceVersion || x.firstAt <= now.Unix() || x.firstAt > now.Add(x.window).Unix() ||
+		x.account != e.a || !x.scope.Matches(e.a) || !x.session() {
+		return false
+	}
+	expires := e.a.ExpiresAtValue()
+	if expires != 0 && expires <= now.Unix() {
+		return false
+	}
+	return true
+}
+
 func (p *Pool) expiringCredits(e *entry, now time.Time) int64 {
 	if p.expiryWindow <= 0 || e.credits <= 0 || e.creditsExpiring <= 0 {
 		return 0
 	}
 	x := e.creditExpiry
-	if x != nil && (x.version != e.balanceVersion || x.firstAt <= now.Unix() || x.firstAt > now.Add(p.expiryWindow).Unix() ||
-		!x.scope.Matches(e.a) || !x.session()) {
+	if x != nil && (x.window != p.expiryWindow || !x.current(e, now)) {
 		return 0
 	}
 	return min(e.creditsExpiring, e.credits)
@@ -78,15 +95,19 @@ func (p *Pool) expiringCredits(e *entry, now time.Time) int64 {
 
 func (p *Pool) expiryRank(e *entry, now time.Time) (day, amount int64) {
 	x := e.creditExpiry
-	if x == nil || x.started.IsZero() || now.Before(x.started) || now.Sub(x.started) >= expiryPriorityTTL ||
-		e.a.CreditReserve < 0 || e.credits <= e.a.CreditReserve || x.firstDayAmount <= 0 ||
+	if x == nil || e.a.CreditReserve < 0 || e.credits <= e.a.CreditReserve || x.firstDayAmount <= 0 ||
 		math.IsNaN(x.spent) || x.spent >= float64(x.firstDayAmount) {
 		return 0, 0
 	}
 	amount = min(x.firstDayAmount-int64(math.Ceil(x.spent)), p.expiringCredits(e, now), e.credits-e.a.CreditReserve)
+	if amount <= 0 {
+		return 0, 0
+	}
 	// 上游的到期批次按 UTC+8 自然日合计。当天早几分钟过期不应压过金额更大的账号。
-	return (x.firstAt + 8*60*60) / (24 * 60 * 60), amount
+	return expiryDay(x.firstAt), amount
 }
+
+func expiryDay(at int64) int64 { return (at + 8*60*60) / (24 * 60 * 60) }
 
 // firstExpiringLocked 只在原有候选中比较同成本的首轮账号，不触发查询或重试。
 // 槽位已有主号或正准备建立固定主号时都完全保留原来的选择。

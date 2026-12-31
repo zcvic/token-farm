@@ -213,7 +213,9 @@ func TestExpiringFirstDebitsAndStaleResponses(t *testing.T) {
 }
 
 func TestExpiryWeightStopsAtFirstDeadline(t *testing.T) {
-	p, _, b, at := expiryPair(t)
+	p, _, b, _ := expiryPair(t)
+	at := time.Now().Add(time.Hour)
+	testExpiryBalance(t, p, b, at, 100, 20, 20)
 	e := p.byUID[b.UID]
 	p.SetExpiryPolicy(7*24*time.Hour, false)
 	if p.weightOf(e, 100, at.Add(-time.Second)) <= p.weightOf(e, 100, at) || p.expiringCredits(e, at) != 0 {

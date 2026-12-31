@@ -27,6 +27,13 @@ type checkinMemo struct {
 	until   time.Time
 	day     int
 	outcome error
+	session [32]byte
+}
+
+// 互斥和等待仍按原账号及访问令牌生效。确认已签还需核对同一代登录，
+// 不能因为只轮换了刷新令牌，就继承旧确认或重新发送签到。
+type checkinIdentity struct {
+	scope, session [32]byte
 }
 
 // 各 Client 单独持有。相同账号的状态查询和写操作串行，内存只存摘要与去敏后的结论。
@@ -36,22 +43,25 @@ type checkinCache struct {
 	items map[[32]byte]checkinMemo
 }
 
-func (m *checkinCache) load(key [32]byte) error {
+func (m *checkinCache) load(key checkinIdentity) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	item, ok := m.items[key]
+	item, ok := m.items[key.scope]
 	if !ok {
 		return nil
 	}
 	now := time.Now()
 	if now.Before(item.until) && (item.day == 0 || item.day == now.YearDay()) {
+		if item.outcome == errCheckedIn && item.session != key.session {
+			return ErrCheckinStatus
+		}
 		return item.outcome
 	}
-	delete(m.items, key)
+	delete(m.items, key.scope)
 	return nil
 }
 
-func (m *checkinCache) remember(key [32]byte, result error) {
+func (m *checkinCache) remember(key checkinIdentity, result error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.items == nil {
@@ -74,13 +84,15 @@ func (m *checkinCache) remember(key [32]byte, result error) {
 			ttl, day = max(ttl, ue.RetryAfter), 0
 		}
 	}
-	m.items[key] = checkinMemo{now.Add(ttl), day, result}
+	m.items[key.scope] = checkinMemo{now.Add(ttl), day, result, key.session}
 }
 
-func (c *Client) checkinKey(a *auth.Auth) [32]byte {
-	scope, _ := json.Marshal([]string{a.FilePath, a.UID, a.EnterpriseID, a.NativeRealm(),
-		c.billingBase(a), a.DomainValue(), a.AccessTokenValue()})
-	return sha256.Sum256(scope)
+func (c *Client) checkinKey(a *auth.Auth) checkinIdentity {
+	s := a.RefreshSnapshot()
+	scope, _ := json.Marshal([]string{a.FilePath, s.UID, s.EnterpriseID, s.NativeRealm(),
+		c.billingBase(s), s.Domain, s.AccessToken})
+	session, _ := json.Marshal([]any{s.RefreshToken, s.ExpiresAt, s.RefreshSucceededAt})
+	return checkinIdentity{sha256.Sum256(scope), sha256.Sum256(session)}
 }
 
 // DailyCheckinIfCurrent 复核令牌及调度权限。只缓存已签或不可提交的结论，不复用提交许可。
@@ -90,7 +102,7 @@ func (c *Client) DailyCheckinIfCurrent(a *auth.Auth, current func() bool) error 
 		return ErrCheckinStatus
 	}
 	key := c.checkinKey(a)
-	lock := &c.checkins.locks[key[0]%64]
+	lock := &c.checkins.locks[key.scope[0]%64]
 	lock.Lock()
 	defer lock.Unlock()
 	active := func() bool {
@@ -124,6 +136,10 @@ func (c *Client) DailyCheckinIfCurrent(a *auth.Auth, current func() bool) error 
 	}
 	_, err = c.checkinRequest(a, dailyCheckinPathV2, active)
 	if err == nil || IsAlreadyCheckin(err) {
+		if day != time.Now().YearDay() || !active() {
+			c.checkins.remember(key, ErrCheckinStatus)
+			return ErrCheckinStatus
+		}
 		c.checkins.remember(key, errCheckedIn)
 	} else {
 		var ue *Error

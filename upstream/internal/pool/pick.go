@@ -72,11 +72,11 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 	}
 	// 保底积分（issue #364）：优先从「积分不低于 floor」的账号里选。全部低于保底
 	// 时保留原候选，不让阈值把池子清空（宁可继续用，也不要 503）。
-	// credits == 0 视为「未知」，不参与判断（启动时余额还没同步）。
+	// 启动时尚未同步的零余额保留原有语义，已确认的零余额与其他低额账号一致。
 	if p.creditFloor > 0 {
 		above := make([]*entry, 0, len(cands))
 		for _, e := range cands {
-			if e.credits <= 0 || e.credits >= p.creditFloor {
+			if p.creditFloorOKLocked(e) {
 				above = append(above, e)
 			}
 		}

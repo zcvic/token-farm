@@ -1534,6 +1534,12 @@ func (c *Client) RefreshTokenWithFallback(a *auth.Auth, onSuccess func(*auth.Aut
 // 调度时前一轮可能已经结束，即使使用同一 *Auth 也不能再次提交刚换回的 RT。
 // before 只能为 a.RefreshSnapshot() 的私有结果；nil 表示直接发起刷新。
 func (c *Client) RefreshTokenIfCurrent(a, before *auth.Auth, onSuccess func(*auth.Auth)) error {
+	return c.RefreshTokenObserved(a, before, onSuccess, nil)
+}
+
+// RefreshTokenObserved 在原有成功回调之外通知本次真正提交新凭据的调用方。
+// 磁盘同步、单飞跟随者和写回失败均不会调用 committed。
+func (c *Client) RefreshTokenObserved(a, before *auth.Auth, onSuccess, committed func(*auth.Auth)) error {
 	key := a.UID
 	if key == "" {
 		// 无 UID 的临时 auth：退化为按对象指针去重，仍保证同一对象串行。
@@ -1560,6 +1566,15 @@ func (c *Client) RefreshTokenIfCurrent(a, before *auth.Auth, onSuccess func(*aut
 
 	if c.OnRefreshSuccess != nil {
 		onSuccess = c.OnRefreshSuccess
+	}
+	if committed != nil {
+		notify := onSuccess
+		onSuccess = func(account *auth.Auth) {
+			if notify != nil {
+				notify(account)
+			}
+			committed(account)
+		}
 	}
 	err := c.refreshTokenOnce(a, before, onSuccess)
 

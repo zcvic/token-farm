@@ -159,6 +159,12 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 		// 对称）：state.json 手工脏数据/旧版本 bug 数据不得让 expiring/credits > 1
 		// 放大 ×8 权重项。
 		expiring := s.CreditsExpiring
+		if s.CreditExpiry != nil {
+			expiring = 0
+		}
+		if s.BillingID == "" || s.FileID == "" {
+			s.CreditExpiry, s.ZeroBalance = nil, nil
+		}
 		if expiring < 0 {
 			expiring = 0
 		}
@@ -169,6 +175,9 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 		// JSON 解码自然忽略——无害遗留，不反推不迁移；成功率 EMA 因子已删。）
 		if s.RefreshAt != nil && (s.BillingID == "" || *s.RefreshAt < 0 || *s.RefreshAt > now.Unix()) {
 			s.RefreshAt = nil // 旧快照没有可核实的归属，异常墙钟也不能作为回滚依据。
+		}
+		if s.BillingID == "" || s.CheckinAt <= 0 || s.CheckinAt > now.Unix() || len(s.CheckinProof) != 64 {
+			s.CheckinAt, s.CheckinProof = 0, ""
 		}
 		e := &entry{
 			a:                &auth.Auth{UID: uid}, // placeholder，Add 时会换成完整凭证
@@ -191,8 +200,12 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 			softStreak:       s.SoftStreak,
 			sessionDeadFails: s.SessionDeadFails,
 			refreshAt:        s.RefreshAt,
+			checkinAt:        s.CheckinAt,
+			checkinProof:     s.CheckinProof,
 			consecutiveFails: s.ConsecutiveFails,
 			creditsExpiring:  expiring,
+			pendingExpiry:    s.CreditExpiry,
+			zeroBalance:      s.ZeroBalance,
 			lastCheckinDay:   s.LastCheckinDay,
 		}
 		// 恢复熔断器：breakerUntil 在未来才恢复（惰性过滤过期/零值，与落盘同口径）。
@@ -527,11 +540,15 @@ func (p *Pool) stateOverviewLocked() stateFile {
 			SoftStreak:       e.softStreak,
 			SessionDeadFails: e.sessionDeadFails,
 			RefreshAt:        e.refreshAt,
+			CheckinAt:        e.checkinAt,
+			CheckinProof:     e.checkinProof,
 			ConsecutiveFails: e.consecutiveFails,
 			DegradeUntil:     degradeUntil,
 			BreakerUntil:     breakerUntil,
 			RetryCount:       retryCount,
 			CreditsExpiring:  e.savedExpiring(),
+			CreditExpiry:     e.saveExpiry(now),
+			ZeroBalance:      e.currentZero(),
 			ModelCooldowns:   mcs,
 			ModelCosts:       mcosts,
 			LastCheckinDay:   e.lastCheckinDay,
