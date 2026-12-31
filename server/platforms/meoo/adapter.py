@@ -308,10 +308,19 @@ class MeooAdapter(GatewayAdapter):
         proxy = self._proxy_for(account)
 
         amount: float | None = None
+        used: float | None = None
+        limit: float | None = None
         if api_key:
             data = await client.fetch_points({'apiKey': api_key}, proxy=proxy,
                                              timeout=timeout)
             amount = float(data['amount'])
+            granted = data.get('total_granted')
+            consumed = data.get('total_consumed')
+            if (isinstance(granted, (int, float)) and not isinstance(granted, bool)
+                    and granted > 0 and isinstance(consumed, (int, float))
+                    and not isinstance(consumed, bool) and consumed >= 0):
+                limit = float(granted)
+                used = float(consumed)
         expires: list[dict] = []
         if cookie:
             try:
@@ -342,8 +351,8 @@ class MeooAdapter(GatewayAdapter):
             'realm': store.STORE.realm,
             'credits': int(round(total)),
             'remain': total,
-            'limit': None,
-            'used': None,
+            'limit': limit,
+            'used': used,
             'unit': 'credits',
             'expires': expires,
             'next_expire_at': min((e['expire_at'] for e in expires),

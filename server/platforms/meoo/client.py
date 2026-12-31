@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import re
 import time
@@ -523,9 +524,19 @@ async def fetch_identity(auth: object, *, proxy: str | None = None,
     return {}
 
 
+def _points_number(value: object) -> float | None:
+    if isinstance(value, bool) or value in (None, ''):
+        return None
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
 async def fetch_points(auth: object, *, proxy: str | None = None,
                        timeout: float = C.REQUEST_TIMEOUT) -> dict:
-    """个人 AK 读积分：`{data: {account: {availableBalance}}}`。"""
+    """个人 AK 读积分：`{data: {account: {availableBalance, totalGranted, totalConsumed, frozenBalance}}}`。"""
     api_key = str((auth or {}).get('apiKey') or '').strip()
     if not api_key:
         raise _expired()
@@ -539,7 +550,12 @@ async def fetch_points(auth: object, *, proxy: str | None = None,
     except (TypeError, ValueError):
         raise PlatformError('Meoo 没有返回积分余额', status=502,
                             code='bad_upstream')
-    return {'amount': amount}
+    return {
+        'amount': amount,
+        'total_granted': _points_number(account.get('totalGranted')),
+        'total_consumed': _points_number(account.get('totalConsumed')),
+        'frozen': _points_number(account.get('frozenBalance')),
+    }
 
 
 # ── 项目 AK（调模型网关的凭证）──────────────────────────────

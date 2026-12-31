@@ -144,4 +144,15 @@
 #     登录（supports_web_login=False），无 Node 浏览器侧车，0 取。其余 72 条为
 #     浏览器运行时与注册表 / 其他插件 / 文档，自动跳过。
 
+# 2026-12-31 同步（magpie-community/plugins 5ecd00641d..816f954a64）
+#   · 已取 `24252fef2a`（meoo 0.1.14）：个人 AK 积分接口
+#     `GET /open/v1/cli-compat/account/points` 的 `data.account` 还含
+#     `totalGranted` / `totalConsumed` / `frozenBalance`；本仓 fetch_points 一并解析，
+#     credits 用账本总量填 `limit=totalGranted` / `used=totalConsumed`（consumed 可
+#     超过 granted，前端按超额进度条展示），缺总量时保持 None。落点
+#     server/platforms/meoo/client.py、adapter.py；回归
+#     test_platform_meoo_adapter.py。
+#   · **未取** `8b8530aaff`（README 中英双语）：文档，0 取；`1ab9878645`
+#     （opencode2 变体 settings）无 Node 插件运行时，0 取；其余 31 条自动跳过。
+
 

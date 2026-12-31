@@ -643,6 +643,20 @@ class MeooAdapterTest(unittest.TestCase):
         self.assertEqual(out['remain'], 321.0)
         self.assertEqual(out['unit'], 'credits')
 
+    def test_credits_uses_account_ledger_totals(self) -> None:
+        """官方账本 totalGranted / totalConsumed 用于 limit / used（可超额）。"""
+        self._seed()
+
+        async def fake_points(auth, **kwargs):
+            return {'amount': -95.0, 'total_granted': 7500.0,
+                    'total_consumed': 7595.0, 'frozen': 0.0}
+
+        with mock.patch.object(client, 'fetch_points', new=fake_points):
+            out = asyncio.run(self.adapter.credits('me_1'))
+        self.assertEqual(out['remain'], -95.0)
+        self.assertEqual(out['limit'], 7500.0)
+        self.assertEqual(out['used'], 7595.0)
+
     def test_credits_without_credentials_reports_error(self) -> None:
         self._seed(apiKey='', cookie='')
         with self.assertRaises(PlatformError):
