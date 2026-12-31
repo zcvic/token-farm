@@ -541,6 +541,61 @@ class EffortFallbackTest(unittest.TestCase):
                     self.assertIn(d, cap['efforts'],
                                   f'{realm}/{mid} 的默认档 {d!r} 不在支持列表内')
 
+    def test_fallback_table_matches_gateway_catalog(self) -> None:
+        """Python 与内置网关（Go）的兜底表必须逐条一致。
+
+        两边各有一份表：Python 侧给面板的模型中心，Go 侧给 `/v1/models` 与出站
+        档位降级。内容一旦漂移，同一个模型在「模型中心」看到的档位和在
+        `/v1/models` 里声明的档位就对不上，客户端按低档选会被上游拒。
+
+        这里直接解析 Go 源文件比对（不做跨语言测试框架）：两边都是「模型 id →
+        档位列表 + 默认档」这一种形状，正则足够，且能在 Go 侧改动后立刻发现。
+        """
+        import re
+        from pathlib import Path
+
+        go_path = (Path(__file__).resolve().parents[2]
+                   / 'upstream' / 'internal' / 'upstream' / 'effort_catalog.go')
+        source = go_path.read_text(encoding='utf-8')
+        go_tables: dict[str, dict] = {}
+        for realm, marker in (('cn', 'cnEffortFallback'),
+                              ('global', 'globalEffortFallback')):
+            start = source.index('var ' + marker + ' = map[string]effortCap{')
+            begin = source.index('{', start)
+            depth, end = 0, begin
+            for pos in range(begin, len(source)):
+                if source[pos] == '{':
+                    depth += 1
+                elif source[pos] == '}':
+                    depth -= 1
+                    if depth == 0:
+                        end = pos
+                        break
+            body = source[begin:end]
+            table: dict[str, tuple[list[str], str]] = {}
+            for match in re.finditer(
+                    r'"([^"]+)":\s*\{efforts:\s*\[\]string\{([^}]*)\}'
+                    r'(?:,\s*defaultEffort:\s*"([^"]*)")?\}', body):
+                efforts = [e.strip().strip('"') for e in match.group(2).split(',')
+                           if e.strip()]
+                table[match.group(1)] = (efforts, match.group(3) or '')
+            go_tables[realm] = table
+
+        for realm in ('cn', 'global'):
+            py_table = modelcatalog._EFFORT_FALLBACK.get(realm) or {}
+            go_table = go_tables[realm]
+            self.assertEqual(
+                set(py_table), set(go_table),
+                f'{realm} 档位兜底表与网关不一致：'
+                f'仅 Python 有 {sorted(set(py_table) - set(go_table))}，'
+                f'仅网关有 {sorted(set(go_table) - set(py_table))}')
+            for mid, cap in py_table.items():
+                efforts, default = go_table[mid]
+                self.assertEqual(list(cap['efforts']), efforts,
+                                 f'{realm}/{mid} 的档位列表与网关不一致')
+                self.assertEqual(cap.get('default', ''), default,
+                                 f'{realm}/{mid} 的默认档与网关不一致')
+
 
 class UpstreamFallbackPathTest(unittest.TestCase):
     """回退路径（读上游 /v1/models）必须走字段映射。
