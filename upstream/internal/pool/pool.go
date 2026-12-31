@@ -462,18 +462,18 @@ func (p *Pool) SyncToDir(auths []*auth.Auth) {
 }
 
 func (p *Pool) syncToDir(auths []*auth.Auth, rejected, disabled map[string]bool) {
-	latest := make(map[string]*auth.Auth, len(auths))
-	for _, a := range auths {
-		latest[a.UID] = a
-	}
+	directory := indexAuthDirectory(auths)
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	previous := p.stateEntriesLocked()
+	conflicts := directory.reconcileLocked(previous)
+	latest := directory.latest
 	changed := false
-	for uid, e := range p.stateEntriesLocked() {
+	for uid, e := range previous {
 		// 旧快照没有 file_id。对暂时找不到对应凭据的旧记录先保留状态，
 		// 全部文件可读后再核对，避免升级时误删冷却或停用标记。
 		unknown := e.fileID == "" && latest[uid] == nil
-		broken := rejected[e.fileID] || (unknown && len(rejected) > 0)
+		broken := conflicts[uid] || rejected[e.fileID] || (unknown && len(rejected) > 0)
 		paused := disabled[e.fileID] || (unknown && len(disabled) > 0)
 		if broken || paused {
 			delete(latest, uid)
