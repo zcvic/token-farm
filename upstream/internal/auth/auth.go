@@ -392,7 +392,7 @@ func Parse(raw []byte) (*Auth, error) {
 			Auth   struct {
 				AccessToken  string `json:"accessToken"`
 				RefreshToken string `json:"refreshToken"`
-				ExpiresAt    int64  `json:"expiresAt"`
+				ExpiresAt    expiry `json:"expiresAt"`
 				Domain       string `json:"domain"`
 				Realm        string `json:"realm"`
 			} `json:"auth"`
@@ -433,7 +433,7 @@ func Parse(raw []byte) (*Auth, error) {
 		a = Auth{
 			AccessToken:  n.Auth.AccessToken,
 			RefreshToken: n.Auth.RefreshToken,
-			ExpiresAt:    n.Auth.ExpiresAt,
+			ExpiresAt:    int64(n.Auth.ExpiresAt),
 			Domain:       n.Auth.Domain,
 			realm:        n.Auth.Realm,
 			UID:          n.Account.UID,
@@ -450,7 +450,7 @@ func Parse(raw []byte) (*Auth, error) {
 		var f struct {
 			AccessToken  string `json:"accessToken"`
 			RefreshToken string `json:"refreshToken"`
-			ExpiresAt    int64  `json:"expiresAt"`
+			ExpiresAt    expiry `json:"expiresAt"`
 			Domain       string `json:"domain"`
 			Realm        string `json:"realm"`
 			UID          string `json:"uid"`
@@ -474,7 +474,7 @@ func Parse(raw []byte) (*Auth, error) {
 		a = Auth{
 			AccessToken:  f.AccessToken,
 			RefreshToken: f.RefreshToken,
-			ExpiresAt:    f.ExpiresAt,
+			ExpiresAt:    int64(f.ExpiresAt),
 			Domain:       f.Domain,
 			realm:        f.Realm,
 			UID:          f.UID,

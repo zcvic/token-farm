@@ -196,6 +196,16 @@ class AccountCacheUnitTest(unittest.TestCase):
         self.assertIsNone(accountcache.get((1, '/a', 1)))
         self.assertEqual(accountcache.get((1, '/a', 2)), {'total': 2})
 
+    def test_key_covers_gateway_and_api_key(self) -> None:
+        """换分组地址或上游密钥后，旧缓存不能继续命中（#623）。"""
+        base = {'id': 9, 'name': 'A', 'base_url': 'http://a.example', 'api_key': 'k1'}
+        same = accounts._account_cache_key(dict(base), None)
+        other_base = accounts._account_cache_key(dict(base, base_url='http://b.example'), None)
+        other_key = accounts._account_cache_key(dict(base, api_key='k2'), None)
+        self.assertEqual(same, accounts._account_cache_key(dict(base), None))
+        self.assertEqual(len({same, other_base, other_key}), 3)
+        self.assertNotIn('k1', repr(same))
+
 
 if __name__ == '__main__':
     unittest.main()

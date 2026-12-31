@@ -196,3 +196,46 @@ func olderLoginMirror(sources [3]accountFields) bool {
 	}
 	return older
 }
+
+// accountTime 只在凭证校验完成后读取标准字段。接受无损的整秒或毫秒表示，
+// 避免用浮点转换把非零尾数误判为零。
+// 用于判断新旧凭据和字段冲突的 aliasTime 仍严格匹配原格式。
+func accountTime(raw json.RawMessage) (int64, bool) {
+	if len(raw) > 0 && raw[0] == '"' {
+		var text string
+		if json.Unmarshal(raw, &text) != nil {
+			return 0, false
+		}
+		text = strings.TrimSpace(text)
+		if text == "" || text[0] < '0' || text[0] > '9' {
+			return 0, false
+		}
+		raw = json.RawMessage(text)
+	} else if whole, fraction, found := bytes.Cut(raw, []byte(".")); found {
+		if len(fraction) == 0 || len(bytes.TrimRight(fraction, "0")) != 0 {
+			return 0, false
+		}
+		raw = whole
+	}
+	if value, ok := aliasTime(raw, false); ok {
+		return value, true
+	}
+	return 0, false
+}
+
+// #623 原有整数仍交给 Parse 统一处理未知值及毫秒。旧导出的字符串和
+// 小数仅接受能精确还原的时间，不能把格式错误的到期时间当成未知。
+type expiry int64
+
+func (e *expiry) UnmarshalJSON(raw []byte) error {
+	if n, err := strconv.ParseInt(string(raw), 10, 64); err == nil {
+		*e = expiry(n)
+		return nil
+	}
+	n, ok := accountTime(raw)
+	if !ok {
+		return errInvalidAccount
+	}
+	*e = expiry(n)
+	return nil
+}

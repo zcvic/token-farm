@@ -20,6 +20,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+import httpx  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 from server import config, db, keysvc, security, upstreamsvc  # noqa: E402
@@ -438,4 +439,55 @@ class ApiKeyNeverReturnedTest(unittest.TestCase):
         r = self.c.get('/api/upstreams')
         self.assertEqual(r.status_code, 200, r.text)
         self.assertNotIn(self.SECRET, _json.dumps(r.json(), ensure_ascii=False))
+
+
+class ProbeReceiptTest(unittest.IsolatedAsyncioTestCase):
+    """上游探测只认网关自己的回执，不把登录页/空白页当可用（#623）。"""
+
+    async def probe(self, handler):
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        with mock.patch.object(config, 'http_client', lambda *a, **k: client):
+            return await upstreamsvc.probe({'base_url': 'http://a.example'})
+
+    async def test_gateway_receipt_and_legacy_counts(self) -> None:
+        seen = {}
+
+        def handler(request):
+            seen['accept'] = request.headers.get('accept-encoding')
+            return httpx.Response(200, json={'service': 'workbuddy2api',
+                                             'healthy': 1, 'total': 2})
+
+        ok, message = await self.probe(handler)
+        self.assertTrue(ok, message)
+        self.assertEqual(seen['accept'], 'identity')
+
+    async def test_legacy_200_with_only_counts_is_accepted(self) -> None:
+        ok, message = await self.probe(
+            lambda request: httpx.Response(200, json={'healthy': 1, 'total': 2}))
+        self.assertTrue(ok, message)
+
+    async def test_login_page_redirect_and_foreign_service_are_rejected(self) -> None:
+        for handler in (
+            lambda request: httpx.Response(200, text='<html>please login</html>'),
+            lambda request: httpx.Response(302, headers={'Location': '/login'}),
+            lambda request: httpx.Response(200, json={'service': 'nginx', 'healthy': 1, 'total': 1}),
+            lambda request: httpx.Response(200, content=b'{"healthy":1,"healthy":1,"total":1}'),
+        ):
+            with self.subTest(handler=handler):
+                ok, message = await self.probe(handler)
+                self.assertFalse(ok)
+                self.assertNotIn('workbuddy2api', message)
+
+    async def test_empty_pool_503_is_reported_as_reachable(self) -> None:
+        ok, message = await self.probe(
+            lambda request: httpx.Response(503, json={'service': 'workbuddy2api',
+                                                      'healthy': 0, 'total': 0}))
+        self.assertFalse(ok)
+        self.assertIn('503', message)
+
+    async def test_oversized_health_body_is_rejected(self) -> None:
+        ok, message = await self.probe(
+            lambda request: httpx.Response(200, content=b'x' * 5000))
+        self.assertFalse(ok)
+        self.assertIn('过长', message)
 

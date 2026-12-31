@@ -231,3 +231,46 @@ func TestAccountConflictIsolatedOnLoad(t *testing.T) {
 		t.Fatal("missing diagnostic or exposed credential")
 	}
 }
+
+// #623：旧导出文件的 expiresAt 可能是字符串或带零小数。它们必须能无损还原，
+// 不能被当成损坏文件静默跳过（跳过意味着账号从池里消失）。
+func TestAccountExpiryCompatibility(t *testing.T) {
+	for _, tc := range []struct {
+		stamp string
+		want  int64
+	}{
+		{"1700000000", 1700000000}, {"1700000000123", 1700000000},
+		{"1700000000.0", 1700000000}, {"1700000000123.000", 1700000000},
+		{`"1700000000"`, 1700000000}, {`" 1700000000123 "`, 1700000000},
+		{"253402300799999.0", 253402300799},
+		{"null", 0}, {"0", 0}, {"0.0", 0}, {"-1", 0}, {"253402300800", 0},
+	} {
+		for _, raw := range []string{
+			`{"uid":"u","accessToken":"fixture","expiresAt":` + tc.stamp + `}`,
+			`{"account":{"uid":"u"},"auth":{"accessToken":"fixture","expiresAt":` + tc.stamp + `}}`,
+		} {
+			a, err := Parse([]byte(raw))
+			if err != nil || a.ExpiresAt != tc.want {
+				t.Errorf("expiry %q: wanted %d, parse error %v", tc.stamp, tc.want, err)
+			}
+		}
+	}
+}
+
+func TestAccountExpiryRejectsLossyValues(t *testing.T) {
+	for _, stamp := range []string{
+		"1700000000.00000001", "1700000000123.1", "1.7e9", "253402300800000.0",
+		`"1_700_000_000"`, `"1700000000.0"`, `" +1700000000 "`, `"170000 0000"`,
+		`"private-fixture"`, `""`, "true", "[]", "{}",
+	} {
+		for _, raw := range []string{
+			`{"uid":"u","accessToken":"fixture","expiresAt":` + stamp + `}`,
+			`{"account":{"uid":"u"},"auth":{"accessToken":"fixture","expiresAt":` + stamp + `}}`,
+		} {
+			a, err := Parse([]byte(raw))
+			if a != nil || err == nil || strings.Contains(err.Error(), "private-fixture") {
+				t.Errorf("accepted invalid expiry or echoed data: %q -> %v", stamp, err)
+			}
+		}
+	}
+}

@@ -19,9 +19,12 @@
 """
 from __future__ import annotations
 
+import json
 import re
 import time
 from pathlib import Path
+
+import anyio
 
 from . import config, db
 
@@ -319,16 +322,61 @@ def forward_api_key(upstream: dict | None) -> str:
     return ''
 
 
-async def probe(upstream: dict) -> tuple[bool, str]:
-    """探测某个上游是否可达（走它的 /healthz，与部署探活同一条判据）。"""
-    base = str(upstream.get('base_url') or '')
+def _gateway_receipt(status: int, service: str, body: bytearray) -> bool:
+    """与独立更新器的 _gateway_health 同口径，兼容旧版只带计数的 HTTP 200。
+
+    2026-12-29 #623：反向代理未登录时可能回 200 登录页，旧版探活把它当成
+    「上游可达」。这里要求响应体是合法 JSON 且带 service 标识（旧版没有
+    service 字段时，至少要有自洽的 healthy/total 计数），否则不认。
+    """
+    def unique_fields(pairs):
+        values = dict(pairs)
+        if len(values) != len(pairs):
+            raise ValueError
+        return values
+
+    try:
+        data = json.loads(body, object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(data, dict) or service != 'workbuddy2api':
+        return False
+    healthy, total = data.get('healthy'), data.get('total')
+    if type(healthy) is not int or type(total) is not int or not 0 <= healthy <= total:
+        return False
+    return (status == 200 and 'service' not in data) or data.get('service') == 'workbuddy2api'
+
+
+async def probe(upstream: dict, *, timeout: int = 10, connect: int = 3) -> tuple[bool, str]:
+    """探测某个上游是否可达（走它的 /healthz，与部署探活同一条判据）。
+
+    只接受网关自己的回执：2xx/503 + JSON 计数（可选 service 标识）。重定向、
+    HTML 登录页、超大响应都按失败处理；503 说明网关在但暂时不能接单，
+    与「地址配错」区分开。
+    """
+    base = str(upstream.get('base_url') or '').rstrip('/')
     if not base:
         return False, '上游地址为空'
     try:
-        async with config.http_client(10, connect=3) as client:
-            resp = await client.get(f'{base}/healthz')
-        if resp.status_code == 200:
-            return True, '上游可达'
-        return False, f'上游返回 {resp.status_code}'
+        with anyio.fail_after(timeout):
+            async with config.http_client(timeout, connect=connect) as client:
+                async with client.stream('GET', f'{base}/healthz', follow_redirects=False,
+                                         headers={'Accept-Encoding': 'identity'}) as resp:
+                    status = resp.status_code
+                    if status not in (200, 503):
+                        return False, f'上游返回 {status}'
+                    body = bytearray()
+                    async for chunk in resp.aiter_bytes(chunk_size=4097):
+                        body.extend(chunk)
+                        if len(body) > 4096:
+                            return False, '健康检查响应过长，请核对上游地址'
+                    service = resp.headers.get('X-Service', 'workbuddy2api')
+        if not _gateway_receipt(status, service, body):
+            return False, f'上游返回 {status}，未能确认网关身份，请核对地址和反向代理'
+        if status == 503:
+            return False, '网关可达，但暂时无法接单（503），请检查账号池状态'
+        return True, '上游可达'
+    except TimeoutError:
+        return False, '上游健康检查超时'
     except Exception as exc:                     # noqa: BLE001 —— 探测失败原因原样返回给界面
         return False, f'无法连接：{exc}'

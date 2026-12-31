@@ -2476,9 +2476,10 @@ async def gateway_health() -> dict:
     探测方只需要「上游是否可用」，不需要知道池子里有几个号。
     """
     try:
-        async with config.http_client(5, connect=2) as client:
-            resp = await client.get(f'{config.WB2API_BASE}/healthz')
-        return {'service': 'token-farm', 'upstream_ok': resp.status_code == 200}
+        # 与上游探测同一判据：不只认 200，还要求是网关自己的 JSON 回执，
+        # 避免反向代理登录页/空白页把探活误报成可用（#623）。
+        ok, _ = await upstreamsvc.probe({'base_url': config.WB2API_BASE}, timeout=5, connect=2)
+        return {'service': 'token-farm', 'upstream_ok': ok}
     except Exception:  # noqa: BLE001
         # 不回异常详情：那会暴露上游地址与网络拓扑
         return {'service': 'token-farm', 'upstream_ok': False}

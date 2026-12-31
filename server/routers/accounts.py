@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import hashlib
 import io
 import json
 import logging
@@ -595,11 +596,14 @@ def _group_dir(group: dict) -> Path | None:
 
 
 def _account_cache_key(group: dict, base_dir: Path | None) -> tuple:
-    """账号列表缓存的键：分组 + 目录 + **目录 mtime**（issue #444）。
+    """账号列表缓存的键：分组 + 网关 + 鉴权范围 + 目录 + **目录 mtime**。
 
     mtime 放进键里是为了让「增删账号 / 改名禁用」这类文件动作自动换键，
     不必依赖每条写路径都记得失效缓存——漏一条也只是多一次扫描，不会返回旧列表。
-    目录不存在（分组未配置账号目录）时用 0，缓存键仍按分组隔离。
+
+    网关地址与密钥摘要也进键（#623）：改分组地址、换上游密钥后，旧缓存里的
+    账号状态属于另一套上游实例，4 秒内继续命中会把两边状态混在一起。
+    目录不存在（分组未配置账号目录）时 mtime 用 0，缓存键仍按分组隔离。
     """
     stamp = 0
     if base_dir is not None:
@@ -607,7 +611,9 @@ def _account_cache_key(group: dict, base_dir: Path | None) -> tuple:
             stamp = base_dir.stat().st_mtime_ns
         except OSError:
             stamp = 0
-    return (group.get('id'), str(base_dir or ''), stamp)
+    api_key = str(upstreamsvc.forward_api_key(group) or '')
+    return (group.get('id'), str(group.get('base_url') or ''), str(base_dir or ''),
+            hashlib.sha256(api_key.encode()).digest(), stamp)
 
 
 def _invalidate_account_cache(group: dict) -> None:
