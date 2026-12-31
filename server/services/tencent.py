@@ -45,6 +45,7 @@ from .realm import (
     web_base,
 )
 
+from . import streamdecode
 from .errtext import err_text
 from .filelock import file_lock
 
@@ -1972,6 +1973,31 @@ def _package_expiry(item: dict) -> int | None:
     return int(naive.replace(tzinfo=_PACKAGE_END_TZ).timestamp())
 
 
+_PROBE_MAX_BYTES = 1 << 20
+# 读到首个输出后再短暂补读，捕捉紧随其后的限流/拒绝帧（#617）。
+_PROBE_TAIL_SECONDS = 0.25
+
+
+def _probe_event_error(event: dict) -> str | None:
+    """一个 SSE 事件是否构成明确失败；正常 choices 和角色预告不参与判断。"""
+    error = event.get('error')
+    if error:
+        if isinstance(error, dict):
+            message = str(error.get('message') or error.get('msg') or '')
+            try:
+                nested = json.loads(message)
+            except ValueError:
+                nested = None
+            if isinstance(nested, dict):
+                error = nested
+            return _explain_code(error.get('code', 500),
+                                 str(error.get('msg') or error.get('message') or ''))
+        return str(error)
+    if event.get('code') not in (None, 0, 200):
+        return _explain_code(event['code'], str(event.get('msg') or ''))
+    return None
+
+
 async def probe_account(auth: dict, model: str = 'glm-5.2') -> tuple[bool, str]:
     """以最小**流式**对话请求探测账号可用性。
 
@@ -2092,47 +2118,63 @@ async def probe_account(auth: dict, model: str = 'glm-5.2') -> tuple[bool, str]:
                                            '请先升级到最新版本，仍不行就把这句反馈给维护者')
                         return False, _explain_code(code, msg)
                     # SSE 心跳、角色预告和 error 帧都不代表模型可用。
-                    # 只在实际输出或正常完成时成功，防止错误探测清掉网关误标。
+                    # 只在实际输出或正常完成时成功；读到首个输出后短暂补读，
+                    # 防止紧跟其后的限流/拒绝帧被「首字成功」掩盖（#617）。
+                    events = streamdecode.SSEEvents(_PROBE_MAX_BYTES)
+                    stream = resp.aiter_bytes()
                     buffer = b''
-                    async for chunk in resp.aiter_bytes():
-                        buffer += chunk
-                        while b'\n' in buffer:
-                            line, buffer = buffer.split(b'\n', 1)
-                            line = line.strip()
-                            if not line.startswith(b'data:'):
-                                continue
-                            raw_event = line[5:].strip()
-                            if raw_event == b'[DONE]':
-                                return False, '上游流已结束，但未返回有效模型输出'
+                    result, result_at = '', 0.0
+                    try:
+                        while True:
+                            # 出现输出后只等一个很短的尾窗；没有输出则受整体 30s 限制。
+                            waited = 30.0 if not result else max(
+                                0.0, result_at + _PROBE_TAIL_SECONDS - _time.monotonic())
                             try:
-                                event = json.loads(raw_event)
-                            except (ValueError, UnicodeDecodeError):
-                                continue
-                            if not isinstance(event, dict):
-                                continue
-                            if event.get('error'):
-                                error = event['error']
-                                if isinstance(error, dict):
-                                    message = str(error.get('message') or error.get('msg') or '')
-                                    try:
-                                        nested = json.loads(message)
-                                        if isinstance(nested, dict):
-                                            error = nested
-                                    except ValueError:
-                                        pass
-                                    return False, _explain_code(error.get('code', 500),
-                                                               str(error.get('msg') or error.get('message') or ''))
-                                return False, str(error)
-                            if event.get('code') not in (None, 0, 200):
-                                return False, _explain_code(event['code'], str(event.get('msg') or ''))
-                            for choice in event.get('choices') or []:
-                                delta = choice.get('delta') or choice.get('message') or {}
-                                if any(delta.get(k) for k in ('content', 'reasoning_content', 'tool_calls')) or \
-                                        choice.get('finish_reason') in ('stop', 'length', 'tool_calls'):
-                                    elapsed = int((_time.time() - started) * 1000)
-                                    return True, f'连通正常（{model}，{elapsed}ms）'
-                        if len(buffer) > 1024 * 1024:
-                            return False, '探测响应格式异常'
+                                chunk = await asyncio.wait_for(anext(stream), timeout=waited)
+                            except StopAsyncIteration:
+                                break
+                            except TimeoutError:
+                                if not result:
+                                    return False, '探测超时，未返回有效模型输出'
+                                break
+                            buffer += chunk
+                            if len(buffer) > _PROBE_MAX_BYTES:
+                                return False, '探测响应格式异常'
+                            offset = 0
+                            while (end := buffer.find(b'\n', offset)) >= 0:
+                                parsed = events.line(
+                                    buffer[offset:end].decode('utf-8', errors='replace'))
+                                offset = end + 1
+                                if events.overflow:
+                                    return False, '探测响应格式异常'
+                                if not parsed:
+                                    if events.done:
+                                        break
+                                    continue
+                                event, _ = parsed
+                                failure = _probe_event_error(event)
+                                if failure is not None:
+                                    return False, failure
+                                if not result:
+                                    for choice in event.get('choices') or []:
+                                        delta = choice.get('delta') or choice.get('message') or {}
+                                        if any(delta.get(k) for k in ('content', 'reasoning_content', 'tool_calls')) or \
+                                                choice.get('finish_reason') in ('stop', 'length', 'tool_calls'):
+                                            elapsed = int((_time.time() - started) * 1000)
+                                            result = f'连通正常（{model}，{elapsed}ms）'
+                                            result_at = _time.monotonic()
+                                            break
+                            buffer = buffer[offset:]
+                            if events.done:
+                                break
+                            if result and _time.monotonic() - result_at >= _PROBE_TAIL_SECONDS:
+                                return True, result
+                    finally:
+                        aclose = getattr(stream, 'aclose', None)
+                        if aclose is not None:
+                            await aclose()
+                    if result:
+                        return True, result
                     return False, '上游未返回有效模型输出'
         return False, '所有候选路径均不可用'
     except Exception as exc:  # noqa: BLE001

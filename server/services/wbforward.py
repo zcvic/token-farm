@@ -34,7 +34,7 @@ from urllib.parse import urlsplit
 
 from .. import config, upstreamsvc
 from ..streamguard import CLIENT_DISCONNECTED, shielded_cleanup
-from . import proxyroutes, requestctx, upstreamtimeout
+from . import proxyroutes, requestctx, streamdecode, upstreamtimeout
 
 # ── 上游响应里那些「必须翻译」的细节 ──────────────────────
 _RETRY_AT_RE = re.compile(
@@ -163,7 +163,8 @@ def model_missing_body(payload: object, text: str) -> dict | None:
     return body
 
 
-def scan_sse(pending: str, usage: dict) -> tuple[str, bool]:
+def scan_sse(pending: str, usage: dict, errors: list[dict] | None = None,
+             events: streamdecode.SSEEvents | None = None) -> tuple[str, bool]:
     """扫描 SSE 文本片段：提取 usage，并判断是否已出现首个正文。
 
     返回 (未处理完的残留缓冲, 本次是否见到正文 delta)。
@@ -171,22 +172,23 @@ def scan_sse(pending: str, usage: dict) -> tuple[str, bool]:
     若用「收到首块」当首字，会把连接建立时间也算进去，数字偏小且失真。
 
     **只读**：本层不参与转发（字节原样透传），这里仅用于统计。
+
+    `events` 由热路径跨块复用，才能把同一事件的多行 `data:` 拼成完整 JSON；
+    不传时保持旧调用方式（未闭合的多行会还原成 pending 交给下一次调用）。
+    `errors` 非空时，超长事件会追加一条结构化原因，供请求日志使用。
     """
     saw_content = False
-    while '\n' in pending:
-        line, pending = pending.split('\n', 1)
-        line = line.strip()
-        if not line.startswith('data:'):
+    reader = events or streamdecode.SSEEvents()
+    offset = 0
+    while True:
+        end = pending.find('\n', offset)
+        if end < 0:
+            break
+        parsed = reader.line(pending[offset:end])
+        offset = end + 1
+        if not parsed:
             continue
-        payload = line[5:].strip()
-        if not payload or payload == '[DONE]':
-            continue
-        try:
-            obj = json.loads(payload)
-        except Exception:
-            continue
-        if not isinstance(obj, dict):
-            continue
+        obj, _ = parsed
         if isinstance(obj.get('usage'), dict):
             usage.update(obj['usage'])
         choices = obj.get('choices')
@@ -199,6 +201,12 @@ def scan_sse(pending: str, usage: dict) -> tuple[str, bool]:
                     delta.get('content') or delta.get('reasoning_content')
                 ):
                     saw_content = True
+    pending = pending[offset:]
+    if reader.overflow and errors is not None and not errors:
+        errors.append({'code': 'upstream_error', 'message': '上游响应异常：数据流事件超限'})
+    # 兼容只传入、取回 pending 的调用者。热路径的 reader 始终跨块复用。
+    if events is None and reader.parts:
+        pending = ''.join('data: ' + part + '\n' for part in reader.parts) + pending
     return pending, saw_content
 
 
