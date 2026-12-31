@@ -139,9 +139,10 @@ git am -3 -p1 --directory=upstream /tmp/sync/0001-*.patch
   核心）/ `0114` / `0115` 已按语义落地，`0116` 为局部；`0117` 已补齐
   （请求级拒绝终态：渠道/内容/通用拒绝脱敏、SSE 单帧收尾、搜索/媒体/聊天统一终止且
   不罚账号；`credit_reserve` 账单核验与 reserve_reason 原因分类：来源分组/模型专属
-  扣减/企业归属与到期校验、固定脱敏原因）；`0113` 已补 14003 模型繁忙分档（ErrModelBusy / 按 realm+model 等待 /
-  `Throttled()` / SSE 首帧拒绝直出）与目录身份核对（重复文件冲突隔离），
-  剩余 `session_preflight` 预检整合仍待移植；详见
+  扣减/企业归属与到期校验、固定脱敏原因）；`0113` 已补齐 14003 模型繁忙分档（ErrModelBusy / 按 realm+model 等待 /
+  `Throttled()` / SSE 首帧拒绝直出）、目录身份核对（重复文件冲突隔离）与
+  会话预检整合（prepareSession / 提前过期续期与 Retry-After / videos 独立查询），
+  仅剩 0116（会话同步 / 流式错误剩余）待移植；详见
   `docs/reference/workbuddy-panel-ref.txt`。
 - **已落地**：`G-P1-1` `/v1/capacity`、`G-P1-9` models.dev 形状、会话亲和的
   `X-Conversation-ID` 键、组合选路现场（`request_logs.combo_route`）、

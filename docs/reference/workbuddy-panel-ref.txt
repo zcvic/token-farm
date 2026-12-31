@@ -1955,5 +1955,17 @@ efresh_succeeded_at 改用 ccountTime 读取，
 #     且凭据有效时才认定；冲突账号隔离（保留原禁用/冷却/接单状态）而非按删除处理，
 #     不改放宽 CreditReserve 重复保留限制；`pool.syncToDir` 接入 reconcileLocked；
 #     回归 `internal/pool/directory_identity_test.go`。
-#   · 仍留作候选：0113 剩余（session_preflight 预检整合）、0116（会话同步 / 流式
-#     错误剩余部分）的网关主体与本地 fork 定制有冲突，需按语义手工移植。
+#   · 已按语义补取 0113（debc092a9b）的会话预检整合（session_preflight）：
+#     `internal/server/session_preflight.go` 新增 refreshFailure 与 prepareSession
+#     （AcquireAccessRefresh / NoteAccessRenewed / PendingAccessRefresh，仅独立请求
+#     预检阶段续期；续期失败按 rate-limit/backoff/lock-busy/superseded/auth 分类返回
+#     脱敏失败）；chat 内联续期改为 prepareSession；credit_reserve 预检记录 renewal
+#     并透传失败；tool_search 处理 guard.renewal；videos 的 queryVideoTask 增加
+#     independent 参数（仅已知归属的独立查询可提前续期，同步等待/未知探测用
+#     PendingAccessRefresh 拦截），pollVideoTask 处理 renewal；noteAuthFailure 改为
+#     接收 *upstream.Error，接入 AccessExpired + NoteAccessExpiry 且
+#     writeAuthFailure/writeSearchAuthFailure 对提前过期回 Retry-After；
+#     `internal/pool/state.go` 在 sessionDead 失败时标记 expiredAccess.refused、
+#     成功时清 renewed 的过期标记。回归 `internal/server/access_expiry_test.go`。
+#   · 仍留作候选：0116（会话同步 / 流式错误剩余部分）的网关主体与本地 fork 定制有
+#     冲突，需按语义手工移植。
