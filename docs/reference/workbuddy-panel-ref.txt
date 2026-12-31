@@ -1862,3 +1862,32 @@
 #         文案：依赖新后端字段与前端任务卡片结构，暂不取。
 #   · `72b6526537`（v2.19.4 发版：main.py 版本号 + CHANGELOG）版本线独立，不跟；
 #     `3f1fbd1de0`（README 文档）自动跳过。
+
+# 2026-12-31 本机客户端对照（D:\Program Files\WorkBuddy，CN 5.14.2，CLI 2.191.1，
+# 安装包 resources/install-manifest.json generatedAt 2026-12-28）
+#   · 版本：cli/product.json genieVersion 5.14.2、cli/package.json @genie/agent-cli 2.191.1、
+#     versions/5.14.2/version Electron 37.10.3。CN 客户端版本段 / 登录 version / 设备令牌
+#     version 全部跟到 5.14.2，CLI 段跟到 2.191.1；GL 未安装新包，保持 5.13.4 / 2.185.0。
+#   · 已取 5.14.2 `main/account.js` 的积分账单协议变更：旧 `/billing/meter/get-user-resource`
+#     已从客户端移除；`billing()` 改读 `POST {billingBase}/billing/meter/get-user-resource-summary`
+#     （无 /v2 前缀，body {}），返回 data.Packages[{PackageCode, CycleTotalCapacity,
+#     CycleRemainCapacity, CycleUsedCapacity}]（*Precise 字段为字符串小数）；
+#     `getCurrentPlan()` 另按需补查 `/billing/meter/get-user-resource-paid-packages` 与
+#     `/billing/meter/get-user-resource-free-packages`（PageSize 200、Status [0,3]、
+#     PackageCodes；paid 带 NeedRenewInfo，free 带当日 SlicePeriodStartTime/EndTime）。
+#     三条资源路径带 Accept-Language zh（CN）/ en（GL）；免费包周期资源（CapacityType=4）
+#     用 SlicePeriodUsageDetails 单周期合并，明细只补到期批次、不重复计入余额。
+#     落点：Python `server/services/tencent.py::fetch_credits`（summary + paid/free 明细、
+#     precise 字符串解析、大小写字段、到期时间多形态回落、明细失败降级、旧 Accounts 信封兼容、
+#     归属校验 ownedBy 与商品编号去重、CycleFrozenCapacity 冻结额度扣减）；
+#     回归 `server/tests/test_credit_resource_summary.py`。Go 侧 resource_summary.go 早已
+#     按同一协议实现，本次无需改动。
+#   · 5.14.2 product.json 模型推理档位补全：glm-5.3-flashx / kimi-k2.8-preview 支持
+#     low/high/max（默认 high）；新增 hy3-preview、kimi-k3-2、minimax-m3-pay、glm-5.0 /
+#     5.0-turbo / 4.7 / 4.6v、kimi-k2.5 / k2-thinking、hunyuan-2.0-thinking/instruct 等
+#     单档 / 多档兜底。落点 Python modelcatalog.py `_EFFORT_FALLBACK['cn']` 与 Go
+#     effort_catalog.go `cnEffortFallback`，两表保持一致。
+#   · 5.14.2 仍保留 checkin-activity-status / daily-checkin 字段形状（与 5.13.2 相同），
+#     desktop.py 的 ~/.workbuddy/auth/workbuddy-desktop.info 路径与 $wbEncrypted sym-v1
+#     信封（suite=1、WBEV1、WB-AAD\0）实测可直接解密导入；本机 5.14.2 账号文件新增
+#     refreshExpiresAt / refreshExpiresIn / sessionState，导入不依赖这些字段。
