@@ -136,9 +136,10 @@ git am -3 -p1 --directory=upstream /tmp/sync/0001-*.patch
   `D-11` 积分语义、`M-B-1` DSML、`M-B-14` picker、`M-B-15` 思考档位策略、`M-B-17` busy、
   `M-B-21` 黄金头集。
 - **上游网关补丁候选**：workbuddy-manager v2.18–v2.19 的 `0112` / `0113`（访问令牌提前过期
-  核心）/ `0114` / `0115` 已按语义落地，`0116` 为局部；`0117` 已补请求级拒绝终态
-  （渠道/内容/通用拒绝脱敏、SSE 单帧收尾、搜索/媒体/聊天统一终止且不罚账号），
-  `credit_reserve` 账单核验/原因分类待补；`0113` 剩余（`model_busy` /
+  核心）/ `0114` / `0115` 已按语义落地，`0116` 为局部；`0117` 已补齐
+  （请求级拒绝终态：渠道/内容/通用拒绝脱敏、SSE 单帧收尾、搜索/媒体/聊天统一终止且
+  不罚账号；`credit_reserve` 账单核验与 reserve_reason 原因分类：来源分组/模型专属
+  扣减/企业归属与到期校验、固定脱敏原因）；`0113` 剩余（`model_busy` /
   `session_preflight` / `directory_identity`）仍待移植；详见
   `docs/reference/workbuddy-panel-ref.txt`。
 - **已落地**：`G-P1-1` `/v1/capacity`、`G-P1-9` models.dev 形状、会话亲和的

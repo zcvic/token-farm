@@ -1922,6 +1922,18 @@ efresh_succeeded_at 改用 ccountTime 读取，
 #     拒绝纳入 StopsReplay；server 的 chat（流式/聚合）、images、videos、
 #     tool_search、applyErrorPolicy 统一走 writeRequestRejection，不罚账号、
 #     不解绑会话、不改写/重发请求；回归 `internal/upstream/channel_rejection_test.go`。
-#   · 仍留作候选：0117 的 `credit_reserve` 账单核验/原因分类重写；0113 剩余
-#     （model_busy / session_preflight / directory_identity / active_accounts 整合部分）、
-#     0116（会话同步 / 流式错误剩余部分）的网关主体与本地 fork 定制有冲突，需按语义手工移植。
+#   · 已按语义补取 0117（0039eaf51d）的 credit_reserve 账单核验与原因分类：
+#     `internal/upstream/credit_reserve.go` 新增固定类别 reserveFailure 与
+#     ReserveFailureReason、reserveReadFailure；billingFieldMode 区分展示/保底/企业/个人
+#     四套校验（拒绝重复键、负零、非 ASCII 协议键、大小写折叠混淆）；个人 summary 支持
+#     CreditGroups 来源分组（plan_base/plan_bonus/addon/benefit/model_exclusive）与
+#     模型专属额度扣减、套餐/来源同口径核对、新旧分组互斥；企业账单核对回显归属与
+#     到期时间并拒绝两套计量字段混用；`internal/server/credit_reserve.go` 记录
+#     单请求核实原因（insufficient/identity/schema/amount/group_mismatch/incomplete/
+#     timeout/stale/busy），混合证据一律 unverified，503 只回脱敏的
+#     reserve_source/reserve_reason，不回显账号与账单原文；预检拒绝也走
+#     writeRequestRejection；回归 `internal/upstream/credit_reserve_sources_test.go`、
+#     `internal/server/credit_reserve_reason_test.go`、`internal/server/status_cooling_test.go`。
+#   · 仍留作候选：0113 剩余（model_busy / session_preflight / directory_identity /
+#     active_accounts 整合部分）、0116（会话同步 / 流式错误剩余部分）的网关主体与
+#     本地 fork 定制有冲突，需按语义手工移植。
