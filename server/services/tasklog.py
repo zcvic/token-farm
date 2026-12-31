@@ -21,12 +21,15 @@ import hashlib
 import re
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 
 from .. import config, db, upstreamsvc
 from . import wb2api
 
 # docker --timestamps 前缀
 _DOCKER_TS = re.compile(r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?)\s+(.*)$', re.S)
+# Go log 默认前缀（2026/12/31 09:16:13）。
+_GO_TS = re.compile(r'^\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?\s+')
 
 # streak-bonus：连登管家（补签 / 礼包 / 全档兑换 / 抽奖），上游 2026-11 从 activity
 # 解耦后独立打前缀（见 upstream/internal/scheduler/streak.go）。不收录的话这些行
@@ -87,6 +90,11 @@ _STAGE_LINE = re.compile(
 # 汇总形态：[WARN:|ERR:] <kind> done: <k=v ...>
 _SUMMARY_LINE = re.compile(
     r'(?:(WARN|ERR):\s+)?\b(' + _KINDS + r')\s+done:\s*(.*)$'
+)
+
+# 网关的签到和余额异常不再打印昵称或 uid。完整摘要仅在采集时与来源目录做精确关联。
+_SCOPED_FAILURE = re.compile(
+    r'(?:(?:WARN|ERR):\s+)?(checkin|user-resource) realm=(cn|global) uid_sha256=([0-9a-f]{64}): (.+)'
 )
 
 # 跳过形态：`scheduled checkin skipped: <err>`
@@ -194,7 +202,11 @@ def _safe_travel_skip(message: str) -> str:
 _POLL_SECONDS = 45
 
 
-def _event(ts: int, kind: str, uid: str, level: str, credits: int, message: str) -> dict:
+def _event(ts: int, kind: str, uid: str, level: str, credits: int, message: str, *, realm: str = '') -> dict:
+    # 两个版本的汇总可能同秒、同文案。未标版本的历史行仍使用原键，避免升级后重复采集。
+    key = f'{ts}|{kind}|{uid}|{message}'
+    if realm:
+        key += f'|realm={realm}'
     return {
         'ts': ts,
         'uid': uid,
@@ -204,7 +216,8 @@ def _event(ts: int, kind: str, uid: str, level: str, credits: int, message: str)
         'message': message,
         # 同一条容器日志行的时间戳精确到纳秒，配合内容即可唯一标识，
         # 因此反复采集不会重复入库
-        'dedup_key': hashlib.sha1(f'{ts}|{kind}|{uid}|{message}'.encode('utf-8')).hexdigest(),
+        'dedup_key': hashlib.sha1(key.encode('utf-8')).hexdigest(),
+        **({'realm': realm} if realm else {}),
     }
 
 
@@ -346,12 +359,28 @@ def _classify(rest: str, sev: str | None) -> tuple[int, str]:
     return 0, 'error'
 
 
-def _parse_checkin_summary(ts: int, rest: str) -> dict:
+def checkin_level(message: str, level: str) -> str:
+    """兼容已入库的旧网关日志。状态查询未获放行时没有提交签到。"""
+    if message in ('未能确认签到活动，已跳过签到', '签到活动未开放',
+                   '未能确认签到活动，已跳过签到: 签到响应无效',
+                   '未能确认签到活动，已跳过签到: 签到线路不可用',
+                   '未能确认签到活动，已跳过签到: 签到服务暂时不可用'):
+        return 'info'
+    if message == '签到成功':
+        return 'ok'
+    return level
+
+
+def _parse_checkin_summary(ts: int, rest: str) -> dict | None:
     """解析 `checkin done: total=3 ok=1 already=1 fail=1 skipped=0`。
 
     这是上游新增的每轮汇总行，不属于任何账号；单独作为一条统计记录保留，
     便于在界面上对账「这轮签到到底成了几个」。
     """
+    versions = re.findall(r'(?:^|\s)realm=(\S*)', rest)
+    if versions and versions not in (['cn'], ['global']):
+        return None  # 未知或冲突的版本不能退回到整池汇总。
+    realm = versions[0] if versions else ''
     kv = dict(re.findall(r'(\w+)=(\d+)', rest))
     total = kv.get('total', '?')
     ok = kv.get('ok', '0')
@@ -369,7 +398,9 @@ def _parse_checkin_summary(ts: int, rest: str) -> dict:
     if split:
         msg += f"（{'，'.join(split)}）"
     level = 'warn' if fail not in ('0', '') else 'ok'
-    return _event(ts, 'checkin', '', level, 0, msg)
+    if realm and level == 'ok' and total == skipped and skipped != '0':
+        level = 'info'
+    return _event(ts, 'checkin', '', level, 0, msg, realm=realm)
 
 
 def parse_line(line: str) -> dict | None:
@@ -393,6 +424,15 @@ def parse_line(line: str) -> dict | None:
         body = m_ts.group(2)
     else:
         body = raw
+
+    failure = _SCOPED_FAILURE.fullmatch(_GO_TS.sub('', body))
+    if failure:
+        kind, realm, digest, message = failure.groups()
+        level = checkin_level(message, 'error') if kind == 'checkin' else 'error'
+        # 用摘要去重。同秒同原因的多个账号不能合到一条，也不能把摘要当成 uid。
+        event = _event(ts, kind, digest, level, 0, message, realm=realm)
+        event.update(uid='', _uid_hash=digest)
+        return event
 
     # 先收窄旅行诊断，避免尾部意外附带的脚本日志或 reward 字段被当成另一项任务。
     if 'travel' in body and _TRAVEL_SKIP_PREFIX.search(body):
@@ -427,7 +467,9 @@ def parse_line(line: str) -> dict | None:
             return _event(ts, 'keepalive', '', 'warn' if int(counts.get('failed', 0)) else 'ok', 0,
                           '本轮保活：尝试 {checked}，成功 {ok}，失败 {failed}，跳过 {skipped}'.format(
                               **{key: counts.get(key, '0') for key in ('checked', 'ok', 'failed', 'skipped')}))
-        return _parse_checkin_summary(ts, m.group(3).strip())
+        if m.group(2) == 'checkin':
+            return _parse_checkin_summary(ts, m.group(3).strip())
+        return None
 
     # 形态 4：计划阶段跳过
     m = _SCHED_SKIP_LINE.search(body)
@@ -446,6 +488,8 @@ def parse_line(line: str) -> dict | None:
             sev, kind = m.group(1), m.group(2)
             rest = m.group(4).strip()
             credits, level = _classify(rest, sev)
+            if kind == 'checkin':
+                level = checkin_level(rest, level)
             return _event(ts, kind, uid, level, credits, rest)
 
     # 形态 2：阶段失败（标签后跟阶段名，如 `checkin <标签> refresh: ...`）
@@ -686,6 +730,23 @@ def _log_containers() -> list[str | None]:
     return out
 
 
+def _log_sources() -> list[tuple[str | None, Path | None]]:
+    """容器名 → 该实例账号目录，用于把网关日志里的 uid 摘要还原成 uid。"""
+    out: list[tuple[str | None, Path | None]] = [
+        (None, Path(config.AUTH_DIR)),
+    ]
+    default = str(config.WB2API_CONTAINER or '').strip()
+    seen = {default} if default else set()
+    for upstream in upstreamsvc.list_upstreams(include_default=False):
+        name = str(upstream.get('container') or '').strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        raw_dir = str(upstream.get('auth_dir') or '').strip()
+        out.append((name, Path(raw_dir) if raw_dir else None))
+    return out
+
+
 async def _read_logs(name: str | None, limit: int) -> list[str]:
     if name is None:
         return await asyncio.to_thread(wb2api.read_container_logs, limit, True)
@@ -693,12 +754,32 @@ async def _read_logs(name: str | None, limit: int) -> list[str]:
         wb2api.read_container_logs, limit, True, container=name)
 
 
+def _account_hashes(directory: Path) -> dict[tuple[str, str], str]:
+    """只在当前来源、当前版本下还原账号。删号、未绑定目录时保留匿名结果。"""
+    found = {}
+    try:
+        accounts = wb2api.list_auth_accounts(directory)
+    except OSError:
+        return found
+    for row in accounts:
+        uid = row.get('uid')
+        if not isinstance(uid, str) or not uid or row.get('realm') not in ('cn', 'global'):
+            continue
+        try:
+            found[row['realm'], hashlib.sha256(uid.encode()).hexdigest()] = uid
+        except UnicodeEncodeError:
+            continue
+    return found
+
+
 async def _collect_once(limit: int = TAIL_LINES) -> tuple[int, int]:
     """读一次所有上游容器的日志并入库，返回 (解析到的任务行数, 新增条数)。"""
     events: list[dict] = []
-    for name in _log_containers():
+    for name, directory in _log_sources():
         lines = await _read_logs(name, limit)
-        events.extend(parse_lines(lines))
+        for event in parse_lines(lines):
+            event['_scope_dir'] = str(directory) if directory else ''
+            events.append(event)
     if not events:
         return 0, 0
     # 先算出「这一批里哪些是新增行」，只把新增行交给预警分类器（issue #405）：
@@ -708,6 +789,14 @@ async def _collect_once(limit: int = TAIL_LINES) -> tuple[int, int]:
     known = await asyncio.to_thread(db.existing_task_log_keys, keys)
     fresh = [e for e in events
              if str(e.get('dedup_key') or '') and str(e.get('dedup_key')) not in known]
+    identities: dict[str, dict[tuple[str, str], str]] = {}
+    for event in events:
+        digest = event.pop('_uid_hash', '')
+        scope = event.pop('_scope_dir', '')
+        if digest and scope:
+            if scope not in identities:
+                identities[scope] = await asyncio.to_thread(_account_hashes, Path(scope))
+            event['uid'] = identities[scope].get((event.get('realm', ''), digest), '')
     added = await asyncio.to_thread(db.add_task_logs, events)
     if fresh:
         from . import accountrisk

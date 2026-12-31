@@ -303,6 +303,30 @@ class ParseTaskLines(unittest.TestCase):
         assert ev is not None
         self.assertEqual(ev['level'], 'ok')
 
+    def test_done_summary_realm_and_skipped_only_is_info(self) -> None:
+        ev = tasklog.parse_line(
+            f'{DOCKER}checkin done: realm=cn total=1 ok=0 already=0 fail=0 skipped=1 fail_checkin=0 fail_resource=0')
+        assert ev is not None
+        self.assertEqual(ev['realm'], 'cn')
+        self.assertEqual(ev['level'], 'info')
+        bad = tasklog.parse_line(
+            f'{DOCKER}checkin done: realm=cn realm=global total=1 ok=1')
+        self.assertIsNone(bad, '冲突版本不能退回到整池汇总')
+
+    def test_scoped_failure_uses_uid_digest_for_dedup(self) -> None:
+        digest = 'a' * 64
+        ev = tasklog.parse_line(
+            f'{DOCKER}2026/12/31 09:16:13 checkin realm=cn uid_sha256={digest}: upstream server (http 500): boom')
+        assert ev is not None
+        self.assertEqual(ev['uid'], '')
+        self.assertEqual(ev['realm'], 'cn')
+        self.assertEqual(ev['_uid_hash'], digest)
+        self.assertEqual(ev['level'], 'error')
+        again = tasklog.parse_line(
+            f'{DOCKER}2026/12/31 09:16:13 checkin realm=cn uid_sha256={digest}: upstream server (http 500): boom')
+        assert again is not None
+        self.assertEqual(ev['dedup_key'], again['dedup_key'])
+
     def test_scheduled_skip_is_not_an_account(self) -> None:
         ev = tasklog.parse_line(f'{DOCKER}scheduled checkin skipped: outside window')
         assert ev is not None
