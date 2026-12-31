@@ -151,7 +151,7 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if upstream.StopAuthDispatch(uerr.Kind) {
-				h.noteAuthFailure(acct, uerr.Kind, false, origin)
+				h.noteAuthFailure(acct, uerr, false, origin)
 				writeSearchAuthFailure(w, uerr)
 				return
 			}
@@ -248,6 +248,11 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if guard.renewal != nil {
+		setSearchAccount(w, r, guard.authUID)
+		guard.renewal.write(w, true)
+		return
+	}
 	if guard.refusal != nil {
 		if guard.refusal.RequestRejected() {
 			writeRequestRejection(w, guard.refusal)
@@ -291,5 +296,8 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
 }
 
 func writeSearchAuthFailure(w http.ResponseWriter, ue *upstream.Error) {
+	if ue.AccessExpired() {
+		setRetryAfter(w, ue.RetryAfter)
+	}
 	writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": ue.Msg, "code": ue.Kind.String()})
 }

@@ -80,6 +80,10 @@ func (p *Pool) noteAuthFailure(uid, reason string, selected *auth.Auth, guard ..
 	if e == nil || e.disabled {
 		return false
 	}
+	if reason == sessionDeadReason && selected != nil && e.expiredAccess != nil &&
+		!e.expiredAccess.renewed && e.expiredAccess.session == generationOf(selected.RefreshSnapshot()) {
+		e.expiredAccess.refused = true
+	}
 	e.sessionDeadFails++
 	if e.sessionDeadFails < sessionDeadThreshold {
 		e.failedSession = &observed
@@ -468,6 +472,9 @@ func (p *Pool) noteSuccess(uid string, selected *auth.Auth, guard ...func() bool
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e := p.selectedLocked(uid, selected, guard...); e != nil {
+		if e.expiredAccess != nil && e.expiredAccess.renewed && selected != nil {
+			e.expiredAccess = nil
+		}
 		e.successCount++
 		e.lastSuccess = time.Now()
 		e.fails = 0

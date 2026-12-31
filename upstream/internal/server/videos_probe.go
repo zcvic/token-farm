@@ -37,7 +37,7 @@ func (h *Handler) probeVideoTask(ctx context.Context, taskID string) (upstream.V
 	var scope pool.ReplyScope
 	a, err := h.probeAccounts(ctx, &h.videoProbe, taskID, func(a *auth.Auth) error {
 		scope = pool.ScopeOf(a)
-		result, _, _, err := h.queryVideoTask(ctx, taskID, a)
+		result, _, _, err := h.queryVideoTask(ctx, taskID, a, false)
 		if err != nil {
 			if probeNotMine(err) {
 				return errProbeNotMine

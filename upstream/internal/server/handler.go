@@ -1165,63 +1165,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			continue // 最后一个名额被并发抢走 → 换号
 		}
 
-		// 令牌临近过期，先按本次决策的凭据续期。失败时停止原请求，不换号重发。
-		if before := acct.RefreshSnapshot(); before.NeedsRefresh(h.cfg.RefreshSkew) {
-			origin := captureIdentity(acct)
-			if err := h.cfg.Upstream.RefreshTokenIfCurrent(acct, before, nil); err != nil {
-				st.uid, st.nick = acct.UID, acct.Nickname
-				var ue *upstream.Error
-				if errors.As(err, &ue) && ue.Kind == upstream.ErrSoftRate {
-					releaseHeld()
-					st.status = http.StatusTooManyRequests
-					setRetryAfter(w, ue.RetryAfter)
-					writeOpenAIError(w, st.status, "refresh_rate_limited", "Token refresh is rate limited. Please wait before retrying.")
-					return
-				}
-				if wait, _ := upstream.RefreshBackoff(err); wait > 0 {
-					releaseHeld()
-					st.status = http.StatusServiceUnavailable
-					setRetryAfter(w, wait)
-					if ue != nil && ue.Kind == upstream.ErrAuthGateway {
-						writeAuthFailure(w, ue)
-					} else {
-						writeOpenAIError(w, st.status, "refresh_unavailable", "Token refresh is temporarily unavailable. Please retry after the indicated delay.")
-					}
-					return
-				}
-				if errors.Is(err, auth.ErrRefreshLockBusy) {
-					releaseHeld()
-					st.status = http.StatusServiceUnavailable
-					writeOpenAIError(w, st.status, "refresh_busy", "Account refresh is in progress. Please try again shortly.")
-					return
-				}
-				if errors.Is(err, upstream.ErrRefreshSuperseded) {
-					fail(acct.UID)
-					st.status = http.StatusServiceUnavailable
-					writeOpenAIError(w, st.status, "account_changed", "The account changed while refreshing. Please try again.")
-					return
-				}
-				shared := upstream.SharedRefreshFailure(err)
-				if ue != nil && upstream.StopAuthDispatch(ue.Kind) {
-					if !shared {
-						h.noteAuthFailure(acct, ue.Kind, true, origin)
-					}
-					st.status = http.StatusServiceUnavailable
-					fail(acct.UID)
-					writeAuthFailure(w, ue)
-					return
-				}
-				releaseHeld()
-				st.status = http.StatusServiceUnavailable
-				writeOpenAIError(w, st.status, "refresh_unavailable", "Token refresh did not complete. Check the account status before retrying.")
-				return
-			}
-			if h.cfg.Pool.AuthByUID(acct.UID) != acct {
+		// 只在独立请求的预检阶段续期。原请求遭拒后就此结束，不重新派发。
+		if failure := h.prepareSession(acct, bareModel, true); failure != nil {
+			st.uid, st.nick = acct.UID, acct.Nickname
+			if failure.unbind {
 				fail(acct.UID)
-				st.status = http.StatusServiceUnavailable
-				writeOpenAIError(w, st.status, "account_changed", "The account changed while refreshing. Please try again.")
-				return
+			} else {
+				releaseHeld()
 			}
+			st.status = failure.write(w, false)
+			return
 		}
 
 		if !guard.allow(r.Context(), h, acct, bareModel, body) {
@@ -1316,7 +1269,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 			if upstream.StopAuthDispatch(kind) {
 				h.noteRestriction(acct, kind, string(respBody))
-				h.noteAuthFailure(acct, kind, false, origin)
+				h.noteAuthFailure(acct, uerr, false, origin)
 				fail(acct.UID)
 				st.status = http.StatusServiceUnavailable
 				writeAuthFailure(w, uerr)

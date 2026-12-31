@@ -22,9 +22,13 @@ func captureIdentity(a *auth.Auth) dispatchIdentity {
 
 // 只接受这一次请求使用的凭据。延迟的拒绝不能覆盖已经替换的登录状态。
 // 账号访问受限、凭据撤销、访问令牌过期与普通 401 各自保留独立原因。
-func (h *Handler) noteAuthFailure(a *auth.Auth, kind upstream.ErrKind, refresh bool, origin dispatchIdentity) {
+func (h *Handler) noteAuthFailure(a *auth.Auth, ue *upstream.Error, refresh bool, origin dispatchIdentity) {
+	kind := ue.Kind
 	reason := upstream.AuthFailureReason(kind)
 	if a == nil || reason == "" {
+		return
+	}
+	if !refresh && ue.AccessExpired() && h.cfg.Pool.NoteAccessExpiry(a, origin.current, ue.RetryAfter) {
 		return
 	}
 	if kind == upstream.ErrAccountRestricted {
@@ -40,6 +44,9 @@ func (h *Handler) noteAuthFailure(a *auth.Auth, kind upstream.ErrKind, refresh b
 // 客户端通过了网关鉴权。上游凭据问题不能映射成客户端 API Key 错误，
 // 也不能透传响应头、上游原文或其他账号信息。
 func writeAuthFailure(w http.ResponseWriter, ue *upstream.Error) {
+	if ue.AccessExpired() {
+		setRetryAfter(w, ue.RetryAfter)
+	}
 	writeOpenAIErrorHint(w, http.StatusServiceUnavailable, ue.Kind.String(), ue.Msg,
 		upstream.GatewayHint(ue.Kind, ue.Msg, upstream.HintContext{}))
 }
@@ -66,7 +73,7 @@ func (h *Handler) noteChatFrameError(a *auth.Auth, model string, ue *upstream.Er
 		return http.StatusBadRequest
 	}
 	if upstream.IsAuthFailure(ue.Kind) {
-		h.noteAuthFailure(a, ue.Kind, false, origin)
+		h.noteAuthFailure(a, ue, false, origin)
 		return http.StatusServiceUnavailable
 	}
 	h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, model, ue, origin.scope)

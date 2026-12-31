@@ -683,7 +683,7 @@ func (h *Handler) awaitVideo(ctx context.Context, a *auth.Auth, taskID string, w
 	for {
 		state, _, _, err := h.videoLedger.pollSharedContext(ctx, taskID, func() (upstream.VideoTaskState, string, string, error) {
 			h.videoLedger.markQuery(taskID)
-			return h.queryVideoTask(ctx, taskID, a)
+			return h.queryVideoTask(ctx, taskID, a, false)
 		})
 		if err != nil {
 			return last, err
@@ -851,7 +851,7 @@ func writeVideoTaskRefusal(w http.ResponseWriter, st *chatStat, ue *upstream.Err
 }
 
 // 只由合并后的实际查询写入一次状态。多个同步等待者不重复累计失败。
-func (h *Handler) queryVideoTask(ctx context.Context, taskID string, a *auth.Auth) (upstream.VideoTaskState, string, string, error) {
+func (h *Handler) queryVideoTask(ctx context.Context, taskID string, a *auth.Auth, independent bool) (upstream.VideoTaskState, string, string, error) {
 	p := h.cfg.Pool
 	if st, ok := p.Status(a.UID); !ok || st.Disabled || st.ManualDisabled || !p.CanDispatch(a, "") {
 		return upstream.VideoTaskState{}, a.UID, a.Nickname, errProbeUnavailable
@@ -863,13 +863,25 @@ func (h *Handler) queryVideoTask(ctx context.Context, taskID string, a *auth.Aut
 		}
 		defer release()
 	}
+	// 仅已知归属的独立查询可触发提前续期。同步等待和未知任务探测不能用
+	// 失效的凭据继续查询，也不能借查询发起额外的换发请求。
+	if ctx.Err() != nil {
+		return upstream.VideoTaskState{}, a.UID, a.Nickname, ctx.Err()
+	}
+	if independent {
+		if failure := h.prepareSession(a, "", false); failure != nil {
+			return upstream.VideoTaskState{}, a.UID, a.Nickname, failure
+		}
+	} else if p.PendingAccessRefresh(a, a.RefreshSnapshot()) {
+		return upstream.VideoTaskState{}, a.UID, a.Nickname, errProbeUnavailable
+	}
 	origin := captureIdentity(a)
 	data, err := h.cfg.Upstream.VideoTaskContext(ctx, a, taskID)
 	if err != nil {
 		var ue *upstream.Error
 		if errors.As(err, &ue) {
 			if upstream.IsAuthFailure(ue.Kind) {
-				h.noteAuthFailure(a, ue.Kind, false, origin)
+				h.noteAuthFailure(a, ue, false, origin)
 			} else if isTaskRateLimit(ue) {
 				h.videoLedger.noteLimited(taskID, max(videoRateLimitBackoff, ue.RetryAfter))
 			}
@@ -956,7 +968,7 @@ func (h *Handler) pollVideoTask(w http.ResponseWriter, r *http.Request, taskID s
 	scope := pool.ScopeOf(acct)
 	state, uid, nick, err := h.videoLedger.pollSharedContext(r.Context(), taskID, func() (upstream.VideoTaskState, string, string, error) {
 		h.videoLedger.markQuery(taskID)
-		return h.queryVideoTask(r.Context(), taskID, acct)
+		return h.queryVideoTask(r.Context(), taskID, acct, true)
 	})
 	if err == nil {
 		st.uid, st.nick, st.line, st.model, st.task = uid, nick, acct.ProxyName, owner.Model, taskID
@@ -976,6 +988,12 @@ func (h *Handler) pollVideoTask(w http.ResponseWriter, r *http.Request, taskID s
 		return
 	}
 
+	var renewal *refreshFailure
+	if errors.As(err, &renewal) {
+		st.uid, st.nick, st.task = uid, nick, taskID
+		st.status = renewal.write(w, false)
+		return
+	}
 	var ue *upstream.Error
 	if errors.Is(err, errProbeUnavailable) {
 		st.status = http.StatusServiceUnavailable

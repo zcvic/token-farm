@@ -214,7 +214,7 @@ func (h *Handler) rejectMediaRequest(w http.ResponseWriter, a *auth.Auth, model 
 	}
 	// 某些端点会把明确的会话失效或账号限制装在 HTTP 200、400 或 404 中。
 	if upstream.StopAuthDispatch(ue.Kind) {
-		h.noteAuthFailure(a, ue.Kind, false, origin)
+		h.noteAuthFailure(a, ue, false, origin)
 		writeAuthFailure(w, ue)
 		return http.StatusServiceUnavailable
 	}

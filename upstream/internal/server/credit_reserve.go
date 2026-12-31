@@ -23,6 +23,7 @@ type creditChecks struct {
 	elapsed                     time.Duration
 	modelWait                   time.Duration
 	refusal                     *upstream.Error
+	renewal                     *refreshFailure
 	authUID, authNick, authLine string
 }
 
@@ -32,7 +33,7 @@ const (
 )
 
 func (c *creditChecks) more(ctx context.Context) bool {
-	return c.modelWait == 0 && c.refusal == nil && ctx.Err() == nil && c.denied < reserveCheckLimit && c.elapsed < reserveCheckTime
+	return c.modelWait == 0 && c.refusal == nil && c.renewal == nil && ctx.Err() == nil && c.denied < reserveCheckLimit && c.elapsed < reserveCheckTime
 }
 
 func (c *creditChecks) reject(reason string) bool {
@@ -120,7 +121,7 @@ func (c *creditChecks) allow(ctx context.Context, h *Handler, a *auth.Auth, mode
 	if errors.As(err, &ue) && ue.StopsReplay() {
 		c.refusal = ue
 		if upstream.StopAuthDispatch(ue.Kind) {
-			h.noteAuthFailure(a, ue.Kind, false, origin)
+			h.noteAuthFailure(a, ue, false, origin)
 		} else if ue.Kind == upstream.ErrSoftRate || ue.Kind == upstream.ErrWafBlock || ue.Kind == upstream.ErrHardCredit {
 			h.applyErrorPolicy(a.UID, ue.Kind, "", "", ue, origin.scope)
 		}
@@ -154,6 +155,14 @@ func (c *creditChecks) submit(ctx context.Context, h *Handler, a *auth.Auth, sea
 		}
 		defer release()
 	}
+	if ctx.Err() != nil {
+		return false
+	}
+	if failure := h.prepareSession(a, model, false); failure != nil {
+		c.renewal = failure
+		c.authUID, c.authNick, c.authLine = a.UID, a.Nickname, a.ProxyName
+		return false
+	}
 	if !c.allow(ctx, h, a, "", nil) || !h.cfg.Pool.CanDispatch(a, model) {
 		return false
 	}
@@ -182,11 +191,13 @@ func (c *creditChecks) reportPreflightFailure(w http.ResponseWriter, st *chatSta
 		writeModelBusy(w, st, c.modelWait)
 		return true
 	}
-	if c.refusal == nil {
+	if c.refusal == nil && c.renewal == nil {
 		return false
 	}
 	st.uid, st.nick, st.line = c.authUID, c.authNick, c.authLine
-	if c.refusal.RequestRejected() {
+	if c.renewal != nil {
+		st.status = c.renewal.write(w, false)
+	} else if c.refusal.RequestRejected() {
 		st.status = writeRequestRejection(w, c.refusal)
 	} else if upstream.StopAuthDispatch(c.refusal.Kind) {
 		st.status = http.StatusServiceUnavailable
