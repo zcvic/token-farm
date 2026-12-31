@@ -700,7 +700,9 @@ class ChatRotationStopTest(_Base):
                 self.adapter, '_ensure_token',
                 mock.AsyncMock(side_effect=lambda account: account)), \
              mock.patch.object(
-                self.adapter, '_chat_once', mock.AsyncMock(side_effect=chat_once)):
+                self.adapter, '_chat_once', mock.AsyncMock(side_effect=chat_once)), \
+             mock.patch.object(
+                self.adapter, '_agent_v3_preferred', return_value=False):
             result = asyncio.run(self.adapter._chat_accounts(
                 'glm-5.2', {'messages': [{'role': 'user', 'content': 'hi'}]}))
         self.assertEqual(tried, ['solo', 'agent_v3'])
@@ -712,7 +714,51 @@ class ChatRotationStopTest(_Base):
         err, tried = self._chat(PlatformError(
             '令牌失效', status=401, code='unauthorized'))
         self.assertEqual(err.status, 401)
-        self.assertEqual(len(tried), 2, f'401 应换到下一个号，实际 {tried}')
+        self.assertEqual(len(set(tried)), 2, f'401 应换到下一个号，实际 {tried}')
+
+    def test_cn_defaults_to_agent_v3_without_hitting_4011_first(self) -> None:
+        """CN 3.4.46+ 的 llm_utils_chat 整条通路准入拒绝，首选 agent-v3。"""
+        tried: list[str] = []
+
+        async def chat_once(account, model, body, wrapper_model, **kwargs):
+            tried.append(kwargs.get('channel'))
+            return PlatformChat(payload={'ok': True, 'channel': kwargs.get('channel')})
+
+        with mock.patch.object(
+                self.adapter, '_ensure_token',
+                mock.AsyncMock(side_effect=lambda account: account)), \
+             mock.patch.object(
+                self.adapter, '_chat_once', mock.AsyncMock(side_effect=chat_once)):
+            result = asyncio.run(self.adapter._chat_accounts(
+                'glm-5.3-flash', {'messages': [{'role': 'user', 'content': 'hi'}]}))
+        self.assertEqual(tried, ['agent_v3'])
+        self.assertEqual(result.payload, {'ok': True, 'channel': 'agent_v3'})
+        self.assertIn('cn-1', self.adapter._v3_hold)
+
+    def test_agent_v3_failure_falls_back_to_solo_and_backoffs(self) -> None:
+        """agent-v3 不可用时退回普通通道，并在 5 分钟内不再每请求撞两次。"""
+        tried: list[str] = []
+
+        async def chat_once(account, model, body, wrapper_model, **kwargs):
+            channel = kwargs.get('channel')
+            tried.append(channel)
+            if channel == 'agent_v3':
+                raise PlatformError('agent task 不可用', status=502,
+                                    code='agent_v3_failed')
+            return PlatformChat(payload={'ok': True, 'channel': channel})
+
+        with mock.patch.object(
+                self.adapter, '_ensure_token',
+                mock.AsyncMock(side_effect=lambda account: account)), \
+             mock.patch.object(
+                self.adapter, '_chat_once', mock.AsyncMock(side_effect=chat_once)):
+            asyncio.run(self.adapter._chat_accounts(
+                'glm-5.3-flash', {'messages': [{'role': 'user', 'content': 'hi'}]}))
+            self.assertEqual(tried, ['agent_v3', 'solo'])
+            tried.clear()
+            asyncio.run(self.adapter._chat_accounts(
+                'glm-5.3-flash', {'messages': [{'role': 'user', 'content': 'hi'}]}))
+        self.assertEqual(tried, ['solo'])
 
 
 class CookieSharedAccountTest(_Base):

@@ -20,8 +20,10 @@ CLIENT_SECRET = '-'
 
 PATH_CHAT = '/api/ide/v1/llm_raw_chat'
 # SOLO / Agent 通道：`llm_raw_chat` 只认 `model_list` 里那批老模型，客户端目录
-# 里的新模型（DeepSeek-V4、GLM-5.x、Qwen3.8…）在 raw_chat 上一律 4023，
-# 只有这条通道能跑。见 docs/multi-platform.md「模型通道」。
+# 里的新模型（DeepSeek-V4、GLM-5.x、Qwen3.8…）在 raw_chat 上一律 4023；
+# 2026-12-31 实测 Trae CN 3.4.46 的 `llm_utils_chat` 整条通路被准入拒绝
+# （403 + `{"code":4011,"message":"access_rejected [U002]"}`），官方客户端自身
+# 已改走 `create_agent_task`（见 `agent_v3.py`），网关也对 CN 默认首选该通道。
 PATH_AGENT_CHAT = '/api/agent/v3/llm_utils_chat'
 SOLO_FUNCTION = 'solo_work_lite'
 # 上游 `llm_utils_chat` 按 function 分组，两组的模型集合**不通用**：

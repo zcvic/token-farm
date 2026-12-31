@@ -1473,6 +1473,16 @@ Cline 的免费档有两处硬约束，都写在 `client.py` 里：`deepseek/` /
   （`Seed-2.1-Pro` / `Qwen3.7-Plus`）分组则直接用分组名当 `function`。选错时上游
   回的是 `4001 the param is invalid` 而不是「模型不存在」（来源 `32961736` /
   `93d24a14`）。
+- **CN 3.4.46+ 首选 agent-v3 任务通道**：2026-12-31 用本机 `Trae CN 3.4.46`
+  实号对 `trae-api-cn.mchost.guru` 实测：
+  `POST /api/agent/v3/llm_utils_chat` 对所有模型、所有 `function`、以及换
+  `X-Helios` / `X-Medusa` / 版本码 / 设备头均恒回 403
+  `{"code":4011,"message":"access_rejected [U002]"}`；`llm_raw_chat` 回 4120
+  「Please update your client to the latest version」；同账号同模型的
+  `POST https://api5-normal.mchost.guru/api/agent/v3/create_agent_task`
+  却 200 正常出字。因此 CN 个人版账号默认先走 `agent_v3` 并保留 1 小时优先窗口
+  （`_v3_hold`），失败再退回普通通道且 5 分钟内不重复撞两条路；`4011` 本身仍
+  不冷却账号、不换号。
 - 模型列表：`POST /api/ide/v1/model_list`（仅国内版；国际版 403，用本地目录）。
 
 ### 流结束判据（不要静默截断）

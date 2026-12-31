@@ -430,7 +430,13 @@ class TraeAdapter(PlatformAdapter):
         # 账号级 agent-v3 优先窗口（uid -> 最近一次 agent-v3 成功的时刻）。
         # `llm_utils_chat` 返回 4011 后用 agent task 兜底成功，接下来一小时该号
         # 直接先走 agent-v3，避免每次请求都先撞一次 4011（参考 magpie 0.2.83）。
+        # 3.4.46 起 CN 对 llm_utils_chat 整条通路准入拒绝（4011
+        # access_rejected [U002]），而官方客户端本身走 create_agent_task；
+        # 已验证可用的账号默认就以 agent-v3 为首选，不再逐请求白撞 4011。
         self._v3_hold: dict[str, float] = {}
+        # 首次 agent-v3 也失败时短暂退避（uid -> 时间戳），避免每个请求都
+        # 把 solo 和 agent-v3 两条路各打一次。
+        self._v3_blocked: dict[str, float] = {}
 
     # ── 内部工具 ──────────────────────────────────────────
     def _lock(self, account_id: str) -> asyncio.Lock:
@@ -1304,6 +1310,18 @@ class TraeAdapter(PlatformAdapter):
         at = self._v3_hold.get(uid)
         return bool(at) and time.time() - at < agent_v3.V3_HOLD_SECONDS
 
+    @staticmethod
+    def _agent_v3_preferred(account: dict) -> bool:
+        """CN 3.4.46+ 的 llm_utils_chat 已被准入拒绝，默认先走官方 agent 通道。
+
+        本机 Trae CN 3.4.46 实测：所有模型的 `llm_utils_chat` 恒回 403
+        `{"code":4011,"message":"access_rejected [U002]"}`（加 X-Helios /
+        X-Medusa、换版本号 / 设备头 / function 均无效），而同账号同模型的
+        `create_agent_task` 200 正常出字。官方客户端的聊天本身就走 agent 任务
+        通道，网关应对齐该事实而不是每次请求先吃一次 4011 再兜底。
+        """
+        return True
+
     # ── 对话 ──────────────────────────────────────────────
     def _candidates(self, model: str, realm_hint: str | None = None,
                     affinity: str | None = None) -> list[dict]:
@@ -1450,9 +1468,16 @@ class TraeAdapter(PlatformAdapter):
             if normalize_realm(account.get('realm')) == 'cn':
                 order.append('solo' if preferred == 'chat' else 'chat')
             v3_ok = self._agent_v3_eligible(account)
-            # 该账号最近用 agent-v3 兜底成功过：一小时内先走 agent-v3，避免每次
-            # 都先吃一次 llm_utils_chat 的 4011。
-            if v3_ok and self._agent_v3_held(uid):
+            # CN 3.4.46+ 的 llm_utils_chat 整条通路准入拒绝：默认先走官方
+            # agent-v3 任务通道（同账号实测 200 正常出字）；成功则保持优先窗口，
+            # 失败退回普通通道。若已经确认 agent-v3 不可用（短暂退避），
+            # 本次直接走普通通道，避免每条请求把两条路各撞一次。
+            if v3_ok and time.time() - self._v3_blocked.get(uid, 0.0) < 300:
+                order = [c for c in order if c != 'agent_v3']
+                if not order:
+                    order = [preferred]
+            elif v3_ok and (self._agent_v3_preferred(account)
+                            or self._agent_v3_held(uid)):
                 order = ['agent_v3', *order]
             channels = list(order)
             fallback_error: PlatformError | None = None
@@ -1490,17 +1515,22 @@ class TraeAdapter(PlatformAdapter):
                     # agent-v3 任务通道仍可用，因此 solo 仍保留一次 agent-v3 兜底；
                     # agent-v3 自己也明确拒绝时才终止。
                     if _is_access_rejected(exc):
+                        if channel == 'agent_v3':
+                            self._v3_hold.pop(uid, None)
+                            self._v3_blocked[uid] = time.time()
+                            if fallback_error is not None:
+                                raise fallback_error
+                            if index < len(channels):
+                                continue
+                            raise
                         if (channel == 'solo' and v3_ok
                                 and 'agent_v3' not in channels):
                             fallback_error = exc
                             channels.insert(index, 'agent_v3')
                             continue
-                        if channel == 'agent_v3':
-                            self._v3_hold.pop(uid, None)
                         raise
                     # 风控命中（4015/4019）是设备 / 出口维度，不是账号故障：只冻结命中的
                     # 这个号并终止本次请求。继续换号只会让下一个号得到同样的答案，还会
-                    # 把整池逐个冷却（上游 4019 → 1800s），一次请求就能让池子半小时不可用。
                     if _is_risk_control(exc):
                         if uid:
                             try:
@@ -1530,17 +1560,19 @@ class TraeAdapter(PlatformAdapter):
                     # solo 撞 4011 时自动用 agent-v3 试一次，成功则记住一小时内优先；
                     # 仍失败则按原口径直接上抛（不冷却、不累计、不换号）。
                     if _is_endpoint_limited(exc):
+                        if channel == 'agent_v3':
+                            self._v3_hold.pop(uid, None)
+                            self._v3_blocked[uid] = time.time()
+                            if fallback_error is not None:
+                                raise fallback_error
+                            if index < len(channels):
+                                continue
+                            raise
                         if (channel == 'solo' and v3_ok
                                 and 'agent_v3' not in channels):
                             fallback_error = exc
                             channels.insert(index, 'agent_v3')
                             continue
-                        if channel == 'agent_v3':
-                            self._v3_hold.pop(uid, None)
-                            if fallback_error is not None:
-                                raise fallback_error
-                            if index < len(channels):
-                                continue
                         raise
                     if channel == 'agent_v3':
                         # agent task 拒绝/失败本次请求：若是 4011 兜底过来的，保
@@ -1549,6 +1581,9 @@ class TraeAdapter(PlatformAdapter):
                         if fallback_error is not None:
                             raise fallback_error
                         if index < len(channels):
+                            # 只有连普通通道也失败（或本请求只有 agent_v3）时才
+                            # 退避：这次若退回 solo 成功，agent-v3 仍值得下轮再试。
+                            self._v3_blocked[uid] = time.time()
                             continue
                         raise
                     # 只有「凭据不可用」才换号；429/5xx 换号往往只是把限流扩散到更多账号
@@ -1576,6 +1611,7 @@ class TraeAdapter(PlatformAdapter):
                     # 只有 agent-v3 真正答完（到返回 PlatformChat 这一步）才进入
                     # 优先窗口；流中途断掉不算成功，由 gateway 另行记账。
                     self._v3_hold[uid] = time.time()
+                    self._v3_blocked.pop(uid, None)
                 elif self._v3_hold.get(uid):
                     # 普通通道（solo / chat）恢复可用：退出优先窗口。
                     self._v3_hold.pop(uid, None)

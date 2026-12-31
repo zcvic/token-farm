@@ -275,7 +275,9 @@ class AdapterAgentV3FallbackTest(unittest.TestCase):
                 self.adapter, '_ensure_token',
                 mock.AsyncMock(side_effect=lambda account: account)), \
              mock.patch.object(
-                self.adapter, '_chat_once', mock.AsyncMock(side_effect=chat_once)):
+                self.adapter, '_chat_once', mock.AsyncMock(side_effect=chat_once)), \
+             mock.patch.object(
+                self.adapter, '_agent_v3_preferred', return_value=False):
             try:
                 result = asyncio.run(self.adapter._chat_accounts(
                     'glm-5.2', {'messages': [{'role': 'user', 'content': 'hi'}]}))
