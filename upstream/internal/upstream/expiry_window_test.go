@@ -160,7 +160,13 @@ func TestExpiryLegacyAccountFallback(t *testing.T) {
 		{"inner fallback", fmt.Sprintf(`"ExpiredTime":0,"SlicePeriodUsageDetails":[{"ExpiredTime":%d}]`, first.Unix()), true},
 		{"outer cycle first", fmt.Sprintf(`"CycleEndTime":"%s","DeductionEndTime":%d`, first.Format(packageEndLayout), later.Unix()), true},
 		{"outer cycle expired", fmt.Sprintf(`"CycleEndTime":"2020-01-01 00:00:00","ExpiredTime":%d`, first.Unix()), false},
-		{"numeric cycle ignored", fmt.Sprintf(`"CycleEndTime":%d`, first.Unix()), false},
+		// #622：旧 Accounts 也会返回秒、毫秒或带时区的周期截止，不能丢掉跨年前的批次。
+		{"cycle seconds", fmt.Sprintf(`"CycleEndTime":%d`, first.Unix()), true},
+		{"cycle millis", fmt.Sprintf(`"CycleEndTime":"%d"`, first.UnixMilli()), true},
+		{"cycle ISO", fmt.Sprintf(`"CycleEndTime":"%s"`, first.UTC().Format(time.RFC3339)), true},
+		{"short placeholder", fmt.Sprintf(`"CycleEndTime":1,"ExpiredTime":%d`, first.Unix()), true},
+		{"padded placeholder", fmt.Sprintf(`"CycleEndTime":"0000000001","ExpiredTime":%d`, first.Unix()), true},
+		{"ambiguous units", fmt.Sprintf(`"CycleEndTime":"12345678901","ExpiredTime":%d`, first.Unix()), true},
 		{"multiple periods", fmt.Sprintf(`"SlicePeriodUsageDetails":[{"ExpiredTime":%d},{"ExpiredTime":%d}]`, first.Unix(), later.Unix()), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
