@@ -14,6 +14,7 @@ import re
 import shutil
 import socket
 import ssl
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -1239,6 +1240,22 @@ def set_account_cooling_state(
     }
 
 
+def _native_start_env() -> dict[str, str] | None:
+    """老版 Windows 更新脚本会保留旧启动器，面板重启网关时也要传入解释器。"""
+    if os.name != 'nt':
+        return None
+    env = os.environ.copy()
+    # 与 windows/python-env.ps1 一致。安装版的 sys.executable 就是启动面板的
+    # .runtime 或 .venv 解释器，不能让网关按 PATH 查找 python3 或商店占位程序。
+    configured = env.get('WB2A_PYTHON', '').strip()
+    if not (re.fullmatch(r'[a-zA-Z]:[\\/].+\.exe', configured, re.IGNORECASE)
+            and os.path.isfile(configured)):
+        configured = sys.executable
+    env.update(WB2A_PYTHON=configured, PYTHONNOUSERSITE='1', PYTHONUTF8='1',
+               PYTHONIOENCODING='utf-8')
+    return env
+
+
 async def _set_upstream_running(running: bool) -> tuple[bool, str]:
     """停止或启动上游，供需要离线修改 state.json 的运维动作使用。"""
     if config.WB2API_MODE == 'native':
@@ -1250,6 +1267,7 @@ async def _set_upstream_running(running: bool) -> tuple[bool, str]:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 cwd=str(script.parent),
+                env=_native_start_env() if running else None,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
@@ -1774,6 +1792,7 @@ async def restart_container(container: str | None = None) -> tuple[bool, str]:
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
                     cwd=str(script.parent),
+                    env=_native_start_env() if script == config.WB2API_START_SCRIPT else None,
                     # 后台服务可能继承 PIPE，导致 communicate() 永远等不到 EOF。
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL,
