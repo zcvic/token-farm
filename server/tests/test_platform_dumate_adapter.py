@@ -2841,6 +2841,17 @@ class DumateBodyFixTest(unittest.TestCase):
         return {'type': 'function', 'function': {
             'name': name, 'description': 'd', 'parameters': parameters}}
 
+    def test_developer_role_normalized_to_system(self) -> None:
+        body = {'messages': [
+            {'role': 'developer', 'content': 'be strict'},
+            {'role': 'user', 'content': 'hi'},
+        ]}
+        result = bodyfix.apply(body)
+        self.assertTrue(result['changed'])
+        self.assertEqual(body['messages'][0]['role'], 'system')
+        self.assertEqual(body['messages'][0]['content'], 'be strict')
+        self.assertEqual(body['messages'][1]['role'], 'user')
+
     def test_parameters_gets_object_type_and_bool_schema_degrades(self) -> None:
         body = {
             'tools': [

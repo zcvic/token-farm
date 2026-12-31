@@ -603,3 +603,19 @@
 #     事实，留作候选。
 #   · 其余自动跳过：P46 / P48 / P53 / P54 / P56 与发版 / 文档 / 管理端改动未落在
 #     watch 的 src/dumate-* / src/qianfan-*（或属参考仓自有运行时），不取。
+
+# 2026-12-31 同步（dumate2api a9bf84eb27..9c2a3eab87）
+#   · 已取 `fa913b44da`：OpenAI 兼容客户端发的 `developer` 角色在搭子上游会回
+#     400 `unknown role developer`；在 bodyfix 消息循环里等价归一为 `system`
+#     （与 workbuddy / traework 通道一致）。落点
+#     server/platforms/dumate/bodyfix.py，回归 test_platform_dumate_adapter.py
+#     DumateBodyFixTest.test_developer_role_normalized_to_system。
+#   · 未同步评估：
+#     - `5497b7683d`（p59 G9 extra_parameters / G11 自动路由默认关思考）：两个默认关
+#       开关；本仓 `_gateway_body` 已按官方客户端日志始终注入 `extra_parameters`
+#       （request_source=qianfan-desk + user_domain_id），G11 会改变自动路由默认
+#       行为且上游 L1/L2 未验证，留作候选；
+#     - `bd2b847784` / `8be7b6ec1d` / `52cdce15b2`（p60–p62 千问办公识图 / MaaS 原生
+#       能力 / 额度三桶 / 逐轮账单 / 池选号）：参考仓 qwenwork 通道能力，本仓只取
+#       百度搭子（DuMate）通道，无 qwenwork 运行时与数据面，0 取；
+#     - 发版提交 `d86c178746` / `c162646346`：版本线独立，不跟。

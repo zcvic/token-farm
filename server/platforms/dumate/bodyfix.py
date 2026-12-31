@@ -462,6 +462,10 @@ def apply(body: Any) -> dict[str, Any]:
                 messages.append(message)
                 continue
             nxt = message
+            # 搭子上游不认 OpenAI 的 developer 角色（400 unknown role developer），
+            # 与 workbuddy / traework 通道一致，等价归一为 system。
+            if nxt.get('role') == 'developer':
+                nxt = {**nxt, 'role': 'system'}
             tcs = nxt.get('tool_calls')
             if isinstance(tcs, list) and tcs:
                 fixed_tcs = [fix_tool_call(tc) for tc in tcs]
