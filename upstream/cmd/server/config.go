@@ -213,6 +213,7 @@ type Config struct {
 		// LargeRequestBudgetWindow 预算的滑动窗口，默认 "120s"。
 		LargeRequestBudgetWindow string `json:"large_request_budget_window"`
 		SingleAccount            bool   `json:"single_account"`       // 每个版本固定一个接单账号，默认关，支持热加载
+		ActiveAccountLimit       int    `json:"active_account_limit"` // 每个版本固定接单人数上限，0 关闭，1..100 开启，单账号模式优先
 		CrossRealm               string `json:"cross_realm"`          // 跨域负载均衡："off"（默认）/ "merge" / "cn_first"
 		CreditFloor              int64  `json:"credit_floor"`         // 保底积分（issue #364）：低于该值的账号只作最后候选，0 = 关闭
 		MaxInFlight              int    `json:"max_in_flight"`        // 单账号最大在途请求数，0 = 不限

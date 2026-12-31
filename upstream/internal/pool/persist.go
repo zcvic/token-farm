@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -142,6 +143,7 @@ func (p *Pool) load() {
 	}
 	p.applyAccountsLocked(sf.Accounts)
 	p.primary = sf.Primary
+	p.active = sf.Active
 }
 
 // applyAccountsLocked 用持久化账号状态覆盖/插入 byUID（placeholder 凭证，Add 时换全）。
@@ -287,6 +289,8 @@ func (p *Pool) applySnapshotLocked(s snapshot) {
 	p.byUID = map[string]*entry{}
 	p.applyAccountsLocked(s.Accounts)
 	p.primary = s.Primary
+	p.active = s.Active
+	p.alignActiveLocked()
 }
 
 // ensureInitialStateLocked 为首次有账号的池发布真实的本地快照（#598）。
@@ -447,6 +451,12 @@ func (p *Pool) stateOverviewLocked() stateFile {
 	now := time.Now()
 	sf := stateFile{Accounts: map[string]stateAccount{}}
 	for _, realm := range []string{"cn", "global"} {
+		if len(p.active[realm]) > 0 {
+			if sf.Active == nil {
+				sf.Active = make(map[string][]string)
+			}
+			sf.Active[realm] = slices.Clone(p.active[realm])
+		}
 		if uid := p.primary[realm]; uid != "" {
 			if sf.Primary == nil {
 				sf.Primary = make(map[string]string)

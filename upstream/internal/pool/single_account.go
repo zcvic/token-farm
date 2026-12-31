@@ -25,17 +25,7 @@ type SingleAccountStatus struct {
 func (p *Pool) SetSingleAccount(enabled bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if enabled && !p.singleAccount {
-		// 热开启时可能还有多个普通池账号在处理请求。完成前不建立新绑定。
-		for _, e := range p.byUID {
-			p.drainLocked(e)
-		}
-	}
-	p.singleAccount = enabled
-	if !enabled && len(p.primary) > 0 {
-		p.primary = nil
-		p.dirty.Store(true)
-	}
+	p.setAccountPolicyLocked(enabled, p.activeLimit)
 }
 
 func (p *Pool) SingleAccountEnabled() bool {
@@ -58,11 +48,14 @@ func (p *Pool) primaryLocked(realm string) *entry {
 }
 
 func (p *Pool) permitsLocked(e *entry) bool {
-	if !p.singleAccount {
+	if !p.fixedAccountsLocked() {
 		return true
 	}
 	if p.heldStateLocked(e.a.NativeRealm()) != "" {
 		return false
+	}
+	if !p.singleAccount {
+		return len(p.active[e.a.NativeRealm()]) == 0 || p.boundLocked(e)
 	}
 	primary := p.primaryLocked(e.a.NativeRealm())
 	return primary == nil || primary == e
@@ -86,10 +79,10 @@ func (p *Pool) pinLocked(e *entry) {
 // 两个版本都有同名模型时，未指定版本的请求固定走国内版；仅有国际版时
 // 使用国际版。不可用也不在两个身份之间回退。显式版本及专属模型不变。
 func (p *Pool) singleRealmLocked(realm string) string {
-	if !p.singleAccount || realm != "" {
+	if !p.fixedAccountsLocked() || realm != "" {
 		return realm
 	}
-	if p.heldStateLocked("cn") != "" {
+	if p.heldStateLocked("cn") != "" || len(p.active["cn"]) != 0 {
 		return "cn"
 	}
 	for _, e := range p.byUID {
@@ -152,11 +145,11 @@ func (p *Pool) CanDispatch(a *auth.Auth, model string) bool {
 		return false
 	}
 	now := time.Now()
-	if !p.singleAccount {
+	if !p.fixedAccountsLocked() {
 		// 当前请求可能已经占用了最后一个租约，不再检查名额。
 		return e.dispatchAllowed(now, model)
 	}
-	return p.primaryLocked(a.NativeRealm()) == e && e.healthyForModel(now, model)
+	return p.boundLocked(e) && e.healthyForModel(now, model)
 }
 
 // ReplaceDisconnected 在上游尚未收到请求且本地配置的连接无法建立时，
@@ -200,7 +193,7 @@ func (p *Pool) ReplaceDisconnected(a *auth.Auth, model string, configured []stri
 func (p *Pool) RetryAfter(realm, model string) time.Duration {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	if !p.singleAccount {
+	if !p.fixedAccountsLocked() {
 		return 0
 	}
 	_, wait := p.unavailabilityLocked(p.singleRealmLocked(realm), model, time.Now())

@@ -157,6 +157,9 @@ func (p *Pool) SetManualDisabled(uid string, disabled bool, reason string) (foun
 		return true, false
 	}
 	p.setManualDisabledLocked(e, disabled, reason)
+	if disabled && p.dropActiveLocked(uid) {
+		p.drainLocked(e)
+	}
 	return true, true
 }
 
@@ -554,7 +557,7 @@ func (p *Pool) PickByUIDForModel(uid, model string) *auth.Auth {
 		return nil
 	}
 	now := time.Now()
-	if (p.singleAccount && p.primaryLocked(e.a.NativeRealm()) != e) || !e.healthyForModel(now, model) {
+	if (p.fixedAccountsLocked() && !p.boundLocked(e)) || !e.healthyForModel(now, model) {
 		return nil
 	}
 	if p.inFlightFull(e) {
@@ -778,7 +781,7 @@ func (p *Pool) rateLimitedModelsLocked(e *entry, now time.Time) []RateLimitedMod
 		mc := e.modelCooldowns[m]
 		if mc.active(now) {
 			until := mc.effectiveUntil(now)
-			if p.singleAccount {
+			if p.fixedAccountsLocked() {
 				until = mc.deadline()
 			}
 			row := RateLimitedModel{

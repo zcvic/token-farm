@@ -609,6 +609,7 @@ func (mc modelCooldown) effectiveUntil(now time.Time) time.Time {
 
 // stateFile 持久化格式。
 type stateFile struct {
+	Active   map[string][]string     `json:"active_by_realm,omitempty"`
 	Primary  map[string]string       `json:"primary_by_realm,omitempty"`
 	Accounts map[string]stateAccount `json:"accounts"`
 }

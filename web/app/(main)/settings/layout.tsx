@@ -32,6 +32,7 @@ import {RichText} from '@/lib/i18n/rich-text';
 import {settingsApi, upstreamApi, errText} from '@/lib/api';
 import {useAsyncAll} from '@/lib/use-async-data';
 import {UpstreamEndpoints} from '@/components/settings/UpstreamEndpoints';
+import {ActiveRotationPanel} from '@/components/common/settings/ActiveRotationPanel';
 import {AccountRiskWarnings} from '@/components/common/accounts/AccountRiskWarnings';
 import {PlatformConfigPanel} from '@/components/settings/PlatformConfigPanel';
 import {usePlatform} from '@/lib/platform-context';
@@ -476,6 +477,26 @@ const POOL_FIELDS: Field[] = [
     max: 100,
     step: 0.5,
     def: 5,
+  },
+  {
+    key: 'active_account_limit',
+    kind: 'num',
+    label: '固定接单人数',
+    desc: '每个版本（国内版 / 国际版）固定多少个账号参与接单。填 0 = 关闭，填 1 到 100 = 每版本固定对应人数。'
+      + '手动停用或轮换后，等在途请求结束再补位；限流、需重登和受限的账号仍占名额。'
+      + '签到、保活等定时任务照常执行。开启「单账号接单」时以单账号为准',
+    unit: '个',
+    min: 0,
+    max: 100,
+    def: 0,
+  },
+  {
+    key: 'single_account',
+    kind: 'bool',
+    label: '单账号接单',
+    desc: '每个版本固定一个账号接单，换会话、换模型仍用它。默认关闭；手动停用后在途请求结束再交接，'
+      + '限流时等待、登录失效需重登。开启时优先于「固定接单人数」',
+    def: false,
   },
   {
     key: 'expiring_soon',
@@ -1530,6 +1551,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
               放在 config.json 字段之前：它是「本端接了几个上游」的清单，
               而下面那批字段描述的是**默认上游自身**的配置。 */}
           <UpstreamEndpoints />
+          {isAdmin && <ActiveRotationPanel />}
           {upstreamError && (
             <div className="flex items-start gap-2.5 rounded-[20px] border border-amber-500/30 bg-amber-500/10 p-4">
               <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />

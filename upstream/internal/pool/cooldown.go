@@ -290,7 +290,7 @@ func (p *Pool) CooldownSoftRate(uid string, base time.Duration, resetAt time.Tim
 	if e.rateLimit != nil && !until.After(e.rateLimit.Until) {
 		return
 	}
-	if resetAt.After(now) || p.singleAccount || e.creditCooling(now) || e.disabled {
+	if resetAt.After(now) || p.fixedAccountsLocked() || e.creditCooling(now) || e.disabled {
 		e.rateLimit = &accountRateLimit{Until: until, Reason: reason}
 	}
 	if !e.disabled && !e.creditCooling(now) && until.After(e.until) {
@@ -366,7 +366,7 @@ func clearModelBlock(e *entry, model string, mc modelCooldown, now time.Time) {
 // 调用方必须已持有 p.mu。
 func (p *Pool) cappedSoftUntilLocked(now, resetAt time.Time) time.Time {
 	cap := now.Add(p.softRateMaxOr())
-	if !p.singleAccount && resetAt.After(cap) {
+	if !p.fixedAccountsLocked() && resetAt.After(cap) {
 		return cap
 	}
 	if resetAt.After(now) {

@@ -86,6 +86,7 @@
   },
   "pool": {
     "single_account": false,
+    "active_account_limit": 0,
     "max_in_flight": 3,
     "max_in_flight_global": 2,
     "breaker_threshold": 3,

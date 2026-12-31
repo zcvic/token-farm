@@ -15,7 +15,7 @@ from ..platforms import get as get_platform
 from ..platforms import platformbreaker
 from ..platforms.combo import adapter as combo_adapter
 from ..services import (
-    autoupdate, combo, gatewaycors, modelmap, modelpolicy, pricing, reload, updater, wb2api,
+    activerotation, autoupdate, combo, gatewaycors, modelmap, modelpolicy, pricing, reload, updater, wb2api,
 )
 
 router = APIRouter(prefix='/api', tags=['settings'])
@@ -98,6 +98,26 @@ async def reload_upstream(user: dict = Depends(security.require_session_admin)) 
     """
     ok, message = await reload.restart_now()
     return {'ok': ok, 'message': message}
+
+
+@router.get('/settings/active-rotation')
+def get_active_rotation(user: dict = Depends(security.current_user)) -> dict:
+    return activerotation.get_plan()
+
+
+@router.put('/settings/active-rotation')
+def save_active_rotation(body: dict, user: dict = Depends(security.require_admin)) -> dict:
+    try:
+        plan = activerotation.save_plan(body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    security.audit(user, 'update_active_rotation', '', str(plan))
+    return plan
+
+
+@router.post('/settings/active-rotation/run')
+async def run_active_rotation(user: dict = Depends(security.require_admin)) -> dict:
+    return await activerotation.run_once()
 
 
 # ── 模型别名映射 ─────────────────────────────────────────

@@ -4,6 +4,7 @@ package pool
 
 import (
 	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,8 +25,9 @@ type Pool struct {
 	mu            sync.RWMutex
 	byUID         map[string]*entry
 	singleAccount bool
+	policySet     bool // 首次完整读取账号目录可能晚于启动配置
 	primary       map[string]string // 按版本固定的 UID，与持久化状态一起恢复
-	// activeLimit 每个版本固定接单人数上限（0 = 关闭，与支持 1..100 的面板一致）。
+	// activeLimit 每个版本固定接单人数上限（0 = 关闭，1..100 开启，与面板一致）。
 	// active 是按版本固定的 UID 列表；与 singleAccount 互斥生效，singleAccount 优先。
 	activeLimit int
 	active      map[string][]string
@@ -306,7 +308,7 @@ func (p *Pool) acquire(uid string, selected *auth.Auth) *entry {
 	if e == nil || !e.a.RealmAllowed() {
 		return nil
 	}
-	if p.fixedAccountsLocked() && (p.boundLocked(e) || !e.healthy(time.Now())) {
+	if p.fixedAccountsLocked() && (!p.boundLocked(e) || !e.healthy(time.Now())) {
 		return nil
 	}
 	limit := p.inFlightLimit(e)
@@ -556,6 +558,12 @@ func (p *Pool) upsertLocked(a *auth.Auth) {
 		if uid == a.UID && realm != a.NativeRealm() {
 			delete(p.primary, realm)
 			p.dirty.Store(true)
+		}
+	}
+	for realm, members := range p.active {
+		if realm != a.NativeRealm() && slices.Contains(members, a.UID) {
+			p.dropActiveLocked(a.UID)
+			break
 		}
 	}
 	if e.creditExpiry != nil && e.a != a {

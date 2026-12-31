@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"os"
+	"strconv"
 	"time"
 
 	"workbuddy2api/internal/pool"
@@ -22,10 +23,22 @@ func (k *poolFlag) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+type poolLimit struct{ seen bool }
+
+func (k *poolLimit) UnmarshalJSON(b []byte) error {
+	n, err := strconv.Atoi(string(b))
+	if k.seen || err != nil || n < 0 || n > pool.MaxActiveAccountLimit {
+		return errors.New("pool.active_account_limit 只能出现一次，且必须为 0 到 100 的整数")
+	}
+	k.seen = true
+	return nil
+}
+
 func validatePoolFlags(raw []byte) error {
 	type fields struct {
-		SingleAccount poolFlag `json:"single_account"`
-		ExpiringFirst poolFlag `json:"expiring_first"`
+		SingleAccount      poolFlag  `json:"single_account"`
+		ActiveAccountLimit poolLimit `json:"active_account_limit"`
+		ExpiringFirst      poolFlag  `json:"expiring_first"`
 	}
 	// 旧配置可以缺键。显式 null 表示写入异常，不能当作有效的关闭指令。
 	doc := &struct {
@@ -42,7 +55,7 @@ func validatePoolFlags(raw []byte) error {
 
 // 启动时先应用开关，再创建会话路由。退出时保证监听已结束，才允许关闭账号池。
 func startSingleAccountConfig(path string, cfg *Config, p *pool.Pool, interval time.Duration) func() {
-	p.SetSingleAccount(cfg.Pool.SingleAccount)
+	p.SetAccountPolicy(cfg.Pool.SingleAccount, cfg.Pool.ActiveAccountLimit)
 	if path == "" {
 		return func() {}
 	}
@@ -72,7 +85,7 @@ type singleAccountWatch struct {
 	warned bool
 }
 
-// 只更新接单开关。面板可能原子替换同大小、同修改时间的配置。
+// 只更新接单规则（单账号开关 + 固定接单人数）。面板可能原子替换同大小、同修改时间的配置。
 // 首次轮询也核对内容，涵盖启动读取到监听就绪之间的写入。
 func (w *singleAccountWatch) poll(path string, p *pool.Pool) {
 	raw, err := os.ReadFile(path)
@@ -87,14 +100,14 @@ func (w *singleAccountWatch) poll(path string, p *pool.Pool) {
 	cfg, err := decodeConfig(raw)
 	if err != nil {
 		if !w.warned {
-			log.Print("WARN: 配置无效，保留当前单账号设置")
+			log.Print("WARN: 配置无效，保留当前接单设置")
 			w.warned = true
 		}
 		return
 	}
 	w.last, w.warned = sum, false
-	if cfg.Pool.SingleAccount != p.SingleAccountEnabled() {
-		p.SetSingleAccount(cfg.Pool.SingleAccount)
-		log.Printf("单账号设置已热加载 pool.single_account=%t", cfg.Pool.SingleAccount)
+	if p.SetAccountPolicy(cfg.Pool.SingleAccount, cfg.Pool.ActiveAccountLimit) {
+		log.Printf("接单设置已热加载 pool.single_account=%t pool.active_account_limit=%d",
+			cfg.Pool.SingleAccount, cfg.Pool.ActiveAccountLimit)
 	}
 }

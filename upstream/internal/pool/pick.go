@@ -5,6 +5,7 @@ import (
 	"log"
 	"math"
 	"math/rand/v2"
+	"slices"
 	"sort"
 	"time"
 
@@ -49,9 +50,13 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 	if p.heldStateLocked(realm) != "" {
 		return nil
 	}
-	primary := p.primaryLocked(realm)
+	// Full rosters never admit a standby on a request-level retry.
+	if !p.singleAccount && p.activeLimit > 0 && len(tried) > 0 {
+		return nil
+	}
+	grow := p.canGrowLocked(realm, now)
 	realmOK := func(e *entry) bool {
-		return (realm == "" || e.a.NativeRealm() == realm) && (primary == nil || e == primary)
+		return (realm == "" || e.a.NativeRealm() == realm) && (grow || p.permitsLocked(e))
 	}
 	healthyOf := func(e *entry) bool { return realmOK(e) && e.healthy(now) }
 	if reqModel != "" {
@@ -85,7 +90,7 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 		}
 	}
 	if len(cands) == 0 {
-		if p.singleAccount {
+		if p.fixedAccountsLocked() {
 			return nil
 		} // 固定模式不得在全冷却时提前重试
 		// 全冷却兜底：无 healthy 候选时，从冷却账号里选 until 最早到期的一个
@@ -98,6 +103,10 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 	// 抽签权重共享同一基准，两个阶段权重可比（旧实现 pickWeighted 在 eligible 子集
 	// 上重取 max，全集最大 credits 号被 minPickGap 挤出后子集 max 偏小，剩余号的
 	// credits 比例整体膨胀 k=全集max/子集max，credits 项相对 idle/success 被放大）。
+	var roster []*entry
+	if grow {
+		roster = slices.Clone(cands)
+	}
 	var maxCredits int64
 	for _, e := range cands {
 		if e.credits > maxCredits {
@@ -241,6 +250,9 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 		// 常规路径）。
 		log.Printf("[pool] cost explore model=%s realm=%q acct=%s window=%s",
 			reqModel, realm, logfmt.Label(e.a.UID, e.a.Nickname), p.costExploreInterval)
+	}
+	if grow {
+		p.growActiveLocked(e, roster)
 	}
 	p.pinLocked(e)
 	e.lastUsed = now // 锁内即时标记：下一个进入 pick 的 goroutine 立即看到本号已用

@@ -117,6 +117,60 @@ func (h *Handler) adminAccountEnable(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// adminSetActiveMembers 周期轮换时用显式名单替换某版本当前固定接单的账号。
+// 只接受已开启固定人数模式且成员全部存在、属于该版本的请求；名单为空拒绝。
+func (h *Handler) adminSetActiveMembers(w http.ResponseWriter, r *http.Request) {
+	realm := strings.TrimSpace(r.PathValue("realm"))
+	if realm != "cn" && realm != "global" {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "realm must be cn or global")
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 4<<10))
+	if err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "invalid body")
+		return
+	}
+	var body struct {
+		UIDs []string `json:"uids"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "invalid JSON")
+		return
+	}
+	if len(body.UIDs) == 0 {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "uids is required")
+		return
+	}
+	uids := make([]string, 0, len(body.UIDs))
+	for _, u := range body.UIDs {
+		u = strings.TrimSpace(u)
+		if u != "" {
+			uids = append(uids, u)
+		}
+	}
+	if !h.cfg.Pool.SetActiveMembers(realm, uids) {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request",
+			"fixed account roster is disabled or contains unknown/wrong-realm uids")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"realm": realm, "uids": h.cfg.Pool.ActiveMembers(realm),
+		"changed": true,
+	})
+}
+
+func (h *Handler) adminGetActiveMembers(w http.ResponseWriter, r *http.Request) {
+	realm := strings.TrimSpace(r.PathValue("realm"))
+	if realm != "cn" && realm != "global" {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "realm must be cn or global")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"realm": realm, "uids": h.cfg.Pool.ActiveMembers(realm),
+		"active_accounts": h.cfg.Pool.ActiveStatus(),
+	})
+}
+
 // 旧的人工操作不带 scope。登录后的自动恢复必须显式限定为 session，
 // 不认识的 scope 或损坏的请求不能退回范围更大的人工操作。
 func adminReviveScope(r *http.Request) (session, valid bool) {

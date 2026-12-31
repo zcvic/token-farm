@@ -888,6 +888,53 @@ async def set_manual_disabled(uid: str, disabled: bool, reason: str = '',
                   else '已通过上游状态位启用'), 'ok'
 
 
+async def _admin_active_call(method: str, realm: str, *, payload: dict | None = None,
+                             base_url: str | None = None,
+                             api_key: str | None = None) -> tuple[bool, str, str, dict]:
+    """调上游的 `/admin/accounts/active/{realm}`（固定接单名单读取/替换）。"""
+    if realm not in ('cn', 'global'):
+        return False, 'realm 只能是 cn 或 global', 'error', {}
+    base = (base_url or config.WB2API_BASE).rstrip('/')
+    url = f'{base}/admin/accounts/active/{realm}'
+    try:
+        async with config.http_client(10, connect=3) as client:
+            if method == 'GET':
+                resp = await client.get(url, headers=_auth_headers(api_key))
+            else:
+                resp = await client.put(url, json=payload or {}, headers=_auth_headers(api_key))
+    except Exception as exc:  # noqa: BLE001
+        return False, _err_text(exc), 'error', {}
+    if resp.status_code == 404:
+        if _admin_route_missing(resp):
+            return False, '上游未启用管理接口（admin.enabled=false 或版本较旧）', 'no_route', {}
+        return False, '该版本没有可用的固定接单名单', 'not_found', {}
+    if resp.status_code == 401:
+        return False, '上游拒绝了鉴权（api_key 不一致）', 'error', {}
+    if resp.status_code >= 400:
+        return False, f'上游返回 {resp.status_code}', 'error', {}
+    try:
+        data = resp.json()
+    except Exception:  # noqa: BLE001
+        data = {}
+    return True, '', 'ok', data if isinstance(data, dict) else {}
+
+
+async def get_active_members(realm: str, *, base_url: str | None = None,
+                             api_key: str | None = None) -> tuple[bool, list[str] | None, str, dict]:
+    ok, msg, code, data = await _admin_active_call(
+        'GET', realm, base_url=base_url, api_key=api_key)
+    uids = data.get('uids') if isinstance(data, dict) else None
+    return ok, (list(uids) if isinstance(uids, list) else None), code, data
+
+
+async def set_active_members(realm: str, uids: list[str], *, base_url: str | None = None,
+                             api_key: str | None = None) -> tuple[bool, str, str]:
+    """通过上游管理端点显式替换某版本的固定接单名单（周期轮换用）。"""
+    ok, msg, code, _ = await _admin_active_call(
+        'PUT', realm, payload={'uids': uids}, base_url=base_url, api_key=api_key)
+    return ok, msg, code
+
+
 def is_account_banned(account: dict) -> bool:
     """11140 还可表示模型限流；封禁判断必须包含 request illegal 等语义。"""
     reason = str(account.get('disabled_reason') or '')
@@ -2143,6 +2190,9 @@ _INT_RANGES: dict[str, tuple[int, int, str]] = {
     # 0 = 关闭；上限 100 万——官方单号积分远低于此，留足空间又不至于误填超大值。
     'credit_floor': (0, 1000000, '积分'),
     'breaker_threshold': (1, 100, '次'),
+    # 固定接单人数（pool.active_account_limit）：0 关闭，1..100 每个版本固定 N 个账号接单。
+    # 与上游池 MaxActiveAccountLimit 保持一致，填错会在上游启动报错。
+    'active_account_limit': (0, 100, '个'),
     # 连败降权阈值（上游 cf1e7e5 新增 pool.degrade_threshold，默认 5）：ErrClient 与
     # 传输层失败连续达此次数即临时出池。登记以享受同样的区间校验。
     # 另外两个同批新增的键（degrade_cooldown / degrade_cooldown_max）是时长字符串，
@@ -2286,6 +2336,15 @@ def _sanitize_section(section: str, incoming: dict) -> dict:
             # 上游对非布尔值（字符串 / 0 / null）是启动报错，必须在这里拦住。
             if not isinstance(raw, bool):
                 raise ValueError('expiring_first 必须是布尔值（true / false）')
+            out[key] = raw
+        elif section == 'pool' and key == 'active_account_limit':
+            # 固定接单人数：0 关闭，1..100 开启；上游 validatePoolFlags 对非法值
+            # 直接拒绝热加载，这里先拦住同样的输入。
+            out[key] = _check_int(key, raw)
+        elif section == 'pool' and key == 'single_account':
+            # 上游对非布尔值（字符串 / 0 / null）是启动报错，必须在这里拦住。
+            if not isinstance(raw, bool):
+                raise ValueError('single_account 必须是布尔值（true / false）')
             out[key] = raw
         elif section == 'cooldown' and key == 'credit_exhausted':
             # 积分耗尽冷却（issue #78，我们自己的上游补丁 0004）：空 = 旧行为

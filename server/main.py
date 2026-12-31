@@ -28,7 +28,7 @@ from .routers import (
     proxies, settings, stats, system, tokens, upstreams, watchdog as watchdog_router,
 )
 from .services import (
-    accountlog, accountrisk, autoupdate, cooling, dailyplan, gatewaycors,
+    accountlog, accountrisk, activerotation, autoupdate, cooling, dailyplan, gatewaycors,
     modelpolicy, modelrecovery, pgsync, platformdraw, qoderaccountlog, renew,
     requestctx, tasklog, taskrun, watchdog,
 )
@@ -112,6 +112,8 @@ def _start_services() -> None:
     # 平台账号的每日自动抽奖（当前是 DuMate）：按平台设置的时间，
     # 检查哪些号还有抽奖次数，有就自动用完。默认开启（次数过期作废）。
     platformdraw.start_scheduler()
+    # 活跃账号周期轮换（默认关闭，需同时开启上游固定接单人数与 admin.enabled）
+    activerotation.start_scheduler()
     # 修正历史用量：Trae 平台的版本由账号决定，而旧代码只按模型名前缀判，
     # 国际版调用被记成了国内版（一次性，幂等）。
     try:
@@ -148,6 +150,7 @@ async def _stop_services() -> None:
     modelrecovery.stop_scheduler()
     dailyplan.stop_scheduler()
     platformdraw.stop_scheduler()
+    activerotation.stop_scheduler()
     accountlog.stop_collector()
     qoderaccountlog.stop_collector()
     pgsync.stop_scheduler()

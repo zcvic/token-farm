@@ -308,6 +308,8 @@ func NewHandler(cfg Config) *Handler {
 		h.mux.HandleFunc("POST /admin/accounts/{uid}/refresh-risk/clear", h.withAuth(h.adminClearRefreshRisk))
 		h.mux.HandleFunc("POST /admin/accounts/{uid}/refresh-risk/success", h.withAuth(h.adminRefreshRiskSuccess))
 		h.mux.HandleFunc("POST /admin/accounts/{uid}/models/{model}/available", h.withAuth(h.adminModelAvailable))
+		h.mux.HandleFunc("PUT /admin/accounts/active/{realm}", h.withAuth(h.adminSetActiveMembers))
+		h.mux.HandleFunc("GET /admin/accounts/active/{realm}", h.withAuth(h.adminGetActiveMembers))
 	}
 	h.mux.HandleFunc("GET /healthz", h.healthz)
 	return h
@@ -377,6 +379,7 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"accounts":            h.accountStatuses(),
 		"single_account":      h.cfg.Pool.SingleStatus(),
+		"active_accounts":     h.cfg.Pool.ActiveStatus(),
 		"prompt_reload":       h.cfg.PromptReload && h.cfg.ModelRules != nil,
 		"prompt_reload_error": h.cfg.PromptReload && h.cfg.ModelRules != nil && h.cfg.ModelRules.ReloadFailed(),
 		"total":               total,
