@@ -1949,6 +1949,11 @@ efresh_succeeded_at 改用 ccountTime 读取，
 #     credit_reserve 预检记录 modelWait 并输出 429；tool_search/probe/upstream_policy
 #     统一用 Throttled()。回归 `internal/upstream/model_busy_test.go`、
 #     `internal/server/model_busy_test.go`。
-#   · 仍留作候选：0113 剩余（session_preflight / directory_identity / active_accounts
-#     整合部分）、0116（会话同步 / 流式错误剩余部分）的网关主体与本地 fork 定制有
-#     冲突，需按语义手工移植。
+#   · 已按语义补取 0113（debc092a9b）的目录身份核对：
+#     `internal/pool/directory_identity.go` 在池锁外按文件建立索引（authDirectory），
+#     同 UID 多份文件时优先按原文件 fileID 核对，其次仅当同归属、只有一个未过期
+#     且凭据有效时才认定；冲突账号隔离（保留原禁用/冷却/接单状态）而非按删除处理，
+#     不改放宽 CreditReserve 重复保留限制；`pool.syncToDir` 接入 reconcileLocked；
+#     回归 `internal/pool/directory_identity_test.go`。
+#   · 仍留作候选：0113 剩余（session_preflight 预检整合）、0116（会话同步 / 流式
+#     错误剩余部分）的网关主体与本地 fork 定制有冲突，需按语义手工移植。
