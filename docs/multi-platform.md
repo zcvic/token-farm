@@ -1445,7 +1445,7 @@ Cline 的免费档有两处硬约束，都写在 `client.py` 里：`deepseek/` /
 | 付费 / 权益 | `https://api.trae.com.cn` | `https://grow-normal.traeapi.us` |
 | 用量（国际版） | 无（积分走付费接口） | `https://ug-normal.trae.ai`（US 备选 `api-us-east`，其余 `api-sg-central`） |
 | 签到 | `https://api.trae.cn` | 无（404） |
-| UA | `Trae CN/3.4.46` | `Trae/3.6.2` |
+| UA | `Trae CN/3.4.48` | `Trae/3.6.2` |
 
 - 对话：`POST /api/ide/v1/llm_raw_chat`，**服务端始终 SSE**。
 - 鉴权：`x-ide-token` + `Authorization: Cloud-IDE-JWT <token>`（国内版）；
@@ -1483,7 +1483,35 @@ Cline 的免费档有两处硬约束，都写在 `client.py` 里：`deepseek/` /
   却 200 正常出字。因此 CN 个人版账号默认先走 `agent_v3` 并保留 1 小时优先窗口
   （`_v3_hold`），失败再退回普通通道且 5 分钟内不重复撞两条路；`4011` 本身仍
   不冷却账号、不换号。
+- **新模型的「自定义模型」路由（agent-v3 4023 → is_custom_model + provider）**：
+  CN 3.4.48 客户端目录里的新模型（`glm-5.3` / `glm-5.4` / `glm-5.3-flash` /
+  `kimi-k3*` / `qwen4-max` / `qwen3.8-max` / `minimax-m4*` / `mimo-v2.6*` /
+  `step-5-preview` / `doubao-seed-2.2-turbo` / `deepseek-v4.1-flash*` …）**不在
+  上游 `batch_get_detail_param` 的预置配置表里**（实测该账号 17 个 function 去重
+  仅 73 个配置名，最新的只到 `glm-5.2`）。以 `config_name=<模型名>` 发
+  `create_agent_task` 一律回 `4023 model config not found for <模型>`；换
+  `<group>__<model>` 前缀、`__max` / `__dev` 后缀、`agent_type` / `function` /
+  `mode_type` / `agent_version`、`X-Helios` / `X-Medusa` 都无效（按名字查表）。
+  同一模型改发**自定义模型形态**（`is_custom_model: true` + `provider: <id>`）
+  即可正常出字：上游按 `provider + 模型名` 解析（`/api/ide/v1/providers` 25 个
+  provider、`batch_get_detail_param` 的 `custom_models` 给出
+  `provider//model` 全表，共 140 个模型 × 37 个 provider）。provider 必须**确实
+  托管该模型**——给不托管它的 provider，上游会换一个模型顶上（实测
+  `deepseek-v4.1-flash` + 非 `tokenpony` 会答「我是 Anthropic 的 Claude」）。
+  映射见 `server/platforms/trae/custom_models.py`：先把上游注册表读成
+  `{模型 → [provider…]}` 缓存（TTL 6 小时，`TF_TRAE_CUSTOM_REGISTRY_TTL` 可调），
+  注册表里没有的版本号按模型家族兜底（`glm-*`→`zai-plan`、`kimi-*`→`Kimi-CN`、
+  `qwen*`→`aliyuncs`、`minimax-*`→`MiniMax-cn`、`mimo-*`→`xiaomi-mimo`、
+  `doubao-*`→`volcengine-plan`、`step-*`→`tokenpony`、`deepseek-v4.1-*`→
+  `tokenpony`）。适配器在 agent-v3 首个 error 帧命中该 4023 时自动换自定义形态
+  重试一次并记住路由（`_custom_providers`），后续同模型直接走；`4023 model
+  config not found` 与 `4023 model is unknown` 分开识别，前者不换通道、也不
+  冷却账号。仍不可用（两种形态都 4023）：`Doubao-Seed-2.1-Pro` /
+  `Doubao-Seed-2.1-Turbo` / `Kuka-T` / `qwen-3.6-plus`。
 - 模型列表：`POST /api/ide/v1/model_list`（仅国内版；国际版 403，用本地目录）。
+  客户端 `model_list_map` 里的新模型来自 fusion 接口 `/api/ide/v1/get_model_list`
+  / `model_list_by_function`（3.4.48 起 trae-api-cn 与 api5-normal 均 404，网关
+  读本地快照即可）。
 
 ### 流结束判据（不要静默截断）
 
