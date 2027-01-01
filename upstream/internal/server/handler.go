@@ -901,12 +901,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		w = &sseCommitWriter{ResponseWriter: w}
 	}
 	// 11140 风控连坐暂停：本域同窗多号被限制时直接快速失败。
-	if d := h.restrict.remaining(realm); d > 0 {
-		secs := int(d.Seconds() + 0.999)
-		w.Header().Set("Retry-After", strconv.Itoa(secs))
-		writeOpenAIErrorHint(w, http.StatusServiceUnavailable, "account_restricted_hold",
-			fmt.Sprintf("upstream restricted several accounts recently (403 / code 11140); dispatch paused for %ds to avoid further bans — do not rotate accounts or retry in a loop", secs),
-			"wait for the restriction hold to expire or appeal to WorkBuddy; rotating accounts during a restriction wave gets more of them banned")
+	if h.restrictionHeld(w, realm) {
 		st.status = http.StatusServiceUnavailable
 		return
 	}

@@ -74,6 +74,11 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
 
 	st := &chatStat{start: start, model: bare, mode: imageMode(edit), toks: -1}
 	defer st.done()
+	// 11140 连坐暂停期内不再派发出图：这轮扫荡冲的是设备/出口（restrict.go）。
+	if h.restrictionHeld(w, realm) {
+		st.status = http.StatusServiceUnavailable
+		return
+	}
 	tried := map[string]bool{}
 	var guard creditChecks
 	var lastErr error
@@ -214,6 +219,7 @@ func (h *Handler) rejectMediaRequest(w http.ResponseWriter, a *auth.Auth, model 
 	}
 	// 某些端点会把明确的会话失效或账号限制装在 HTTP 200、400 或 404 中。
 	if upstream.StopAuthDispatch(ue.Kind) {
+		h.noteRestriction(a, ue.Kind, ue.Msg)
 		h.noteAuthFailure(a, ue, false, origin)
 		writeAuthFailure(w, ue)
 		return http.StatusServiceUnavailable
@@ -225,10 +231,15 @@ func (h *Handler) rejectMediaRequest(w http.ResponseWriter, a *auth.Auth, model 
 	}
 	if ue.StopsReplay() && !requestLevelFailFastKind(ue.Kind) {
 		h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, model, ue, origin.scope)
+		// 11140 判在设备/出口上：换下一个号等于把它也送进风控（restrict.go）。
+		h.noteRestriction(a, ue.Kind, ue.Msg)
 		return h.writeMediaFailure(w, a.NativeRealm(), model, ue)
 	}
 	if ue.Status != http.StatusBadRequest && ue.Status != http.StatusNotFound && !requestLevelFailFastKind(ue.Kind) {
 		h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, model, ue, origin.scope)
+		if h.noteRestriction(a, ue.Kind, ue.Msg) {
+			return h.writeMediaFailure(w, a.NativeRealm(), model, ue)
+		}
 		return 0
 	}
 	status := ue.Status
@@ -244,8 +255,16 @@ func (h *Handler) writeMediaFailure(w http.ResponseWriter, realm, model string, 
 	var ue *upstream.Error
 	switch {
 	case err == nil:
-		status, code = http.StatusServiceUnavailable, "no_account"
-		msg = "No account is available for this media request."
+		if reason, _ := h.cfg.Pool.Unavailability(realm, model); reason == "busy" {
+			// 号都是好的，只是每个号都跑满了 max_in_flight（等过一轮仍没腾出名额）。
+			// 与 chat 同码同状态：429 + Retry-After 是标准「过载，稍后重试」。
+			status, code = http.StatusTooManyRequests, "pool_busy"
+			msg = "all accounts are busy with in-flight requests; retry after a short wait"
+			setRetryAfter(w, 2*time.Second)
+		} else {
+			status, code = http.StatusServiceUnavailable, "no_account"
+			msg = "No account is available for this media request."
+		}
 	case errors.As(err, &ue):
 		setRetryAfter(w, ue.RetryAfter)
 		if explicitCreditRefusal(ue) {

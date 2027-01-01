@@ -418,6 +418,11 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 
 	st := &chatStat{start: start, model: bare, mode: "video", toks: -1}
 	defer st.done()
+	// 11140 连坐暂停期内不再拿号去提交（restrict.go，同 chat / 出图）。
+	if h.restrictionHeld(w, realm) {
+		st.status = http.StatusServiceUnavailable
+		return
+	}
 	tried := map[string]bool{}
 	var guard creditChecks
 	var lastErr error

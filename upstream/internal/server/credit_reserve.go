@@ -143,18 +143,17 @@ func (c *creditChecks) allow(ctx context.Context, h *Handler, a *auth.Auth, mode
 
 // Existing non-chat operations return only after a search or a submission
 // has finished. Release before handling the response (including video polls).
-// Media without a reserve keeps the original concurrency rules outside fixed mode.
+// Media occupies an in-flight slot like chat (#467): otherwise pool.max_in_flight
+// has no effect on image/video calls and concurrency is unbounded.
 func (c *creditChecks) submit(ctx context.Context, h *Handler, a *auth.Auth, search bool, model string, send func()) bool {
-	if search || a.CreditReserve != 0 || h.cfg.Pool.SingleAccountEnabled() {
-		release := h.cfg.Pool.Lease(a)
-		if release == nil {
-			if a.CreditReserve != 0 {
-				c.reject("busy")
-			}
-			return false
+	release := h.cfg.Pool.Lease(a)
+	if release == nil {
+		if a.CreditReserve != 0 {
+			c.reject("busy")
 		}
-		defer release()
+		return false
 	}
+	defer release()
 	if ctx.Err() != nil {
 		return false
 	}

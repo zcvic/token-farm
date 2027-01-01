@@ -103,7 +103,7 @@ func TestSingleAccountOldSessionStatusAndBusyMedia(t *testing.T) {
 	}
 	defer done()
 	w = postWithReserve(h, "/v1/images/generations", `{"model":"cn:hunyuan-image-alpha","prompt":"x"}`)
-	if w.Code != 503 || fake.sent.Load() != 1 {
+	if w.Code != 429 || fake.sent.Load() != 1 || !strings.Contains(w.Body.String(), "pool_busy") {
 		t.Fatalf("busy media %d %s", w.Code, w.Body)
 	}
 	get := func() map[string]any {
