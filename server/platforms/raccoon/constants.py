@@ -117,9 +117,9 @@ USER_AGENT = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
               'Chrome/131.0.0.0 Safari/537.36')
 
 # 桌面端「渲染器」接口（每日积分触发 / 显式领取等）会校验客户端头。安装版
-# 1.3.8（2026-12-29 构建，内置 box-agent-runtime 1.0.10）的
+# 1.3.9（2026-12-30 发布，内置 box-agent-runtime 1.0.10）的
 # `runtimeAdapter.getClientInfo()` 按 UA 归一出 `desktop-windows`，版本号声明
-# `v1.3.8`；`X-Client-Device-ID` 优先用客户端
+# `v1.3.9`；`X-Client-Device-ID` 优先用客户端
 # 自己的 `clientDeviceId`（见 desktop.read_device_id）。版本号只是声明，上游
 # 不按它做严格校验。1.3.6 另外在主进程 `clientRequestHeaders` / 诊断接口里
 # 给 API 请求附 `X-Client-Name=package.json clientName（raccoon-work）` /
@@ -127,9 +127,9 @@ USER_AGENT = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
 # `X-Client-Page`，但渲染器 `fetchWithAuth` 的 `createHeaders` 没有这一族
 # （见 docs/reference/raccoon-ref.txt）。
 CLIENT_PLATFORM = 'desktop-windows'
-CLIENT_VERSION = 'v1.3.8'
+CLIENT_VERSION = 'v1.3.9'
 # 主进程诊断头 / `runtime/hb` 用的原始版本串与产品名（不含 `v` 前缀）。
-CLIENT_VERSION_RAW = '1.3.8'
+CLIENT_VERSION_RAW = '1.3.9'
 CLIENT_DIAGNOSTIC_NAME = 'raccoon-work'
 # 日志 / host_client_info 里的完整平台标识，仅作记录。
 CLIENT_HOST_PLATFORM = 'desktop-windows-x64'
@@ -235,6 +235,19 @@ MODEL_RATE_LIMIT_COOLDOWN = 25 * 60
 # 响应正文里点名限流类型的字符串。业务码在 `error.code` 时可能是**字符串**
 # （`_code_of` 只认整数，读不到它），所以对 code/type/message 做子串匹配。
 MODEL_RATE_LIMIT_HINTS = ('user_model_rate_limited',)
+
+# 模型服务权限（2026-12-31 复核安装版 1.3.9 时真机实测）：
+#   · HTTP 403 + `error.code=200114`「当前请求无权访问模型服务」；
+#   · 本机个人账号（`pro_code_enabled=false` / `pro_office_enabled=false`）拉
+#     `GET /api/web/llm/v2/model_catalog` 恒回这个码，渲染器 / 对话两套头族结果
+#     一致；同一个 token 读 `user_info` / `balance` / `setting_info` / `tasks`
+#     全是 200 —— 说明是**账号没有模型服务权限**，不是登录态失效，也不是
+#     200108 / 200109 的账号风控（没有 Retry-After，上游文案也没提异常调用）。
+#   · 只换号可能换到有权限的账号；重登 / 等一会儿 / 重试都没用。因此保留 403
+#     语义、给专门错误码，**不能**标成 401（会把账号误摘出号池），也**不能**
+#     当归一化 429 去冷却。
+MODEL_ACCESS_DENIED_CODE = 200114
+MODEL_ACCESS_DENIED_CODES = {MODEL_ACCESS_DENIED_CODE}
 
 AUTH_CODES = {200003}
 LOGIN_EXPIRED_CODES = {200035, 200822}

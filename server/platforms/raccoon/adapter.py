@@ -134,6 +134,10 @@ class RaccoonAdapter(PlatformAdapter):
         self._swrr: dict[str, float] = {}
         self._affinity = SessionAffinity()
         self._model_meta: dict[str, dict] = {}
+        # 最近一次拉在线目录的失败（`None` = 最近一次成功 / 没拉过）。目录拉不
+        # 下来时，未知模型的判定要按「上游到底怎么了」给消息，而不是笼统说
+        # 「小浣熊没有这个模型」。
+        self._catalog_error: PlatformError | None = None
 
     # ── 内部工具 ──────────────────────────────────────────
     def _lock(self, account_id: str) -> asyncio.Lock:
@@ -1112,7 +1116,12 @@ class RaccoonAdapter(PlatformAdapter):
         对齐 1.3.3 `hostedModels.js`：目录请求 401 时用同一账号强制刷新
         一次 access token 再试一次（只重试一次，且仅当账号有 refresh
         token——仅有 access 的安装版账号刷新不了，直接换下一个）。
+
+        1.3.9 起官方客户端在 401 / 403 时清掉**本账号**那份目录缓存；本仓的
+        目录缓存是全局的（多账号共用），单个账号被拒不代表缓存过期，所以
+        不清——只把最后一次失败记在 `_catalog_error` 上，供未知模型判定用。
         """
+        last_error: PlatformError | None = None
         for account in store.list_accounts():
             if not (self._access_of(account) or self._refresh_of(account)):
                 continue
@@ -1132,10 +1141,13 @@ class RaccoonAdapter(PlatformAdapter):
                         account, proxy=proxy, force=True)
                     models = await client.fetch_catalog(
                         access, proxy=proxy, timeout=timeout)
-            except PlatformError:
+            except PlatformError as exc:
+                last_error = exc
                 continue
             if models:
+                self._catalog_error = None
                 return models
+        self._catalog_error = last_error
         return []
 
     async def list_models(self, *, refresh: bool = False) -> list[dict]:
@@ -1429,6 +1441,12 @@ class RaccoonAdapter(PlatformAdapter):
         known = {str(item.get('id') or '').strip().lower()
                  for item in self._all_models() if item.get('id')}
         if known and text.lower() not in known:
+            # 目录拉不下来（账号没有模型服务权限）时，说「没有这个模型」是误导：
+            # 模型名可能根本没问题，是这个账号用不了模型服务。把上游那次失败
+            # 原样抛出去，用户才知道该换账号而不是改模型名。
+            error = self._catalog_error
+            if error is not None and error.code == 'model_access_denied':
+                raise error
             raise PlatformError(f'小浣熊没有模型 {text}', status=400,
                                 code='model_not_found')
 
@@ -1523,6 +1541,9 @@ class RaccoonAdapter(PlatformAdapter):
                 if self._cool_down(uid, exc, model):
                     continue
                 if exc.status == 403:
+                    # 403 不是登录失效，也不冷却：`model_access_denied`（200114，
+                    # 账号没有模型服务权限）换号仍可能找到有权限的账号；其它 403
+                    # 同理只换号。候选全失败时 last_error 原样上抛。
                     continue
                 raise
             except BaseException:

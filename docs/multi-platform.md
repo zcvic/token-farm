@@ -1365,7 +1365,7 @@ Cline 是同一个问题、同一个做法：access token 约 10 分钟且由适
 | Cline | 无 | 无 | 有（refresh token） | 余额不足由 402 `insufficient_credits` 表达 |
 | 豆包 | 有 | 有（额度汇总） | 无 | Cookie 无 refresh；额度来自 `window_limits` 汇总，401 换号、429/5xx 按设置冷却 |
 | 灵犀 | 有（每日签到） | 有（智点 + 赠送批次） | 无 | Cookie 无 refresh；余额来自 `credits/balance`，15 天内到期批次单列；401 换号、429/5xx 按设置冷却 |
-| 商汤小浣熊 | 有（触发每日积分） | 有（积分 + 明细） | 有（一次性 refresh） | 余额来自 `points/v1/balance`；签到靠桌面端 `setting_info` 触发后核对账单；401 换号、200108 按 25 分钟冷却 |
+| 商汤小浣熊 | 有（触发每日积分） | 有（积分 + 明细） | 有（一次性 refresh） | 余额来自 `points/v1/balance`；签到靠桌面端 `setting_info` 触发后核对账单；401 / 403（无模型服务权限）换号、200108 按 12 小时冷却 |
 | 华为云 CodeArts 码道 | 有（`/v1/ops/*` 三步） | 有（套餐剩余 / 总额 / 已用，`/snap-manager/v1/statistics/plugin`） | 有（一次性 refresh + DPoP） | 签到所得直接并入主余额；余额接口正常但没有套餐指标时才退回累计领取量，接口失败时保留上次真实余额并标旧；签到 claim 成功才算数；401 换号、429 冷却 |
 | AutoClaw | 有（`daily_signin`，按任务列表判断） | 有（钱包 `total_balance`） | 有（一次性 refresh） | 余额来自 `/agent-assetmgr/api/v2/wallets`；国内站可能没有签到任务，这时返回「没有可签到的任务」而不是失败；`810000` 只冷却「账号 + 模型」 |
 
@@ -2566,9 +2566,10 @@ API，协议事实来自其网页 / 桌面客户端共用的私有后端，核�
 `haoxinyu1/xiaohuanxiong2api`（协议主体，Go）、
 `flying-dragon-ai/pi-provider-xhx`（v1 / v2 差异、OAuth、思考档位）、
 `zhlcba/dsh-raccoon-connect`（实测头、目录、对话、刷新、识图、风控）与
-`RobbsLuo/Coding2API`（网页 JWT 交叉核对）。2026-12-17 又按本机安装版
-**1.3.3**（asar 解包 + 真机日志）复核了目录解析、展示 / 计费字段、领取校验与
-请求头族，客户端版本头随之更新为 `v1.3.3`。取用范围与「有意不跟」见
+`RobbsLuo/Coding2API`（网页 JWT 交叉核对）。此后又按本机安装版 **1.3.3**
+（asar 解包 + 真机日志）、**1.3.8**、**1.3.9**（asar 解包 + 只读真机探测）逐版
+复核目录解析、展示 / 计费字段、领取校验与请求头族；协议本身各版一致，客户端
+版本头随之更新为 `v1.3.9`。取用范围与「有意不跟」见
 `docs/reference/raccoon-ref.txt`。
 
 ### 16.1 凭据与导入
@@ -2598,7 +2599,7 @@ API，协议事实来自其网页 / 桌面客户端共用的私有后端，核�
 - 请求头默认只带 `Content-Type` / `Accept` / `User-Agent`（Chrome 131
   Windows）/ `X-Org-Code`（个人版空）/ `X-Raccoon-Language: zh`，少带指纹；
   桌面端专用接口（每日积分触发、显式领取）另补 `X-Client-Platform` /
-  `X-Client-Version`（`v1.3.3`，与安装版 1.3.3 对齐）/ `X-Client-Device-ID`。
+  `X-Client-Version`（`v1.3.9`，与安装版 1.3.9 对齐）/ `X-Client-Device-ID`。
   模型目录是主进程请求，1.3.3 只带 `Authorization` + `X-Org-Code`，本仓同样
   不带 `X-Client-*`（多带浏览器 UA / `X-Raccoon-Language` 实测无害）。
   **对话是另一套头**（由 box-agent-runtime 的 OpenAI SDK 拼），带
@@ -2658,7 +2659,7 @@ API，协议事实来自其网页 / 桌面客户端共用的私有后端，核�
 
 在线目录是 `GET /api/web/llm/v2/model_catalog`，口径对齐安装版 **1.3.3** 的
 `normalizeLocalAgentRoutingCatalog`（`localAgentModelRoutingCore.js`）与
-`hostedModelPresentation`：
+`hostedModelPresentation`（1.3.8 / 1.3.9 逐条复核，解析与字段已无变化）：
 
 - 要求 `code === 0`；取 `data.categories` 里**第一条** `type === "chat"` 的
   分类，只解析它的 `models[]`。**没有 chat 分类就没有目录**（返回空表）。早先
@@ -2700,14 +2701,17 @@ API，协议事实来自其网页 / 桌面客户端共用的私有后端，核�
   标签已经和实测对齐（`sn-glm-5-3` 不再标 vision，其他视觉模型都带 vision），
   表仍保留：旧缓存 / 上游回滚可能重新给出错标签。
 
-目录请求本身（1.3.3 `hostedModels.js`）：超时 10s，**只有超时**重试一次
-（间隔 500ms），其它网络错误直接失败；HTTP 401 时用同一账号强制刷新一次
-access token 再试（`_live_models` 只在账号有 refresh token 时才重试），
-401/403 清掉该 key 的目录缓存。`!response.ok` 直接抛错，解析返回 null 时按
-「内置模型目录暂不可用」处理。
+目录请求本身（1.3.3 `hostedModels.js`，1.3.9 复核不变）：超时 10s，**只有超时**
+重试一次（间隔 500ms），其它网络错误直接失败；HTTP 401 时用同一账号强制刷新
+一次 access token 再试（`_live_models` 只在账号有 refresh token 时才重试）。
+客户端在 401 / 403 时会清掉**本账号**那份目录缓存；本仓的目录缓存是多账号
+共用的全局缓存，单个账号被拒（例如没有模型服务权限）不代表缓存过期，所以
+**不清**，只记下这次失败用于未知模型的判定。`!response.ok` 直接抛错，解析
+返回 null 时按「内置模型目录暂不可用」处理。
 
 读不到目录时回退 `constants.DEFAULT_MODELS`：**2026-12-14 安装版 1.3.2 的 11
-条真机快照**（1.3.3 复核时未重新抓真机目录，兜底仍是这份），含三条
+条真机快照**（1.3.3 / 1.3.8 / 1.3.9 复核时都没能重新抓真机目录——本机账号
+没有模型服务权限，目录恒回 403 `200114`，所以兜底仍是这份），含三条
 `visible=false` 的内建 agent 路由位（`raccoon-090dd3` / `raccoon-19b265` /
 `raccoon-405a1c`，仍可调用）与客户端 `config.yaml` 当前的默认模型
 `sn-deepseek-v4-1-flash-1017`。已下线 / 已改名的 `sn-deepseek-v4-pro`、
@@ -2729,8 +2733,13 @@ access token 再试（`_live_models` 只在账号有 refresh token 时才重试�
 
 - 余额 = `GET /api/web/points/v1/balance` →
   `data.{available_points,daily_points,monthly_points,reward_points,topup_points}`
-  （数字或字符串，统一转数值）。`credits()` 返回 `credits` / `remain` /
-  `daily_points` / `monthly_points` 等，默认 60 秒缓存。
+  （数字或字符串，统一转数值）。1.3.9 真机的 `data` 还多了
+  `total_chargeable_points`（可计费总额，个人账号等于 `available_points`）、
+  `enterprise_topup_points`（企业共享充值分）、`enterprise_reserved` /
+  `topup_frozen`（充值池冻结）、`owner_type`（个人是 `users`）/ `owner_id`；
+  这些字段原样透传，**主余额仍以 `available_points` 为准**。
+  `credits()` 返回 `credits` / `remain` / `daily_points` / `monthly_points` 等，
+  默认 60 秒缓存。
 - 明细 = `GET /api/web/points/v2/bills?paging.limit=&type=income[&cursor=]`
   （官方客户端 1.3.2 起走 v2 + cursor，1.3.3 不变；v1 `.../points/v1/bills`
   仍可用、字段相同，本仓 v2 优先、404/405 才退回 v1），列表在 `data.items[]`，
@@ -2821,6 +2830,16 @@ access token 再试（`_live_models` 只在账号有 refresh token 时才重试�
 账号级风控 `200108` 按 12h 冷却、`200109` 按 3h（换号 / 换模型 / 重登都无效）；
 积分耗尽按 402 冻 10 分钟。`min_credits` / `credit_meter`
 不适用：上游每请求扣固定 1 分，账单延迟归账，无法按本次对话精确计量。
+
+**403「当前请求无权访问模型服务」不是登录失效，也不是限流**：1.3.9 真机上，
+没有开通模型服务权限的账号拉模型目录恒回
+`HTTP 403 + {"error":{"code":200114,"message":"当前请求无权访问模型服务"}}`，
+而同一个账号读余额 / 用户信息 / 签到状态全都正常（200）。所以它**换号能解决
+、重登和等待都没用**：本仓对它给独立的 `model_access_denied` 错误码，
+**只换号、不冷却、不摘出号池**（标 401 会把好账号误摘掉，当 429 会去冷却一个
+本来换个号就能用的账号）。所有账号都没权限时，把上游那句原样返回，
+而不是笼统报「没有可用账号」。同一个原因也会影响模型名校验：目录拉不下来时
+不再说成「小浣熊没有这个模型」，而是提示该账号没有模型服务权限。
 
 **模型级限流与账号级风控要分开**：`user_model_rate_limited` 是账号×模型的频率
 窗口（恢复中位约 25 分钟），不是封号。早先它落进「普通 429」分支、只冻 60 秒，

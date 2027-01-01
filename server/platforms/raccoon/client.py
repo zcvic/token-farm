@@ -324,8 +324,9 @@ def classify(status: int, payload: object,
     账号级风控 200108 / 200109 映射成 429 并按实测时长给足冷却（换模型、
     重试都没用）；模型级限流 `user_model_rate_limited` 同样按 429 处理，但
     冷却取账号×模型频率窗口的中位数（25 分钟），而不是普通 429 的几十秒——
-    按几十秒冻会解冻即再撞窗口，表现就是账号「频繁进入冷却」；其余 4xx 按
-    参数错误。
+    按几十秒冻会解冻即再撞窗口，表现就是账号「频繁进入冷却」；200114
+    保留 403 语义但给独立错误码 `model_access_denied`（账号没有模型服务
+    权限，换号可能解决、重登/冷却无效）；其余 4xx 按参数错误。
     """
     code = _code_of(payload)
     message = _message_of(payload) or fallback
@@ -342,6 +343,16 @@ def classify(status: int, payload: object,
     if code in C.LOGIN_EXPIRED_CODES:
         return PlatformError(message, status=401, code='login_expired',
                              payload=payload)
+    # 模型服务无权限（1.3.9 真机实测：HTTP 403 + `error.code=200114`「当前请求
+    # 无权访问模型服务」）：账号没有小浣熊模型服务权限，不是登录失效（同 token
+    # 读余额 / 用户信息仍然 200），也不是 200108/200109 账号风控（无 Retry-After、
+    # 文案不涉异常调用），更不是限流。保留 403 语义 + 独立错误码，交给适配器换号；
+    # 不要落到 401（会把账号误摘出号池），也不要当 429 去冷却。
+    if code in C.MODEL_ACCESS_DENIED_CODES:
+        return PlatformError(
+            f'{message}（该账号没有小浣熊模型服务权限，'
+            '请换一个已开通模型服务的账号）',
+            status=403, code='model_access_denied', payload=payload)
     # 1.3.6 IAM 业务错误（200901~200905）：主进程 accountRequests 归为
     # `service` 业务错误，渲染器 200901 会走 IAM confirm；**不是**登录失效，
     # 不能标 401（否则账号会被误标失效摘出号池）。保留 payload 给调用方判断。
@@ -1686,6 +1697,17 @@ async def balance(token: str, *, proxy: str | None = None,
         'monthly_points': _point(data.get('monthly_points')),
         'reward_points': _point(data.get('reward_points')),
         'topup_points': _point(data.get('topup_points')),
+        # 1.3.9 真机（2026-12-31）新增字段：`total_chargeable_points` 是可计费
+        # 总额（个人账号等于 available_points），`enterprise_topup_points` 是企业
+        # 共享充值分，`topup_frozen` 表示充值池冻结，`owner_type` / `owner_id`
+        # 标明余额归属（个人是 `users` + 数字 id）。都原样透传，不影响主余额
+        # `available_points`。
+        'total_chargeable_points': _point(data.get('total_chargeable_points')),
+        'enterprise_topup_points': _point(data.get('enterprise_topup_points')),
+        'enterprise_reserved': bool(data.get('enterprise_reserved')),
+        'topup_frozen': bool(data.get('topup_frozen')),
+        'owner_type': str(data.get('owner_type') or ''),
+        'owner_id': data.get('owner_id'),
         'raw': data,
     }
 

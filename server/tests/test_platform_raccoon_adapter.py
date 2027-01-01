@@ -827,6 +827,40 @@ class RaccoonProtocolTest(unittest.TestCase):
         self.assertIsNone(error.retry_after)
         self.assertFalse(client.is_risk_control(error))
 
+    def test_classify_200114_is_model_access_denied(self) -> None:
+        """1.3.9 真机：403 + `error.code=200114`「当前请求无权访问模型服务」。
+
+        这是**账号没有模型服务权限**：同 token 读余额 / 用户信息仍是 200，
+        上游也没给 `Retry-After`、文案不涉异常调用。所以既不是登录失效
+        （标 401 会把账号误摘出号池），也不是 200108/200109 账号风控
+        （标 429 会去冷却一个换号就能解决的账号）。
+        """
+        payload = {'error': {'code': 200114,
+                             'message': '当前请求无权访问模型服务',
+                             'type': 'invalid_request_error'}}
+        error = client.classify(403, payload)
+        self.assertIsNotNone(error)
+        assert error is not None
+        self.assertEqual(error.status, 403)
+        self.assertEqual(error.code, 'model_access_denied')
+        self.assertIn('当前请求无权访问模型服务', error.message)
+        # 不当成登录失效，也不当成风控 / 限流。
+        self.assertNotEqual(error.status, 401)
+        self.assertFalse(client.is_risk_control(error))
+        self.assertFalse(client.is_model_rate_limited(error))
+        self.assertIsNone(error.retry_after)
+        # 额度类冷却口径也不认它（不是积分耗尽）。
+        from server.platforms import creditcooling  # noqa: PLC0415
+        self.assertFalse(creditcooling.is_quota_failure(error))
+
+    def test_classify_200114_is_not_confused_with_plain_403(self) -> None:
+        """没有 200114 的普通 403 仍按 `forbidden` 归一。"""
+        error = client.classify(403, {'error': {'message': 'forbidden'}})
+        self.assertIsNotNone(error)
+        assert error is not None
+        self.assertEqual(error.status, 403)
+        self.assertEqual(error.code, 'forbidden')
+
     def test_model_rate_limit_cools_for_the_measured_window(self) -> None:
         """模型级限流不是普通 429：按 25 分钟窗口冷却，且不算账号风控。
 
@@ -1114,6 +1148,51 @@ class RaccoonProtocolTest(unittest.TestCase):
         self.assertTrue(out['granted'])
         self.assertFalse(out['daily_claim']['enabled'])
         self.assertEqual(out['daily_claim']['status'], '')
+
+    def test_balance_reads_1_3_9_new_point_fields(self) -> None:
+        """1.3.9 真机（2026-12-31）余额新增可计费总额 / 企业充值分 / 归属字段。"""
+
+        async def fake_request(method, url, **kwargs):
+            return httpx.Response(200, json={
+                'biz_code': 'OK', 'code': 0, 'message': 'success',
+                'data': {
+                    'available_points': 7452, 'daily_points': 1452,
+                    'monthly_points': 0, 'reward_points': 6000,
+                    'topup_points': 0, 'enterprise_topup_points': 0,
+                    'total_chargeable_points': 7452,
+                    'enterprise_reserved': False, 'topup_frozen': False,
+                    'owner_type': 'users', 'owner_id': 8178311,
+                }})
+
+        with mock.patch.object(client, '_request', new=fake_request):
+            out = asyncio.run(client.balance('tok'))
+        self.assertEqual(out['available_points'], 7452)
+        self.assertEqual(out['daily_points'], 1452)
+        self.assertEqual(out['total_chargeable_points'], 7452)
+        self.assertEqual(out['enterprise_topup_points'], 0)
+        self.assertFalse(out['topup_frozen'])
+        self.assertFalse(out['enterprise_reserved'])
+        self.assertEqual(out['owner_type'], 'users')
+        self.assertEqual(out['owner_id'], 8178311)
+        # 原始字段仍然保留，调用方要自己看别的字段时不用再改上游。
+        self.assertEqual(out['raw']['owner_type'], 'users')
+
+    def test_balance_keeps_available_points_when_new_fields_are_absent(
+            self) -> None:
+        """老账号没有新字段时不能把主余额弄丢。"""
+
+        async def fake_request(method, url, **kwargs):
+            return httpx.Response(200, json={
+                'code': 0, 'data': {
+                    'available_points': 1200, 'daily_points': 300,
+                    'monthly_points': 0, 'reward_points': 0,
+                    'topup_points': 0}})
+
+        with mock.patch.object(client, '_request', new=fake_request):
+            out = asyncio.run(client.balance('tok'))
+        self.assertEqual(out['available_points'], 1200)
+        self.assertEqual(out['total_chargeable_points'], 0)
+        self.assertEqual(out['owner_type'], '')
 
     def test_daily_claim_sends_token_and_captcha(self) -> None:
         seen: dict = {}
@@ -1763,7 +1842,7 @@ class RaccoonProtocolTest(unittest.TestCase):
         headers = first['headers']
         self.assertEqual(headers['X-Client-Name'], C.CLIENT_DIAGNOSTIC_NAME)
         self.assertEqual(headers['X-Client-Version'], C.CLIENT_VERSION_RAW)
-        self.assertEqual(headers['X-Client-Version'], '1.3.8')
+        self.assertEqual(headers['X-Client-Version'], '1.3.9')
         self.assertEqual(headers['X-Client-Platform'], C.CLIENT_PLATFORM)
         self.assertEqual(headers['X-Client-Channel'], 'official')
         self.assertEqual(headers['X-Org-Code'], 'acme')
@@ -3358,6 +3437,81 @@ class RaccoonAdapterTest(unittest.TestCase):
         exc = PlatformError('expired', status=401, code='auth_expired')
         self.assertFalse(self.adapter._cool_down('rc_1', exc))
         self.assertFalse(store.read_account('rc_1').get('coolingUntil'))
+
+    def test_model_access_denied_switches_account_without_cooling(self) -> None:
+        """200114（账号无模型服务权限）：换号，不冷却，也不摘出号池。
+
+        账号本身是好的（余额 / 用户信息照常读），只是这个账号没开通模型服务。
+        冻结它没用——过一会儿还是同样的 403；标 401 更糟，会把账号误摘出号池。
+        """
+        self._seed()
+        self._seed(uid='rc_2')
+        runtime_settings.save('raccoon', {'request_interval': 0})
+        tried: list[str] = []
+
+        async def fake_chat(account, access, body, *, base, proxy, timeout):
+            tried.append(str(account.get('uid') or ''))
+            if len(tried) == 1:
+                raise client.classify(403, {
+                    'error': {'code': 200114,
+                              'message': '当前请求无权访问模型服务'}})
+            return {'id': 'cmpl-1', 'model': body.get('model'),
+                    'choices': [{'message': {'role': 'assistant',
+                                              'content': 'ok'},
+                                 'finish_reason': 'stop'}],
+                    'usage': {}}
+
+        with mock.patch.object(self.adapter, '_token_for',
+                               new=self._fake_token), \
+                mock.patch.object(client, 'chat', new=fake_chat):
+            out = asyncio.run(self.adapter.chat(
+                'sn-glm-5-3', {'messages': [{'role': 'user', 'content': 'hi'}]}))
+        self.assertEqual(len(tried), 2, '第一个账号 403 后应换下一个账号')
+        self.assertEqual(out.payload['choices'][0]['message']['content'], 'ok')
+        # 没有冷却、账号也没被标失效。
+        for uid in ('rc_1', 'rc_2'):
+            raw = store.read_account(uid)
+            self.assertFalse(raw.get('coolingUntil'))
+            self.assertFalse(raw.get('disabled'))
+
+    def test_model_access_denied_on_all_accounts_surfaces_reason(self) -> None:
+        """所有账号都没权限时，把上游那句原样抛出去（而不是 503 没账号）。"""
+        self._seed()
+        runtime_settings.save('raccoon', {'request_interval': 0})
+
+        async def fake_chat(account, access, body, *, base, proxy, timeout):
+            raise client.classify(403, {
+                'error': {'code': 200114,
+                          'message': '当前请求无权访问模型服务'}})
+
+        with mock.patch.object(self.adapter, '_token_for',
+                               new=self._fake_token), \
+                mock.patch.object(client, 'chat', new=fake_chat):
+            with self.assertRaises(PlatformError) as ctx:
+                asyncio.run(self.adapter.chat(
+                    'sn-glm-5-3', {'messages': [{'role': 'user',
+                                                 'content': 'hi'}]}))
+        self.assertEqual(ctx.exception.status, 403)
+        self.assertEqual(ctx.exception.code, 'model_access_denied')
+        self.assertIn('当前请求无权访问模型服务', ctx.exception.message)
+
+    def test_catalog_403_200114_is_not_reported_as_unknown_model(self) -> None:
+        """目录拉不下来是因为账号没权限，不能说成「小浣熊没有这个模型」。"""
+        self._seed()
+
+        async def fake_fetch(token, **kwargs):
+            raise client.classify(403, {
+                'error': {'code': 200114,
+                          'message': '当前请求无权访问模型服务'}})
+
+        with mock.patch.object(self.adapter, '_token_for',
+                               new=self._fake_token), \
+                mock.patch.object(client, 'fetch_catalog', new=fake_fetch):
+            asyncio.run(self.adapter._live_models(timeout=5))
+            with self.assertRaises(PlatformError) as ctx:
+                self.adapter._assert_known_model('sn-brand-new-model')
+        self.assertEqual(ctx.exception.code, 'model_access_denied')
+        self.assertEqual(ctx.exception.status, 403)
 
 
 class RaccoonDesktopImportTest(unittest.TestCase):
