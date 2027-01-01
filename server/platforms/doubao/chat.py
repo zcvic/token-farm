@@ -408,6 +408,8 @@ _NO_BUILTIN_TOOL_TAIL_TOOLS = (
 # 客户端执行。旧的 `{"tool_calls":[...]}` JSON 形态继续兼容（参考实现同思路）。
 TOOL_CALL_OPEN = '<doubao_tool_call>'
 TOOL_CALL_CLOSE = '</doubao_tool_call>'
+MALFORMED_TOOL_CALL_NOTICE = (
+    '[工具调用解析失败：模型输出的工具调用参数格式异常，请重试]')
 TOOL_INSTRUCTION = """[工具调用协议]
 你可以使用客户端声明的以下工具（由客户端执行，不是豆包内置工具）：
 {tools}
@@ -642,6 +644,338 @@ def _extract_json_envelope(text: str) -> str:
     return text[start:end + 1].strip()
 
 
+def _next_non_ws(text: str, index: int) -> int:
+    while index < len(text) and text[index] in ' \t\r\n':
+        index += 1
+    return index
+
+
+def _scan_json_string(text: str, start: int) -> tuple[int, bool]:
+    """扫描开引号到闭合引号，返回闭合后的索引与是否闭合成功。"""
+    if start >= len(text) or text[start] != '"':
+        return start, False
+    escaped = False
+    for index in range(start + 1, len(text)):
+        ch = text[index]
+        if escaped:
+            escaped = False
+            continue
+        if ch == '\\':
+            escaped = True
+            continue
+        if ch == '"':
+            return index + 1, True
+    return len(text), False
+
+
+def _escape_inner_quotes(text: str) -> str:
+    """按 JSON 容器栈上下文，把字符串值内未转义的双引号转义为 \\"。
+
+    只处理模型漏转义英文引号的情况（如 ``echo "hi"``）；合法 JSON 与
+    已转义的历史不受影响。数组元素判定与 Go 参考实现一致。
+    """
+    out: list[str] = []
+    stack: list[str] = []
+    in_str = False
+    escaped = False
+    expect_key = False
+    cur_is_key = False
+    changed = False
+    i = 0
+    size = len(text)
+    while i < size:
+        ch = text[i]
+        if not in_str:
+            out.append(ch)
+            if ch == '{':
+                stack.append('{')
+                expect_key = True
+            elif ch == '[':
+                stack.append('[')
+                expect_key = False
+            elif ch in '}]':
+                if stack:
+                    stack.pop()
+                expect_key = False
+            elif ch == ':':
+                expect_key = False
+            elif ch == ',':
+                expect_key = bool(stack and stack[-1] == '{')
+            elif ch == '"':
+                in_str = True
+                escaped = False
+                cur_is_key = expect_key
+            i += 1
+            continue
+        if escaped:
+            out.append(ch)
+            escaped = False
+            i += 1
+            continue
+        if ch == '\\':
+            out.append(ch)
+            escaped = True
+            i += 1
+            continue
+        if ch != '"':
+            out.append(ch)
+            i += 1
+            continue
+        top = stack[-1] if stack else ''
+        is_close = False
+        j = _next_non_ws(text, i + 1)
+        if j >= size:
+            is_close = True
+        else:
+            nxt = text[j]
+            if nxt == ':':
+                is_close = cur_is_key or not top
+            elif nxt == ',':
+                k = _next_non_ws(text, j + 1)
+                if top == '{':
+                    if k >= size or text[k] == '}':
+                        is_close = True
+                    elif text[k] == '"':
+                        end, closed = _scan_json_string(text, k)
+                        if not closed:
+                            is_close = True
+                        else:
+                            m = _next_non_ws(text, end)
+                            if m < size and text[m] in ':}':
+                                is_close = True
+                elif top == '[':
+                    if k >= size:
+                        is_close = True
+                    else:
+                        c = text[k]
+                        if (c in '"{[-' or c.isdigit()
+                                or c in 'tfn]'):
+                            is_close = True
+                else:
+                    is_close = True
+            elif nxt == '}':
+                if top in ('{', ''):
+                    k = _next_non_ws(text, j + 1)
+                    if k >= size or text[k] in ',}]':
+                        is_close = True
+            elif nxt == ']':
+                if top in ('[', ''):
+                    k = _next_non_ws(text, j + 1)
+                    if k >= size or text[k] in ',}]':
+                        is_close = True
+        if is_close:
+            out.append('"')
+            in_str = False
+            cur_is_key = False
+        else:
+            out.append('\\"')
+            changed = True
+        i += 1
+    return ''.join(out) if changed else text
+
+
+def _strip_dangling_keys(text: str) -> str:
+    """移除对象中无值的悬空键（``,"能力"}`` / ``{"能力"}`` / ``,"x":}``），
+    不修改字符串内部与数组元素。"""
+    out: list[str] = []
+    stack: list[dict] = []
+    changed = False
+    i = 0
+    size = len(text)
+    while i < size:
+        ch = text[i]
+        if not stack or stack[-1].get('kind') != '{':
+            if ch == '"':
+                end, _ = _scan_json_string(text, i)
+                out.append(text[i:end])
+                i = max(end, i + 1)
+                continue
+            out.append(ch)
+            if ch == '{':
+                stack.append({'kind': '{', 'expect_key': True,
+                              'wrote_entry': False, 'saw_comma': False})
+            elif ch == '[':
+                stack.append({'kind': '[', 'expect_key': False,
+                              'wrote_entry': False, 'saw_comma': False})
+            elif ch in '}]':
+                if stack:
+                    stack.pop()
+            i += 1
+            continue
+        top = stack[-1]
+        if top.get('expect_key'):
+            if ch in ' \t\r\n':
+                out.append(ch)
+                i += 1
+                continue
+            if ch == ',':
+                changed = True
+                top['saw_comma'] = top['wrote_entry']
+                i += 1
+                continue
+            if ch == '}':
+                if top['saw_comma']:
+                    changed = True
+                    top['saw_comma'] = False
+                out.append('}')
+                stack.pop()
+                i += 1
+                continue
+            if ch == '"':
+                end, closed = _scan_json_string(text, i)
+                if not closed:
+                    if top['saw_comma']:
+                        out.append(',')
+                        top['saw_comma'] = False
+                    out.append(text[i:end])
+                    i = max(end, i + 1)
+                    continue
+                j = _next_non_ws(text, end)
+                if j < size and text[j] == ':':
+                    k = _next_non_ws(text, j + 1)
+                    if k >= size or text[k] in '},':
+                        changed = True
+                        if k < size and text[k] == ',':
+                            top['saw_comma'] = top['wrote_entry']
+                            i = k + 1
+                        else:
+                            i = max(k, i + 1)
+                        continue
+                    if top['saw_comma']:
+                        out.append(',')
+                        top['saw_comma'] = False
+                    out.append(text[i:j + 1])
+                    top['wrote_entry'] = True
+                    top['expect_key'] = False
+                    i = j + 1
+                    continue
+                if j >= size or text[j] in ',}':
+                    changed = True
+                    if j < size and text[j] == ',':
+                        top['saw_comma'] = top['wrote_entry']
+                        i = j + 1
+                    else:
+                        i = max(j, i + 1)
+                    continue
+                if top['saw_comma']:
+                    out.append(',')
+                    top['saw_comma'] = False
+                out.append(text[i:end])
+                top['wrote_entry'] = True
+                top['expect_key'] = False
+                i = max(end, i + 1)
+                continue
+            if top['saw_comma']:
+                out.append(',')
+                top['saw_comma'] = False
+            out.append(ch)
+            top['expect_key'] = False
+            i += 1
+            continue
+        if ch == '"':
+            end, _ = _scan_json_string(text, i)
+            out.append(text[i:end])
+            i = max(end, i + 1)
+            continue
+        if ch == '{':
+            out.append('{')
+            stack.append({'kind': '{', 'expect_key': True,
+                          'wrote_entry': False, 'saw_comma': False})
+        elif ch == '[':
+            out.append('[')
+            stack.append({'kind': '[', 'expect_key': False,
+                          'wrote_entry': False, 'saw_comma': False})
+        elif ch == ',':
+            top['saw_comma'] = top['wrote_entry']
+            top['expect_key'] = True
+        elif ch == '}':
+            if top['saw_comma']:
+                changed = True
+                top['saw_comma'] = False
+            out.append('}')
+            stack.pop()
+        else:
+            out.append(ch)
+        i += 1
+    return ''.join(out) if changed else text
+
+
+def _unescape_layer(text: str) -> str:
+    """剥掉一层文本转义包裹（\\"→"、\\\\→\\、\\n/\\r/\\t→空白）。"""
+    if '\\' not in text:
+        return text
+    out: list[str] = []
+    i = 0
+    size = len(text)
+    while i < size:
+        ch = text[i]
+        if ch == '\\' and i + 1 < size:
+            nxt = text[i + 1]
+            if nxt in '"\\':
+                out.append(nxt)
+                i += 2
+                continue
+            if nxt == 'n':
+                out.append('\n')
+                i += 2
+                continue
+            if nxt == 'r':
+                out.append('\r')
+                i += 2
+                continue
+            if nxt == 't':
+                out.append('\t')
+                i += 2
+                continue
+        out.append(ch)
+        i += 1
+    return ''.join(out)
+
+
+def _complete_truncated_json(text: str) -> str:
+    """补全流式截断导致的未闭合字符串、数组、对象与尾逗号/悬空键。"""
+    text = str(text or '').strip()
+    starts = [i for i in (text.find('{'), text.find('[')) if i >= 0]
+    if not starts:
+        return ''
+    text = text[min(starts):]
+    in_str = False
+    escaped = False
+    stack: list[str] = []
+    for ch in text:
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == '\\':
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == '{':
+            stack.append('}')
+        elif ch == '[':
+            stack.append(']')
+        elif ch in '}]':
+            if stack and stack[-1] == ch:
+                stack.pop()
+    if not in_str and not stack:
+        return text
+    if len(stack) > 16:
+        return text
+    if in_str:
+        if escaped and text:
+            text = text[:-1]
+        repaired = text + '"'
+    else:
+        repaired = text.rstrip(' \t\r\n')
+        while repaired.endswith(','):
+            repaired = repaired[:-1].rstrip(' \t\r\n')
+    repaired += ''.join(reversed(stack))
+    return _repair_tool_json(_strip_dangling_keys(repaired))
+
+
 def _balance_trailing_closers(text: str) -> str:
     """补全末尾缺失的 `}` / `]`（只处理模型截断常见的 1~3 层）。"""
     stack: list[str] = []
@@ -693,7 +1027,12 @@ def _decode_json_sequence(text: str) -> list[object]:
 
 
 def _json_obj_candidates(text: str) -> list[object]:
-    """把一段可能的 JSON 文本按「原样 / 修复 / 截取 / 补括号」逐个尝试。"""
+    """把一段可能的 JSON 文本按「原样 / 修复 / 截取 / 补括号」逐个尝试。
+
+    顺序对齐参考实现：常规修复链（含去悬空键 / 补括号）→ 转义字符串内漏转义
+    的双引号 → 错误信封剥壳 → 最后才剥一层双重转义包装（避免误改正常的
+    ``\\s`` / ``\\t`` 路径）。
+    """
     base = _strip_code_fence(text)
     if not base:
         return []
@@ -706,21 +1045,55 @@ def _json_obj_candidates(text: str) -> list[object]:
             seen.add(value)
             variants.append(value)
 
-    add(base)
-    add(_repair_tool_json(base))
-    for value in list(variants):
+    def add_single(value: str) -> None:
+        if not value:
+            return
+        add(value)
+        repaired = _repair_tool_json(value)
+        add(repaired)
+        stripped = _strip_dangling_keys(repaired)
+        add(stripped)
+        env = _extract_json_envelope(stripped)
+        if env and env != stripped:
+            add(env)
+            env2 = _strip_dangling_keys(env)
+            if env2 != env:
+                add(env2)
+                env = env2
+            balanced = _balance_trailing_closers(env)
+            if balanced != env:
+                add(balanced)
+                bal2 = _strip_dangling_keys(balanced)
+                if bal2 != balanced:
+                    add(bal2)
+        balanced = _balance_trailing_closers(stripped)
+        if balanced != stripped:
+            add(balanced)
+            bal2 = _strip_dangling_keys(balanced)
+            if bal2 != balanced:
+                add(bal2)
+
+    def add_candidate(value: str) -> None:
+        if not value:
+            return
+        add_single(value)
+        escaped = _escape_inner_quotes(value)
+        if escaped != value:
+            add_single(escaped)
         env = _extract_json_envelope(value)
         if env and env != value:
-            add(env)
-            add(_repair_tool_json(env))
-    for value in list(variants):
-        balanced = _balance_trailing_closers(value)
-        if balanced != value:
-            add(balanced)
-            add(_repair_tool_json(balanced))
-            env = _extract_json_envelope(balanced)
-            if env and env != balanced:
-                add(env)
+            env_escaped = _escape_inner_quotes(env)
+            if env_escaped != env:
+                add_single(env_escaped)
+
+    add_candidate(base)
+    # 最后兜底：双重转义包裹（{\"name\":...} 或外包双引号），只在常规链后尝试。
+    raw_inner = base
+    if len(raw_inner) >= 2 and raw_inner[0] == '"' and raw_inner[-1] == '"':
+        raw_inner = raw_inner[1:-1]
+    unescaped = _unescape_layer(raw_inner)
+    if unescaped != base:
+        add_candidate(unescaped)
 
     out: list[object] = []
     for value in variants:
@@ -735,6 +1108,17 @@ def _json_obj_candidates(text: str) -> list[object]:
     return out
 
 
+def _argument_candidates(text: str) -> list[str]:
+    escaped = _escape_inner_quotes(text)
+    repaired = _repair_tool_json(text)
+    return [
+        text,
+        repaired,
+        _strip_dangling_keys(repaired),
+        _strip_dangling_keys(_repair_tool_json(escaped)),
+    ]
+
+
 def _normalize_arguments(raw: object) -> str:
     """把 arguments 统一成合法 JSON 字符串。"""
     if raw is None:
@@ -743,7 +1127,9 @@ def _normalize_arguments(raw: object) -> str:
         text = raw.strip()
         if not text:
             return '{}'
-        for candidate in (text, _repair_tool_json(text)):
+        for candidate in _argument_candidates(text):
+            if not candidate:
+                continue
             try:
                 parsed = json.loads(candidate)
             except (TypeError, ValueError):
@@ -753,7 +1139,9 @@ def _normalize_arguments(raw: object) -> str:
                 inner = parsed.strip()
                 if not inner:
                     return '{}'
-                for inner_cand in (inner, _repair_tool_json(inner)):
+                for inner_cand in _argument_candidates(inner):
+                    if not inner_cand:
+                        continue
                     try:
                         inner_obj = json.loads(inner_cand)
                     except (TypeError, ValueError):
@@ -827,8 +1215,50 @@ def _calls_from_json(obj: object, allowed: tuple[str, ...] = (),
 
 def _calls_from_text(raw: str, allowed: tuple[str, ...] = (),
                      id_factory=None) -> list[dict]:
+    if TOOL_CALL_OPEN in raw:
+        parts = raw.split(TOOL_CALL_OPEN)
+        combined: list[dict] = []
+        for part in parts:
+            seg = part.replace(TOOL_CALL_CLOSE, '').strip()
+            if not seg:
+                continue
+            calls = _calls_from_text(seg, allowed, id_factory)
+            if calls:
+                combined.extend(calls)
+        if combined:
+            return combined
     for obj in _json_obj_candidates(raw):
         calls = _calls_from_json(obj, allowed, id_factory)
+        if calls:
+            return calls
+    return []
+
+
+def _calls_from_truncated_text(raw: str, allowed: tuple[str, ...] = (),
+                               id_factory=None) -> list[dict]:
+    """流式截断（标签未闭合）时补全 JSON 再解析。"""
+    base = _strip_code_fence(raw)
+    if not base:
+        return []
+    variants = [base, _repair_tool_json(base), _escape_inner_quotes(base)]
+    if '\\' in base:
+        raw_inner = base
+        if len(raw_inner) >= 2 and raw_inner[0] == '"':
+            raw_inner = raw_inner[1:]
+            if raw_inner.endswith('"'):
+                raw_inner = raw_inner[:-1]
+        stripped = _unescape_layer(raw_inner)
+        if stripped != base:
+            variants.append(stripped)
+    seen: set[str] = set()
+    for value in variants:
+        if not value or value in seen:
+            continue
+        seen.add(value)
+        completed = _complete_truncated_json(value)
+        if not completed:
+            continue
+        calls = _calls_from_text(completed, allowed, id_factory)
         if calls:
             return calls
     return []
@@ -850,7 +1280,7 @@ def parse_tool_calls(text: str, tool_names_declared: object = ()) -> list[dict]:
         if isinstance(tool_names_declared, (list, tuple, set)) else []
     allowed = tuple(declared)
     # 1) 主协议：XML 标签（含未闭合的最后一个标签，尽力修复解析）
-    tag_bodies: list[str] = []
+    tag_bodies: list[tuple[str, bool]] = []
     cursor = 0
     while True:
         start = raw.find(TOOL_CALL_OPEN, cursor)
@@ -859,13 +1289,16 @@ def parse_tool_calls(text: str, tool_names_declared: object = ()) -> list[dict]:
         body_start = start + len(TOOL_CALL_OPEN)
         end = raw.find(TOOL_CALL_CLOSE, body_start)
         if end < 0:
-            tag_bodies.append(raw[body_start:])
+            tag_bodies.append((raw[body_start:], False))
             break
-        tag_bodies.append(raw[body_start:end])
+        tag_bodies.append((raw[body_start:end], True))
         cursor = end + len(TOOL_CALL_CLOSE)
     tag_calls: list[dict] = []
-    for body in tag_bodies:
-        tag_calls.extend(_calls_from_text(body, allowed))
+    for body, closed in tag_bodies:
+        calls = _calls_from_text(body, allowed)
+        if not calls and not closed:
+            calls = _calls_from_truncated_text(body, allowed)
+        tag_calls.extend(calls)
     if tag_calls:
         return tag_calls
 
@@ -923,6 +1356,7 @@ class ToolStreamFilter:
         self.pending = ''
         self.in_tag = False
         self.calls: list[dict] = []
+        self.dropped: list[str] = []
         self.seq = 0
         self._at_start = True
         self._legacy = False
@@ -933,6 +1367,9 @@ class ToolStreamFilter:
 
     def _parse_payload(self, raw: str) -> list[dict]:
         return _calls_from_text(raw, self.allowed, self._next_id)
+
+    def _parse_truncated_payload(self, raw: str) -> list[dict]:
+        return _calls_from_truncated_text(raw, self.allowed, self._next_id)
 
     def _partial_prefix_len(self, text: str) -> int:
         maximum = min(len(text), len(TOOL_CALL_OPEN) - 1)
@@ -1052,8 +1489,10 @@ class ToolStreamFilter:
                 if parsed:
                     self.calls.extend(parsed)
                 else:
-                    # 解析失败原样退回，避免丢信息。
-                    out.append(TOOL_CALL_OPEN + raw_body + TOOL_CALL_CLOSE)
+                    # 解析仍失败时不再把原始标签泄漏进正文，记录供上层提示处理。
+                    trimmed = raw_body.strip()
+                    if trimmed:
+                        self.dropped.append(trimmed)
                 continue
             if self._legacy:
                 result = self._resolve_legacy()
@@ -1102,12 +1541,16 @@ class ToolStreamFilter:
 
     def flush(self) -> str:
         if self.in_tag:
-            parsed = self._parse_payload(self.pending)
+            parsed = self._parse_payload(self.pending) \
+                or self._parse_truncated_payload(self.pending)
             if parsed:
                 self.calls.extend(parsed)
                 remaining = ''
             else:
-                remaining = TOOL_CALL_OPEN + self.pending
+                trimmed = self.pending.strip()
+                if trimmed:
+                    self.dropped.append(trimmed)
+                remaining = ''
         elif self._legacy:
             result = self._resolve_legacy(flush=True)
             if result is not None and result[0] == 'call':
@@ -1550,6 +1993,7 @@ class StreamTranslator:
         self._tool_filter = ToolStreamFilter(self.tool_names) \
             if self.tools_enabled else None
         self._tool_calls: list[dict] = []
+        self._dropped_tools: list[str] = []
         self._finalized = False
         self._pending_final_text = ''
         self.max_tokens = max(0, int(max_tokens or 0))
@@ -1586,6 +2030,7 @@ class StreamTranslator:
         if self._tool_filter is not None:
             remaining = self._tool_filter.flush()
             raw_calls = list(self._tool_filter.calls)
+            self._dropped_tools = list(self._tool_filter.dropped)
             if remaining:
                 part = self._consume_budget(remaining, self._text)
                 if part:
@@ -1599,6 +2044,12 @@ class StreamTranslator:
                 self._tool_calls = kept
                 if cut:
                     self._hit_max_tokens = True
+            if (self._dropped_tools and not self._tool_calls
+                    and not self.text and not self._hit_max_tokens):
+                part = self._consume_budget(
+                    MALFORMED_TOOL_CALL_NOTICE, self._text)
+                if part:
+                    self._pending_final_text += part
         if self._hit_max_tokens:
             self.finish_reason = 'length'
         elif self._tool_calls:
@@ -1884,9 +2335,13 @@ class StreamTranslator:
                     self.finish_reason = 'length'
                 elif kept:
                     self.finish_reason = 'tool_calls'
+        content = '' if self._tool_calls else self.text
+        if (not self._tool_calls and not content
+                and self._dropped_tools and not self._hit_max_tokens):
+            content = MALFORMED_TOOL_CALL_NOTICE
         message: dict[str, Any] = {
             'role': 'assistant',
-            'content': '' if self._tool_calls else self.text,
+            'content': content,
         }
         if self.reasoning:
             message['reasoning_content'] = self.reasoning

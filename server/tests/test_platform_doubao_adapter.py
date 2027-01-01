@@ -3038,6 +3038,129 @@ class DoubaoAdapterTest(unittest.TestCase):
 
 
 # ── 设置能力表 ──────────────────────────────────────────────
+class DoubaoMalformedToolCallTest(unittest.TestCase):
+    """工具调用 JSON 修复（对齐参考仓 issue #16）。"""
+
+    TOOLS = ('bash', 'read', 'get_weather', 'web_search')
+
+    def _calls(self, tag_body: str, tools=None):
+        raw = f'<doubao_tool_call>{tag_body}</doubao_tool_call>'
+        return chat.parse_tool_calls(raw, tools or self.TOOLS)
+
+    def _args(self, tag_body: str, tools=None, index: int = 0) -> dict:
+        calls = self._calls(tag_body, tools)
+        self.assertEqual(len(calls), 1, calls)
+        return json.loads(calls[0]['function']['arguments'])
+
+    def test_double_escaped_and_multiline_payloads(self) -> None:
+        single = self._args(
+            r'{\"name\":\"get_weather\",\"arguments\":'
+            r'{\"city\":\"上海\",\"path\":\"C:\\ temp\"},}')
+        self.assertEqual(single, {'city': '上海', 'path': 'C:\\ temp'})
+        multi = self._args(
+            r'{\n  \"name\": \"get_weather\",\n  \"arguments\": '
+            r'{\"city\": \"上海\", \"note\": \"line1\\nline2\", '
+            r'\"quote\": \"say \\\"hi\\\"\"}\n}')
+        self.assertEqual(multi['city'], '上海')
+        self.assertEqual(multi['note'], 'line1\nline2')
+        self.assertEqual(multi['quote'], 'say "hi"')
+        quoted = self._args(
+            r'"{\"name\":\"get_weather\",\"arguments\":'
+            r'{\"city\":\"北京\",\"path\":\"C:\\ temp\"},}"')
+        self.assertEqual(quoted, {'city': '北京', 'path': 'C:\\ temp'})
+        for body in (
+                r'Calling tool: {"name":"read","arguments":'
+                r'{"path":"C:\\Users\\test\\file.txt"}}',
+                r'{"name":"read","arguments":'
+                r'{"path":"C:\\Users\\test\\file.txt"}'):
+            args = self._args(body)
+            self.assertEqual(args['path'], 'C:\\Users\\test\\file.txt')
+
+    def test_unescaped_inner_quotes_in_commands(self) -> None:
+        cases = (
+            ('if [ "$x" ]; then echo ok; fi',
+             'if [ "$x" ]; then echo ok; fi'),
+            ("awk '{print \"hi\"}' f", "awk '{print \"hi\"}' f"),
+            ("python -c 'd = {\"a\": 1}'", "python -c 'd = {\"a\": 1}'"),
+            ('grep "foo", bar', 'grep "foo", bar'),
+        )
+        for raw_cmd, want in cases:
+            args = self._args(
+                '{"name":"bash","arguments":{"command":"' + raw_cmd + '"}}')
+            self.assertEqual(args['command'], want)
+
+    def test_dangling_keys_stripped_but_arrays_preserved(self) -> None:
+        variants = (
+            '{"name":"bash","arguments":{"command":"ls","a","b"}}',
+            '{"name":"bash","arguments":{"command":"ls","x":}}',
+            '{"name":"bash","arguments":{"x","command":"ls"}}',
+            '{"name":"bash","arguments":{"command":"ls","能力"}}',
+        )
+        for body in variants:
+            self.assertEqual(self._args(body)['command'], 'ls')
+        args = self._args(
+            '{"name":"web_search","arguments":{"queries":["a","b","c"]}}')
+        self.assertEqual(args['queries'], ['a', 'b', 'c'])
+
+    def test_truncated_stream_recovers_call_without_tag_leak(self) -> None:
+        raw = ('<doubao_tool_call>\n{"name": "web_search", "arguments": '
+               '{"queries":["ColorOS 17.0.2 更新 值得买吗酷安",'
+               '"真我 GT7 Pro ColorOS 17 升级 体验问题 论坛",'
+               '"ColorOS 17 升级 耗电 卡顿 bug 避坑","realme 17.0.2 更新 吗')
+        f = chat.ToolStreamFilter(['web_search', 'bash'], id_prefix='call_')
+        out = ''.join(f.feed(raw[i:i + 17]) for i in range(0, len(raw), 17))
+        out += f.flush()
+        self.assertNotIn('<doubao_tool_call>', out)
+        self.assertEqual(len(f.calls), 1)
+        self.assertEqual(f.calls[0]['function']['name'], 'web_search')
+        args = json.loads(f.calls[0]['function']['arguments'])
+        self.assertEqual(len(args['queries']), 4)
+        for raw in (
+                '<doubao_tool_call>{"name":"bash","arguments":{"command":"ls","desc',
+                '<doubao_tool_call>{"name":"bash","arguments":{"command":"ls","desc":',
+                '<doubao_tool_call>{"name":"bash","arguments":{"command":"ls",',
+                '<doubao_tool_call>{"name":"bash","arguments":{"command":"ls\\'):
+            f = chat.ToolStreamFilter(['bash'])
+            out = f.feed(raw) + f.flush()
+            self.assertNotIn('<doubao_tool_call>', out)
+            self.assertEqual(len(f.calls), 1, (raw, f.calls, f.dropped))
+            self.assertEqual(
+                json.loads(f.calls[0]['function']['arguments'])['command'], 'ls')
+
+    def test_unrecoverable_call_is_dropped_without_xml_leak(self) -> None:
+        for raw in ('<doubao_tool_call>{not json at all}</doubao_tool_call>',
+                    '<doubao_tool_call>{broken'):
+            f = chat.ToolStreamFilter(['bash'])
+            out = f.feed(raw) + f.flush()
+            self.assertEqual(out, '')
+            self.assertEqual(f.calls, [])
+            self.assertEqual(len(f.dropped), 1)
+        mixed = ('先执行一步<doubao_tool_call>{"name":"bash","arguments":'
+                 '{"command":"pwd"}}</doubao_tool_call>中间<doubao_tool_call>'
+                 '{garbage}</doubao_tool_call>结束')
+        f = chat.ToolStreamFilter(['bash'])
+        out = f.feed(mixed) + f.flush()
+        self.assertNotIn('<doubao_tool_call>', out)
+        self.assertNotIn('{garbage}', out)
+        for text in ('先执行一步', '中间', '结束'):
+            self.assertIn(text, out)
+        self.assertEqual(len(f.calls), 1)
+        self.assertEqual(len(f.dropped), 1)
+
+    def test_unparseable_tool_call_reports_notice_instead_of_empty(self) -> None:
+        tr = chat.StreamTranslator('doubao/x', tool_names=['bash'])
+        tr.feed('CHUNK_DELTA', {
+            'text': '<doubao_tool_call>{broken}</doubao_tool_call>'})
+        tr.feed('SSE_REPLY_END', {'end_type': 1})
+        chunks = tr.finish()
+        content = ''.join(
+            c['choices'][0]['delta'].get('content') or ''
+            for c in chunks if c['choices'])
+        self.assertEqual(content, chat.MALFORMED_TOOL_CALL_NOTICE)
+        self.assertEqual(tr.finish_reason, 'stop')
+        self.assertEqual(tr.tool_calls, [])
+
+
 class DoubaoSettingsTest(unittest.TestCase):
     def test_capabilities_exclude_the_fake_catalog_switches(self) -> None:
         caps = runtime_settings.capabilities('doubao')
