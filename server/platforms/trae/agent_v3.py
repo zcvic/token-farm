@@ -1070,8 +1070,16 @@ async def build_task_body(account: dict, payload: dict, model_key: str, *,
                           session_scope: str = '',
                           explicit_session: str | None = None,
                           conversation_id: str | None = None,
-                          session_id: str | None = None) -> dict:
-    """构造 `create_agent_task` 请求体（当前轮图片会上传）。"""
+                          session_id: str | None = None,
+                          provider: str | None = None) -> dict:
+    """构造 `create_agent_task` 请求体（当前轮图片会上传）。
+
+    `provider` 非空时按**自定义模型**形态发送（`is_custom_model: true` +
+    `provider: <id>`）：上游此时不查「预置配置表」，而是按
+    `provider + 模型名` 解析——这是客户端目录里那些**上游还没登记成预置配置**
+    的新模型（`glm-5.3` / `glm-5.4` / `kimi-k3` / `qwen4-max` …）唯一能出字的
+    形态。provider 怎么选见 `custom_models`。
+    """
     if not isinstance(payload, dict):
         raise AgentV3Error('payload must be an object')
     token = _account_token(account)
@@ -1111,8 +1119,8 @@ async def build_task_body(account: dict, payload: dict, model_key: str, *,
     body = {
         'agent_id': None,
         'tunnel_id': None,
-        'is_custom_model': False,
-        'provider': '',
+        'is_custom_model': bool(provider),
+        'provider': str(provider or ''),
         'conversation_id': conv_id,
         'session_id': str(session_id or uuid.uuid4().hex[:24]),
         'user_id': uid,
@@ -1472,6 +1480,45 @@ def is_u002(code: Any, message: Any) -> bool:
     return (str(code) == '4011' and isinstance(message, str)
             and bool(re.match(r'\s*access_rejected\s*\[U002\](?:\s|$)',
                               message, re.I)))
+
+
+def is_model_config_missing(data: Any) -> bool:
+    """是不是「模型配置找不到」——`4023 model config not found for X`。
+
+    与 `4023 model is unknown`（走错通道）不同：这是**模型没被登记成预置
+    配置**，换通道没用，得改走自定义模型形态（见 `custom_models`）。
+    """
+    if isinstance(data, dict):
+        code = data.get('code')
+        if code is None:
+            code = data.get('Code')
+        error = data.get('error')
+        nested = error if isinstance(error, dict) else {}
+        if code in (None, ''):
+            code = nested.get('code')
+        message = (data.get('message') or data.get('msg')
+                   or data.get('Message') or nested.get('message') or '')
+    else:
+        code = None
+        message = str(data or '')
+    try:
+        is_4023 = int(code) == 4023  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        is_4023 = False
+    text = str(message or '').lower()
+    return is_4023 and ('model config not found' in text
+                        or 'unavailable for current mode' in text)
+
+
+async def custom_provider_for(account: dict, model: str, *,
+                              realm: str = 'cn') -> str:
+    """给「不是预置配置」的模型找一个可用 provider（找不到返回空串）。"""
+    from . import custom_models
+    try:
+        data = await custom_models.registry(account, realm=realm)
+    except Exception:  # noqa: BLE001 —— 注册表拿不到就退回内置家族表
+        data = {}
+    return custom_models.provider_for(model, data)
 
 
 def _error_frame(data: Any, default: str = 'Trae agent 任务返回错误') -> dict:
