@@ -12,7 +12,7 @@ from unittest import mock
 
 from server import config, db
 from server.platforms.base import PlatformChat, PlatformError
-from server.platforms.trae import agent_v3, store
+from server.platforms.trae import agent_v3, custom_models, store
 from server.platforms.trae.adapter import TraeAdapter
 
 
@@ -165,6 +165,58 @@ class AgentV3BodyTest(unittest.TestCase):
         with self.assertRaises(agent_v3.AgentV3ImageError):
             agent_v3.parse_inline_image('https://example.invalid/a.png')
 
+    def test_custom_provider_marks_body(self) -> None:
+        # 新模型（glm-5.3 等）没被上游登记成预置配置：改走自定义模型形态，
+        # 请求体要带 is_custom_model=true + provider。
+        body = asyncio.run(agent_v3.build_task_body(
+            self.ACCOUNT, {'messages': [{'role': 'user', 'content': 'hi'}]},
+            'glm-5.3', provider='zai-plan'))
+        self.assertTrue(body['is_custom_model'])
+        self.assertEqual(body['provider'], 'zai-plan')
+        self.assertEqual(body['config_name'], 'glm-5.3')
+        # 不传 provider 时保持原样（预置配置路径）。
+        plain = asyncio.run(agent_v3.build_task_body(
+            self.ACCOUNT, {'messages': [{'role': 'user', 'content': 'hi'}]},
+            'glm-5.2'))
+        self.assertFalse(plain['is_custom_model'])
+        self.assertEqual(plain['provider'], '')
+
+
+class CustomModelRouteTest(unittest.TestCase):
+    def test_registry_provider_wins(self) -> None:
+        reg = {'glm-5.3': ['bigmodel-plan', 'zai-plan']}
+        self.assertEqual(custom_models.provider_for('glm-5.3', reg),
+                         'bigmodel-plan')
+        # 注册表里没有的版本走内置兜底表。
+        self.assertEqual(custom_models.provider_for('glm-5.4', reg),
+                         'zai-plan')
+
+    def test_family_fallback(self) -> None:
+        self.assertEqual(custom_models.provider_for('kimi-k3.2-flash'),
+                         'Kimi-CN')
+        self.assertEqual(custom_models.provider_for('qwen4-max'), 'aliyuncs')
+        self.assertEqual(custom_models.provider_for('minimax-m4'),
+                         'MiniMax-cn')
+        self.assertEqual(custom_models.provider_for('mimo-v2.6-pro'),
+                         'xiaomi-mimo')
+        self.assertEqual(custom_models.provider_for('unknown-xyz'), '')
+
+    def test_route_shape(self) -> None:
+        self.assertEqual(custom_models.route('glm-5.3'),
+                         ('glm-5.3', 'zai-plan'))
+        self.assertIsNone(custom_models.route('unknown-xyz'))
+
+    def test_error_classification(self) -> None:
+        self.assertTrue(agent_v3.is_model_config_missing(
+            {'code': 4023, 'message': 'model config not found for glm-5.3'}))
+        self.assertTrue(agent_v3.is_model_config_missing(
+            {'code': 4023,
+             'message': 'model X is unavailable for current mode'}))
+        self.assertFalse(agent_v3.is_model_config_missing(
+            {'code': 4023, 'message': 'model is unknown'}))
+        self.assertFalse(agent_v3.is_model_config_missing(
+            {'code': 4022, 'message': 'model config not found for X'}))
+
 
 class AgentV3EventsTest(unittest.TestCase):
     def test_text_reasoning_usage_and_done(self) -> None:
@@ -280,7 +332,7 @@ class AdapterAgentV3FallbackTest(unittest.TestCase):
                 self.adapter, '_agent_v3_preferred', return_value=False):
             try:
                 result = asyncio.run(self.adapter._chat_accounts(
-                    'glm-5.2', {'messages': [{'role': 'user', 'content': 'hi'}]}))
+                    'glm-5.3', {'messages': [{'role': 'user', 'content': 'hi'}]}))
             finally:
                 channels.extend(tried)
         return result
@@ -398,6 +450,54 @@ class AdapterAgentV3FallbackTest(unittest.TestCase):
         self.assertEqual((caught.exception.status, caught.exception.code),
                          (403, 'access_rejected'))
         self.assertTrue(error_resp.closed)
+
+    def test_agent_v3_model_config_missing_retries_custom_route(self) -> None:
+        agent_v3.clear_image_cache()
+        account = {'uid': 'cn-1', 'realm': 'cn', 'token': 't'}
+        missing_resp = _FakeResponse([
+            'event: task_created', 'data: {"id":"t1"}', '',
+            'event: error',
+            'data: {"code":4023,"message":"model config not found for glm-5.3"}',
+            '',
+        ])
+        ok_resp = _FakeResponse([
+            'event: output', 'data: {"response":"ok"}', '',
+            'event: turn_completion', 'data: {"finish_reason":"stop"}', '',
+        ])
+        calls = 0
+        providers: list[object] = []
+        real_build = agent_v3.build_task_body
+
+        async def build(acct, payload, model_key, **kwargs):
+            providers.append(kwargs.get('provider'))
+            return await real_build(acct, payload, model_key, **kwargs)
+
+        async def open_task(acct, body_bytes, *, timeout=180):
+            nonlocal calls
+            calls += 1
+            return missing_resp if calls == 1 else ok_resp
+
+        with mock.patch.object(
+                self.adapter, '_meter_start',
+                mock.AsyncMock(return_value=None)), \
+             mock.patch.object(
+                agent_v3, 'custom_provider_for',
+                mock.AsyncMock(return_value='zai-plan')), \
+             mock.patch.object(agent_v3, 'build_task_body', side_effect=build), \
+             mock.patch.object(agent_v3, 'open_task', side_effect=open_task):
+            result = asyncio.run(self.adapter._chat_once(
+                account, 'glm-5.3',
+                {'messages': [{'role': 'user', 'content': 'hi'}],
+                 'stream': False},
+                'trae/glm-5.3', channel='agent_v3',
+                request_timeout=10, idle_timeout=10))
+        self.assertEqual(calls, 2)
+        self.assertEqual(providers, [None, 'zai-plan'])
+        self.assertEqual(result.payload['choices'][0]['message']['content'],
+                         'ok')
+        # 记住路由：同模型下一次直接走自定义形态。
+        self.assertEqual(self.adapter._custom_providers.get('glm-5.3'),
+                         'zai-plan')
 
 
 if __name__ == '__main__':
