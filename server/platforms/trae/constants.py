@@ -32,7 +32,7 @@ SOLO_FUNCTION = 'solo_work_lite'
 #     Kuka-T / deepseek-v4.1-flash-1214 / qwen3.8-flash）。
 # 把只在 agent 组的模型发给 solo_work_lite，上游不会回 4023「模型不存在」，
 # 而是回 4001「the param is invalid」，很容易被误判成 max_tokens / messages
-# 的问题。清单实测 2026-12-30（Trae CN 3.4.46 客户端快照）：Seed-Code 在
+# 的问题。清单实测 2026-12-31（Trae CN 3.4.48 客户端快照）：Seed-Code 在
 # solo_agent_lite / solo_agent_remote 都能跑，qwen3.8-flash 只有
 # solo_agent_remote 能跑，所以统一用 remote。
 SOLO_AGENT_FUNCTION = 'solo_agent_remote'
@@ -77,9 +77,9 @@ PATH_INTL_EXCHANGE_TOKEN = '/trae/api/v3/oauth/ExchangeToken'
 PATH_GET_USER_INFO = '/cloudide/api/v3/trae/GetUserInfo'
 
 # 网页登录 / GetUserInfo 里上报的客户端版本（与本机 Trae CN 安装包一致：
-# product.json appVersion 3.4.46 / tronBuildVersion 2.3.127174）。
-IDE_VERSION = '3.4.46'
-LOGIN_PLUGIN_VERSION = '2.3.127174'
+# product.json appVersion 3.4.48 / tronBuildVersion 2.3.128238）。
+IDE_VERSION = '3.4.48'
+LOGIN_PLUGIN_VERSION = '2.3.128238'
 # 国际版客户端版本（取自真实客户端授权 URL / storage.json）。
 INTL_IDE_VERSION = '3.6.4'
 INTL_LOGIN_PLUGIN_VERSION = '2.3.93439'
@@ -107,7 +107,7 @@ REALMS: dict[str, dict] = {
         # 签到 / 活动只在 api.trae.cn 注册
         'ug': 'https://api.trae.cn',
         'ug_fallbacks': (),
-        'ua': 'Trae CN/3.4.46',
+        'ua': 'Trae CN/3.4.48',
         'version_code': IDE_VERSION_CODE,
         'region': 'CN',
         'model_list_supported': True,
