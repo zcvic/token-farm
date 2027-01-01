@@ -1066,6 +1066,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	var noPick pool.NoPick
 	// paramInvalidRetried 本次请求是否已为 11133（模型供应商拒绝参数）同号重试过一次。
 	paramInvalidRetried := false
+	// badImageRetries 本次请求已按上游错误索引剥离坏图块的次数（同号重试，不耗轮转槽位）。
+	badImageRetries := 0
 	// afterToolsApplied 本次请求是否已做过 11153 修复（工具结果与尾部 user 之间插空 assistant）。
 	afterToolsApplied := false
 	// pinnedRetryUID 非空 = 下一轮要钉死用这个账号重试（11133 偶发 / 11153 修复）。
@@ -1220,6 +1222,29 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		var hopTiming upstream.ChatTiming
 		origin := captureIdentity(acct)
 		rc, status, respBody, terr := dispatch(ctx, acct, body, clientIP, chatMeta, &hopTiming)
+		// 坏图块自动剥离（unsupported_image_format）：客户端偶发把无法解码的图片
+		// 序列化成 1x1 占位 PNG 随历史发来，上游 400 并在错误体给出
+		// messages[i].content[j]。删掉该图片块后同号同会话重试：不罚号、不轮转、
+		// 不占 MaxRotate 槽位，其余消息与图片完整保留。仍失败才走原有 400 透传。
+		for badImageRetries < badImageRetryMax && status == http.StatusBadRequest &&
+			upstream.IsBadImageFormat(string(respBody)) {
+			fixed, ok := upstream.StripBadImagePart(body, string(respBody))
+			if !ok {
+				break
+			}
+			if rc != nil {
+				rc.Close()
+				rc = nil
+			}
+			badImageRetries++
+			body = fixed
+			log.Printf("WARN: [server] chat acct=%s model=%s: upstream bad image (unsupported_image_format), strip #%d and resend same account",
+				logfmt.Label(acct.UID, acct.Nickname), bareModel, badImageRetries)
+			if !sleepCtx(r.Context(), badImageRetryWait) {
+				break
+			}
+			rc, status, respBody, terr = dispatch(ctx, acct, body, clientIP, chatMeta, &hopTiming)
+		}
 		st.prep, st.do = hopTiming.Prep, hopTiming.Do
 		// 分类信封一次成型：upstream 已在错误路径返回 *upstream.Error（Kind +
 		// Retry-After 头解析，见 ChatStreamContext 注释）。传输层错误（非 *Error）走
