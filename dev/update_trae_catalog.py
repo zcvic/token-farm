@@ -57,20 +57,29 @@ def _app_roots() -> list[Path]:
 
 
 def client_version(realm: str) -> str:
-    """客户端版本号（读 `package.json`）；读不到返回空串。"""
+    """客户端版本号（读 `product.json` 的 appVersion）；读不到返回空串。
+
+    `package.json` 的 version 是 VS Code 基线版本（如 1.107.1），不是 Trae
+    应用版本；对外展示与上报用的是 `product.json.appVersion`（3.4.48）。
+    """
     names = ('Trae CN',) if realm == 'cn' else ('Trae',)
     for root in _app_roots():
         for name in names:
-            pkg = root / name / 'resources' / 'app' / 'package.json'
-            if not pkg.is_file():
-                continue
-            try:
-                data = json.loads(pkg.read_text(encoding='utf-8'))
-            except (OSError, ValueError):
-                continue
-            version = str(data.get('version') or '').strip()
-            if version:
-                return version
+            app = root / name / 'resources' / 'app'
+            for filename, keys in (
+                    ('product.json', ('appVersion',)),
+                    ('package.json', ('version',))):
+                path = app / filename
+                if not path.is_file():
+                    continue
+                try:
+                    data = json.loads(path.read_text(encoding='utf-8'))
+                except (OSError, ValueError):
+                    continue
+                for key in keys:
+                    version = str(data.get(key) or '').strip()
+                    if version:
+                        return version
     return ''
 
 
