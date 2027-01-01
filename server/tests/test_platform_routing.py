@@ -196,11 +196,12 @@ class MergeModelsTest(_DbCase):
         ids = [m['id'] for m in merged['data']]
         self.assertIn('glm-5.2', ids, 'WorkBuddy 的模型不能被顶掉')
         # 模型列表按区域给 ID；旧式 `trae/glm-5.2` 仍能调用但不是展示名。
-        self.assertIn('traecn/glm-5.2', ids)
-        trae = [m for m in merged['data'] if m['id'] == 'traecn/glm-5.2'][0]
+        # Trae 侧取内置目录里的模型（3.4.48 快照已下架 glm-5.2）。
+        self.assertIn('traecn/glm-5.3', ids)
+        trae = [m for m in merged['data'] if m['id'] == 'traecn/glm-5.3'][0]
         self.assertEqual(trae['owned_by'], 'trae')
         self.assertEqual(trae['platform'], 'trae')
-        self.assertEqual(trae['model_name'], 'glm-5.2')
+        self.assertEqual(trae['model_name'], 'glm-5.3')
         self.assertEqual(trae['realm'], 'cn')
 
     def test_merge_is_idempotent(self) -> None:
@@ -223,10 +224,10 @@ class MergeModelsTest(_DbCase):
 
     def test_realm_whitelist_keeps_only_its_region(self) -> None:
         payload = {'object': 'list', 'data': []}
-        key = {'realm': '', 'models': ['traecn/glm-5.2']}
+        key = {'realm': '', 'models': ['traecn/glm-5.3']}
         ids = [m['id'] for m in self._merge(payload, key)['data']]
-        self.assertIn('traecn/glm-5.2', ids)
-        self.assertNotIn('traecom/glm-5.2', ids)
+        self.assertIn('traecn/glm-5.3', ids)
+        self.assertNotIn('traecom/glm-5.3', ids)
 
     def test_broken_platform_does_not_break_listing(self) -> None:
         payload = {'object': 'list', 'data': [
