@@ -179,7 +179,12 @@ def _is_model_unknown(exc: PlatformError) -> bool:
     （老模型在 IDE 数据面、新模型在 Agent 通道）。认错了会把一个本来能用的
     模型报成不可用，所以三个来源都看：payload 的 code、payload 的正文、
     以及异常消息本身。
+
+    注意与「上游没把这模型登记成预置配置」（`4023 model config not found`）
+    区分：后者换通道没用，得走自定义模型形态（见 `agent_v3.is_model_config_missing`）。
     """
+    if _is_model_config_missing(exc):
+        return False
     payload = exc.payload
     if isinstance(payload, dict):
         code = payload.get('code')
@@ -194,6 +199,19 @@ def _is_model_unknown(exc: PlatformError) -> bool:
             return True
     text = f'{exc.message}\n{exc.payload if isinstance(exc.payload, str) else ""}'
     return '4023' in text or 'model is unknown' in text.lower()
+
+
+def _is_model_config_missing(exc: PlatformError) -> bool:
+    """上游回「没这模型的预置配置」（4023 model config not found）。"""
+    payload = exc.payload if isinstance(exc.payload, dict) else None
+    if payload is not None and agent_v3.is_model_config_missing(payload):
+        return True
+    if agent_v3.is_model_config_missing(
+            {'code': exc.code, 'message': exc.message}):
+        return True
+    text = str(exc.message or '').lower()
+    return ('model config not found' in text
+            or 'unavailable for current mode' in text)
 
 
 # 风控命中（4015/4019）是设备 / 出口维度，不是账号故障。只冻结命中的那个号，
@@ -437,6 +455,10 @@ class TraeAdapter(PlatformAdapter):
         # 首次 agent-v3 也失败时短暂退避（uid -> 时间戳），避免每个请求都
         # 把 solo 和 agent-v3 两条路各打一次。
         self._v3_blocked: dict[str, float] = {}
+        # 模型 -> provider。上游没有把这模型登记成预置配置（4023
+        # `model config not found`）时，改走「自定义模型」形态
+        # （is_custom_model + provider）成功后写入，后续同模型直接走这条。
+        self._custom_providers: dict[str, str] = {}
 
     # ── 内部工具 ──────────────────────────────────────────
     def _lock(self, account_id: str) -> asyncio.Lock:
@@ -1426,7 +1448,7 @@ class TraeAdapter(PlatformAdapter):
         到账号页能看到原因与到期时间。写不进去（账号文件不存在等）就当没设置，
         继续按旧行为抛错。
         """
-        if _is_model_unknown(exc):
+        if _is_model_unknown(exc) or _is_model_config_missing(exc):
             return False
         if exc.status == 429:
             seconds = runtime_settings.cooldown_429(self.name)
@@ -1580,6 +1602,12 @@ class TraeAdapter(PlatformAdapter):
                         self._v3_hold.pop(uid, None)
                         if fallback_error is not None:
                             raise fallback_error
+                        # 上游明确说这个模型没有预置配置（4023 model config
+                        # not found）：换普通通道也没用（新模型在 llm_utils_chat
+                        # 上一样 4023，而那条路对 CN 还整条 4011），直接把真实
+                        # 原因抛给调用方。
+                        if _is_model_config_missing(exc):
+                            raise
                         if index < len(channels):
                             # 只有连普通通道也失败（或本请求只有 agent_v3）时才
                             # 退避：这次若退回 solo 成功，agent-v3 仍值得下轮再试。
@@ -1842,7 +1870,7 @@ class TraeAdapter(PlatformAdapter):
             'protocol_hint': flags['tool_protocol_hint'],
             'reasoning_effort': flags['reasoning_effort'],
         }
-        async def start_agent_v3():
+        async def start_agent_v3(provider: str | None = None):
             try:
                 payload = await agent_v3.build_task_body(
                     account, body, agent_v3.resolve_model_key(model),
@@ -1851,7 +1879,8 @@ class TraeAdapter(PlatformAdapter):
                             if build_flags['reasoning_effort'] else None),
                     session_scope=session_scope,
                     explicit_session=client._explicit_solo_session(body) or None,
-                    session_id=build_flags['session_id'])
+                    session_id=build_flags['session_id'],
+                    provider=provider)
             except agent_v3.AgentV3Error as exc:
                 raise PlatformError(str(exc), status=400,
                                     code='agent_v3_invalid') from exc
@@ -1886,6 +1915,10 @@ class TraeAdapter(PlatformAdapter):
 
         try:
             retry_v3 = channel == 'agent_v3'
+            route_key = agent_v3.resolve_model_key(model)
+            custom_provider = self._custom_providers.get(route_key)
+            custom_probe = False  # 本次是否是新探出来的 provider（成功后才记住）
+            custom_tried = False  # 本次是否已经换过自定义模型形态
             prefetched: list[tuple[str, Any]] = []
             while True:
                 if channel == 'solo':
@@ -1899,7 +1932,8 @@ class TraeAdapter(PlatformAdapter):
                     events = client.iter_solo_events(response,
                                                      idle_timeout=idle_timeout)
                 elif channel == 'agent_v3':
-                    payload, response, events = await start_agent_v3()
+                    payload, response, events = await start_agent_v3(
+                        custom_provider)
                 else:
                     payload = client.build_chat_body(model, body.get('messages'), body,
                                                      **build_flags)
@@ -1926,6 +1960,19 @@ class TraeAdapter(PlatformAdapter):
                     break
                 if first is not None and first[0] == 'error':
                     await response.aclose()
+                    # 上游按「预置配置名」查不到这个模型（4023 model config
+                    # not found）：新模型（glm-5.3 / glm-5.4 / kimi-k3 /
+                    # qwen4-max …）没被登记成预置配置，换通道没用，得改走
+                    # 「自定义模型」形态（is_custom_model + provider）。
+                    if (channel == 'agent_v3' and not custom_tried
+                            and agent_v3.is_model_config_missing(first[1])):
+                        custom_tried = True
+                        provider = await agent_v3.custom_provider_for(
+                            account, route_key)
+                        if provider and provider != custom_provider:
+                            custom_provider = provider
+                            custom_probe = True
+                            continue
                     if (retry_v3 and chatmod.is_endpoint_error(first[1])
                             and not chatmod.is_access_rejected_error(first[1])):
                         retry_v3 = False
@@ -1937,6 +1984,9 @@ class TraeAdapter(PlatformAdapter):
                     raise chatmod.error_from_event(first[1])
                 if first is not None:
                     prefetched.append(first)
+                if custom_probe and custom_provider:
+                    # 这次「自定义模型」形态真的出帧了：记住路由，下次直接走。
+                    self._custom_providers[route_key] = custom_provider
                 break
         except BaseException:
             self._meter_abort(account, meter)
