@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2026-12-30",
+  "updated_at": "2026-12-31",
   "source": "Trae CN 客户端模型列表快照",
   "note": "Trae 模型目录的服务器端默认值：合并顺序为 面板导入 > 本机客户端快照 > 这份文件。条目只保留客户端 chat 面可用的模型（code_reviewer / refactor 等内部角色模型不列）。channel：cn 走 Agent 通道 solo，intl 走 IDE 数据面 chat。",
   "models": [
@@ -14,16 +14,6 @@
       "thinking": true,
       "channel": "solo",
       "group": "solo_coder"
-    },
-    {
-      "id": "DeepSeek-V4-Flash-Official",
-      "name": "DeepSeek-V4-Flash",
-      "realm": "cn",
-      "context_window": 116000,
-      "max_tokens": 64000,
-      "multimodal": false,
-      "thinking": true,
-      "channel": "solo"
     },
     {
       "id": "DeepSeek-V4-Pro",
@@ -119,16 +109,6 @@
       "channel": "solo"
     },
     {
-      "id": "Doubao-Seed-Evolving",
-      "name": "Seed-Evolving",
-      "realm": "cn",
-      "context_window": 1000000,
-      "max_tokens": 64000,
-      "multimodal": true,
-      "thinking": false,
-      "channel": "solo"
-    },
-    {
       "id": "glm-5",
       "name": "GLM-5",
       "realm": "cn",
@@ -149,16 +129,6 @@
       "thinking": true,
       "channel": "solo",
       "group": "solo_coder"
-    },
-    {
-      "id": "glm-5.2",
-      "name": "GLM-5.2",
-      "realm": "cn",
-      "context_window": 116000,
-      "max_tokens": 64000,
-      "multimodal": false,
-      "thinking": true,
-      "channel": "solo"
     },
     {
       "id": "glm-5.3",
@@ -232,16 +202,6 @@
       "thinking": false,
       "channel": "solo",
       "group": "solo_coder"
-    },
-    {
-      "id": "kimi-k2.8-preview",
-      "name": "Kimi-K2.8-Preview",
-      "realm": "cn",
-      "context_window": 200000,
-      "max_tokens": 64000,
-      "multimodal": true,
-      "thinking": true,
-      "channel": "solo"
     },
     {
       "id": "kimi-k3",

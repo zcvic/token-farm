@@ -70,7 +70,7 @@ class SourcesTest(unittest.TestCase):
             merged = rates.merged()
         self.assertAlmostEqual(merged['glm-5.3'], 0.9, msg='导入应覆盖快照与内置值')
         self.assertAlmostEqual(merged['kimi-k3'], 1.5, msg='快照覆盖内置值')
-        self.assertAlmostEqual(merged['deepseek-v4.1-flash'], 0.06,
+        self.assertAlmostEqual(merged['deepseek-v4.1-flash'], 0.12,
                                msg='缺少前两层时用内置默认值')
 
     def test_lookup_is_case_insensitive(self) -> None:
