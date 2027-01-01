@@ -110,3 +110,7 @@
 #   · `1ab9878645`（opencode2：变体 settings 在 OpenCode 2.x 透传给 SDK）：参考仓
 #     Node 插件运行时通用改动，本仓无 opencode2.mjs / Node 插件运行时，0 取；
 #     其余 33 条自动跳过（不在 watch 路径）。
+
+# 未同步评估（bailu，2026-12-31，checked 72295d4d7c）
+#   · 34 条提交全部落在 watch 的 `packages/bailucode/**` 之外（其他插件 / 文档 /
+#     JS 插件运行时），不改变本仓 Python 适配层协议，0 取，只推进 checked。

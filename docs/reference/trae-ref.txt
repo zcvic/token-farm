@@ -347,3 +347,7 @@
 #     全套 test_platform_trae_*.py 485 tests OK。未同步 #20 v5 通道 / #28 面板
 #     积分明细与上下文估算（agent-v3 传输已另行落地，见上）。
 
+
+# 2026-12-31 复核（coding2api ba4af3072c）：create_agent_task 网关准入头
+# X-Helios / X-Medusa 与 available_tool_list 16 占位槽已落地
+# server/platforms/trae/agent_v3.py，回归 test_platform_trae_agent_v3.py；0 取。

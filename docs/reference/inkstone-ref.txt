@@ -166,3 +166,10 @@
   自动跳过。
 
 
+
+# 未同步评估（inkstone，2026-12-31，checked 72295d4d7c）
+#   · `9d09d30c91`（19 插件文本匹配正则去回溯卡顿）：改的是 JS 插件运行时
+#     `packages/inkstone/lib/preflight.mjs` 的 DATA_URL 正则与
+#     `protocol.mjs` 的 SECRETISH 脱敏正则；本仓为 Python 原生适配层
+#     （server/platforms/discovery/），无插件运行时、无对应正则落点，0 取；
+#     其余 33 条自动跳过（不在 watch 路径）。

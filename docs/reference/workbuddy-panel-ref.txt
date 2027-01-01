@@ -1995,3 +1995,38 @@ efresh_succeeded_at 改用 ccountTime 读取，
 #       0116 的 auth/account_fields（expiry）本仓 0115/#623 已吸收，本轮仅补回归；
 #       0116 的 handler.go realm_totals 直接输出 pool.StatusCounts（改 JSON 形状）
 #       未取，本仓沿用 countsMapFrom 的扁平字段以保持面板兼容。
+
+# ── 2027-01-01 同步（misakano a9720616c9..2a12af1aa1）────────────────────────
+#   · 已取 `4952c68d68`（#467 出图/出视频接 11140 连坐保护与在途名额）：
+#       - `internal/server/restrict.go` 抽出 restrictionHeld；images/videos 入口在连坐
+#         暂停期直接 503 + Retry-After；rejectMediaRequest 在 StopAuthDispatch 与
+#         applyErrorPolicy 后调用 noteRestriction，命中 11140 停止换号（回归
+#         media_restrict_test.go）。
+#       - `creditChecks.submit` 对媒体同样占在途名额（Lease + defer），名额占满回
+#         429 pool_busy + Retry-After 而非 no_account；single_account_test 更新期望。
+#       - 未取同提交 chat 侧 slot-wait 预算（本仓 Go 无 busyWaitCap/waitForSlot，
+#         前轮 b5f33e8211 已留候选）。
+#   · 已取 `506c512d92`（unsupported_image_format 坏图块剥离同号重试）：
+#       - 新增 `internal/upstream/bad_image.go`（错误信封剥壳 / messages[i].content[j]
+#         索引解析 0-based 与 1-based 回退 / 兜底删首图 / 字节级最小改写）与
+#         `internal/server/bad_image_retry.go`；chatCompletions 在出站 400 后按索引
+#         剥坏图块同号重发（最多 4 次、200ms 间隔、不耗 MaxRotate、不罚号）。
+#       - 回归 `internal/upstream/bad_image_test.go`、
+#         `internal/server/bad_image_retry_test.go`。
+#   · 未同步评估（misakano，2027-01-01，checked 2a12af1aa1）：
+#       - `75f4a174f3`（国际版到期桶归并键补 CreateTime）：本仓 Go 为
+#         `resource_summary.go` 新协议实现（非参考仓 billing_summary.go），明细按
+#         汇总核对累加、无同码同到期压桶缺陷，0 取；
+#       - `fab3133bad` + 注释/测试/日志（ef17ecca10 / b65b41017f / 440e6f6b37 /
+#         42d2dada90）：依赖未移植的网关思考档位策略层（effort_policy.go /
+#         normalizeReasoningEffortWithPolicy，M-B-15 未落地），留候选；
+#       - `c57c970c52`（托管 web_search 探测/检索不锁死 CN 域）：本仓 Go 无
+#         searchtool.go / hostedProbe / searchAugment（搜索走 tool_search.go +
+#         agenttool_search 分域实现），0 取；
+#       - `dfa38e4e27`（可选入站 chat 限流：令牌桶+并发闸，默认关闭热生效）：新增
+#         配置/热重载/Handler 状态，本仓未排期该功能，留候选；
+#       - `61a57ba2cb` + `8e88149855`（免费模型豁免每日积分上限）：本仓 pool 只有
+#         credit_floor（余额保底），无每日积分上限（daily_credit_limit）底座，留候选；
+#       - `1dd8342ba3` / `642376e2fc`（面板列宽拖拽、日志窗口默认 1000）：本仓 Go
+#         无内嵌 panel（Python + Next.js 面板独立实现），0 取；
+#       - `4688e04b22`（gofmt）：格式提交，0 取。

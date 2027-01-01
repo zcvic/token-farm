@@ -168,3 +168,7 @@
 #     其余 33 条自动跳过（不在 watch 路径）。
 
 
+
+# 未同步评估（astudio，2026-12-31，checked 72295d4d7c）
+#   · 34 条提交全部落在 watch 的 `packages/astudio/**` 之外（其他插件 / 文档 /
+#     JS 插件运行时），不改变本仓 Python 适配层协议，0 取，只推进 checked。

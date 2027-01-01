@@ -203,3 +203,8 @@
 #     `packages/kilo-gateway/**`，自动跳过。
 
 
+
+# 未同步评估（kilo，2026-12-31，checked 2a36cb33c5）
+#   · `2a36cb33c5` 等 16 条提交全部落在 docs / JetBrains / VS Code / 发布
+#     changeset，未触及 watch 的 `packages/kilo-gateway/**`，不改变
+#     `api.kilo.ai` / `ai-gateway` 协议形状，0 取，只推进 checked。

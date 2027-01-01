@@ -349,3 +349,23 @@
 #     bridge。视觉要新增 ImageX 上传与签名子系统；Responses API / Anthropic /
 #     代理 / 优先池 / 面板在本仓是统一网关的另一套实现（协议转换在统一路由层）。
 #     等真正需要豆包看图或网关内工具执行时再按上面三条事实单独接。
+
+# 2026-12-31 同步（doubao 2c2890a371..97006e8205）
+#   · 已取 `6fde25e2d4` / `7aabbf3721` / `1ab2fd6e67` 的工具调用 JSON 修复并落到
+#     Python 适配层 `server/platforms/doubao/chat.py`：
+#       - 修复链补齐：unescapeLayer 仅作最后兜底（" \\ \n/\r/\t，支持外包双引号
+#         与多行）、字符串内未转义英文引号 escapeInnerQuotes、对象悬空键
+#         stripDanglingKeys（不动数组元素）、截断 JSON completeTruncatedJSON；
+#         arguments 归一与嵌套转义字符串同链。
+#       - ToolStreamFilter / parse_tool_calls：标签内多段 <doubao_tool_call> 拆分；
+#         未闭合标签截断补全后仍可恢复调用；彻底无法解析时不再把原始 XML 标签
+#         漏进正文，记录 dropped，无正文/无调用时回固定提示
+#         MALFORMED_TOOL_CALL_NOTICE；StreamTranslator finalize/completion 同口径。
+#       - 回归 server/tests/test_platform_doubao_adapter.py::DoubaoMalformedToolCallTest。
+#   · `cfe2b06103`（manager model_sync 改读 modeModelMenu SSR + 23 模型）与
+#     `97006e8205`（README）、Docker/CI 提交：本仓豆包适配层无 manager / 在线目录
+#     （目录来自桌面端 2.41.19 静态快照），不在 watch（internal/doubao/**、
+#     internal/server/**）内，本轮不取；参考事实：新版 23 模型含 auto-tier-fast /
+#     auto-tier-balance / auto-tier-ultra（key auto_tier_fast/balance/ultra，无思考
+#     档位）与 kimi-k3.2-flash（person-kimi-k3-2-flash，0.08x，低/高/最高，默认高），
+#     auto→auto_tier_auto、doubao-2.1-pro→seed-pro-60b，移除 kimi-k3。
