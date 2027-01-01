@@ -144,7 +144,8 @@ git am -3 -p1 --directory=upstream /tmp/sync/0001-*.patch
   会话预检整合（prepareSession / 提前过期续期与 Retry-After / videos 独立查询），
   `0116` 已补 #617 普通 14003 限流/SSE 等待收口、#440 忙位不继承他人等待、
   Windows 首次状态发布不覆盖已有快照与 status 快照一次性读取（StatusSnapshot），
-  并补齐账单 401 证据分类与签到回环回归；其余 0116（会话同步 / auth 字段）仍待移植；详见
+  并补齐账单 401 证据分类、签到回环、到期时间冲突与续期回归；其余 0116 仍待移植
+  的只剩本仓已吸收或有意不取的项；详见
   `docs/reference/workbuddy-panel-ref.txt`。
 - **已落地**：`G-P1-1` `/v1/capacity`、`G-P1-9` models.dev 形状、会话亲和的
   `X-Conversation-ID` 键、组合选路现场（`request_logs.combo_route`）、
