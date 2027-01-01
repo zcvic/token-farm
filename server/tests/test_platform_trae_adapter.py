@@ -249,7 +249,7 @@ class ListModelsTest(_Base):
                                side_effect=AssertionError('不该发网络请求')):
             models = asyncio.run(self.adapter.list_models())
         ids = {m['model_name'] for m in models}
-        self.assertIn('glm-5.2', ids)
+        self.assertIn('glm-5.3', ids)
         # 对外展示的是区域化 ID（`traecn/` / `traecom/`）
         self.assertTrue(all(m['id'].startswith(('traecn/', 'traecom/'))
                             for m in models))
@@ -289,13 +289,13 @@ class ListModelsTest(_Base):
         with mock.patch.object(self.adapter, '_live_models',
                                new=mock.AsyncMock(return_value=[])):
             models = asyncio.run(self.adapter.list_models(refresh=True))
-        self.assertIn('glm-5.2', {m['model_name'] for m in models})
+        self.assertIn('glm-5.3', {m['model_name'] for m in models})
 
     def test_from_live_enriches_metadata_from_catalog(self) -> None:
-        raw = {'name': 'glm-5.2', 'display_name': 'GLM-5.2'}
+        raw = {'name': 'glm-5.3', 'display_name': 'GLM-5.3'}
         model = self.adapter._from_live(raw)
-        known = catalog.find('glm-5.2')
-        self.assertEqual(model['id'], 'glm-5.2')
+        known = catalog.find('glm-5.3')
+        self.assertEqual(model['id'], 'glm-5.3')
         self.assertEqual(model['context_window'], known['context_window'])
         self.assertEqual(model['max_tokens'], known['max_tokens'])
 
@@ -704,7 +704,7 @@ class ChatRotationStopTest(_Base):
              mock.patch.object(
                 self.adapter, '_agent_v3_preferred', return_value=False):
             result = asyncio.run(self.adapter._chat_accounts(
-                'glm-5.2', {'messages': [{'role': 'user', 'content': 'hi'}]}))
+                'glm-5.3', {'messages': [{'role': 'user', 'content': 'hi'}]}))
         self.assertEqual(tried, ['solo', 'agent_v3'])
         self.assertEqual(result.payload, {'ok': True, 'channel': 'agent_v3'})
         self.assertIn('cn-1', self.adapter._v3_hold)
@@ -717,7 +717,7 @@ class ChatRotationStopTest(_Base):
         self.assertEqual(len(set(tried)), 2, f'401 应换到下一个号，实际 {tried}')
 
     def test_cn_defaults_to_agent_v3_without_hitting_4011_first(self) -> None:
-        """CN 3.4.46+ 的 llm_utils_chat 整条通路准入拒绝，首选 agent-v3。"""
+        """CN 3.4.46+（本机 3.4.48）的 llm_utils_chat 准入拒绝，首选 agent-v3。"""
         tried: list[str] = []
 
         async def chat_once(account, model, body, wrapper_model, **kwargs):
