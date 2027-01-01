@@ -42,7 +42,7 @@ import httpx
 
 from ... import config
 from . import fingerprint
-from .constants import APP_ID, IDE_VERSION
+from .constants import APP_ID, IDE_VERSION, IDE_VERSION_CODE
 
 AGENT_V3_ORIGIN = 'https://api5-normal.mchost.guru'
 TASK_PATH = '/api/agent/v3/create_agent_task'
@@ -57,9 +57,11 @@ DEFAULT_BASE_KEY_HEX = (
 V3_CLIENT_VERSION = (os.environ.get('TF_TRAE_AGENT_V3_IDE_VERSION')
                       or os.environ.get('TRAE_AGENT_V3_IDE_VERSION')
                       or IDE_VERSION).strip()
+# 与本机 Trae CN 3.4.48 客户端（harness / ai-completion 的 versionCode）一致：
+# 20260212。旧值 20261124 在客户端与 product.json 里都找不到对应来源。
 V3_CLIENT_VERSION_CODE = (os.environ.get('TF_TRAE_AGENT_V3_IDE_VERSION_CODE')
                           or os.environ.get('TRAE_AGENT_V3_IDE_VERSION_CODE')
-                          or '20261124').strip()
+                          or IDE_VERSION_CODE).strip()
 V3_HOLD_SECONDS = 60 * 60
 IDLE_TIMEOUT = 60
 HISTORICAL_IMAGE_PLACEHOLDER = '[历史图片（早前轮次已发过，本轮未重新附上）]'
